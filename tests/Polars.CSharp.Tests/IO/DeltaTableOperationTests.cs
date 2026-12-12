@@ -589,20 +589,20 @@ public class DeltaTableOperationTests
     [Fact]
     public void A_table_at_a_file_url_lives_in_the_directory_its_plain_text_names() => InDirectory("fileurl", root =>
     {
-        // A file:// URL names its directory by plain text, for the engine's data files and the log alike. (Not a % in
-        // it: the engine's scan of a file:// URL decodes escapes where its store does not.)
-        string dir = Path.Combine(root, "a b"), url = "file://" + dir, clone = "file://" + Path.Combine(root, "clone");
+        // A file:// URL names its directory by plain text (as Hadoop's Path reads one): "a b%41" is that directory, for
+        // the data files, the log and every read; it is a local table, cloned as one.
+        string dir = Path.Combine(root, "a b%41"), url = "file://" + dir, clone = Path.Combine(root, "clone");
         Row[] rows = [new(1, "a"), new(2, "b")];
         using (DataFrame df = DataFrame.From(rows)) df.WriteDelta(url, mkdir: true);
         Assert.True(Directory.Exists(Path.Combine(dir, "_delta_log")));
         Assert.NotEmpty(Directory.GetFiles(dir, "*.parquet"));
-        Assert.Equal(["_delta_log", "a b"], Directory.GetFileSystemEntries(root, "*", SearchOption.AllDirectories)
+        Assert.Equal(["_delta_log", "a b%41"], Directory.GetFileSystemEntries(root, "*", SearchOption.AllDirectories)
             .Where(Directory.Exists).Select(Path.GetFileName).Order(StringComparer.Ordinal));
         Assert.Equal(rows, Rows<Row>(url));
         Assert.Equal(rows, Rows<Row>(dir));
 
         Delta.Clone(url, clone);
-        Assert.All(Latest(Path.Combine(root, "clone")).Files, f => Assert.StartsWith(StorageLocations.EncodeAbsolute(dir) + "/", f.Path));
+        Assert.All(Latest(clone).Files, f => Assert.StartsWith(StorageLocations.EncodeAbsolute(dir) + "/", f.Path));
         Assert.Equal(rows, Rows<Row>(clone));
     });
 

@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Files.Parquet;
 using Polars.CSharp;
 using Polars.NET.Core;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -703,32 +704,31 @@ public sealed class DeltaManagedSinkTests : IDisposable
     [Fact]
     public void OnTheNativeObjectStore_FilesAreHeldWhole_WithinTheBudget_AndMapsAreWritten()
     {
-        // A file:// URL is served by the native object store (the managed clients take none): the store cannot
-        // stream, so each file is held in native memory until it is closed, within the memory budget, and then put
+        // The native object store (a cloud URL's where no managed client takes it; here forced, at a file:// root)
+        // cannot stream: each file is held in native memory until it is closed, within the memory budget, and then put
         // whole. Map columns are written as Parquet maps there too (the engine's own sink refused them).
         string table = Table("native_store");
         Directory.CreateDirectory(table);
-        var local = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(table);
+        using var store = new ObjectStoreFileSystem("file://" + table, backend: ObjectStoreBackend.Native);
+        Assert.Equal("native", store.Implementation);
         static DeltaSchema.StructField F(string name, DeltaSchema.DeltaType type) => new() { Name = name, Type = type };
-        var schema = new DeltaSchema.StructType(
+        DeltaSchema.StructField[] fields =
         [
             F("Id", new DeltaSchema.PrimitiveType("long")),
-            F("Part", new DeltaSchema.PrimitiveType("long")),
             F("Tags", new DeltaSchema.MapType(new DeltaSchema.PrimitiveType("string"), new DeltaSchema.PrimitiveType("long"), true)),
-        ]);
-        Kaminari.Seseragi.Lakehouse.Delta.Transaction.Create(local,
-            new Kaminari.Seseragi.Lakehouse.Delta.Actions.ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 },
-            new Kaminari.Seseragi.Lakehouse.Delta.Actions.MetadataAction { Id = "native-store", SchemaString = schema.ToJson(), PartitionColumns = ["Part"], Configuration = new Dictionary<string, string>() })
-            .Commit();
-        string url = new Uri(table).AbsoluteUri;
+        ];
         using DataFrame rows = DataFrame.From<Tagged>([.. Enumerable.Range(0, 200_000).Select(i => new Tagged(i, i % 20, [new Tag($"k{i % 3}", i)]))]);
-        WithBudget(64 << 10, () => rows.WriteDelta(url, mode: DeltaSaveMode.Append));
-        List<JsonElement> adds = Adds(table);
-        Assert.True(adds.Count > 20, $"{adds.Count} files: some closed early for the budget");
-        Assert.Equal(200_000, adds.Sum(Records));
-        using (ParquetFile file = ParquetFile.Open(AddedFile(table, adds[0])))
+        using LazyFrame ordered = rows.Lazy().Select(Col("Part"), Col("Id"), Col("Tags")); // the keys, then the data columns
+        ManagedSink.SinkResult result = null!;
+        WithBudget(64 << 10, () => result = Released(ManagedSink.Sink(store, PolarsWrapper.LazyClone(LazyHandle(ordered)), ["Part"], false, fields,
+            static keys => KeyOf(keys!, "Part"), (part, index) => $"Part={part}/part-{index:D5}.parquet", KernelWriteOptions.Default, approxBytesPerFile: 0)));
+        Assert.True(result.ClosedForMemory > 0);
+        Assert.True(result.Files.Count > 20, $"{result.Files.Count} files: some closed early for the budget");
+        string[] files = Directory.GetFiles(table, "*.parquet", SearchOption.AllDirectories);
+        Assert.Equal(result.Files.Count, files.Length);
+        using (ParquetFile file = ParquetFile.Open(files[0]))
             Assert.Contains(file.Metadata.Thrift!.Schema, e => e.LogicalType?.Kind == Kaminari.Seseragi.Files.Parquet.Metadata.LogicalTypeKind.Map);
-        using DataFrame read = DataFrame.ReadDelta(url).Sort("Id");
+        using DataFrame read = DataFrame.ReadParquet(Path.Combine(table, "**", "*.parquet")).Sort("Id");
         Assert.Equal(200_000, read.Height);
         // The entries, named Key and Value in the data, are the map's keys and values.
         using DataFrame first = read.Head(2).Select(
@@ -770,10 +770,10 @@ public sealed class DeltaManagedSinkTests : IDisposable
         Assert.IsType<DeltaSchema.ArrayType>(DeltaKernelWrite.WithTableMaps(wide, table).Field("m")!.Type);
     }
 
-    private static int KeyOf(DataFrameHandle keys)
+    private static int KeyOf(DataFrameHandle keys, string column = "Key")
     {
         using Apache.Arrow.RecordBatch batch = Polars.NET.Core.Arrow.ArrowFfiBridge.ExportDataFrame(keys);
-        return (int)((Apache.Arrow.Int64Array)batch.Column(batch.Schema.GetFieldIndex("Key"))).GetValue(0)!.Value;
+        return (int)((Apache.Arrow.Int64Array)batch.Column(batch.Schema.GetFieldIndex(column))).GetValue(0)!.Value;
     }
 
     [Fact]

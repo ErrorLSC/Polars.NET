@@ -219,7 +219,7 @@ public static class IcebergKernelScan
     /// </summary>
     internal static (string Root, string? MetadataFile) Split(string location)
     {
-        string trimmed = location.TrimEnd('/', Path.DirectorySeparatorChar);
+        string trimmed = StoragePaths.TableLocation(location).TrimEnd('/', Path.DirectorySeparatorChar);
         if (!trimmed.EndsWith(".metadata.json", StringComparison.Ordinal) && !trimmed.EndsWith(".metadata.json.gz", StringComparison.Ordinal))
             return (trimmed, null);
         string directory = Parent(trimmed);

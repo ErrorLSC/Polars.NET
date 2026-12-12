@@ -477,9 +477,6 @@ public sealed class LocalFileSystemContractTests : FileSystemContract, IDisposab
     protected override string AbsoluteUri(string root, string relative) =>
         "file:" + Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
 
-    // The local file system writes where an absolute path points (callers keep a table's writes under its root).
-    protected override bool RefusesAbsoluteWrites => false;
-
     public void Dispose()
     {
         if (Directory.Exists(_base)) Directory.Delete(_base, recursive: true);

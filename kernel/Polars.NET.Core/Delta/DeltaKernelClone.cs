@@ -128,8 +128,9 @@ internal static class DeltaKernelClone
         StorageLocations.IsAbsolute(Uri.UnescapeDataString(escaped)) ? escaped : StorageLocations.EncodeAbsolute(sourceRoot) + "/" + escaped;
 
     /// <summary>A table location normalized: a URL without its trailing slash, a local directory made absolute.</summary>
-    private static string Root(string path) =>
-        StoragePaths.IsUrl(path) ? path.TrimEnd('/') : Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+    private static string Root(string path) => StoragePaths.TableLocation(path) is var at && StoragePaths.IsUrl(at)
+        ? at.TrimEnd('/')
+        : Path.GetFullPath(at).TrimEnd(Path.DirectorySeparatorChar);
 }
 
 /// <summary>Converts a directory of Parquet files into a Delta table in place (see <see cref="ConvertToDelta"/>).</summary>

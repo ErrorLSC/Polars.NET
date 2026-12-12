@@ -6,8 +6,9 @@ using Microsoft.Win32.SafeHandles;
 namespace Kaminari.Seseragi.Lakehouse.Engine;
 
 /// <summary>
-/// A table on the local disk. Reads and writes are done on the calling thread in both modes (the runtime's
-/// asynchronous file access on Linux is the thread pool's blocking calls, and local reads do not wait on a network).
+/// A table on the local disk; a file outside it is read by its absolute path (never listed, written or deleted). Reads
+/// and writes are done on the calling thread in both modes (the runtime's asynchronous file access on Linux is the
+/// thread pool's blocking calls, and local reads do not wait on a network).
 /// </summary>
 public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
 {
@@ -36,6 +37,13 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
         return Path.IsPathRooted(relative) ? relative : Path.Combine(_root, relative.Replace('/', Path.DirectorySeparatorChar));
     }
 
+    /// <summary>The local file of a path relative to the root.</summary>
+    /// <exception cref="ArgumentException">The path is absolute: a file outside the root is read by it, nothing more.</exception>
+    private string Under(string path) => StorageLocations.IsAbsolute(path)
+        ? throw new ArgumentException($"The file system of '{_root}' reads a file by its absolute path, but lists, writes and deletes files by "
+                                      + $"their paths under it: '{path}' is not one.", nameof(path))
+        : Resolve(path);
+
     /// <inheritdoc/>
     public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
@@ -45,7 +53,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
 
     private IReadOnlyList<FileEntry> List(string directory, string? startFrom)
     {
-        var dir = new DirectoryInfo(Resolve(directory));
+        var dir = new DirectoryInfo(Under(directory));
         if (!dir.Exists) return [];
 
         string prefix = directory.Length == 0 ? "" : directory.TrimEnd('/') + "/";
@@ -172,13 +180,13 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string target = Resolve(path);
+        string target = Under(path);
         return ValueTask.FromResult(LocalFileWrites.Publish(LocalFileWrites.WriteTemp(target, content), target, createOnly: true));
     }
 
     /// <inheritdoc/>
     /// <remarks>The bytes go to a hidden temporary file beside the target, flushed to disk and renamed at commit.</remarks>
-    public FileWriteStream OpenWrite(string path, bool createOnly) => LocalFileWrites.OpenWrite(Resolve(path), createOnly);
+    public FileWriteStream OpenWrite(string path, bool createOnly) => LocalFileWrites.OpenWrite(Under(path), createOnly);
 
     /// <inheritdoc/>
     public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken)
@@ -189,7 +197,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
 
     private IReadOnlyList<FileEntry> ListAll(string directory)
     {
-        var dir = new DirectoryInfo(Resolve(directory));
+        var dir = new DirectoryInfo(Under(directory));
         if (!dir.Exists) return [];
         List<FileEntry> result = [];
         foreach (FileInfo file in dir.EnumerateFiles("*", SearchOption.AllDirectories))
@@ -211,7 +219,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     /// <inheritdoc/>
     public IReadOnlyList<string> ListDirectories(string directory)
     {
-        var dir = new DirectoryInfo(Resolve(directory));
+        var dir = new DirectoryInfo(Under(directory));
         if (!dir.Exists) return [];
         List<string> result = [];
         foreach (DirectoryInfo sub in dir.EnumerateDirectories("*", SearchOption.AllDirectories))
@@ -221,12 +229,12 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public void CreateDirectory(string directory) => Directory.CreateDirectory(Resolve(directory));
+    public void CreateDirectory(string directory) => Directory.CreateDirectory(Under(directory));
 
     /// <inheritdoc/>
     public bool DeleteDirectoryIfEmpty(string directory)
     {
-        string target = Resolve(directory);
+        string target = Under(directory);
         if (directory.Length == 0 || !Directory.Exists(target) || Directory.EnumerateFileSystemEntries(target).Any()) return false;
         try
         {
@@ -243,7 +251,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string target = Resolve(path);
+        string target = Under(path);
         if (!File.Exists(target)) return ValueTask.FromResult(false);
         File.Delete(target);
         return ValueTask.FromResult(true);
@@ -253,7 +261,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string target = Resolve(path);
+        string target = Under(path);
         LocalFileWrites.Publish(LocalFileWrites.WriteTemp(target, content), target, createOnly: false);
         return ValueTask.CompletedTask;
     }

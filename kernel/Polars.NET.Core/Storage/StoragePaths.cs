@@ -9,6 +9,13 @@ internal static class StoragePaths
     public static bool IsUrl(string path) => path.Contains("://", StringComparison.Ordinal);
 
     /// <summary>
+    /// A table's location as its storage is opened: a <c>file:</c> URI as the local path its plain text names (as
+    /// Hadoop's <c>Path</c> reads one: <c>file:///tmp/a%41</c> is the directory <c>a%41</c>), any other as it is.
+    /// </summary>
+    public static string TableLocation(string location) =>
+        StorageLocations.IsFileUri(location) ? StorageLocations.LocalPathOf(location) : location;
+
+    /// <summary>
     /// A file's location from a table's root and a plain path (<see cref="StorageLocations"/>): an absolute URL or local
     /// path as it is, a <c>file:</c> URI as its local path, a relative path joined to the root.
     /// </summary>

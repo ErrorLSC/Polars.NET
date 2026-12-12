@@ -3,7 +3,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Polars.NET.Core.Storage;
 
-/// <summary>Opens the storage of a table: plain file calls for a local path, the object store for a URL.</summary>
+/// <summary>Opens the storage of a table: plain file calls for a local path (or <c>file:</c> URI), the object store for a URL.</summary>
 internal static class TableStorage
 {
     /// <summary>
@@ -13,15 +13,15 @@ internal static class TableStorage
     public static (IWritableFileSystem Store, string Root) Open(string tablePath, CloudArgs? cloud)
     {
         IWritableFileSystem store;
-        string root;
-        if (StoragePaths.IsUrl(tablePath))
+        string root, location = StoragePaths.TableLocation(tablePath);
+        if (StoragePaths.IsUrl(location))
         {
-            root = tablePath.TrimEnd('/');
+            root = location.TrimEnd('/');
             store = new ObjectStoreFileSystem(root, cloud);
         }
         else
         {
-            var local = new LocalFileSystem(tablePath);
+            var local = new LocalFileSystem(location);
             root = local.Root;
             store = local;
         }

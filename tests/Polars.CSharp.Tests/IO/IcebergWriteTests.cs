@@ -52,6 +52,7 @@ public class IcebergWriteTests
         using (DataFrame first = DataFrame.From<Row>([new(1, "a", 1.5)])) first.WriteIceberg(table);
         using (DataFrame more = DataFrame.From<Row>([new(2, "b", null)])) more.WriteIceberg(table);
         Assert.Equal([1L, 2L], Ids(table));
+        Assert.Equal([1L, 2L], Ids("file://" + table)); // a file: URI names the same directory, by its plain text
         Assert.Equal(2L, Iceberg.Detail(table).NumRecords);
 
         // As Spark (Hadoop) names them: file:/dir/…, plain too.
