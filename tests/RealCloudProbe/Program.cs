@@ -1,6 +1,8 @@
 using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 
 // Usage: RealCloudProbe s3://bucket/table <region>
 //        RealCloudProbe abfss://container@account.dfs.core.windows.net/table [client id]
@@ -56,7 +58,6 @@ catch (Exception e)
 
 using var stdout = Console.OpenStandardOutput();
 using (var json = new Utf8JsonWriter(stdout))
-using Polars.NET.Core.Storage;
 {
     json.WriteStartObject();
     foreach (var (key, value) in report)
