@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Text;
 
@@ -15,17 +16,26 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// </summary>
 internal static class AvroDefaults
 {
-    /// <summary>The default value encoded for <paramref name="schema"/>.</summary>
-    /// <exception cref="ArgumentException">The value does not match the schema; the message names <paramref name="path"/>.</exception>
-    public static byte[] Encode(AvroSchema schema, JsonElement value, string path)
+    /// <summary>The default value (its JSON text) encoded for <paramref name="schema"/>.</summary>
+    /// <exception cref="ArgumentException">The value is not JSON or does not match the schema; the message names <paramref name="path"/>.</exception>
+    public static byte[] Encode(AvroSchema schema, string json, string path)
     {
         var buffer = new ArrayBufferWriter<byte>();
-        if (!TryWrite(buffer, schema, value, out string? error))
-            throw new ArgumentException($"The default of '{path}' ({Utf8Text.Shown(value.GetRawText())}) does not match its type: {error}.");
+        string? error;
+        try
+        {
+            error = JsonFields.ReadText(json, (Writer: buffer, Schema: schema), static (utf8, s) =>
+                TryWrite(s.Writer, s.Schema, utf8, JsonFields.Root(utf8), out string? error) ? null : error);
+        }
+        catch (JsonSyntaxException e)
+        {
+            error = $"it is not valid JSON ({e.Message})";
+        }
+        if (error is not null) throw new ArgumentException($"The default of '{path}' ({Utf8Text.Shown(json)}) does not match its type: {error}.");
         return buffer.WrittenSpan.ToArray();
     }
 
-    private static bool TryWrite(ArrayBufferWriter<byte> w, AvroSchema schema, JsonElement v, out string? error)
+    private static bool TryWrite(ArrayBufferWriter<byte> w, AvroSchema schema, ReadOnlySpan<byte> json, JsonSlot v, out string? error)
     {
         error = null;
         switch (schema)
@@ -35,7 +45,7 @@ internal static class AvroDefaults
                 for (int i = 0; i < union.Branches.Count; i++)
                 {
                     var attempt = new ArrayBufferWriter<byte>();
-                    if (!TryWrite(attempt, union.Branches[i], v, out _)) continue;
+                    if (!TryWrite(attempt, union.Branches[i], json, v, out _)) continue;
                     WriteLong(w, i);
                     w.Write(attempt.WrittenSpan);
                     return true;
@@ -43,112 +53,124 @@ internal static class AvroDefaults
                 return Fail(out error, "it matches no branch of the union");
 
             case AvroRecordSchema record:
-                if (v.ValueKind != JsonValueKind.Object) return Fail(out error, $"record '{record.FullName}' needs a JSON object");
+                if (v.Type != JsonTokenType.StartObject) return Fail(out error, $"record '{record.FullName}' needs a JSON object");
                 foreach (var field in record.Fields)
                 {
-                    JsonElement fieldValue;
-                    if (v.TryGetProperty(field.Name, out var given)) fieldValue = given;
-                    else if (field.Default is { } fallback) fieldValue = fallback;
+                    string? inner;
+                    if (JsonFields.Member(json, v, field.Name) is { IsPresent: true } given)
+                    {
+                        if (!TryWrite(w, field.Schema, json, given, out inner)) return Fail(out error, $"field '{field.Name}': {inner}");
+                    }
+                    else if (field.DefaultJson is { } fallback)
+                    {
+                        // The field's own default, its own text.
+                        inner = JsonFields.ReadText(fallback, (Writer: w, field.Schema), static (utf8, s) =>
+                            TryWrite(s.Writer, s.Schema, utf8, JsonFields.Root(utf8), out string? e) ? null : e);
+                        if (inner is not null) return Fail(out error, $"field '{field.Name}': {inner}");
+                    }
                     else return Fail(out error, $"field '{field.Name}' of record '{record.FullName}' is missing and has no default");
-                    if (!TryWrite(w, field.Schema, fieldValue, out string? inner))
-                        return Fail(out error, $"field '{field.Name}': {inner}");
                 }
                 return true;
 
             case AvroEnumSchema e:
-                if (v.ValueKind != JsonValueKind.String) return Fail(out error, $"enum '{e.FullName}' needs a symbol string");
-                int symbol = AvroLists.IndexOf(e.Symbols, v.GetString()!);
-                if (symbol < 0) return Fail(out error, $"'{v.GetString()}' is not a symbol of enum '{e.FullName}'");
+                if (v.Type != JsonTokenType.String) return Fail(out error, $"enum '{e.FullName}' needs a symbol string");
+                string name = JsonFields.String(json, v, "A symbol")!;
+                int symbol = AvroLists.IndexOf(e.Symbols, name);
+                if (symbol < 0) return Fail(out error, $"'{name}' is not a symbol of enum '{e.FullName}'");
                 WriteLong(w, symbol);
                 return true;
 
             case AvroFixedSchema f:
-                if (!TryLatin1(v, out byte[]? fixedBytes)) return Fail(out error, $"fixed '{f.FullName}' needs a string of code points 0-255");
+                if (!TryLatin1(json, v, out byte[]? fixedBytes)) return Fail(out error, $"fixed '{f.FullName}' needs a string of code points 0-255");
                 if (fixedBytes.Length != f.Size) return Fail(out error, $"fixed '{f.FullName}' needs {f.Size} bytes, not {fixedBytes.Length}");
                 w.Write(fixedBytes);
                 return true;
 
             case AvroArraySchema a:
-                if (v.ValueKind != JsonValueKind.Array) return Fail(out error, "an array needs a JSON array");
-                if (v.GetArrayLength() > 0)
+            {
+                if (v.Type != JsonTokenType.StartArray) return Fail(out error, "an array needs a JSON array");
+                JsonSlot[] items = JsonFields.Items(json, v, "An array");
+                if (items.Length > 0)
                 {
-                    WriteLong(w, v.GetArrayLength());
-                    foreach (var item in v.EnumerateArray())
-                        if (!TryWrite(w, a.Items, item, out string? inner)) return Fail(out error, $"array item: {inner}");
+                    WriteLong(w, items.Length);
+                    foreach (JsonSlot item in items)
+                        if (!TryWrite(w, a.Items, json, item, out string? inner)) return Fail(out error, $"array item: {inner}");
                 }
                 WriteLong(w, 0);
                 return true;
+            }
 
             case AvroMapSchema m:
-                if (v.ValueKind != JsonValueKind.Object) return Fail(out error, "a map needs a JSON object");
-                int count = 0;
-                foreach (var _ in v.EnumerateObject()) count++;
-                if (count > 0)
+            {
+                if (v.Type != JsonTokenType.StartObject) return Fail(out error, "a map needs a JSON object");
+                (string Name, JsonSlot Value)[] entries = JsonFields.Members(json, v, "A map");
+                if (entries.Length > 0)
                 {
-                    WriteLong(w, count);
-                    foreach (var entry in v.EnumerateObject())
+                    WriteLong(w, entries.Length);
+                    foreach (var (key, value) in entries)
                     {
-                        WriteString(w, entry.Name);
-                        if (!TryWrite(w, m.Values, entry.Value, out string? inner)) return Fail(out error, $"map value '{entry.Name}': {inner}");
+                        WriteString(w, key);
+                        if (!TryWrite(w, m.Values, json, value, out string? inner)) return Fail(out error, $"map value '{key}': {inner}");
                     }
                 }
                 WriteLong(w, 0);
                 return true;
+            }
 
             default:
-                return TryWritePrimitive(w, schema.Type, v, out error);
+                return TryWritePrimitive(w, schema.Type, json, v, out error);
         }
     }
 
-    private static bool TryWritePrimitive(ArrayBufferWriter<byte> w, AvroType type, JsonElement v, out string? error)
+    private static bool TryWritePrimitive(ArrayBufferWriter<byte> w, AvroType type, ReadOnlySpan<byte> json, JsonSlot v, out string? error)
     {
         error = null;
         switch (type)
         {
             case AvroType.Null:
-                return v.ValueKind == JsonValueKind.Null || Fail(out error, "null needs JSON null");
+                return v.Type == JsonTokenType.Null || Fail(out error, "null needs JSON null");
             case AvroType.Boolean:
-                if (v.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Fail(out error, "boolean needs true or false");
-                w.Write([(byte)(v.GetBoolean() ? 1 : 0)]);
+                if (v.Type is not (JsonTokenType.True or JsonTokenType.False)) return Fail(out error, "boolean needs true or false");
+                w.Write([(byte)(v.Type == JsonTokenType.True ? 1 : 0)]);
                 return true;
             case AvroType.Int:
-                if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out int i)) return Fail(out error, "int needs a 32-bit integer");
+                if (!JsonFields.TryInt32(json, v, out int i)) return Fail(out error, "int needs a 32-bit integer");
                 WriteLong(w, i);
                 return true;
             case AvroType.Long:
-                if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt64(out long l)) return Fail(out error, "long needs a 64-bit integer");
+                if (!JsonFields.TryInt64(json, v, out long l)) return Fail(out error, "long needs a 64-bit integer");
                 WriteLong(w, l);
                 return true;
             case AvroType.Float:
-                if (v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out double fd)) return Fail(out error, "float needs a number");
+                if (v.Type != JsonTokenType.Number || JsonFields.Double(json, v, "A float") is not double fd) return Fail(out error, "float needs a number");
                 if (!float.IsFinite((float)fd)) return Fail(out error, "float needs a number within float's range");
                 BinaryPrimitives.WriteSingleLittleEndian(w.GetSpan(4), (float)fd);
                 w.Advance(4);
                 return true;
             case AvroType.Double:
-                if (v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out double d)) return Fail(out error, "double needs a number");
+                if (v.Type != JsonTokenType.Number || JsonFields.Double(json, v, "A double") is not double d) return Fail(out error, "double needs a number");
                 BinaryPrimitives.WriteDoubleLittleEndian(w.GetSpan(8), d);
                 w.Advance(8);
                 return true;
             case AvroType.Bytes:
-                if (!TryLatin1(v, out byte[]? bytes)) return Fail(out error, "bytes needs a string of code points 0-255");
+                if (!TryLatin1(json, v, out byte[]? bytes)) return Fail(out error, "bytes needs a string of code points 0-255");
                 WriteLong(w, bytes.Length);
                 w.Write(bytes);
                 return true;
             case AvroType.String:
-                if (v.ValueKind != JsonValueKind.String) return Fail(out error, "string needs a JSON string");
-                WriteString(w, v.GetString()!);
+                if (v.Type != JsonTokenType.String) return Fail(out error, "string needs a JSON string");
+                WriteString(w, JsonFields.String(json, v, "A string")!);
                 return true;
             default:
                 return Fail(out error, $"unexpected type {type}");
         }
     }
 
-    private static bool TryLatin1(JsonElement v, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out byte[]? bytes)
+    private static bool TryLatin1(ReadOnlySpan<byte> json, JsonSlot v, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out byte[]? bytes)
     {
         bytes = null;
-        if (v.ValueKind != JsonValueKind.String) return false;
-        string s = v.GetString()!;
+        if (v.Type != JsonTokenType.String) return false;
+        string s = JsonFields.String(json, v, "A byte string")!;
         var result = new byte[s.Length];
         for (int i = 0; i < s.Length; i++)
         {

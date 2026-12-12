@@ -39,7 +39,7 @@ internal static class AvroContainer
         {
             return AvroSchema.Parse(schema);
         }
-        catch (System.Text.Json.JsonException e)
+        catch (AvroFormatException e) when (e.InnerException is Kaminari.Sazanami.Json.JsonSyntaxException)
         {
             throw new AvroFormatException("The avro.schema in the file header is not valid JSON.", e);
         }

@@ -1,6 +1,8 @@
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 
 namespace Kaminari.Seseragi.Files.IO;
@@ -60,12 +62,8 @@ public sealed class HuggingFaceFileStore : IFileStore, IDirectoryAware
                 if (response.StatusCode == HttpStatusCode.NotFound) return ([], null);
                 if (!response.IsSuccessStatusCode)
                     throw new HttpAnswerException($"{prefix}: listing failed: HTTP {(int)response.StatusCode} {response.ReasonPhrase}.");
-                Stream body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using (body.ConfigureAwait(false))
-                {
-                    using JsonDocument json = await JsonDocument.ParseAsync(body, cancellationToken: ct).ConfigureAwait(false);
-                    return (Files(json.RootElement), NextPage(response));
-                }
+                using NativeBufferWriter? body = await HttpSender.ReadBodyAsync(response, ct).ConfigureAwait(false);
+                return (Files(body is null ? [] : body.WrittenSpan), NextPage(response));
             }, cancellationToken: cancellationToken).ConfigureAwait(false);
             foreach (var (path, size) in entries) yield return new StoredFile($"{at.Repository}/{path}", size);
             url = next;
@@ -112,21 +110,39 @@ public sealed class HuggingFaceFileStore : IFileStore, IDirectoryAware
         return request;
     }
 
-    /// <summary>The files of a page of the tree API (directories left out): paths in the repository, sizes.</summary>
-    private static List<(string Path, long Size)> Files(JsonElement page)
+    private static readonly byte[][] EntryFields = JsonFields.Names("type", "path", "size", "lfs");
+
+    /// <summary>
+    /// The files of a page of the tree API (directories left out): paths in the repository, sizes. One pass of a token
+    /// reader over the page, each entry's fields collected as it walks it.
+    /// </summary>
+    /// <exception cref="HttpAnswerException">The page is not a JSON array of entries (cut short included), or an entry lacks its path or size.</exception>
+    internal static List<(string Path, long Size)> Files(ReadOnlySpan<byte> page)
     {
-        List<(string, long)> files = [];
-        if (page.ValueKind != JsonValueKind.Array) throw new HttpAnswerException("The Hub's tree API answered something else than a list of entries.");
-        foreach (JsonElement entry in page.EnumerateArray())
+        try
         {
-            if (!entry.TryGetProperty("type", out JsonElement type) || type.GetString() != "file") continue;
-            string path = entry.GetProperty("path").GetString() ?? throw new HttpAnswerException("A tree entry has no path.");
-            long size = entry.TryGetProperty("lfs", out JsonElement lfs) && lfs.ValueKind == JsonValueKind.Object && lfs.TryGetProperty("size", out JsonElement lfsSize)
-                ? lfsSize.GetInt64()
-                : entry.GetProperty("size").GetInt64();
-            files.Add((path, size));
+            List<(string, long)> files = [];
+            Span<JsonSlot> f = stackalloc JsonSlot[EntryFields.Length];
+            var reader = JsonTokenReader.Value(page);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray)
+                throw new HttpAnswerException("The Hub's tree API answered something else than a list of entries.");
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (reader.TokenType != JsonTokenType.StartObject) throw new HttpAnswerException("A tree entry is not a JSON object.");
+                f.Clear();
+                JsonFields.Collect(ref reader, EntryFields, f);
+                if (f[0].Type != JsonTokenType.String || !JsonFields.Utf8(page, f[0], "type").SequenceEqual("file"u8)) continue;
+                string path = JsonFields.String(page, f[1], "A tree entry's path") ?? throw new HttpAnswerException("A tree entry has no path.");
+                JsonSlot size = f[3].Type == JsonTokenType.StartObject && JsonFields.Member(page, f[3], "size"u8) is { IsPresent: true } lfs ? lfs : f[2];
+                files.Add((path, JsonFields.Int64(page, size, "A tree entry's size") ?? throw new HttpAnswerException($"The tree entry {path} has no size.")));
+            }
+            if (page[reader.BytesConsumed..].IndexOfAnyExcept(" \t\r\n"u8) >= 0) throw new JsonSyntaxException("Only whitespace may follow the list.", reader.BytesConsumed);
+            return files;
         }
-        return files;
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
+        {
+            throw new HttpAnswerException($"The Hub's tree API answered a page that cannot be read: {e.Message}", e);
+        }
     }
 
     /// <summary>The next page's URL from a <c>Link</c> header (<c>&lt;url&gt;; rel="next"</c>), if any.</summary>

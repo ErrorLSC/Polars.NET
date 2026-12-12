@@ -56,7 +56,7 @@ internal static class AvroSchemaJsonWriter
                     if (f.DefaultJson is { } def)
                     {
                         w.WritePropertyName("default"u8);
-                        w.WriteRawValue(def);
+                        w.WriteRawValue(def, skipInputValidation: true); // checked when the field was made
                     }
                     WriteAliases(w, f.Aliases);
                     WriteProperties(w, f.Properties);
@@ -123,12 +123,13 @@ internal static class AvroSchemaJsonWriter
         }
     }
 
-    private static void WriteProperties(Utf8JsonWriter w, IReadOnlyDictionary<string, JsonElement> properties)
+    // The attributes' JSON text as it was read or given (checked then).
+    private static void WriteProperties(Utf8JsonWriter w, IReadOnlyDictionary<string, string> properties)
     {
         foreach (var (name, value) in properties)
         {
             w.WritePropertyName(name);
-            value.WriteTo(w);
+            w.WriteRawValue(value, skipInputValidation: true);
         }
     }
 

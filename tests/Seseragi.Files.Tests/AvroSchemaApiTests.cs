@@ -58,8 +58,8 @@ public class AvroSchemaApiTests
         var partition = (AvroRecordSchema)r2.Fields[1].Schema;
         AvroSchema tstz = ((AvroUnionSchema)partition.Fields[0].Schema).Branches[1];
         Assert.Equal(AvroLogicalKind.TimestampMicros, tstz.Logical);
-        Assert.True(tstz.Properties["adjust-to-utc"].GetBoolean());
-        Assert.False(((AvroUnionSchema)partition.Fields[1].Schema).Branches[1].Properties["adjust-to-utc"].GetBoolean());
+        Assert.Equal("true", tstz.Properties["adjust-to-utc"]);
+        Assert.Equal("false", ((AvroUnionSchema)partition.Fields[1].Schema).Branches[1].Properties["adjust-to-utc"]);
         var uid = (AvroFixedSchema)((AvroUnionSchema)partition.Fields[2].Schema).Branches[1];
         Assert.Equal((AvroLogicalKind.Uuid, 16, "uuid_fixed"), (uid.Logical, uid.Size, uid.Name));
         Assert.Empty(uid.Properties); // logicalType was interpreted
@@ -77,20 +77,20 @@ public class AvroSchemaApiTests
         AvroField props = r2.Fields[4];
         var map = (AvroMapSchema)props.Schema;
         Assert.Equal((7, 8), (map.KeyId, map.ValueId));
-        Assert.Equal("ignore", props.Properties["order"].GetString());
+        Assert.Equal("\"ignore\"", props.Properties["order"]);
         Assert.Equal(["properties"], props.Aliases);
 
         AvroSchema odd = r2.Fields[5].Schema;
         Assert.Equal((AvroType.Long, AvroLogicalKind.None), (odd.Type, odd.Logical));
-        Assert.Equal("not-a-real-type", odd.Properties["logicalType"].GetString());
-        Assert.Equal(2, odd.Properties["x-extra"].GetProperty("a")[1].GetInt32());
+        Assert.Equal("\"not-a-real-type\"", odd.Properties["logicalType"]);
+        using (JsonDocument extra = JsonDocument.Parse(odd.Properties["x-extra"])) Assert.Equal(2, extra.RootElement.GetProperty("a")[1].GetInt32());
 
         AvroSchema badDecimal = r2.Fields[6].Schema;
         Assert.Equal(AvroLogicalKind.None, badDecimal.Logical);
-        Assert.Equal(0, badDecimal.Properties["precision"].GetInt32());
+        Assert.Equal("0", badDecimal.Properties["precision"]);
 
         var kind = (AvroEnumSchema)r2.Fields[7].Schema;
-        Assert.Equal(("kinds", "K", 1), (kind.Doc, kind.Aliases[0], kind.Properties["x-enum"].GetInt32()));
+        Assert.Equal(("kinds", "K", "1"), (kind.Doc, kind.Aliases[0], kind.Properties["x-enum"]));
     }
 
     [Fact]

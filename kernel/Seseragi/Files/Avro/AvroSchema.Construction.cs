@@ -1,5 +1,7 @@
 using System.Collections.Frozen;
+using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -304,17 +306,17 @@ public sealed partial class AvroField
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(type);
-        JsonElement? @default = null;
+        string? @default = null;
         if (defaultJson is not null)
         {
             @default = AvroConstruction.Json(defaultJson, $"the default of '{name}'");
-            AvroDefaults.Encode(type, @default.Value, name); // validates
+            AvroDefaults.Encode(type, @default, name); // validates
         }
         return new AvroField(name, type, -1)
         {
             Doc = doc,
             Aliases = [.. aliases ?? []],
-            Default = @default,
+            DefaultJson = @default,
             Properties = AvroConstruction.Merge(
                 AvroProperties.OfId(AvroProperties.FieldId, fieldId),
                 AvroConstruction.Properties(properties, AvroSchemaParser.FieldKeys, $"field '{name}'")),
@@ -331,7 +333,7 @@ public sealed partial class AvroField
     // This field at a position of its record (a copy unless it is already there).
     internal AvroField At(int position) => position == Position
         ? this
-        : new AvroField(Name, Schema, position) { Doc = Doc, Aliases = Aliases, Default = Default, Properties = Properties };
+        : new AvroField(Name, Schema, position) { Doc = Doc, Aliases = Aliases, DefaultJson = DefaultJson, Properties = Properties };
 }
 
 /// <summary>Validation and helpers shared by the factory methods.</summary>
@@ -369,25 +371,27 @@ internal static class AvroConstruction
         return bytes;
     }
 
-    public static JsonElement Json(string json, string what)
+    /// <summary>JSON text checked to be one value: the value's text (without the white space around it).</summary>
+    /// <exception cref="ArgumentException">It is not one JSON value.</exception>
+    public static string Json(string json, string what)
     {
+        ArgumentNullException.ThrowIfNull(json);
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            return doc.RootElement.Clone();
+            return JsonFields.ReadText(json, static utf8 => Encoding.UTF8.GetString(JsonFields.Text(utf8, JsonFields.Root(utf8))));
         }
-        catch (JsonException e)
+        catch (JsonSyntaxException e)
         {
             throw new ArgumentException($"{what} is not valid JSON: {e.Message}", e);
         }
     }
 
     /// <summary>Attributes given as JSON text, refusing the names the node writes itself.</summary>
-    public static IReadOnlyDictionary<string, JsonElement> Properties(IEnumerable<(string Name, string Json)>? properties,
+    public static IReadOnlyDictionary<string, string> Properties(IEnumerable<(string Name, string Json)>? properties,
         FrozenSet<string> reserved, string what)
     {
         if (properties is null) return AvroProperties.Empty;
-        Dictionary<string, JsonElement> result = new(StringComparer.Ordinal);
+        Dictionary<string, string> result = new(StringComparer.Ordinal);
         foreach (var (name, json) in properties)
         {
             ArgumentNullException.ThrowIfNull(name);
@@ -398,12 +402,12 @@ internal static class AvroConstruction
     }
 
     /// <summary>Typed attributes (ids) and extra ones; the same name in both is an error.</summary>
-    public static IReadOnlyDictionary<string, JsonElement> Merge(IReadOnlyDictionary<string, JsonElement> typed,
-        IReadOnlyDictionary<string, JsonElement> extra)
+    public static IReadOnlyDictionary<string, string> Merge(IReadOnlyDictionary<string, string> typed,
+        IReadOnlyDictionary<string, string> extra)
     {
         if (extra.Count == 0) return typed;
         if (typed.Count == 0) return extra;
-        Dictionary<string, JsonElement> result = new(typed, StringComparer.Ordinal);
+        Dictionary<string, string> result = new(typed, StringComparer.Ordinal);
         foreach (var (name, value) in extra)
             if (!result.TryAdd(name, value)) throw new ArgumentException($"The attribute '{name}' is given both as a parameter and as a property.");
         return result;

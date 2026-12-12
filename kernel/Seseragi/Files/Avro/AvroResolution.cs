@@ -97,7 +97,7 @@ internal static class AvroResolver
                 if (bound[j]) continue;
                 AvroField rf = readerFields[j];
                 string fieldPath = Join(path, rf.Name);
-                if (rf.Default is not { } value)
+                if (rf.DefaultJson is not { } value)
                     throw new AvroResolutionException(
                         $"The reader field '{fieldPath}' is missing from the writer schema and has no default.");
                 byte[] bytes;

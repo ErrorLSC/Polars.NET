@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Geo;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 
@@ -94,6 +96,12 @@ internal sealed class GeoColumns
         _ => "spherical",
     };
 
+    private static readonly byte[][] ColumnsName = JsonFields.Names("columns");
+    private static readonly byte[][] SpecFields = JsonFields.Names("encoding", "crs", "edges");
+
+    /// <summary>The deepest GeoParquet metadata read (a JSON document reader's limit, as before).</summary>
+    private const int MaxDepth = 64;
+
     /// <summary>
     /// The metadata of each top-level column GeoParquet (1.0 / 1.1) lists in WKB: its <c>crs</c> (absent: OGC:CRS84;
     /// null: not known; a PROJJSON object) and <c>edges</c> (<c>spherical</c>, else planar). Other encodings (1.1's
@@ -105,30 +113,33 @@ internal sealed class GeoColumns
         var tags = new string?[names.Length];
         try
         {
-            using var document = JsonDocument.Parse(json);
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || !document.RootElement.TryGetProperty("columns"u8, out JsonElement columns) || columns.ValueKind != JsonValueKind.Object)
-                return tags;
-            foreach (JsonProperty column in columns.EnumerateObject())
+            JsonFields.ReadText(json, (Names: names, Tags: tags), static (utf8, s) =>
             {
-                int at = Array.IndexOf(names, column.Name);
-                if (at < 0 || column.Value.ValueKind != JsonValueKind.Object) continue;
-                JsonElement spec = column.Value;
-                if (!spec.TryGetProperty("encoding"u8, out JsonElement encoding) || encoding.ValueKind != JsonValueKind.String
-                    || !string.Equals(encoding.GetString(), "WKB", StringComparison.OrdinalIgnoreCase)) continue;
-                GeoCrs? crs = !spec.TryGetProperty("crs"u8, out JsonElement c) ? GeoCrs.Crs84 : c.ValueKind switch
+                Span<JsonSlot> columns = stackalloc JsonSlot[1];
+                if (!JsonFields.TryObject(utf8, ColumnsName, columns, MaxDepth) || columns[0].Type != JsonTokenType.StartObject) return 0;
+                Span<JsonSlot> f = stackalloc JsonSlot[3];
+                foreach (var (name, spec) in JsonFields.Members(utf8, columns[0], "columns"))
                 {
-                    JsonValueKind.Null => null,
-                    JsonValueKind.Object => new GeoCrs(c.GetRawText(), GeoCrs.ProjJsonType, IsJson: true),
-                    JsonValueKind.String => new GeoCrs(c.GetString()!),
-                    _ => GeoCrs.Crs84,
-                };
-                string? edges = spec.TryGetProperty("edges"u8, out JsonElement e) && e.ValueKind == JsonValueKind.String
-                                && e.GetString() == "spherical" ? "spherical" : null;
-                tags[at] = GeoArrowWkb.Metadata(crs, edges);
-            }
+                    int at = Array.IndexOf(s.Names, name);
+                    if (at < 0 || spec.Type != JsonTokenType.StartObject) continue;
+                    f.Clear();
+                    JsonFields.Collect(utf8, spec, SpecFields, f, "A column");
+                    if (f[0].Type != JsonTokenType.String || !string.Equals(JsonFields.String(utf8, f[0], "encoding"), "WKB", StringComparison.OrdinalIgnoreCase)) continue;
+                    GeoCrs? crs = f[1].Type switch
+                    {
+                        JsonTokenType.None => GeoCrs.Crs84,
+                        JsonTokenType.Null => null,
+                        JsonTokenType.StartObject => new GeoCrs(Encoding.UTF8.GetString(JsonFields.Text(utf8, f[1])), GeoCrs.ProjJsonType, IsJson: true),
+                        JsonTokenType.String => new GeoCrs(JsonFields.String(utf8, f[1], "crs")!),
+                        _ => GeoCrs.Crs84,
+                    };
+                    string? edges = f[2].Type == JsonTokenType.String && JsonFields.Utf8(utf8, f[2], "edges").SequenceEqual("spherical"u8) ? "spherical" : null;
+                    s.Tags[at] = GeoArrowWkb.Metadata(crs, edges);
+                }
+                return 0;
+            });
         }
-        catch (JsonException)
+        catch (JsonSyntaxException)
         {
             // GeoParquet metadata a writer damaged: the columns stay plain binaries
         }

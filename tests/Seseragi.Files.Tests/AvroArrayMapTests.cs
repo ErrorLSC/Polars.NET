@@ -99,7 +99,7 @@ public class AvroArrayMapTests
         string json = $$$"""{"type": "record", "name": "r", "fields": [{"name": "x", "type": {"type": "array", "logicalType": "map", "items": {{{items}}}}}]}""";
         var array = (AvroArraySchema)((AvroRecordSchema)AvroSchema.Parse(json)).Fields[0].Schema;
         Assert.Equal(AvroLogicalKind.None, array.Logical);
-        Assert.Equal("map", array.Properties["logicalType"].GetString());
+        Assert.Equal("\"map\"", array.Properties["logicalType"]);
         Assert.IsType<ListType>(AvroReadSchema.ToField("x", array).DataType);
         AssertSameJson(json, AvroSchema.Parse(json).ToJson());
     }

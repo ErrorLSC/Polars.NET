@@ -1,7 +1,10 @@
 using System.Buffers;
 using System.Collections.Frozen;
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
+using Members = (string Name, Kaminari.Sazanami.Json.JsonSlot Value)[];
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -112,20 +115,24 @@ public abstract partial class AvroSchema
     /// <summary>Schema attribute carrying the original Arrow time zone of a <c>timestamp-*</c> field.</summary>
     public const string TimezoneProperty = "kaminari.timezone";
 
-    /// <summary>The attributes of this node that the parser does not turn into typed members, by name, as JSON,
-    /// written back as they are. A few of them also have a typed accessor (<see cref="AdjustToUtc"/>,
-    /// <see cref="AvroArraySchema.ElementId"/>, …).</summary>
-    public IReadOnlyDictionary<string, JsonElement> Properties { get; internal init; } = AvroProperties.Empty;
+    /// <summary>The attributes of this node that the parser does not turn into typed members, by name, as their JSON
+    /// text (<c>"\"ignore\""</c>, <c>"true"</c>, <c>"{\"a\":1}"</c>), written back as they are. A few of them also have a
+    /// typed accessor (<see cref="AdjustToUtc"/>, <see cref="AvroArraySchema.ElementId"/>, …).</summary>
+    public IReadOnlyDictionary<string, string> Properties { get; internal init; } = AvroProperties.Empty;
 
     /// <summary>
     /// Iceberg's <c>adjust-to-utc</c> attribute on a <c>timestamp-*</c> type: <c>true</c> for an instant
     /// (<c>timestamptz</c>), <c>false</c> for a wall-clock time (<c>timestamp</c>), null when absent or not a JSON
     /// boolean. A <c>timestamp-*</c> with <c>false</c> reads as a timestamp without a time zone.
     /// </summary>
-    public bool? AdjustToUtc => Properties.TryGetValue(AvroProperties.AdjustToUtc, out JsonElement value)
-        && value.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? value.GetBoolean()
-            : null;
+    public bool? AdjustToUtc => Properties.TryGetValue(AvroProperties.AdjustToUtc, out string? value)
+        ? value switch
+        {
+            "true" => true,
+            "false" => false,
+            _ => null,
+        }
+        : null;
 
     /// <summary>Parses Avro schema JSON.</summary>
     /// <exception cref="AvroFormatException">The JSON is not a valid Avro schema.</exception>
@@ -242,14 +249,14 @@ public sealed partial class AvroField
     /// <summary>The <c>aliases</c> attribute (not used for resolution yet).</summary>
     public IReadOnlyList<string> Aliases { get; internal init; } = [];
 
-    /// <summary>The <c>default</c> value, if the field declares one (JSON, as the specification encodes it).</summary>
-    public JsonElement? Default { get; internal init; }
+    /// <summary>
+    /// The <c>default</c> value as its JSON text (as the specification encodes it: <c>"0"</c>, <c>"\"abc\""</c>,
+    /// <c>"null"</c>), or null when the field declares none.
+    /// </summary>
+    public string? DefaultJson { get; internal init; }
 
-    // The default as raw JSON text, for the schema writer.
-    internal string? DefaultJson => Default?.GetRawText();
-
-    /// <summary>The attributes of the field the package does not interpret (for example <c>field-id</c>, <c>order</c>).</summary>
-    public IReadOnlyDictionary<string, JsonElement> Properties { get; internal init; } = AvroProperties.Empty;
+    /// <summary>The attributes of the field the package does not interpret (for example <c>field-id</c>, <c>order</c>), as their JSON text.</summary>
+    public IReadOnlyDictionary<string, string> Properties { get; internal init; } = AvroProperties.Empty;
 
     /// <summary>The <c>field-id</c> attribute (Iceberg), or null.</summary>
     public int? FieldId => AvroProperties.Id(Properties, AvroProperties.FieldId);
@@ -351,38 +358,33 @@ internal static class AvroProperties
     public const string ValueId = "value-id";
     public const string AdjustToUtc = "adjust-to-utc";
 
-    public static readonly IReadOnlyDictionary<string, JsonElement> Empty = FrozenDictionary<string, JsonElement>.Empty;
+    public static readonly IReadOnlyDictionary<string, string> Empty = FrozenDictionary<string, string>.Empty;
 
     /// <summary>An integer id attribute: a JSON number, or a string holding one.</summary>
-    public static int? Id(IReadOnlyDictionary<string, JsonElement> properties, string name) =>
-        properties.TryGetValue(name, out JsonElement value) && value.ValueKind switch
+    public static int? Id(IReadOnlyDictionary<string, string> properties, string name) =>
+        properties.TryGetValue(name, out string? json) ? JsonFields.ReadText(json, static utf8 =>
         {
-            JsonValueKind.Number => value.TryGetInt32(out int n) ? n : (int?)null,
-            JsonValueKind.String => int.TryParse(value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : null,
-            _ => null,
-        } is int id
-            ? id
-            : null;
+            JsonSlot value = JsonFields.Root(utf8);
+            return value.Type switch
+            {
+                JsonTokenType.Number => JsonFields.TryInt32(utf8, value, out int n) ? n : null,
+                JsonTokenType.String => int.TryParse(JsonFields.Utf8(utf8, value, "An id"), NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : null,
+                _ => (int?)null,
+            };
+        }) : null;
 
     /// <summary>Properties holding one integer attribute, or none when <paramref name="id"/> is null.</summary>
-    public static IReadOnlyDictionary<string, JsonElement> OfId(string name, int? id)
-    {
-        if (id is not int value) return Empty;
-        using JsonDocument doc = JsonDocument.Parse(value.ToString(CultureInfo.InvariantCulture));
-        return new Dictionary<string, JsonElement> { [name] = doc.RootElement.Clone() };
-    }
+    public static IReadOnlyDictionary<string, string> OfId(string name, int? id) =>
+        id is int value ? new Dictionary<string, string> { [name] = value.ToString(CultureInfo.InvariantCulture) } : Empty;
 
     /// <summary>Properties holding one boolean attribute.</summary>
-    public static IReadOnlyDictionary<string, JsonElement> OfBool(string name, bool value)
-    {
-        using JsonDocument doc = JsonDocument.Parse(value ? "true" : "false");
-        return new Dictionary<string, JsonElement> { [name] = doc.RootElement.Clone() };
-    }
+    public static IReadOnlyDictionary<string, string> OfBool(string name, bool value) =>
+        new Dictionary<string, string> { [name] = value ? "true" : "false" };
 
     /// <summary>Properties holding several integer attributes (null ids are left out).</summary>
-    public static IReadOnlyDictionary<string, JsonElement> OfIds(params ReadOnlySpan<(string Name, int? Id)> ids)
+    public static IReadOnlyDictionary<string, string> OfIds(params ReadOnlySpan<(string Name, int? Id)> ids)
     {
-        Dictionary<string, JsonElement>? result = null;
+        Dictionary<string, string>? result = null;
         foreach (var (name, id) in ids)
         {
             if (OfId(name, id) is { Count: 1 } one) (result ??= [])[name] = one[name];
@@ -457,15 +459,40 @@ internal static class AvroSchemaParser
 
     public static AvroSchema Parse(string json)
     {
-        using var doc = JsonDocument.Parse(json);
-        return new Context().Parse(doc.RootElement, null);
+        ArgumentNullException.ThrowIfNull(json);
+        return JsonFields.ReadText(json, static utf8 => Read(utf8, Root(utf8, whole: true)));
     }
 
-    public static AvroSchema Parse(ReadOnlySpan<byte> utf8Json)
+    /// <summary>The schema at the start of the bytes; what follows it is not read (as Avro's own parsers take a header's schema).</summary>
+    public static AvroSchema Parse(ReadOnlySpan<byte> utf8Json) => Read(utf8Json, Root(utf8Json, whole: false));
+
+    // The schema's JSON value: the whole text, or the value at its start.
+    private static JsonSlot Root(ReadOnlySpan<byte> json, bool whole)
     {
-        var reader = new Utf8JsonReader(utf8Json);
-        using var doc = JsonDocument.ParseValue(ref reader);
-        return new Context().Parse(doc.RootElement, null);
+        try
+        {
+            if (whole) return JsonFields.Root(json);
+            var reader = JsonTokenReader.Value(json);
+            if (!reader.Read()) throw new JsonSyntaxException("The text holds no JSON value.", 0);
+            JsonFields.Skip(ref reader);
+            return JsonFields.Root(json[..reader.BytesConsumed]);
+        }
+        catch (JsonSyntaxException e)
+        {
+            throw new AvroFormatException($"Invalid Avro schema: it is not valid JSON ({e.Message}).", e);
+        }
+    }
+
+    private static AvroSchema Read(ReadOnlySpan<byte> json, JsonSlot root)
+    {
+        try
+        {
+            return new Context().Parse(json, root, null);
+        }
+        catch (JsonSyntaxException e)
+        {
+            throw new AvroFormatException($"Invalid Avro schema: {e.Message}", e); // a string with an escaped lone surrogate
+        }
     }
 
     /// <summary>Whether <paramref name="name"/> is a valid Avro name (<c>[A-Za-z_][A-Za-z0-9_]*</c>).</summary>
@@ -479,12 +506,12 @@ internal static class AvroSchemaParser
     {
         private readonly Dictionary<string, AvroNamedSchema> _named = [];
 
-        public AvroSchema Parse(JsonElement e, string? enclosingNs) => e.ValueKind switch
+        public AvroSchema Parse(ReadOnlySpan<byte> json, JsonSlot e, string? enclosingNs) => e.Type switch
         {
-            JsonValueKind.String => Reference(e.GetString()!, enclosingNs),
-            JsonValueKind.Array => ParseUnion(e, enclosingNs),
-            JsonValueKind.Object => ParseObject(e, enclosingNs),
-            _ => throw Bad($"an Avro schema must be a string, an array or an object, not {e.ValueKind}"),
+            JsonTokenType.String => Reference(Str(json, e), enclosingNs),
+            JsonTokenType.StartArray => ParseUnion(json, e, enclosingNs),
+            JsonTokenType.StartObject => ParseObject(json, JsonFields.Members(json, e, "An Avro schema object"), enclosingNs),
+            _ => throw Bad($"an Avro schema must be a string, an array or an object, not {Kind(e.Type)}"),
         };
 
         private AvroSchema Reference(string name, string? enclosingNs)
@@ -499,12 +526,12 @@ internal static class AvroSchemaParser
                 : throw Bad($"unknown Avro type name '{name}'");
         }
 
-        private AvroUnionSchema ParseUnion(JsonElement e, string? ns)
+        private AvroUnionSchema ParseUnion(ReadOnlySpan<byte> json, JsonSlot e, string? ns)
         {
             List<AvroSchema> branches = [];
-            foreach (var b in e.EnumerateArray())
+            foreach (JsonSlot b in JsonFields.Items(json, e, "An Avro union"))
             {
-                var branch = Parse(b, ns);
+                var branch = Parse(json, b, ns);
                 if (branch.Type == AvroType.Union) throw Bad("Avro unions may not immediately contain other unions");
                 branches.Add(branch);
             }
@@ -512,47 +539,49 @@ internal static class AvroSchemaParser
             return new AvroUnionSchema(branches);
         }
 
-        private AvroSchema ParseObject(JsonElement e, string? enclosingNs)
+        private AvroSchema ParseObject(ReadOnlySpan<byte> json, Members e, string? enclosingNs)
         {
-            if (!e.TryGetProperty("type", out var typeProp)) throw Bad("an Avro schema object needs a \"type\"");
-            if (typeProp.ValueKind != JsonValueKind.String)
+            JsonSlot typeProp = Get(e, "type");
+            if (!typeProp.IsPresent) throw Bad("an Avro schema object needs a \"type\"");
+            if (typeProp.Type != JsonTokenType.String)
             {
                 // {"type": {...}} or {"type": [...]}: a wrapped schema; logical types apply only to primitives here.
-                return Parse(typeProp, enclosingNs);
+                return Parse(json, typeProp, enclosingNs);
             }
-            string type = typeProp.GetString()!;
+            string type = Str(json, typeProp);
             return type switch
             {
-                "record" or "error" => ParseRecord(e, enclosingNs),
-                "enum" => ParseEnum(e, enclosingNs),
-                "fixed" => ParseFixed(e, enclosingNs),
-                "array" => ParseArray(e, enclosingNs),
-                "map" => new AvroMapSchema(Parse(Required(e, "values"), enclosingNs)) { Properties = Rest(e, MapKeys) },
-                _ when Primitives.TryGetValue(type, out var t) => WithLogical(e, new AvroPrimitiveSchema(t), t),
+                "record" or "error" => ParseRecord(json, e, enclosingNs),
+                "enum" => ParseEnum(json, e, enclosingNs),
+                "fixed" => ParseFixed(json, e, enclosingNs),
+                "array" => ParseArray(json, e, enclosingNs),
+                "map" => new AvroMapSchema(Parse(json, Required(e, "values"), enclosingNs)) { Properties = Rest(json, e, MapKeys) },
+                _ when Primitives.TryGetValue(type, out var t) => WithLogical(json, e, new AvroPrimitiveSchema(t), t),
                 _ => Reference(type, enclosingNs),
             };
         }
 
-        private AvroArraySchema ParseArray(JsonElement e, string? enclosingNs)
+        private AvroArraySchema ParseArray(ReadOnlySpan<byte> json, Members e, string? enclosingNs)
         {
-            var items = Parse(Required(e, "items"), enclosingNs);
-            bool map = e.TryGetProperty("logicalType", out var lt) && lt.ValueKind == JsonValueKind.String
-                && lt.GetString() == "map" && AvroArraySchema.IsMapEntries(items);
+            var items = Parse(json, Required(e, "items"), enclosingNs);
+            JsonSlot lt = Get(e, "logicalType");
+            bool map = lt.Type == JsonTokenType.String && Str(json, lt) == "map" && AvroArraySchema.IsMapEntries(items);
             return new AvroArraySchema(items)
             {
                 Logical = map ? AvroLogicalKind.Map : AvroLogicalKind.None,
-                Properties = Rest(e, ArrayKeys, map ? ["logicalType"] : []),
+                Properties = Rest(json, e, ArrayKeys, map ? ["logicalType"] : []),
             };
         }
 
-        private static AvroSchema WithLogical(JsonElement e, AvroSchema baseSchema, AvroType type)
+        private static AvroSchema WithLogical(ReadOnlySpan<byte> json, Members e, AvroSchema baseSchema, AvroType type)
         {
-            var (kind, precision, scale) = LogicalOf(e, type, fixedSize: 0);
+            var (kind, precision, scale) = LogicalOf(json, e, type, fixedSize: 0);
+            JsonSlot tz = Get(e, AvroSchema.TimezoneProperty);
             string? timezone = kind is AvroLogicalKind.TimestampMillis or AvroLogicalKind.TimestampMicros or AvroLogicalKind.TimestampNanos
-                && e.TryGetProperty(AvroSchema.TimezoneProperty, out var tz) && tz.ValueKind == JsonValueKind.String && tz.GetString() is { Length: > 0 } zone
+                && tz.Type == JsonTokenType.String && Str(json, tz) is { Length: > 0 } zone
                 ? zone
                 : null;
-            var properties = Rest(e, PrimitiveKeys, Interpreted(kind, timezone is not null));
+            var properties = Rest(json, e, PrimitiveKeys, Interpreted(kind, timezone is not null));
             return kind == AvroLogicalKind.None && properties.Count == 0
                 ? baseSchema
                 : new AvroPrimitiveSchema(type)
@@ -561,14 +590,14 @@ internal static class AvroSchemaParser
                 };
         }
 
-        private static (AvroLogicalKind Kind, int Precision, int Scale) LogicalOf(JsonElement e, AvroType type, int fixedSize)
+        private static (AvroLogicalKind Kind, int Precision, int Scale) LogicalOf(ReadOnlySpan<byte> json, Members e, AvroType type, int fixedSize)
         {
-            if (e.TryGetProperty("logicalType", out var lt) && lt.ValueKind == JsonValueKind.String &&
-                LogicalNames.TryGetValue(lt.GetString()!, out var kind))
+            JsonSlot lt = Get(e, "logicalType");
+            if (lt.Type == JsonTokenType.String && LogicalNames.TryGetValue(Str(json, lt), out var kind))
             {
                 return kind switch
                 {
-                    AvroLogicalKind.Decimal => DecimalOf(e, type, fixedSize),
+                    AvroLogicalKind.Decimal => DecimalOf(json, e, type, fixedSize),
                     AvroLogicalKind.Uuid when type is AvroType.String || (type == AvroType.Fixed && fixedSize == 16) => (kind, 0, 0),
                     AvroLogicalKind.Date or AvroLogicalKind.TimeMillis when type == AvroType.Int => (kind, 0, 0),
                     AvroLogicalKind.TimeMicros or AvroLogicalKind.TimestampMillis or AvroLogicalKind.TimestampMicros
@@ -579,22 +608,24 @@ internal static class AvroSchemaParser
                     _ => (AvroLogicalKind.None, 0, 0),
                 };
             }
-            if (e.TryGetProperty("spark.sql.catalyst.type", out var catalyst) && catalyst.ValueKind == JsonValueKind.String)
+            JsonSlot catalyst = Get(e, "spark.sql.catalyst.type");
+            if (catalyst.Type == JsonTokenType.String)
             {
-                string? s = catalyst.GetString();
+                string s = Str(json, catalyst);
                 if (type == AvroType.Long && s == "interval day to second") return (AvroLogicalKind.SparkDayTimeInterval, 0, 0);
                 if (type == AvroType.Int && s == "interval year to month") return (AvroLogicalKind.SparkYearMonthInterval, 0, 0);
             }
             return (AvroLogicalKind.None, 0, 0);
         }
 
-        private static (AvroLogicalKind, int, int) DecimalOf(JsonElement e, AvroType type, int fixedSize)
+        private static (AvroLogicalKind, int, int) DecimalOf(ReadOnlySpan<byte> json, Members e, AvroType type, int fixedSize)
         {
             if (type is not (AvroType.Bytes or AvroType.Fixed)) return (AvroLogicalKind.None, 0, 0);
-            if (!e.TryGetProperty("precision", out var p) || !p.TryGetInt32(out int precision) || precision <= 0)
+            if (!JsonFields.TryInt32(json, Get(e, "precision"), out int precision) || precision <= 0)
                 return (AvroLogicalKind.None, 0, 0);
             int scale = 0;
-            if (e.TryGetProperty("scale", out var s) && (!s.TryGetInt32(out scale) || scale < 0))
+            JsonSlot s = Get(e, "scale");
+            if (s.IsPresent && (!JsonFields.TryInt32(json, s, out scale) || scale < 0))
                 return (AvroLogicalKind.None, 0, 0);
             if (scale > precision) return (AvroLogicalKind.None, 0, 0);
             if (type == AvroType.Fixed && precision > MaxDecimalPrecision(fixedSize)) return (AvroLogicalKind.None, 0, 0);
@@ -612,15 +643,15 @@ internal static class AvroSchemaParser
         };
 
         /// <summary>The attributes of <paramref name="e"/> other than <paramref name="known"/> and
-        /// <paramref name="interpreted"/>, detached from the document.</summary>
-        private static IReadOnlyDictionary<string, JsonElement> Rest(JsonElement e, FrozenSet<string> known,
+        /// <paramref name="interpreted"/>, as their JSON text (the last of a name given twice).</summary>
+        private static IReadOnlyDictionary<string, string> Rest(ReadOnlySpan<byte> json, Members e, FrozenSet<string> known,
             params ReadOnlySpan<string> interpreted)
         {
-            Dictionary<string, JsonElement>? rest = null;
-            foreach (var property in e.EnumerateObject())
+            Dictionary<string, string>? rest = null;
+            foreach (var (name, value) in e)
             {
-                if (known.Contains(property.Name) || interpreted.Contains(property.Name)) continue;
-                (rest ??= new(StringComparer.Ordinal))[property.Name] = property.Value.Clone();
+                if (known.Contains(name) || interpreted.Contains(name)) continue;
+                (rest ??= new(StringComparer.Ordinal))[name] = Encoding.UTF8.GetString(JsonFields.Text(json, value));
             }
             return rest ?? AvroProperties.Empty;
         }
@@ -629,12 +660,13 @@ internal static class AvroSchemaParser
         internal static int MaxDecimalPrecision(int bytes) =>
             bytes <= 0 ? 0 : (int)Math.Floor(Math.Log10(Math.Pow(2, 8.0 * bytes - 1) - 1));
 
-        private (string Name, string? Ns) NameOf(JsonElement e, string? enclosingNs)
+        private static (string Name, string? Ns) NameOf(ReadOnlySpan<byte> json, Members e, string? enclosingNs)
         {
-            string name = Required(e, "name").GetString() ?? throw Bad("an Avro name must be a string");
-            string? ns = e.TryGetProperty("namespace", out var nsProp) && nsProp.ValueKind == JsonValueKind.String
-                ? nsProp.GetString()
-                : enclosingNs;
+            JsonSlot nameProp = Required(e, "name");
+            if (nameProp.Type != JsonTokenType.String) throw Bad("an Avro name must be a string");
+            string name = Str(json, nameProp);
+            JsonSlot nsProp = Get(e, "namespace");
+            string? ns = nsProp.Type == JsonTokenType.String ? Str(json, nsProp) : enclosingNs;
             int dot = name.LastIndexOf('.');
             if (dot >= 0)
             {
@@ -649,78 +681,112 @@ internal static class AvroSchemaParser
             if (!_named.TryAdd(schema.FullName, schema)) throw Bad($"the Avro type name '{schema.FullName}' is defined twice");
         }
 
-        private static IReadOnlyList<string> Aliases(JsonElement e) =>
-            e.TryGetProperty("aliases", out var a) && a.ValueKind == JsonValueKind.Array
-                ? [.. a.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!)]
-                : [];
-
-        private static string? Doc(JsonElement e) =>
-            e.TryGetProperty("doc", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-
-        private AvroRecordSchema ParseRecord(JsonElement e, string? enclosingNs)
+        private static IReadOnlyList<string> Aliases(ReadOnlySpan<byte> json, Members e)
         {
-            var (name, ns) = NameOf(e, enclosingNs);
-            var record = new AvroRecordSchema(name, ns) { Doc = Doc(e), Aliases = Aliases(e), Properties = Rest(e, RecordKeys) };
+            JsonSlot a = Get(e, "aliases");
+            if (a.Type != JsonTokenType.StartArray) return [];
+            List<string> aliases = [];
+            foreach (JsonSlot x in JsonFields.Items(json, a, "aliases"))
+            {
+                if (x.Type == JsonTokenType.String) aliases.Add(Str(json, x));
+            }
+            return aliases;
+        }
+
+        private static string? Doc(ReadOnlySpan<byte> json, Members e) => Get(e, "doc") is { Type: JsonTokenType.String } d ? Str(json, d) : null;
+
+        private AvroRecordSchema ParseRecord(ReadOnlySpan<byte> json, Members e, string? enclosingNs)
+        {
+            var (name, ns) = NameOf(json, e, enclosingNs);
+            var record = new AvroRecordSchema(name, ns) { Doc = Doc(json, e), Aliases = Aliases(json, e), Properties = Rest(json, e, RecordKeys) };
             Register(record);
-            var fieldsProp = Required(e, "fields");
-            if (fieldsProp.ValueKind != JsonValueKind.Array) throw Bad($"the fields of Avro record '{record.FullName}' must be an array");
+            JsonSlot fieldsProp = Required(e, "fields");
+            if (fieldsProp.Type != JsonTokenType.StartArray) throw Bad($"the fields of Avro record '{record.FullName}' must be an array");
             List<AvroField> fields = [];
             HashSet<string> seen = [];
-            foreach (var f in fieldsProp.EnumerateArray())
+            foreach (JsonSlot slot in JsonFields.Items(json, fieldsProp, "The fields"))
             {
-                string fieldName = Required(f, "name").GetString() ?? throw Bad("an Avro field name must be a string");
+                if (slot.Type != JsonTokenType.StartObject) throw Bad($"a field of Avro record '{record.FullName}' is not an object");
+                Members f = JsonFields.Members(json, slot, "An Avro field");
+                JsonSlot nameProp = Required(f, "name");
+                if (nameProp.Type != JsonTokenType.String) throw Bad("an Avro field name must be a string");
+                string fieldName = Str(json, nameProp);
                 if (!seen.Add(fieldName)) throw Bad($"Avro record '{record.FullName}' has two fields named '{fieldName}'");
-                var schema = Parse(Required(f, "type"), ns);
+                var schema = Parse(json, Required(f, "type"), ns);
+                JsonSlot def = Get(f, "default");
                 fields.Add(new AvroField(fieldName, schema, fields.Count)
                 {
-                    Doc = Doc(f),
-                    Aliases = Aliases(f),
-                    Default = f.TryGetProperty("default", out var def) ? def.Clone() : null,
-                    Properties = Rest(f, FieldKeys),
+                    Doc = Doc(json, f),
+                    Aliases = Aliases(json, f),
+                    DefaultJson = def.IsPresent ? Encoding.UTF8.GetString(JsonFields.Text(json, def)) : null,
+                    Properties = Rest(json, f, FieldKeys),
                 });
             }
             record.Fields = fields;
             return record;
         }
 
-        private AvroEnumSchema ParseEnum(JsonElement e, string? enclosingNs)
+        private AvroEnumSchema ParseEnum(ReadOnlySpan<byte> json, Members e, string? enclosingNs)
         {
-            var (name, ns) = NameOf(e, enclosingNs);
-            var symbolsProp = Required(e, "symbols");
-            if (symbolsProp.ValueKind != JsonValueKind.Array) throw Bad("Avro enum symbols must be an array");
-            List<string> symbols = [.. symbolsProp.EnumerateArray().Select(s => s.GetString() ?? throw Bad("an Avro enum symbol must be a string"))];
+            var (name, ns) = NameOf(json, e, enclosingNs);
+            JsonSlot symbolsProp = Required(e, "symbols");
+            if (symbolsProp.Type != JsonTokenType.StartArray) throw Bad("Avro enum symbols must be an array");
+            List<string> symbols = [];
+            foreach (JsonSlot symbol in JsonFields.Items(json, symbolsProp, "The symbols"))
+                symbols.Add(symbol.Type == JsonTokenType.String ? Str(json, symbol) : throw Bad("an Avro enum symbol must be a string"));
             if (symbols.Distinct().Count() != symbols.Count) throw Bad($"Avro enum '{name}' repeats a symbol");
             var schema = new AvroEnumSchema(name, ns, symbols)
             {
-                Doc = Doc(e),
-                Aliases = Aliases(e),
-                Default = e.TryGetProperty("default", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null,
-                Properties = Rest(e, EnumKeys),
+                Doc = Doc(json, e),
+                Aliases = Aliases(json, e),
+                Default = Get(e, "default") is { Type: JsonTokenType.String } d ? Str(json, d) : null,
+                Properties = Rest(json, e, EnumKeys),
             };
             Register(schema);
             return schema;
         }
 
-        private AvroFixedSchema ParseFixed(JsonElement e, string? enclosingNs)
+        private AvroFixedSchema ParseFixed(ReadOnlySpan<byte> json, Members e, string? enclosingNs)
         {
-            var (name, ns) = NameOf(e, enclosingNs);
-            if (!Required(e, "size").TryGetInt32(out int size) || size < 0) throw Bad($"Avro fixed '{name}' needs a non-negative size");
-            var (kind, precision, scale) = LogicalOf(e, AvroType.Fixed, size);
+            var (name, ns) = NameOf(json, e, enclosingNs);
+            if (!JsonFields.TryInt32(json, Required(e, "size"), out int size) || size < 0) throw Bad($"Avro fixed '{name}' needs a non-negative size");
+            var (kind, precision, scale) = LogicalOf(json, e, AvroType.Fixed, size);
             var schema = new AvroFixedSchema(name, ns, size)
             {
-                Doc = Doc(e),
-                Aliases = Aliases(e),
+                Doc = Doc(json, e),
+                Aliases = Aliases(json, e),
                 Logical = kind,
                 Precision = precision,
                 Scale = scale,
-                Properties = Rest(e, FixedKeys, Interpreted(kind, timezone: false)),
+                Properties = Rest(json, e, FixedKeys, Interpreted(kind, timezone: false)),
             };
             Register(schema);
             return schema;
         }
 
-        private static JsonElement Required(JsonElement e, string property) =>
-            e.TryGetProperty(property, out var v) ? v : throw Bad($"an Avro schema object is missing \"{property}\"");
+        // The last value of a member (as a JSON document reader looks one up); default when there is none.
+        private static JsonSlot Get(Members e, string name)
+        {
+            for (int i = e.Length - 1; i >= 0; i--)
+            {
+                if (e[i].Name == name) return e[i].Value;
+            }
+            return default;
+        }
+
+        private static JsonSlot Required(Members e, string property) =>
+            Get(e, property) is { IsPresent: true } v ? v : throw Bad($"an Avro schema object is missing \"{property}\"");
+
+        private static string Str(ReadOnlySpan<byte> json, JsonSlot s) => JsonFields.String(json, s, "A name")!;
+
+        // A JSON value's kind as the schema's messages name it.
+        private static string Kind(JsonTokenType type) => type switch
+        {
+            JsonTokenType.Number => "Number",
+            JsonTokenType.True => "True",
+            JsonTokenType.False => "False",
+            _ => "Null",
+        };
     }
 
     private static AvroFormatException Bad(string message) => new($"Invalid Avro schema: {message}.");

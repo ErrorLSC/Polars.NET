@@ -62,7 +62,7 @@ internal static class AvroGivenSchema
                     sources[j] = i;
                     used[i] = true;
                 }
-                else if (field.Default is { } value)
+                else if (field.DefaultJson is { } value)
                 {
                     encoders[j] = new ConstantEncoder(AvroDefaults.Encode(field.Schema, value, fieldPath)); // validated
                     sources[j] = -1;

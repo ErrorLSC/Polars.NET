@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Seseragi.Files;
 
@@ -21,42 +22,49 @@ public sealed record NameMapping(IReadOnlyList<MappedField> Fields)
         ArgumentNullException.ThrowIfNull(json);
         try
         {
-            using JsonDocument document = JsonDocument.Parse(json);
-            return new NameMapping(Entries(document.RootElement, "the mapping"));
+            return JsonFields.ReadText(json, static utf8 => new NameMapping(Entries(utf8, JsonFields.Root(utf8), "the mapping")));
         }
-        catch (JsonException e)
+        catch (JsonSyntaxException e)
         {
             throw new FormatException($"The name mapping is not valid JSON: {e.Message}", e);
         }
 
-        static MappedField[] Entries(JsonElement array, string where)
+        static MappedField[] Entries(ReadOnlySpan<byte> json, JsonSlot array, string where)
         {
-            if (array.ValueKind != JsonValueKind.Array) throw new FormatException($"The entries of {where} are not a JSON array.");
-            return [.. array.EnumerateArray().Select(entry => Entry(entry, where))];
+            if (array.Type != JsonTokenType.StartArray) throw new FormatException($"The entries of {where} are not a JSON array.");
+            JsonSlot[] items = JsonFields.Items(json, array, where);
+            var entries = new MappedField[items.Length];
+            for (int i = 0; i < items.Length; i++) entries[i] = Entry(json, items[i], where);
+            return entries;
         }
 
-        static MappedField Entry(JsonElement entry, string where)
+        static MappedField Entry(ReadOnlySpan<byte> json, JsonSlot entry, string where)
         {
-            if (entry.ValueKind != JsonValueKind.Object) throw new FormatException($"An entry of {where} is not a JSON object.");
+            if (entry.Type != JsonTokenType.StartObject) throw new FormatException($"An entry of {where} is not a JSON object.");
+            Span<JsonSlot> f = stackalloc JsonSlot[3];
+            JsonFields.Collect(json, entry, EntryFields, f, where);
             int? id = null;
-            if (entry.TryGetProperty("field-id", out JsonElement idValue) && idValue.ValueKind != JsonValueKind.Null)
+            if (f[0].HasValue)
             {
-                if (idValue.ValueKind != JsonValueKind.Number || !idValue.TryGetInt32(out int parsed))
-                    throw new FormatException($"An entry of {where} has a field-id that is not an integer.");
+                if (!JsonFields.TryInt32(json, f[0], out int parsed)) throw new FormatException($"An entry of {where} has a field-id that is not an integer.");
                 id = parsed;
             }
-            if (!entry.TryGetProperty("names", out JsonElement namesValue) || namesValue.ValueKind != JsonValueKind.Array)
-                throw new FormatException($"An entry of {where} has no names array.");
-            string[] names = [.. namesValue.EnumerateArray().Select(n => n.ValueKind == JsonValueKind.String
-                ? n.GetString()!
-                : throw new FormatException($"An entry of {where} has a name that is not a string."))];
+            if (f[1].Type != JsonTokenType.StartArray) throw new FormatException($"An entry of {where} has no names array.");
+            JsonSlot[] nameSlots = JsonFields.Items(json, f[1], where);
+            string[] names = new string[nameSlots.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                names[i] = nameSlots[i].Type == JsonTokenType.String
+                    ? JsonFields.String(json, nameSlots[i], "A name")!
+                    : throw new FormatException($"An entry of {where} has a name that is not a string.");
+            }
             string here = names.Length > 0 ? $"'{names[0]}'" : where;
-            MappedField[]? fields = entry.TryGetProperty("fields", out JsonElement nested) && nested.ValueKind != JsonValueKind.Null
-                ? Entries(nested, here)
-                : null;
+            MappedField[]? fields = f[2].HasValue ? Entries(json, f[2], here) : null;
             return new MappedField(id, names, fields);
         }
     }
+
+    private static readonly byte[][] EntryFields = JsonFields.Names("field-id", "names", "fields");
 }
 
 /// <summary>An entry of a <see cref="NameMapping"/>.</summary>

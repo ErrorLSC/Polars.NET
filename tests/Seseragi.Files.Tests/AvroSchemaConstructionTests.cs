@@ -37,14 +37,14 @@ public class AvroSchemaConstructionTests
         var back = (AvroRecordSchema)AvroSchema.Parse(entry.ToJson());
         var sizes = (AvroArraySchema)((AvroUnionSchema)((AvroRecordSchema)back.Fields[1].Schema).Fields[2].Schema).Branches[1];
         Assert.Equal(AvroLogicalKind.Map, sizes.Logical);
-        Assert.Equal(JsonValueKind.Null, ((AvroRecordSchema)back.Fields[1].Schema).Fields[2].Default!.Value.ValueKind);
-        Assert.Null(back.Fields[0].Default); // "no default" stays distinct from "default null"
+        Assert.Equal("null", ((AvroRecordSchema)back.Fields[1].Schema).Fields[2].DefaultJson);
+        Assert.Null(back.Fields[0].DefaultJson); // "no default" stays distinct from "default null"
     }
 
     [Fact]
     public void Defaults_are_validated_against_the_type()
     {
-        Assert.Equal(0, Required("content", AvroSchema.Int, 134, defaultJson: "0").Default!.Value.GetInt32());
+        Assert.Equal("0", Required("content", AvroSchema.Int, 134, defaultJson: " 0 ").DefaultJson); // the value's text
         Required("b", AvroSchema.Bytes, defaultJson: "\"\\u00ff\\u0000\"");
         Required("u", AvroSchema.Union(AvroSchema.Int, AvroSchema.Null), defaultJson: "null"); // any matching branch
         Required("r", AvroSchema.Record("p", [Required("x", AvroSchema.Int), Optional("y", AvroSchema.String)]), defaultJson: """{"x": 1}""");
@@ -118,6 +118,6 @@ public class AvroSchemaConstructionTests
     public void A_float_default_beyond_floats_range_is_refused()
     {
         Assert.Contains("float's range", Assert.Throws<ArgumentException>(() => Required("f", AvroSchema.Float, defaultJson: "1e40")).Message);
-        Assert.Equal(3.4e38, Required("f", AvroSchema.Float, defaultJson: "3.4e38").Default!.Value.GetDouble());
+        Assert.Equal("3.4e38", Required("f", AvroSchema.Float, defaultJson: "3.4e38").DefaultJson);
     }
 }
