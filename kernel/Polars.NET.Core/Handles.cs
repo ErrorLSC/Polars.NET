@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Polars.NET.Core.Native;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core;
 
@@ -185,7 +186,7 @@ public sealed class CatalogHandle : IDisposable
     internal CatalogHandle(Kaminari.Seseragi.Lakehouse.Catalog.Unity.UnityCatalogClient client) => Client = client;
 
     /// <summary>
-    /// The id of the renewable credential source of a table, for <see cref="Delta.HostCredentials.Key"/>: one per
+    /// The id of the renewable credential source of a table, for <see cref="Storage.HostCredentials.Key"/>: one per
     /// table and access, taking the credentials just vended. Renewal asks the catalog again; after this handle is
     /// disposed the credentials held are used until they expire.
     /// </summary>
@@ -193,8 +194,8 @@ public sealed class CatalogHandle : IDisposable
     {
         var current = Vended(vended);
         ulong id = _credentials.GetOrAdd((tableId, write), key =>
-            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchAsync(key.TableId, key.Write, a, ct), current)));
-        Delta.HostCredentials.Get(id).Offer(current);
+            Storage.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchAsync(key.TableId, key.Write, a, ct), current)));
+        Storage.HostCredentials.Get(id).Offer(current);
         return id;
     }
 
@@ -207,8 +208,8 @@ public sealed class CatalogHandle : IDisposable
     {
         var current = Vended(vended);
         ulong id = _stagingCredentials.GetOrAdd(stagingTableId, key =>
-            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchStagingAsync(key, location, a, ct), current)));
-        Delta.HostCredentials.Get(id).Offer(current);
+            Storage.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchStagingAsync(key, location, a, ct), current)));
+        Storage.HostCredentials.Get(id).Offer(current);
         return id;
     }
 

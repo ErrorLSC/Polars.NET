@@ -17,8 +17,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | ALTER TABLE (properties, features, columns, constraints, defaults, UniForm upgrade), DESCRIBE DETAIL | `DeltaKernelAlter` |
 | SHALLOW CLONE, CONVERT TO DELTA | `DeltaKernelClone`, `DeltaKernelConvert` |
 | VACUUM, RESTORE, DESCRIBE HISTORY | `DeltaKernelVacuum`, `DeltaKernelHistory` |
-| A table's storage (local or object store, catalog-managed when a catalog scope is active) | `TableStorage.Open` |
-| Cloud settings, and the kernel's file system on an object store | `CloudArgs`, `ObjectStoreFileSystem` |
+| A table's storage, cloud settings, object stores | `Storage/` (`TableStorage.Open`, `CloudArgs`, `ObjectStoreFileSystem`) |
 | Data files streamed into files split by keys, size and rows (Delta and Iceberg) | `ManagedSink.Sink` / `SinkKeyed` |
 | A commit followed by a checkpoint when one is due | `DeltaKernelWrite.CommitAsync` |
 
@@ -39,7 +38,7 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 
 | File | What it holds |
 |---|---|
-| `DeltaKernelScan.cs` | `KernelScanOptions`, `DeltaKernelScan`: a snapshot (or a change-feed range) as one lazy frame: partition values as constants, deletion vectors applied, logical names under column mapping, widened columns cast up, row-tracking ids, variant tables through the managed Parquet reader. Shared helpers DML, merge and write use (`ScanFile`, `FileScanContext`, `RowIsListed`, `EngineType`, `CastTo`, `Combine`). |
+| `DeltaKernelScan.cs` | `KernelScanOptions`, `DeltaKernelScan`: a snapshot (or a change-feed range) as one lazy frame: partition values as constants, deletion vectors applied, logical names under column mapping, widened columns cast up, row-tracking ids, variant tables through the managed Parquet reader. Shared helpers DML, merge and write use (`ScanFile`, `FileScanContext`, `RowIsListed`, `EngineType`, `CastTo`). |
 | `DeltaScanOrigin.cs` | How a scan was made (version and a re-scan callback), so the LINQ/SQL compiler can scan again with a row filter that skips files. |
 | `VariantColumns.cs` | `variantAsJson`: every variant column, at any depth, as Spark's `to_json` text. |
 | `DeltaKernelWrite.cs` | `KernelWriteOptions`, `KernelWriteMode`, `DeltaKernelWrite`: writes (modes, schema evolution, identity, defaults, generated columns, constraints, names in the table's spelling); `WriteFiles` / `WriteChangeFiles` for DML and OPTIMIZE; engine → Delta types; partition values; a new table's metadata and protocol (`NewTableMetadata`, `ProtocolFor`); `CommitAsync`, `TryCheckpointAsync`. |
@@ -57,10 +56,6 @@ The public C# and F# APIs reach it through `Wrappers/Wrappers.Delta.cs` and `Wra
 | `DeltaConstraintCheck.cs` | CHECK constraints and invariants bound with Spark's semantics and enforced on written rows (first violating row reported as Spark prints it); the binder's view of a schema (`Columns`, `Bind`, `ColumnValue`); `RefuseDependents`. |
 | `DeltaColumnDefaults.cs` | Column defaults as engine constants for rows that lack the column; a default checked when declared. |
 | `DeltaGeneratedColumns.cs` | Generated columns as engine expressions: computed where rows lack them, recomputed where an update or merge changes a row. |
-| `TableStorage.cs` | `TableStorage.Open` (local or object store, wrapped as catalog-managed inside a `CatalogScope`), `RootOf`. |
-| `ObjectStoreFileSystem.cs` | `CloudArgs` (provider from the URL scheme) and the kernel's `IWritableFileSystem` on object stores: the managed `CloudStorage` clients when they serve the location, else the engine's native store. |
-| `ManagedStores.cs` | The store for URL file lists (one per bucket behind a `RoutingFileStore`), `IsUrl`. |
-| `HostCredentials.cs` | Renewable credential sources by id, and the native credential callback. |
 
 ## Testing
 

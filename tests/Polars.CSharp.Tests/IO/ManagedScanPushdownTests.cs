@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Polars.NET.Core.Csv;
 using Xunit.Abstractions;
 using Pl = Polars.CSharp.Polars;
+using Polars.NET.Core.Storage;
 
 namespace Polars.CSharp.Tests;
 
@@ -164,7 +165,7 @@ public class ManagedScanPushdownTests(ITestOutputHelper output) : IDisposable
         Assert.NotEqual(baseline, ManagedCsv.Fingerprint("b.csv", new CsvScanArgs(), null, schema));
         Assert.NotEqual(baseline, ManagedCsv.Fingerprint("a.csv", new CsvScanArgs(), null,
             new Apache.Arrow.Schema([new Apache.Arrow.Field("id", Apache.Arrow.Types.Int32Type.Default, true)], null)));
-        Assert.NotEqual(baseline, ManagedCsv.Fingerprint("a.csv", new CsvScanArgs(), new global::Polars.NET.Core.Delta.CloudArgs(Keys: ["endpoint"], Values: ["x"]), schema));
+        Assert.NotEqual(baseline, ManagedCsv.Fingerprint("a.csv", new CsvScanArgs(), new global::Polars.NET.Core.Storage.CloudArgs(Keys: ["endpoint"], Values: ["x"]), schema));
 
         // Every option that decides the data, changed alone, changes the fingerprint (a new option must be added).
         foreach (PropertyInfo property in typeof(CsvScanArgs).GetProperties())

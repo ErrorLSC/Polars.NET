@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 

@@ -56,6 +56,7 @@ catch (Exception e)
 
 using var stdout = Console.OpenStandardOutput();
 using (var json = new Utf8JsonWriter(stdout))
+using Polars.NET.Core.Storage;
 {
     json.WriteStartObject();
     foreach (var (key, value) in report)

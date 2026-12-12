@@ -5,7 +5,7 @@ using System.Text;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Native;
 
-namespace Polars.NET.Core.Delta;
+namespace Polars.NET.Core.Storage;
 
 /// <summary>
 /// Renewable credentials (<see cref="RenewableCredentials"/>) named in cloud options, so that every store a table

@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Iceberg;
+using Polars.NET.Core.Storage;
 
 namespace Polars.CSharp.Tests;
 

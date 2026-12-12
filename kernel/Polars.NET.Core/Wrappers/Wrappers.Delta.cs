@@ -3,6 +3,7 @@ using Polars.NET.Core.Native;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -14,7 +15,7 @@ public readonly partial struct PolarsWrapper
     {
         // retentionHours < 0: the table's retention.
         var result = await Delta.DeltaKernelVacuum.VacuumAsync(path, retentionHours < 0 ? null : retentionHours, enforceRetention, dryRun,
-            vacuumModeFull, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+            vacuumModeFull, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
         return result.Files.Count;
     }
 
@@ -23,7 +24,7 @@ public readonly partial struct PolarsWrapper
         string path, long? version, DateTimeOffset? asOf, bool ignoreMissingFiles, bool protocolDowngradeAllowed, string[]? cloudKeys, string[]? cloudValues,
         bool async, CancellationToken cancellationToken)
     {
-        var cloud = Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues);
+        var cloud = Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues);
         var result = await Delta.DeltaKernelHistory.RestoreAsync(path, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, cloud,
             async, cancellationToken).ConfigureAwait(false);
         // Nothing to restore (the table is already as the target): the current version.
@@ -34,7 +35,7 @@ public readonly partial struct PolarsWrapper
         CancellationToken cancellationToken)
     {
         // limit <= 0: all commits.
-        var entries = await Delta.DeltaKernelHistory.ReadAsync(path, limit < 0 ? 0 : limit, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
+        var entries = await Delta.DeltaKernelHistory.ReadAsync(path, limit < 0 ? 0 : limit, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
             async, cancellationToken).ConfigureAwait(false);
         return Delta.DeltaKernelHistory.ToJson(entries, renameCollisions: true); // flattened into one row per commit
     }
@@ -47,7 +48,7 @@ public readonly partial struct PolarsWrapper
         string[]? cloudValues, bool full, bool async, CancellationToken cancellationToken)
     {
         var result = await Delta.DeltaKernelOptimize.OptimizeAsync(path, checked(targetSizeMb * 1024 * 1024), Filters(filterColumns, filterValues),
-            zOrderCols, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+            zOrderCols, new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), full, null, async, cancellationToken).ConfigureAwait(false);
         // The number of data files the optimize wrote.
         return (ulong)result.AddedFiles;
@@ -55,13 +56,13 @@ public readonly partial struct PolarsWrapper
 
     public static async ValueTask AddFeatureAsync(string path, string featureName, bool allowProtocolIncrease, string[]? cloudKeys, string[]? cloudValues,
         bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.AddFeatureAsync(path, featureName, allowProtocolIncrease, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
+        await Delta.DeltaKernelAlter.AddFeatureAsync(path, featureName, allowProtocolIncrease, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
             async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Drops a table feature (Spark's ALTER TABLE … DROP FEATURE [TRUNCATE HISTORY]).</summary>
     public static async ValueTask DropFeatureAsync(string path, string featureName, string[]? cloudKeys, string[]? cloudValues, bool truncateHistory,
         bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.DropFeatureAsync(path, featureName, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), truncateHistory,
+        await Delta.DeltaKernelAlter.DropFeatureAsync(path, featureName, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), truncateHistory,
             async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
@@ -70,7 +71,7 @@ public readonly partial struct PolarsWrapper
     /// </summary>
     public static async ValueTask<ulong> DeltaPurgeAsync(
         string path, string[]? cloudKeys, string[]? cloudValues, string[]? filterColumns, string?[]? filterValues, bool async, CancellationToken cancellationToken) =>
-        (ulong)((await Delta.DeltaKernelOptimize.PurgeAsync(path, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), Filters(filterColumns, filterValues),
+        (ulong)((await Delta.DeltaKernelOptimize.PurgeAsync(path, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), Filters(filterColumns, filterValues),
             async, cancellationToken).ConfigureAwait(false))?.RemovedFiles ?? 0);
 
     /// <summary>
@@ -79,7 +80,7 @@ public readonly partial struct PolarsWrapper
     /// </summary>
     public static async ValueTask<ulong> DeltaUpgradeUniformAsync(
         string path, int icebergCompatVersion, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        (ulong)await Delta.DeltaKernelAlter.UpgradeUniformAsync(path, icebergCompatVersion, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
+        (ulong)await Delta.DeltaKernelAlter.UpgradeUniformAsync(path, icebergCompatVersion, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
             async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Table properties as keys and values side by side; null when none.</summary>
@@ -116,48 +117,48 @@ public readonly partial struct PolarsWrapper
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
-        await Delta.DeltaKernelAlter.ClusterByAsync(path, columns, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.ClusterByAsync(path, columns, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Renames a column of a table (column mapping needed).</summary>
     public static async ValueTask DeltaRenameColumnAsync(string path, string column, string newName, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.RenameColumnAsync(path, column, newName, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.RenameColumnAsync(path, column, newName, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Drops columns of a table in one commit (column mapping needed).</summary>
     public static async ValueTask DeltaDropColumnsAsync(string path, string[] columns, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
-        await Delta.DeltaKernelAlter.DropColumnsAsync(path, columns, ifExists, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.DropColumnsAsync(path, columns, ifExists, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Widens the type of a column of a table (type widening needed).</summary>
     public static async ValueTask DeltaChangeColumnTypeAsync(string path, string column, DataTypeHandle type, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.ChangeColumnTypeAsync(path, column, type, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.ChangeColumnTypeAsync(path, column, type, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Lets a column hold nulls (ALTER COLUMN … DROP NOT NULL).</summary>
     public static async ValueTask DeltaDropColumnNotNullAsync(string path, string column, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.DropNotNullAsync(path, column, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.DropNotNullAsync(path, column, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Sets a column's comment (ALTER COLUMN … COMMENT).</summary>
     public static async ValueTask DeltaSetColumnCommentAsync(string path, string column, string comment, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.SetCommentAsync(path, column, comment, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.SetCommentAsync(path, column, comment, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Adds a CHECK constraint (ALTER TABLE … ADD CONSTRAINT), checked against the table's rows.</summary>
     public static async ValueTask DeltaAddConstraintAsync(string path, string name, string expression, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.AddConstraintAsync(path, name, expression, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.AddConstraintAsync(path, name, expression, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Drops a CHECK constraint (ALTER TABLE … DROP CONSTRAINT [IF EXISTS]).</summary>
     public static async ValueTask DeltaDropConstraintAsync(string path, string name, bool ifExists, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.DropConstraintAsync(path, name, ifExists, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.DropConstraintAsync(path, name, ifExists, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Sets a column's default (ALTER COLUMN … SET DEFAULT).</summary>
     public static async ValueTask DeltaSetColumnDefaultAsync(string path, string column, string expression, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.SetColumnDefaultAsync(path, column, expression, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.SetColumnDefaultAsync(path, column, expression, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Drops a column's default (ALTER COLUMN … DROP DEFAULT).</summary>
     public static async ValueTask DeltaDropColumnDefaultAsync(string path, string column, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.DropColumnDefaultAsync(path, column, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.DropColumnDefaultAsync(path, column, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     /// <summary>
     /// The session time zone of the Delta kernel: the zone the SQL expressions of check constraints, generated
     /// columns and column defaults read instants in, and timestamp partition values and statistics written without a
@@ -190,7 +191,7 @@ public readonly partial struct PolarsWrapper
         if (types.Length != columns.Length || comments.Length != columns.Length || afters.Length != columns.Length || firsts.Length != columns.Length)
             throw new ArgumentException("Each column needs a type, a comment, a position.", nameof(types));
         Delta.KernelNewColumn[] added = [.. columns.Select((c, i) => new Delta.KernelNewColumn(c, types[i], comments[i], afters[i], firsts[i]))];
-        await Delta.DeltaKernelAlter.AddColumnsAsync(path, added, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.AddColumnsAsync(path, added, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Removes table properties (ALTER TABLE … UNSET TBLPROPERTIES [IF EXISTS]).</summary>
@@ -198,20 +199,20 @@ public readonly partial struct PolarsWrapper
         bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(keys);
-        await Delta.DeltaKernelAlter.UnsetPropertiesAsync(path, keys, ifExists, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.UnsetPropertiesAsync(path, keys, ifExists, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>What DESCRIBE DETAIL tells about a table.</summary>
     public static ValueTask<Kaminari.Seseragi.Lakehouse.Delta.TableDetail> DeltaDetailAsync(string path, string[]? cloudKeys, string[]? cloudValues, bool async,
         CancellationToken cancellationToken) =>
-        Delta.DeltaKernelAlter.DetailAsync(path, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken);
+        Delta.DeltaKernelAlter.DetailAsync(path, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken);
 
     /// <summary>Shallow-clones a table (CREATE TABLE … SHALLOW CLONE) at the latest version, a version, or the version current at a time.</summary>
     public static async ValueTask DeltaCloneAsync(
         string sourcePath, string targetPath, long? version, DateTimeOffset? asOf, string[]? propertyKeys, string[]? propertyValues,
         string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
         await Delta.DeltaKernelClone.CloneAsync(sourcePath, targetPath, version, asOf, Properties(propertyKeys, propertyValues),
-            Delta.CloudArgs.ForLocation(sourcePath, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+            Storage.CloudArgs.ForLocation(sourcePath, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Converts a directory of Parquet files into a Delta table (CONVERT TO DELTA); the partition schema is borrowed.</summary>
     public static async ValueTask DeltaConvertToDeltaAsync(string path, SchemaHandle? partitionSchema, bool collectStatistics, string[]? cloudKeys,
@@ -223,17 +224,17 @@ public readonly partial struct PolarsWrapper
             using DataFrameHandle empty = DataFrameFromSchema(partitionSchema, 0);
             partitions = Delta.DeltaKernelWrite.SchemaOf(empty);
         }
-        await Delta.DeltaKernelConvert.ConvertAsync(path, partitions, collectStatistics, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelConvert.ConvertAsync(path, partitions, collectStatistics, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Moves a column (ALTER COLUMN … FIRST / AFTER; after null: first).</summary>
     public static async ValueTask DeltaMoveColumnAsync(string path, string column, string? after, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelAlter.MoveColumnAsync(path, column, after, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
+        await Delta.DeltaKernelAlter.MoveColumnAsync(path, column, after, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
 
     public static async ValueTask SetTablePropertiesAsync(string path, string[] propKeys, string[] propValues, bool raiseIfNotExists, string[]? cloudKeys,
         string[]? cloudValues, bool async, CancellationToken cancellationToken)
     {
-        await Delta.DeltaKernelAlter.SetTablePropertiesAsync(path, Properties(propKeys, propValues) ?? [], raiseIfNotExists, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
+        await Delta.DeltaKernelAlter.SetTablePropertiesAsync(path, Properties(propKeys, propValues) ?? [], raiseIfNotExists, Storage.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
             async, cancellationToken).ConfigureAwait(false);
     }
     // ---------------------------------------------------------
@@ -278,7 +279,7 @@ public readonly partial struct PolarsWrapper
         string? rowIdColumn, string? rowCommitVersionColumn, bool variantAsJson, Kaminari.Samidare.IR.ScalarExpr? rowFilter, Action<int>? scannedFiles,
         bool async, CancellationToken cancellationToken)
     {
-        var cloud = new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+        var cloud = new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path);
         var options = new Delta.KernelScanOptions(nRows, rowIndexName, rowIndexOffset, includePathColumn, parallel, lowMemory,
             useStatistics, rechunk, cache, schema, rowIdColumn, rowCommitVersionColumn, variantAsJson);
@@ -315,7 +316,7 @@ public readonly partial struct PolarsWrapper
         // The managed Delta kernel writes: the engine streams the files, partition columns are never written into
         // them (Delta keeps them in the log), statistics are always written (data skipping reads them), directories
         // are always created.
-        var cloud = new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+        var cloud = new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path);
         string[]? partitions = null;
         if (partitionBy is not null)
@@ -363,7 +364,7 @@ public readonly partial struct PolarsWrapper
         List<Delta.KernelIdentityColumn> identity = IdentityColumns(identityColumns, identityStarts, identitySteps, identityGeneratedAlways);
         using DataFrameHandle empty = DataFrameFromSchema(schema, 0);
         var tableSchema = Delta.DeltaKernelWrite.SchemaOf(empty);
-        var cloud = new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+        var cloud = new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path);
         if (replace)
             await Delta.DeltaKernelCreate.ReplaceAsync(path, tableSchema, partitionBy is { Length: > 0 } ? partitionBy : null, properties, identity, cloud,
@@ -378,7 +379,7 @@ public readonly partial struct PolarsWrapper
     public static async ValueTask DeltaDeleteAsync(string path, ExprHandle predicate, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool async,
         CancellationToken cancellationToken) =>
-        await Delta.DeltaKernelDelete.DeleteAsync(path, predicate, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+        await Delta.DeltaKernelDelete.DeleteAsync(path, predicate, new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), async, cancellationToken).ConfigureAwait(false);
 
     public static async ValueTask DeltaUpdateAsync(string path, ExprHandle? predicate, string[] columns, ExprHandle[] values, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
@@ -388,7 +389,7 @@ public readonly partial struct PolarsWrapper
         if (columns.Length != values.Length)
             throw new ArgumentException("Each updated column needs one value.", nameof(values));
         List<(string Column, ExprHandle Value)> assignments = [.. columns.Zip(values)];
-        await Delta.DeltaKernelUpdate.UpdateAsync(path, predicate, assignments, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+        await Delta.DeltaKernelUpdate.UpdateAsync(path, predicate, assignments, new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -401,21 +402,21 @@ public readonly partial struct PolarsWrapper
         {
             throw new ArgumentException("Merge keys cannot be null or empty.", nameof(mergeKeys));
         }
-        await Delta.DeltaKernelMerge.MergeAsync(path, sourceLf, mergeKeys, clauses, canEvolve, new Delta.CloudArgs(cloudProvider, cloudRetries,
+        await Delta.DeltaKernelMerge.MergeAsync(path, sourceLf, mergeKeys, clauses, canEvolve, new Storage.CloudArgs(cloudProvider, cloudRetries,
             cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), async, cancellationToken).ConfigureAwait(false);
     }
 
     public static ValueTask<LazyFrameHandle> DeltaReadCdcAsync(string path, long startVersion, long endVersion, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues,
         bool allowSchemaChanges, bool async, CancellationToken cancellationToken) =>
-        Delta.DeltaKernelScan.ReadChangeFeedAsync(path, startVersion, endVersion, true, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+        Delta.DeltaKernelScan.ReadChangeFeedAsync(path, startVersion, endVersion, true, new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), allowSchemaChanges, async, cancellationToken);
 
     public static ValueTask<LazyFrameHandle> DeltaReadCdcByTimeAsync(string path, long startTimestampMs, long endTimestampMs, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues,
         bool allowSchemaChanges, bool async, CancellationToken cancellationToken) =>
         Delta.DeltaKernelScan.ReadChangeFeedAsync(path, DateTimeOffset.FromUnixTimeMilliseconds(startTimestampMs),
-            DateTimeOffset.FromUnixTimeMilliseconds(endTimestampMs), true, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+            DateTimeOffset.FromUnixTimeMilliseconds(endTimestampMs), true, new Storage.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), allowSchemaChanges, async,
             cancellationToken);
 }

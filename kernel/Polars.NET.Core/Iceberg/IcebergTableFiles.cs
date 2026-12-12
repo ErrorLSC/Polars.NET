@@ -2,6 +2,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -38,7 +39,7 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
         lock (_lock)
         {
             if (!_others.TryGetValue(locations.Root, out IWritableFileSystem? other))
-                _others[locations.Root] = other = TableStorage.Open(DeltaKernelScan.Combine("", locations.Root), cloud).Store;
+                _others[locations.Root] = other = TableStorage.Open(StoragePaths.Combine("", locations.Root), cloud).Store;
             return other;
         }
     }
@@ -49,8 +50,8 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     /// </summary>
     public (IFileSystem FileSystem, string Path) Reading(string location, TableLocations locations)
     {
-        string resolved = DeltaKernelScan.Combine(root, location);
-        return ManagedStores.IsUrl(resolved) ? (Routing(), resolved) : (Files(locations), locations.Relative(location));
+        string resolved = StoragePaths.Combine(root, location);
+        return StoragePaths.IsUrl(resolved) ? (Routing(), resolved) : (Files(locations), locations.Relative(location));
     }
 
     /// <summary>
@@ -59,8 +60,8 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     /// </summary>
     public (IWritableFileSystem FileSystem, string Path)? Placing(string location, TableLocations locations)
     {
-        string resolved = DeltaKernelScan.Combine(root, location);
-        if (ManagedStores.IsUrl(resolved)) return (Routing(), resolved);
+        string resolved = StoragePaths.Combine(root, location);
+        if (StoragePaths.IsUrl(resolved)) return (Routing(), resolved);
         return locations.SpansBuckets || PathTables.Relative(location, locations.Root) is not { } relative ? null : (Files(locations), relative);
     }
 

@@ -7,6 +7,7 @@ using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -154,6 +155,6 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
         TableScan plan;
         lock (_lock) plan = _plan ??= TableScan.Plan(t.Store, m, new SnapshotSelector(snapshotId, reference), t.Planner);
         return IcebergKernelScan.Scan(t.Store, null, snapshotId, reference, null, pathColumn,
-            path => DeltaKernelScan.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks with { Plan = plan }, planner: t.Planner);
+            path => StoragePaths.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks with { Plan = plan }, planner: t.Planner);
     }
 }

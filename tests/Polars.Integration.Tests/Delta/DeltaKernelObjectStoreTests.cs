@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 

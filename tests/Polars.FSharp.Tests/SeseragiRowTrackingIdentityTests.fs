@@ -13,6 +13,7 @@ open Kaminari.Seseragi.Lakehouse.Delta
 open Kaminari.Seseragi.Lakehouse.Delta.Actions
 open Kaminari.Seseragi.Lakehouse.Delta.Schema
 open Kaminari.Seseragi.Lakehouse.Engine
+open Polars.NET.Core.Storage
 
 let private withTable (name: string) (body: string -> unit) =
     let path = Path.Combine(Path.GetTempPath(), $"seseragi_rt_{name}_{Guid.NewGuid():N}")

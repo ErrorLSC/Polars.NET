@@ -19,6 +19,7 @@ using JsonFormat = Kaminari.Seseragi.Files.Json.JsonFormat;
 
 using static Polars.NET.Core.IO.ManagedFrames;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Json;
 
@@ -195,7 +196,7 @@ public static class ManagedJson
         ulong? nRows, bool ignoreErrors, string? rowIndexName, uint rowIndexOffset, string? includePathColumn, bool hivePartitioning, CloudArgs? cloud)
     {
         ArgumentNullException.ThrowIfNull(path);
-        bool url = ManagedStores.IsUrl(path);
+        bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && path.IndexOfAny(['*', '?', '[']) < 0)
             throw new FileNotFoundException($"NDJSON file not found: {path}", path);
         var (store, owner) = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
@@ -480,7 +481,7 @@ public static class ManagedJson
         try
         {
             if (checkExtension) CheckExtension(path, compression);
-            if (ManagedStores.IsUrl(path))
+            if (StoragePaths.IsUrl(path))
             {
                 (IWritableFileStore store, owner) = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
@@ -574,7 +575,7 @@ public static class ManagedJson
         try
         {
             IWritableFileStore? store = null;
-            if (ManagedStores.IsUrl(path)) (store, owner) = OpenStore(path, cloud);
+            if (StoragePaths.IsUrl(path)) (store, owner) = OpenStore(path, cloud);
             var options = new JsonDatasetWriteOptions
             {
                 Store = store,

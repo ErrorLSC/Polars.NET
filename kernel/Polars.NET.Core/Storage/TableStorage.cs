@@ -1,7 +1,7 @@
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
-namespace Polars.NET.Core.Delta;
+namespace Polars.NET.Core.Storage;
 
 /// <summary>Opens the storage of a table: plain file calls for a local path, the object store for a URL.</summary>
 internal static class TableStorage
@@ -14,7 +14,7 @@ internal static class TableStorage
     {
         IWritableFileSystem store;
         string root;
-        if (ManagedStores.IsUrl(tablePath))
+        if (StoragePaths.IsUrl(tablePath))
         {
             root = tablePath.TrimEnd('/');
             store = new ObjectStoreFileSystem(root, cloud);

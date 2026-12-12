@@ -12,6 +12,7 @@ using Polars.NET.Core.Wrappers;
 using System.Buffers;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
+using Polars.NET.Core.Storage;
 
 namespace Polars.CSharp.Tests;
 

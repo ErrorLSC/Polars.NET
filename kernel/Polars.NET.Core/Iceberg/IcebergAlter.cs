@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Wrappers;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 

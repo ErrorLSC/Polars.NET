@@ -1,6 +1,7 @@
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 

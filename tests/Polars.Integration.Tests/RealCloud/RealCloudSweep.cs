@@ -2,6 +2,7 @@ using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 

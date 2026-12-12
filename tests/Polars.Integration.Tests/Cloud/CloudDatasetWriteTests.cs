@@ -8,6 +8,7 @@ using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.Integration.Tests.Fixtures;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests.Cloud;
 
@@ -268,7 +269,7 @@ public abstract class CloudDatasetWriteContract
         string root = NewRoot();
         FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
         Write($"{root}/a", [Batch(0, 5000)], Options("avro", store) with { PartitionBy = ["k"], MaxRowsPerFile = 700 });
-        Polars.NET.Core.Delta.CloudArgs cloud = Polars.NET.Core.Delta.CloudArgs.ForLocation(root, [.. Keys.Keys], [.. Keys.Values]);
+        Polars.NET.Core.Storage.CloudArgs cloud = Polars.NET.Core.Storage.CloudArgs.ForLocation(root, [.. Keys.Keys], [.. Keys.Values]);
         using var lf = new Polars.CSharp.LazyFrame(Polars.NET.Core.Avro.ManagedAvro.ScanAvro($"{root}/a/", null, null, null, true, null, true, null, 0, "file",
             true, null, true, cloud));
         using (var all = lf.Collect())
@@ -290,7 +291,7 @@ public abstract class CloudDatasetWriteContract
     public void ManagedJson_SinksAndScansOnTheStore()
     {
         string root = NewRoot();
-        Polars.NET.Core.Delta.CloudArgs cloud = Polars.NET.Core.Delta.CloudArgs.ForLocation(root, [.. Keys.Keys], [.. Keys.Values]);
+        Polars.NET.Core.Storage.CloudArgs cloud = Polars.NET.Core.Storage.CloudArgs.ForLocation(root, [.. Keys.Keys], [.. Keys.Values]);
         using var df = Polars.CSharp.DataFrame.From<JsonRow>([.. Enumerable.Range(0, 3000).Select(i => new JsonRow(i, i % 3, $"value {i}"))]);
         Polars.NET.Core.Json.ManagedJson.SinkJson(df.Lazy().CloneHandle(), $"{root}/one.jsonl.gz", Polars.NET.Core.Enums.PlExternalCompression.Gzip, -1,
             true, true, Polars.NET.Core.Enums.PlSyncOnClose.None, false, cloud);

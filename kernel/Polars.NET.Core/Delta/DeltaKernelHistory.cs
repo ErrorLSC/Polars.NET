@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 

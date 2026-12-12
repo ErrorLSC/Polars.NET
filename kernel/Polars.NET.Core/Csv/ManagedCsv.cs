@@ -13,6 +13,7 @@ using Polars.NET.Core.IO.Plugins;
 using Polars.NET.Core.Wrappers;
 using static Polars.NET.Core.IO.ManagedFrames;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Csv;
 
@@ -277,7 +278,7 @@ public static class ManagedCsv
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(args);
-        bool url = ManagedStores.IsUrl(path);
+        bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && (!args.Glob || path.IndexOfAny(['*', '?', '[']) < 0))
             throw new FileNotFoundException($"CSV file not found: {path}", path);
         var (store, owner) = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
@@ -621,7 +622,7 @@ public static class ManagedCsv
         try
         {
             FileWriteStream file;
-            if (ManagedStores.IsUrl(path))
+            if (StoragePaths.IsUrl(path))
             {
                 (IWritableFileStore store, owner) = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
@@ -716,7 +717,7 @@ public static class ManagedCsv
         try
         {
             if (checkExtension) CheckExtension(path, args.Compression);
-            if (ManagedStores.IsUrl(path))
+            if (StoragePaths.IsUrl(path))
             {
                 (IWritableFileStore store, owner) = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
@@ -794,7 +795,7 @@ public static class ManagedCsv
         try
         {
             IWritableFileStore? store = null;
-            if (ManagedStores.IsUrl(path)) (store, owner) = OpenStore(path, cloud);
+            if (StoragePaths.IsUrl(path)) (store, owner) = OpenStore(path, cloud);
             var options = new CsvDatasetWriteOptions
             {
                 Store = store,

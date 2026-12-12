@@ -6,6 +6,7 @@ using Polars.NET.Core.Delta;
 using Polars.NET.Core.IO.Plugins;
 
 using static Polars.NET.Core.IO.ManagedFrames;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Avro;
 
@@ -87,7 +88,7 @@ public static class ManagedAvro
         bool hivePartitioning, SchemaHandle? hivePartitionSchema, bool tryParseHiveDates, CloudArgs? cloud)
     {
         ArgumentNullException.ThrowIfNull(path);
-        bool url = ManagedStores.IsUrl(path);
+        bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && (!glob || path.IndexOfAny(['*', '?', '[']) < 0))
             throw new FileNotFoundException($"Avro file not found: {path}", path);
         var (store, owner) = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));

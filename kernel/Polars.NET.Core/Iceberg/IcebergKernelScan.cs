@@ -13,6 +13,7 @@ using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.IO.Plugins;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -61,11 +62,11 @@ public static class IcebergKernelScan
         (string root, string? metadataFile) = Split(location.Trim());
         // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
         // the scan, released with it.
-        IFileSystem fileSystem = ManagedStores.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = StoragePaths.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         return ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
             owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null);
 
-        string Resolve(string path) => DeltaKernelScan.Combine(root, path);
+        string Resolve(string path) => StoragePaths.Combine(root, path);
     }
 
     /// <summary>
@@ -93,7 +94,7 @@ public static class IcebergKernelScan
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, bool async, CancellationToken cancellationToken,
         Action<ScanReport>? reports = null, IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null)
     {
-        DeltaKernelScan.ManagedStorage? storage = null;
+        ManagedStorage? storage = null;
         IDisposable? probe = null;
         ScanState state;
         Schema streamSchema;
@@ -109,7 +110,7 @@ public static class IcebergKernelScan
             // The data files (and delete files) are read through a store of the bucket (or container) of each, opened as
             // they come (the first data file's, or the table location's, tells local files from buckets).
             ContentFile? first = await scan.FirstDataFileAsync(async, cancellationToken).ConfigureAwait(false);
-            storage = DeltaKernelScan.ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
+            storage = ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
             // Row lineage: the files' lineage columns and constants, and each row's position (the frame's own when asked
             // for), made into the two columns by the engine (Lineage below).
             lineage = hooks?.RowLineage == true;
@@ -252,7 +253,7 @@ public static class IcebergKernelScan
     /// their deletes (each made when a run first reads it, kept for the later ones; released with the scan).
     /// </summary>
     private sealed class ScanState(
-        TableScan scan, DeltaKernelScan.ManagedStorage storage, IDisposable? probe, Func<string, string> resolve, string? pathColumn,
+        TableScan scan, ManagedStorage storage, IDisposable? probe, Func<string, string> resolve, string? pathColumn,
         ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner, ScanHooks? hooks, bool lineage, string? rowIndex) : IDisposable
     {
         private readonly object _lock = new();

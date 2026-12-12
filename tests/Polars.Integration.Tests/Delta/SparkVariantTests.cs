@@ -4,6 +4,7 @@ using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
 using Polars.NET.Core.Delta;
 using Delta = Polars.CSharp.Delta;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 
@@ -265,7 +266,7 @@ public class SparkVariantTests
             long total = Directory.EnumerateFiles(table, "*.parquet", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
 
             var counter = new ReadCounter();
-            DeltaKernelScan.ManagedStorage.WrapForTests = store => new CountingStore(store, counter, table);
+            ManagedStorage.WrapForTests = store => new CountingStore(store, counter, table);
             try
             {
                 using var lf = LazyFrame.ScanDelta(table);
@@ -281,7 +282,7 @@ public class SparkVariantTests
             }
             finally
             {
-                DeltaKernelScan.ManagedStorage.WrapForTests = null;
+                ManagedStorage.WrapForTests = null;
             }
         });
     }
@@ -422,7 +423,7 @@ public class SparkVariantTests
             Assert.Equal(4, Directory.EnumerateFiles(table, "*.parquet", SearchOption.AllDirectories).Count());
 
             var counter = new ReadCounter();
-            DeltaKernelScan.ManagedStorage.WrapForTests = store => new CountingStore(store, counter, table);
+            ManagedStorage.WrapForTests = store => new CountingStore(store, counter, table);
             try
             {
                 using var lf = LazyFrame.ScanDelta(table);
@@ -440,7 +441,7 @@ public class SparkVariantTests
             }
             finally
             {
-                DeltaKernelScan.ManagedStorage.WrapForTests = null;
+                ManagedStorage.WrapForTests = null;
             }
         });
     }
@@ -464,7 +465,7 @@ public class SparkVariantTests
                 """);
 
             var counter = new ReadCounter();
-            DeltaKernelScan.ManagedStorage.WrapForTests = store => new CountingStore(store, counter, table);
+            ManagedStorage.WrapForTests = store => new CountingStore(store, counter, table);
             try
             {
                 using var lf = LazyFrame.ScanDelta(table);
@@ -484,7 +485,7 @@ public class SparkVariantTests
             }
             finally
             {
-                DeltaKernelScan.ManagedStorage.WrapForTests = null;
+                ManagedStorage.WrapForTests = null;
             }
         });
     }

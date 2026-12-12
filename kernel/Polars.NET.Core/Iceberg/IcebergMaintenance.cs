@@ -11,6 +11,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -299,7 +300,7 @@ internal static class IcebergMaintenance
         bool async, CancellationToken cancellationToken)
     {
         long cutoff = DateTimeOffset.UtcNow.Subtract(age).ToUnixTimeMilliseconds();
-        IWritableFileSystem listing = PathTables.SameLocation(m.Location, t.Root) ? t.Store : TableStorage.Open(DeltaKernelScan.Combine("", m.Location), t.Cloud).Store;
+        IWritableFileSystem listing = PathTables.SameLocation(m.Location, t.Root) ? t.Store : TableStorage.Open(StoragePaths.Combine("", m.Location), t.Cloud).Store;
         try
         {
             List<string> orphans = await OrphanFiles.FindAsync(m, table, metadataFile, listing, t.Store, cutoff, async, cancellationToken).ConfigureAwait(false);

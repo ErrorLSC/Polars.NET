@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Files.Parquet;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.IO.Plugins;
 using static Polars.NET.Core.IO.ManagedFrames;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.IO;
 
@@ -30,7 +31,7 @@ public static class ManagedParquet
         HivePartitioning hivePartitioning = HivePartitioning.Auto, int? maxDegreeOfParallelism = null, CloudArgs? cloud = null)
     {
         ArgumentNullException.ThrowIfNull(path);
-        bool url = ManagedStores.IsUrl(path);
+        bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && path.IndexOfAny(['*', '?', '[']) < 0)
             throw new FileNotFoundException($"Parquet file not found: {path}", path);
         CloudArgs settings = (cloud ?? CloudArgs.Local).WithProviderFrom(path);

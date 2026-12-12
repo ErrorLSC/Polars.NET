@@ -20,6 +20,7 @@ using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 
@@ -232,7 +233,7 @@ public static class DeltaKernelScan
                     throw new DeltaException(
                         $"The commit of version {change.Version} removed '{change.Path}' without recording its partition values, so its rows cannot be reported.");
 
-                string path = Combine(tableRoot, change.DecodedPath);
+                string path = StoragePaths.Combine(tableRoot, change.DecodedPath);
                 IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, schema, variants);
                 switch (change.Kind)
                 {
@@ -407,7 +408,7 @@ public static class DeltaKernelScan
                 withVectors.Add(file);
                 continue;
             }
-            IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(Combine(tableRoot, file.DecodedPath), cloud, widened, snapshot.Schema, variants);
+            IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(StoragePaths.Combine(tableRoot, file.DecodedPath), cloud, widened, snapshot.Schema, variants);
             string key = PartitionKey(snapshot, file) + "|" + string.Join(",", oldTypes.OrderBy(t => t.Key, StringComparer.Ordinal).Select(t => $"{t.Key}:{t.Value}"));
             if (!groups.TryGetValue(key, out var group)) groups[key] = group = ([], oldTypes);
             group.Files.Add(file);
@@ -426,7 +427,7 @@ public static class DeltaKernelScan
             else foreach (var (group, oldTypes) in groups.Values)
             {
                 using SchemaHandle fileSchema = PhysicalFileSchema(schema, partitionColumns, oldTypes: oldTypes);
-                string[] paths = [.. group.Select(f => Combine(tableRoot, f.DecodedPath))];
+                string[] paths = [.. group.Select(f => StoragePaths.Combine(tableRoot, f.DecodedPath))];
                 LazyFrameHandle lf = ScanFiles(paths, cloud, fileSchema, null, options, variants);
                 frames.Add(Project(lf, snapshot, group[0].PartitionValues, partitionColumns, oldTypes, keepPath));
             }
@@ -507,7 +508,7 @@ public static class DeltaKernelScan
                 + "tracking metadata is incomplete. Turning row tracking on again in Spark (ALTER TABLE ... SET TBLPROPERTIES "
                 + $"('{RowTracking.EnableKey}' = 'true')) backfills it.");
 
-        string path = Combine(tableRoot, file.DecodedPath);
+        string path = StoragePaths.Combine(tableRoot, file.DecodedPath);
         IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, snapshot.Schema, variants);
         string[] materialized = rowTracking is var (idName, versionName) ? [idName, versionName] : [];
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns, oldTypes: oldTypes, int64Columns: materialized);
@@ -842,7 +843,7 @@ public static class DeltaKernelScan
             partitionSchema = new Apache.Arrow.Schema(fields, null);
         }
         ParquetDatasetFile[] datasetFiles = [.. files.Select(f => new ParquetDatasetFile(
-            Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f))))];
+            StoragePaths.Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f))))];
         bool mapped = snapshot.ColumnMappingMode != ColumnMappingMode.None;
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns);
         LazyFrameHandle lf = ScanManaged([.. datasetFiles.Select(f => f.Path)], cloud, fileSchema, null, options,
@@ -904,56 +905,6 @@ public static class DeltaKernelScan
                 throw new DeltaException(
                     $"The partition value '{value}' of column '{field.Name}' lies outside the years 1 to 9999, the years a table with variant columns is read in.");
             return date ? DateOnly.FromDayNumber(EpochDay + (int)units) : DateTime.UnixEpoch.AddTicks(units * TimeSpan.TicksPerMicrosecond);
-        }
-    }
-
-    /// <summary>
-    /// The store the managed reader reads data files from: the local file system for local paths (null: the
-    /// dataset's default), else the table's object store at the URL's bucket or container (a file of a shallow clone
-    /// may lie outside the table), with the table's credentials.
-    /// </summary>
-    internal sealed class ManagedStorage(IFileStore? store, IDisposable? owner) : IDisposable
-    {
-        /// <summary>Tests only: wraps every store managed scans read through (to count their reads).</summary>
-        internal static Func<IFileStore, IFileStore>? WrapForTests;
-
-        public IFileStore? Store { get; } = store;
-
-        public static ManagedStorage Open(string[] paths, CloudArgs cloud)
-        {
-            var storage = OpenStore(paths, cloud);
-            return WrapForTests is { } wrap ? new(wrap(storage.Store ?? new LocalFileStore()), storage) : storage;
-        }
-
-        private static ManagedStorage OpenStore(string[] paths, CloudArgs cloud)
-        {
-            var (store, owner) = ManagedStores.Open(paths, cloud);
-            return new(store, owner);
-        }
-
-        public void Dispose() => owner?.Dispose();
-    }
-
-    internal static string Combine(string root, string relative)
-    {
-        // A local file by its URI (a shallow clone's, a deletion vector's): file:/dir/f as Spark writes it, file:///dir/f.
-        if (relative.StartsWith("file:", StringComparison.Ordinal)) return LocalPathOf(relative);
-        if (ManagedStores.IsUrl(relative) || Path.IsPathRooted(relative)) return relative;
-        return ManagedStores.IsUrl(root)
-            ? root.TrimEnd('/') + "/" + relative
-            : Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
-
-        // The local path of a (decoded) file: URI, its host dropped.
-        static string LocalPathOf(string uri)
-        {
-            string rest = uri["file:".Length..];
-            if (rest.StartsWith("//", StringComparison.Ordinal))
-            {
-                int slash = rest.IndexOf('/', 2);
-                rest = slash < 0 ? "/" : rest[slash..];
-            }
-            // file:/C:/dir on Windows.
-            return rest.Length > 2 && rest[0] == '/' && rest[2] == ':' ? rest[1..] : rest;
         }
     }
 

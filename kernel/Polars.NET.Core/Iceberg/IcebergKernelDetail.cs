@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Arrow.Builders;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -46,12 +47,12 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = ManagedStores.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = StoragePaths.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
             (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false);
             // The file as a reader (or a catalog registering the table) opens it: the loader names it under the root.
-            return Of(metadata, DeltaKernelScan.Combine(root, path));
+            return Of(metadata, StoragePaths.Combine(root, path));
         }
         finally
         {
@@ -107,7 +108,7 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = ManagedStores.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = StoragePaths.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
             return (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;

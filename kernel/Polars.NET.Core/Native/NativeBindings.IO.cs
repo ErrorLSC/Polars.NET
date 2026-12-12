@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Apache.Arrow.C;
 using Polars.NET.Core.Enums;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Native;
 

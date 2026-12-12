@@ -5,6 +5,7 @@ using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -772,7 +773,7 @@ public readonly partial struct PolarsWrapper
                         $"Only a managed, catalog-managed table can be replaced; {name} is not one (Delta Spark refuses it too). " +
                         "Delete it from the catalog and create it again.");
                 await Delta.DeltaKernelCreate.ReplaceAsync(
-                    access.Location, tableSchema, partitions, properties, identity, Delta.CloudArgs.ForLocation(access.Location, cloudKeys, cloudValues),
+                    access.Location, tableSchema, partitions, properties, identity, Storage.CloudArgs.ForLocation(access.Location, cloudKeys, cloudValues),
                     clustering, generated, defaults, orCreate, async, cancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -784,7 +785,7 @@ public readonly partial struct PolarsWrapper
 
     /// <summary>A managed table the catalog staged: what its version 0 gets, and how to reach its location.</summary>
     internal sealed record StagedTable(UnityStagingTable Staging, Dictionary<string, string> Configuration, IReadOnlyList<string> Features,
-        Delta.CloudArgs Cloud);
+        Storage.CloudArgs Cloud);
 
     /// <summary>
     /// Stages a managed table: the catalog's location and credentials (laid over the caller's cloud options, for
@@ -821,7 +822,7 @@ public readonly partial struct PolarsWrapper
         if (staging.Credentials.ExpiresAt is not null)
             options[HostCredentials.Key] = handle.RenewableStagingCredentials(staging.TableId, staging.Location, staging.Credentials)
                 .ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var cloud = new Delta.CloudArgs(Keys: [.. options.Keys], Values: [.. options.Values]).WithProviderFrom(staging.Location);
+        var cloud = new Storage.CloudArgs(Keys: [.. options.Keys], Values: [.. options.Values]).WithProviderFrom(staging.Location);
         return new StagedTable(staging, configuration, features, cloud);
     }
 
@@ -836,7 +837,7 @@ public readonly partial struct PolarsWrapper
         string location = staged.Staging.Location;
         Delta.DeltaKernelCreate.CreatedTable created = await Delta.DeltaKernelCreate.Version0Async(location, staged.Cloud, async, CancellationToken.None)
             .ConfigureAwait(false);
-        Kaminari.Seseragi.Lakehouse.Engine.IWritableFileSystem store = Delta.TableStorage.Open(location, staged.Cloud).Store;
+        Kaminari.Seseragi.Lakehouse.Engine.IWritableFileSystem store = Storage.TableStorage.Open(location, staged.Cloud).Store;
         UniformConversion.Result? uniform = await UniformConversion.ConvertVersion0Async(store, location, async, CancellationToken.None).ConfigureAwait(false);
         try
         {

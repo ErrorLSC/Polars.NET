@@ -9,7 +9,7 @@ using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Native;
 using Kaminari.Seseragi.Files.IO;
 
-namespace Polars.NET.Core.Delta;
+namespace Polars.NET.Core.Storage;
 
 /// <summary>The cloud settings a scan and a file system share.</summary>
 /// <param name="Provider">The cloud provider, or None for a local path.</param>
@@ -238,7 +238,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     /// </summary>
     private ObjectStoreFileSystem? Outside(ref string path)
     {
-        if (!ManagedStores.IsUrl(path)) return null;
+        if (!StoragePaths.IsUrl(path)) return null;
         if (path.StartsWith(_root + "/", StringComparison.Ordinal))
         {
             path = Uri.UnescapeDataString(path[(_root.Length + 1)..]);

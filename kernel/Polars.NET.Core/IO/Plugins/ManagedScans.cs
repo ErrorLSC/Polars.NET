@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Kaminari.Samidare.IR;
 using Polars.NET.Core.Wrappers;
 using static Polars.NET.Core.IO.ManagedFrames;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.IO.Plugins;
 
@@ -300,7 +301,7 @@ internal sealed class FingerprintBuilder
     public FingerprintBuilder Add(ulong? value) => value is { } v ? Add(1L).Add(v) : Add(-1L);
 
     /// <summary>A store's settings: its provider and options (an endpoint, a bucket's region …) say which data a URL names.</summary>
-    public FingerprintBuilder Add(Polars.NET.Core.Delta.CloudArgs? cloud) =>
+    public FingerprintBuilder Add(Polars.NET.Core.Storage.CloudArgs? cloud) =>
         cloud is null ? Add(-1L) : Add((long)cloud.Provider).Add(cloud.Keys).Add(cloud.Values);
 
     /// <summary>An encoding by its code page and name (null: UTF-8, as the readers default).</summary>

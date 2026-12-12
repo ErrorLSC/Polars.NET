@@ -14,6 +14,7 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -182,7 +183,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
         loaded.CheckReadable();
         // A local table's location may be a file: URI; the reader takes its path.
-        string location = DeltaKernelScan.Combine("", loaded.Metadata.Location);
+        string location = StoragePaths.Combine("", loaded.Metadata.Location);
         string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
         IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
 
@@ -199,12 +200,12 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
         cloud = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
 
-        IFileSystem fileSystem = Delta.ManagedStores.IsUrl(location) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
+        IFileSystem fileSystem = StoragePaths.IsUrl(location) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
         return await IcebergKernelScan.ScanAsync(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
             async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner,
             hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null).ConfigureAwait(false);
 
-        string Resolve(string path) => DeltaKernelScan.Combine(location, path);
+        string Resolve(string path) => StoragePaths.Combine(location, path);
     }
 
     // ------------------------------------------------------------------ writes
@@ -681,7 +682,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// </summary>
     private IcebergTableFiles Files(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud)
     {
-        string location = DeltaKernelScan.Combine("", loaded.Metadata.Location);
+        string location = StoragePaths.Combine("", loaded.Metadata.Location);
         string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
         IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
         ServerPlanning? planning = loaded.PlansOnServer ? new ServerPlanning(_client, ns, table, loaded, chosenFor) : null;

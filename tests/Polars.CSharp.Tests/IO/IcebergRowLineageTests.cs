@@ -6,6 +6,7 @@ using Polars.NET.Core.Delta;
 using Polars.NET.Core.Iceberg;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
+using Polars.NET.Core.Storage;
 
 namespace Polars.CSharp.Tests;
 

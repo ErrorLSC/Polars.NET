@@ -3,6 +3,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.NET.Core.Delta;
 using Pl = Polars.CSharp.Polars;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 

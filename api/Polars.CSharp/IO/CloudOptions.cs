@@ -1,3 +1,4 @@
+using Polars.NET.Core.Storage;
 namespace Polars.CSharp;
 
 /// <summary>
@@ -201,7 +202,7 @@ public sealed class CloudOptions
     }
 
     /// <summary>The settings as Core's managed IO takes them (null: none given).</summary>
-    internal static global::Polars.NET.Core.Delta.CloudArgs? ToCloudArgs(CloudOptions? options)
+    internal static global::Polars.NET.Core.Storage.CloudArgs? ToCloudArgs(CloudOptions? options)
     {
         if (options is null) return null;
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) = ParseCloudOptions(options);

@@ -11,6 +11,7 @@ using Polars.NET.Core.Iceberg;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
 using ArrowSchema = Apache.Arrow.Schema;
+using Polars.NET.Core.Storage;
 
 namespace Polars.CSharp.Tests;
 
@@ -681,7 +682,7 @@ public sealed class IcebergScanTests
     [InlineData("abfss://c@acct.dfs.core.windows.net/t/a.parquet", "abfss://c@acct.dfs.core.windows.net/t/a.parquet")]
     public void FilePathsResolveToLocalPathsOrStayUrls(string path, string resolved)
     {
-        Assert.Equal(resolved, DeltaKernelScan.Combine("/somewhere/else", path));
+        Assert.Equal(resolved, StoragePaths.Combine("/somewhere/else", path));
     }
 
     // ------------------------------------------------------------------

@@ -9,6 +9,7 @@ open Xunit
 open Polars.FSharp
 open Kaminari.Seseragi.Lakehouse.Delta
 open Kaminari.Seseragi.Lakehouse.Engine
+open Polars.NET.Core.Storage
 
 let private numRecords (stats: string) =
     Assert.False(isNull stats, "the data file has no statistics")
@@ -372,7 +373,7 @@ let ``Kernel scan reads files narrower than the table schema`` () =
 let ``Object store file system agrees with the local one`` (name: string) =
     let path = sampleTable name
     let local = LocalFileSystem path
-    use store = new Polars.NET.Core.Delta.ObjectStoreFileSystem(path)
+    use store = new Polars.NET.Core.Storage.ObjectStoreFileSystem(path)
     let fs = store :> IFileSystem
 
     for dir in [ "_delta_log"; "_delta_log/_sidecars"; ""; "no_such_directory" ] do

@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 
@@ -40,7 +41,7 @@ internal static class DeltaKernelClone
         if (version is not null && timestamp is not null) throw new ArgumentException("Give a version or a timestamp, not both.");
         string sourceRoot = Root(sourcePath), targetRoot = Root(targetPath);
         // A clone refers to the source's files: it reads them where they are, in its bucket or another of the provider.
-        if (ManagedStores.IsUrl(sourceRoot) != ManagedStores.IsUrl(targetRoot))
+        if (StoragePaths.IsUrl(sourceRoot) != StoragePaths.IsUrl(targetRoot))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be local, or both in buckets.");
         if (CloudArgs.Local.WithProviderFrom(sourceRoot).Provider is var from && CloudArgs.Local.WithProviderFrom(targetRoot).Provider is var to && from != to)
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the source lies with {from} and the target with {to}; "
@@ -119,16 +120,16 @@ internal static class DeltaKernelClone
 
     /// <summary>An escaped path of the source made absolute (one that is already, a clone's, stays).</summary>
     private static string Absolute(string escaped, string sourceRoot) =>
-        ManagedStores.IsUrl(escaped) || escaped.StartsWith("file:", StringComparison.Ordinal)
+        StoragePaths.IsUrl(escaped) || escaped.StartsWith("file:", StringComparison.Ordinal)
             ? escaped
-            : ManagedStores.IsUrl(sourceRoot)
+            : StoragePaths.IsUrl(sourceRoot)
                 ? $"{sourceRoot}/{escaped}"
                 // As Spark (Hadoop) writes a local path: file:/dir/file, which Spark needs to match a file's deletion vector.
                 : "file:" + new Uri(sourceRoot + "/").AbsolutePath + escaped;
 
     /// <summary>A table location normalized: a URL without its trailing slash, a local directory made absolute.</summary>
     private static string Root(string path) =>
-        ManagedStores.IsUrl(path) ? path.TrimEnd('/') : Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+        StoragePaths.IsUrl(path) ? path.TrimEnd('/') : Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
 }
 
 /// <summary>Converts a directory of Parquet files into a Delta table in place (see <see cref="ConvertToDelta"/>).</summary>

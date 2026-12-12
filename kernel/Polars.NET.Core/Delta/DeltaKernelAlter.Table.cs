@@ -3,6 +3,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 
@@ -50,7 +51,7 @@ internal static partial class DeltaKernelAlter
         {
             Snapshot table = await DeltaKernelWrite.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
-            string location = ManagedStores.IsUrl(tablePath) ? tablePath.TrimEnd('/') : Path.GetFullPath(tablePath).TrimEnd(Path.DirectorySeparatorChar);
+            string location = StoragePaths.IsUrl(tablePath) ? tablePath.TrimEnd('/') : Path.GetFullPath(tablePath).TrimEnd(Path.DirectorySeparatorChar);
             return await TableDetail.OfAsync(fileSystem, table, location, async, cancellationToken).ConfigureAwait(false);
         }
         finally

@@ -13,6 +13,7 @@ using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
 using Polars.NET.Core.Delta;
 using Kaminari.Seseragi.Files.IO;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 
