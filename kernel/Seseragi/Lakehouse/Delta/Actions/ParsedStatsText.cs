@@ -26,7 +26,6 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
 /// </param>
 internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDisposable
 {
-    private static readonly int EpochDay = new DateOnly(1970, 1, 1).DayNumber;
 
     /// <summary>The bytes a string value cannot be copied with (the log's encoder may escape them).</summary>
     private static readonly SearchValues<byte> Escaped =
@@ -108,7 +107,7 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
             if (column.Kind == Kind.Date)
             {
                 int days = ((Date32Array)column.Values).GetValue(child)!.Value;
-                if ((long)EpochDay + days is not (>= 0 and <= 3_652_058)) continue; // DateOnly's range: 0001-01-01 to 9999-12-31
+                if ((long)IsoTemporal.UnixEpochDayNumber + days is not (>= 0 and <= 3_652_058)) continue; // DateOnly's range: 0001-01-01 to 9999-12-31
                 length = IsoTemporal.FormatDate(days, text);
             }
             else if (column.Kind == Kind.Timestamp && (length = TimestampText((TimestampArray)column.Values, child, column.Instant, text)) == 0) continue;

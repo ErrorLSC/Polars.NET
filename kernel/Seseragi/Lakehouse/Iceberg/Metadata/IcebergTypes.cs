@@ -1,7 +1,11 @@
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 /// <summary>An Iceberg type (the table spec's "Schemas and Data Types").</summary>
-internal abstract record IcebergType;
+internal abstract record IcebergType
+{
+    /// <summary>The type as messages name it: <c>struct</c>, <c>list</c>, <c>map</c>, or a primitive whole (<c>decimal(9, 2)</c>).</summary>
+    public string TypeName => this switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => ToString() };
+}
 
 /// <summary>The primitive types of Iceberg.</summary>
 internal enum PrimitiveKind
@@ -43,12 +47,21 @@ internal sealed record IcebergStruct(IReadOnlyList<IcebergField> Fields) : Icebe
 /// <summary>A list: its element's id, whether elements are required, and their type.</summary>
 internal sealed record IcebergList(int ElementId, bool ElementRequired, IcebergType Element) : IcebergType
 {
+    /// <summary>The element as a field named <c>element</c> (as Java's <c>ListType.fields()</c> gives it).</summary>
+    public IcebergField ElementField => new(ElementId, "element", ElementRequired, Element);
+
     public override string ToString() => $"list<{Element}>";
 }
 
 /// <summary>A map: its key's id and type (keys are always required), its value's id, whether values are required, and their type.</summary>
 internal sealed record IcebergMap(int KeyId, IcebergType Key, int ValueId, bool ValueRequired, IcebergType Value) : IcebergType
 {
+    /// <summary>The key as a (required) field named <c>key</c> (as Java's <c>MapType.fields()</c> gives it).</summary>
+    public IcebergField KeyField => new(KeyId, "key", true, Key);
+
+    /// <summary>The value as a field named <c>value</c>.</summary>
+    public IcebergField ValueField => new(ValueId, "value", ValueRequired, Value);
+
     public override string ToString() => $"map<{Key}, {Value}>";
 }
 
@@ -98,10 +111,10 @@ internal sealed record IcebergSchema(int SchemaId, IcebergStruct Struct, IReadOn
                 }
                 return null;
             case IcebergList l:
-                return l.ElementId == id ? new IcebergField(l.ElementId, "element", l.ElementRequired, l.Element) : Find(l.Element, id);
+                return l.ElementId == id ? l.ElementField : Find(l.Element, id);
             case IcebergMap m:
-                if (m.KeyId == id) return new IcebergField(m.KeyId, "key", true, m.Key);
-                if (m.ValueId == id) return new IcebergField(m.ValueId, "value", m.ValueRequired, m.Value);
+                if (m.KeyId == id) return m.KeyField;
+                if (m.ValueId == id) return m.ValueField;
                 return Find(m.Key, id) ?? Find(m.Value, id);
             default:
                 return null;

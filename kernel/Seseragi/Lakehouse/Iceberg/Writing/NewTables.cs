@@ -86,7 +86,7 @@ internal static class NewTables
                     or TransformKind.Day or TransformKind.Hour) is { } other)
                 throw new IcebergException($"The column '{field.Column}' is partitioned by {other.Transform.Text} already; a second time transform "
                                            + $"({transform.Text}) of it is redundant.");
-            result[i] = new PartitionField([source.Id], 1000 + i, field.Name, transform);
+            result[i] = new PartitionField([source.Id], PartitionSpec.FirstFieldId + i, field.Name, transform);
         }
         return new PartitionSpec(0, result);
 

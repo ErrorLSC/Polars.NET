@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -37,7 +38,6 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 internal sealed class DataFileSkipping
 {
     private const long MicrosPerDay = 86_400_000_000L, NanosPerDay = 86_400_000_000_000L;
-    private static readonly int EpochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
 
     private readonly PruneNode _root;
     private readonly Leaf[] _leaves;
@@ -415,7 +415,7 @@ internal sealed class DataFileSkipping
         }
         return days is var (t0, t1) ? (LittleEndianBytes.Int64(checked(t0 * unitsPerDay)), LittleEndianBytes.Int64(checked(t1 * unitsPerDay - 1))) : null;
 
-        static long Day(DateOnly d) => d.DayNumber - EpochDay;
+        static long Day(DateOnly d) => d.DayNumber - IsoTemporal.UnixEpochDayNumber;
     }
 
     /// <summary>A partition value of an identity field as the plain statistics of its source column; null when its type is not the source's.</summary>

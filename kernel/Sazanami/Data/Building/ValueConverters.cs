@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Data.Building;
 
@@ -47,9 +48,8 @@ internal readonly struct TimeOnlyToNanos : IArrowValueConverter<TimeOnly, long>
 
 internal readonly struct DateOnlyToDays : IArrowValueConverter<DateOnly, int>
 {
-    private static readonly int Epoch = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
 
-    public static int Convert(DateOnly value) => value.DayNumber - Epoch;
+    public static int Convert(DateOnly value) => value.DayNumber - IsoTemporal.UnixEpochDayNumber;
 }
 
 /// <summary>A decimal as decimal(38, 18): its value times 10^18, refused when that is not a whole number below 10^38.</summary>

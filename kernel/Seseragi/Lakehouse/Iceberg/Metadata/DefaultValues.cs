@@ -33,7 +33,7 @@ internal static class DefaultValues
     {
         ArgumentNullException.ThrowIfNull(value);
         if (type is not IcebergPrimitive p || p.Kind is PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography or PrimitiveKind.Unknown)
-            throw new ArgumentException($"The column '{column}' is of type {Describe(type)}, which takes no default value (only primitive columns do; "
+            throw new ArgumentException($"The column '{column}' is of type {type.TypeName}, which takes no default value (only primitive columns do; "
                                         + "variants, geospatial values and the unknown type none).");
         return p.Kind switch
         {
@@ -77,7 +77,6 @@ internal static class DefaultValues
 
     private static string Quoted(string text) => "\"" + JsonEncodedText.Encode(text, JavaScriptEncoder.UnsafeRelaxedJsonEscaping) + "\"";
 
-    private static string Describe(IcebergType type) => type switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => type.ToString() };
 
     private static ArgumentException Wrong(object value, IcebergPrimitive type, string column, string takes) =>
         new($"The default value {Show(value)} ({value.GetType().Name}) is not one of the column '{column}' of type {type}: give {takes}.");

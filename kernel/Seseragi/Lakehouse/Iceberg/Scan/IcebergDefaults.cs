@@ -5,6 +5,7 @@ using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -86,7 +87,7 @@ internal static class IcebergDefaults
     /// <summary>A partition value of a source column's type, as a dataset default takes it (exact: see <see cref="ColumnDefault"/>).</summary>
     private static object Partition(object value, IcebergType source) => (value, source) switch
     {
-        (int days, IcebergPrimitive { Kind: PrimitiveKind.Date }) => DateOnly.FromDayNumber(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + days),
+        (int days, IcebergPrimitive { Kind: PrimitiveKind.Date }) => DateOnly.FromDayNumber(IsoTemporal.UnixEpochDayNumber + days),
         (long micros, IcebergPrimitive { Kind: PrimitiveKind.Time }) => TimeSpan.FromTicks(micros * 10),
         (long micros, IcebergPrimitive { Kind: PrimitiveKind.Timestamp }) => DateTime.UnixEpoch.AddTicks(micros * 10),
         (long micros, IcebergPrimitive { Kind: PrimitiveKind.TimestampTz }) => new DateTimeOffset(DateTime.UnixEpoch.AddTicks(micros * 10), TimeSpan.Zero),

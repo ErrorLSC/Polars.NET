@@ -103,14 +103,12 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
     /// <summary>The key values of a delete file's rows, added to <paramref name="keys"/>.</summary>
     private void Collect(ContentFile file, string[][] keyPaths, KeyGroups keys)
     {
-        bool avro = TableScan.IsAvro(file), orc = TableScan.IsOrc(file);
-        if (!avro && !orc && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The equality delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet, Avro and ORC delete files.");
+        TableFileFormat format = TableScan.FormatOf(file);
         string[] roots = [.. keyPaths.Select(p => p[0]).Distinct()];
         try
         {
             using var ids = new NativeArray<int>(0);
-            foreach (RecordBatch batch in avro ? AvroRows() : orc ? OrcRows() : ParquetRows())
+            foreach (RecordBatch batch in format switch { TableFileFormat.Avro => AvroRows(), TableFileFormat.Orc => OrcRows(), _ => ParquetRows() })
             {
                 using (batch)
                 {

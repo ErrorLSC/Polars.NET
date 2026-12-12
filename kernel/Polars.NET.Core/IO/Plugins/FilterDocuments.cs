@@ -4,6 +4,7 @@ using System.Text.Json;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Collections;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.Core.IO.Plugins;
 
@@ -159,7 +160,7 @@ internal static class FilterDocuments
             "u64" => LiteralValue.NewUInt64(ulong.Parse(text, CultureInfo.InvariantCulture)),
             "f32" => LiteralValue.NewFloat32((float)Float(text)),
             "f64" => LiteralValue.NewFloat64(Float(text)),
-            "date" => LiteralValue.NewDate(DateOnly.FromDayNumber(checked(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + value.GetInt32()))),
+            "date" => LiteralValue.NewDate(DateOnly.FromDayNumber(checked(IsoTemporal.UnixEpochDayNumber + value.GetInt32()))),
             "time" => Ticks(text, 1) is { } ticks ? LiteralValue.NewTimeOnly(new TimeOnly(ticks)) : null,
             _ when Temporal(dtype) is (var kind, var unit, var zone) => (kind, Ticks(text, unit)) switch
             {

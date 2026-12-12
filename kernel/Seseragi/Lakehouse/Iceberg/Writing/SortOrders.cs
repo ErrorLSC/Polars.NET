@@ -34,7 +34,7 @@ internal static class SortOrders
             if (transform.Kind is TransformKind.Unknown or TransformKind.Void)
                 throw new IcebergException($"{table}'{field.Transform}' is not a sort transform: use identity, bucket[N], truncate[W], year, month, day or hour.");
             if (source.Type is not IcebergPrimitive primitive)
-                throw new IcebergException($"{table}the column '{field.Column}' is a {Kind(source.Type)}: a table is sorted by primitive columns "
+                throw new IcebergException($"{table}the column '{field.Column}' is a {source.Type.TypeName}: a table is sorted by primitive columns "
                                            + "(a struct's field as 'struct.field').");
             if (!NewTables.Applies(transform.Kind, primitive.Kind))
                 throw new IcebergException($"{table}the transform {transform.Text} does not apply to the column '{field.Column}' of type {primitive}.");
@@ -42,7 +42,6 @@ internal static class SortOrders
         }
         return result;
 
-        static string Kind(IcebergType type) => type switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => type.ToString() };
     }
 
     /// <summary>The table's default sort order (unsorted when it lists none of that id).</summary>

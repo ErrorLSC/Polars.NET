@@ -902,11 +902,11 @@ public static class DeltaKernelScan
         {
             long units = parsed.Integer;
             bool date = parsed.Kind == PartitionKind.Date;
-            (long min, long max) = date ? (-EpochDay, 3_652_058L - EpochDay) : (MinMicros, MaxMicros); // DateOnly's, DateTime's range
+            (long min, long max) = date ? (-IsoTemporal.UnixEpochDayNumber, 3_652_058L - IsoTemporal.UnixEpochDayNumber) : (MinMicros, MaxMicros); // DateOnly's, DateTime's range
             if (units < min || units > max)
                 throw new DeltaException(
                     $"The partition value '{value}' of column '{field.Name}' lies outside the years 1 to 9999, the years a table with variant columns is read in.");
-            return date ? DateOnly.FromDayNumber(EpochDay + (int)units) : DateTime.UnixEpoch.AddTicks(units * TimeSpan.TicksPerMicrosecond);
+            return date ? DateOnly.FromDayNumber(IsoTemporal.UnixEpochDayNumber + (int)units) : DateTime.UnixEpoch.AddTicks(units * TimeSpan.TicksPerMicrosecond);
         }
     }
 
@@ -1019,7 +1019,6 @@ public static class DeltaKernelScan
         };
     }
 
-    private static readonly int EpochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
     private static readonly long MinMicros = (DateTime.MinValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
     private static readonly long MaxMicros = (DateTime.MaxValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
 

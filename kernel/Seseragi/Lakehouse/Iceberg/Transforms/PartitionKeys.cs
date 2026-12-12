@@ -73,7 +73,7 @@ internal sealed class PartitionKeys
             int[] path = PathOf(schema.Struct, f.SourceIds[0])
                          ?? throw new IcebergException($"The source of partition field '{f.Name}' is not a column of the table (nor a field of one of its structs).");
             var source = schema.FindField(f.SourceIds[0])!.Type as IcebergPrimitive
-                         ?? throw new IcebergException($"The source of partition field '{f.Name}' ({f.Transform.Text}) is a {Kind(schema.FindField(f.SourceIds[0])!.Type)}: "
+                         ?? throw new IcebergException($"The source of partition field '{f.Name}' ({f.Transform.Text}) is a {schema.FindField(f.SourceIds[0])!.Type.TypeName}: "
                                                        + "a partition source is a primitive column.");
             IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, schema);
             Held held = f.Transform.Kind == TransformKind.Void ? Held.Null : result.Kind switch
@@ -458,5 +458,4 @@ internal sealed class PartitionKeys
         return text.ToString();
     }
 
-    private static string Kind(IcebergType type) => type switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => type.ToString() };
 }

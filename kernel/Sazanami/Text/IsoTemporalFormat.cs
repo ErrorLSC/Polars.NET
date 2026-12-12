@@ -12,6 +12,9 @@ namespace Kaminari.Sazanami.Text;
 /// </summary>
 internal static partial class IsoTemporal
 {
+    /// <summary>The <see cref="DateOnly.DayNumber"/> of 1970-01-01, the day dates count from (Arrow's date32, Iceberg's, Delta's, Parquet's).</summary>
+    public const int UnixEpochDayNumber = 719_162;
+
     /// <summary>The longest text of a date (a sign and 18 digits of year).</summary>
     public const int MaxDateBytes = 26;
 

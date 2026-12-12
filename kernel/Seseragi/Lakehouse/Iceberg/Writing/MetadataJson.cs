@@ -74,7 +74,7 @@ internal static class MetadataJson
         WriteSpec(w, table.Spec);
         w.WriteEndArray();
         // Unpartitioned, the last partition id is 999: the first field of a later spec is 1000.
-        w.WriteNumber("last-partition-id", table.Spec.Fields.Count == 0 ? 999 : table.Spec.Fields.Max(static f => f.FieldId));
+        w.WriteNumber("last-partition-id", table.Spec.Fields.Count == 0 ? PartitionSpec.NoFieldId : table.Spec.Fields.Max(static f => f.FieldId));
         w.WriteNumber("default-sort-order-id", table.SortOrder.OrderId);
         w.WriteStartArray("sort-orders");
         WriteSortOrder(w, table.SortOrder);
@@ -243,7 +243,7 @@ internal static class MetadataJson
                     w.WriteEndArray();
                     return true;
                 case "last-partition-id" when addedSpecs.Any(static a => a.Fields.Count > 0):
-                    w.WriteNumber(name, Math.Max(JsonFields.Int32(source, value, name) ?? 999, addedSpecs.SelectMany(static a => a.Fields).Max(static f => f.FieldId)));
+                    w.WriteNumber(name, Math.Max(JsonFields.Int32(source, value, name) ?? PartitionSpec.NoFieldId, addedSpecs.SelectMany(static a => a.Fields).Max(static f => f.FieldId)));
                     return true;
                 case "default-spec-id" when defaultSpec is not null:
                     w.WriteNumber(name, defaultSpec.Value);

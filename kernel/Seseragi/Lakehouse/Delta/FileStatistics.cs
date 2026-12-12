@@ -985,7 +985,7 @@ public static class FileStatistics
     /// <summary>The day of a date bound (days since the epoch); null when .NET holds no such date.</summary>
     private static DateOnly? DayOf(in Bound bound)
     {
-        Int128 day = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + bound.Integer;
+        Int128 day = IsoTemporal.UnixEpochDayNumber + bound.Integer;
         return day >= DateOnly.MinValue.DayNumber && day <= DateOnly.MaxValue.DayNumber ? DateOnly.FromDayNumber((int)day) : null;
     }
 

@@ -97,14 +97,6 @@ internal sealed class DeletedRows(string dataFile) : IDisposable
     public void Dispose() => _positions.Dispose();
 }
 
-/// <summary>The format of a table's data or delete files this writer writes.</summary>
-internal enum TableFileFormat
-{
-    Parquet,
-    Avro,
-    Orc,
-}
-
 /// <summary>
 /// The format a table's position delete files are written in: Parquet, Avro or ORC, compressed as the table's
 /// properties say, Parquet's row group size and ORC's options (stripe size, codec).
@@ -294,17 +286,10 @@ internal static class PositionDeleteFiles
         }
         if (orc.Statistics[2] is { IntMin: long first, IntMax: long last })
         {
-            lower.Add((PosId, LittleEndian(first)));
-            upper.Add((PosId, LittleEndian(last)));
+            lower.Add((PosId, LittleEndianBytes.Int64(first)));
+            upper.Add((PosId, LittleEndianBytes.Int64(last)));
         }
         return file with { LowerBounds = [.. lower], UpperBounds = [.. upper] };
-
-        static byte[] LittleEndian(long value)
-        {
-            var b = new byte[8];
-            BinaryPrimitives.WriteInt64LittleEndian(b, value);
-            return b;
-        }
     }
 
     /// <summary>Whether a position delete file deletes rows of <paramref name="dataFile"/> only, as its entry's bounds tell (or its referenced data file).</summary>

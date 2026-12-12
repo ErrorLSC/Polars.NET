@@ -79,13 +79,11 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
     /// <exception cref="IcebergException">The file is not Parquet, Avro or ORC, or cannot be read.</exception>
     internal static Dictionary<string, List<long>> Read(IRandomAccess source, ContentFile file)
     {
-        bool avro = TableScan.IsAvro(file), orc = TableScan.IsOrc(file);
-        if (!avro && !orc && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet, Avro and ORC delete files.");
+        TableFileFormat format = TableScan.FormatOf(file);
         Dictionary<string, List<long>> byFile = new(StringComparer.Ordinal);
         try
         {
-            foreach (RecordBatch batch in avro ? AvroRows(source) : orc ? OrcRows(source) : ParquetRows(source))
+            foreach (RecordBatch batch in format switch { TableFileFormat.Avro => AvroRows(source), TableFileFormat.Orc => OrcRows(source), _ => ParquetRows(source) })
             {
                 using (batch)
                 {

@@ -1096,7 +1096,7 @@ internal sealed class DatasetShape
             UInt64Type => LiteralValue.NewUInt64(BinaryPrimitives.ReadUInt64LittleEndian(Bytes())),
             FloatType => LiteralValue.NewFloat32(BinaryPrimitives.ReadSingleLittleEndian(Bytes())),
             DoubleType => LiteralValue.NewFloat64(BinaryPrimitives.ReadDoubleLittleEndian(Bytes())),
-            Date32Type => LiteralValue.NewDate(DateOnly.FromDayNumber(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + BinaryPrimitives.ReadInt32LittleEndian(Bytes()))),
+            Date32Type => LiteralValue.NewDate(DateOnly.FromDayNumber(IsoTemporal.UnixEpochDayNumber + BinaryPrimitives.ReadInt32LittleEndian(Bytes()))),
             StringType or LargeStringType or StringViewType => LiteralValue.NewString(System.Text.Encoding.UTF8.GetString(Bytes())),
             _ => null,
         };

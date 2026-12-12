@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Marshalling;
 
@@ -13,7 +14,7 @@ public static partial class ArrayHelper
         var values = GC.AllocateUninitializedArray<int>(len);
 
         // 1970-01-01 DayNumber
-        int epochShift = 719162;
+        int epochShift = IsoTemporal.UnixEpochDayNumber;
 
         // Get ref to the first element
         ref DateOnly srcRef = ref MemoryMarshal.GetReference(data);
@@ -77,7 +78,7 @@ public static partial class ArrayHelper
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
         // Constant Value：1970 Epoch
-        int epochShift = 719162;
+        int epochShift = IsoTemporal.UnixEpochDayNumber;
 
         ref DateOnly? srcRef = ref MemoryMarshal.GetReference(data);
 

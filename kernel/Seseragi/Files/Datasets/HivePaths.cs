@@ -193,7 +193,7 @@ internal static class HivePaths
 
     private static string Date(int days)
     {
-        long epochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + (long)days;
+        long epochDay = IsoTemporal.UnixEpochDayNumber + (long)days;
         if (epochDay is < 0 or > 3_652_058) throw new NotSupportedException($"The date {days} days from 1970-01-01 lies outside the years 1 to 9999.");
         return DateOnly.FromDayNumber((int)epochDay).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
     }

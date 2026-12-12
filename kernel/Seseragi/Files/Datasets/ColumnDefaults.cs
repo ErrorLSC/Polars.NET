@@ -279,8 +279,8 @@ internal static class ColumnDefaults
 
     private static long? Date(object value) => value switch
     {
-        DateOnly day => day.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber,
-        DateTime time when time.TimeOfDay == TimeSpan.Zero => DateOnly.FromDateTime(time).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber,
+        DateOnly day => day.DayNumber - IsoTemporal.UnixEpochDayNumber,
+        DateTime time when time.TimeOfDay == TimeSpan.Zero => DateOnly.FromDateTime(time).DayNumber - IsoTemporal.UnixEpochDayNumber,
         string text when IsoTemporal.TryParseDate(Encoding.UTF8.GetBytes(text), out int days) => days,
         _ => null,
     };

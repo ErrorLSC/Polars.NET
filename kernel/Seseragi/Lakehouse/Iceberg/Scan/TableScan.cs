@@ -392,26 +392,26 @@ internal sealed class TableScan
         };
     }
 
-    /// <summary>Whether a data or delete file is Avro.</summary>
-    public static bool IsAvro(ContentFile file) => file.FileFormat.Equals("AVRO", StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>Whether a data or delete file is ORC.</summary>
-    public static bool IsOrc(ContentFile file) => file.FileFormat.Equals("ORC", StringComparison.OrdinalIgnoreCase);
+    /// <summary>The format of a data or delete file: Parquet, Avro or ORC (the formats this kernel reads), whatever its case.</summary>
+    /// <exception cref="IcebergException">The file is of another format.</exception>
+    public static TableFileFormat FormatOf(ContentFile file) => file.FileFormat.ToUpperInvariant() switch
+    {
+        "PARQUET" => TableFileFormat.Parquet,
+        "AVRO" => TableFileFormat.Avro,
+        "ORC" => TableFileFormat.Orc,
+        _ => throw new IcebergException(file.Content switch
+        {
+            FileContent.Data => $"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet, Avro or ORC.",
+            FileContent.PositionDeletes => $"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet, Avro and ORC delete files.",
+            _ => $"The equality delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet, Avro and ORC delete files.",
+        }),
+    };
 
     private string CheckPathColumn(string pathColumn)
     {
         if (Schema.Fields.Any(f => f.Name == pathColumn))
             throw new IcebergException($"The table has a column named '{pathColumn}': name the path column otherwise.");
         return pathColumn;
-    }
-
-    /// <summary>Checks that a data file is one this kernel reads (Parquet, Avro or ORC).</summary>
-    /// <exception cref="IcebergException">The data file is none of them.</exception>
-    public static void CheckDataFormat(ContentFile file)
-    {
-        if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase) && !IsAvro(file) && !IsOrc(file))
-            throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet, "
-                                       + "Avro or ORC.");
     }
 
     /// <summary>
@@ -486,15 +486,18 @@ internal sealed class ScanFiles : IDisposable
     private DatasetFile Make(ScanTask task)
     {
         ContentFile file = task.File;
-        TableScan.CheckDataFormat(file);
+        TableFileFormat format = TableScan.FormatOf(file);
         List<ColumnDefault> identity = IcebergDefaults.Identity(file, _scan.Metadata.Spec(file.SpecId), _scan.Schema);
         Dictionary<string, object?>? path = TableScan.FileValues(file, _pathColumn, _rowLineage);
         Sazanami.Rows.RowRanges? kept = _positions.Kept(task);
         IReadOnlyList<ColumnDefault>? defaults = identity.Count > 0 ? identity : null;
         string at = _resolve(file.FilePath);
-        return TableScan.IsAvro(file) ? new AvroDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) }
-            : TableScan.IsOrc(file) ? new OrcDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) }
-            : new ParquetDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) };
+        return format switch
+        {
+            TableFileFormat.Avro => new AvroDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) },
+            TableFileFormat.Orc => new OrcDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) },
+            _ => new ParquetDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) },
+        };
     }
 
     public void Dispose()

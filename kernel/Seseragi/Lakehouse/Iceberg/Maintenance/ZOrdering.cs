@@ -57,7 +57,7 @@ internal static class ZOrdering
             if (field.Type is not IcebergPrimitive { Kind: PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.Float or PrimitiveKind.Double
                     or PrimitiveKind.Boolean or PrimitiveKind.String or PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid
                     or PrimitiveKind.Date or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz } primitive)
-                throw new IcebergException($"{table}the column '{name}' is of type {Shown(field.Type)}, which rows are not Z-ordered by: Z-order by "
+                throw new IcebergException($"{table}the column '{name}' is of type {field.Type.TypeName}, which rows are not Z-ordered by: Z-order by "
                                            + "columns of types int, long, float, double, boolean, string, binary, fixed, uuid, date, timestamp or timestamptz.");
             if (!identity.Contains(field.Id)) columns.Add(new ZOrderColumn(field.Name, primitive));
         }
@@ -71,7 +71,6 @@ internal static class ZOrdering
             : $"{table}the table has no column '{name}' to Z-order by (names are matched exactly): its columns are "
               + $"{string.Join(", ", schema.Fields.Select(static f => $"'{f.Name}'"))}.";
 
-        static string Shown(IcebergType type) => type switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => type.ToString() };
     }
 
     /// <summary>

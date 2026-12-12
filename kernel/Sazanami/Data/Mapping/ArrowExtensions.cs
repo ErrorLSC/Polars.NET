@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Data.Mapping;
 /// <summary>
@@ -343,7 +344,6 @@ public static partial class ArrowExtensions
             _ => null
         };
     }
-    private static readonly int UnixEpochDayNumber = new DateOnly(1970, 1, 1).DayNumber;
 
     public static DateOnly? GetDateOnly(this IArrowArray array, int index)
     {
@@ -352,7 +352,7 @@ public static partial class ArrowExtensions
         if (array is Date32Array d32)
         {
             int daysSinceEpoch = d32.GetValue(index)!.Value;
-            return DateOnly.FromDayNumber(UnixEpochDayNumber + daysSinceEpoch);
+            return DateOnly.FromDayNumber(IsoTemporal.UnixEpochDayNumber + daysSinceEpoch);
         }
 
         if (array is Date64Array d64)

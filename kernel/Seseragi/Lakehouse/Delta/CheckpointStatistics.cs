@@ -146,7 +146,6 @@ internal sealed partial class CheckpointStatistics
         return new ParquetStruct(name, Repetition.Optional, children);
     }
 
-    private static readonly int EpochDay = new DateOnly(1970, 1, 1).DayNumber;
 
     private static bool IsOn(MetadataAction metadata, string key) =>
         !metadata.Configuration.TryGetValue(key, out string? value) || !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);

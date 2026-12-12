@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Data.Mapping;
 
@@ -165,7 +166,6 @@ internal sealed unsafe class Date32ToDateOnlyAccessor : TypedColumnAccessor<Date
     ITypedAccessor<DateOnly?>, ITypedAccessor<DateTime?>, ITypedAccessor<DateTimeOffset?>
 {
     private int* _ptr;
-    private const int UnixEpochDayNumber = 719162;
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     private readonly Type _targetType;
 
@@ -183,7 +183,7 @@ internal sealed unsafe class Date32ToDateOnlyAccessor : TypedColumnAccessor<Date
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override DateOnly GetTypedValue(int index)
-        => DateOnly.FromDayNumber(_ptr[index] + UnixEpochDayNumber);
+        => DateOnly.FromDayNumber(_ptr[index] + IsoTemporal.UnixEpochDayNumber);
 
     public override object GetValue(int index)
     {

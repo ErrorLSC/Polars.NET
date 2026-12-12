@@ -46,7 +46,7 @@ internal static partial class TableEditor
         private IcebergStruct _schema = m.CurrentSchema.Struct;
         private int _lastColumnId = m.LastColumnId;
         private List<PartitionField> _spec = [.. m.Spec(m.DefaultSpecId).Fields];
-        private int _lastPartitionId = Math.Max(m.LastPartitionId, m.Specs.SelectMany(static s => s.Fields).Select(static f => f.FieldId).DefaultIfEmpty(999).Max());
+        private int _lastPartitionId = Math.Max(m.LastPartitionId, m.Specs.SelectMany(static s => s.Fields).Select(static f => f.FieldId).DefaultIfEmpty(PartitionSpec.NoFieldId).Max());
         private readonly Dictionary<string, string?> _properties = new(StringComparer.Ordinal);
         // The sort order's fields as the edits left them; null while no edit set one.
         private SortField[]? _sort;
@@ -183,7 +183,7 @@ internal static partial class TableEditor
             if (steps[^1].Kind == StepKind.Key) throw Error($"'{path}' is a map's key: a key's type does not change.");
             NotInKey(steps, path);
             IcebergField field = FieldAt(steps);
-            if (field.Type is not IcebergPrimitive from) throw Error($"The column '{path}' is a {Kind(field.Type)}: only a primitive column's type is widened.");
+            if (field.Type is not IcebergPrimitive from) throw Error($"The column '{path}' is a {field.Type.TypeName}: only a primitive column's type is widened.");
             if (from == type) return;
             if (!WriteEvolution.Widens(from, type))
                 throw Error($"The column '{path}' cannot change from {from} to {type}: Iceberg widens int to long, float to double, and a "
@@ -487,9 +487,9 @@ internal static partial class TableEditor
                 field = (step.Kind, type) switch
                 {
                     (StepKind.Field, IcebergStruct s) => s.Fields[step.Index],
-                    (StepKind.Element, IcebergList l) => new IcebergField(l.ElementId, "element", l.ElementRequired, l.Element),
-                    (StepKind.Key, IcebergMap map) => new IcebergField(map.KeyId, "key", true, map.Key),
-                    (StepKind.Value, IcebergMap map) => new IcebergField(map.ValueId, "value", map.ValueRequired, map.Value),
+                    (StepKind.Element, IcebergList l) => l.ElementField,
+                    (StepKind.Key, IcebergMap map) => map.KeyField,
+                    (StepKind.Value, IcebergMap map) => map.ValueField,
                     _ => throw new InvalidOperationException("A step does not fit its type."),
                 };
                 type = field.Type;
@@ -587,7 +587,6 @@ internal static partial class TableEditor
 
         private static string Sibling(string path, string name) => path.LastIndexOf('.') is var dot and >= 0 ? $"{path[..(dot + 1)]}{name}" : name;
 
-        private static string Kind(IcebergType type) => type switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => type.ToString() };
 
         private IcebergException Error(string message) => new($"The table {table} was not changed: {message}");
     }

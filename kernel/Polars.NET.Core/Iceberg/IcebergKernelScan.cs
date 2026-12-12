@@ -123,8 +123,8 @@ public static class IcebergKernelScan
             // columns as the dataset types them, whatever file they come from).
             if (first is not null)
             {
-                TableScan.CheckDataFormat(first);
-                if (TableScan.IsAvro(first))
+                TableFileFormat format = TableScan.FormatOf(first);
+                if (format == TableFileFormat.Avro)
                 {
                     var avro = AvroDataset.Open([new AvroDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, TableScan.FileValues(first, includePathColumn, lineage))],
                         scan.AvroDatasetOptions(storage.Store, includePathColumn, rowIndex, lineage));
@@ -132,7 +132,7 @@ public static class IcebergKernelScan
                     using AvroDatasetReader reader = avro.OpenReader();
                     streamSchema = reader.Schema;
                 }
-                else if (TableScan.IsOrc(first))
+                else if (format == TableFileFormat.Orc)
                 {
                     var orc = OrcDataset.Open([new OrcDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, TableScan.FileValues(first, includePathColumn, lineage))],
                         scan.OrcDatasetOptions(storage.Store, includePathColumn, rowIndex, lineage));

@@ -19,6 +19,12 @@ internal sealed record PartitionField(IReadOnlyList<int> SourceIds, int FieldId,
 /// <summary>A partition spec: its id and fields.</summary>
 internal sealed record PartitionSpec(int SpecId, IReadOnlyList<PartitionField> Fields)
 {
+    /// <summary>The id of a table's first partition field: partition field ids count from 1000.</summary>
+    public const int FirstFieldId = 1000;
+
+    /// <summary>A table's last partition field id while it has none (999: its first field takes <see cref="FirstFieldId"/>).</summary>
+    public const int NoFieldId = FirstFieldId - 1;
+
     /// <summary>Whether the spec partitions nothing: no fields, or only void ones (as Iceberg's Java reference counts it).</summary>
     public bool IsUnpartitioned => Fields.All(f => f.Transform.Kind == TransformKind.Void);
 }

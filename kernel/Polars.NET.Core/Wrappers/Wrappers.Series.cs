@@ -9,6 +9,7 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Marshalling;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -1155,7 +1156,7 @@ public readonly partial struct PolarsWrapper
 
         ErrorHelper.CheckStatus(status);
 
-        return DateOnly.FromDayNumber(days + 719162);
+        return DateOnly.FromDayNumber(days + IsoTemporal.UnixEpochDayNumber);
     }
 
     // Time: Nanoseconds since midnight

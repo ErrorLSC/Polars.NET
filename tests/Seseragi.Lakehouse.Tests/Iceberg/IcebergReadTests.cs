@@ -108,9 +108,9 @@ public sealed class IcebergReadTests
         TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage("orcdata_v2")).Metadata;
         TableScan scan = TableScan.Plan(IcebergCorpus.Storage("orcdata_v2"), m);
         ContentFile file = scan.Tasks[0].File;
-        TableScan.CheckDataFormat(file); // ORC: read
+        Assert.Equal(TableFileFormat.Orc, TableScan.FormatOf(file with { FileFormat = "orc" })); // any case
         ContentFile lance = file with { FileFormat = "LANCE" };
-        var error = Assert.Throws<IcebergException>(() => { TableScan.CheckDataFormat(lance); });
+        var error = Assert.Throws<IcebergException>(() => TableScan.FormatOf(lance));
         Assert.Contains("is LANCE: this kernel reads Iceberg tables whose data files are Parquet, Avro or ORC", error.Message);
     }
 
@@ -149,14 +149,14 @@ public sealed class IcebergReadTests
             string path = IcebergCorpus.Map(first.FilePath);
             return [.. filters.Select(filter =>
             {
-                if (TableScan.IsAvro(first))
+                if (TableScan.FormatOf(first) == TableFileFormat.Avro)
                 {
                     using var dataset = Kaminari.Seseragi.Files.Avro.AvroDataset.Open([new Kaminari.Seseragi.Files.Avro.AvroDatasetFile(path, first.FileSizeInBytes, values)],
                         scan.AvroDatasetOptions(store, "__file"));
                     using var reader = dataset.OpenReader(new Kaminari.Seseragi.Files.Avro.AvroReadOptions { Filter = filter, FilterRows = true });
                     return reader.FiltersExactly;
                 }
-                if (TableScan.IsOrc(first))
+                if (TableScan.FormatOf(first) == TableFileFormat.Orc)
                 {
                     using var dataset = Kaminari.Seseragi.Files.Orc.OrcDataset.Open([new Kaminari.Seseragi.Files.Orc.OrcDatasetFile(path, first.FileSizeInBytes, values)],
                         scan.OrcDatasetOptions(store, "__file"));
@@ -183,7 +183,7 @@ public sealed class IcebergReadTests
         TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
         Kaminari.Seseragi.Files.Orc.OrcDatasetFile[] files = [.. scan.Tasks.Select(t => new Kaminari.Seseragi.Files.Orc.OrcDatasetFile(
             IcebergCorpus.Map(t.File.FilePath), t.File.FileSizeInBytes, TableScan.FileValues(t.File, null, rowLineage: false)))];
-        Assert.All(scan.Tasks, t => Assert.True(TableScan.IsOrc(t.File)));
+        Assert.All(scan.Tasks, t => Assert.Equal(TableFileFormat.Orc, TableScan.FormatOf(t.File)));
         static ScalarExpr B(BinaryOp op, ScalarExpr a, ScalarExpr b) => ScalarExpr.NewBinary(op, a, b);
 
         (int[] Ids, int Stripes) all = Read(null);

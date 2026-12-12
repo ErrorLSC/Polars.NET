@@ -76,7 +76,7 @@ internal static class MetadataParser
             CurrentSchemaId = currentSchema,
             Specs = specs,
             DefaultSpecId = defaultSpec,
-            LastPartitionId = JsonFields.Int32(s, f[12], "last-partition-id") ?? specs.SelectMany(p => p.Fields).Select(p => p.FieldId).DefaultIfEmpty(999).Max(),
+            LastPartitionId = JsonFields.Int32(s, f[12], "last-partition-id") ?? specs.SelectMany(p => p.Fields).Select(p => p.FieldId).DefaultIfEmpty(PartitionSpec.NoFieldId).Max(),
             Properties = f[13].HasValue ? StringMap(s, f[13], "properties") : new Dictionary<string, string>(),
             CurrentSnapshotId = current,
             Snapshots = snapshots,
@@ -245,7 +245,7 @@ internal static class MetadataParser
             string name = JsonFields.String(s, f[3], "a partition field's name") ?? throw new FormatException($"A field of {where} has no name.");
             string at = $"partition field '{name}' of {where}";
             fields[i] = new PartitionField(SourceIds(s, f[0], f[1], at),
-                JsonFields.Int32(s, f[2], $"the field-id of {at}") ?? 1000 + i, // v1: numbered from 1000
+                JsonFields.Int32(s, f[2], $"the field-id of {at}") ?? PartitionSpec.FirstFieldId + i, // v1: numbered from 1000
                 name, ParseTransform(JsonFields.String(s, f[4], $"the transform of {at}") ?? throw new FormatException($"The {at} has no transform.")));
         }
         return fields;

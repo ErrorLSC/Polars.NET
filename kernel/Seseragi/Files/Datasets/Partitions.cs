@@ -299,7 +299,7 @@ internal sealed class Partitions
                 else if (value is DateOnly day) date = day;
                 else if (value is DateTime time && time.TimeOfDay == TimeSpan.Zero) date = DateOnly.FromDateTime(time);
                 else return false;
-                int days = date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+                int days = date.DayNumber - IsoTemporal.UnixEpochDayNumber;
                 if (type is Date32Type) BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(i * 4), days);
                 else BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(i * 8), days * 86_400_000L);
                 return true;

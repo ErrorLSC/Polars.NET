@@ -5,6 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -31,7 +32,6 @@ internal static class UniformConversion
     private const string CopiedPrefix = "delta.universalformat.config.iceberg.";
 
     /// <summary>Iceberg's default <c>history.expire.max-snapshot-age-ms</c> (5 days).</summary>
-    private const long DefaultMaxSnapshotAgeMs = 432_000_000;
 
     /// <summary>The Iceberg metadata a conversion made, and the files it wrote (relative to the table: removed when the commit does not happen).</summary>
     public sealed record Result(UniformIcebergMetadata Metadata, IReadOnlyList<string> Files);
@@ -405,7 +405,7 @@ internal static class UniformConversion
             (long a, long b) => Math.Min(a, b),
             _ => log ?? files,
         };
-        return shorter < DefaultMaxSnapshotAgeMs ? shorter : null;
+        return shorter < (long)ExpireSnapshots.DefaultMaxSnapshotAge.TotalMilliseconds ? shorter : null;
 
         long? Ms(string key) =>
             configuration.TryGetValue(key, out string? text) && Intervals.TryRead(text, out TimeSpan value) ? (long)value.TotalMilliseconds : null;

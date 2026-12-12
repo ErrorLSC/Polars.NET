@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -83,7 +84,6 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle Lit(Half val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_f16(val));
     public static ExprHandle Lit(bool val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_bool(val));
     public static ExprHandle LitNull() => ErrorHelper.Check(NativeBindings.pl_expr_lit_null());
-    private static readonly int UnixEpochDayNumber = new DateOnly(1970, 1, 1).DayNumber;
     private const long UnixEpochTicks = 621_355_968_000_000_000L;
     public static ExprHandle Lit(DateTime dt)
     {
@@ -106,7 +106,7 @@ public readonly partial struct PolarsWrapper
     }
     public static ExprHandle Lit(DateOnly value)
     {
-        int daysSinceEpoch = value.DayNumber - UnixEpochDayNumber;
+        int daysSinceEpoch = value.DayNumber - IsoTemporal.UnixEpochDayNumber;
 
         return ErrorHelper.Check(NativeBindings.pl_expr_lit_date(daysSinceEpoch));
     }

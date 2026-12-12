@@ -1,6 +1,7 @@
 using Microsoft.FSharp.Core;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Marshalling;
 
@@ -496,7 +497,7 @@ public static unsafe class FSharpHelper
         byte[]? validity = null;
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
-        int epochShift = 719162;
+        int epochShift = IsoTemporal.UnixEpochDayNumber;
 
         ref FSharpOption<DateOnly> srcRef = ref MemoryMarshal.GetReference(data);
         ref int dstRef = ref MemoryMarshal.GetArrayDataReference(values);
@@ -543,7 +544,7 @@ public static unsafe class FSharpHelper
         byte[]? validity = null;
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
-        int epochShift = 719162;
+        int epochShift = IsoTemporal.UnixEpochDayNumber;
 
         ref FSharpValueOption<DateOnly> srcRef = ref MemoryMarshal.GetReference(data);
         ref int dstRef = ref MemoryMarshal.GetArrayDataReference(values);

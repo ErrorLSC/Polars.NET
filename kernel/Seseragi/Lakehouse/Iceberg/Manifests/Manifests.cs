@@ -80,6 +80,14 @@ internal sealed record ContentFile
     public long? ContentSizeInBytes { get; init; }
 }
 
+/// <summary>The format of a table's data or delete files: those this kernel reads and writes.</summary>
+internal enum TableFileFormat
+{
+    Parquet,
+    Avro,
+    Orc,
+}
+
 /// <summary>
 /// Reads manifest lists and manifests (Avro) by their writers' schemas, fields found by id, so that every format
 /// version reads alike: fields a version lacks take their defaults (v1: content data, sequence numbers 0). An entry's
