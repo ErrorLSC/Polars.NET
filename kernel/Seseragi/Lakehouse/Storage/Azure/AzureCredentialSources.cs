@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -13,6 +13,9 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.Azure;
 /// </summary>
 internal static class AzureCredentialSources
 {
+    private static readonly byte[][] ExpiresOn = JsonFields.Names("access_token", "expires_on");
+    private static readonly byte[][] CliNames = JsonFields.Names("accessToken", "tokenType", "expiresOn");
+
     /// <summary>The scope of storage tokens.</summary>
     internal const string StorageScope = "https://storage.azure.com/.default";
 
@@ -37,15 +40,7 @@ internal static class AzureCredentialSources
     public static CachedCredential<string> WorkloadIdentity(string tokenUrl, string clientId, string tokenFile, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
         new((async, ct) =>
         {
-            string assertion;
-            try
-            {
-                assertion = File.ReadAllText(tokenFile);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                throw new StorageException($"Cannot read the federated token file '{tokenFile}': {e.Message}", inner: e);
-            }
+            string assertion = TokenSources.ReadTokenFile(tokenFile, "federated token");
             return OAuthAsync(tokenUrl,
             [
                 new("client_id", clientId),
@@ -69,10 +64,8 @@ internal static class AzureCredentialSources
             request.Headers.TryAddWithoutValidation("Accept", "application/json");
             return request;
         }, retry, alsoRetry: null, metadata: false, http, async, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccess) throw Failure(response, "get a token from Microsoft Entra ID");
-        DateTimeOffset now = clock?.Invoke() ?? DateTimeOffset.UtcNow;
-        return Parse(response.BodyMemory, "Microsoft Entra ID", root =>
-            (root.GetProperty("access_token").GetString()!, now.AddSeconds(Number(root.GetProperty("expires_in")))));
+        if (!response.IsSuccess) throw TokenSources.OAuthFailure(response, "get a token from Microsoft Entra ID");
+        return TokenSources.Token(response.Body, "Microsoft Entra ID", clock?.Invoke() ?? DateTimeOffset.UtcNow);
     }
 
     /// <summary>
@@ -93,27 +86,17 @@ internal static class AzureCredentialSources
 
         return new(async (async, ct) =>
         {
-            StoreResponse response;
-            try
+            using StoreResponse response = await TokenSources.SendToMachineAsync(() =>
             {
-                response = await HttpTransport.SendAsync(() =>
-                {
-                    var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    request.Headers.TryAddWithoutValidation("metadata", "true");
-                    if (identityHeader is not null) request.Headers.TryAddWithoutValidation("x-identity-header", identityHeader);
-                    return request;
-                }, retry, alsoRetry: null, metadata: true, http, async, ct).ConfigureAwait(false);
-            }
-            catch (StorageException e) when (e.Status is null)
-            {
-                throw new StorageException(
-                    $"No Azure credentials are configured, and the managed identity endpoint {endpoint} cannot be reached " +
-                    $"(not on Azure?): {e.Message}", inner: e);
-            }
-            using StoreResponse answer = response;
-            if (!response.IsSuccess) throw Failure(response, "get a token for the managed identity");
-            return Parse(response.BodyMemory, "the managed identity endpoint", root =>
-                (root.GetProperty("access_token").GetString()!, DateTimeOffset.FromUnixTimeSeconds(Number(root.GetProperty("expires_on")))));
+                var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.TryAddWithoutValidation("metadata", "true");
+                if (identityHeader is not null) request.Headers.TryAddWithoutValidation("x-identity-header", identityHeader);
+                return request;
+            }, $"No Azure credentials are configured, and the managed identity endpoint {endpoint} cannot be reached (not on Azure?)",
+                retry, http, async, ct).ConfigureAwait(false);
+            if (!response.IsSuccess) throw TokenSources.OAuthFailure(response, "get a token for the managed identity");
+            return TokenSources.Token(response.Body, "the managed identity endpoint", ExpiresOn, static (body, f) =>
+                (TokenSources.Text(body, f[0]), DateTimeOffset.FromUnixTimeSeconds(TokenSources.Seconds(body, f[1]))));
         }, clock: clock)
         {
             Origin = $"managed identity at {endpoint}" + (identity is { } id ? $" ({id.Key})" : ""),
@@ -169,52 +152,17 @@ internal static class AzureCredentialSources
             }
             if (exitCode != 0) throw new StorageException($"The Azure CLI failed: {error.Trim()}");
 
-            return Parse(System.Text.Encoding.UTF8.GetBytes(output), "the Azure CLI", root =>
+            return TokenSources.Token(System.Text.Encoding.UTF8.GetBytes(output), "the Azure CLI", CliNames, static (body, f) =>
             {
-                string type = root.GetProperty("tokenType").GetString() ?? "";
+                string type = TokenSources.Text(body, f[1]);
                 if (!type.Equals("bearer", StringComparison.OrdinalIgnoreCase))
                     throw new StorageException($"The Azure CLI gave a token of type '{type}', not a bearer token.");
-                DateTime local = DateTime.ParseExact(root.GetProperty("expiresOn").GetString()!, "yyyy-MM-dd HH:mm:ss.ffffff",
+                DateTime local = DateTime.ParseExact(TokenSources.Text(body, f[2]), "yyyy-MM-dd HH:mm:ss.ffffff",
                     CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal);
-                return (root.GetProperty("accessToken").GetString()!, new DateTimeOffset(local));
+                return (TokenSources.Text(body, f[0]), new DateTimeOffset(local));
             });
         }, clock: clock)
         {
             Origin = "Azure CLI",
         };
-
-    private static long Number(JsonElement value) =>
-        value.ValueKind == JsonValueKind.String ? long.Parse(value.GetString()!, CultureInfo.InvariantCulture) : value.GetInt64();
-
-    private static Temporary<string> Parse(ReadOnlyMemory<byte> body, string source, Func<JsonElement, (string Token, DateTimeOffset Expires)> read)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(body);
-            var (token, expires) = read(document.RootElement);
-            return new Temporary<string>(token, expires);
-        }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
-        {
-            throw new StorageException($"The answer of {source} is not a valid token.", inner: e);
-        }
-    }
-
-    private static StorageException Failure(StoreResponse response, string what)
-    {
-        string? detail = null;
-        try
-        {
-            using var document = JsonDocument.Parse(response.BodyMemory);
-            if (document.RootElement.ValueKind == JsonValueKind.Object
-                && document.RootElement.TryGetProperty("error_description", out JsonElement description)
-                && description.ValueKind == JsonValueKind.String)
-                detail = description.GetString()?.Split('\n')[0].Trim();
-        }
-        catch (JsonException)
-        {
-            // No JSON error; the status says enough.
-        }
-        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (detail is null ? "." : $": {detail}"), response.Status);
-    }
 }

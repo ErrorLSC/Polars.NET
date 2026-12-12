@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -56,7 +55,7 @@ internal static class GcsCredentialSources
                     $"No Google Cloud credentials are configured, and the metadata server ({host}, {ip}) gives no token " +
                     $"(not on Google Cloud?): {failure?.Message}", failure?.Status, inner: failure);
             }
-            using (answer) return Token(answer.BodyMemory, "the metadata server", clock);
+            using (answer) return TokenSources.Token(answer.Body, "the metadata server", clock?.Invoke() ?? DateTimeOffset.UtcNow);
         }, MinTtl, clock)
         {
             Origin = $"metadata server {host} / {ip}",
@@ -85,45 +84,10 @@ internal static class GcsCredentialSources
                     new("refresh_token", refreshToken),
                 ]),
             }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
-            if (!response.IsSuccess) throw Failure(response, "refresh the gcloud user's token");
-            return Token(response.BodyMemory, "Google's token endpoint", clock);
+            if (!response.IsSuccess) throw TokenSources.OAuthFailure(response, "refresh the gcloud user's token");
+            return TokenSources.Token(response.Body, "Google's token endpoint", clock?.Invoke() ?? DateTimeOffset.UtcNow);
         }, MinTtl, clock)
         {
             Origin = $"gcloud user of client {clientId}",
         };
-
-    private static Temporary<string> Token(ReadOnlyMemory<byte> body, string source, Func<DateTimeOffset>? clock)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(body);
-            JsonElement root = document.RootElement;
-            DateTimeOffset now = clock?.Invoke() ?? DateTimeOffset.UtcNow;
-            return new Temporary<string>(root.GetProperty("access_token").GetString()!,
-                now.AddSeconds(root.GetProperty("expires_in").GetInt64()));
-        }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
-        {
-            throw new StorageException($"The answer of {source} is not a valid token.", inner: e);
-        }
-    }
-
-    /// <summary>A refused token request: its status and the OAuth error (<c>error_description</c>, else <c>error</c>) or the answer's text.</summary>
-    private static StorageException Failure(StoreResponse response, string what)
-    {
-        string? said = null;
-        try
-        {
-            using var document = JsonDocument.Parse(response.BodyMemory);
-            JsonElement root = document.RootElement;
-            if (root.ValueKind == JsonValueKind.Object)
-                said = (root.TryGetProperty("error_description", out JsonElement d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null)
-                       ?? (root.TryGetProperty("error", out JsonElement e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null);
-        }
-        catch (JsonException)
-        {
-            said = ObjectStoreClient.BodyText(response.Body);
-        }
-        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (said is null ? "." : $": {said}"), response.Status);
-    }
 }

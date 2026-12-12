@@ -216,19 +216,19 @@ internal sealed record S3Settings(
         {
             string session = Value("role_session_name") ?? "WebIdentitySession";
             string sts = Value("sts_endpoint") ?? $"https://sts.{region}.amazonaws.com";
-            return AwsCredentialSources.Shared(["web", tokenFile, roleArn, session, sts, http.Key],
+            return SharedCredentials<AwsCredential>.Get(["web", tokenFile, roleArn, session, sts, http.Key],
                 () => AwsCredentialSources.WebIdentity(tokenFile, roleArn, session, sts, retry, http: http));
         }
         if (Value("container_credentials_relative_uri") is { } relative)
         {
             string url = AwsCredentialSources.TaskEndpoint + relative;
-            return AwsCredentialSources.Shared(["task", url, http.Key], () => AwsCredentialSources.Task(url, retry, http: http));
+            return SharedCredentials<AwsCredential>.Get(["task", url, http.Key], () => AwsCredentialSources.Task(url, retry, http: http));
         }
         if (Value("container_credentials_full_uri") is { } full && Value("container_authorization_token_file") is { } podToken)
-            return AwsCredentialSources.Shared(["pod", full, podToken, http.Key], () => AwsCredentialSources.Pod(full, podToken, retry, http: http));
+            return SharedCredentials<AwsCredential>.Get(["pod", full, podToken, http.Key], () => AwsCredentialSources.Pod(full, podToken, retry, http: http));
         string metadata = Value("metadata_endpoint") ?? AwsCredentialSources.DefaultMetadataEndpoint;
         bool v1 = IsTrue(Value("imdsv1_fallback") ?? "false");
-        return AwsCredentialSources.Shared(["instance", metadata, v1 ? "v1" : "v2", http.Key],
+        return SharedCredentials<AwsCredential>.Get(["instance", metadata, v1 ? "v1" : "v2", http.Key],
             () => AwsCredentialSources.Instance(metadata, v1, retry, http: http));
     }
 

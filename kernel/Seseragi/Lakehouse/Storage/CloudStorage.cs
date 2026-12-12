@@ -79,7 +79,7 @@ public static class CloudStorage
         if (kind == CloudKind.Gcs)
         {
             // One settings for every bucket: the credentials do not depend on it.
-            if (GcsSettings.Resolve(options, environment, ReadFile, GcloudCredentials(environment), out reason, retry) is not { } settings)
+            if (GcsSettings.Resolve(options, environment, TokenSources.ReadOptionalFile, GcloudCredentials(environment), out reason, retry) is not { } settings)
                 return null;
             if (renewable is not null) settings = settings with { Token = renewable.ForGcs() };
             return new CloudFileSystem(url, authority, prefix, new GcsClient(settings, authority, retry), CloudSchemes.SchemesOf(kind),
@@ -131,22 +131,6 @@ public static class CloudStorage
         return environment.GetValueOrDefault("HOME") is { Length: > 0 } home ? Path.Combine(home, GcsSettings.WellKnownCredentials) : null;
     }
 
-    private static string? ReadFile(string path)
-    {
-        try
-        {
-            return File.Exists(path) ? File.ReadAllText(path) : null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
     internal static Dictionary<string, string> ProcessEnvironment()
     {
         var variables = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -156,21 +140,8 @@ public static class CloudStorage
     }
 
     /// <summary>The text of a file in <c>~/.aws</c>, if there is one.</summary>
-    internal static string? AwsFile(string name)
-    {
-        try
-        {
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string path = Path.Combine(home, ".aws", name);
-            return home.Length > 0 && File.Exists(path) ? File.ReadAllText(path) : null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
+    internal static string? AwsFile(string name) =>
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) is { Length: > 0 } home
+            ? TokenSources.ReadOptionalFile(Path.Combine(home, ".aws", name))
+            : null;
 }

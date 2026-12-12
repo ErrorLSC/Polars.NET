@@ -22,10 +22,6 @@ internal static class AwsCredentialSources
 
     private const string CredentialsPath = "latest/meta-data/iam/security-credentials";
 
-    /// <summary>The process-wide source for a configuration (see <see cref="SharedCredentials{T}"/>).</summary>
-    public static CachedCredential<AwsCredential> Shared(string[] parts, Func<CachedCredential<AwsCredential>> create) =>
-        SharedCredentials<AwsCredential>.Get(parts, create);
-
     /// <summary>
     /// The instance metadata service: an IMDSv2 session token, then the role and its credentials. With
     /// <paramref name="imdsv1Fallback"/> a refused token request (403) goes on without one (IMDSv1).
@@ -35,23 +31,13 @@ internal static class AwsCredentialSources
         endpoint = endpoint.TrimEnd('/');
         return new(async (async, ct) =>
         {
-            StoreResponse tokenResponse;
-            try
+            using StoreResponse tokenResponse = await TokenSources.SendToMachineAsync(() =>
             {
-                tokenResponse = await HttpTransport.SendAsync(() =>
-                {
-                    var request = new HttpRequestMessage(HttpMethod.Put, $"{endpoint}/latest/api/token");
-                    request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token-ttl-seconds", "600");
-                    return request;
-                }, retry, alsoRetry: null, metadata: true, http, async, ct).ConfigureAwait(false);
-            }
-            catch (StorageException e) when (e.Status is null)
-            {
-                throw new StorageException(
-                    $"No AWS credentials are configured, and the instance metadata service at {endpoint} cannot be reached " +
-                    $"(not on EC2?): {e.Message}", inner: e);
-            }
-            using StoreResponse tokenAnswer = tokenResponse;
+                var request = new HttpRequestMessage(HttpMethod.Put, $"{endpoint}/latest/api/token");
+                request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token-ttl-seconds", "600");
+                return request;
+            }, $"No AWS credentials are configured, and the instance metadata service at {endpoint} cannot be reached (not on EC2?)",
+                retry, http, async, ct).ConfigureAwait(false);
             string? token = null;
             if (tokenResponse.IsSuccess) token = Encoding.UTF8.GetString(tokenResponse.Body);
             else if (!(imdsv1Fallback && tokenResponse.Status == HttpStatusCode.Forbidden))
@@ -88,7 +74,7 @@ internal static class AwsCredentialSources
     public static CachedCredential<AwsCredential> Pod(string url, string tokenFile, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
         new(async (async, ct) =>
         {
-            string token = ReadTokenFile(tokenFile, "EKS Pod Identity token").TrimEnd('\r', '\n');
+            string token = TokenSources.ReadTokenFile(tokenFile, "EKS Pod Identity token").TrimEnd('\r', '\n');
             using StoreResponse response = await HttpTransport.SendAsync(() =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Get, url);
@@ -117,7 +103,7 @@ internal static class AwsCredentialSources
         {
             if (!allowHttp && !endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 throw new StorageException("The STS endpoint for web identity credentials must use https.");
-            string token = ReadTokenFile(tokenFile, "web identity token");
+            string token = TokenSources.ReadTokenFile(tokenFile, "web identity token");
             var query = new List<KeyValuePair<string, string>>
             {
                 new("Action", "AssumeRoleWithWebIdentity"),
@@ -133,18 +119,6 @@ internal static class AwsCredentialSources
             if (!response.IsSuccess) throw Failure(response, "assume the role with the web identity token");
             return FromStsXml(response.Body);
         }, clock: clock) { Origin = $"web identity {roleArn} at {endpoint}" };
-
-    private static string ReadTokenFile(string path, string what)
-    {
-        try
-        {
-            return File.ReadAllText(path);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            throw new StorageException($"Cannot read the {what} file '{path}': {e.Message}", inner: e);
-        }
-    }
 
     /// <summary>A refused credential request: its status and what the service said (STS: the error's Code and Message; the metadata services: their text).</summary>
     private static StorageException Failure(StoreResponse response, string what)
