@@ -57,7 +57,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <summary>Keys per listing page; small values let tests cross page boundaries.</summary>
     internal int PageSize { get; set; } = 1000;
 
-    private string ObjectPath(string key) => _basePath + "/" + SigV4.Encode(key, encodeSlash: false);
+    private string ObjectPath(string key) => _basePath + "/" + PercentEncoding.Encode(key, encodeSlash: false);
 
     /// <summary>
     /// Sends a request and reads its whole answer. An answer <paramref name="retryAnswer"/> rejects is sent again like a

@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -96,7 +97,7 @@ internal sealed class RestSigV4Auth(string region, string service, CredentialSou
         if (request.Content?.Headers.ContentType is { } contentType) Sign("content-type", contentType.ToString());
 
         // The path as sent, encoded once more; the query's parameters decoded, then encoded and sorted.
-        string path = SigV4.Encode(uri.AbsolutePath.Length == 0 ? "/" : uri.AbsolutePath, encodeSlash: false);
+        string path = PercentEncoding.Encode(uri.AbsolutePath.Length == 0 ? "/" : uri.AbsolutePath, encodeSlash: false);
         string query = SigV4.CanonicalQuery(Parameters(uri.Query));
         request.Headers.TryAddWithoutValidation("Authorization",
             SigV4.Authorization(request.Method.Method, path, query, signed, payloadHash, credential, region, service, time));

@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
@@ -45,7 +46,7 @@ internal static class StorageLocations
     /// A plain relative path as a Delta log writes it: each segment percent-encoded (UTF-8), but <c>=</c> (a partition
     /// directory's, which Spark writes so).
     /// </summary>
-    public static string Encode(string relative) => string.Join('/', relative.Split('/').Select(Segment));
+    public static string Encode(string relative) => PercentEncoding.Encode(relative, encodeSlash: false, encodeEquals: false);
 
     /// <summary>
     /// A plain absolute location as Spark (Hadoop's <c>Path.toUri</c>) names it in a Delta log: a URL with its path
@@ -63,5 +64,4 @@ internal static class StorageLocations
         return "file:" + PercentEncoding.JavaUriPath(local.StartsWith('/') ? local : "/" + local);
     }
 
-    private static string Segment(string segment) => Uri.EscapeDataString(segment).Replace("%3D", "=", StringComparison.Ordinal);
 }

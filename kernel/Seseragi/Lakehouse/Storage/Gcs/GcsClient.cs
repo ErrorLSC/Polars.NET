@@ -43,9 +43,6 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <summary>The JSON API path of an object: its whole name is one path segment, slashes included.</summary>
     internal static string ObjectPath(string bucket, string key) => $"/storage/v1/b/{Encode(bucket)}/o/{Encode(key)}";
 
-    private static string Query(IEnumerable<KeyValuePair<string, string>> query) =>
-        string.Join('&', query.Select(p => Encode(p.Key) + "=" + Encode(p.Value)));
-
     /// <summary>The token a request goes with (fetched once per request, outside the retried part); none for unsigned reads.</summary>
     private async ValueTask<string?> TokenAsync(HttpMethod method, bool async, CancellationToken cancellationToken)
     {
@@ -207,7 +204,7 @@ internal sealed class GcsClient : ObjectStoreClient
     {
         var query = new List<KeyValuePair<string, string>> { new("uploadType", "media"), new("name", key) };
         if (ifAbsent) query.Add(new("ifGenerationMatch", "0"));
-        return $"/upload/storage/v1/b/{Encode(_bucket)}/o?{Query(query)}";
+        return $"/upload/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}";
     }
 
     /// <inheritdoc/>
@@ -247,7 +244,7 @@ internal sealed class GcsClient : ObjectStoreClient
         if (create)
         {
             List<KeyValuePair<string, string>> query = [new("uploadType", "resumable"), new("name", key), new("ifGenerationMatch", "0")];
-            using StoreResponse started = await SendToAsync(HttpMethod.Post, $"{_baseUrl}/upload/storage/v1/b/{Encode(_bucket)}/o?{Query(query)}",
+            using StoreResponse started = await SendToAsync(HttpMethod.Post, $"{_baseUrl}/upload/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}",
                 new() { ["Content-Type"] = "", ["X-Upload-Content-Type"] = "application/octet-stream" }, ReadOnlyMemory<byte>.Empty,
                 async, cancellationToken).ConfigureAwait(false);
             if (!started.IsSuccess) throw Failure(started, $"start an upload of '{key}'");
@@ -434,7 +431,7 @@ internal sealed class GcsClient : ObjectStoreClient
 
         List<ObjectInfo> objects;
         string? next;
-        using (StoreResponse response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{Query(query)}", null, null, async, cancellationToken)
+        using (StoreResponse response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null, async, cancellationToken)
                    .ConfigureAwait(false))
         {
             if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");

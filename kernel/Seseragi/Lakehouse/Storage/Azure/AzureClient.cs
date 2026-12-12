@@ -77,9 +77,7 @@ internal sealed class AzureClient : ObjectStoreClient
             AzureAuth.RenewedSas => query.Concat(renewedSas!),
             _ => query,
         };
-        string queryText = string.Join('&', sent.Select(p =>
-            PercentEncoding.Encode(p.Key, encodeSlash: true) + "=" + PercentEncoding.Encode(p.Value, encodeSlash: true)));
-        string url = _origin + path + (queryText.Length == 0 ? "" : "?" + queryText);
+        string url = PercentEncoding.AppendQuery(_origin + path, sent);
         return () =>
         {
             var request = new HttpRequestMessage(method, new Uri(url, Verbatim));

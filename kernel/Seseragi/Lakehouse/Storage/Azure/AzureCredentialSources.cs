@@ -89,8 +89,7 @@ internal static class AzureCredentialSources
         if (objectId is not null) identity = new("object_id", objectId);
         if (resourceId is not null) identity = new("msi_res_id", resourceId);
         if (identity is { } chosen) query.Add(chosen);
-        string url = endpoint + (endpoint.Contains('?') ? "&" : "?") + string.Join('&', query.Select(p =>
-            PercentEncoding.Encode(p.Key, encodeSlash: true) + "=" + PercentEncoding.Encode(p.Value, encodeSlash: true)));
+        string url = PercentEncoding.AppendQuery(endpoint, query);
 
         return new(async (async, ct) =>
         {

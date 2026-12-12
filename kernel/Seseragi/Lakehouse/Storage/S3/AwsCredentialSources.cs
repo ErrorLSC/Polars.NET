@@ -127,8 +127,7 @@ internal static class AwsCredentialSources
                 new("Version", "2011-06-15"),
                 new("WebIdentityToken", token),
             };
-            string url = endpoint + (endpoint.Contains('?') ? "&" : "?") + string.Join('&', query.Select(p =>
-                PercentEncoding.Encode(p.Key, encodeSlash: true) + "=" + PercentEncoding.Encode(p.Value, encodeSlash: true)));
+            string url = PercentEncoding.AppendQuery(endpoint, query);
             using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, url), retry, alsoRetry: null,
                 metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "assume the role with the web identity token");

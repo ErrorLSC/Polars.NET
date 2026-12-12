@@ -1,7 +1,7 @@
 # Kaminari.Sazanami.Network
 
-HTTP for the kernel's object stores and catalogs: sending with retries, answers read into native memory, and a gate
-that bounds the requests in flight. Every entry point works in both modes, blocking and asynchronous (`DualMode`).
+HTTP for the kernel's object stores and catalogs: sending with retries, answers read into native memory, a gate
+that bounds the requests in flight, and URLs percent-encoded. Every entry point works in both modes, blocking and asynchronous (`DualMode`).
 Look here before writing a retry loop, a backoff or a request limiter of your own.
 
 ## Which one to use
@@ -16,6 +16,7 @@ Look here before writing a retry loop, a backoff or a request limiter of your ow
 | An answer's body read whole into native memory | `HttpSender.ReadBody` / `ReadBodyAsync` |
 | A failure the answer decided, never to be retried | `HttpAnswerException` (or `FileNotFoundException`) |
 | At most a number of requests at once, let in by order | `RequestGate` (`Enter` / `EnterAsync` → `Lease`) |
+| A URL path or query value percent-encoded (strict, as `Uri.EscapeDataString`, `/` or `=` kept on request; returned as it is when nothing needs it); a query string of pairs, or added to a URL; a path quoted as `java.net.URI` quotes one (Spark's Delta log paths) | `PercentEncoding` (`Encode`, `Query`, `AppendQuery`, `JavaUriPath`) |
 | The number of requests a piece of code sends (diagnostics, tests) | `HttpSender.CountRequests` / `CountRequestsAsync` |
 
 ## HttpSender

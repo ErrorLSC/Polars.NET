@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -16,16 +17,10 @@ internal static class SigV4
 
     private const string Algorithm = "AWS4-HMAC-SHA256";
 
-    /// <summary>
-    /// Percent-encodes as SigV4 wants: letters, digits and <c>-_.~</c> stay, every other UTF-8 byte becomes
-    /// <c>%XX</c> (upper case); <c>/</c> stays unless <paramref name="encodeSlash"/>.
-    /// </summary>
-    public static string Encode(string value, bool encodeSlash) => PercentEncoding.Encode(value, encodeSlash);
-
     /// <summary>The query string in canonical form: encoded, sorted by name then value.</summary>
     public static string CanonicalQuery(IEnumerable<KeyValuePair<string, string>> query) =>
         string.Join('&', query
-            .Select(p => (Key: Encode(p.Key, true), Value: Encode(p.Value, true)))
+            .Select(static p => (Key: PercentEncoding.Encode(p.Key, encodeSlash: true), Value: PercentEncoding.Encode(p.Value, encodeSlash: true)))
             .OrderBy(p => p.Key, StringComparer.Ordinal)
             .ThenBy(p => p.Value, StringComparer.Ordinal)
             .Select(p => p.Key + "=" + p.Value));

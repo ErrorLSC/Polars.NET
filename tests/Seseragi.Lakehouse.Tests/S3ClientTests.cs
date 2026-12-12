@@ -54,7 +54,7 @@ public class S3ClientTests
             ["x-amz-date"] = "20130524T000000Z",
             ["x-amz-storage-class"] = "REDUCED_REDUNDANCY",
         };
-        Assert.Equal("/test%24file.text", "/" + SigV4.Encode("test$file.text", encodeSlash: false));
+        Assert.Equal("/test%24file.text", "/" + PercentEncoding.Encode("test$file.text", encodeSlash: false));
         Assert.Equal("98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd", Signature(SigV4.Authorization(
             "PUT", "/test%24file.text", "", put, bodyHash, S3Example, "us-east-1", "s3", Time("20130524T000000Z"))));
 
@@ -88,7 +88,7 @@ public class S3ClientTests
     [InlineData("p=1+1=2/a&b@c;d~_.-", "p%3D1%2B1%3D2/a%26b%40c%3Bd~_.-")]
     public void Paths_AreEncodedOnce_AndSentVerbatim(string key, string encoded)
     {
-        Assert.Equal(encoded, SigV4.Encode(key, encodeSlash: false));
+        Assert.Equal(encoded, PercentEncoding.Encode(key, encodeSlash: false));
         // What is signed is what goes on the wire: the URI must not re-escape or unescape anything.
         var uri = new Uri("http://localhost:9000/bucket/" + encoded, new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true });
         Assert.Equal("/bucket/" + encoded, uri.AbsolutePath);

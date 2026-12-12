@@ -144,7 +144,7 @@ public sealed class HuggingFaceFileStore : IFileStore, IDirectoryAware
         return null;
     }
 
-    private static string Escape(string path) => string.Join('/', path.Split('/').Select(Uri.EscapeDataString));
+    private static string Escape(string path) => PercentEncoding.Encode(path, encodeSlash: false);
 
     /// <summary>A path of the Hub: the kind of repository, its name, the revision, the path in it; and how it was spelled up to the path.</summary>
     private readonly record struct HubPath(string Kind, string Name, string Revision, string Path, string Repository);

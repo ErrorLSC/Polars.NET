@@ -167,7 +167,7 @@ public static class RealAwsApi
     private static string S3Request(HttpMethod method, string key, IReadOnlyList<KeyValuePair<string, string>> query)
     {
         string host = $"{RealAws.Bucket}.s3.{Region}.amazonaws.com";
-        string path = "/" + Kaminari.Seseragi.Lakehouse.Storage.S3.SigV4.Encode(key, encodeSlash: false);
+        string path = "/" + Uri.EscapeDataString(key).Replace("%2F", "/", StringComparison.Ordinal);
         string canonical = Kaminari.Seseragi.Lakehouse.Storage.S3.SigV4.CanonicalQuery(query);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string empty = Kaminari.Seseragi.Lakehouse.Storage.S3.SigV4.EmptyPayloadHash;
@@ -208,7 +208,7 @@ public static class RealAwsApi
     {
         var credential = Credential();
         string host = $"{RealAws.Bucket}.s3.{Region}.amazonaws.com";
-        string path = "/" + Kaminari.Seseragi.Lakehouse.Storage.S3.SigV4.Encode(key, encodeSlash: false);
+        string path = "/" + Uri.EscapeDataString(key).Replace("%2F", "/", StringComparison.Ordinal);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string amzDate = Kaminari.Seseragi.Lakehouse.Storage.S3.SigV4.AmzDate(now);
         string scope = $"{amzDate[..8]}/{Region}/s3/aws4_request";

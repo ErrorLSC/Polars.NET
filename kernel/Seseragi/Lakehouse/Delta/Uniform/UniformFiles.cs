@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
+using Kaminari.Sazanami.Network;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -8,7 +10,6 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
-using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 
@@ -62,7 +63,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         return new ContentFile
         {
             Status = EntryStatus.Added, DataSequenceNumber = 0, FileSequenceNumber = 0, Content = FileContent.PositionDeletes,
-            FilePath = dv.StorageType == "p" ? HadoopPaths.Of(dv.PathOrInlineDv) : HadoopPaths.Resolve(location, Uri.EscapeDataString(dv.FilePath()).Replace("%2F", "/")),
+            FilePath = dv.StorageType == "p" ? HadoopPaths.Of(dv.PathOrInlineDv) : HadoopPaths.Resolve(location, PercentEncoding.Encode(dv.FilePath(), encodeSlash: false)),
             FileFormat = "PUFFIN", SpecId = spec.SpecId, Partition = Partition(partitionValues ?? EmptyMap.Nullable),
             RecordCount = dv.Cardinality, FileSizeInBytes = offset + blob, ReferencedDataFile = PathOf(dataPath),
             ContentOffset = offset, ContentSizeInBytes = blob,
