@@ -30,6 +30,30 @@ public class UniformTests
     public void Decimal_defaults_keep_the_column_scale(string literal, int precision, int scale, string json) =>
         Assert.Equal(json, UniformSchema.DefaultValue(literal, new Kaminari.Seseragi.Lakehouse.Delta.Schema.DecimalType(precision, scale), "d"));
 
+    [Theory]
+    // Delta's CURRENT_DEFAULT text, then the write-default Delta Spark 4.4.1's converter wrote (probe, 2026-12-12).
+    [InlineData("float", "0.1", "0.1")]
+    [InlineData("float", "1e10", "1.0E10")]
+    [InlineData("float", "2", "2.0")]
+    [InlineData("float", "1.5F", "1.5")]
+    [InlineData("float", "3.4028235E38", "3.4028235E38")]
+    [InlineData("double", "1e20", "1.0E20")]
+    [InlineData("double", "1e-7", "1.0E-7")]
+    [InlineData("double", "-0.0", "-0.0")]
+    [InlineData("double", "12345678.0", "1.2345678E7")]
+    [InlineData("double", "2.5D", "2.5")]
+    [InlineData("double", "7", "7.0")]
+    [InlineData("double", "1.0E300", "1.0E300")]
+    [InlineData("double", "0.001", "0.001")]
+    [InlineData("double", "1E7", "1.0E7")]
+    public void Float_defaults_are_the_text_Deltas_converter_writes(string type, string literal, string json) =>
+        Assert.Equal(json, UniformSchema.DefaultValue(literal, new Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType(type), "f"));
+
+    [Fact]
+    public void A_default_Iceberg_cannot_read_back_is_refused() =>
+        Assert.Contains("is not one UniForm Iceberg can hold", Assert.Throws<DeltaException>(
+            () => UniformSchema.DefaultValue("1e39", new Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType("float"), "f")).Message);
+
     [Fact]
     public void TheNameMapping_IsTheTextDeltaSparksConverterStores()
     {

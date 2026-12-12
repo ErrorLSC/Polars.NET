@@ -171,8 +171,10 @@ internal static class UniformSchema
                     DeltaPrimitive.String => Json(w => w.WriteStringValue(Unquote(t))),
                     DeltaPrimitive.Long => Json(w => w.WriteNumberValue(long.Parse(t.TrimEnd('l', 'L'), CultureInfo.InvariantCulture))),
                     DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte => Json(w => w.WriteNumberValue(int.Parse(t, CultureInfo.InvariantCulture))),
-                    DeltaPrimitive.Float => Json(w => w.WriteNumberValue(float.Parse(t, CultureInfo.InvariantCulture))),
-                    DeltaPrimitive.Double => Json(w => w.WriteNumberValue(double.Parse(t, CultureInfo.InvariantCulture))),
+                    // As Java parses the SQL literal (a 1.5F or 2.5D suffix too) and prints it (Float/Double.toString:
+                    // 1.0E10, 2.0, -0.0), the text Delta's converter writes.
+                    DeltaPrimitive.Float => DefaultValues.Json(float.Parse(JavaReal(t), NumberStyles.Float, CultureInfo.InvariantCulture), IcebergPrimitive.Float, column),
+                    DeltaPrimitive.Double => DefaultValues.Json(double.Parse(JavaReal(t), NumberStyles.Float, CultureInfo.InvariantCulture), IcebergPrimitive.Double, column),
                     // Java's Boolean.valueOf: "true" in any case, every other text false.
                     DeltaPrimitive.Boolean => t.Equals("true", StringComparison.OrdinalIgnoreCase) ? "true" : "false",
                     DeltaPrimitive.Binary => Json(w => w.WriteStringValue(Convert.ToHexString(Binary(t)))),
@@ -184,12 +186,15 @@ internal static class UniformSchema
                 _ => throw new FormatException("no Iceberg default of a nested type"),
             };
         }
-        catch (Exception e) when (e is FormatException or OverflowException)
+        catch (Exception e) when (e is FormatException or OverflowException or ArgumentException)
         {
             throw new DeltaException($"The default of the column '{column}' ({text}) is not one UniForm Iceberg can hold: {e.Message}", e);
         }
 
         static string Json(Action<Utf8JsonWriter> write) => JsonText.Write(write);
+
+        // A float literal without its type suffix (1.5F, 2.5D), as Java's Float/Double.parseFloat reads it.
+        static string JavaReal(string s) => s.Length > 1 && s[^1] is 'f' or 'F' or 'd' or 'D' ? s[..^1] : s;
 
         // At the column's scale, all its digits (past .NET's decimal too); more fraction digits are rounded.
         static string Decimal(string s, DecimalType d) =>
