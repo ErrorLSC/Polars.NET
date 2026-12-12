@@ -537,6 +537,23 @@ public class DeltaTableOperationTests
     // ---- SHALLOW CLONE ----
 
     [Fact]
+    public void A_clones_lite_vacuum_leaves_the_sources_files_alone() => InDirectory("clonelite", root =>
+    {
+        // The clone's log removes a source file (file:/… as Spark writes it): a lite vacuum of the clone must not delete it.
+        string source = Path.Combine(root, "source"), clone = Path.Combine(root, "clone");
+        Write(source, [new Row(1, "a")]);
+        Write(source, [new Row(2, "b")]);
+        Delta.Clone(source, clone);
+        string[] sources = [.. Directory.GetFiles(source, "*.parquet")];
+        Delta.Delete(clone, Col("Id") == 1);
+        Assert.Equal(0, Delta.Vacuum(clone, retentionHours: 0, enforceRetention: false, dryRun: true, vacuumModeFull: false));
+        Assert.Equal(0, Delta.Vacuum(clone, retentionHours: 0, enforceRetention: false, vacuumModeFull: false));
+        Assert.All(sources, f => Assert.True(File.Exists(f), f));
+        Assert.Equal([new Row(2, "b")], Rows<Row>(clone));
+        Assert.Equal([new Row(1, "a"), new Row(2, "b")], Rows<Row>(source));
+    });
+
+    [Fact]
     public void A_clone_refers_to_the_sources_files_and_lives_on_its_own() => InDirectory("clone", root =>
     {
         string source = Path.Combine(root, "source"), clone = Path.Combine(root, "clone");

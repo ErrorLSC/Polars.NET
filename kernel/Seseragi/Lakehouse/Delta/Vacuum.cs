@@ -213,8 +213,12 @@ public static class Vacuum
     private static string? VectorFile(DeletionVectorDescriptor? vector) =>
         vector is { StorageType: "u" } ? vector.FilePath() : null;
 
-    /// <summary>A path under the table root (not an absolute URI pointing elsewhere).</summary>
-    private static bool IsInside(string path) => !path.Contains("://", StringComparison.Ordinal) && !path.StartsWith('/');
+    /// <summary>
+    /// A path under the table root: not an absolute URI pointing elsewhere (a shallow clone's files are the source's,
+    /// <c>file:/dir/f</c> as Spark writes a local one), nor a rooted path.
+    /// </summary>
+    private static bool IsInside(string path) => !path.Contains("://", StringComparison.Ordinal)
+        && !path.StartsWith("file:", StringComparison.OrdinalIgnoreCase) && !path.StartsWith('/');
 
     /// <summary>
     /// Files a vacuum never touches, as Spark's <c>isHiddenDirectory</c> judges every directory and file name of a path:
