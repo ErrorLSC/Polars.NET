@@ -146,6 +146,7 @@ internal static partial class TableEditor
         {
             List<Step> steps = Field(path);
             if (steps[^1].Kind != StepKind.Field) throw Error($"'{path}' is a list's element or a map's key or value: those are not renamed.");
+            NotInKey(steps, path);
             CheckName(newName, newName);
             IcebergStruct container = Container(steps);
             IcebergField field = container.Fields[steps[^1].Index];
@@ -162,6 +163,7 @@ internal static partial class TableEditor
                 throw Error($"The table has no column '{path}' to drop.");
             }
             if (steps[^1].Kind != StepKind.Field) throw Error($"'{path}' is a list's element or a map's key or value: drop its list or map instead.");
+            NotInKey(steps, path);
             IcebergField field = FieldAt(steps);
             HashSet<int> ids = [.. Ids(field)];
             if (_spec.FirstOrDefault(p => ids.Contains(p.SourceId)) is { } partition)
@@ -179,6 +181,7 @@ internal static partial class TableEditor
         {
             List<Step> steps = Field(path);
             if (steps[^1].Kind == StepKind.Key) throw Error($"'{path}' is a map's key: a key's type does not change.");
+            NotInKey(steps, path);
             IcebergField field = FieldAt(steps);
             if (field.Type is not IcebergPrimitive from) throw Error($"The column '{path}' is a {Kind(field.Type)}: only a primitive column's type is widened.");
             if (from == type) return;
@@ -191,10 +194,19 @@ internal static partial class TableEditor
                 : field with { Type = type });
         }
 
+        /// <summary>Refuses a change of a field inside a map's key, as Java refuses it ("Cannot alter map keys"): rows' keys would change.</summary>
+        private void NotInKey(List<Step> steps, string path)
+        {
+            if (steps.Take(steps.Count - 1).Any(static s => s.Kind == StepKind.Key))
+                throw Error($"'{path}' is a field of a map's key: a key and the fields inside it do not change (Java refuses it too); "
+                            + "make a new map column instead.");
+        }
+
         private void DropNotNull(string path)
         {
             List<Step> steps = Field(path);
             if (steps[^1].Kind == StepKind.Key) throw Error($"'{path}' is a map's key: keys are always required.");
+            NotInKey(steps, path);
             IcebergField field = FieldAt(steps);
             if (!field.Required) return;
             SetField(steps, field with { Required = false });
@@ -204,6 +216,7 @@ internal static partial class TableEditor
         {
             List<Step> steps = Field(path);
             if (steps[^1].Kind != StepKind.Field) throw Error($"'{path}' is a list's element or a map's key or value: those take no comment.");
+            NotInKey(steps, path);
             IcebergField field = FieldAt(steps);
             if (field.Doc == doc) return;
             SetField(steps, field with { Doc = doc });
@@ -237,6 +250,7 @@ internal static partial class TableEditor
         {
             List<Step> steps = Field(path);
             if (steps[^1].Kind != StepKind.Field) throw Error($"'{path}' is a list's element or a map's key or value: those are not moved.");
+            NotInKey(steps, path);
             IcebergStruct container = Container(steps);
             List<IcebergField> fields = [.. container.Fields];
             IcebergField field = fields[steps[^1].Index];

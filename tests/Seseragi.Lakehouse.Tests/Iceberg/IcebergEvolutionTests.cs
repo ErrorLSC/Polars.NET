@@ -183,6 +183,18 @@ public sealed class IcebergEvolutionTests
     }
 
     [Fact]
+    public void Nothing_inside_a_map_key_changes()
+    {
+        // k map<struct<a int (14), b int (15)>, int> (13; key 16, value 17), as Java refuses ("Cannot alter map keys").
+        IcebergStruct columns = new([.. Columns.Fields, new(13, "k", false, new IcebergMap(16, new IcebergStruct([new(14, "a", false, I), new(15, "b", true, I)]), 17, false, I))]);
+        TableMetadata m = Table([new IcebergSchema(0, columns, [])]) with { LastColumnId = 17 };
+        foreach (TableEdit edit in (TableEdit[])[new TableEdit.RenameColumn("k.key.a", "c"), new TableEdit.DropColumn("k.key.a"), new TableEdit.ChangeColumnType("k.key.a", L),
+                     new TableEdit.DropNotNull("k.key.b"), new TableEdit.SetComment("k.key.a", "doc"), new TableEdit.MoveColumn("k.key.b", null)])
+            Assert.Contains("is a field of a map's key", Refused(m, edit));
+        Assert.NotNull(Apply(m, new TableEdit.ChangeColumnType("k.value", L))); // the value changes
+    }
+
+    [Fact]
     public void Columns_move_within_their_struct_and_take_comments()
     {
         TableMetadata m = Table();
