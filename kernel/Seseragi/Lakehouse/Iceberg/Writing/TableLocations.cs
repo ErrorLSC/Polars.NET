@@ -127,7 +127,7 @@ internal sealed class TableLocations
             }
         }
         // A bucket at least (scheme://bucket), or a local directory; files in several buckets are named by URL.
-        bool InBucket(string location) => StorageLocations.Comparable(location).Contains("://", StringComparison.Ordinal);
+        static bool InBucket(string location) => StorageLocations.Comparable(location).Contains("://", StringComparison.Ordinal);
         if (others.Any(o => InBucket(o) != InBucket(table)))
             throw new IcebergException($"The table at {table} writes its files to {string.Join(" and ", others)}: local directories and buckets cannot be mixed.");
         if (InBucket(table))
