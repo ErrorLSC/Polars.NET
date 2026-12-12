@@ -55,6 +55,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "excel reader, ods", "excel reader, xls", "excel workbook sheets, ods", "excel workbook sheets, xls",
         "parquet writer, Bloom filters and order checked", "parquet writer, encrypted",
         "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
+        "parquet footers, tails read", "parquet footers, sizes listed",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -644,6 +645,20 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>Makes what the call needs (on a pool free to grow) and returns the call.</summary>
+    /// <summary>A file system that does not read tails (its sizes come from listings).</summary>
+    private sealed class Listed(Kaminari.Seseragi.Lakehouse.Engine.IFileSystem inner) : Kaminari.Seseragi.Lakehouse.Engine.IFileSystem
+    {
+        public ValueTask<IReadOnlyList<Kaminari.Seseragi.Lakehouse.Engine.FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
+            inner.ListAsync(directory, startFrom, async, cancellationToken);
+
+        public ValueTask<bool> TryReadAllAsync(string path, System.Buffers.IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
+            inner.TryReadAllAsync(path, into, async, cancellationToken);
+
+        public ValueTask<Kaminari.Seseragi.Lakehouse.Engine.FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken) =>
+            inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
+    }
+
     private Action Arrange(string call)
     {
         string table = At("t");
@@ -998,6 +1013,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "parquet dataset reader":
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "parquet footers, tails read":
+            case "parquet footers, sizes listed":
+            {
+                // Footers read side by side (a commit's add actions), from tails or after listings.
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 500 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                string[] files = [.. Directory.EnumerateFiles(At("d"), "*.parquet", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(At("d"), f).Replace('\\', '/'))];
+                Assert.True(files.Length > Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Parallelism);
+                var local = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(At("d"));
+                Kaminari.Seseragi.Lakehouse.Engine.IFileSystem fs = call.EndsWith("tails read", StringComparison.Ordinal) ? local : new Listed(local);
+                return () => Assert.Equal(Rows, Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Read(fs, files).Sum(f => f.Footer.RowCount));
+            }
             case "parquet dataset rows counted":
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 1000 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(new ParquetReadOptions { MaxRows = Rows - 5 }); Assert.Equal(Rows - 5, reader.CountRows()); };

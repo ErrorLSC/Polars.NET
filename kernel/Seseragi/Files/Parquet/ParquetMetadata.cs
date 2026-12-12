@@ -294,6 +294,22 @@ public sealed class ParquetMetadata
         return FromThrift(meta);
     }
 
+    /// <summary>
+    /// Reads the footer of a file through <paramref name="source"/> as opening it does (its last 64 KiB, the footer read
+    /// apart when longer), for readers of footers alone: an encrypted file is refused, as <see cref="Parse"/> refuses
+    /// it. Errors name the file as <paramref name="name"/>; <paramref name="endedEarly"/> makes the failure of a read
+    /// that gave fewer bytes than the file's length promised.
+    /// </summary>
+    /// <exception cref="ParquetFormatException">The file is not a Parquet file, is encrypted, or its footer is damaged.</exception>
+    internal static async ValueTask<ParquetMetadata> ReadFooterAsync(IO.IRandomAccess source, string name, Func<long, int, int, Exception> endedEarly, bool useAsync,
+        CancellationToken ct)
+    {
+        using ParquetTail end = await ParquetTail.ReadAsync(source, name, allowEncrypted: false, endedEarly, useAsync, ct).ConfigureAwait(false);
+        FileMetaData meta = FileMetaData.Parse(end.Footer.Span);
+        if (meta.EncryptionAlgorithm is not null) throw Encrypted(name);
+        return FromThrift(meta, end.FooterLength);
+    }
+
     /// <summary>Parses a footer kept from a file read before (its whole Thrift bytes: their length is the footer's).</summary>
     internal static ParquetMetadata ParseFooter(ReadOnlySpan<byte> footer, Schema.FooterInterner? interner = null)
     {
