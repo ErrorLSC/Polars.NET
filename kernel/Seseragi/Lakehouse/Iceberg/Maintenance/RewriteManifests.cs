@@ -32,7 +32,6 @@ internal static class RewriteManifests
     /// <exception cref="IcebergException">The table is of format version 1, or other writers committed first every time.</exception>
     public static async ValueTask<Snapshot?> RunAsync(ICommitTarget target, IWritableFileSystem files, bool async, CancellationToken cancellationToken)
     {
-        RetryPolicy retry = RetryPolicy.Of(target.Metadata.Properties);
         List<string> written = [];
         int attempt = 0;
         try
@@ -96,11 +95,11 @@ internal static class RewriteManifests
                     // Another writer committed first: this list is not the table's.
                     await files.DeleteAsync(list, async, CancellationToken.None).ConfigureAwait(false);
                     written.Remove(list);
-                    await retry.AfterLossAsync(target, attempt, $"Rewriting the manifests of the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
+                    await RetryPolicy.AfterLossAsync(target, attempt, $"Rewriting the manifests of the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
                 }
                 foreach (string file in written) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
                 written.Clear();
-                if (attempt > retry.Retries)
+                if (attempt > RetryPolicy.Of(target.Metadata.Properties).Retries)
                     throw new IcebergException($"Rewriting the manifests of the table {target.Name} failed {attempt} times: other writers changed them each time.");
             }
         }

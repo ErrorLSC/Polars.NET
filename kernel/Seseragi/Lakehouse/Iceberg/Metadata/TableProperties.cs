@@ -4,8 +4,9 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 /// <summary>
 /// A table's whole-number properties, read as Java's <c>PropertyUtil</c> reads them (<c>Long.parseLong</c>,
-/// <c>Integer.parseInt</c>): ASCII digits after an optional sign, nothing around them. A value that is not one is
-/// refused, as Java refuses it, rather than passed over for the default.
+/// <c>Integer.parseInt</c>): digits after an optional sign, nothing around them (ASCII digits only: Java also reads
+/// other scripts' decimal digits, which no engine writes). A value that is not one is refused, as Java refuses it,
+/// rather than passed over for the default.
 /// </summary>
 internal static class TableProperties
 {

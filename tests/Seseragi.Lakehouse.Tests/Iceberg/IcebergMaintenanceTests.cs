@@ -378,13 +378,15 @@ public sealed class IcebergMaintenanceTests
     }
 
     [Theory]
-    [InlineData("0", 1)]
-    [InlineData("2", 3)]
-    public async Task An_expiry_that_loses_every_attempt_the_table_allows_is_refused(string retries, int attempts)
+    [InlineData("0", "1", 1)]
+    [InlineData("2", "1", 3)]
+    [InlineData("-3", "1", 1)] // a negative number of retries as none
+    [InlineData("1", "-5", 2)] // a negative wait as none
+    public async Task An_expiry_that_loses_every_attempt_the_table_allows_is_refused(string retries, string wait, int attempts)
     {
         Snapshot[] snapshots = [Bare(1, null, 10_000), Bare(2, 1, 20_000)];
         TableMetadata m = Table(snapshots, [Branch("main", 2)],
-            new() { ["commit.retry.num-retries"] = retries, ["commit.retry.min-wait-ms"] = "1", ["commit.retry.max-wait-ms"] = "2" });
+            new() { ["commit.retry.num-retries"] = retries, ["commit.retry.min-wait-ms"] = wait, ["commit.retry.max-wait-ms"] = "2" });
         var target = new Target(m, m, lost: int.MaxValue);
         var refused = await Assert.ThrowsAsync<IcebergException>(async () =>
             await ExpireSnapshots.RunAsync(target, new LocalFileSystem(Path.GetTempPath()), static _ => null, Now, TimeSpan.Zero, 1, async: true, default));

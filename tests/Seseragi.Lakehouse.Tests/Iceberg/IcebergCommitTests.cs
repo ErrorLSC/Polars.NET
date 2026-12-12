@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -214,6 +215,42 @@ public sealed class IcebergCommitTests
         using var target = new PathTarget(fs, stale, dir.Path);
         if (conflicts) Assert.Throws<IcebergCommitConflictException>(() => delta.Commit(target, fs, TableLocations.Of(stale.Metadata)));
         else delta.Commit(target, fs, TableLocations.Of(stale.Metadata));
+    }
+
+    [Fact]
+    public async Task A_table_whose_number_properties_are_not_numbers_takes_the_change_that_fixes_them()
+    {
+        using var dir = new TempDirectory("iceberg-commit-");
+        var fs = new LocalFileSystem(dir.Path);
+        PathTables.Create(fs, new NewTableMetadata("u", dir.Path, Schema, 1, new PartitionSpec(0, []), new SortOrder(0, []),
+            new Dictionary<string, string> { ["commit.retry.num-retries"] = "four", ["write.metadata.previous-versions-max"] = "x" }, 1, FormatVersion: 2), dir.Path);
+        using (PathTable t = PathTables.Load(fs, dir.Path)!)
+        using (var target = new PathTarget(fs, t, dir.Path))
+            await AlterTable.RunAsync(target, [new TableEdit.UnsetProperties(["commit.retry.num-retries", "write.metadata.previous-versions-max"])], null, async: false, default);
+        TableMetadata m = MetadataFiles.Load(fs).Metadata;
+        Assert.False(m.Properties.ContainsKey("commit.retry.num-retries"));
+        Assert.False(m.Properties.ContainsKey("write.metadata.previous-versions-max"));
+    }
+
+    [Fact]
+    public async Task The_metadata_log_follows_the_properties_the_commit_sets()
+    {
+        // As Java's: a commit that sets previous-versions-max and delete-after-commit cuts the log and deletes what it drops at once.
+        using var dir = new TempDirectory("iceberg-commit-");
+        LocalFileSystem fs = Table(dir.Path); // created, then two appends
+        using (PathTable t = PathTables.Load(fs, dir.Path)!)
+        using (var target = new PathTarget(fs, t, dir.Path))
+            await AlterTable.RunAsync(target, [new TableEdit.UpgradeFormatVersion(2)], null, async: false, default);
+        using (PathTable t = PathTables.Load(fs, dir.Path)!)
+        using (var target = new PathTarget(fs, t, dir.Path))
+            await AlterTable.RunAsync(target, [new TableEdit.SetProperties(new Dictionary<string, string>
+            {
+                ["write.metadata.previous-versions-max"] = "1", ["write.metadata.delete-after-commit.enabled"] = "true",
+            })], null, async: false, default);
+        var loaded = MetadataFiles.Load(fs);
+        // The log keeps the metadata file before; the older ones are deleted with this commit.
+        string kept = Path.GetFileName(Assert.Single(loaded.Metadata.MetadataLog).MetadataFile);
+        Assert.Equal([kept, Path.GetFileName(loaded.Path)], Directory.GetFiles(Path.Combine(dir.Path, "metadata"), "v*.metadata.json").Select(Path.GetFileName).Order());
     }
 
     private static string Relative(TableMetadata m, string path)

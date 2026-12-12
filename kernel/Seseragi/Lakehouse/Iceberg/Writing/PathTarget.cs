@@ -61,12 +61,14 @@ internal sealed class PathTarget(IWritableFileSystem fileSystem, PathTable table
         TableMetadata now = _current.Metadata;
         string? previous = _current.Version == 0 ? null : _current.Location;
         long updated = change.Added?.TimestampMs ?? Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs);
-        int keep = PreviousVersionsMax(now);
+        // As Java's: the log's length and the deletion of the files it drops follow the table's properties as the commit leaves them.
+        IReadOnlyDictionary<string, string> properties = change.PropertiesAfter(now.Properties);
+        int keep = TableProperties.Int(properties, "write.metadata.previous-versions-max") ?? MetadataJson.DefaultPreviousVersionsMax;
         using (NativeBufferWriter json = MetadataJson.Commit(_current.Text, new MetadataCommit(change, previous, now.LastUpdatedMs, updated), keep))
         {
             if (!await CreateNextAsync(json.WrittenMemory, async).ConfigureAwait(false)) return false;
         }
-        if (previous is not null && Flag(now, "write.metadata.delete-after-commit.enabled"))
+        if (previous is not null && Flag(properties, "write.metadata.delete-after-commit.enabled"))
         {
             // Best effort, as Java's: a file left is an orphan file (its removal finds it).
             foreach (string file in MetadataJson.LeftOutOfLog(now, previous, keep))
@@ -87,8 +89,8 @@ internal sealed class PathTarget(IWritableFileSystem fileSystem, PathTable table
         return true;
     }
 
-    private static bool Flag(TableMetadata m, string key) =>
-        m.Properties.TryGetValue(key, out string? v) && v.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+    private static bool Flag(IReadOnlyDictionary<string, string> properties, string key) =>
+        properties.TryGetValue(key, out string? v) && v.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Makes a staged table without a snapshot (nothing was written); not cancelled, as a commit.</summary>
     /// <exception cref="InvalidOperationException">The table is not staged, or was made.</exception>
@@ -127,8 +129,4 @@ internal sealed class PathTarget(IWritableFileSystem fileSystem, PathTable table
     {
         if (!ReferenceEquals(_current, _given)) _current.Dispose();
     }
-
-    /// <summary>How many earlier metadata files the metadata log keeps (<c>write.metadata.previous-versions-max</c>).</summary>
-    private static int PreviousVersionsMax(TableMetadata m) =>
-        TableProperties.Int(m.Properties, "write.metadata.previous-versions-max") ?? MetadataJson.DefaultPreviousVersionsMax;
 }

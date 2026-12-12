@@ -135,7 +135,6 @@ internal static class SnapshotProducer
                 addedDeleteManifests.Add(new ManifestFile(location, manifestLength, deleteSpec.SpecId, ManifestContent.Deletes, 0, 0, snapshotId,
                     deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(ManifestWriter.PartitionType(deleteSpec, written), deletes), null));
             }
-            RetryPolicy retry = RetryPolicy.Of(m.Properties);
             for (int attempt = 1; ; attempt++)
             {
                 TableMetadata now = target.Metadata;
@@ -220,7 +219,7 @@ internal static class SnapshotProducer
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
                 foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
                 attemptFiles.Clear();
-                await retry.AfterLossAsync(target, attempt, $"The commit to the table {name}", async, cancellationToken).ConfigureAwait(false);
+                await RetryPolicy.AfterLossAsync(target, attempt, $"The commit to the table {name}", async, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception e) when (e is not IcebergCommitStateUnknownException)

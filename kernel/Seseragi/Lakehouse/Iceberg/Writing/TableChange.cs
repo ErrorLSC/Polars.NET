@@ -146,6 +146,21 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
     public Snapshot? Added => Updates.OfType<TableUpdate.AddSnapshot>().LastOrDefault()?.Snapshot;
 
     /// <summary>The snapshots this change removes.</summary>
+    /// <summary>The table's properties as this change leaves <paramref name="before"/> (its sets and removals in order).</summary>
+    public IReadOnlyDictionary<string, string> PropertiesAfter(IReadOnlyDictionary<string, string> before)
+    {
+        if (!Updates.Any(static u => u is TableUpdate.SetProperties or TableUpdate.RemoveProperties)) return before;
+        Dictionary<string, string> after = new(before, StringComparer.Ordinal);
+        foreach (TableUpdate update in Updates)
+        {
+            if (update is TableUpdate.SetProperties set)
+                foreach ((string key, string value) in set.Updates) after[key] = value;
+            else if (update is TableUpdate.RemoveProperties removed)
+                foreach (string key in removed.Removals) after.Remove(key);
+        }
+        return after;
+    }
+
     public IEnumerable<long> RemovedSnapshots => Updates.OfType<TableUpdate.RemoveSnapshots>().SelectMany(static r => r.SnapshotIds);
 
     /// <summary>The refs this change removes.</summary>

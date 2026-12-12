@@ -28,7 +28,6 @@ internal static class AlterTable
         bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(edits);
-        RetryPolicy retry = RetryPolicy.Of(target.Metadata.Properties);
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
@@ -58,7 +57,7 @@ internal static class AlterTable
             }
             // Another writer committed first: this attempt's empty snapshot is not the table's.
             if (empty is { } lost) await lost.store.DeleteAsync(lost.list, async, CancellationToken.None).ConfigureAwait(false);
-            await retry.AfterLossAsync(target, attempt, $"The change to the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
+            await RetryPolicy.AfterLossAsync(target, attempt, $"The change to the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
         }
     }
 

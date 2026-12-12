@@ -113,7 +113,6 @@ internal static class ExpireSnapshots
     public static async ValueTask<ExpiredSnapshots> RunAsync(ICommitTarget target, IFileSystem reader, Func<string, (IWritableFileSystem FileSystem, string Path)?> place,
         long nowMs, TimeSpan? olderThan, int? retainLast, bool async, CancellationToken cancellationToken)
     {
-        RetryPolicy retry = RetryPolicy.Of(target.Metadata.Properties);
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
@@ -131,7 +130,7 @@ internal static class ExpireSnapshots
                 await DeleteAsync(doomed, place, target.Name, $"The snapshots of the table {target.Name} expired", async, CancellationToken.None).ConfigureAwait(false);
                 return new ExpiredSnapshots([.. plan.Snapshots], plan.Refs, doomed);
             }
-            await retry.AfterLossAsync(target, attempt, $"The expiry of snapshots of the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
+            await RetryPolicy.AfterLossAsync(target, attempt, $"The expiry of snapshots of the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
         }
     }
 

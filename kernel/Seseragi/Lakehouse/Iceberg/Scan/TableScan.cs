@@ -394,11 +394,11 @@ internal sealed class TableScan
 
     /// <summary>The format of a data or delete file: Parquet, Avro or ORC (the formats this kernel reads), whatever its case.</summary>
     /// <exception cref="IcebergException">The file is of another format.</exception>
-    public static TableFileFormat FormatOf(ContentFile file) => file.FileFormat.ToUpperInvariant() switch
+    public static TableFileFormat FormatOf(ContentFile file) => file.FileFormat switch
     {
-        "PARQUET" => TableFileFormat.Parquet,
-        "AVRO" => TableFileFormat.Avro,
-        "ORC" => TableFileFormat.Orc,
+        var f when f.Equals("PARQUET", StringComparison.OrdinalIgnoreCase) => TableFileFormat.Parquet,
+        var f when f.Equals("AVRO", StringComparison.OrdinalIgnoreCase) => TableFileFormat.Avro,
+        var f when f.Equals("ORC", StringComparison.OrdinalIgnoreCase) => TableFileFormat.Orc,
         _ => throw new IcebergException(file.Content switch
         {
             FileContent.Data => $"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet, Avro or ORC.",

@@ -71,7 +71,6 @@ internal static class CherryPick
     {
         if ((snapshotId is null) == (wapId is null)) throw new ArgumentException("A cherry-pick names its snapshot by its id or by its write-audit-publish id.");
         string name = target.Name;
-        RetryPolicy retry = RetryPolicy.Of(target.Metadata.Properties);
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
@@ -100,7 +99,7 @@ internal static class CherryPick
             cancellationToken.ThrowIfCancellationRequested();
             var forward = new TableChange([TableChange.Moved(m, "main", picked.SnapshotId)], TableChange.RefsAsSeen(m, "main"));
             if (await target.TryCommitAsync(forward, async).ConfigureAwait(false)) return picked;
-            await retry.AfterLossAsync(target, attempt, $"The cherry-pick to the table {name}", async, cancellationToken).ConfigureAwait(false);
+            await RetryPolicy.AfterLossAsync(target, attempt, $"The cherry-pick to the table {name}", async, cancellationToken).ConfigureAwait(false);
         }
     }
 
