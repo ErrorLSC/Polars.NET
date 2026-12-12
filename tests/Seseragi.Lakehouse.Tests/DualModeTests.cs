@@ -66,10 +66,12 @@ public class DualModeTests
             Assert.Equal(4, (async ? await range : Completed(range))!.Value.Count);
             Assert.Equal("3456"u8.ToArray(), middle);
 
-            ValueTask<ObjectTail?> tail = client.GetTailAsync(key, 3, async, default);
-            ObjectTail end = (async ? await tail : Completed(tail))!;
-            Assert.Equal("789"u8.ToArray(), end.Tail);
-            Assert.Equal(10, end.Size);
+            ValueTask<FileTail?> tail = client.GetTailAsync(key, 3, async, default);
+            using (FileTail end = (async ? await tail : Completed(tail))!)
+            {
+                Assert.Equal("789"u8.ToArray(), end.Span.ToArray());
+                Assert.Equal(10, end.Size);
+            }
 
             ValueTask<ObjectUpload> started = client.StartUploadAsync($"t/{async}-parts.bin", create: true, async, default);
             ObjectUpload upload = async ? await started : Completed(started);
@@ -144,7 +146,7 @@ public class DualModeTests
             ValueTask<FileRead?> missing = fs.ReadRangeAsync($"{async}/none.bin", 0, two, null, async, default);
             Assert.Null(async ? await missing : Completed(missing));
             ValueTask<FileTail?> tail = fs.ReadTailAsync(path, 3, async, default);
-            Assert.Equal("ld!"u8.ToArray(), (async ? await tail : Completed(tail))!.Value.Bytes);
+            using (FileTail end = (async ? await tail : Completed(tail))!) Assert.Equal("ld!"u8.ToArray(), end.Span.ToArray());
 
             // A file of several parts, streamed and committed in the mode of the call.
             await using (FileWriteStream stream = fs.OpenWrite($"{async}/big.bin", createOnly: true))
@@ -201,6 +203,7 @@ public class DualModeTests
             File.WriteAllBytes(Path.Combine(dir, "f.bin"), [.. Enumerable.Range(0, 100_000).Select(i => (byte)i)]);
             var store = new FileSystemStore(new StrictFileSystem(new LocalFileSystem(dir), asynchronous: true), "mem://root");
             IRandomAccess file = (await store.OpenAsync("mem://root/f.bin"))!;
+            using var owner = (IDisposable)file; // the source holds the end it read
             byte[] head = new byte[4];
             Assert.Equal(4, await file.ReadAtAsync(0, head, default));
             Assert.Equal([0, 1, 2, 3], head);

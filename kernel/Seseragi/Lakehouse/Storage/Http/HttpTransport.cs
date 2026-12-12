@@ -23,6 +23,9 @@ internal sealed class StoreResponse(HttpStatusCode status, HttpResponseHeaders h
 
     public void Dispose() => Interlocked.Exchange(ref _body, null)?.Dispose();
 
+    /// <summary>Takes the body over (the caller disposes it); the answer is left without one. Null when there is none.</summary>
+    public NativeBufferWriter? TakeBody() => Interlocked.Exchange(ref _body, null);
+
     /// <summary>The answer of a sender, its body taken over.</summary>
     internal static StoreResponse From(HttpAnswer answer) =>
         new(answer.Status, answer.Headers, answer.ContentHeaders, answer.TakeBody(), answer.Retried);

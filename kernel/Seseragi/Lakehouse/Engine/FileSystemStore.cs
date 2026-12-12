@@ -1,7 +1,5 @@
 using System.Runtime.CompilerServices;
 using Kaminari.Seseragi.Files.IO;
-using Kaminari.Sazanami.Buffers;
-using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Engine;
 
@@ -94,18 +92,24 @@ public sealed class FileSystemStore : IWritableFileStore
     }
 
     /// <summary>The file at a path, from a read of its last byte; null when there is none.</summary>
-    public async ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) =>
-        await TailAsync(path, 1, cancellationToken).ConfigureAwait(false) is { } tail ? new StoredFile(path, tail.Size, null, tail.Version) : null;
+    public async ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default)
+    {
+        using FileTail? tail = await TailAsync(path, 1, cancellationToken).ConfigureAwait(false);
+        return tail is null ? null : new StoredFile(path, tail.Size, null, tail.Version);
+    }
 
     /// <summary>Opens a file whose size is known: nothing is read until it is.</summary>
     public ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default) =>
         ValueTask.FromResult<IRandomAccess>(new Source(this, file.Path, Relative(file.Path), file.Size, file.ETag, null));
 
-    /// <summary>Opens a file with one read of its last bytes (its size, footer and version); null when there is none.</summary>
+    /// <summary>
+    /// Opens a file with one read of its last bytes (its size, footer and version), held by the source until it is
+    /// disposed; null when there is none.
+    /// </summary>
     public async ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default)
     {
         if (await TailAsync(path, TailRead, cancellationToken).ConfigureAwait(false) is not { } tail) return null;
-        return new Source(this, path, Relative(path), tail.Size, tail.Version, tail.Bytes);
+        return new Source(this, path, Relative(path), tail.Size, tail.Version, tail);
     }
 
     private async ValueTask<FileTail?> TailAsync(string path, int length, CancellationToken cancellationToken)
@@ -123,53 +127,17 @@ public sealed class FileSystemStore : IWritableFileStore
         }
     }
 
-    /// <summary>A file read by ranges at the version first seen; its last bytes, read when it was opened, held.</summary>
-    private sealed class Source(FileSystemStore store, string path, string relative, long length, string? version, byte[]? tail)
-        : IRandomAccess, IStoredSource
+    /// <summary>
+    /// A file of the store read by ranges at the version first seen, its last bytes held when they were read on opening
+    /// (<see cref="FileSystemRandomAccess"/>); failures name its URL and explain refused credentials.
+    /// </summary>
+    private sealed class Source(FileSystemStore store, string path, string relative, long length, string? version, FileTail? tail)
+        : FileSystemRandomAccess(store._fileSystem, relative, length, version, tail), IStoredSource
     {
-        private string? _version = version;
+        public StoredFile Stored => new(path, Length, null, Version);
 
-        public long Length => length;
+        protected override string Name => path;
 
-        public StoredFile Stored => new(path, length, null, Volatile.Read(ref _version));
-
-        public unsafe int ReadAt(long offset, Span<byte> destination)
-        {
-            int count = (int)Math.Clamp(length - offset, 0, destination.Length);
-            if (count == 0 || Held(offset, destination[..count])) return count;
-            // The span as memory for the one blocking read: it completes before the span is unpinned.
-            fixed (byte* pointer = destination)
-                return DualMode.Sync(ReadAsync(offset, new PointerMemory(pointer, count).Memory, async: false, CancellationToken.None));
-        }
-
-        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
-        {
-            int count = (int)Math.Clamp(length - offset, 0, destination.Length);
-            if (count == 0 || Held(offset, destination.Span[..count])) return ValueTask.FromResult(count);
-            return ReadAsync(offset, destination[..count], async: true, cancellationToken);
-        }
-
-        private bool Held(long offset, Span<byte> destination)
-        {
-            if (tail is null || offset < length - tail.Length) return false;
-            tail.AsSpan((int)(offset - (length - tail.Length)), destination.Length).CopyTo(destination);
-            return true;
-        }
-
-        private async ValueTask<int> ReadAsync(long offset, Memory<byte> destination, bool async, CancellationToken cancellationToken)
-        {
-            try
-            {
-                FileRead read = await store._fileSystem.ReadRangeAsync(relative, offset, destination, Volatile.Read(ref _version), async, cancellationToken)
-                                    .ConfigureAwait(false)
-                                ?? throw new FileNotFoundException($"'{path}' no longer exists.", path);
-                if (read.Version is not null) Interlocked.CompareExchange(ref _version, read.Version, null); // required from now on
-                return read.Count;
-            }
-            catch (Exception e) when (e is not (IOException or OperationCanceledException))
-            {
-                throw new IOException($"{path}: {Explained(e)}", e);
-            }
-        }
+        protected override Exception Failure(Exception e) => new IOException($"{path}: {Explained(e)}", e);
     }
 }

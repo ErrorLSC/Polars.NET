@@ -38,7 +38,7 @@ public static class ParquetFooters
         {
             await WorkGroup.ForAsync(paths.Count, Parallelism, async (i, ct) =>
             {
-                FileTail end = (async
+                using FileTail end = (async
                                    ? await tails.ReadTailAsync(paths[i], ParquetMetadata.TailGuess, async: true, ct).ConfigureAwait(false)
                                    : tails.ReadTail(paths[i], ParquetMetadata.TailGuess))
                                ?? throw Missing(paths[i]);
@@ -98,7 +98,8 @@ public static class ParquetFooters
         FileRead read = await fileSystem.ReadRangeAsync(path, size - guess, tail, null, async, cancellationToken).ConfigureAwait(false)
                         ?? throw new FileNotFoundException($"{path} does not exist.", path);
         if (read.Count != guess) throw new ParquetFormatException($"{path} is shorter than its listed size.");
-        return await FooterFromTailAsync(fileSystem, path, new FileTail(tail, size), async, cancellationToken).ConfigureAwait(false);
+        using var end = new FileTail(tail, size);
+        return await FooterFromTailAsync(fileSystem, path, end, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -115,9 +116,9 @@ public static class ParquetFooters
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        var (offset, length) = ParquetMetadata.FooterRange(end.Bytes, end.Size, path);
-        long tailStart = end.Size - end.Bytes.Length;
-        if (offset >= tailStart) return ParquetMetadata.Parse(end.Bytes.AsSpan((int)(offset - tailStart), length));
+        var (offset, length) = ParquetMetadata.FooterRange(end.Span, end.Size, path);
+        long tailStart = end.Size - end.Length;
+        if (offset >= tailStart) return ParquetMetadata.Parse(end.Span.Slice((int)(offset - tailStart), length));
         using var footer = new NativeBufferWriter(length);
         Memory<byte> bytes = footer.GetMemory(length)[..length];
         FileRead read = await fileSystem.ReadRangeAsync(path, offset, bytes, null, async, cancellationToken).ConfigureAwait(false)

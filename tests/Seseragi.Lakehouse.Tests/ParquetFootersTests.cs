@@ -77,7 +77,7 @@ public class ParquetFootersTests
     {
         string file = DataFiles()[0];
         byte[] whole = File.ReadAllBytes(Path.Combine(Table, file));
-        var end = new FileTail(whole[^16..], whole.Length); // the footer's length and magic only: the footer is read apart
+        using var end = new FileTail(whole[^16..], whole.Length); // the footer's length and magic only: the footer is read apart
         var local = new LocalFileSystem(Table);
         Assert.True(ParquetFooters.FooterFromTail(local, file, end).RowCount > 0);
         Assert.Equal($"{file} is shorter than its footer says (it may have changed while read).",
@@ -99,9 +99,10 @@ public class ParquetFootersTests
         var local = new LocalFileSystem(Table);
         string file = DataFiles()[0];
         long size = new FileInfo(Path.Combine(Table, file)).Length;
-        FileTail full = local.ReadTail(file, ParquetMetadata.TailGuess)!.Value;
+        using FileTail full = local.ReadTail(file, ParquetMetadata.TailGuess)!;
         var counting = new Counting(local, tails: true);
-        ParquetMetadata footer = ParquetFooters.FooterFromTail(counting, file, new FileTail(full.Bytes[^16..], size));
+        using var end = new FileTail(full.Memory[^16..], size);
+        ParquetMetadata footer = ParquetFooters.FooterFromTail(counting, file, end);
         Assert.Equal(ParquetFooters.FooterFromTail(local, file, full).RowCount, footer.RowCount);
         Assert.Equal(1, counting.Ranges);
     }
@@ -115,10 +116,12 @@ public class ParquetFootersTests
         {
             var fs = new LocalFileSystem(root);
             fs.Overwrite("a.bin", new byte[] { 1, 2, 3, 4, 5 });
-            FileTail tail = fs.ReadTail("a.bin", 2)!.Value;
-            Assert.Equal([4, 5], tail.Bytes);
-            Assert.Equal(5, tail.Size);
-            Assert.Equal([1, 2, 3, 4, 5], fs.ReadTail("a.bin", 99)!.Value.Bytes);
+            using (FileTail tail = fs.ReadTail("a.bin", 2)!)
+            {
+                Assert.Equal([4, 5], tail.Span.ToArray());
+                Assert.Equal(5, tail.Size);
+            }
+            using (FileTail all = fs.ReadTail("a.bin", 99)!) Assert.Equal([1, 2, 3, 4, 5], all.Span.ToArray());
             Assert.Null(fs.ReadTail("none.bin", 2));
         }
         finally
@@ -130,12 +133,15 @@ public class ParquetFootersTests
     [Fact]
     public void SuffixAnswers_GiveTheSize_FromTheContentRange_OrTheWholeBody()
     {
-        byte[] body = new byte[100];
-        Assert.Equal(1000, Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 900-999/1000", body, 100)!.Value.Size);
-        var whole = Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.OK, null, new byte[250], 100)!.Value;
-        Assert.Equal((250L, 100), (whole.Size, whole.Tail.Length));
-        Assert.Equal(0, Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes */0", [], 100)!.Value.Size);
-        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "nonsense", body, 100));
-        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, null, body, 100));
+        Assert.Equal((Range.All, 1000L), Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 900-999/1000", 100, 100));
+        // The whole object sent: its end, of the length asked (all of it when shorter).
+        var whole = Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.OK, null, 250, 100)!.Value;
+        Assert.Equal((150, 100, 250L), (whole.Tail.GetOffsetAndLength(250).Offset, whole.Tail.GetOffsetAndLength(250).Length, whole.Size));
+        Assert.Equal((Range.All, 50L), Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.OK, null, 50, 100));
+        Assert.Equal(0, Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes */0", 0, 100)!.Value.Size);
+        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "nonsense", 100, 100));
+        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, null, 100, 100));
+        // A body longer than the size the answer gives is not believed (the end is read by the object's properties).
+        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 0-99/50", 100, 100));
     }
 }

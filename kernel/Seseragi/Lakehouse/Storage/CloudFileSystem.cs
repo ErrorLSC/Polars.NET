@@ -170,9 +170,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         var (client, key) = await ResolveAsync(path, async, cancellationToken).ConfigureAwait(false);
-        return await client.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false) is { } tail
-            ? new FileTail(tail.Tail, tail.Size, tail.Version)
-            : null;
+        return await client.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

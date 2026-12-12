@@ -1,6 +1,7 @@
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Buffers;
+using Kaminari.Sazanami.Buffers;
 using Microsoft.Win32.SafeHandles;
 
 namespace Kaminari.Seseragi.Lakehouse.Engine;
@@ -123,23 +124,33 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     private FileTail? ReadTail(string path, int length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
+        SafeFileHandle file;
         try
         {
-            using FileStream stream = File.OpenRead(Resolve(path));
-            long size = stream.Length;
+            file = File.OpenHandle(Resolve(path));
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+        using (file)
+        {
+            long size = RandomAccess.GetLength(file);
             int count = (int)Math.Min(length, size);
-            stream.Seek(size - count, SeekOrigin.Begin);
-            var buffer = new byte[count];
-            stream.ReadExactly(buffer);
-            return new FileTail(buffer, size);
-        }
-        catch (FileNotFoundException)
-        {
-            return null;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            return null;
+            if (count == 0) return new FileTail(default, size);
+            // Read into before it is looked at (the tail is cut to what was read): taken as it is.
+            var tail = new NativeByteBuffer(count, pooled: true);
+            try
+            {
+                int total = 0;
+                while (total < count && RandomAccess.Read(file, tail.Span[total..count], size - count + total) is var read and > 0) total += read;
+                return new FileTail(tail.Memory[..total], size, owner: tail);
+            }
+            catch
+            {
+                tail.Release();
+                throw;
+            }
         }
     }
 

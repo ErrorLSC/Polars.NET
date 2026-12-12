@@ -229,9 +229,20 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         cancellationToken.ThrowIfCancellationRequested();
         if (Outside(ref path) is { } store) return store.ReadTailAsync(path, length, async, cancellationToken);
         NativeBindings.pl_storage_read_tail(_handle!, path, (ulong)length, out FfiBuffer raw, out ulong size, out bool found);
-        byte[] bytes = NativeBuffer.TakeToArray(raw);
-        ErrorHelper.CheckVoid();
-        return ValueTask.FromResult(found ? new FileTail(bytes, (long)size) : (FileTail?)null);
+        // The native buffer is the tail's (no copy); freed here when there is no tail to give it to.
+        NativeBuffer bytes = NativeBuffer.Take(raw);
+        try
+        {
+            ErrorHelper.CheckVoid();
+        }
+        catch
+        {
+            ((IDisposable)bytes).Dispose();
+            throw;
+        }
+        if (found) return ValueTask.FromResult<FileTail?>(new FileTail(bytes.Memory, (long)size, owner: bytes));
+        ((IDisposable)bytes).Dispose();
+        return ValueTask.FromResult<FileTail?>(null);
     }
 
     /// <summary>

@@ -105,6 +105,7 @@ public sealed class FileSystemStoreTests : IDisposable
         fs.Overwrite("f.parquet", bytes);
         var store = new FileSystemStore(fs, Root);
         IRandomAccess source = (await store.OpenAsync($"{Root}/f.parquet"))!;
+        using var owner = (IDisposable)source; // the source holds the end it read
         Assert.Equal(bytes.Length, source.Length);
         byte[] end = new byte[100];
         Assert.Equal(100, await source.ReadAtAsync(bytes.Length - 100, end, default));
@@ -113,6 +114,9 @@ public sealed class FileSystemStoreTests : IDisposable
         fs.Overwrite("f.parquet", bytes); // another version
         var error = await Assert.ThrowsAnyAsync<IOException>(async () => await source.ReadAtAsync(0, new byte[100], default));
         Assert.Contains("changed", error.Message);
+        // Released, the end is no longer served.
+        owner.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await source.ReadAtAsync(bytes.Length - 100, end, default));
     }
 
     /// <summary>A writable file system's store writes through it: whole files at commit, below the root; a read-only one refuses.</summary>
@@ -195,5 +199,5 @@ public sealed class FileSystemStoreTests : IDisposable
         }
 
         public override async ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken) =>
-            await base.ReadTailAsync(path, length, async, cancellationToken) is { } tail ? tail with { Version = Version(path) } : null;
+            await base.ReadTailAsync(path, length, async, cancellationToken) is { } tail ? new FileTail(tail.Memory, tail.Size, Version(path), owner: tail) : null;
     }}

@@ -3,6 +3,7 @@ using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -83,6 +84,30 @@ public class CheckpointSideBySideTests
         var e = Assert.Throws<DeltaException>(() => CheckpointReader.Read(fs, "_delta_log/00000000000000000001.checkpoint.parquet", file.Length, CheckpointContent.All));
         string expected = protocolRow < txnRow ? "A 'protocol' action lacks the required field 'minWriterVersion'." : "A 'txn' action lacks the required field 'version'.";
         Assert.Equal(expected, e.Message);
+    }
+
+    [Fact]
+    public void ACheckpointOfUnknownSize_IsReadByItsEnd_OrWhole()
+    {
+        string[] rows = [.. Enumerable.Range(1, 5).Select(n => $$$"""{"add":{"path":"f{{{n}}}.parquet","size":{{{n}}},"modificationTime":1,"dataChange":true}}""")];
+        byte[] file = CheckpointParquet.Write(CheckpointParquet.Classic(), rows);
+        const string Checkpoint = "_delta_log/00000000000000000001.checkpoint.parquet";
+        string dir = Directory.CreateTempSubdirectory("seseragi-checkpoint-size-").FullName;
+        try
+        {
+            var local = new LocalFileSystem(dir);
+            local.Overwrite(Checkpoint, file);
+            Assert.Equal(5, Adds(local, file.Length));
+            Assert.Equal(5, Adds(local, 0)); // the size from a read of its end
+            Assert.Equal(5, Adds(new MemoryFileSystem().PutBytes(Checkpoint, file), 0)); // no tail reads: the whole file
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+
+        static int Adds(IFileSystem fs, long size) =>
+            CheckpointReader.Read(fs, Checkpoint, size, CheckpointContent.All).OfType<AddAction>().Count();
     }
 
     // The checkpoint's batches read in order on this thread, with one set of shared values.

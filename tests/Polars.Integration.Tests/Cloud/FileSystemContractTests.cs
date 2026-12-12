@@ -241,17 +241,23 @@ public abstract class FileSystemContract
         fs.Overwrite("dir/data.bin", content);
         Assert.True(fs.TryCreate("empty", ReadOnlyMemory<byte>.Empty));
 
-        FileTail end = tails.ReadTail("dir/data.bin", 10)!.Value;
-        Assert.Equal(100, end.Size);
-        Assert.Equal(content[^10..], end.Bytes);
-        FileTail all = tails.ReadTail("dir/data.bin", 1000)!.Value;
-        Assert.Equal(100, all.Size);
-        Assert.Equal(content, all.Bytes);
-        FileTail empty = tails.ReadTail("empty", 10)!.Value;
-        Assert.Equal(0, empty.Size);
-        Assert.Empty(empty.Bytes);
+        using (FileTail end = tails.ReadTail("dir/data.bin", 10)!)
+        {
+            Assert.Equal(100, end.Size);
+            Assert.Equal(content[^10..], end.Span.ToArray());
+        }
+        using (FileTail all = tails.ReadTail("dir/data.bin", 1000)!)
+        {
+            Assert.Equal(100, all.Size);
+            Assert.Equal(content, all.Span.ToArray());
+        }
+        using (FileTail empty = tails.ReadTail("empty", 10)!)
+        {
+            Assert.Equal(0, empty.Size);
+            Assert.True(empty.Span.IsEmpty);
+        }
         Assert.Null(tails.ReadTail("missing.bin", 10));
-        Assert.Equal(content[^4..], tails.ReadTail(AbsoluteUri(root, "dir/data.bin"), 4)!.Value.Bytes);
+        using (FileTail outside = tails.ReadTail(AbsoluteUri(root, "dir/data.bin"), 4)!) Assert.Equal(content[^4..], outside.Span.ToArray());
     });
 
     [Fact]
@@ -987,9 +993,11 @@ public sealed class ManagedGcsFileSystemContractTests(FakeGcsFixture gcs) : File
         string file = Path.GetRelativePath(local, Directory.EnumerateFiles(local, "*.parquet").First()).Replace('\\', '/');
         byte[] bytes = File.ReadAllBytes(Path.Combine(local, file));
         using var native = new ObjectStoreFileSystem($"gs://{FakeGcsFixture.BucketName}/{FakeGcsFixture.Prefix}/{table}", GcsKeys.Args(gcs), ObjectStoreBackend.Native);
-        FileTail tail = native.ReadTail(file, 100)!.Value;
-        Assert.Equal(bytes.Length, tail.Size);
-        Assert.Equal(bytes[^100..], tail.Bytes);
+        using (FileTail tail = native.ReadTail(file, 100)!)
+        {
+            Assert.Equal(bytes.Length, tail.Size);
+            Assert.Equal(bytes[^100..], tail.Span.ToArray());
+        }
         Assert.Null(native.ReadTail("missing.parquet", 100));
     }
 
@@ -1297,7 +1305,10 @@ public sealed class ManagedTailRequestTests(MinioFixture minio, AzuriteFixture a
     {
         fs.Overwrite("t.bin", new byte[1000]);
         int count = Kaminari.Seseragi.Lakehouse.Storage.Http.HttpTransport.CountRequests(() =>
-            Assert.Equal(1000, fs.ReadTail("t.bin", 100)!.Value.Size));
+        {
+            using FileTail tail = fs.ReadTail("t.bin", 100)!;
+            Assert.Equal(1000, tail.Size);
+        });
         return count;
     }
 

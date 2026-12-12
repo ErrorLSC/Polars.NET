@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Engine;
 using System.Buffers;
 using System.Globalization;
 using System.Net;
@@ -183,7 +184,7 @@ internal sealed class AzureClient : ObjectStoreClient
     /// The end of a blob: its properties (Azure has no suffix ranges), then a ranged read of that version (the size
     /// and version both from the first request).
     /// </summary>
-    public override async ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
+    public override async ValueTask<FileTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
         ObjectInfo? info = null;
         string? etag = await SendAsync(HttpMethod.Head, BlobPath(key), null, (response, _, _) =>
@@ -195,15 +196,7 @@ internal sealed class AzureClient : ObjectStoreClient
             return ValueTask.FromResult(response.Headers.ETag?.ToString());
         }, async, cancellationToken).ConfigureAwait(false);
         if (info is not { } blob) return null;
-        int count = (int)Math.Min(length, blob.Size);
-        byte[] tail = new byte[count];
-        if (count > 0)
-        {
-            if (await ReadRangeAsync(key, blob.Size - count, tail, etag, async, cancellationToken).ConfigureAwait(false) is not { } read) return null;
-            if (read.Count != count)
-                throw new StorageException($"Failed to read the end of '{key}': the blob changed while it was read.", HttpStatusCode.PreconditionFailed);
-        }
-        return new ObjectTail(tail, blob.Size, etag);
+        return await RangeTailAsync(key, blob.Size, length, etag, requireAll: true, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

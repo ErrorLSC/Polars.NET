@@ -201,8 +201,11 @@ internal static class CheckpointReader
     private static async ValueTask<ParquetFile> OpenAsync(IFileSystem fileSystem, string path, long size, bool async, CancellationToken cancellationToken)
     {
         if (size <= 0 && fileSystem is ITailReadable { CanReadTails: true } tails)
-            size = (await tails.ReadTailAsync(path, 8, async, cancellationToken).ConfigureAwait(false)
-                    ?? throw new FileNotFoundException($"{path} does not exist.", path)).Size;
+        {
+            using FileTail end = await tails.ReadTailAsync(path, 8, async, cancellationToken).ConfigureAwait(false)
+                                 ?? throw new FileNotFoundException($"{path} does not exist.", path);
+            size = end.Size; // the size only
+        }
         if (size > 0)
         {
             var source = new FileSystemRandomAccess(fileSystem, path, size);

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Net;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
@@ -14,9 +15,6 @@ internal readonly record struct ObjectInfo(string Key, long Size, DateTimeOffset
 
 /// <summary>A ranged read: the bytes copied, and what the answer told of the object (its size, its version).</summary>
 internal readonly record struct RangeRead(int Count, long? Size, string? Version);
-
-/// <summary>An object's last bytes, its size and its version (when the store tells it).</summary>
-internal sealed record ObjectTail(byte[] Tail, long Size, string? Version);
 
 /// <summary>
 /// The requests a file system needs from one bucket (or container) of an object store. Keys are plain text, never
@@ -85,18 +83,44 @@ internal abstract class ObjectStoreClient
     /// store tells it), or null when there is none. By default its properties, then a ranged read; stores with suffix
     /// ranges do it in one request.
     /// </summary>
-    public virtual ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken) =>
+    public virtual ValueTask<FileTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken) =>
         PropertiesTailAsync(key, length, async, cancellationToken);
 
     /// <summary>The end of an object by its properties, then a ranged read.</summary>
-    protected async ValueTask<ObjectTail?> PropertiesTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
+    protected async ValueTask<FileTail?> PropertiesTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
         if (await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is not { } info) return null;
-        int count = (int)Math.Min(length, info.Size);
-        if (count == 0) return new ObjectTail([], info.Size, null);
-        byte[] tail = new byte[count]; // a tail stays managed (a FileTail holds it)
-        if (await ReadRangeAsync(key, info.Size - count, tail, null, async, cancellationToken).ConfigureAwait(false) is not { } read) return null;
-        return new ObjectTail(read.Count == count ? tail : tail[..read.Count], info.Size, read.Version);
+        return await RangeTailAsync(key, info.Size, length, null, requireAll: false, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The last <paramref name="length"/> bytes of an object of <paramref name="size"/> bytes by a ranged read (of
+    /// <paramref name="version"/> when given), into native memory the tail owns; null when there is no object. With
+    /// <paramref name="requireAll"/>, a read that ends early fails (412: the object changed); else the tail is cut to it.
+    /// </summary>
+    protected async ValueTask<FileTail?> RangeTailAsync(string key, long size, int length, string? version, bool requireAll, bool async,
+        CancellationToken cancellationToken)
+    {
+        int count = (int)Math.Min(length, size);
+        if (count == 0) return new FileTail(default, size, version);
+        // Read into before it is looked at (the tail is cut to what was read): taken as it is.
+        var tail = new NativeByteBuffer(count, pooled: true);
+        try
+        {
+            if (await ReadRangeAsync(key, size - count, tail.Memory[..count], version, async, cancellationToken).ConfigureAwait(false) is not { } read)
+            {
+                tail.Release();
+                return null;
+            }
+            if (requireAll && read.Count != count)
+                throw new StorageException($"Failed to read the end of '{key}': the object changed while it was read.", HttpStatusCode.PreconditionFailed);
+            return new FileTail(tail.Memory[..read.Count], size, read.Version ?? version, owner: tail);
+        }
+        catch
+        {
+            tail.Release();
+            throw;
+        }
     }
 
     /// <summary>Whether the object holds exactly <paramref name="content"/> (read into native memory).</summary>
@@ -111,7 +135,7 @@ internal abstract class ObjectStoreClient
     /// 404, its properties and a ranged read when the answer does not give the size (an empty object's 416, a
     /// <c>Content-Range</c> the store writes in another form).
     /// </summary>
-    protected async ValueTask<ObjectTail?> SuffixTailAsync(
+    protected async ValueTask<FileTail?> SuffixTailAsync(
         StoreResponse answer, string? version, string key, int length, bool async, CancellationToken cancellationToken)
     {
         using (StoreResponse response = answer)
@@ -122,26 +146,46 @@ internal abstract class ObjectStoreClient
                 if (!response.IsSuccess) throw Failure(response, $"read the end of '{key}'");
                 // Read raw: stores write an empty object's range in forms the header parser refuses ("bytes 0--1/0").
                 string? contentRange = response.ContentHeaders.NonValidated.TryGetValues("Content-Range", out var values) ? values.ToString() : null;
-                if (SuffixAnswer(response.Status, contentRange, response.Body, length) is var (tail, size)) return new ObjectTail(tail, size, version);
+                if (SuffixAnswer(response.Status, contentRange, response.Body.Length, length) is var (tail, size)) return Tail(response, tail, size, version);
             }
         }
         return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// The tail and size from an answer to a suffix range request (<c>bytes=-N</c>): 206 with
-    /// <c>Content-Range: bytes first-last/size</c>, or 200 with the whole object; null when the answer is neither.
+    /// Where the tail lies in the body of an answer to a suffix range request (<c>bytes=-N</c>), of
+    /// <paramref name="body"/> bytes, and the object's size: 206 with <c>Content-Range: bytes first-last/size</c> (the
+    /// whole body), or 200 with the whole object (its last <paramref name="length"/> bytes); null when the answer is
+    /// neither.
     /// </summary>
-    internal static (byte[] Tail, long Size)? SuffixAnswer(System.Net.HttpStatusCode status, string? contentRange, ReadOnlySpan<byte> body, int length)
+    internal static (Range Tail, long Size)? SuffixAnswer(System.Net.HttpStatusCode status, string? contentRange, int body, int length)
     {
-        if (status == System.Net.HttpStatusCode.OK)
-            return ((body.Length <= length ? body : body[^length..]).ToArray(), body.Length);
+        if (status == System.Net.HttpStatusCode.OK) return (body <= length ? Range.All : (body - length).., body);
         if (status != System.Net.HttpStatusCode.PartialContent || contentRange is null) return null;
         int slash = contentRange.LastIndexOf('/');
         if (slash < 0 || !long.TryParse(contentRange.AsSpan(slash + 1), System.Globalization.NumberStyles.None,
-                System.Globalization.CultureInfo.InvariantCulture, out long size))
+                System.Globalization.CultureInfo.InvariantCulture, out long size) || size < body)
             return null;
-        return (body.ToArray(), size);
+        return (Range.All, size);
+    }
+
+    /// <summary>
+    /// The tail in an answer's body: the body itself, taken from the answer (no copy), when the tail is all of it; else
+    /// (the whole object sent) a copy of the tail, the body left to the answer.
+    /// </summary>
+    private static FileTail Tail(StoreResponse response, Range tail, long size, string? version)
+    {
+        var (start, count) = tail.GetOffsetAndLength(response.Body.Length);
+        if (count == 0) return new FileTail(default, size, version);
+        if (start == 0 && count == response.Body.Length)
+        {
+            NativeBufferWriter body = response.TakeBody()!;
+            return new FileTail(body.WrittenMemory, size, version, owner: body);
+        }
+        // Every byte is copied into before it is read: taken as it is.
+        var copy = new NativeByteBuffer(count, pooled: true);
+        response.Body.Slice(start, count).CopyTo(copy.Span);
+        return new FileTail(copy.Memory[..count], size, version, owner: copy);
     }
 
     /// <summary>

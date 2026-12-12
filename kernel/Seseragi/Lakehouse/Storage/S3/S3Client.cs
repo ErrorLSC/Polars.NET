@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Engine;
 using System.Buffers;
 using System.Globalization;
 using System.Net;
@@ -188,7 +189,7 @@ internal sealed class S3Client : ObjectStoreClient
     }
 
     /// <inheritdoc/>
-    public override async ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
+    public override async ValueTask<FileTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
         if (length == 0) return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
         // A suffix range: the end of the object and, in Content-Range, its size, in one request.
