@@ -25,9 +25,20 @@ public sealed class RoutingFileSystem(Func<string, IWritableFileSystem> open) : 
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_systems.TryGetValue(bucket, out IWritableFileSystem? system)) _systems[bucket] = system = open(bucket);
-            return (system, bucket, key);
+            if (_systems.TryGetValue(bucket, out IWritableFileSystem? known)) return (known, bucket, key);
         }
+        // Opened outside the lock: opening may ask the store where the bucket is (an S3 region lookup), which holds up
+        // no other bucket's files. Two first paths of one bucket may both open it: the first kept is used, the other
+        // disposed.
+        IWritableFileSystem opened = open(bucket);
+        IWritableFileSystem? kept;
+        lock (_lock)
+        {
+            if (_disposed) kept = null;
+            else if (!_systems.TryGetValue(bucket, out kept)) _systems[bucket] = kept = opened;
+        }
+        if (!ReferenceEquals(kept, opened)) (opened as IDisposable)?.Dispose();
+        return (kept ?? throw new ObjectDisposedException(nameof(RoutingFileSystem)), bucket, key);
     }
 
     private static IReadOnlyList<FileEntry> Named(string bucket, IReadOnlyList<FileEntry> entries) =>

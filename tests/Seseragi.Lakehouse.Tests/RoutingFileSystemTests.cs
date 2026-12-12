@@ -1,6 +1,9 @@
 using System.Buffers;
 using System.Text;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Storage;
+using Kaminari.Seseragi.Lakehouse.Storage.S3;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -24,5 +27,50 @@ public class RoutingFileSystemTests
         Assert.Equal(["s3://a", "s3://b"], systems.Keys.Order());
         Assert.Single(systems["s3://b"].ListAll("d"));
         Assert.Throws<ArgumentException>(() => routing.List("/local/d"));
+    }
+
+    [Fact]
+    public void A_bucket_being_opened_holds_up_no_other_bucket()
+    {
+        using var fastOpened = new ManualResetEventSlim();
+        bool slowSawFast = false;
+        using var routing = new RoutingFileSystem(bucket =>
+        {
+            // The slow bucket's opening (an S3 region lookup, say) goes on until the fast one is opened beside it.
+            if (bucket == "s3://slow") slowSawFast = fastOpened.Wait(TimeSpan.FromSeconds(10));
+            else fastOpened.Set();
+            return new MemoryFileSystem().Put("f.txt", bucket);
+        });
+        var slow = new Thread(() => routing.TryReadAll("s3://slow/f.txt", new ArrayBufferWriter<byte>()));
+        slow.Start();
+        while (slow.ThreadState == ThreadState.Unstarted) Thread.Yield();
+        Thread.Sleep(50); // the slow opening has begun
+        Assert.True(routing.TryReadAll("s3://fast/f.txt", new ArrayBufferWriter<byte>()));
+        slow.Join();
+        Assert.True(slowSawFast);
+    }
+
+    [Fact]
+    public void A_cloud_file_systems_other_bucket_being_opened_holds_up_no_other_bucket()
+    {
+        using var store = new FakeS3();
+        var client = new S3Client(store.BucketUrl, "us-east-1", new StaticCredential<AwsCredential>(new("AKID", "secret", null)),
+            new RetrySettings(3, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(5)));
+        using var fastOpened = new ManualResetEventSlim();
+        bool slowSawFast = false;
+        HashSet<string> schemes = ["s3"];
+        var fs = new CloudFileSystem("s3://bucket/t", "bucket", "t", client, schemes, bucket =>
+        {
+            if (bucket == "slow") slowSawFast = fastOpened.Wait(TimeSpan.FromSeconds(10));
+            else fastOpened.Set();
+            return client;
+        });
+        var slow = new Thread(() => fs.TryReadAll("s3://slow/f.txt", new ArrayBufferWriter<byte>()));
+        slow.Start();
+        while (slow.ThreadState == ThreadState.Unstarted) Thread.Yield();
+        Thread.Sleep(50); // the slow opening has begun
+        Assert.False(fs.TryReadAll("s3://fast/f.txt", new ArrayBufferWriter<byte>()));
+        slow.Join();
+        Assert.True(slowSawFast);
     }
 }

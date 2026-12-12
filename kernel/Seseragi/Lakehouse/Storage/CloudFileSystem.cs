@@ -68,8 +68,14 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         if (bucket == _bucket) return (_client, key);
         lock (_others)
         {
-            if (!_others.TryGetValue(bucket, out ObjectStoreClient? other))
-                _others[bucket] = other = _openBucket(bucket);
+            if (_others.TryGetValue(bucket, out ObjectStoreClient? known)) return (known, key);
+        }
+        // Opened outside the lock: opening may ask the store where the bucket is (an S3 region lookup), which holds up
+        // no other bucket's reads. Two first reads of one bucket may both open it: the first kept is used.
+        ObjectStoreClient opened = _openBucket(bucket);
+        lock (_others)
+        {
+            if (!_others.TryGetValue(bucket, out ObjectStoreClient? other)) _others[bucket] = other = opened;
             return (other, key);
         }
     }
