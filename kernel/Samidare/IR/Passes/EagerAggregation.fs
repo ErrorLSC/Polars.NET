@@ -18,11 +18,13 @@ open Kaminari.Samidare.IR
 ///
 /// Partial aggregates stay correct however many dimension rows a key matches, since each is then summed that many
 /// times, as the original rows would be. Only aggregates that split exactly are rewritten:
-/// - Sum over integers and decimals. Floating sums round differently in another order.
-/// - Min, Max, Count and Len.
+/// - Sum and SumOrNull over integers and decimals. Floating sums round differently in another order. A SumOrNull of
+///   partial SumOrNulls is null exactly when every row's value is.
+/// - Min and Max (of either NaN order), Count and Len.
 /// - The mean of integers read as doubles, from a partial sum and count.
 /// - A sum guarded by a test on dimension columns (see `decompose`).
 /// - Not CheckedSum: a partial total can leave the type's range when the full total does not.
+/// - Nothing that may fail the query (ScalarExprOps.raises): it would see fact rows the joins remove.
 ///
 /// When two dimensions supply the grouping columns, the fact table can still be aggregated before the unfiltered one, on
 /// its join key and the other dimension's column: `GROUP BY c.name, d.year` first groups on `(f.customer, d.year)`, which
@@ -70,10 +72,11 @@ module internal EagerAggregation =
 
     let rec private flatten (plan: LogicalPlan) : LogicalPlan * Step list =
         match plan with
-        | LogicalPlan.Join(left, right, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false) ->
+        | LogicalPlan.Join(left, right, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, joinOrdered) ->
             let fact, steps = flatten left
             fact, steps @ [ JoinStep(right, leftKey, rightKey, suffix, coalescing) ]
-        | LogicalPlan.Filter(input, predicate) when not (ScalarExprOps.dependsOnOtherRows predicate) ->
+        // A filter that may fail the query stays where it is: the rewrite moves joins below it.
+        | LogicalPlan.Filter(input, predicate) when not (ScalarExprOps.dependsOnOtherRows predicate || ScalarExprOps.raises predicate) ->
             let fact, steps = flatten input
             fact, steps @ [ FilterStep predicate ]
         | other -> other, []
@@ -84,7 +87,7 @@ module internal EagerAggregation =
             (fun input step ->
                 match step with
                 | JoinStep(right, leftKey, rightKey, suffix, coalescing) ->
-                    LogicalPlan.Join(input, right, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false)
+                    LogicalPlan.Join(input, right, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, true)
                 | FilterStep predicate -> LogicalPlan.Filter(input, predicate))
             fact
 
@@ -257,8 +260,10 @@ module internal EagerAggregation =
                 let name = $"__ea{partials.Count}"
                 partials.Add(name, aggregate)
                 name
+        // An argument that may fail the query is not aggregated early: fact rows the joins remove would reach it.
         let readable (argument: ScalarExpr) =
-            not (ScalarExprOps.dependsOnOtherRows argument) && Set.isSubset (ScalarExprOps.collectColumns argument) columns
+            not (ScalarExprOps.dependsOnOtherRows argument || ScalarExprOps.raises argument)
+            && Set.isSubset (ScalarExprOps.collectColumns argument) columns
         let rec final (node: ScalarExpr) =
             match node with
             | ScalarExpr.Literal _ -> node
@@ -268,7 +273,14 @@ module internal EagerAggregation =
             | ScalarExpr.Binary(op, left, right) -> ScalarExpr.Binary(op, final left, final right)
             | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> ScalarExpr.Conditional(final test, final ifTrue, final ifFalse)
             | ScalarExpr.Coalesce items -> ScalarExpr.Coalesce(items |> List.map final)
-            | ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Conditional(test, value, (ScalarExpr.Literal(LiteralValue.Null _) as none))), false) when
+            // A widening cast of the guarded value (SQL sums decimals in a wider type): cast inside the guard, the same
+            // values, since the cast keeps every value and cannot fail.
+            | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull as kind), Some(ScalarExpr.Cast(ScalarExpr.Conditional(test, value, ScalarExpr.Literal(LiteralValue.Null _)), target, strict)), false) when
+                FilterShapes.castKeepsValuesOf (SchemaInference.inferScalarType schema value) target
+                ->
+                let guardedCast = ScalarExpr.Conditional(test, ScalarExpr.Cast(value, target, strict), ScalarExpr.Literal(LiteralValue.Null target))
+                final (ScalarExpr.Aggregation(kind, Some guardedCast, false))
+            | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull as kind), Some(ScalarExpr.Conditional(test, value, (ScalarExpr.Literal(LiteralValue.Null _) as none))), false) when
                 readable value
                 && isExactNumber schema value
                 && not (ScalarExprOps.dependsOnOtherRows test)
@@ -278,10 +290,10 @@ module internal EagerAggregation =
                 guarded.Value <- true
                 for column in ScalarExprOps.collectColumns test do
                     if columns.Contains column then testColumns.Add column |> ignore
-                let partial = partialOf (ScalarExpr.Aggregation(AggKind.Sum, Some value, false))
-                ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Conditional(test, ScalarExpr.Column partial, none)), false)
-            | ScalarExpr.Aggregation(AggKind.Sum, Some argument, false) when readable argument && isExactNumber schema argument ->
-                ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Column(partialOf node)), false)
+                let partial = partialOf (ScalarExpr.Aggregation(kind, Some value, false))
+                ScalarExpr.Aggregation(kind, Some(ScalarExpr.Conditional(test, ScalarExpr.Column partial, none)), false)
+            | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull as kind), Some argument, false) when readable argument && isExactNumber schema argument ->
+                ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column(partialOf node)), false)
             // The mean of integers as doubles: the total of the partial sums over the total count, null without values.
             | ScalarExpr.Aggregation(AggKind.Mean, Some(ScalarExpr.Cast(argument, (LogicalType.Arrow(:? DoubleType) as double), _) as asDouble), false) when
                 readable argument && isInteger schema argument
@@ -294,7 +306,7 @@ module internal EagerAggregation =
                     ScalarExpr.Literal(LiteralValue.Null double),
                     ScalarExpr.Binary(BinaryOp.Divide, total, ScalarExpr.Cast(count, double, false))
                 )
-            | ScalarExpr.Aggregation((AggKind.Min | AggKind.Max as kind), Some argument, false) when readable argument ->
+            | ScalarExpr.Aggregation((AggKind.Min | AggKind.Max | AggKind.MinNanLargest | AggKind.MaxNanLargest as kind), Some argument, false) when readable argument ->
                 ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column(partialOf node)), false)
             | ScalarExpr.Aggregation(AggKind.Len, None, false) ->
                 ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Column(partialOf node)), false)
@@ -343,9 +355,9 @@ module internal EagerAggregation =
                             let pre = LogicalPlan.GroupBy(rest, preKeys, List.ofSeq partials, None, maintainOrder)
                             let joined =
                                 if dimensionFirst then
-                                    LogicalPlan.Join(dimension, pre, [ ScalarExpr.Column rightKey ], [ ScalarExpr.Column leftKey ], JoinKind.Inner, suffix, coalescing, false)
+                                    LogicalPlan.Join(dimension, pre, [ ScalarExpr.Column rightKey ], [ ScalarExpr.Column leftKey ], JoinKind.Inner, suffix, coalescing, false, true)
                                 else
-                                    LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false)
+                                    LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, true)
                             Some(namedKeys, joined, finalAggs)
                     with NotDecomposable ->
                         None))
@@ -388,7 +400,7 @@ module internal EagerAggregation =
                 (if keyColumns.IsEmpty then None else isolateDimension estimate (soleKeyDimension keyColumns) chain)
                 |> Option.map (fun (rest, dimension, leftKey, rightKey, suffix, coalescing, _) ->
                     let pre = LogicalPlan.Distinct(LogicalPlan.Project(rest, [ (leftKey, ScalarExpr.Column leftKey) ]), None, keep, maintainOrder)
-                    let joined = LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false)
+                    let joined = LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, true)
                     let names = columnsOf input
                     let projected = LogicalPlan.Project(joined, names |> List.map (fun name -> name, ScalarExpr.Column(source mapping name)))
                     LogicalPlan.Distinct(projected, None, keep, maintainOrder))

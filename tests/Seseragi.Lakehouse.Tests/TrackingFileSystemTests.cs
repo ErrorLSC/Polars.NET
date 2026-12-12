@@ -64,16 +64,45 @@ public class TrackingFileSystemTests
         Assert.NotNull(fs.ReadAll("maybe.parquet"));
     }
 
-    /// <summary>A store whose commit writes time out: the put may or may not have happened.</summary>
-    private sealed class FailingCommits(MemoryFileSystem inner) : IWritableFileSystem
+    [Fact]
+    public async Task ACancelledRollback_ForgetsNoFile_AndCreatedIsACopy()
     {
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) =>
-            path.StartsWith("_delta_log/", StringComparison.Ordinal) ? throw new IOException("timeout") : inner.TryCreate(path, content);
-        public void Overwrite(string path, ReadOnlyMemory<byte> content) => inner.Overwrite(path, content);
-        public bool Delete(string path) => inner.Delete(path);
-        public IReadOnlyList<FileEntry> ListAll(string directory) => inner.ListAll(directory);
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
-        public byte[]? ReadAll(string path) => inner.ReadAll(path);
-        public byte[]? ReadRange(string path, long offset, int length) => inner.ReadRange(path, offset, length);
+        MemoryFileSystem fs = Table();
+        using var cancel = new CancellationTokenSource();
+        var tracking = new TrackingFileSystem(new CancelsAfterADelete(fs, cancel));
+        tracking.TryCreate("a.parquet", "x"u8.ToArray());
+        tracking.TryCreate("b.parquet", "x"u8.ToArray());
+        IReadOnlyList<string> created = tracking.Created;
+
+        // a is deleted, then the rollback is cancelled before b: b stays tracked.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tracking.RollbackAsync(async: true, cancel.Token).AsTask());
+        tracking.Track("c.parquet");
+        Assert.Equal(["a.parquet", "b.parquet"], created); // what it was when read, not the live list
+        Assert.Equal(["b.parquet", "c.parquet"], tracking.Created);
+        Assert.Null(fs.ReadAll("a.parquet"));
+        Assert.Equal(["b.parquet"], tracking.Rollback()); // c never appeared
+        Assert.Null(fs.ReadAll("b.parquet"));
+        Assert.Empty(tracking.Created);
+    }
+
+    /// <summary>A store that cancels the token once it deleted a file (and honours it before deleting).</summary>
+    private sealed class CancelsAfterADelete(MemoryFileSystem inner, CancellationTokenSource cancel) : ForwardingFileSystem(inner)
+    {
+        public override async ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            bool deleted = await base.DeleteAsync(path, async, cancellationToken);
+            await cancel.CancelAsync();
+            return deleted;
+        }
+    }
+
+    /// <summary>A store whose commit writes time out: the put may or may not have happened.</summary>
+    private sealed class FailingCommits(MemoryFileSystem inner) : ForwardingFileSystem(inner)
+    {
+        public override ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            path.StartsWith("_delta_log/", StringComparison.Ordinal)
+                ? throw new IOException("timeout")
+                : base.TryCreateAsync(path, content, async, cancellationToken);
     }
 }

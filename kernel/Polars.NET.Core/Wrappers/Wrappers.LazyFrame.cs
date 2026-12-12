@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -89,6 +90,16 @@ public readonly partial struct PolarsWrapper
         lf.TransferOwnership();
         return ErrorHelper.Check(df);
     }
+    /// <summary>
+    /// Collects the plan of an eager operation in memory, as Python Polars collects its eager methods: an operation of a
+    /// DataFrame or Series without optimizations (<paramref name="optimize"/> false), an eager read with them.
+    /// </summary>
+    public static DataFrameHandle LazyCollectEager(LazyFrameHandle lf, bool optimize)
+    {
+        var df = NativeBindings.pl_lazy_collect_eager(lf, optimize);
+        lf.TransferOwnership();
+        return ErrorHelper.Check(df);
+    }
     public static DataFrameHandle[] LazyCollectAll(LazyFrameHandle[] lfs, PlEngine engine)
     {
         EnsureEngineSupported(engine);
@@ -119,7 +130,7 @@ public readonly partial struct PolarsWrapper
     public static Task<DataFrameHandle[]> LazyCollectAllAsync(LazyFrameHandle[] lfs, PlEngine engine)
     {
         EnsureEngineSupported(engine);
-        return Task.Run(() => LazyCollectAll(lfs, engine));
+        return EngineWork.RunAsync(_ => LazyCollectAll(lfs, engine), async: true, default).AsTask();
     }
     public static string LazyExplainAll(LazyFrameHandle[] lfs)
     {
@@ -682,7 +693,7 @@ public readonly partial struct PolarsWrapper
         CancellationToken cancellationToken)
     {
         EnsureEngineSupported(engine);
-        return Task.Run(() => LazyCollect(handle, engine), cancellationToken);
+        return EngineWork.RunAsync(_ => LazyCollect(handle, engine), async: true, cancellationToken).AsTask();
     }
     public static CollectBatchesHandle LazyCollectBatches(
         LazyFrameHandle lf,
@@ -705,6 +716,9 @@ public readonly partial struct PolarsWrapper
         out bool isCompleted)
     {
         ArgumentNullException.ThrowIfNull(batches);
+        // The caller holds what it made of the batches before (a managed writer's buffers): the engine makes room for it
+        // before it produces more.
+        Kaminari.Sazanami.Buffers.NativeMemoryLedger.SafePoint();
         var df = NativeBindings.pl_collect_batches_next(batches, out isCompleted);
         // A null handle without completion is an engine error, not the end of the stream.
         return isCompleted ? df : ErrorHelper.Check(df);
@@ -724,8 +738,8 @@ public readonly partial struct PolarsWrapper
         // 2. Consume and start streaming batch execution on native engine. Off the caller's thread: starting can
         // read a .NET source to a temporary file first.
         EnsureEngineSupported(engine);
-        using var batches = await Task.Run(
-            () => LazyCollectBatches(lf, engine, maintainOrder, (nuint)Math.Max(0, chunkSize)), cancellationToken)
+        using var batches = await EngineWork.RunAsync(
+            _ => LazyCollectBatches(lf, engine, maintainOrder, (nuint)Math.Max(0, chunkSize)), async: true, cancellationToken)
             .ConfigureAwait(false);
 
         while (true)
@@ -733,12 +747,11 @@ public readonly partial struct PolarsWrapper
             // 3. Cooperative cancellation check before offloading batch read
             cancellationToken.ThrowIfCancellationRequested();
 
-            var (dfHandle, isCompleted) = await Task.Run(() =>
+            var (dfHandle, isCompleted) = await EngineWork.RunAsync(_ =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 var df = CollectBatchesNext(batches, out var completed);
                 return (df, completed);
-            }, cancellationToken).ConfigureAwait(false);
+            }, async: true, cancellationToken).ConfigureAwait(false);
 
             if (isCompleted || dfHandle.IsInvalid)
             {

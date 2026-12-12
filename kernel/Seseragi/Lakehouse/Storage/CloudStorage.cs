@@ -1,4 +1,6 @@
 using System.Collections;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Azure;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 using Kaminari.Seseragi.Lakehouse.Storage.Gcs;
@@ -9,13 +11,6 @@ namespace Kaminari.Seseragi.Lakehouse.Storage;
 /// <summary>Opens tables on object stores with the managed clients.</summary>
 public static class CloudStorage
 {
-    private static readonly IReadOnlySet<string> S3Schemes = new HashSet<string>(StringComparer.Ordinal) { "s3", "s3a" };
-
-    private static readonly IReadOnlySet<string> GcsSchemes = new HashSet<string>(StringComparer.Ordinal) { "gs" };
-
-    private static readonly IReadOnlySet<string> AzureSchemes =
-        new HashSet<string>(StringComparer.Ordinal) { "az", "azure", "adl", "abfs", "abfss" };
-
     /// <summary>
     /// A file system rooted at <paramref name="url"/>, or null with the reason when the managed clients cannot serve
     /// the location with these settings (a scheme or a setting they do not implement); the caller then uses another
@@ -31,69 +26,122 @@ public static class CloudStorage
     /// take the place of the credentials the options give.</param>
     public static CloudFileSystem? TryOpen(
         string url, IReadOnlyDictionary<string, string> options, RetrySettings? retry, out string? reason,
-        RenewableCredentials? renewable = null) =>
-        TryOpen(url, options, retry ?? RetrySettings.Default, ProcessEnvironment(), AwsFile("config"), out reason,
-            (bucket, http) => BucketRegions.Find(bucket, retry ?? RetrySettings.Default, http), AwsFile("credentials"), renewable);
+        RenewableCredentials? renewable = null)
+    {
+        (CloudFileSystem? fileSystem, reason) = DualMode.Sync(TryOpenAsync(url, options, retry, renewable, async: false, default));
+        return fileSystem;
+    }
 
+    /// <summary>
+    /// <see cref="TryOpen(string, IReadOnlyDictionary{string, string}, RetrySettings?, out string?, RenewableCredentials?)"/>
+    /// in either mode: a bucket's region, when it must be looked up (S3, nothing naming it or an endpoint), is asked for
+    /// asynchronously or (false) on the calling thread, also for the other buckets the file system reads a file of.
+    /// </summary>
+    internal static ValueTask<(CloudFileSystem? FileSystem, string? Reason)> TryOpenAsync(
+        string url, IReadOnlyDictionary<string, string> options, RetrySettings? retry, RenewableCredentials? renewable, bool async,
+        CancellationToken cancellationToken)
+    {
+        RetrySettings settings = retry ?? RetrySettings.Default;
+        if (DefaultsForTests.Value is { } test)
+            return TryOpenAsync(url, options, settings, test.Environment, null, test.RegionLookup, null, renewable, async, cancellationToken);
+        return TryOpenAsync(url, options, settings, ProcessEnvironment(), AwsFile("config"),
+            (bucket, http, a, ct) => BucketRegions.FindAsync(bucket, settings, http, a, ct), AwsFile("credentials"), renewable, async, cancellationToken);
+    }
+
+    /// <summary>What an open takes from the process (its environment, no AWS files) and the region lookup, for tests.</summary>
+    internal sealed record TestDefaults(IReadOnlyDictionary<string, string> Environment, S3Settings.RegionLookup RegionLookup);
+
+    /// <summary>
+    /// Tests only: the environment and region lookup used in place of the process's (and of <see cref="BucketRegions"/>)
+    /// on the flow of execution that sets them, to see the mode a lookup is asked in without a network or the machine's
+    /// AWS settings.
+    /// </summary>
+    internal static readonly AsyncLocal<TestDefaults?> DefaultsForTests = new();
+
+    /// <summary>The full <c>TryOpenAsync</c> (environment, files and region lookup given) on the calling thread.</summary>
     internal static CloudFileSystem? TryOpen(
         string url, IReadOnlyDictionary<string, string> options, RetrySettings retry,
         IReadOnlyDictionary<string, string> environment, string? awsConfigFile, out string? reason,
-        Func<string, HttpOptions, string?>? regionLookup = null, string? awsCredentialsFile = null,
+        S3Settings.RegionLookup? regionLookup = null, string? awsCredentialsFile = null,
         RenewableCredentials? renewable = null)
     {
+        (CloudFileSystem? fileSystem, reason) = DualMode.Sync(TryOpenAsync(url, options, retry, environment, awsConfigFile, regionLookup,
+            awsCredentialsFile, renewable, async: false, default));
+        return fileSystem;
+    }
+
+    /// <summary>
+    /// A file system rooted at <paramref name="url"/>, or null with the reason (see <see cref="TryOpen(string, IReadOnlyDictionary{string, string}, RetrySettings?, out string?, RenewableCredentials?)"/>);
+    /// a bucket's region is looked up (S3, when nothing names it) asynchronously or (false) on the calling thread, also
+    /// for the other buckets the file system reads a file of.
+    /// </summary>
+    internal static async ValueTask<(CloudFileSystem? FileSystem, string? Reason)> TryOpenAsync(
+        string url, IReadOnlyDictionary<string, string> options, RetrySettings retry,
+        IReadOnlyDictionary<string, string> environment, string? awsConfigFile, S3Settings.RegionLookup? regionLookup,
+        string? awsCredentialsFile, RenewableCredentials? renewable, bool async, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(url);
-        int schemeEnd = url.IndexOf("://", StringComparison.Ordinal);
-        string scheme = schemeEnd < 0 ? "" : url[..schemeEnd].ToLowerInvariant();
-        string rest = schemeEnd < 0 ? "" : url[(schemeEnd + 3)..].TrimEnd('/');
+        string scheme = CloudSchemes.SchemeOf(url);
+        CloudKind kind = CloudSchemes.KindOfScheme(scheme);
+        string rest = scheme.Length == 0 ? "" : url[(scheme.Length + 3)..].TrimEnd('/');
         int slash = rest.IndexOf('/');
         string authority = slash < 0 ? rest : rest[..slash];
         string prefix = slash < 0 ? "" : rest[(slash + 1)..];
-        if (authority.Length == 0 && (S3Schemes.Contains(scheme) || AzureSchemes.Contains(scheme) || GcsSchemes.Contains(scheme)))
-        {
-            reason = $"'{url}' names no bucket or container";
-            return null;
-        }
+        if (authority.Length == 0 && kind is CloudKind.S3 or CloudKind.Azure or CloudKind.Gcs)
+            return (null, $"'{url}' names no bucket or container");
 
-        if (S3Schemes.Contains(scheme))
+        if (kind == CloudKind.S3)
         {
-            S3Client? Open(string bucket, out string? why) =>
-                S3Settings.Resolve(bucket, options, environment, awsConfigFile, out why, regionLookup, awsCredentialsFile, retry) is { } settings
-                    ? new S3Client(settings.BucketEndpoint, settings.Region, renewable?.ForS3() ?? settings.Credential, retry, settings.Headers, settings.Http)
-                    : null;
-
-            if (Open(authority, out reason) is not { } client) return null;
-            return new CloudFileSystem(url, authority, prefix, client, S3Schemes, other =>
-                Open(other, out string? why) ?? throw new StorageException($"Cannot open bucket '{other}': {why}."));
-        }
-
-        if (AzureSchemes.Contains(scheme))
-        {
-            AzureClient? Open(string location, out string? why)
+            async ValueTask<(ObjectStoreClient? Client, string? Why)> OpenS3(string bucket, bool a, CancellationToken ct)
             {
-                if (ParseAzureAuthority(scheme, location, out why) is not { } parsed) return null;
-                return AzureSettings.Resolve(parsed.Account, options, environment, out why, retry) is { } settings
-                    ? new AzureClient(renewable is null ? settings : settings with { Auth = new AzureAuth.RenewedSas(renewable.ForAzureSas()) },
-                        parsed.Container, retry)
-                    : null;
+                var (settings, why) = await S3Settings.ResolveAsync(bucket, options, environment, awsConfigFile, regionLookup, awsCredentialsFile, retry,
+                    a, ct).ConfigureAwait(false);
+                return settings is null
+                    ? (null, why)
+                    : (new S3Client(settings.BucketEndpoint, settings.Region, renewable?.ForS3() ?? settings.Credential, retry, settings.Headers,
+                        settings.Http, settings.UnsignedPayload), null);
             }
 
-            if (Open(authority, out reason) is not { } client) return null;
-            return new CloudFileSystem(url, authority, prefix, client, AzureSchemes, other =>
-                Open(other, out string? why) ?? throw new StorageException($"Cannot open container '{other}': {why}."));
+            return await Opened(OpenS3, "bucket").ConfigureAwait(false);
         }
 
-        if (GcsSchemes.Contains(scheme))
+        if (kind == CloudKind.Azure)
+        {
+            ValueTask<(ObjectStoreClient? Client, string? Why)> OpenAzure(string location, bool a, CancellationToken ct)
+            {
+                if (ParseAzureAuthority(scheme, location, out string? why) is not { } parsed) return new((null, why));
+                return new(AzureSettings.Resolve(parsed.Account, options, environment, out why, retry) is { } settings
+                    ? (new AzureClient(renewable is null ? settings : settings with { Auth = new AzureAuth.RenewedSas(renewable.ForAzureSas()) },
+                        parsed.Container, retry), null)
+                    : (null, why));
+            }
+
+            return await Opened(OpenAzure, "container").ConfigureAwait(false);
+        }
+
+        if (kind == CloudKind.Gcs)
         {
             // One settings for every bucket: the credentials do not depend on it.
-            if (GcsSettings.Resolve(options, environment, ReadFile, GcloudCredentials(environment), out reason, retry) is not { } settings)
-                return null;
+            if (GcsSettings.Resolve(options, environment, TokenSources.ReadOptionalFile, GcloudCredentials(environment), out string? reason, retry) is not { } settings)
+                return (null, reason);
             if (renewable is not null) settings = settings with { Token = renewable.ForGcs() };
-            return new CloudFileSystem(url, authority, prefix, new GcsClient(settings, authority, retry), GcsSchemes,
-                other => new GcsClient(settings, other, retry));
+            return (new CloudFileSystem(url, authority, prefix, new GcsClient(settings, authority, retry), CloudSchemes.SchemesOf(kind),
+                (other, _, _) => new(new GcsClient(settings, other, retry))), null);
         }
 
-        reason = $"the scheme of '{url}' is not served by a managed client";
-        return null;
+        return (null, CloudSchemes.MisspelledScheme(url) ?? $"the scheme of '{url}' is not served by a managed client");
+
+        // The file system of the root's bucket (or container), other ones opened in the mode of the read that needs them.
+        async ValueTask<(CloudFileSystem?, string?)> Opened(Func<string, bool, CancellationToken, ValueTask<(ObjectStoreClient? Client, string? Why)>> open, string what)
+        {
+            var (client, why) = await open(authority, async, cancellationToken).ConfigureAwait(false);
+            if (client is null) return (null, why);
+            return (new CloudFileSystem(url, authority, prefix, client, CloudSchemes.SchemesOf(kind), async (other, a, ct) =>
+            {
+                var (opened, reason) = await open(other, a, ct).ConfigureAwait(false);
+                return opened ?? throw new StorageException($"Cannot open {what} '{other}': {reason}.");
+            }), null);
+        }
     }
 
     /// <summary>
@@ -137,23 +185,7 @@ public static class CloudStorage
         return environment.GetValueOrDefault("HOME") is { Length: > 0 } home ? Path.Combine(home, GcsSettings.WellKnownCredentials) : null;
     }
 
-    private static string? ReadFile(string path)
-    {
-        try
-        {
-            return File.Exists(path) ? File.ReadAllText(path) : null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
-
-    private static Dictionary<string, string> ProcessEnvironment()
+    internal static Dictionary<string, string> ProcessEnvironment()
     {
         var variables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
@@ -162,21 +194,8 @@ public static class CloudStorage
     }
 
     /// <summary>The text of a file in <c>~/.aws</c>, if there is one.</summary>
-    private static string? AwsFile(string name)
-    {
-        try
-        {
-            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            string path = Path.Combine(home, ".aws", name);
-            return home.Length > 0 && File.Exists(path) ? File.ReadAllText(path) : null;
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
-    }
+    internal static string? AwsFile(string name) =>
+        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) is { Length: > 0 } home
+            ? TokenSources.ReadOptionalFile(Path.Combine(home, ".aws", name))
+            : null;
 }

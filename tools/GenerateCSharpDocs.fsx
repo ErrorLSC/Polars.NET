@@ -675,6 +675,7 @@ let classifyPage (typeKey: string) (t: Type) : (string * string * string) option
             | "DataFrame" | "LazyFrame" | "Series" | "Expr" | "PolarsSchema" | "DataType" | "DataTypeExpr" -> "Core Types"
             | "Polars" | "Polars.Selectors" | "Selector" | "PolarsConfig" | "SqlContext" -> "DSL & Static Entrypoints"
             | "Delta" | "UnityCatalog" | "DeltaMergeBuilder" | "DeltaTableFeatures" | "DeltaTableProperties" -> "Delta & Catalog"
+            | "Iceberg" | "IcebergRestCatalog" -> "Iceberg & REST Catalog"
             | _ when t.Namespace = "Polars.CSharp.Linq" -> "LINQ Provider"
             | _ -> "Auxiliary Types"
         Some (cleanPageId, displayTitle, category)
@@ -1171,6 +1172,7 @@ let categoryOrder = [
     "DSL & Static Entrypoints"
     "LINQ Provider"
     "Delta & Catalog"
+    "Iceberg & REST Catalog"
     "Auxiliary Types"
 ]
 

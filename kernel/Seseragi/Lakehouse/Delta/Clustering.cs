@@ -1,6 +1,5 @@
-using System.Globalization;
-using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -33,24 +32,37 @@ public static class Clustering
     /// <summary>The most clustering columns (Spark's <c>numClusteringColumnsLimit</c>).</summary>
     public const int MaxColumns = 4;
 
+    private static readonly byte[][] ColumnsName = JsonFields.Names("clusteringColumns");
+
     /// <summary>
     /// The clustering columns as paths of physical names; null when the table is not clustered (no domain), empty
     /// after <c>CLUSTER BY NONE</c>.
     /// </summary>
     /// <exception cref="DeltaProtocolException">The domain does not hold clustering columns.</exception>
-    public static IReadOnlyList<string[]>? PhysicalColumns(IReadOnlyDictionary<string, DomainMetadataAction> domains)
+    public static List<string[]>? PhysicalColumns(IReadOnlyDictionary<string, DomainMetadataAction> domains)
     {
         ArgumentNullException.ThrowIfNull(domains);
         if (!domains.TryGetValue(Domain, out DomainMetadataAction? domain) || domain.Removed) return null;
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(domain.Configuration);
-            var columns = new List<string[]>();
-            foreach (JsonElement path in doc.RootElement.GetProperty("clusteringColumns").EnumerateArray())
-                columns.Add([.. path.EnumerateArray().Select(p => p.GetString() ?? throw new FormatException())]);
-            return columns;
+            return JsonFields.ReadText(domain.Configuration, static utf8 =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                JsonFields.Object(utf8, ColumnsName, f, "The domain");
+                if (!f[0].IsPresent) throw new FormatException("No clusteringColumns.");
+                List<string[]> columns = [];
+                foreach (JsonSlot path in JsonFields.Items(utf8, f[0], "clusteringColumns"))
+                {
+                    JsonSlot[] names = JsonFields.Items(utf8, path, "A column path");
+                    string[] column = new string[names.Length];
+                    for (int i = 0; i < names.Length; i++)
+                        column[i] = JsonFields.String(utf8, names[i], "A column name") ?? throw new FormatException("A column name is null.");
+                    columns.Add(column);
+                }
+                return columns;
+            });
         }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             throw new DeltaProtocolException($"The {Domain} domain holds '{domain.Configuration}', which names no clustering columns.");
         }
@@ -60,22 +72,24 @@ public static class Clustering
     public static DomainMetadataAction DomainFor(IEnumerable<string[]> physicalColumns)
     {
         ArgumentNullException.ThrowIfNull(physicalColumns);
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, ActionWriter.JsonOptions))
+        return new DomainMetadataAction
         {
-            json.WriteStartObject();
-            json.WriteStartArray("clusteringColumns");
-            foreach (string[] path in physicalColumns)
+            Domain = Domain,
+            Configuration = JsonText.Write(json =>
             {
-                json.WriteStartArray();
-                foreach (string part in path) json.WriteStringValue(part);
+                json.WriteStartObject();
+                json.WriteStartArray("clusteringColumns");
+                foreach (string[] path in physicalColumns)
+                {
+                    json.WriteStartArray();
+                    foreach (string part in path) json.WriteStringValue(part);
+                    json.WriteEndArray();
+                }
                 json.WriteEndArray();
-            }
-            json.WriteEndArray();
-            json.WriteString("domainName", Domain);
-            json.WriteEndObject();
-        }
-        return new DomainMetadataAction { Domain = Domain, Configuration = Encoding.UTF8.GetString(stream.ToArray()) };
+                json.WriteString("domainName", Domain);
+                json.WriteEndObject();
+            }),
+        };
     }
 
     /// <summary>The fields along each clustering column's path (physical names resolved in the schema).</summary>
@@ -121,7 +135,7 @@ public static class Clustering
         if (names.Count > MaxColumns)
             throw new DeltaException($"CLUSTER BY supports up to {MaxColumns} clustering columns, but {names.Count} are given.");
 
-        var result = new List<StructField[]>();
+        List<StructField[]> result = [];
         foreach (string name in names)
         {
             IReadOnlyList<string> parts = ColumnNames.Split(name);

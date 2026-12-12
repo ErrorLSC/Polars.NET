@@ -2,7 +2,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Collections;
 using Polars.NET.Core.Data;
-using Kaminari.Sazanami.Data;
+using Kaminari.Sazanami.Data.Mapping;
 
 namespace Polars.CSharp.Linq;
 
@@ -63,7 +63,7 @@ public sealed class PolarsGrouping<TKey, [DynamicallyAccessedMembers(Dynamically
     public int Count => checked((int)DataFrame.Height);
 
     private ArrowBatchCursor<TElement> EnsureCursor()
-        => _cursor ??= DataFrameRowMapper<TElement>.CreateCursor(DataFrame.Handle);
+        => _cursor ??= DataFrameRowMapper<TElement>.CreateCursor(DataFrame.Handle, foldNulls: true);
 
     public TElement this[int index]
     {

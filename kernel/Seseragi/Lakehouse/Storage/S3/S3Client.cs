@@ -1,6 +1,9 @@
+using Kaminari.Seseragi.Lakehouse.Engine;
+using System.Buffers;
 using System.Globalization;
 using System.Net;
-using System.Xml;
+using Kaminari.Sazanami.Network;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -20,6 +23,10 @@ internal sealed class S3Client : ObjectStoreClient
     private readonly RetrySettings _retry;
     private readonly S3Headers _headers;
     private readonly HttpOptions? _http;
+    private readonly bool _unsignedPayload;
+
+    /// <summary>Whether uploaded data goes without its hash in the signature (see the constructor).</summary>
+    internal bool UnsignedPayload => _unsignedPayload;
 
     /// <param name="bucketEndpoint">The bucket's URL: <c>https://s3.region.amazonaws.com/bucket</c>, <c>http://localhost:9000/bucket</c> or <c>https://bucket.s3.region.amazonaws.com</c>.</param>
     /// <param name="region">The signing region.</param>
@@ -27,9 +34,14 @@ internal sealed class S3Client : ObjectStoreClient
     /// <param name="retry">Retry settings.</param>
     /// <param name="headers">Encryption and requester-pays headers.</param>
     /// <param name="http">Connection options.</param>
+    /// <param name="unsignedPayload">
+    /// Whether uploaded data (an object's or a part's bytes) is sent without its SHA-256 in the signature
+    /// (<c>UNSIGNED-PAYLOAD</c>): null for over HTTPS only, where TLS keeps the bytes whole (as the AWS SDKs do). Hashing
+    /// takes about 2 ms per MiB on processors without SHA instructions, and halves an upload's throughput.
+    /// </param>
     public S3Client(
         string bucketEndpoint, string region, CredentialSource<AwsCredential>? credential, RetrySettings retry, S3Headers? headers = null,
-        HttpOptions? http = null)
+        HttpOptions? http = null, bool? unsignedPayload = null)
     {
         _http = http;
         _headers = headers ?? S3Headers.None;
@@ -37,6 +49,7 @@ internal sealed class S3Client : ObjectStoreClient
         _origin = uri.GetLeftPart(UriPartial.Authority);
         _basePath = uri.AbsolutePath.TrimEnd('/');
         _host = uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}";
+        _unsignedPayload = unsignedPayload ?? uri.Scheme == Uri.UriSchemeHttps;
         _region = region;
         _credential = credential;
         _retry = retry;
@@ -45,20 +58,58 @@ internal sealed class S3Client : ObjectStoreClient
     /// <summary>Keys per listing page; small values let tests cross page boundaries.</summary>
     internal int PageSize { get; set; } = 1000;
 
-    private string ObjectPath(string key) => _basePath + "/" + SigV4.Encode(key, encodeSlash: false);
+    private string ObjectPath(string key) => _basePath + "/" + PercentEncoding.Encode(key, encodeSlash: false);
 
-    private StoreResponse Send(
-        HttpMethod method, string path, IReadOnlyList<KeyValuePair<string, string>>? query = null,
-        IReadOnlyDictionary<string, string>? extraHeaders = null, ReadOnlyMemory<byte>? body = null,
-        Func<HttpStatusCode, bool>? alsoRetry = null)
+    /// <summary>
+    /// Sends a request and reads its whole answer. An answer <paramref name="retryAnswer"/> rejects is sent again like a
+    /// network failure (S3 can answer a completion with 200 and an error document).
+    /// </summary>
+    private async ValueTask<StoreResponse> SendAsync(
+        HttpMethod method, string path, IReadOnlyList<KeyValuePair<string, string>>? query, IReadOnlyDictionary<string, string>? extraHeaders,
+        ReadOnlyMemory<byte>? body, bool async, CancellationToken cancellationToken, Func<HttpStatusCode, bool>? alsoRetry = null,
+        Func<StoreResponse, bool>? retryAnswer = null)
+    {
+        // Fetched once per request, outside the retried part: a credential source reports its own failures.
+        AwsCredential? credential = _credential is null ? null : await _credential.GetAsync(async, cancellationToken).ConfigureAwait(false);
+        if (retryAnswer is null)
+        {
+            return await HttpTransport.SendAsync(Request(method, path, query, extraHeaders, body, credential), _retry, alsoRetry, metadata: false, _http,
+                async, cancellationToken).ConfigureAwait(false);
+        }
+        return await HttpTransport.SendAsync(Request(method, path, query, extraHeaders, body, credential), async (response, retried, a, ct) =>
+        {
+            StoreResponse answer = await HttpTransport.BufferAsync(response, retried, a, ct).ConfigureAwait(false);
+            if (retryAnswer(answer))
+            {
+                using (answer) throw new IOException($"The store answered {(int)answer.Status} with an error: {Failure(answer, "complete the upload").Message}");
+            }
+            return answer;
+        }, _retry, alsoRetry, _http, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Sends a request and hands its answer (body not read) to <paramref name="read"/>.</summary>
+    private async ValueTask<T> SendAsync<T>(
+        HttpMethod method, string path, IReadOnlyDictionary<string, string>? extraHeaders,
+        Func<HttpResponseMessage, bool, CancellationToken, ValueTask<T>> read, bool async, CancellationToken cancellationToken)
+    {
+        AwsCredential? credential = _credential is null ? null : await _credential.GetAsync(async, cancellationToken).ConfigureAwait(false);
+        return await HttpTransport.SendAsync(Request(method, path, null, extraHeaders, null, credential), (response, _, a, ct) => read(response, a, ct),
+            _retry, alsoRetry: null, _http, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Makes the request (afresh for every attempt: each is signed at its own time).</summary>
+    private Func<HttpRequestMessage> Request(
+        HttpMethod method, string path, IReadOnlyList<KeyValuePair<string, string>>? query, IReadOnlyDictionary<string, string>? extraHeaders,
+        ReadOnlyMemory<byte>? body, AwsCredential? credential)
     {
         string canonicalQuery = query is null ? "" : SigV4.CanonicalQuery(query);
-        string payloadHash = body is { } content ? SigV4.Hash(content.Span) : SigV4.EmptyPayloadHash;
+        // Uploaded data (a PUT with a body: an object or a part) may go unsigned; other requests' bodies (a completion's
+        // list of parts, a deletion's keys) are small and always signed.
+        string payloadHash = body is not { } content ? SigV4.EmptyPayloadHash
+            : _unsignedPayload && method == HttpMethod.Put ? SigV4.UnsignedPayload
+            : SigV4.Hash(content.Span);
         string url = _origin + path + (canonicalQuery.Length == 0 ? "" : "?" + canonicalQuery);
-
-        // Fetched once per request, outside the retried part: a credential source reports its own failures.
-        AwsCredential? credential = _credential?.Get();
-        return HttpTransport.Send(() =>
+        return () =>
         {
             var request = new HttpRequestMessage(method, new Uri(url, Verbatim));
             var signed = new Dictionary<string, string>(StringComparer.Ordinal) { ["host"] = _host };
@@ -79,7 +130,7 @@ internal sealed class S3Client : ObjectStoreClient
                 if (name != "host") request.Headers.TryAddWithoutValidation(name, value);
             if (body is { } bytes) request.Content = new ReadOnlyMemoryContent(bytes);
             return request;
-        }, _retry, alsoRetry, http: _http);
+        };
     }
 
     private static Dictionary<string, string> With(IReadOnlyDictionary<string, string> headers, params (string Name, string Value)[] more)
@@ -89,100 +140,77 @@ internal sealed class S3Client : ObjectStoreClient
         return all;
     }
 
-    private static StorageException Failure(StoreResponse response, string what)
+    /// <summary>The settings that give S3 credentials, for messages.</summary>
+    private const string CredentialSettings =
+        "aws_access_key_id and aws_secret_access_key (with aws_session_token), the AWS_* variables, ~/.aws, or a role (aws_role_arn, a web identity, the machine's)";
+
+    /// <summary>What the requests' credentials come from, for messages.</summary>
+    private string CredentialOrigin => _credential is null ? "none: the requests go unsigned (skip_signature)" : _credential.Origin;
+
+    protected override StorageException Failure(StoreResponse response, string what)
     {
-        string? code = null, message = null;
-        if (response.Body.Length > 0)
-        {
-            try
-            {
-                using var reader = XmlReader.Create(new MemoryStream(response.Body), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-                while (!reader.EOF)
-                {
-                    if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Code") code = reader.ReadElementContentAsString();
-                    else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Message") message = reader.ReadElementContentAsString();
-                    else reader.Read();
-                }
-            }
-            catch (XmlException)
-            {
-                // Not an S3 error document; the status says enough.
-            }
-        }
+        var (code, message) = StoreXml.Error(response.Body);
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message})");
-        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}{detail}", response.Status, code);
+        return new StorageException($"Failed to {what} in {_origin}{_basePath}: HTTP {(int)response.Status}{detail}"
+                                    + CredentialHint(response.Status, CredentialOrigin, CredentialSettings), response.Status, code);
     }
 
     /// <inheritdoc/>
-    public override ObjectInfo? Head(string key)
+    public override async ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken)
     {
-        StoreResponse response = Send(HttpMethod.Head, ObjectPath(key), extraHeaders: With(_headers.Read));
+        using StoreResponse response = await SendAsync(HttpMethod.Head, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
+            .ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return null;
         if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
         return new ObjectInfo(key, response.ContentHeaders.ContentLength ?? 0, response.ContentHeaders.LastModified ?? DateTimeOffset.UnixEpoch);
     }
 
     /// <inheritdoc/>
-    public override byte[]? Get(string key)
+    public override async ValueTask<bool> GetAsync(string key, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
-        StoreResponse response = Send(HttpMethod.Get, ObjectPath(key), extraHeaders: With(_headers.Read));
-        if (response.Status == HttpStatusCode.NotFound) return null;
+        using StoreResponse response = await SendAsync(HttpMethod.Get, ObjectPath(key), null, With(_headers.Read), null, async, cancellationToken)
+            .ConfigureAwait(false);
+        if (response.Status == HttpStatusCode.NotFound) return false;
         if (!response.IsSuccess) throw Failure(response, $"read '{key}'");
-        return response.Body;
+        into.Write(response.Body);
+        return true;
     }
 
     /// <inheritdoc/>
-    public override (byte[] Tail, long Size)? GetTail(string key, int length)
+    public override ValueTask<RangeRead?> ReadRangeAsync(string key, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken)
     {
-        if (length == 0) return base.GetTail(key, length);
+        if (destination.IsEmpty) return EmptyRangeAsync(key, async, cancellationToken);
+        var headers = With(_headers.Read, ("range", $"bytes={offset}-{offset + destination.Length - 1}"));
+        if (version is not null) headers["if-match"] = version;
+        return SendAsync(HttpMethod.Get, ObjectPath(key), headers, (response, a, ct) =>
+            ReadRangeAnswer(response, offset, destination, response.Headers.ETag?.ToString() ?? version, version, r => Failure(r, $"read '{key}'"), a, ct),
+            async, cancellationToken);
+    }
+
+    /// <inheritdoc/>
+    public override async ValueTask<FileTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
+    {
+        if (length == 0) return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
         // A suffix range: the end of the object and, in Content-Range, its size, in one request.
-        StoreResponse response = Send(HttpMethod.Get, ObjectPath(key), extraHeaders: With(_headers.Read, ("range", $"bytes=-{length}")));
-        if (response.Status == HttpStatusCode.NotFound) return null;
-        if (response.Status == HttpStatusCode.RequestedRangeNotSatisfiable) return base.GetTail(key, length); // an empty object
-        if (!response.IsSuccess) throw Failure(response, $"read the end of '{key}'");
-        // Read raw: stores write an empty object's range in forms the header parser refuses ("bytes 0--1/0").
-        string? contentRange = response.ContentHeaders.NonValidated.TryGetValues("Content-Range", out var values) ? values.ToString() : null;
-        return SuffixAnswer(response.Status, contentRange, response.Body, length) ?? base.GetTail(key, length);
+        var (answer, etag) = await SendAsync(HttpMethod.Get, ObjectPath(key), With(_headers.Read, ("range", $"bytes=-{length}")),
+            static async (r, a, ct) => (await HttpTransport.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), r.Headers.ETag?.ToString()),
+            async, cancellationToken).ConfigureAwait(false);
+        return await SuffixTailAsync(answer, etag, key, length, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
-    public override byte[]? GetRange(string key, long offset, int length)
+    public override async ValueTask<bool> PutIfAbsentAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
-        var range = With(_headers.Read, ("range", $"bytes={offset}-{offset + length - 1}"));
-        StoreResponse response = Send(HttpMethod.Get, ObjectPath(key), extraHeaders: range);
-        switch (response.Status)
-        {
-            case HttpStatusCode.NotFound:
-                return null;
-            case HttpStatusCode.RequestedRangeNotSatisfiable:
-                return []; // the object ends before the offset
-            case HttpStatusCode.PartialContent:
-                return response.Body;
-            case HttpStatusCode.OK:
-            {
-                // The store ignored the range and sent everything.
-                byte[] all = response.Body;
-                if (offset >= all.Length) return [];
-                return all.AsSpan((int)offset, (int)Math.Min(length, all.Length - offset)).ToArray();
-            }
-            default:
-                throw Failure(response, $"read '{key}'");
-        }
-    }
-
-    /// <inheritdoc/>
-    public override bool PutIfAbsent(string key, ReadOnlyMemory<byte> content)
-    {
-        var condition = With(_headers.Put, ("if-none-match", "*"));
         // 409: S3 is completing another conditional write of the key; asking again settles who won.
-        StoreResponse response = Send(HttpMethod.Put, ObjectPath(key), extraHeaders: condition, body: content,
-            alsoRetry: static status => status == HttpStatusCode.Conflict);
+        using StoreResponse response = await SendAsync(HttpMethod.Put, ObjectPath(key), null, With(_headers.Put, ("if-none-match", "*")), content,
+            async, cancellationToken, alsoRetry: static status => status == HttpStatusCode.Conflict).ConfigureAwait(false);
         if (response.IsSuccess) return true;
         if (response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotModified)
         {
             // After a retry the object may be our own earlier attempt, whose answer was lost: it is ours when it
             // holds exactly what we wrote.
-            return response.Retried && Get(key) is { } stored && content.Span.SequenceEqual(stored);
+            return response.Retried && await HoldsAsync(key, content, async, cancellationToken).ConfigureAwait(false);
         }
         // Still 409 when the retries ran out: another writer's write of the key is in progress and ours did not
         // land. A refused create says exactly that (a table commit then rereads the log and tries again).
@@ -195,110 +223,184 @@ internal sealed class S3Client : ObjectStoreClient
     }
 
     /// <inheritdoc/>
-    public override void Put(string key, ReadOnlyMemory<byte> content)
+    public override async ValueTask PutAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
-        StoreResponse response = Send(HttpMethod.Put, ObjectPath(key), extraHeaders: With(_headers.Put), body: content);
+        using StoreResponse response = await SendAsync(HttpMethod.Put, ObjectPath(key), null, With(_headers.Put), content, async, cancellationToken)
+            .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"write '{key}'");
     }
 
     /// <inheritdoc/>
-    public override void Delete(string key)
+    public override async ValueTask<ObjectUpload> StartUploadAsync(string key, bool create, bool async, CancellationToken cancellationToken)
     {
-        StoreResponse response = Send(HttpMethod.Delete, ObjectPath(key));
+        // Encryption settings are given when the upload starts (customer keys again with every part).
+        using StoreResponse response = await SendAsync(HttpMethod.Post, ObjectPath(key), [new("uploads", "")], With(_headers.Put),
+            ReadOnlyMemory<byte>.Empty, async, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccess) throw Failure(response, $"start an upload of '{key}'");
+        string uploadId = StoreXml.FirstText(response.Body, "UploadId")
+            ?? throw new StorageException($"Failed to start an upload of '{key}': the answer names no upload.", response.Status);
+        return new S3Upload(this, key, create, uploadId);
+    }
+
+    /// <summary>
+    /// An S3 multipart upload: parts are numbered from 1; completing names every part by its ETag. With create, the
+    /// completion carries <c>If-None-Match: *</c>.
+    /// </summary>
+    private sealed class S3Upload(S3Client client, string key, bool create, string uploadId) : ObjectUpload(key, create)
+    {
+        private string Path => client.ObjectPath(Key);
+
+        private List<KeyValuePair<string, string>> Query(int? index = null) => index is { } i
+            ? [new("partNumber", (i + 1).ToString(CultureInfo.InvariantCulture)), new("uploadId", uploadId)]
+            : [new("uploadId", uploadId)];
+
+        public override async ValueTask<UploadedPart> PutPartAsync(int index, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(index);
+            using StoreResponse response = await client.SendAsync(HttpMethod.Put, Path, Query(index), With(client._headers.Read), content,
+                async, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccess) throw client.Failure(response, $"upload part {index + 1} of '{Key}'");
+            string etag = response.Header("ETag")
+                ?? throw new StorageException($"Failed to upload part {index + 1} of '{Key}': the answer has no ETag.", response.Status);
+            return new UploadedPart(index, etag);
+        }
+
+        public override async ValueTask<bool> CompleteAsync(IReadOnlyList<UploadedPart> parts, ReadOnlyMemory<byte> last, bool async,
+            CancellationToken cancellationToken)
+        {
+            CheckOrder(parts);
+            // A completion needs one part at least: an empty object is one empty part.
+            if (!last.IsEmpty || parts.Count == 0)
+                parts = [.. parts, await PutPartAsync(parts.Count, last, async, cancellationToken).ConfigureAwait(false)];
+
+            var body = new System.Text.StringBuilder("<CompleteMultipartUpload>");
+            foreach (UploadedPart part in parts)
+            {
+                body.Append("<Part><ETag>").Append(System.Security.SecurityElement.Escape(part.Id)).Append("</ETag><PartNumber>")
+                    .Append(part.Index + 1).Append("</PartNumber></Part>");
+            }
+            body.Append("</CompleteMultipartUpload>");
+
+            var headers = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (Create) headers["if-none-match"] = "*";
+            // 409 is not asked again: S3 answers it when another operation on the key (a delete) runs beside the
+            // completion, and every later completion of this upload is 409 too (the upload stays, unusable: AWS says to
+            // upload again). Conditional completions racing each other get one 200 and 412s (AWS, 2026-12-12).
+            using StoreResponse response = await client.SendAsync(HttpMethod.Post, Path, Query(), headers,
+                System.Text.Encoding.UTF8.GetBytes(body.ToString()), async, cancellationToken,
+                retryAnswer: static answer => answer.Status == HttpStatusCode.OK && StoreXml.IsError(answer.Body)).ConfigureAwait(false);
+            if (response.IsSuccess) return true;
+
+            // After a retry (of a lost answer or a 5xx), the first attempt may have landed with its answer lost: the
+            // store then refuses the condition (MinIO) or no longer knows the upload (404). The upload is gone only once
+            // completed (it was not aborted; one refused, even with 409, stays listed), so its absence says the object
+            // is ours. ETags cannot tell: encrypted parts have no MD5s.
+            if (response.Retried && response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound
+                && await GoneAsync(async, cancellationToken).ConfigureAwait(false))
+                return true;
+            if (Create && response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
+            {
+                // The key exists (412), or another operation on it ran beside the completion (409): ours did not land,
+                // as a refused create says (a table commit then rereads the log and tries again). The upload stays open
+                // on the store until it is aborted.
+                await AbortAsync(async, cancellationToken).ConfigureAwait(false);
+                return false;
+            }
+            if (Create && response.Status == HttpStatusCode.NotImplemented)
+            {
+                await AbortAsync(async, cancellationToken).ConfigureAwait(false);
+                throw new StorageException(
+                    $"The store does not support conditional writes (If-None-Match) of multipart uploads: {client.Failure(response, $"create '{Key}'").Message}",
+                    response.Status);
+            }
+            throw client.Failure(response, $"complete the upload of '{Key}'");
+        }
+
+        /// <summary>Whether the store no longer knows the upload (completed or aborted).</summary>
+        private async ValueTask<bool> GoneAsync(bool async, CancellationToken cancellationToken)
+        {
+            using StoreResponse response = await client.SendAsync(HttpMethod.Get, Path, [.. Query(), new("max-parts", "1")], With(client._headers.Read),
+                null, async, cancellationToken).ConfigureAwait(false);
+            if (response.Status == HttpStatusCode.NotFound) return true;
+            if (response.IsSuccess) return false;
+            throw client.Failure(response, $"read the state of the upload of '{Key}'");
+        }
+
+        public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
+        {
+            using StoreResponse response = await client.SendAsync(HttpMethod.Delete, Path, Query(), null, null, async, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
+        }
+    }
+
+    /// <inheritdoc/>
+    public override async ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken)
+    {
+        using StoreResponse response = await SendAsync(HttpMethod.Delete, ObjectPath(key), null, null, null, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"delete '{key}'");
     }
 
     /// <inheritdoc/>
-    public override IEnumerable<ObjectInfo> List(string prefix, bool delimited, string? startAfter)
+    protected override async ValueTask<(List<ObjectInfo> Objects, string? Next)> ListPageAsync(
+        string prefix, bool delimited, string? startAfter, string? token, bool async, CancellationToken cancellationToken)
     {
-        string? token = null;
-        do
-        {
-            var query = new List<KeyValuePair<string, string>>
-            {
-                new("list-type", "2"),
-                new("max-keys", PageSize.ToString(CultureInfo.InvariantCulture)),
-            };
-            if (prefix.Length > 0) query.Add(new("prefix", prefix));
-            if (delimited) query.Add(new("delimiter", "/"));
-            if (startAfter is not null) query.Add(new("start-after", startAfter));
-            if (token is not null) query.Add(new("continuation-token", token));
+        List<KeyValuePair<string, string>> query =
+        [
+            new("list-type", "2"),
+            new("max-keys", PageSize.ToString(CultureInfo.InvariantCulture)),
+        ];
+        if (prefix.Length > 0) query.Add(new("prefix", prefix));
+        if (delimited) query.Add(new("delimiter", "/"));
+        if (startAfter is not null) query.Add(new("start-after", startAfter));
+        if (token is not null) query.Add(new("continuation-token", token));
 
-            StoreResponse response = Send(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query);
-            if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-            var (objects, next) = ParseListing(response.Body);
-            foreach (ObjectInfo info in objects) yield return info;
-            token = next;
-        }
-        while (token is not null);
+        using StoreResponse response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
+        return Parsed(() => ParseListing(response.Body, prefix), $"listing '{prefix}' in {_origin}{_basePath}");
     }
 
-    /// <summary>The objects of a ListObjectsV2 page and the token of the next page, if any.</summary>
-    internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(byte[] xml)
+    /// <summary>The objects of a ListObjectsV2 page (of the keys under <paramref name="prefix"/>) and the token of the next page, if any.</summary>
+    /// <exception cref="StorageException">The page is truncated but names no next page: the store does not serve ListObjectsV2.</exception>
+    internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(ReadOnlySpan<byte> xml, string prefix)
     {
-        var objects = new List<ObjectInfo>();
+        List<ObjectInfo> objects = [];
         bool truncated = false;
         string? next = null;
-        using var reader = XmlReader.Create(new MemoryStream(xml), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, IgnoreWhitespace = true });
-        reader.MoveToContent();
-        reader.Read();
-        while (!reader.EOF)
+        var x = StoreXml.Root(xml, "ListBucketResult"u8);
+        if (!x.IsEmptyElement)
         {
-            if (reader.NodeType != XmlNodeType.Element || reader.Depth != 1)
+            while (StoreXml.NextChild(ref x))
             {
-                reader.Read();
-                continue;
-            }
-            switch (reader.LocalName)
-            {
-                case "Contents":
-                    using (XmlReader item = reader.ReadSubtree()) objects.Add(ReadContents(item));
-                    reader.Read(); // past </Contents>
-                    break;
-                case "IsTruncated":
-                    truncated = reader.ReadElementContentAsString() == "true";
-                    break;
-                case "NextContinuationToken":
-                    next = reader.ReadElementContentAsString();
-                    break;
-                default:
-                    reader.Skip();
-                    break;
+                if (x.Is("Contents"u8)) objects.Add(ReadContents(ref x));
+                else if (x.Is("IsTruncated"u8)) truncated = StoreXml.Text(ref x) == "true";
+                else if (x.Is("NextContinuationToken"u8)) next = StoreXml.Text(ref x);
+                else x.SkipElement();
             }
         }
+        // A store that ignores list-type=2 answers a V1 page: truncated, with a NextMarker instead. Listing on would leave
+        // keys out (a Delta log's commits), so it is refused.
+        if (truncated && string.IsNullOrEmpty(next))
+            throw new StorageException($"The store's listing of '{prefix}' is cut short and names no NextContinuationToken: it does not serve S3's "
+                                       + "ListObjectsV2 (list-type=2), and listing on would leave keys out. Use a store that serves ListObjectsV2.");
         return (objects, truncated ? next : null);
     }
 
-    private static ObjectInfo ReadContents(XmlReader item)
+    private static ObjectInfo ReadContents(ref XmlSpanScanner<XmlFormatRefusal> x)
     {
-        string key = "";
+        string? key = null;
         long size = 0;
         DateTimeOffset modified = DateTimeOffset.UnixEpoch;
-        item.Read(); // <Contents>
-        item.Read();
-        while (!item.EOF)
+        if (!x.IsEmptyElement)
         {
-            if (item.NodeType != XmlNodeType.Element)
+            while (StoreXml.NextChild(ref x))
             {
-                item.Read();
-                continue;
-            }
-            switch (item.LocalName)
-            {
-                case "Key":
-                    key = item.ReadElementContentAsString();
-                    break;
-                case "Size":
-                    size = long.Parse(item.ReadElementContentAsString(), CultureInfo.InvariantCulture);
-                    break;
-                case "LastModified":
-                    modified = DateTimeOffset.Parse(item.ReadElementContentAsString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-                    break;
-                default:
-                    item.Skip();
-                    break;
+                if (x.Is("Key"u8)) key = StoreXml.Text(ref x);
+                else if (x.Is("Size"u8)) size = StoreXml.Long(ref x);
+                else if (x.Is("LastModified"u8)) modified = StoreXml.Time(ref x);
+                else x.SkipElement();
             }
         }
-        return new ObjectInfo(key, size, modified);
+        return new ObjectInfo(key ?? throw new FormatException("a <Contents> holds no <Key>."), size, modified);
     }
 }

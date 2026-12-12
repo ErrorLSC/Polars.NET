@@ -7,7 +7,7 @@ open System.Linq.Expressions
 open System.Reflection
 open Kaminari.Samidare
 open Kaminari.Samidare.IR
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 open Kaminari.Samidare.Config
 
 [<AutoOpen>]
@@ -20,9 +20,9 @@ module internal PipelineStageParser =
     /// Creates a TranslationContext with scope and column names.
     let createContextWithScopeAndCols (rowShape: RowShape) (elemType: Type) (cols: string list) (paramName: string) : TranslationContext =
         if ClrTypeHelper.IsScalarType elemType then
-            SubqueryDecorrelator.createContextForTypeWithCols elemType cols paramName
+            SubqueryPatterns.createContextForTypeWithCols elemType cols paramName
         elif rowShape.IsEmpty then
-            SubqueryDecorrelator.createContextForTypeWithCols elemType cols paramName
+            SubqueryPatterns.createContextForTypeWithCols elemType cols paramName
         else
             TranslationContext.ScopedEntity([ paramName ], rowShape, cols)
 
@@ -133,6 +133,16 @@ module internal PipelineStageParser =
     let boxScalarResult<'TResult> (rawScalar: obj, methodName: string) : 'TResult =
         let targetType = typeof<'TResult>
 
+        // A value as `t`: an enum from its member name (an Enum or a column of names) or its underlying value.
+        let changeType (raw: obj) (t: Type) : obj =
+            match raw with
+            | :? string as name when t.IsEnum ->
+                match EnumCategories.TryGetMember(t, name) with
+                | true, value -> value
+                | _ -> Enum.Parse(t, name)
+            | _ when t.IsEnum -> Enum.ToObject(t, raw)
+            | _ -> Convert.ChangeType(raw, t)
+
         let isEmpty = isNull rawScalar
 
         if isEmpty then
@@ -158,19 +168,19 @@ module internal PipelineStageParser =
                 let someMethod = targetType.GetMethod "Some"
 
                 let converted =
-                    Convert.ChangeType(rawScalar, ClrTypeHelper.GetUnderlyingOrSelf targetType)
+                    changeType rawScalar (ClrTypeHelper.GetUnderlyingOrSelf targetType)
 
                 someMethod.Invoke(null, [| converted |]) :?> 'TResult
             | OptionalKind.FSharpValueOption ->
                 let vSomeMethod = targetType.GetMethod "NewValueSome"
 
                 let converted =
-                    Convert.ChangeType(rawScalar, ClrTypeHelper.GetUnderlyingOrSelf targetType)
+                    changeType rawScalar (ClrTypeHelper.GetUnderlyingOrSelf targetType)
 
                 vSomeMethod.Invoke(null, [| converted |]) :?> 'TResult
             | OptionalKind.Nullable ->
-                Convert.ChangeType(rawScalar, ClrTypeHelper.GetUnderlyingOrSelf targetType) :?> 'TResult
-            | _ -> Convert.ChangeType(rawScalar, targetType) :?> 'TResult
+                changeType rawScalar (ClrTypeHelper.GetUnderlyingOrSelf targetType) :?> 'TResult
+            | _ -> changeType rawScalar targetType :?> 'TResult
 
     let private invokeWithBoxedParam (lambda: LambdaExpression) : InvocationExpression * ParameterExpression =
         let paramType = lambda.Parameters.[0].Type
@@ -822,6 +832,8 @@ module internal PipelineStageParser =
                         ->
                         true
                     | :? NewExpression as ne when isTupleOrAnonType ne.Type ->
+                        // The row rebuilt as it was: each item in its place, under its own name. An anonymous type
+                        // names its members (`new { a = t.Item1 }` renames the item: not a passthrough).
                         ne.Arguments
                         |> Seq.mapi (fun idx arg ->
                             match ExpressionPatterns.unwrap arg with
@@ -830,6 +842,7 @@ module internal PipelineStageParser =
                                 && (mem.Name = sprintf "Item%d" (idx + 1)
                                     || mem.Name = "Outer" && idx = 0
                                     || mem.Name = "Inner" && idx = 1)
+                                && (isNull ne.Members || ne.Members.[idx].Name = mem.Name)
                                 ->
                                 true
                             | _ -> false)
@@ -899,6 +912,12 @@ module internal PipelineStageParser =
                 match m.Name with
                 | "Distinct" -> Some LinqStage.Distinct
                 | "Index" -> Some LinqStage.Index
+                // An enum sorts by its underlying values, through the key x => x (Ordered), not its stored form.
+                | "Order"
+                | "OrderDescending" when (ScalarExprOps.tryEnumMapping (m.GetGenericArguments().[0])).IsSome ->
+                    let element = Expression.Parameter(m.GetGenericArguments().[0], "x")
+                    let isDescending = m.Name = "OrderDescending"
+                    Some(LinqStage.Sort(Expression.Lambda(element, element), isDescending, isDescending))
                 | "Order" -> Some(LinqStage.SortDefault(isDescending = false, nullsLast = false))
                 | "OrderDescending" -> Some(LinqStage.SortDefault(isDescending = true, nullsLast = true))
                 | "Reverse" -> Some LinqStage.Reverse
@@ -1038,6 +1057,13 @@ module internal PipelineStageParser =
         | MethodCall(m, null, [ first; second; StripQuotes(:? LambdaExpression as keySel) ]) when m.Name = "UnionBy" ->
             flattenStages first (LinqStage.Union(second, Some keySel) :: acc)
 
+        // A SelectMany over an independent sequence the outer row filters or projects: a cross join and filters; with
+        // DefaultIfEmpty and key equalities, a left join.
+        | :? MethodCallExpression as mc when (FSharpAst.tryUnnestCorrelatedSelectMany mc).IsSome ->
+            flattenStages (FSharpAst.tryUnnestCorrelatedSelectMany mc).Value acc
+        | :? MethodCallExpression as mc when (FSharpAst.tryCorrelatedLeftJoin mc).IsSome ->
+            flattenStages (FSharpAst.tryCorrelatedLeftJoin mc).Value acc
+
         | MethodCall(m, null, source :: StripQuotes(:? LambdaExpression as colSel) :: rest) when
             m.Name = "SelectMany"
             ->
@@ -1047,7 +1073,7 @@ module internal PipelineStageParser =
                 | _ -> None
 
             let paramName = colSel.Parameters.[0].Name
-            let containsParam = SubqueryDecorrelator.containsParameter paramName colSel.Body
+            let containsParam = SubqueryPatterns.containsParameter paramName colSel.Body
 
             let isGroupSource, groupKeySelOpt, baseGroupSource =
                 match source with

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Seseragi.Lakehouse.Storage.Gcs;
 
@@ -205,12 +206,18 @@ public class GcsClientTests
     }
 
     [Fact]
-    public void OnlyGsLocations_AreServed()
+    public void OnlyGsLocations_AreServed_AsTheEngineReadsThem()
     {
         var keys = new Dictionary<string, string> { ["service_account_key"] = Key() };
         Assert.NotNull(CloudStorage.TryOpen("gs://bucket/t", keys, RetrySettings.Default, new Dictionary<string, string>(), null, out _));
         Assert.Null(CloudStorage.TryOpen("gcs://bucket/t", keys, RetrySettings.Default, new Dictionary<string, string>(), null, out string? reason));
-        Assert.Contains("scheme", reason);
+        Assert.Equal("'gcs://bucket/t' names Google Cloud Storage as gcs://, which the engine's object store does not read: write it as gs://bucket/t", reason);
+        // A location without a bucket or container is refused before any settings are looked at, for each provider.
+        foreach (string url in (string[])["gs:///t", "s3:///t", "az:///t"])
+        {
+            Assert.Null(CloudStorage.TryOpen(url, keys, RetrySettings.Default, new Dictionary<string, string>(), null, out reason));
+            Assert.Equal($"'{url}' names no bucket or container", reason);
+        }
     }
 
     [Fact]
@@ -229,5 +236,21 @@ public class GcsClientTests
         var (none, last) = GcsClient.ParseListing(Encoding.UTF8.GetBytes("""{"kind":"storage#objects","prefixes":["p/"]}"""));
         Assert.Empty(none);
         Assert.Null(last);
+    }
+
+    [Fact]
+    public void Listing_reads_names_as_JSON_writes_them_and_refuses_an_object_without_one()
+    {
+        var (objects, next) = GcsClient.ParseListing(Encoding.UTF8.GetBytes("""
+            {"items":[{"name":"t\/\u00e9 \"q\".json","size":7,"updated":"2026-11-11T09:00:00Z","metadata":{"name":"other","size":"99"}},{"name":"t/b"}],"nextPageToken":""}
+            """));
+        Assert.Equal(["t/é \"q\".json", "t/b"], objects.Select(o => o.Key));
+        Assert.Equal([7L, 0L], objects.Select(o => o.Size));
+        Assert.Equal(new DateTimeOffset(2026, 11, 11, 9, 0, 0, TimeSpan.Zero), objects[0].LastModified);
+        Assert.Equal(DateTimeOffset.UnixEpoch, objects[1].LastModified); // an item's fields are its own
+        Assert.Null(next);
+        Assert.Throws<FormatException>(() => GcsClient.ParseListing(Encoding.UTF8.GetBytes("""{"items":[{"name":null,"size":"1"}]}""")));
+        Assert.Throws<FormatException>(() => GcsClient.ParseListing(Encoding.UTF8.GetBytes("""{"items":[{"name":"a","size":"x"}]}""")));
+        Assert.Throws<FormatException>(() => GcsClient.ParseListing(Encoding.UTF8.GetBytes("""["a"]""")));
     }
 }

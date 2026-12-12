@@ -7,6 +7,10 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>true</IsPackable>
+    <!-- The package's XML docs; also what lets the style build report unused usings (IDE0005). Members written for other
+         assemblies of the repo (F# helpers, data reader overrides) are not all documented: CS1591 stays off. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
 
     <PackageId>Kaminari.Sazanami</PackageId>
     <AssemblyName>Kaminari.Sazanami</AssemblyName>
@@ -25,11 +29,20 @@
     <InternalsVisibleTo Include="Polars.FSharp" />
     <InternalsVisibleTo Include="Polars.NET.ML" />
     <InternalsVisibleTo Include="Polars.Config.Tests" />
+    <InternalsVisibleTo Include="Kaminari.Seseragi.Files" />
+    <InternalsVisibleTo Include="Kaminari.Seseragi.Lakehouse" />
+    <InternalsVisibleTo Include="Seseragi.Files.Tests" />
+    <InternalsVisibleTo Include="Seseragi.Lakehouse.Tests" />
+    <InternalsVisibleTo Include="Seseragi.Files.Fuzz" />
+    <InternalsVisibleTo Include="Sazanami.Tests" />
+    <InternalsVisibleTo Include="Polars.TestSupport" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Apache.Arrow" Version="23.0.0" />
     <PackageReference Include="System.Numerics.Tensors" Version="10.0.5" />
+    <PackageReference Include="System.IO.Hashing" Version="10.0.15" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
     <PackageReference Include="FSharp.Core" Version="8.0.100" Condition="'$(TargetFramework)' == 'net8.0'" />
     <PackageReference Include="FSharp.Core" Version="9.0.100" Condition="'$(TargetFramework)' == 'net9.0'" />
     <PackageReference Include="FSharp.Core" Version="10.0.100" Condition="'$(TargetFramework)' == 'net10.0'" />

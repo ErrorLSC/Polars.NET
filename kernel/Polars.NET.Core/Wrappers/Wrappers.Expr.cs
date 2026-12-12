@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -44,7 +45,12 @@ public readonly partial struct PolarsWrapper
     }
     // --- Expr Ops ---
     // Leaf Nodes
-    public static ExprHandle Col(string name) => ErrorHelper.Check(NativeBindings.pl_expr_col(name));
+    public static ExprHandle Col(string name)
+    {
+        // A null name would reach the engine as a null pointer (a panic there).
+        ArgumentNullException.ThrowIfNull(name);
+        return ErrorHelper.Check(NativeBindings.pl_expr_col(name));
+    }
     public static ExprHandle Lit(sbyte val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_i8(val));
     public static ExprHandle Lit(byte val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_u8(val));
     public static ExprHandle Lit(short val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_i16(val));
@@ -78,7 +84,6 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle Lit(Half val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_f16(val));
     public static ExprHandle Lit(bool val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_bool(val));
     public static ExprHandle LitNull() => ErrorHelper.Check(NativeBindings.pl_expr_lit_null());
-    private static readonly int UnixEpochDayNumber = new DateOnly(1970, 1, 1).DayNumber;
     private const long UnixEpochTicks = 621_355_968_000_000_000L;
     public static ExprHandle Lit(DateTime dt)
     {
@@ -101,7 +106,7 @@ public readonly partial struct PolarsWrapper
     }
     public static ExprHandle Lit(DateOnly value)
     {
-        int daysSinceEpoch = value.DayNumber - UnixEpochDayNumber;
+        int daysSinceEpoch = value.DayNumber - IsoTemporal.UnixEpochDayNumber;
 
         return ErrorHelper.Check(NativeBindings.pl_expr_lit_date(daysSinceEpoch));
     }
@@ -463,6 +468,83 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle DotNetCheckedSum(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_checked_sum, expr);
 
     /// <summary>
+    /// ANSI SQL's checked division of <paramref name="left"/> by <paramref name="right"/>, element by element: null where
+    /// an operand is null; a zero divisor (0, -0.0) of a non-null dividend fails with a
+    /// <see cref="DivideByZeroException"/>, a result out of range (MinValue div -1, a decimal beyond its precision) with
+    /// an <see cref="OverflowException"/>. Integers and floats are taken in their supertype; decimal operands give
+    /// Decimal(<paramref name="precision"/>, <paramref name="scale"/>) (pass a negative precision for other types).
+    /// Null the dividend on the rows that must not be checked.
+    /// </summary>
+    /// <summary>
+    /// The expression as <paramref name="target"/>, failing with .NET's InvalidCastException, which names the value,
+    /// on the first value that does not convert (text that is no number or date, a value beyond the target's range);
+    /// null stays null. The data type is borrowed.
+    /// </summary>
+    public static ExprHandle CheckedCast(ExprHandle expr, DataTypeHandle target)
+    {
+        var h = NativeBindings.pl_expr_checked_cast(expr, target);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    public static ExprHandle CheckedDiv(ExprHandle left, ExprHandle right, PlCheckedDivision kind, int precision = -1, int scale = 0)
+    {
+        var h = NativeBindings.pl_expr_checked_div(left, right, (int)kind, precision, scale);
+        left.TransferOwnership();
+        right.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
+    /// .NET checked narrowing of an integer, decimal or floating expression (truncated toward zero) to the integer type
+    /// <paramref name="target"/>, element by element: each value as the target, or, when one leaves its range (or is
+    /// NaN), an <see cref="OverflowException"/> (null with <paramref name="nullOnOverflow"/>); null stays null. In a
+    /// group context it narrows each group's value (an exact wide sum taken back to its result type).
+    /// </summary>
+    public static ExprHandle DotNetCheckedNarrow(ExprHandle expr, PlDataType target, bool nullOnOverflow)
+    {
+        var h = NativeBindings.pl_expr_dotnet_checked_narrow(expr, (int)target, nullOnOverflow);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
+    /// A decimal expression as <paramref name="target"/> (<see cref="PlDataType.Float32"/> or
+    /// <see cref="PlDataType.Float64"/>), each value correctly rounded (once, to the target), as .NET 11's
+    /// (float)decimal and (double)decimal; null stays null. Element by element.
+    /// </summary>
+    public static ExprHandle DotNetDecimalToFloat(ExprHandle expr, PlDataType target)
+    {
+        var h = NativeBindings.pl_expr_dotnet_decimal_to_float(expr, (int)target);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
+    /// A float or double expression as Decimal(<paramref name="precision"/>, <paramref name="scale"/>): .NET 11's
+    /// (decimal)x of each value (its exact binary value, rounded half to even where System.Decimal's 28-29 digits end),
+    /// rounded half to even at the scale, as Math.Round; null for NaN, an infinity or a value beyond the precision
+    /// (where .NET throws); null stays null. Element by element.
+    /// </summary>
+    public static ExprHandle DotNetFloatToDecimal(ExprHandle expr, int precision, int scale)
+    {
+        var h = NativeBindings.pl_expr_dotnet_float_to_decimal(expr, precision, scale);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
+    /// A float or double expression as .NET's ToString() of each value (the shortest digits that round-trip, laid out
+    /// as .NET does: <c>1E+17</c>, <c>1E-05</c>, <c>-0</c>), written with the culture symbols given.
+    /// </summary>
+    public static ExprHandle DotNetFloatToString(ExprHandle expr, string negative, string positive, string separator, string nan, string positiveInfinity, string negativeInfinity)
+    {
+        var h = NativeBindings.pl_expr_dotnet_float_to_string(expr, negative, positive, separator, nan, positiveInfinity, negativeInfinity);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
     /// The expression unchanged when every non-null value is one of <paramref name="values"/>; otherwise the query
     /// fails with <paramref name="message"/>, its first "{}" replaced by the offending value.
     /// </summary>
@@ -808,6 +890,15 @@ public readonly partial struct PolarsWrapper
     }
 
     public static ExprHandle ListLen(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_list_len, e);
+    /// <summary>A list of key / value structs as a Map (a key repeated: its first position, its last value).</summary>
+    public static ExprHandle ListToMap(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_list_to_map, e);
+    // --- Map namespace ---
+    public static ExprHandle MapEntries(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_map_entries, e);
+    public static ExprHandle MapKeys(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_map_keys, e);
+    public static ExprHandle MapValues(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_map_values, e);
+    public static ExprHandle MapLen(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_map_len, e);
+    public static ExprHandle MapContainsKey(ExprHandle e, ExprHandle key) => BinaryOp(NativeBindings.pl_expr_map_contains_key, e, key);
+    public static ExprHandle MapGet(ExprHandle e, ExprHandle key) => BinaryOp(NativeBindings.pl_expr_map_get, e, key);
     // --- List Aggs ---
     public static ExprHandle ListSum(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_list_sum, e);
     public static ExprHandle ListMin(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_list_min, e);

@@ -1,0 +1,5 @@
+{"id":1,"category":"x","f":1.5,"dec":1.25,"st":{"a":1,"bee":"b1"}}
+{"added":20,"id":2,"category":"y","f":2.5,"dec":2.25,"st":{"a":2,"bee":"b2"}}
+{"added":40,"id":4,"category":"x","f":4.5,"dec":4.25,"st":{"a":4,"bee":"b4"}}
+{"added":50,"id":5,"category":"w","f":5.5,"dec":5.25,"st":{"a":5,"bee":"b5"},"gone":"new5"}
+{"added":30,"id":3000000000,"category":"z","f":3.5,"dec":1234567890123.25,"st":{"a":3,"bee":"b3"}}

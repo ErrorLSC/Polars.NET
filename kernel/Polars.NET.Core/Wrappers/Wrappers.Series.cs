@@ -3,11 +3,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.C;
+using Kaminari.Sazanami.Arrow.Interop;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Exceptions;
-using Kaminari.Sazanami.Helpers;
+using Kaminari.Sazanami.Marshalling;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -1154,7 +1156,7 @@ public readonly partial struct PolarsWrapper
 
         ErrorHelper.CheckStatus(status);
 
-        return DateOnly.FromDayNumber(days + 719162);
+        return DateOnly.FromDayNumber(days + IsoTemporal.UnixEpochDayNumber);
     }
 
     // Time: Nanoseconds since midnight
@@ -1269,10 +1271,21 @@ public readonly partial struct PolarsWrapper
         bool schemaSuccess = NativeBindings.pl_arrow_schema_export(contextHandle, out cSchema);
         ErrorHelper.CheckBool(schemaSuccess);
 
-        var importedField = CArrowSchemaImporter.ImportField(&cSchema);
-
-        var array = CArrowArrayImporter.ImportArray(&cArray, importedField.DataType);
-        return array;
+        Field importedField;
+        try
+        {
+            importedField = Polars.NET.Core.Arrow.WideIntegerFormats.ImportField(&cSchema);
+        }
+        catch
+        {
+            ArrowCImport.Release((CArrowArray*)&cArray);
+            throw;
+        }
+        finally
+        {
+            ArrowCImport.Release(&cSchema); // ours: the engine exported it for this call
+        }
+        return ArrowCImport.ImportArray(&cArray, importedField.DataType);
     }
     /// <summary>
     /// Imports an Arrow Array via C Data Interface.

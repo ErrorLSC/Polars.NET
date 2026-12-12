@@ -7,11 +7,11 @@ open System.Linq
 open System.Linq.Expressions
 open System.Reflection
 open Kaminari.Samidare.IR
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 
 /// Managed operation applied by the backend to the rows of a collected plan.
 [<RequireQualifiedAccess>]
-type internal RowsOp =
+type RowsOp =
     /// Row count, optionally filtered by a managed predicate. Yields int64.
     | Count of sourceType: Type * predicate: Delegate
     /// "AnyPredicate" / "AllPredicate" over a managed predicate. Yields bool.
@@ -37,7 +37,7 @@ type internal RowsOp =
 
 /// Declarative description of how a backend executes a scalar / single-row LINQ terminal.
 [<RequireQualifiedAccess>]
-type internal ScalarTerminal =
+type ScalarTerminal =
     /// Collects a single-cell row-count plan and reads it as int64.
     | RowCount of plan: LogicalPlan
     /// Collects a single-cell plan and reads the boxed value.
@@ -55,19 +55,19 @@ type internal ScalarTerminal =
 
 /// Raw outcome of running a ScalarTerminal, before managed post-processing.
 [<RequireQualifiedAccess>]
-type internal ScalarOutcome =
+type ScalarOutcome =
     | Value of obj
     | NoRows
 
 /// A planned scalar terminal: what the backend executes and how its raw outcome becomes the LINQ result.
-type internal ScalarQuery<'T> =
+type ScalarQuery<'T> =
     {
         Terminal: ScalarTerminal
         Finish: ScalarOutcome -> 'T
     }
 
 /// A planned scalar terminal together with the sources its plans scan, indexed by slot.
-type internal PlannedScalar<'T> =
+type PlannedScalar<'T> =
     {
         Query: ScalarQuery<'T>
         Sources: SourceBinding array
@@ -144,7 +144,7 @@ module internal ScalarPlanner =
         | Some predLambda ->
             let nativeFilterOpt =
                 if src.ClientProjection.IsNone then
-                    let ctx = SubqueryDecorrelator.createContextForType elemType src.Plan predLambda.Parameters.[0].Name
+                    let ctx = SubqueryPatterns.createContextForType elemType src.Plan predLambda.Parameters.[0].Name
                     tryTranslateToScalar ctx predLambda.Body
                 else
                     None
@@ -563,7 +563,7 @@ module internal ScalarPlanner =
                 if src.ClientProjection.IsNone then
                     match selectorOpt with
                     | Some selector ->
-                        let ctx = SubqueryDecorrelator.createContextForType elemType src.Plan selector.Parameters.[0].Name
+                        let ctx = SubqueryPatterns.createContextForType elemType src.Plan selector.Parameters.[0].Name
                         tryTranslateToScalar ctx selector.Body
                     | None ->
                         tryGetScalarColumnNameFromCols elemType (planColumns src.Plan)
@@ -573,7 +573,7 @@ module internal ScalarPlanner =
 
             match translatedColExprOpt with
             | Some colExpr ->
-                let aggPlan = LogicalPlan.Project(src.Plan, [ (m.Name, resolveScalarAggExpr m.Name colExpr) ])
+                let aggPlan = LogicalPlan.Project(src.Plan, [ (m.Name, resolveScalarAggExpr m.Name (ScalarExprOps.reductionOperand m colExpr)) ])
                 {
                     Terminal = ScalarTerminal.ScalarValue aggPlan
                     Finish = fun outcome -> boxScalarResult<'TResult> (valueOf outcome, m.Name)
@@ -725,7 +725,7 @@ module internal ScalarPlanner =
 
             let nativeSortKeyOpt =
                 if src.ClientProjection.IsNone && isNull compObj then
-                    let ctx = SubqueryDecorrelator.createContextForType elemType src.Plan keyLambda.Parameters.[0].Name
+                    let ctx = SubqueryPatterns.createContextForType elemType src.Plan keyLambda.Parameters.[0].Name
                     tryTranslateToScalar ctx keyLambda.Body
                 else
                     None

@@ -31,7 +31,7 @@ module internal LogicalPlanOps =
         | LogicalPlan.SkipLast(input, _)
         | LogicalPlan.Shared(_, input) -> [ input ]
         | LogicalPlan.HorizontalConcat inputs -> inputs
-        | LogicalPlan.Join(left, right, _, _, _, _, _, _)
+        | LogicalPlan.Join(left, right, _, _, _, _, _, _, _)
         | LogicalPlan.JoinAsOf(left, right, _)
         | LogicalPlan.Union(left, right, _) -> [ left; right ]
 
@@ -46,10 +46,10 @@ module internal LogicalPlanOps =
         | LogicalPlan.Filter(input, pred) -> let i = f input in if same i input then plan else LogicalPlan.Filter(i, pred)
         | LogicalPlan.Project(input, projs) -> let i = f input in if same i input then plan else LogicalPlan.Project(i, projs)
         | LogicalPlan.WithColumns(input, cols) -> let i = f input in if same i input then plan else LogicalPlan.WithColumns(i, cols)
-        | LogicalPlan.Join(left, right, lOn, rOn, how, sfx, coal, nullEq) ->
+        | LogicalPlan.Join(left, right, lOn, rOn, how, sfx, coal, nullEq, joinOrdered) ->
             let l = f left
             let r = f right
-            if same l left && same r right then plan else LogicalPlan.Join(l, r, lOn, rOn, how, sfx, coal, nullEq)
+            if same l left && same r right then plan else LogicalPlan.Join(l, r, lOn, rOn, how, sfx, coal, nullEq, joinOrdered)
         | LogicalPlan.JoinAsOf(left, right, spec) ->
             let l = f left
             let r = f right
@@ -88,8 +88,8 @@ module internal LogicalPlanOps =
             LogicalPlan.Project(input, projs |> List.map (fun (name, e) -> name, f e))
         | LogicalPlan.WithColumns(input, cols) ->
             LogicalPlan.WithColumns(input, cols |> List.map (fun (name, e) -> name, f e))
-        | LogicalPlan.Join(left, right, lOn, rOn, how, sfx, coal, nullEq) ->
-            LogicalPlan.Join(left, right, lOn |> List.map f, rOn |> List.map f, how, sfx, coal, nullEq)
+        | LogicalPlan.Join(left, right, lOn, rOn, how, sfx, coal, nullEq, joinOrdered) ->
+            LogicalPlan.Join(left, right, lOn |> List.map f, rOn |> List.map f, how, sfx, coal, nullEq, joinOrdered)
         | LogicalPlan.JoinAsOf(left, right, spec) ->
             LogicalPlan.JoinAsOf(
                 left,
@@ -162,7 +162,7 @@ module internal LogicalPlanOps =
                 projs |> List.map (snd >> ScalarExprOps.collectColumns) |> Set.unionMany
             | LogicalPlan.WithColumns(_, cols) ->
                 cols |> List.map (snd >> ScalarExprOps.collectColumns) |> Set.unionMany
-            | LogicalPlan.Join(_, _, lOn, rOn, _, _, _, _) ->
+            | LogicalPlan.Join(_, _, lOn, rOn, _, _, _, _, joinOrdered) ->
                 let lCols = lOn |> List.map ScalarExprOps.collectColumns |> Set.unionMany
                 let rCols = rOn |> List.map ScalarExprOps.collectColumns |> Set.unionMany
                 Set.union lCols rCols
@@ -204,6 +204,62 @@ module internal LogicalPlanOps =
 
         Set.union currentCols childCols
 
+    /// The scalar expressions of a plan node (not of its inputs).
+    /// The same expressions, in the same order, as `mapExpressions` visits them, without rebuilding the node.
+    let expressionsOf (plan: LogicalPlan) : ScalarExpr list =
+        match plan with
+        | LogicalPlan.Filter(_, pred) -> [ pred ]
+        | LogicalPlan.Project(_, projs)
+        | LogicalPlan.WithColumns(_, projs) -> projs |> List.map snd
+        | LogicalPlan.Join(_, _, lOn, rOn, _, _, _, _, joinOrdered) -> lOn @ rOn
+        | LogicalPlan.JoinAsOf(_, _, spec) -> [ spec.LeftOn; spec.RightOn ] @ spec.LeftBy @ spec.RightBy
+        | LogicalPlan.GroupBy(_, keys, aggs, having, _) -> keys @ (aggs |> List.map snd) @ Option.toList having
+        | LogicalPlan.GroupingSets(_, spec) ->
+            (spec.KeyAliases |> List.map snd) @ (spec.Aggs |> List.map snd) @ (spec.Levels |> List.collect (fun (_, m) -> m |> Map.toList |> List.map snd))
+        | LogicalPlan.Sort(_, orderings) -> orderings |> List.map (fun o -> o.Expr)
+        | _ -> []
+
+    /// Whether any node of the plan holds a subquery.
+    let rec containsSubqueries (plan: LogicalPlan) : bool =
+        expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
+        || getInputs plan |> List.exists containsSubqueries
+
+    /// The names of the OuterColumns of `scope` read anywhere in the plan, nested subquery plans included.
+    let outerColumns (scope: int) (plan: LogicalPlan) : Set<string> =
+        let rec ofExpr (e: ScalarExpr) : Set<string> =
+            let own =
+                match e with
+                | ScalarExpr.OuterColumn(s, name, _) when s = scope -> Set.singleton name
+                | ScalarExpr.Subquery(_, inner, _) -> ofPlan inner
+                | _ -> Set.empty
+            Set.unionMany (own :: (ScalarExprOps.children e |> List.map ofExpr))
+        and ofPlan (p: LogicalPlan) : Set<string> =
+            Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (getInputs p |> List.map ofPlan))
+        ofPlan plan
+
+    /// The plan with each OuterColumn of `scope` replaced, nested subquery plans included.
+    let rec mapOuterColumns (scope: int) (replace: string -> LogicalType -> ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
+        let rec onExpr (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.OuterColumn(s, name, t) when s = scope -> replace name t
+            | ScalarExpr.Subquery(s, inner, _) ->
+                match ScalarExprOps.mapChildren onExpr e with
+                | ScalarExpr.Subquery(_, _, kind) -> ScalarExpr.Subquery(s, mapOuterColumns scope replace inner, kind)
+                | other -> other
+            | _ -> ScalarExprOps.mapChildren onExpr e
+        plan |> mapInputs (mapOuterColumns scope replace) |> mapExpressions onExpr
+
+    /// The scope numbers an expression mentions: its subqueries' and OuterColumns', nested plans included.
+    let rec scopesOf (expr: ScalarExpr) : Set<int> =
+        let own =
+            match expr with
+            | ScalarExpr.OuterColumn(s, _, _) -> Set.singleton s
+            | ScalarExpr.Subquery(s, inner, _) ->
+                let rec ofPlan (p: LogicalPlan) = Set.unionMany ((expressionsOf p |> List.map scopesOf) @ (getInputs p |> List.map ofPlan))
+                Set.add s (ofPlan inner)
+            | _ -> Set.empty
+        Set.unionMany (own :: (ScalarExprOps.children expr |> List.map scopesOf))
+
     // =========================================================================
     // 3. Plan Graph Formatter / Pretty Printer
     // =========================================================================
@@ -234,6 +290,7 @@ module internal LogicalPlanOps =
             | LiteralValue.DateTimeOffset dto -> sprintf "datetimeoffset(\"%s\")" (dto.ToString "o")
             | LiteralValue.TimeSpan ts -> sprintf "timespan(\"%s\")" (ts.ToString())
             | LiteralValue.TimeOnly to' -> sprintf "time(\"%s\")" (to'.ToString "o")
+            | LiteralValue.EmptyList element -> sprintf "[]<%s>" element.Display
 
         | ScalarExpr.Binary(op, left, right) ->
             let opStr =
@@ -323,8 +380,13 @@ module internal LogicalPlanOps =
         | ScalarExpr.EnumConvert(conversion, inner, _) ->
             sprintf "ENUM_%s(%s)" ((sprintf "%A" conversion).ToUpperInvariant()) (formatScalar inner)
 
-        | ScalarExpr.Subquery(_, kind) ->
-            sprintf "SUBQUERY(%A)" kind
+        | ScalarExpr.Subquery(scope, _, kind) ->
+            match kind with
+            | SubqueryKind.Scalar -> sprintf "SCALAR#%d" scope
+            | SubqueryKind.Exists -> sprintf "EXISTS#%d" scope
+            | SubqueryKind.In(target, nullsEqual) ->
+                sprintf "%s IN#%d%s" (formatScalar target) scope (if nullsEqual then " (nulls equal)" else "")
+        | ScalarExpr.OuterColumn(scope, name, _) -> sprintf "outer#%d.col(\"%s\")" scope name
 
         | ScalarExpr.Udf(name, args, _, _) ->
             let argsStr = args |> List.map formatScalar |> String.concat ", "
@@ -343,121 +405,75 @@ module internal LogicalPlanOps =
 
             let nextIndent = indent + (if isLast then "    " else "│   ")
 
-            match plan with
-            | LogicalPlan.Scan(source, schema) ->
-                let srcDesc =
-                    match source with
-                    | LogicalPlanSource.Slot index -> sprintf "Source[%d]" index
-                    | LogicalPlanSource.SubqueryRef id -> sprintf "SubqueryRef(%s)" id
-                    | LogicalPlanSource.Empty -> "Empty"
-
-                sb.AppendLine(sprintf "Scan: %s columns=[%s]" srcDesc (String.concat ", " schema.ColumnNames))
-                |> ignore
-
-            | LogicalPlan.Filter(input, pred) ->
-                sb.AppendLine(sprintf "Filter: %s" (formatScalar pred)) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Project(input, projs) ->
-                let projStr =
-                    projs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
-
-                sb.AppendLine(sprintf "Project: [%s]" projStr) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.WithColumns(input, cols) ->
-                let colStr =
-                    cols |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
-
-                sb.AppendLine(sprintf "WithColumns: [%s]" colStr) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Join(left, right, lOn, rOn, how, sfx, _, _) ->
-                let lStr = lOn |> List.map formatScalar |> String.concat ", "
-                let rStr = rOn |> List.map formatScalar |> String.concat ", "
-                sb.AppendLine(sprintf "Join: how=%A suffix=%A leftOn=[%s] rightOn=[%s]" how sfx lStr rStr) |> ignore
-                formatNode nextIndent false left
-                formatNode nextIndent true right
-
-            | LogicalPlan.JoinAsOf(left, right, spec) ->
-                sb.AppendLine(sprintf "JoinAsOf: strategy=%A leftOn=%s rightOn=%s" spec.Strategy (formatScalar spec.LeftOn) (formatScalar spec.RightOn))
-                |> ignore
-                formatNode nextIndent false left
-                formatNode nextIndent true right
-
-            | LogicalPlan.GroupBy(input, keys, aggs, having, ord) ->
-                let keyStr = keys |> List.map formatScalar |> String.concat ", "
-                let aggStr =
-                    aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
-                let havingStr = having |> Option.map formatScalar |> Option.defaultValue "None"
-
-                sb.AppendLine(sprintf "GroupBy: keys=[%s] aggs=[%s] having=%s maintainOrder=%b" keyStr aggStr havingStr ord)
-                |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.GroupingSets(input, spec) ->
-                let keyStr = spec.KeyAliases |> List.map fst |> String.concat ", "
-                let aggStr = spec.Aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
-                sb.AppendLine(sprintf "GroupingSets: keys=[%s] aggs=[%s] levels=%d" keyStr aggStr spec.Levels.Length)
-                |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Sort(input, orderings) ->
-                let ordStr =
+            let line =
+                match plan with
+                | LogicalPlan.Scan(source, schema) ->
+                    let srcDesc =
+                        match source with
+                        | LogicalPlanSource.Slot index -> sprintf "Source[%d]" index
+                        | LogicalPlanSource.SubqueryRef id -> sprintf "SubqueryRef(%s)" id
+                        | LogicalPlanSource.Empty -> "Empty"
+                    sprintf "Scan: %s columns=[%s]" srcDesc (String.concat ", " schema.ColumnNames)
+                | LogicalPlan.Filter(_, pred) -> sprintf "Filter: %s" (formatScalar pred)
+                | LogicalPlan.Project(_, projs) ->
+                    projs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", " |> sprintf "Project: [%s]"
+                | LogicalPlan.WithColumns(_, cols) ->
+                    cols |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", " |> sprintf "WithColumns: [%s]"
+                | LogicalPlan.Join(_, _, lOn, rOn, how, sfx, _, nullsEqual, joinOrdered) ->
+                    let lStr = lOn |> List.map formatScalar |> String.concat ", "
+                    let rStr = rOn |> List.map formatScalar |> String.concat ", "
+                    let nullsStr = if nullsEqual then " nullsEqual" else ""
+                    let orderStr = if joinOrdered then "" else " unordered"
+                    sprintf "Join: how=%A suffix=%A leftOn=[%s] rightOn=[%s]%s%s" how sfx lStr rStr nullsStr orderStr
+                | LogicalPlan.JoinAsOf(_, _, spec) ->
+                    sprintf "JoinAsOf: strategy=%A leftOn=%s rightOn=%s" spec.Strategy (formatScalar spec.LeftOn) (formatScalar spec.RightOn)
+                | LogicalPlan.GroupBy(_, keys, aggs, having, ord) ->
+                    let keyStr = keys |> List.map formatScalar |> String.concat ", "
+                    let aggStr = aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
+                    let havingStr = having |> Option.map formatScalar |> Option.defaultValue "None"
+                    sprintf "GroupBy: keys=[%s] aggs=[%s] having=%s maintainOrder=%b" keyStr aggStr havingStr ord
+                | LogicalPlan.GroupingSets(_, spec) ->
+                    let keyStr = spec.KeyAliases |> List.map fst |> String.concat ", "
+                    let aggStr = spec.Aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
+                    sprintf "GroupingSets: keys=[%s] aggs=[%s] levels=%d" keyStr aggStr spec.Levels.Length
+                | LogicalPlan.Sort(_, orderings) ->
                     orderings
                     |> List.map (fun o -> sprintf "%s %s" (formatScalar o.Expr) (if o.Descending then "DESC" else "ASC"))
                     |> String.concat ", "
-                sb.AppendLine(sprintf "Sort: [%s]" ordStr) |> ignore
-                formatNode nextIndent true input
+                    |> sprintf "Sort: [%s]"
+                | LogicalPlan.Limit(_, off, cnt) -> sprintf "Limit: offset=%d count=%u" off cnt
+                | LogicalPlan.Distinct(_, subOpt, keep, ord) -> sprintf "Distinct: subset=%A keep=%A maintainOrder=%b" subOpt keep ord
+                | LogicalPlan.Explode(_, cols, _, _) -> sprintf "Explode: columns=%A" cols
+                | LogicalPlan.Unpivot(_, idx, onOpt, varN, valN) -> sprintf "Unpivot: index=%A on=%A var=%s val=%s" idx onOpt varN valN
+                | LogicalPlan.Union(_, _, isAll) -> sprintf "Union: isAll=%b" isAll
+                | LogicalPlan.WithRowIndex(_, name, off) -> sprintf "WithRowIndex: name=%s offset=%A" name off
+                | LogicalPlan.Rename(_, existing, newN) -> sprintf "Rename: existing=%A new=%A" existing newN
+                | LogicalPlan.Reverse _ -> "Reverse"
+                | LogicalPlan.SkipLast(_, count) -> sprintf "SkipLast: count=%u" count
+                | LogicalPlan.Shared(id, _) -> sprintf "Shared: id=%d" id
+                | LogicalPlan.HorizontalConcat inputs -> sprintf "HorizontalConcat: inputs=%d" inputs.Length
+                | LogicalPlan.Empty schema -> sprintf "Empty: columns=[%s]" (String.concat ", " schema.ColumnNames)
 
-            | LogicalPlan.Limit(input, off, cnt) ->
-                sb.AppendLine(sprintf "Limit: offset=%d count=%u" off cnt) |> ignore
-                formatNode nextIndent true input
+            sb.AppendLine line |> ignore
 
-            | LogicalPlan.Distinct(input, subOpt, keep, ord) ->
-                sb.AppendLine(sprintf "Distinct: subset=%A keep=%A maintainOrder=%b" subOpt keep ord) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Explode(input, cols, _, _) ->
-                sb.AppendLine(sprintf "Explode: columns=%A" cols) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Unpivot(input, idx, onOpt, varN, valN) ->
-                sb.AppendLine(sprintf "Unpivot: index=%A on=%A var=%s val=%s" idx onOpt varN valN) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Union(left, right, isAll) ->
-                sb.AppendLine(sprintf "Union: isAll=%b" isAll) |> ignore
-                formatNode nextIndent false left
-                formatNode nextIndent true right
-
-            | LogicalPlan.WithRowIndex(input, name, off) ->
-                sb.AppendLine(sprintf "WithRowIndex: name=%s offset=%A" name off) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Rename(input, existing, newN) ->
-                sb.AppendLine(sprintf "Rename: existing=%A new=%A" existing newN) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Reverse input ->
-                sb.AppendLine "Reverse" |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.SkipLast(input, count) ->
-                sb.AppendLine(sprintf "SkipLast: count=%u" count) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.Shared(id, input) ->
-                sb.AppendLine(sprintf "Shared: id=%d" id) |> ignore
-                formatNode nextIndent true input
-
-            | LogicalPlan.HorizontalConcat inputs ->
-                sb.AppendLine(sprintf "HorizontalConcat: inputs=%d" inputs.Length) |> ignore
-                inputs |> List.iteri (fun i inp -> formatNode nextIndent (i = inputs.Length - 1) inp)
-
-            | LogicalPlan.Empty schema ->
-                sb.AppendLine(sprintf "Empty: columns=[%s]" (String.concat ", " schema.ColumnNames))
-                |> ignore
+            // A node's subquery plans are printed as its first children, each under its scope.
+            let subqueryPlans =
+                expressionsOf plan
+                |> List.collect ScalarExprOps.subqueries
+                |> List.distinctBy (fun (scope, _, _) -> scope)
+            let inputs = getInputs plan
+            let count = subqueryPlans.Length + inputs.Length
+            subqueryPlans
+            |> List.iteri (fun i (scope, subPlan, kind) ->
+                let last = i = count - 1
+                let kindStr =
+                    match kind with
+                    | SubqueryKind.Scalar -> "Scalar"
+                    | SubqueryKind.Exists -> "Exists"
+                    | SubqueryKind.In(_, nullsEqual) -> if nullsEqual then "In (nulls equal)" else "In"
+                sb.Append(nextIndent).Append(if last then "└── " else "├── ").AppendLine(sprintf "Subquery #%d: %s" scope kindStr) |> ignore
+                formatNode (nextIndent + (if last then "    " else "│   ")) true subPlan)
+            inputs |> List.iteri (fun i input -> formatNode nextIndent (subqueryPlans.Length + i = count - 1) input)
 
         formatNode "" true root
         sb.ToString()

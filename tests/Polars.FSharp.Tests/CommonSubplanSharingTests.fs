@@ -22,6 +22,7 @@ module CommonSubplanSharingTests =
     let private backendSharing (sharesItself: LogicalPlan -> bool) =
         { new IBackendCapabilities with
             member _.IsRegexPatternSupported _ = true
+            member _.IsDateTextSupported(_, _) = true
             member _.SupportsAssertions = true
             member _.SharesRepeatedSubplanItself subplan = sharesItself subplan
             member _.IsEngineAssembly _ = false }
@@ -34,7 +35,7 @@ module CommonSubplanSharingTests =
     /// facts ⋈ dims grouped by name, reading the given slots.
     let private aggregate factSlot dimSlot =
         let joined =
-            LogicalPlan.Join(scan factSlot factSchema, scan dimSlot dimSchema, [ col "k" ], [ col "dk" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false)
+            LogicalPlan.Join(scan factSlot factSchema, scan dimSlot dimSchema, [ col "k" ], [ col "dk" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
         LogicalPlan.GroupBy(joined, [ col "name" ], [ "total", sum ], None, true)
 
     let private gt name (value: int) = ScalarExpr.Binary(BinaryOp.Gt, col name, ScalarExpr.Literal(LiteralValue.Int32 value))
@@ -153,7 +154,7 @@ module CommonSubplanSharingTests =
 
     [<Fact>]
     let ``Polars shares a row-indexed query itself, and nothing else`` () =
-        let polars = Polars.NET.Linq.Backend.Polars.PolarsQueryBackend.Instance
+        let polars = Polars.NET.Core.Linq.Backend.PolarsQueryBackend.Instance
 
         Assert.True(polars.SharesRepeatedSubplanItself(LogicalPlan.WithRowIndex(aggregate 0 1, "rid", None)))
         Assert.False(polars.SharesRepeatedSubplanItself(aggregate 0 1))

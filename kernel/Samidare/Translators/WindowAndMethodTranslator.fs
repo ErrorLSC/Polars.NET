@@ -2,12 +2,13 @@ namespace Kaminari.Samidare
 
 open Kaminari.Samidare.IR
 open System
+open System.Globalization
 open System.Text
 open System.Linq
 open System.Text.RegularExpressions
 open System.Linq.Expressions
 open System.Reflection
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 
 [<AutoOpen>]
 module internal WindowAndMethodTranslator =
@@ -293,7 +294,7 @@ module internal WindowAndMethodTranslator =
         match m.Name, effectiveArgs with
         | ("Sum" | "Mean" | "Average" | "Min" | "Max" | "Median" | "First" | "Last"), [] ->
             eval ctx effectiveTarget
-            |> Option.bind (translateReductionOp m.Name)
+            |> Option.bind (translateReduction m)
 
         | "Count", [] ->
             eval ctx effectiveTarget
@@ -410,6 +411,30 @@ module internal WindowAndMethodTranslator =
 
         | _ -> None
 
+    /// bool.Parse: "true" or "false" ignoring case and surrounding white space; null for other text (where .NET throws).
+    /// The engine casts no string to a boolean.
+    let private parseBoolean (strS: ScalarExpr) : ScalarExpr =
+        let trimmed = ScalarExpr.Function(ScalarFunction.Strip, [ strS; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String) ], LogicalTypes.String)
+        let word = ScalarExpr.Function(ScalarFunction.ToLower, [ trimmed ], LogicalTypes.String)
+        let is (text: string) = ScalarExpr.Binary(BinaryOp.Eq, word, ScalarExpr.Literal(LiteralValue.String text))
+        ScalarExpr.Conditional(
+            is "true",
+            ScalarExpr.Literal(LiteralValue.Bool true),
+            ScalarExpr.Conditional(is "false", ScalarExpr.Literal(LiteralValue.Bool false), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean)))
+
+    /// Convert takes a null string as 0 (false, DateTime.MinValue), where parsing it gives null.
+    let private convertNullDefault (eval: ScalarExprEvaluator) (ctx: TranslationContext) (m: MethodInfo) (args: Expression list) (converted: ScalarExpr) =
+        match args with
+        | s :: _ when m.DeclaringType = typeof<Convert> && s.Type = typeof<string> && m.ReturnType.IsValueType ->
+            match eval ctx s with
+            | Some str ->
+                ScalarExpr.Conditional(
+                    ScalarExpr.Unary(UnaryOp.IsNull, str),
+                    ScalarExprOps.toLiteral (Activator.CreateInstance m.ReturnType) m.ReturnType,
+                    converted)
+            | None -> converted
+        | _ -> converted
+
     let private translateConversionOrParseMethod (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
         (m: MethodInfo)
@@ -430,7 +455,9 @@ module internal WindowAndMethodTranslator =
                         | None -> None
                     elif targetType = typeof<decimal> then
                         Some(ScalarExpr.Function(ScalarFunction.StrToDecimal, [ strS; ScalarExpr.Literal(LiteralValue.Int32 4) ], LogicalTypes.Decimal))
-                    elif targetType = typeof<double> || targetType = typeof<float> || targetType = typeof<bool> then
+                    elif targetType = typeof<bool> then
+                        Some(parseBoolean strS)
+                    elif targetType = typeof<double> || targetType = typeof<float> then
                         tryTranslateCast targetType strS
                     else
                         None
@@ -493,10 +520,10 @@ module internal WindowAndMethodTranslator =
                 |> Option.bind (tryTranslateCast typeof<float>)
 
             | "ToBoolean", [ strExpr ] when strExpr.Type = typeof<string> ->
-                eval ctx strExpr
-                |> Option.bind (tryTranslateCast typeof<bool>)
+                eval ctx strExpr |> Option.map parseBoolean
 
-            | _ -> None
+            // Between numbers and booleans: the C# expression of equal value.
+            | _ -> tryConvertEquivalent m args |> Option.bind (eval ctx)
 
         else
             None
@@ -508,7 +535,8 @@ module internal WindowAndMethodTranslator =
         | t when t.Type.IsEnum -> Some t
         | _ -> None
 
-    /// Instance methods of an enum value: ToString (the member name), Equals and HasFlag (on underlying values).
+    /// Instance methods of an enum value: ToString (the member name; "G" too, "D" the underlying value as text),
+    /// Equals, HasFlag and CompareTo (on underlying values).
     let private translateEnumMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -540,6 +568,144 @@ module internal WindowAndMethodTranslator =
         | "HasFlag", [ flag ] ->
             sameEnum flag
             |> Option.bind (fun f -> eval ctx (Expression.Equal(Expression.And(valueOf receiver, valueOf f), valueOf f)))
+        // The sign of the comparison of the underlying values (compared as 64-bit integers, which expression trees
+        // compare for every underlying type).
+        | "CompareTo", [ other ] ->
+            let wide = if underlying = typeof<uint64> then typeof<uint64> else typeof<int64>
+            sameEnum other
+            |> Option.bind (fun o ->
+                let a, b = Expression.Convert(receiver, wide), Expression.Convert(o, wide)
+                eval ctx (
+                    Expression.Condition(
+                        Expression.LessThan(a, b),
+                        Expression.Constant(-1),
+                        Expression.Condition(Expression.GreaterThan(a, b), Expression.Constant(1), Expression.Constant(0)))))
+        | "ToString", [ format ] ->
+            match PartialEvaluator.tryEvaluate format with
+            | Some null
+            | Some(:? string as ("" | "G" | "g")) ->
+                eval ctx (Expression.Call(receiver, receiver.Type.GetMethod("ToString", Type.EmptyTypes)))
+            // The underlying value as the current culture writes the integer (as .NET's "D").
+            | Some(:? string as ("D" | "d")) ->
+                eval ctx (Expression.Call(valueOf receiver, underlying.GetMethod("ToString", Type.EmptyTypes)))
+            | _ -> None
+        | _ -> None
+
+    /// The enum type an Enum method's call names: its type argument, else its Type argument.
+    let private enumTypeOf (m: MethodInfo) (args: Expression list) : Type option =
+        if m.IsGenericMethod then
+            Some(m.GetGenericArguments()[0])
+        else
+            match args with
+            | first :: _ when first.Type = typeof<Type> ->
+                match PartialEvaluator.tryEvaluate first with
+                | Some(:? Type as t) when t.IsEnum -> Some t
+                | _ -> None
+            | _ -> None
+
+    /// A value boxed to object (Enum.GetName(Type, object), Convert.ToInt32(object)), seen through its boxing.
+    let private unboxed (arg: Expression) : Expression =
+        match arg with
+        | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert && arg.Type = typeof<obj> -> u.Operand
+        | _ -> arg
+
+    /// Static methods of Enum over a non-[Flags] enum: GetName (null for a value no member has), IsDefined (of a
+    /// value of the enum, of its underlying type, or of a name), Parse (a name, in any case with ignoreCase, or a
+    /// number, around white space; null where .NET throws, as the provider's other conversions of row values).
+    let private translateEnumStatic
+        (eval: ScalarExprEvaluator)
+        (ctx: TranslationContext)
+        (m: MethodInfo)
+        (args: Expression list)
+        : ScalarExpr option =
+        match enumTypeOf m args with
+        | None -> None
+        | Some enumType ->
+            match ScalarExprOps.tryEnumMapping enumType with
+            | None -> None
+            | Some mapping ->
+                let underlying = Enum.GetUnderlyingType enumType
+                let valueArgs = if m.IsGenericMethod then args else List.tail args
+                let names = EnumCategories.GetMembers enumType |> Array.map (fun struct (name, _) -> name)
+                let isDefined (value: Expression) : ScalarExpr option =
+                    match unboxed value with
+                    | v when ClrTypeHelper.UnwrapCoreType v.Type = enumType ->
+                        eval ctx v |> Option.map (fun s -> ScalarExpr.EnumConvert(EnumConversion.IsDefined, s, mapping))
+                    | v when v.Type = underlying ->
+                        let values = Array.CreateInstance(underlying, mapping.Values.Length)
+                        mapping.Values |> List.iteri (fun i literal -> values.SetValue(literal.BoxedValue, i))
+                        eval ctx v |> Option.map (fun s -> ScalarExpr.InList(s, InListSource.Collection(values, underlying), false, false))
+                    | v when v.Type = typeof<string> ->
+                        eval ctx v |> Option.map (fun s -> ScalarExpr.InList(s, InListSource.Collection(names, typeof<string>), false, false))
+                    | _ -> None
+                match m.Name, valueArgs with
+                | "IsDefined", [ value ] -> isDefined value
+                | "GetName", [ value ] ->
+                    match unboxed value with
+                    | v when ClrTypeHelper.UnwrapCoreType v.Type = enumType ->
+                        eval ctx v
+                        |> Option.map (fun s ->
+                            ScalarExpr.Conditional(
+                                ScalarExpr.EnumConvert(EnumConversion.IsDefined, s, mapping),
+                                ScalarExpr.EnumConvert(EnumConversion.ToName, s, mapping),
+                                ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String)))
+                    | v when v.Type = underlying ->
+                        eval ctx v
+                        |> Option.map (fun s ->
+                            ScalarExpr.Function(
+                                ScalarFunction.ReplaceStrict(mapping.Values, mapping.Categories |> List.map LiteralValue.String),
+                                [ s; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String) ],
+                                LogicalTypes.String))
+                    | _ -> None
+                | "Parse", (text :: rest) when text.Type = typeof<string> ->
+                    let ignoreCase =
+                        match rest with
+                        | [] -> Some false
+                        | [ flag ] ->
+                            match PartialEvaluator.tryEvaluate flag with
+                            | Some(:? bool as b) -> Some b
+                            | _ -> None
+                        | _ -> None
+                    match ignoreCase, eval ctx (Expression.Call(text, typeof<string>.GetMethod("Trim", Type.EmptyTypes))) with
+                    | Some ignoreCase, Some trimmed ->
+                        // A member's name (exactly, or lower-cased on both sides), else the number the text is.
+                        let members =
+                            EnumCategories.GetMembers enumType
+                            |> Array.map (fun struct (name, value) -> (if ignoreCase then name.ToLowerInvariant() else name), LiteralValue.OfObject value)
+                            |> Array.distinctBy fst
+                        let key = if ignoreCase then ScalarExpr.Function(ScalarFunction.ToLower, [ trimmed ], LogicalTypes.String) else trimmed
+                        let byName =
+                            ScalarExpr.Function(
+                                ScalarFunction.ReplaceStrict(members |> Array.map (fst >> LiteralValue.String) |> List.ofArray, members |> Array.map snd |> List.ofArray),
+                                [ key; ScalarExpr.Literal(LiteralValue.Null mapping.Underlying) ],
+                                mapping.Underlying)
+                        let byNumber =
+                            ScalarExpr.Function(ScalarFunction.StrToInteger mapping.Underlying, [ trimmed; ScalarExpr.Literal(LiteralValue.Int32 10) ], mapping.Underlying)
+                        Some(ScalarExpr.EnumConvert(EnumConversion.FromValue, ScalarExpr.Coalesce [ byName; byNumber ], mapping))
+                    | _ -> None
+                | _ -> None
+
+    /// Convert.ToString / Convert.ToInt32 & co of a (boxed) enum: its name, its underlying value converted as .NET
+    /// converts it (checked); a null (a Nullable enum's) gives the conversion's null default ("", 0).
+    let private translateEnumConvertCall (eval: ScalarExprEvaluator) (ctx: TranslationContext) (m: MethodInfo) (args: Expression list) : ScalarExpr option =
+        match args with
+        | value :: rest when (unboxed value).Type <> value.Type && (ClrTypeHelper.UnwrapCoreType (unboxed value).Type).IsEnum ->
+            let v = unboxed value
+            let enumType = ClrTypeHelper.UnwrapCoreType v.Type
+            let core = if v.Type = enumType then v else Expression.Convert(v, enumType) :> Expression
+            let converted =
+                match m.Name, rest with
+                | "ToString", ([] | [ _ ]) -> Some(Expression.Call(core, enumType.GetMethod("ToString", Type.EmptyTypes)) :> Expression)
+                | ("ToInt32" | "ToInt64" | "ToInt16" | "ToByte" | "ToSByte" | "ToUInt32" | "ToUInt64" | "ToUInt16"), ([] | [ _ ]) ->
+                    Some(Expression.ConvertChecked(Expression.Convert(core, Enum.GetUnderlyingType enumType), m.ReturnType) :> Expression)
+                | _ -> None
+            converted
+            |> Option.bind (fun c ->
+                if v.Type = enumType then
+                    eval ctx c
+                else
+                    let fallback = if m.ReturnType = typeof<string> then Expression.Constant("") :> Expression else Expression.Constant(Activator.CreateInstance m.ReturnType, m.ReturnType)
+                    eval ctx (Expression.Condition(Expression.Equal(v, Expression.Constant(null, v.Type)), fallback, c)))
         | _ -> None
 
     let internal translateMethodCall
@@ -562,6 +728,28 @@ module internal WindowAndMethodTranslator =
             eval ctx args.Head
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
             |> Option.map (fun s -> ScalarExpr.Unary(UnaryOp.IsNull, s))
+        // x.ToString() and x.ToString(culture) of a number, bool, date or time: .NET's text under the current culture
+        // (or the one given). A Nullable's null is "".
+        elif
+            m.Name = "ToString"
+            && not (isNull target)
+            && isTextType target.Type
+            && (match args with
+                | [] -> true
+                | [ provider ] -> provider.Type = typeof<IFormatProvider> || provider.Type = typeof<CultureInfo>
+                | _ -> false)
+        then
+            let culture =
+                match args with
+                | [ provider ] -> tryCultureOf provider
+                | _ -> Some CultureInfo.CurrentCulture
+            match culture, eval ctx target with
+            | Some culture, Some value ->
+                asDotNetText culture target.Type value
+                |> Option.map (fun text ->
+                    if isNull (Nullable.GetUnderlyingType target.Type) then text
+                    else ScalarExpr.Coalesce [ text; ScalarExpr.Literal(LiteralValue.String "") ])
+            | _ -> None
         elif not (isNull effectiveTarget) && m.Name = "Shift" then
             translateShiftMethod eval ctx effectiveTarget effectiveArgs
         elif
@@ -608,12 +796,23 @@ module internal WindowAndMethodTranslator =
                 eval ctx strExpr |> Option.map (fun s -> ScalarExpr.Function(ScalarFunction.RegexEscape, [ s ], LogicalTypes.String))
             | _ -> None
 
+        elif isNull target && m.DeclaringType = typeof<Enum> then
+            translateEnumStatic eval ctx m args
+
+        elif
+            m.DeclaringType = typeof<Convert>
+            && (match args with
+                | value :: _ -> (unboxed value).Type <> value.Type && (ClrTypeHelper.UnwrapCoreType (unboxed value).Type).IsEnum
+                | [] -> false)
+        then
+            translateEnumConvertCall eval ctx m args
+
         elif
             m.DeclaringType = typeof<Convert>
             || (isNull target && (m.Name = "Parse" || m.Name = "TryParse"))
         then
             match translateConversionOrParseMethod eval ctx m target args with
-            | Some s -> Some s
+            | Some s -> Some(convertNullDefault eval ctx m args s)
             | None ->
                 if m.DeclaringType = typeof<DateTime> || m.DeclaringType = typeof<DateOnly> || m.DeclaringType = typeof<TimeOnly> then
                     translateTemporalMethod eval ctx m target args
@@ -664,7 +863,7 @@ module internal WindowAndMethodTranslator =
                 eval ctx charExpr |> Option.map (fun s -> ScalarExpr.Function(ScalarFunction.ToUpper, [ s ], LogicalTypes.String))
             | ("ToLower" | "ToLowerInvariant"), [ charExpr ] ->
                 eval ctx charExpr |> Option.map (fun s -> ScalarExpr.Function(ScalarFunction.ToLower, [ s ], LogicalTypes.String))
-            | _ -> None
+            | _ -> translateCharClassification (eval ctx) m args
 
         elif
             m.DeclaringType = typeof<string>
@@ -682,6 +881,9 @@ module internal WindowAndMethodTranslator =
 
         elif isNumericDeclaringType m.DeclaringType && isNull target then
             translateNumericMethod (eval ctx) m args
+
+        elif isFloatingClassification m then
+            translateFloatingClassification (eval ctx) m args
 
         elif
             m.Name = "Sum"

@@ -1,0 +1,217 @@
+using System.Globalization;
+using System.Text.Json;
+using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Text;
+using Kaminari.Seseragi.Lakehouse.Catalog.Http;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+
+/// <summary>
+/// The scan tasks a REST catalog planned (the spec's <c>ScanTasks</c>: <c>file-scan-tasks</c>, <c>delete-files</c>,
+/// <c>plan-tasks</c>), as the tasks this kernel plans itself: each data file with the delete files its task references
+/// (position delete files, a deletion vector, equality delete files), every file as a manifest would list it (partition
+/// values typed by the file's spec, bounds as binary single values).
+/// </summary>
+internal static class PlannedTasks
+{
+    private static readonly byte[][] TaskNames = JsonFields.Names("file-scan-tasks", "delete-files", "plan-tasks");
+    private static readonly byte[][] FileTaskNames = JsonFields.Names("data-file", "delete-file-references");
+    private static readonly byte[][] FileNames = JsonFields.Names("spec-id", "content", "file-path", "file-format", "partition", "file-size-in-bytes",
+        "record-count", "split-offsets", "sort-order-id", "column-sizes", "value-counts", "null-value-counts", "nan-value-counts", "lower-bounds",
+        "upper-bounds", "equality-ids", "referenced-data-file", "content-offset", "content-size-in-bytes", "first-row-id");
+    private static readonly byte[][] MapNames = JsonFields.Names("keys", "values");
+
+    /// <summary>The tasks of a <c>ScanTasks</c> object, and the plan tasks still to fetch.</summary>
+    /// <exception cref="IcebergException">A file is not valid: a field missing, a reference out of range, a value not of its type.</exception>
+    public static (List<ScanTask> Tasks, string[] PlanTasks) Read(ReadOnlySpan<byte> s, JsonSlot obj, TableMetadata metadata)
+    {
+        Span<JsonSlot> f = stackalloc JsonSlot[TaskNames.Length];
+        CatalogJson.Fields(s, obj, TaskNames, f);
+        JsonSlot[] deleteItems = CatalogJson.Items(s, f[1]);
+        var deletes = new ContentFile[deleteItems.Length];
+        for (int i = 0; i < deleteItems.Length; i++) deletes[i] = File(s, deleteItems[i], metadata);
+
+        List<ScanTask> tasks = [];
+        Span<JsonSlot> t = stackalloc JsonSlot[FileTaskNames.Length];
+        foreach (JsonSlot item in CatalogJson.Items(s, f[0]))
+        {
+            CatalogJson.Fields(s, item, FileTaskNames, t);
+            ContentFile data = File(s, t[0], metadata);
+            if (data.Content != FileContent.Data) throw Invalid($"the data file of a task is {data.Content} ({data.FilePath})");
+            List<ContentFile> positions = [], equalities = [];
+            ContentFile? vector = null;
+            foreach (JsonSlot reference in CatalogJson.Items(s, t[1]))
+            {
+                int index = CatalogJson.Int(s, reference) is int r && r >= 0 && r < deletes.Length ? r
+                    : throw Invalid($"the task of {data.FilePath} references delete file {Encoding(s, reference)}, of {deletes.Length}");
+                ContentFile delete = deletes[index];
+                if (delete.Content == FileContent.EqualityDeletes) equalities.Add(delete);
+                else if (delete.FileFormat == "PUFFIN") vector = vector is null ? delete : throw Invalid($"the task of {data.FilePath} references two deletion vectors");
+                else positions.Add(delete);
+            }
+            // A deletion vector replaces the position delete files of its data file (the spec's scan planning).
+            tasks.Add(new ScanTask(data, vector is null ? positions : [], vector, equalities));
+        }
+        return (tasks, CatalogJson.Strings(s, f[2]));
+    }
+
+    /// <summary>A content file (<c>DataFile</c>, <c>PositionDeleteFile</c>, <c>EqualityDeleteFile</c>) as a manifest entry lists it.</summary>
+    internal static ContentFile File(ReadOnlySpan<byte> s, JsonSlot obj, TableMetadata metadata)
+    {
+        if (!CatalogJson.IsObject(obj)) throw Invalid("a content file is not an object");
+        Span<JsonSlot> f = stackalloc JsonSlot[FileNames.Length];
+        CatalogJson.Fields(s, obj, FileNames, f);
+        string path = CatalogJson.Str(s, f[2]) ?? throw Invalid("a content file has no file-path");
+        int specId = CatalogJson.Int(s, f[0]) ?? throw Invalid($"{path} has no spec-id");
+        FileContent content = CatalogJson.Str(s, f[1]) switch
+        {
+            "data" => FileContent.Data,
+            "position-deletes" => FileContent.PositionDeletes,
+            "equality-deletes" => FileContent.EqualityDeletes,
+            var other => throw Invalid($"{path} has the content '{other}'"),
+        };
+        PartitionSpec spec = metadata.Spec(specId);
+        JsonSlot[] values = CatalogJson.Items(s, f[4]);
+        if (values.Length != spec.Fields.Count) throw Invalid($"{path} has {values.Length} partition values, and its spec {specId} {spec.Fields.Count} fields");
+        var partition = new object?[values.Length];
+        for (int i = 0; i < values.Length; i++)
+            partition[i] = Value(s, values[i], ManifestWriter.ResultType(spec.Fields[i], metadata), path);
+        return new ContentFile
+        {
+            Status = EntryStatus.Added,
+            DataSequenceNumber = 0,
+            FileSequenceNumber = 0,
+            Content = content,
+            FilePath = path,
+            FileFormat = (CatalogJson.Str(s, f[3]) ?? throw Invalid($"{path} has no file-format")).ToUpperInvariant(),
+            SpecId = specId,
+            Partition = partition,
+            FileSizeInBytes = CatalogJson.Long(s, f[5]) ?? throw Invalid($"{path} has no file-size-in-bytes"),
+            RecordCount = CatalogJson.Long(s, f[6]) ?? throw Invalid($"{path} has no record-count"),
+            SplitOffsets = f[7].Type == JsonTokenType.StartArray ? Numbers(s, f[7], path) : null,
+            SortOrderId = CatalogJson.Int(s, f[8]),
+            ColumnSizes = Counts(s, f[9], path),
+            ValueCounts = Counts(s, f[10], path),
+            NullValueCounts = Counts(s, f[11], path),
+            NanValueCounts = Counts(s, f[12], path),
+            LowerBounds = Bounds(s, f[13], path),
+            UpperBounds = Bounds(s, f[14], path),
+            EqualityIds = f[15].Type == JsonTokenType.StartArray ? [.. Numbers(s, f[15], path).Select(static id => checked((int)id))] : null,
+            ReferencedDataFile = CatalogJson.Str(s, f[16]),
+            ContentOffset = CatalogJson.Long(s, f[17]),
+            ContentSizeInBytes = CatalogJson.Long(s, f[18]),
+            FirstRowId = CatalogJson.Long(s, f[19]),
+        };
+    }
+
+    /// <summary>A count map (<c>{"keys": [field ids], "values": [counts]}</c>).</summary>
+    private static (int Id, long Value)[] Counts(ReadOnlySpan<byte> s, JsonSlot obj, string path)
+    {
+        if (!CatalogJson.IsObject(obj)) return [];
+        Span<JsonSlot> m = stackalloc JsonSlot[MapNames.Length];
+        CatalogJson.Fields(s, obj, MapNames, m);
+        JsonSlot[] keys = CatalogJson.Items(s, m[0]), values = CatalogJson.Items(s, m[1]);
+        if (keys.Length != values.Length) throw Invalid($"a count map of {path} has {keys.Length} keys and {values.Length} values");
+        var counts = new (int, long)[keys.Length];
+        for (int i = 0; i < keys.Length; i++) counts[i] = ((int)Number(s, keys[i], path), Number(s, values[i], path));
+        return counts;
+    }
+
+    /// <summary>A bound map (<c>{"keys": [field ids], "values": [binary single values, hex]}</c>).</summary>
+    private static (int Id, byte[] Value)[] Bounds(ReadOnlySpan<byte> s, JsonSlot obj, string path)
+    {
+        if (!CatalogJson.IsObject(obj)) return [];
+        Span<JsonSlot> m = stackalloc JsonSlot[MapNames.Length];
+        CatalogJson.Fields(s, obj, MapNames, m);
+        JsonSlot[] keys = CatalogJson.Items(s, m[0]), values = CatalogJson.Items(s, m[1]);
+        if (keys.Length != values.Length) throw Invalid($"a bound map of {path} has {keys.Length} keys and {values.Length} values");
+        var bounds = new (int, byte[])[keys.Length];
+        for (int i = 0; i < keys.Length; i++)
+            bounds[i] = ((int)Number(s, keys[i], path), Hex(CatalogJson.Str(s, values[i]) ?? throw Invalid($"a bound of {path} is not a string"), path));
+        return bounds;
+    }
+
+    private static long[] Numbers(ReadOnlySpan<byte> s, JsonSlot array, string path)
+    {
+        JsonSlot[] items = CatalogJson.Items(s, array);
+        var numbers = new long[items.Length];
+        for (int i = 0; i < items.Length; i++) numbers[i] = Number(s, items[i], path);
+        return numbers;
+    }
+
+    private static long Number(ReadOnlySpan<byte> s, JsonSlot slot, string path) =>
+        CatalogJson.Long(s, slot) ?? throw Invalid($"{path} has {Encoding(s, slot)} where an integer belongs");
+
+    private static byte[] Hex(string text, string path)
+    {
+        try
+        {
+            return Convert.FromHexString(text);
+        }
+        catch (FormatException)
+        {
+            throw Invalid($"{path} has '{text}' where hexadecimal bytes belong");
+        }
+    }
+
+    /// <summary>
+    /// A single value (the spec's JSON single-value serialization) of a partition field, as a manifest holds it: dates
+    /// as days, times and timestamps as microseconds (nanoseconds for the <c>_ns</c> types), decimals unscaled with
+    /// their scale, binaries, fixed values and uuids as bytes.
+    /// </summary>
+    internal static object? Value(ReadOnlySpan<byte> s, JsonSlot slot, IcebergPrimitive type, string path)
+    {
+        if (slot.Type == JsonTokenType.Null) return null;
+        string? text = CatalogJson.Str(s, slot);
+        try
+        {
+            return (type.Kind, slot.Type) switch
+            {
+                (PrimitiveKind.Boolean, JsonTokenType.True or JsonTokenType.False) => slot.Type == JsonTokenType.True,
+                (PrimitiveKind.Int, JsonTokenType.Number) => checked((int)Number(s, slot, path)),
+                (PrimitiveKind.Long, JsonTokenType.Number) => Number(s, slot, path),
+                (PrimitiveKind.Float, JsonTokenType.Number) => (float)double.Parse(Encoding(s, slot), CultureInfo.InvariantCulture),
+                (PrimitiveKind.Double, JsonTokenType.Number) => double.Parse(Encoding(s, slot), CultureInfo.InvariantCulture),
+                (PrimitiveKind.String, JsonTokenType.String) => text,
+                (PrimitiveKind.Date, JsonTokenType.String) => IsoTemporal.TryParseDate(JsonFields.Utf8(s, slot, path), out int days) ? days
+                    : throw new FormatException("a date is yyyy-MM-dd"),
+                (PrimitiveKind.Time, JsonTokenType.String) => IsoTemporal.TryParseTime(JsonFields.Utf8(s, slot, path), out long time) ? time / 1000
+                    : throw new FormatException("a time is HH:mm[:ss[.f]]"),
+                (PrimitiveKind.Timestamp, JsonTokenType.String) => checked((long)(Since(JsonFields.Utf8(s, slot, path), zoned: false) / 1000)),
+                (PrimitiveKind.TimestampTz, JsonTokenType.String) => checked((long)(Since(JsonFields.Utf8(s, slot, path), zoned: true) / 1000)),
+                (PrimitiveKind.TimestampNs, JsonTokenType.String) => checked((long)Since(JsonFields.Utf8(s, slot, path), zoned: false)),
+                (PrimitiveKind.TimestampTzNs, JsonTokenType.String) => checked((long)Since(JsonFields.Utf8(s, slot, path), zoned: true)),
+                (PrimitiveKind.Decimal, JsonTokenType.String) => Decimal(JsonFields.Utf8(s, slot, path), type),
+                (PrimitiveKind.Uuid, JsonTokenType.String) => Convert.FromHexString(text!.Replace("-", "", StringComparison.Ordinal)),
+                (PrimitiveKind.Binary or PrimitiveKind.Fixed, JsonTokenType.String) => Convert.FromHexString(text!),
+                _ => throw Invalid($"{path} has the partition value {Encoding(s, slot)}, not a value of {type}"),
+            };
+        }
+        catch (Exception e) when (e is FormatException or OverflowException)
+        {
+            throw Invalid($"{path} has the partition value {Encoding(s, slot)}, not a value of {type}: {e.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Nanoseconds since the epoch (wider than a long: microseconds reach past 2262) of an ISO timestamp (a date, <c>T</c>, a time of up to nine fraction digits), as
+    /// Java's single-value parser reads it: with an offset for the zoned types (<c>OffsetDateTime</c>), without one for
+    /// the others (<c>LocalDateTime</c>: the wall-clock time as UTC, never the machine's zone).
+    /// </summary>
+    private static Int128 Since(ReadOnlySpan<byte> text, bool zoned) =>
+        text.Length > 10 && text[10] == 'T' && IsoTemporal.TryParseDatetime(text, out Int128 nanos, out bool offset) && offset == zoned ? nanos
+        : throw new FormatException(zoned ? "a timestamptz is yyyy-MM-ddTHH:mm[:ss[.f]] with an offset" : "a timestamp is yyyy-MM-ddTHH:mm[:ss[.f]] without an offset");
+
+    /// <summary>A decimal's text (<c>-12.34</c>) unscaled at the type's scale: exactly, within its precision (<see cref="DecimalText"/>).</summary>
+    private static IcebergDecimal Decimal(ReadOnlySpan<byte> text, IcebergPrimitive type) =>
+        DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled)
+            ? new IcebergDecimal(unscaled, type.Scale)
+            : throw new FormatException("it has more digits after the point than the scale, or more in all than the precision, or is no decimal");
+
+    private static string Encoding(ReadOnlySpan<byte> s, JsonSlot slot) => System.Text.Encoding.UTF8.GetString(JsonFields.Text(s, slot));
+
+    private static IcebergException Invalid(string what) => new($"The catalog planned a scan whose tasks are not valid: {what}.");
+}

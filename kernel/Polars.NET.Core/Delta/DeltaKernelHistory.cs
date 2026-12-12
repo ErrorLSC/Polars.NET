@@ -1,7 +1,11 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 
@@ -14,38 +18,45 @@ internal static class DeltaKernelHistory
     /// <summary>Brings the table back to a version, or to the version current at a time.</summary>
     public static RestoreResult Restore(
         string tablePath, long? version = null, DateTimeOffset? timestamp = null, bool ignoreMissingFiles = false,
-        bool protocolDowngradeAllowed = false, CloudArgs? cloud = null)
+        bool protocolDowngradeAllowed = false, CloudArgs? cloud = null) =>
+        DualMode.Sync(RestoreAsync(tablePath, version, timestamp, ignoreMissingFiles, protocolDowngradeAllowed, cloud, async: false, default));
+
+    /// <inheritdoc cref="Restore"/>
+    public static async ValueTask<RestoreResult> RestoreAsync(
+        string tablePath, long? version, DateTimeOffset? timestamp, bool ignoreMissingFiles, bool protocolDowngradeAllowed, CloudArgs? cloud,
+        bool async, CancellationToken cancellationToken)
     {
-        if (version.HasValue == timestamp.HasValue) throw new ArgumentException("Give a version or a time to restore to, not both.");
+        if (version.HasValue && timestamp.HasValue) throw new ArgumentException("Give a version or a time to restore to, not both.");
+        if (!version.HasValue && !timestamp.HasValue) throw new ArgumentException("Give the version or the time to restore to.");
+        DmlTable table = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            var parquet = new EngineParquetReader(table.Root, cloud);
             Snapshot target = version is long v
-                ? Snapshot.Load(table.FileSystem, v, parquet)
-                : Snapshot.LoadAsOf(table.FileSystem, timestamp!.Value, parquet);
-            RestoreResult result = Kaminari.Seseragi.Lakehouse.Delta.Restore.Run(
-                table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed);
-            if (result.Version is long committed) DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, committed, cloud);
+                ? await Snapshot.LoadAsync(table.FileSystem, v, async, cancellationToken).ConfigureAwait(false)
+                : await Snapshot.LoadAsOfAsync(table.FileSystem, timestamp!.Value, async, cancellationToken).ConfigureAwait(false);
+            RestoreResult result = await Kaminari.Seseragi.Lakehouse.Delta.Restore.RunAsync(
+                table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed, null, async, cancellationToken).ConfigureAwait(false);
+            if (result.Version is long committed)
+                await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, committed, async).ConfigureAwait(false);
             return result;
         }
-        catch (DeltaException e)
+        finally
         {
-            throw new PolarsException(e.Message, e);
+            await table.CloseAsync(async).ConfigureAwait(false);
         }
     }
 
     /// <summary>The newest <paramref name="limit"/> commits (0: all), newest first.</summary>
-    public static List<HistoryEntry> Read(string tablePath, int limit = 0, CloudArgs? cloud = null)
+    public static List<HistoryEntry> Read(string tablePath, int limit = 0, CloudArgs? cloud = null) =>
+        DualMode.Sync(ReadAsync(tablePath, limit, cloud, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    public static async ValueTask<List<HistoryEntry>> ReadAsync(string tablePath, int limit, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, _) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
-            return History.Read(fileSystem, limit, new EngineParquetReader(root, cloud));
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
+            return await History.ReadAsync(fileSystem, limit, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -63,8 +74,8 @@ internal static class DeltaKernelHistory
     /// objects can be flattened into one row.</param>
     public static string ToJson(IEnumerable<HistoryEntry> entries, bool renameCollisions = false)
     {
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
+        using var buffer = new NativeBufferWriter(1024);
+        using (var json = new Utf8JsonWriter(buffer, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
         {
             json.WriteStartArray();
             foreach (HistoryEntry entry in entries)
@@ -74,31 +85,41 @@ internal static class DeltaKernelHistory
                 json.WriteNumber("timestamp", entry.Timestamp.ToUnixTimeMilliseconds());
                 if (entry.CommitInfo is not null)
                 {
-                    using JsonDocument info = JsonDocument.Parse(entry.CommitInfo.Json);
-                    var topLevel = new HashSet<string>(StringComparer.Ordinal) { "version", "timestamp" };
-                    foreach (JsonProperty property in info.RootElement.EnumerateObject()) topLevel.Add(property.Name);
-                    foreach (JsonProperty property in info.RootElement.EnumerateObject())
+                    JsonFields.ReadText(entry.CommitInfo.Json, (Writer: json, Rename: renameCollisions), static (info, s) =>
                     {
-                        if (property.NameEquals("version") || property.NameEquals("timestamp")) continue;
-                        bool nested = property.NameEquals("operationParameters") || property.NameEquals("operationMetrics");
-                        if (!renameCollisions || !nested || property.Value.ValueKind != JsonValueKind.Object)
-                        {
-                            property.WriteTo(json);
-                            continue;
-                        }
-                        json.WriteStartObject(property.Name);
-                        foreach (JsonProperty field in property.Value.EnumerateObject())
-                        {
-                            json.WritePropertyName(topLevel.Contains(field.Name) ? property.Name + "." + field.Name : field.Name);
-                            field.Value.WriteTo(json);
-                        }
-                        json.WriteEndObject();
-                    }
+                        WriteInfo(s.Writer, info, s.Rename);
+                        return 0;
+                    });
                 }
                 json.WriteEndObject();
             }
             json.WriteEndArray();
         }
-        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+
+        // The commit info's fields but version and timestamp, values as written.
+        static void WriteInfo(Utf8JsonWriter json, ReadOnlySpan<byte> info, bool renameCollisions)
+        {
+            (string Name, JsonSlot Value)[] members = JsonFields.Members(info, JsonFields.Root(info), "The commit info");
+            var topLevel = new HashSet<string>(StringComparer.Ordinal) { "version", "timestamp" };
+            foreach (var (name, _) in members) topLevel.Add(name);
+            foreach (var (name, value) in members)
+            {
+                if (name is "version" or "timestamp") continue;
+                json.WritePropertyName(name);
+                if (!renameCollisions || name is not ("operationParameters" or "operationMetrics") || value.Type != JsonTokenType.StartObject)
+                {
+                    JsonFields.WriteRaw(json, info, value);
+                    continue;
+                }
+                json.WriteStartObject();
+                foreach (var (field, fieldValue) in JsonFields.Members(info, value, name))
+                {
+                    json.WritePropertyName(topLevel.Contains(field) ? name + "." + field : field);
+                    JsonFields.WriteRaw(json, info, fieldValue);
+                }
+                json.WriteEndObject();
+            }
+        }
     }
 }

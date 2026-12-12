@@ -48,7 +48,7 @@ public class UnityCatalogCommitterTests
     public void TheLog_IsTheCatalogsLatestVersion_AndTheCommitsItHolds()
     {
         var (committer, handler) = Committer(_ => throw new InvalidOperationException());
-        CatalogLog log = committer.GetLog();
+        CatalogLog log = Kaminari.Sazanami.Concurrency.DualMode.Sync(committer.GetLogAsync(async: false, default));
         Assert.Equal(1, log.LatestVersion);
         RatifiedCommit commit = Assert.Single(log.Commits);
         Assert.Equal((1L, "00000000000000000001.3225533a-ba0b-4eaa-906d-ee156343a614.json", 1759L, 1794455332158L),
@@ -59,11 +59,11 @@ public class UnityCatalogCommitterTests
     [Fact]
     public void AnAppend_SendsTheCommitAndHowFarTheLogIsPublished_AsSparkDoes()
     {
-        byte[] request = UnityCatalogCommitter.UpdateRequest("267b000a-169e-46a5-8bc7-18be1468efcc", Commit(2));
+        using var request = UnityCatalogCommitter.UpdateRequest("267b000a-169e-46a5-8bc7-18be1468efcc", Commit(2));
         // As captured from Delta Spark 4.4.1 (file name and numbers aside).
         Assert.Equal(
             """{"requirements":[{"type":"assert-table-uuid","uuid":"267b000a-169e-46a5-8bc7-18be1468efcc"}],"updates":[{"action":"add-commit","commit":{"version":2,"timestamp":1794455332145,"file-name":"00000000000000000002.0e0e0e0e-0000-0000-0000-000000000000.json","file-size":1759,"file-modification-timestamp":1794455332158}},{"action":"set-latest-backfilled-version","latest-published-version":1}]}""",
-            Encoding.UTF8.GetString(request));
+            Encoding.UTF8.GetString(request.WrittenSpan));
     }
 
     [Fact]
@@ -81,7 +81,8 @@ public class UnityCatalogCommitterTests
         };
         CatalogCommit commit = Commit(5, Metadata(wider, ("a", "2"), ("new", "y")), clustered, [clustering]);
 
-        using JsonDocument doc = JsonDocument.Parse(UnityCatalogCommitter.UpdateRequest("u", commit));
+        using var request = UnityCatalogCommitter.UpdateRequest("u", commit);
+        using JsonDocument doc = JsonDocument.Parse(request.WrittenMemory);
         Dictionary<string, string> updates = doc.RootElement.GetProperty("updates").EnumerateArray()
             .ToDictionary(u => u.GetProperty("action").GetString()!, u => u.GetRawText());
 
@@ -98,7 +99,8 @@ public class UnityCatalogCommitterTests
     public void AnUnchangedProtocolOrMetadata_SendsNoUpdateForThem()
     {
         MetadataAction same = Metadata(Schema, ("a", "1"), ("gone", "x"));
-        using JsonDocument doc = JsonDocument.Parse(UnityCatalogCommitter.UpdateRequest("u", Commit(2, same, Protocol, read: same)));
+        using var request = UnityCatalogCommitter.UpdateRequest("u", Commit(2, same, Protocol, read: same));
+        using JsonDocument doc = JsonDocument.Parse(request.WrittenMemory);
         Assert.Equal(2, doc.RootElement.GetProperty("updates").GetArrayLength());
     }
 
@@ -108,14 +110,14 @@ public class UnityCatalogCommitterTests
     public void TheCatalogsAnswer_DecidesTheOutcome(HttpStatusCode status, CatalogCommitOutcome expected)
     {
         var (committer, _) = Committer(_ => (status, status == HttpStatusCode.OK ? LoadResponse : """{"error":{"type":"CommitVersionConflictException"}}"""));
-        Assert.Equal(expected, committer.Ratify(Commit(2)));
+        Assert.Equal(expected, Ratify(committer, Commit(2)));
     }
 
     [Fact]
     public void ARefusal_IsDefinite()
     {
         var (committer, handler) = Committer(_ => (HttpStatusCode.BadRequest, """{"error":{"message":"Commit version must be the next version"}}"""));
-        Assert.Throws<CatalogCommitRejectedException>(() => committer.Ratify(Commit(2)));
+        Assert.Throws<CatalogCommitRejectedException>(() => Ratify(committer, Commit(2)));
         Assert.Single(handler.Requests, r => r.Method == HttpMethod.Post);
     }
 
@@ -124,7 +126,7 @@ public class UnityCatalogCommitterTests
     {
         int posts = 0;
         var (committer, handler) = Committer(_ => ++posts == 1 ? throw new HttpRequestException("connection reset") : (HttpStatusCode.OK, LoadResponse));
-        Assert.Equal(CatalogCommitOutcome.Ratified, committer.Ratify(Commit(2)));
+        Assert.Equal(CatalogCommitOutcome.Ratified, Ratify(committer, Commit(2)));
         StubHandler.Recorded[] sent = [.. handler.Requests.Where(r => r.Method == HttpMethod.Post)];
         Assert.Equal(2, sent.Length);
         Assert.Equal(sent[0].Body, sent[1].Body);
@@ -134,6 +136,67 @@ public class UnityCatalogCommitterTests
     public void TwoLostAnswers_LeaveTheOutcomeUnknown()
     {
         var (committer, _) = Committer(_ => (HttpStatusCode.ServiceUnavailable, "{}"));
-        Assert.Throws<CatalogCommitOutcomeUnknownException>(() => committer.Ratify(Commit(2)));
+        Assert.Throws<CatalogCommitOutcomeUnknownException>(() => Ratify(committer, Commit(2)));
     }
+
+    // ---- What the catalog requires of a managed table (UC 0.7 checks it only on protocol changes) ----
+
+    private static readonly (string, string)[] Required =
+    [
+        ("delta.enableInCommitTimestamps", "true"), ("delta.enableDeletionVectors", "true"), ("delta.checkpointPolicy", "v2"),
+        ("delta.checkpoint.writeStatsAsJson", "true"), ("delta.checkpoint.writeStatsAsStruct", "true"), (UnityManagedTables.TableIdKey, "uc-1"),
+    ];
+
+    private static Dictionary<string, string> Properties(params (string Key, string Value)[] changes)
+    {
+        Dictionary<string, string> properties = Required.ToDictionary(p => p.Item1, p => p.Item2);
+        foreach (var (key, value) in changes) properties[key] = value;
+        return properties;
+    }
+
+    [Theory]
+    [InlineData("delta.enableDeletionVectors", "false")]
+    [InlineData("delta.enableInCommitTimestamps", "false")]
+    [InlineData("delta.checkpointPolicy", "classic")]
+    [InlineData("delta.checkpoint.writeStatsAsJson", "false")]
+    [InlineData("delta.checkpoint.writeStatsAsStruct", "false")]
+    public void ARequiredPropertySetOtherwise_IsABrokenRequirement(string key, string value)
+    {
+        string required = Required.Single(p => p.Item1 == key).Item2;
+        Assert.Equal(
+            $"The catalog requires the table property '{key}'='{required}' of a managed table, but '{key}'='{value}' was given. Leave it out.",
+            UnityManagedTables.BrokenRequirement(Properties(), Properties((key, value))));
+        Dictionary<string, string> removed = Properties();
+        removed.Remove(key);
+        Assert.Equal(
+            $"The catalog requires the table property '{key}'='{required}' of a managed table, which cannot be removed.",
+            UnityManagedTables.BrokenRequirement(Properties(), removed));
+    }
+
+    [Fact]
+    public void TheCatalogsTableId_CannotChange_AndWhatACommitLeavesAsItWas_IsNotJudged()
+    {
+        Assert.Equal(
+            "The table property 'io.unitycatalog.tableId' is the catalog's id of the table, which cannot change (it is 'uc-1').",
+            UnityManagedTables.BrokenRequirement(Properties(), Properties((UnityManagedTables.TableIdKey, "uc-2"))));
+        Assert.Null(UnityManagedTables.BrokenRequirement(Properties(), Properties(("foo", "1"), ("delta.enableDeletionVectors", "TRUE"))));
+        // A table that already breaks a requirement (an older catalog's, say) can still take commits that leave it so.
+        Dictionary<string, string> old = Properties(("delta.checkpointPolicy", "classic"));
+        Assert.Null(UnityManagedTables.BrokenRequirement(old, new Dictionary<string, string>(old) { ["foo"] = "1" }));
+    }
+
+    [Fact]
+    public void ACommitBreakingARequirement_IsRefusedBeforeTheCatalogSeesIt()
+    {
+        var (committer, handler) = Committer(_ => (HttpStatusCode.OK, LoadResponse));
+        MetadataAction read = Metadata(Schema, Required), changed = Metadata(Schema, [.. Required.Where(p => p.Item1 != "delta.enableDeletionVectors"), ("delta.enableDeletionVectors", "false")]);
+        var refusal = Assert.Throws<CatalogCommitRejectedException>(() => Ratify(committer, Commit(2, metadata: changed, read: read)));
+        Assert.Equal(
+            "The commit of version 2 of probe.s.t3 is refused: The catalog requires the table property 'delta.enableDeletionVectors'='true' of a managed table, but 'delta.enableDeletionVectors'='false' was given. Leave it out.",
+            refusal.Message);
+        Assert.DoesNotContain(handler.Requests, r => r.Method == HttpMethod.Post);
+    }
+
+    private static CatalogCommitOutcome Ratify(ICatalogCommitter committer, CatalogCommit commit) =>
+        Kaminari.Sazanami.Concurrency.DualMode.Sync(committer.RatifyAsync(commit, async: false, default));
 }

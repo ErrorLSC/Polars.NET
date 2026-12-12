@@ -1,6 +1,7 @@
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -30,7 +31,11 @@ public static class Restore
     /// <exception cref="DeltaException">Files of the target are missing, or the table cannot be written by this kernel.</exception>
     public static RestoreResult Run(
         IWritableFileSystem fileSystem, Snapshot current, Snapshot target, bool ignoreMissingFiles = false,
-        bool protocolDowngradeAllowed = false, DateTimeOffset? now = null)
+        bool protocolDowngradeAllowed = false, DateTimeOffset? now = null) =>
+        DualMode.Sync(RunAsync(fileSystem, current, target, ignoreMissingFiles, protocolDowngradeAllowed, now, async: false, default));
+
+    /// <inheritdoc cref="Run"/>
+    public static async ValueTask<RestoreResult> RunAsync(IWritableFileSystem fileSystem, Snapshot current, Snapshot target, bool ignoreMissingFiles, bool protocolDowngradeAllowed, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(current);
@@ -49,12 +54,12 @@ public static class Restore
         long clock = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
 
         // Files to bring back must still exist: a vacuum may have deleted them.
-        var missing = new List<string>();
-        var restored = new List<AddAction>();
+        List<string> missing = [];
+        List<AddAction> restored = [];
         foreach (AddAction file in target.Files.Where(f => !currentKeys.Contains(Key(f))))
         {
-            string? gone = !Exists(fileSystem, file.DecodedPath) ? file.DecodedPath
-                : file.DeletionVector is { StorageType: "u" } dv && !Exists(fileSystem, dv.FilePath()) ? dv.FilePath()
+            string? gone = !await fileSystem.ExistsAsync(file.DecodedPath, async, cancellationToken).ConfigureAwait(false) ? file.DecodedPath
+                : file.DeletionVector is { StorageType: "u" } dv && !await fileSystem.ExistsAsync(dv.FilePath(), async, cancellationToken).ConfigureAwait(false) ? dv.FilePath()
                 : null;
             if (gone is null) restored.Add(file);
             else missing.Add(gone);
@@ -78,37 +83,10 @@ public static class Restore
         transaction.ReadPredicate(null).ReadFiles(current.Files);
         if (protocol is not null) transaction.SetProtocol(protocol);
         if (metadataChanges) transaction.SetMetadata(restoredMetadata);
-        foreach (AddAction file in removed)
-        {
-            transaction.Add(new RemoveAction
-            {
-                Path = file.Path,
-                DeletionTimestamp = clock,
-                DataChange = true,
-                ExtendedFileMetadata = true,
-                PartitionValues = file.PartitionValues,
-                Size = file.Size,
-                DeletionVector = file.DeletionVector,
-                BaseRowId = file.BaseRowId,
-                DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-            });
-        }
+        foreach (AddAction file in removed) transaction.Add(file.ToRemove(clock));
         foreach (AddAction file in restored)
         {
-            transaction.Add(new AddAction
-            {
-                Path = file.Path,
-                PartitionValues = file.PartitionValues,
-                Size = file.Size,
-                ModificationTime = file.ModificationTime,
-                DataChange = true,
-                Stats = file.Stats,
-                Tags = file.Tags,
-                DeletionVector = file.DeletionVector,
-                BaseRowId = file.BaseRowId,
-                DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-                ClusteringProvider = file.ClusteringProvider,
-            });
+            transaction.Add(file.With(dataChange: true, file.BaseRowId, file.DefaultRowCommitVersion));
         }
 
         long restoredBytes = restored.Sum(f => f.Size), removedBytes = removed.Sum(f => f.Size);
@@ -119,11 +97,10 @@ public static class Restore
                    .WithMetric("removedFilesSize", removedBytes)
                    .WithMetric("numOfFilesAfterRestore", current.Files.Count - removed.Length + restored.Count)
                    .WithMetric("tableSizeAfterRestore", current.Files.Sum(f => f.Size) - removedBytes + restoredBytes);
-        long version = transaction.Commit(now);
+        long version = await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
         return new RestoreResult(version, restored.Count, removed.Length, restoredBytes, removedBytes, missing);
     }
 
-    /// <summary>The protocol the restore commits, or null to keep the current one.</summary>
     /// <summary>
     /// The restored metadata with the current checkpoint protection boundary kept: the protocol keeps the feature
     /// (features are never removed by a restore), so its boundary must stay too. Spark loses it here.
@@ -133,14 +110,10 @@ public static class Restore
         string key = TableFeatures.RequireCheckpointProtectionBeforeVersionKey;
         if (!current.Configuration.TryGetValue(key, out string? boundary)) return restored;
         if (restored.Configuration.TryGetValue(key, out string? had) && had == boundary) return restored;
-        return new MetadataAction
-        {
-            Id = restored.Id, Name = restored.Name, Description = restored.Description, FormatProvider = restored.FormatProvider,
-            FormatOptions = restored.FormatOptions, SchemaString = restored.SchemaString, PartitionColumns = restored.PartitionColumns,
-            Configuration = new Dictionary<string, string>(restored.Configuration) { [key] = boundary }, CreatedTime = restored.CreatedTime,
-        };
+        return restored.With(configuration: new Dictionary<string, string>(restored.Configuration) { [key] = boundary });
     }
 
+    /// <summary>The protocol the restore commits, or null to keep the current one.</summary>
     private static ProtocolAction? Protocol(ProtocolAction current, ProtocolAction target, bool downgradeAllowed)
     {
         if (downgradeAllowed) return SameProtocol(current, target) ? null : target;
@@ -162,5 +135,4 @@ public static class Restore
         && a.Configuration.Count == b.Configuration.Count
         && a.Configuration.All(kv => b.Configuration.TryGetValue(kv.Key, out string? v) && v == kv.Value);
 
-    private static bool Exists(IFileSystem fileSystem, string path) => fileSystem.ReadRange(path, 0, 1) is not null;
 }

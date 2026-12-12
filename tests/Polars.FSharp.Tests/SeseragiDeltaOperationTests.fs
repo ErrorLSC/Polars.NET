@@ -8,6 +8,7 @@ open System.Text.Json
 open Xunit
 open Polars.FSharp
 open Polars.NET.Core.Delta
+open Polars.NET.Core.Merging
 open Kaminari.Seseragi.Lakehouse.Delta
 open Kaminari.Seseragi.Lakehouse.Delta.Actions
 open Kaminari.Seseragi.Lakehouse.Delta.Schema
@@ -129,7 +130,10 @@ let ``Delete marks rows in deletion vectors, merging with earlier ones`` () =
         let file = Assert.Single(Snapshot.Load(fs).Files)
         Assert.Equal(original.Path, file.Path)
         Assert.Equal(5L, file.DeletionVector.Cardinality)
-        Assert.Equal<int64[]>([| 0L; 1L; 2L; 8L; 9L |], DeletionVector.Read(fs, file.DeletionVector).DeletedRows)
+        use vector = DeletionVector.Read(fs, file.DeletionVector)
+        let deleted = Array.zeroCreate<int64> (int vector.Cardinality)
+        vector.Rows.CopyTo(System.Span<int64>(deleted))
+        Assert.Equal<int64[]>([| 0L; 1L; 2L; 8L; 9L |], deleted)
         Assert.False(file.ParsedStats.TightBounds)
         Assert.Equal(Nullable 10L, file.ParsedStats.NumRecords)
         // The second delete removed the file with the first vector and added it back with the merged one.
@@ -141,6 +145,20 @@ let ``Delete marks rows in deletion vectors, merging with earlier ones`` () =
         let r3 = delete path (pl.col "id" .< pl.lit 100)
         Assert.Equal((5L, 1, 0), (r3.DeletedRows, r3.RemovedFiles, r3.DeletionVectorsAdded))
         Assert.Empty(Snapshot.Load(fs).Files))
+
+[<Fact>]
+let ``Delete rewriting a file that has a deletion vector keeps its deleted rows out`` () =
+    withTable "delete_rewrite_dv" (fun path ->
+        use df = frame [ 1 .. 10 ] "east"
+        create path df [||] dvOn
+        delete path (pl.col "id" .< pl.lit 4) |> ignore // rows 1-3 go into a deletion vector
+        DeltaKernelAlter.SetTableProperties(path, config [ (TableFeatures.EnableDeletionVectorsKey, "false") ]) |> ignore
+
+        // Now the file is rewritten: both its vector's rows and the new matches stay out.
+        let result = delete path (pl.col "id" .> pl.lit 8)
+        Assert.Equal((2L, 1, 0), (result.DeletedRows, result.RewrittenFiles, result.DeletionVectorsAdded))
+        Assert.Equal<int list>([ 4 .. 8 ], ids path)
+        Assert.Null(Assert.Single(Snapshot.Load(LocalFileSystem path).Files).DeletionVector))
 
 [<Fact>]
 let ``Delete keeps rows where the predicate is null`` () =
@@ -188,7 +206,7 @@ let ``Delete on an append-only table is refused`` () =
     withTable "delete_append_only" (fun path ->
         use df = frame [ 1; 2 ] "east"
         create path df [||] [ (TableFeatures.AppendOnlyKey, "true") ]
-        let e = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> delete path (pl.col "id" .== pl.lit 1) |> ignore)
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaProtocolException>(fun () -> delete path (pl.col "id" .== pl.lit 1) |> ignore)
         Assert.Contains("append-only", e.Message)
         Assert.Equal<int list>([ 1; 2 ], ids path))
 
@@ -218,11 +236,14 @@ let ``Writes reject nulls in NOT NULL columns, nested fields included`` () =
         use ok = rows [ Nullable 1; Nullable 2 ] [ "a"; null ] [ false; true ]
         append path ok
         use nullId = rows [ Nullable(); Nullable 3 ] [ "a"; "b" ] [ false; false ]
-        let e1 = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> append path nullId)
+        let e1 = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () -> append path nullId)
         Assert.Contains("NOT NULL: id", e1.Message)
+        Assert.Equal<string list>([ "id" ], List.ofSeq e1.Columns)
         use nullKey = rows [ Nullable 4 ] [ null ] [ false ]
-        let e2 = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> append path nullKey)
-        Assert.Contains("s.k", e2.Message)
+        let e2 = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () -> append path nullKey)
+        Assert.Equal<string list>([ "s.k" ], List.ofSeq e2.Columns)
+        // One catch takes every row rule the table sets (CHECK constraints and NOT NULL columns), as Spark's one class does.
+        Assert.IsAssignableFrom<Kaminari.Seseragi.Lakehouse.Delta.DeltaInvariantViolationException>(e2) |> ignore
         Assert.Equal(1L, Snapshot.Load(fs).Version))
 
 // ---- update ----
@@ -301,7 +322,7 @@ let ``Update without a predicate sets every row; unknown columns and values that
         Assert.Equal(3L, r.UpdatedRows)
         Assert.All(rowsOf path, fun (_, _, p) -> Assert.Equal(1.0, p))
 
-        let unknown = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> update path None [ ("nope", pl.lit 1) ] |> ignore)
+        let unknown = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> update path None [ ("nope", pl.lit 1) ] |> ignore)
         Assert.Contains("nope", unknown.Message)
         // Values that do not fit the column type fail instead of being changed.
         Assert.ThrowsAny<exn>(fun () -> update path None [ ("id", pl.lit "x") ] |> ignore) |> ignore
@@ -309,10 +330,10 @@ let ``Update without a predicate sets every row; unknown columns and values that
 
 // ---- merge ----
 
-let private src (name: string) = pl.col (name + DeltaKernelMerge.SourceSuffix)
+let private src (name: string) = pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
 
 let private merge (path: string) (source: DataFrame) (keys: string list) (clauses: (MergeClauseKind * Expr) list) (canEvolve: bool) =
-    let list = ResizeArray(clauses |> List.map (fun (k, c) -> MergeClause(k, c.CloneHandle())))
+    let list = ResizeArray(clauses |> List.map (fun (k, c) -> new MergeClause(k, c.CloneHandle())))
     DeltaKernelMerge.Merge(path, source.Lazy().CloneHandle(), Array.ofList keys, list, canEvolve)
 
 let private products (ids: int list) (prices: float list) (categories: string list) =
@@ -373,16 +394,9 @@ let ``Merge takes the first clause that holds, and not-matched-by-source sees th
               MergeClauseKind.MatchedUpdate, src "price" .> pl.col "price"
               MergeClauseKind.NotMatchedInsert, src "price" .> pl.lit 0.0
               MergeClauseKind.NotMatchedBySourceDelete, pl.col "category" .== pl.lit "seasonal" ]
-        // discontinued is not a table column: refused without evolution.
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> merge path source [ "id" ] clauses false |> ignore) |> ignore
-        use narrow = source.Drop("discontinued")
-        let clausesNarrow =
-            [ MergeClauseKind.MatchedDelete, src "price" .< pl.lit 6.0
-              MergeClauseKind.MatchedUpdate, src "price" .> pl.col "price"
-              MergeClauseKind.NotMatchedInsert, src "price" .> pl.lit 0.0
-              MergeClauseKind.NotMatchedBySourceDelete, pl.col "category" .== pl.lit "seasonal" ]
-
-        let r = merge path narrow [ "id" ] clausesNarrow false
+        // discontinued is not a table column: the clauses read it, the rows written pass it over (as Spark's).
+        let r = merge path source [ "id" ] clauses false
+        Assert.DoesNotContain("discontinued", Snapshot.Load(LocalFileSystem path).Schema.Fields |> Seq.map (fun f -> f.Name))
 
         // 1: deleted (first clause). 2: seasonal, not in source: deleted. 3: 35 > 30, updated. 4: 120 > 100, updated.
         // 5: price -1, not inserted. 6: inserted. 100: seasonal in a file outside the source's keys: deleted. 101 stays.
@@ -407,9 +421,12 @@ let ``Merge keys: null keys match nothing, and a target row matched twice is an 
         use all = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
         Assert.Equal(3L, all.Height)
 
-        use twice = products [ 2; 2 ] [ 21.0; 22.0 ] [ "a"; "a" ]
-        let e = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> merge path twice [ "id" ] [] false |> ignore)
-        Assert.Contains("more than one source row", e.Message)
+        use twice = products [ 1; 1 ] [ 21.0; 22.0 ] [ "a"; "a" ]
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path twice [ "id" ] [] false |> ignore)
+        Assert.Contains("matched a target row (id=1) with 2 source rows, more than one source row", e.Message)
+        // A merge key the table or the source lacks.
+        let missing = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path twice [ "nope" ] [] false |> ignore)
+        Assert.Contains("The merge key 'nope' is not a column of the table", missing.Message)
 
         // Duplicate keys among rows that only insert are fine.
         use newTwice = products [ 7; 7 ] [ 1.0; 2.0 ] [ "n"; "n" ]
@@ -429,7 +446,10 @@ let ``Merge evolves the schema, and keeps target values of columns the source la
                 Series.create("price", [ 25.0; 30.0 ])
                 Series.create("stock", [ 5L; 6L ])
             |]
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> merge path source [ "id" ] [] false |> ignore) |> ignore
+        // Without evolution a source lacking category is refused (as Spark's UPDATE SET * / INSERT *); with it, stock is added.
+        let refused = Assert.Throws<DeltaException>(fun () -> merge path source [ "id" ] [] false |> ignore)
+        Assert.Contains("lacks the table's column 'category'", refused.Message)
+        Assert.Equal<string list>([ "id"; "price"; "category" ], Snapshot.Load(LocalFileSystem path).Schema.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq)
         let r = merge path source [ "id" ] [] true
 
         Assert.True(r.SchemaEvolved)
@@ -542,21 +562,52 @@ let ``Optimize drops rows deleted through deletion vectors, only in the chosen p
         use changes = (new LazyFrame(DeltaKernelScan.ReadChangeFeed(path, r.Version.Value))).Collect()
         Assert.Equal(0L, changes.Height))
 
+/// A 16 x 16 grid (x, y in 0 .. 15), written in x order: a file of it spans every y.
+let private grid () =
+    let points = [ for x in 0 .. 15 do for y in 0 .. 15 -> (x, y) ]
+    DataFrame.create [|
+        Series.create("id", points |> List.mapi (fun i _ -> i))
+        Series.create("x", points |> List.map fst)
+        Series.create("y", points |> List.map snd)
+    |]
+
+/// A grid point's Z-order key as the kernel makes it: 16 values make 16 ranges (4 bits; the range id is the value), x first.
+let private gridZ (x: int) (y: int) =
+    let mutable key = 0
+    for b in 3 .. -1 .. 0 do
+        key <- (key <<< 2) ||| (((x >>> b) &&& 1) <<< 1) ||| ((y >>> b) &&& 1)
+    key
+
+/// A data file's values of a column, in the file's order.
+let private fileColumn (path: string) (f: AddAction) (column: string) =
+    use df = DataFrame.ReadParquet(Path.Combine(path, f.DecodedPath))
+    df.[column].ToArray<int>()
+
+let private totalBytes (path: string) = Snapshot.Load(LocalFileSystem path).Files |> Seq.sumBy (fun f -> f.Size)
+
+/// The live files' grid keys, file by file in key order: each file's keys in its rows' order.
+let private gridKeysByFile (path: string) =
+    Snapshot.Load(LocalFileSystem path).Files
+    |> Seq.map (fun f -> Array.map2 gridZ (fileColumn path f "x") (fileColumn path f "y"))
+    |> Seq.sortBy Array.head
+    |> List.ofSeq
+
+/// Rows sorted along the curve within every file, and the files one after another along it.
+let private assertAlongTheCurve (byFile: int[] list) =
+    for keys in byFile do
+        Assert.True(Array.pairwise keys |> Array.forall (fun (a, b) -> a <= b), $"keys out of order: %A{keys}")
+    for a, b in List.pairwise byFile do
+        Assert.True(Array.last a < Array.head b, "files overlap along the curve")
+
 [<Fact>]
 let ``Optimize Z-orders rows so files cluster on every column`` () =
     withTable "optimize_zorder" (fun path ->
-        // A 16 x 16 grid in four files written in x order: each file spans every y.
-        let points = [ for x in 0 .. 15 do for y in 0 .. 15 -> (x, y) ]
-        use grid =
-            DataFrame.create [|
-                Series.create("id", points |> List.mapi (fun i _ -> i))
-                Series.create("x", points |> List.map fst)
-                Series.create("y", points |> List.map snd)
-            |]
-        create path grid [||] []
-        let total = Snapshot.Load(LocalFileSystem path).Files |> Seq.sumBy (fun f -> f.Size)
+        use g = grid ()
+        create path g [||] []
+        let total = totalBytes path
 
-        let r = optimize path ((total + 3L) / 4L) [] [ "x"; "y" ]
+        // Spark's number of files: max(1, ⌊bytes / target⌋).
+        let r = optimize path (total / 4L) [] [ "x"; "y" ]
 
         Assert.Equal(4, r.AddedFiles)
         use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
@@ -565,16 +616,205 @@ let ``Optimize Z-orders rows so files cluster on every column`` () =
             let ok1, lo = f.ParsedStats.TryGetMin(ReadOnlySpan<string>([| column |]))
             let ok2, hi = f.ParsedStats.TryGetMax(ReadOnlySpan<string>([| column |]))
             Assert.True(ok1 && ok2)
-            hi.GetInt32() - lo.GetInt32()
+            int hi - int lo
         let files = Snapshot.Load(LocalFileSystem path).Files
         // Each output file is a block of the grid, narrow in both x and y.
         Assert.All(files, fun f ->
             let sx, sy = span f "x", span f "y"
             Assert.True(sx < 15 && sy < 15, $"x span {sx}, y span {sy}"))
+        // Rows are sorted along the curve within each file (Spark's sortWithinFiles), so row groups and pages skip too.
+        assertAlongTheCurve (gridKeysByFile path)
         let info = commitInfo path r.Version.Value
         Assert.Equal("[\"x\",\"y\"]", info.GetProperty("operationParameters").GetProperty("zOrderBy").GetString())
 
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> optimize path 1000L [] [ "nope" ] |> ignore) |> ignore)
+        // 1.6 times the target makes one file, as in Spark: still sorted along the curve.
+        let again = optimize path (totalBytes path * 5L / 8L) [] [ "x"; "y" ]
+        Assert.Equal(1, again.AddedFiles)
+        assertAlongTheCurve (gridKeysByFile path)
+
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> optimize path 1000L [] [ "nope" ] |> ignore) |> ignore)
+
+[<Fact>]
+let ``Z-ordering by a column of two values next to one of a thousand clusters both`` () =
+    withTable "optimize_zorder_balance" (fun path ->
+        // Unscaled, the flag's one bit would come last in every key and each file would hold both of its values.
+        use df =
+            DataFrame.create [|
+                Series.create("n", [ 0 .. 999 ])
+                Series.create("flag", [ for i in 0 .. 999 -> i % 2 ])
+            |]
+        create path df [||] []
+
+        let r = optimize path (totalBytes path / 4L) [] [ "n"; "flag" ]
+
+        Assert.Equal(4, r.AddedFiles)
+        for f in Snapshot.Load(LocalFileSystem path).Files do
+            let n, flag = fileColumn path f "n", fileColumn path f "flag"
+            Assert.Equal(250, n.Length)
+            Assert.Single(Array.distinct flag) |> ignore
+            Assert.True(Array.max n - Array.min n < 500, $"n spans {Array.min n} .. {Array.max n}"))
+
+[<Fact>]
+let ``Z-ordering takes any number of columns of every orderable type, nulls included, and keeps every row`` () =
+    withTable "optimize_zorder_types" (fun path ->
+        let rows = [ 0 .. 199 ]
+        let maybe f i = if i % 13 = 0 then None else Some(f i)
+        use df =
+            DataFrame.create [|
+                Series.create("id", rows)
+                Series.create("s", rows |> List.map (maybe (fun i -> $"v{(i * 37) % 101}")))
+                Series.create("f", rows |> List.map (maybe (fun i -> float ((i * 53) % 97) / 3.0)))
+                Series.create("b", rows |> List.map (fun i -> i % 3 = 0))
+                Series.create("day", rows |> List.map (fun i -> DateOnly(2024, 1, 1).AddDays((i * 7) % 60)))
+                Series.create("at", rows |> List.map (maybe (fun i -> DateTime(2024, 5, 6).AddMinutes(float ((i * 11) % 500)))))
+                Series.create("dec", rows |> List.map (fun i -> decimal ((i * 29) % 83) * 0.25m - 3m))
+                Series.create("big", rows |> List.map (fun i -> int64 ((i * 17) % 199) - 100L))
+            |]
+        create path df [||] []
+        let columns = [ "s"; "f"; "b"; "day"; "at"; "dec"; "big" ]
+        use before = (new LazyFrame(DeltaKernelScan.Scan path)).Collect().Sort(pl.col "id")
+
+        optimize path (totalBytes path / 2L) [] columns |> ignore
+
+        use after = (new LazyFrame(DeltaKernelScan.Scan path)).Collect().Sort(pl.col "id")
+        Assert.True(before.Equals(after), "the rows changed")
+
+        // More columns than one 128-bit key holds (and than the 63 the kernel once took): 70 of them.
+        use wide =
+            DataFrame.create [|
+                yield Series.create("id", [ 0 .. 99 ])
+                for c in 0 .. 69 do yield Series.create($"c{c}", [ for i in 0 .. 99 -> (i * (c + 3)) % 17 ]) |]
+        let widePath = path + "_wide"
+        try
+            create widePath wide [||] []
+            let r = optimize widePath (totalBytes widePath / 2L) [] [ for c in 0 .. 69 -> $"c{c}" ]
+            Assert.Equal(2, r.AddedFiles)
+            use back = (new LazyFrame(DeltaKernelScan.Scan widePath)).Collect().Sort(pl.col "id")
+            Assert.True(wide.Equals(back), "the rows changed")
+        finally
+            if Directory.Exists widePath then Directory.Delete(widePath, true))
+
+[<Fact>]
+let ``Z-ordering a partitioned table orders and cuts each partition on its own`` () =
+    withTable "optimize_zorder_partitions" (fun path ->
+        use g = grid ()
+        use east = g.WithColumns([ pl.lit("east").Alias("region") ])
+        use west = g.WithColumns([ pl.lit("west").Alias("region") ])
+        use both = east.VStack west
+        create path both [| "region" |] []
+
+        // Half the smaller partition's bytes: two files each (the partitions are of about the same size).
+        let smaller = Snapshot.Load(LocalFileSystem path).Files |> Seq.map (fun f -> f.Size) |> Seq.min
+        let r = optimize path (smaller / 2L) [] [ "x"; "y" ]
+
+        Assert.Equal(4, r.AddedFiles)
+        let files = Snapshot.Load(LocalFileSystem path).Files
+        for region in [ "east"; "west" ] do
+            let mine = files |> Seq.filter (fun f -> f.PartitionValues["region"] = region) |> List.ofSeq
+            Assert.Equal(2, mine.Length)
+            mine
+            |> List.map (fun f -> Array.map2 gridZ (fileColumn path f "x") (fileColumn path f "y"))
+            |> List.sortBy Array.head
+            |> assertAlongTheCurve
+            Assert.Equal(256, mine |> List.sumBy (fun f -> (fileColumn path f "x").Length)))
+
+/// Drops the row counts (and every other statistic) of a commit's added files, as writers that record none leave them.
+let private dropStats (path: string) (version: int64) =
+    let file = Path.Combine(path, "_delta_log", $"{version:D20}.json")
+    let lines =
+        File.ReadAllLines file
+        |> Array.map (fun line ->
+            let node = System.Text.Json.Nodes.JsonNode.Parse(line)
+            match node["add"] with
+            | null -> line
+            | add ->
+                add.AsObject().Remove("stats") |> ignore
+                node.ToJsonString())
+    File.WriteAllLines(file, lines)
+
+[<Fact>]
+let ``Z-ordering and clustering count the rows of files without statistics`` () =
+    withTable "optimize_nostats" (fun path ->
+        use g = grid ()
+        create path g [||] []
+        dropStats path 0L
+        Assert.Null(Snapshot.Load(LocalFileSystem path).Files[0].ParsedStats)
+
+        let r = optimize path (totalBytes path / 2L) [] [ "x"; "y" ]
+
+        Assert.Equal(2, r.AddedFiles)
+        assertAlongTheCurve (gridKeysByFile path))
+    withTable "cluster_nostats" (fun path ->
+        Delta.CreateTable(path, new PolarsSchema([ "id", DataType.Int32; "x", DataType.Int32; "y", DataType.Int32 ]), clusterBy = [ "x"; "y" ])
+        use g = grid ()
+        append path g
+        dropStats path 1L
+
+        // Without the counts, the sample took every row and the files held a row each.
+        let r = DeltaKernelOptimize.Optimize(path, totalBytes path / 2L)
+
+        Assert.InRange(r.AddedFiles, 2, 4)
+        use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
+        Assert.Equal(256L, df.Height))
+
+[<Fact>]
+let ``Z-ordering a partition whose only file holds no row writes nothing for it`` () =
+    withTable "optimize_zorder_empty" (fun path ->
+        use g = grid ()
+        use east = g.WithColumns([ pl.lit("east").Alias("region") ])
+        create path east [| "region" |] []
+        let eastBytes = totalBytes path
+        // A writer that leaves a file without rows (the kernel removes a file whose rows are all deleted).
+        use empty = g.Head(0).WithColumns([ pl.lit("west").Alias("region") ]).Drop("region")
+        Directory.CreateDirectory(Path.Combine(path, "region=west")) |> ignore
+        empty.WriteParquet(Path.Combine(path, "region=west", "empty.parquet")) |> ignore
+        let size = FileInfo(Path.Combine(path, "region=west", "empty.parquet")).Length
+        File.WriteAllLines(
+            Path.Combine(path, "_delta_log", $"{1:D20}.json"),
+            [| $"{{\"add\":{{\"path\":\"region=west/empty.parquet\",\"partitionValues\":{{\"region\":\"west\"}},\"size\":{size},\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{{\\\"numRecords\\\":0}}\"}}}}" |])
+
+        let r = optimize path (eastBytes / 2L) [] [ "x"; "y" ]
+
+        // East is cut in two along the curve; west has nothing to write, and its empty file is replaced by none.
+        let files = Snapshot.Load(LocalFileSystem path).Files
+        Assert.Equal(2, r.AddedFiles)
+        Assert.All(files, fun f -> Assert.Equal("east", f.PartitionValues["region"]))
+        use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
+        Assert.Equal(256L, df.Height))
+
+[<Fact>]
+let ``Clustering makes Spark's number of files, rounded down`` () =
+    withTable "cluster_files" (fun path ->
+        Delta.CreateTable(path, new PolarsSchema([ "id", DataType.Int32; "x", DataType.Int32; "y", DataType.Int32 ]), clusterBy = [ "x"; "y" ])
+        use g = grid ()
+        append path g
+
+        // 1.6 times the target: one file, as Spark's max(1, ⌊bytes / target⌋).
+        let r = DeltaKernelOptimize.Optimize(path, totalBytes path * 5L / 8L)
+
+        Assert.Equal(1, r.AddedFiles))
+
+[<Fact>]
+let ``Clustering writes each bucket as one file, leaving no sliver`` () =
+    withTable "cluster_slivers" (fun path ->
+        Delta.CreateTable(path, new PolarsSchema([ "id", DataType.Int32; "x", DataType.Int32; "y", DataType.Int32 ]), clusterBy = [ "x"; "y" ])
+        let points = [ for x in 0 .. 63 do for y in 0 .. 63 -> (x, y) ]
+        use g =
+            DataFrame.create [|
+                Series.create("id", points |> List.mapi (fun i _ -> i))
+                Series.create("x", points |> List.map fst)
+                Series.create("y", points |> List.map snd)
+            |]
+        append path g
+
+        // 16 buckets of about 256 rows: the noise byte puts each boundary's cell on either side, so a bucket may hold a
+        // row over its share, which used to be cut off into a file of its own.
+        let r = DeltaKernelOptimize.Optimize(path, totalBytes path / 16L)
+
+        Assert.Equal(16, r.AddedFiles)
+        let rows = Snapshot.Load(LocalFileSystem path).Files |> Seq.map (fun f -> f.ParsedStats.NumRecords.Value) |> List.ofSeq
+        Assert.All(rows, fun n -> Assert.InRange(n, 200L, 312L))
+        Assert.Equal(4096L, List.sum rows))
 
 // ---- vacuum ----
 
@@ -594,11 +834,11 @@ let ``Vacuum deletes replaced and orphan files on disk, and the table reads the 
         Directory.CreateDirectory(Path.Combine(path, ".staging")) |> ignore
         let before = Directory.GetFiles(path, "*", SearchOption.AllDirectories) |> Array.filter (fun f -> not (f.Contains "_delta_log"))
 
-        // Removed moments ago: within the default 7 days only the month-old orphan would go, and a shorter
-        // retention needs the check off.
-        Assert.Equal<string seq>([ "region=west/orphan.parquet" ], (DeltaKernelVacuum.Vacuum(path, dryRun = true, full = true)).Files)
-        Assert.Empty((DeltaKernelVacuum.Vacuum(path)).Files)
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> DeltaKernelVacuum.Vacuum(path, 0.0) |> ignore) |> ignore
+        // Removed moments ago: within the default 7 days only the month-old orphan would go (a full vacuum, the
+        // default, lists it; a lite one reads only the log), and a shorter retention needs the check off.
+        Assert.Equal<string seq>([ "region=west/orphan.parquet" ], (DeltaKernelVacuum.Vacuum(path, dryRun = true)).Files)
+        Assert.Empty((DeltaKernelVacuum.Vacuum(path, full = false)).Files)
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> DeltaKernelVacuum.Vacuum(path, 0.0) |> ignore) |> ignore
 
         let dry = DeltaKernelVacuum.Vacuum(path, 0.0, enforceRetention = false, dryRun = true, full = true)
         let r = DeltaKernelVacuum.Vacuum(path, 0.0, enforceRetention = false, full = true)
@@ -679,8 +919,9 @@ let ``A failed operation deletes the files it wrote`` () =
 
         let before = files ()
         // The deletion vector of the old row is written first; then the new row fails the NOT NULL check.
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
-            update path (Some(pl.col "v" .== pl.lit 1)) [ ("id", pl.litNull () ) ] |> ignore) |> ignore
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () ->
+            update path (Some(pl.col "v" .== pl.lit 1)) [ ("id", pl.litNull () ) ] |> ignore)
+        Assert.Equal<string list>([ "id" ], List.ofSeq e.Columns)
 
         Assert.Equal<string[]>(before, files ())
         Assert.Equal(1L, Snapshot.Load(fs).Version)
@@ -704,7 +945,7 @@ let ``Appends cast up and fill missing columns; evolution adds columns and widen
         writeWith path narrow KernelWriteMode.Append null false
         // A new column without evolution is refused; with it, added.
         use wider = DataFrame.create [| Series.create("id", [ 4L ]); Series.create("name", [ "d" ]); Series.create("score", [ 1.5 ]) |]
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
         writeWith path wider KernelWriteMode.Append null true
 
         use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect().Sort(pl.col "id")
@@ -718,7 +959,7 @@ let ``Appends cast up and fill missing columns; evolution adds columns and widen
             create widePath small [||] [ (SchemaEvolution.EnableTypeWideningKey, "true") ]
             let wfs = LocalFileSystem widePath
             use big = DataFrame.create [| Series.create("v", [ 5_000_000_000L ]) |]
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith widePath big KernelWriteMode.Append null false) |> ignore
+            Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith widePath big KernelWriteMode.Append null false) |> ignore
             writeWith widePath big KernelWriteMode.Append null true
             let field = Snapshot.Load(wfs).Schema.Field("v")
             Assert.Equal("long", field.Type.ToString())
@@ -733,7 +974,7 @@ let ``Overwrite with evolution replaces the schema and the partitioning`` () =
         create path first [| "region" |] []
         use other = DataFrame.create [| Series.create("key", [ "x"; "y" ]); Series.create("day", [ 1; 2 ]) |]
 
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith path other KernelWriteMode.Overwrite [| "day" |] false) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith path other KernelWriteMode.Overwrite [| "day" |] false) |> ignore
         writeWith path other KernelWriteMode.Overwrite [| "day" |] true
         // Overwriting again with the same shape and evolution on changes no metadata.
         use same = DataFrame.create [| Series.create("key", [ "z" ]); Series.create("day", [ 3 ]) |]
@@ -788,7 +1029,7 @@ let ``Evolution adds nested fields, in structs and in arrays of structs, as Spar
         create path first [||] []
 
         use wider = rows [ 2 ] true
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
         writeWith path wider KernelWriteMode.Append null true
         // Data of the old shape still goes in: the new nested fields are null.
         use older = rows [ 3 ] false

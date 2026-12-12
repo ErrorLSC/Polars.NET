@@ -22,10 +22,15 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Seseragi.Lakehouse.Tests" />
     <InternalsVisibleTo Include="Polars.Integration.Tests" />
+    <InternalsVisibleTo Include="Polars.FSharp.Tests" />
+    <InternalsVisibleTo Include="Polars.CSharp.Tests" />
+    <InternalsVisibleTo Include="Polars.NET.Core" />
+    <InternalsVisibleTo Include="Polars.Config.Tests" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\Sazanami\Sazanami.csproj" />
+    <ProjectReference Include="..\Files\Seseragi.Files.csproj" />
     <ProjectReference Include="..\..\Samidare\Samidare.fsproj" />
   </ItemGroup>
 

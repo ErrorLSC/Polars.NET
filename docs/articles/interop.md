@@ -10,14 +10,13 @@ Unlike Python Polars (which distributes platform-specific self-contained wheels 
 
 ### Required Package References
 In any project using Polars.NET, you **must reference both**:
-1. **The Managed API Library**: `Polars.CSharp` or `Polars.FSharp` (and optionally `Polars.NET.Linq`, `Polars.NET.ML`).
+1. **The Managed API Library**: `Polars.CSharp` or `Polars.FSharp` (and optionally `Polars.NET.ML`). The LINQ provider comes with them.
 2. **The Native Runtime Package** matching your execution environment (OS and CPU Architecture):
 
 ```xml
 <ItemGroup>
   <!-- 1. Managed API Library -->
   <PackageReference Include="Polars.CSharp" Version="1.0.0" />
-  <PackageReference Include="Polars.NET.Linq" Version="1.0.0" />
 
   <!-- 2. Target Platform Native Binary (Pick according to your deployment OS/Arch) -->
   <!-- Windows x64 (a CPU with AVX2): -->
@@ -263,11 +262,11 @@ use result =
 :::
 
 > [!NOTE] Memory and the streaming engine
-> A scan over a .NET source (`ScanDatabase` / `ScanDb`, `ScanEnumerable` / `ScanSeq`, `ScanRecordBatches`) is read when the query runs:
-> * `Sink*` (Parquet, CSV, IPC, NDJSON, partitioned), `SinkBatches` / `SinkTo` and `CollectBatchesAsync(engine: Engine.Streaming)` write the source batch by batch to a temporary Arrow IPC file and stream from it, so memory stays bounded by a batch. Pass the same frame twice (a self-join, `CollectAll`) and the source is still read once.
-> * `Collect()`, and `CollectBatchesAsync` on the default engine, read the whole source into memory first: `Engine.Auto` runs in memory.
+> A scan over a .NET source (`ScanDatabase` / `ScanDb`, `ScanEnumerable` / `ScanSeq`, `ScanRecordBatches`) is read when the query runs, batch by batch, on every engine (`Collect`, `Collect(Engine.Streaming)`, `Sink*`, `SinkBatches` / `SinkTo`, `CollectBatchesAsync`): memory stays bounded by a few batches.
+> * Only the columns and leading rows the query uses are asked for (`Select`, `Head`, `Slice`), and reading stops once the rows are there. `ScanAvro` and `ScanNdjson` decode only those columns; `ScanExcel` stops parsing the sheet once the rows are there.
+> * A factory (`ScanDatabase(Func<IDataReader>)`) or an enumerable is read again by every run of a query. A source that can be read once (`ScanDatabase(IDataReader)`, `ScanDb(reader)`, `ScanRecordBatches`) is read by the first run; a later run fails with an error saying so.
 >
-> The temporary file goes in Polars's temporary directory (`POLARS_TEMP_DIR`, by default under the system temp directory). It has no name in the directory and disappears when the query ends. Where `/tmp` is a RAM-backed tmpfs (Fedora, Arch), point `POLARS_TEMP_DIR` at a disk to keep large sinks out of RAM. `ScanDatabaseBuffered` and `useBuffered: true` use the same kind of file, but read the source as soon as the frame is created. The file then lives until the last frame that scans it is released.
+> `ScanDatabaseBuffered` and `useBuffered: true` read the source as soon as the frame is created, into an Arrow IPC file in Polars's temporary directory (`POLARS_TEMP_DIR`, by default under the system temp directory). It has no name in the directory and lives until the last frame that scans it is released; queries over it read only the columns and rows they use, filtered by the reader. Where `/tmp` is a RAM-backed tmpfs (Fedora, Arch), point `POLARS_TEMP_DIR` at a disk for large sources.
 
 ---
 
@@ -441,6 +440,34 @@ IDataView predictions = model.Transform(dataView);
 using DataFrame resultDf = predictions.ToDataFrame();
 ```
 
+### Map columns
+
+A map column (`map[key, value]`, from .NET dictionaries) becomes vectors a pipeline can take:
+
+* **A map of numbers** is one fixed-size, sparse vector: one slot per key of the column (all the frame's keys, sorted;
+  the slot names are the keys), a key a row lacks is 0, a null value is NaN for floating values (0 for integers), a
+  null map is all zero. The slots must match between training and prediction: give the training keys when
+  predicting, `df.AsDataView(mapKeys)`, reading them from the training view's `SlotNames`.
+* **A map of text or booleans** is two variable-length vectors, `{name}.Keys` and `{name}.Values`.
+* **Other maps** (dates, nested values) are refused. Many trainers need fixed-size vectors of numbers: convert such
+  maps in Polars first, for instance one column per key you need (`Col("m").MapOps.Get("k")`) or values cast to numbers.
+
+```csharp
+using var df = DataFrame.From<Row>([new(1, new() { ["math"] = 90, ["art"] = 70 }), new(2, new() { ["music"] = 80 })]);
+
+IDataView training = df.AsDataView();             // Marks: Vector<Double, 3>, slots art, math, music
+VBuffer<ReadOnlyMemory<char>> slots = default;
+training.Schema["Marks"].GetSlotNames(ref slots);
+
+using var newData = DataFrame.From<Row>([new(3, new() { ["math"] = 50, ["drama"] = 1 })]);
+IDataView predicting = newData.AsDataView(new Dictionary<string, IReadOnlyList<string>>
+{
+    ["Marks"] = [.. slots.DenseValues().Select(s => s.ToString())],   // the training slots; "drama" is left out
+});
+
+record Row(int Id, Dictionary<string, double> Marks);
+```
+
 ---
 
 ## 7. AI & Deep Learning: Tensors (`System.Numerics.Tensors`)
@@ -595,6 +622,8 @@ Each method returns a `NativeBuffer` (`Polars.NET.Core`) that holds the serializ
 | JSON / NDJSON | `WriteJsonNativeMemory` (C# only) | `SinkJsonNativeMemory` (NDJSON) |
 | Avro | `WriteAvroNativeMemory` | None |
 
+`WriteAvroNativeMemory` and the JSON methods are written by the managed writers (see [Avro](#10-avro-managed-reader-and-writer) and [JSON](#11-json-managed-reader-and-writer)) into memory allocated with `NativeMemory`; the `NativeBuffer` behaves the same.
+
 `NativeBuffer` is a `MemoryManager<byte>`, so it is also an `IMemoryOwner<byte>`:
 
 | Member | Description |
@@ -707,3 +736,101 @@ reading.GetAwaiter().GetResult()
 * If the query fails, the exception propagates and the writer is left open. If the reader stops early, the write fails with `IOException`.
 
 ---
+
+---
+
+## 10. Avro: Managed Reader and Writer
+
+Avro files are read and written by Seseragi.Files, a managed implementation of the Avro 1.12 object container format (`Kaminari.Seseragi.Files`, referenced by `Polars.NET.Core`). The native library no longer contains an Avro reader. Files stream block by block: `ReadAvro` and `ScanAvro` read one block at a time into native memory and hand the rows to the engine as Arrow batches, so a `Stream` is never buffered whole. Codecs: `Uncompressed`, `Deflate`, `Snappy` and `Zstandard`.
+
+* `DataFrame.ReadAvro(path | byte[] | ReadOnlySpan<byte> | ReadOnlyMemory<byte> | Stream, nRows, columns, projection, parallel)`: `parallel` (default `true`; F#: `paralleling`) decodes the file's blocks on several threads; row order is kept. Columns come back in file order.
+* `LazyFrame.ScanAvro(path, ...)`: reads the header now for the schema and streams the data each time the query runs, also on the streaming engine. Only the columns and leading rows the query uses are decoded.
+* `DataFrame.WriteAvro(...)` (path, `Stream`, async `Stream` and `PipeWriter`, `WriteAvroMemory`, `WriteAvroNativeMemory`) and `LazyFrame.SinkAvro(path | Stream, ...)`, which writes the result of the streaming engine as its batches arrive. An empty record name writes `topLevelRecord`.
+
+```csharp
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+using var df = DataFrame.From<Order>([new(1, "Widget", 19.99), new(2, "Gadget", 5.5)]);
+df.WriteAvro("orders.avro", AvroCompression.Zstandard);
+
+using var all = DataFrame.ReadAvro("orders.avro");
+using var ids = DataFrame.ReadAvro("orders.avro", columns: ["Id"], parallel: false);
+
+using var expensive = LazyFrame.ScanAvro("orders.avro")
+    .Filter(Col("Price") > 10)
+    .Collect(Engine.Streaming);
+
+LazyFrame.ScanAvro("orders.avro").Filter(Col("Id") > 1).SinkAvro("copy.avro", AvroCompression.Snappy);
+
+record Order(long Id, string Name, double Price);
+```
+
+```fsharp
+open Polars.FSharp
+
+use df = DataFrame.ReadAvro("orders.avro", paralleling = false)
+use lf = LazyFrame.ScanAvro("orders.avro", columns = [ "Id"; "Price" ])
+lf.Filter(pl.col "Price" .> pl.lit 10.0).SinkAvro("copy.avro", AvroCompression.Zstandard)
+```
+
+**Reading.** Unions follow Apache Spark: `["null", T]` is a nullable `T`; `[int, long]` reads as `Int64` and `[float, double]` as `Float64`; any other union is a struct with a nullable field per branch (`member0`, `member1`, ...). A file whose schema is not a record reads as one column named `value`. Other types:
+
+| Avro | Polars |
+| :--- | :--- |
+| `map` | `List(Struct{key: String, value})` |
+| `array` of two-field records with `logicalType: map` (Iceberg, DuckDB) | `List(Struct{key, value})`, keys of any type (a null key is an error) |
+| `enum` | `Categorical` |
+| `fixed` | `Binary` |
+| `decimal` up to 38 digits | `Decimal` (wider decimals are refused with an error naming the column) |
+| `duration` | `Struct{months: Int32, days: Int32, nanoseconds: Duration(ns)}` |
+| `timestamp-millis/micros/nanos` | `Datetime` in UTC, or in the time zone the writer recorded (see below); without a time zone when the type carries Iceberg's `"adjust-to-utc": false` |
+| `local-timestamp-*` | `Datetime` without a time zone |
+| `date`, `time-millis`, `time-micros` | `Date`, `Time` |
+| `uuid` | `String` |
+| `null` | `Null` |
+
+A recursive record cannot become a column and is refused, unless the column is left out with `columns` or `projection`. Strings must be valid UTF-8.
+
+**Writing.** A nullable column is written as `["null", T]`. `Int8` / `Int16` / `UInt8` / `UInt16` become `int`, `UInt32` and `UInt64` become `long`, `Float16` becomes `float`, decimals become `bytes` decimals, `Categorical` and `Enum` columns are written as their strings, `Array` as `array`, `Struct` as nested records named after their fields. A `Datetime` with a time zone is written as `timestamp-*` (the UTC instant) and the zone is kept in the attribute `kaminari.timezone`, which other readers ignore; without a time zone it is written as `local-timestamp-*`. `Duration` is written as Spark's day-time interval (a `long` of microseconds with `spark.sql.catalyst.type`). Values Avro cannot hold exactly are refused instead of being changed: a `UInt64` above `Int64.MaxValue`, a `Time` or `Duration` with nanoseconds that are not whole microseconds. A map read from Avro is a list of key/value structs in Polars and is written back as an array of records.
+
+## 11. JSON: Managed Reader and Writer
+
+JSON is read and written by Seseragi.Files, the managed reader and writer of `Kaminari.Seseragi.Files`; the native library no longer contains JSON input and output (the expression functions such as `Str.JsonDecode` and `Struct.JsonEncode` stay in the engine). Two layouts: one document, an array of objects or a single object (`JsonFormat.Json`), and newline-delimited JSON, one object per line (`JsonFormat.JsonLines`, NDJSON). The input is cut into chunks of lines or array elements and decoded on every core: a local file is mapped, a `Stream` is read as it arrives, and gzip, zlib and Zstandard input is decompressed on the way. The output is byte for byte what the engine wrote, encoded on every core.
+
+* `DataFrame.ReadJson(path | byte[] | ReadOnlySpan<byte> | ReadOnlyMemory<byte> | Stream, columns, schema, inferSchemaLen, batchSize, ignoreErrors, jsonFormat, schemaOverrides)`.
+* `LazyFrame.ScanNdjson(path, ..., cloudOptions, schemaOverrides, hivePartitioning)`: the path is a file, a directory, a glob, or any of them on a cloud store (`s3://`, `az://`, `gs://`). The files are listed and the columns inferred when the frame is created, from the first file holding records; the data is read each time the query runs, only the columns and leading rows it uses. `rowIndexName` adds a `UInt32` column numbering the rows across the files, `includePathColumn` each row's file, `hivePartitioning` the `key=value` directories as columns. The in-memory overloads copy a `byte[]`, a span or a `Stream` once into native memory the scan keeps, and pin a `ReadOnlyMemory<byte>`.
+* `DataFrame.WriteJson(...)` (path, `Stream`, async `Stream` and `PipeWriter`, `WriteJsonMemory`, `WriteJsonNativeMemory`), `WriteNdJson`, and `LazyFrame.SinkJson` / `SinkNdJson` (a local path or a store, published whole once written; a `Stream`, a `PipeWriter`, `SinkJsonMemory`, `SinkJsonNativeMemory`), which write the result of the streaming engine as its batches arrive. `compression` is `Gzip` or `ZSTD`; `checkExtension` refuses a compressed file whose name ends with another extension, and an uncompressed one ending with `.gz`, `.zst` or `.zstd`.
+* `LazyFrame.SinkJsonPartitioned` / `DataFrame.WriteJsonPartitioned(path, partitionBy, ..., existingData)`: Hive directories of the keys' values, files named `part-{index:D5}-{write id}.jsonl` (`.gz`, `.zst` when compressed), each published whole, cut by `maxRowsPerFile` and `approxBytesPerFile`. Files there already are refused (`ExistingData.Error`, the default), added to (`Append`) or replaced in the partitions written (`ReplacePartitions`).
+
+```csharp
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+using var df = DataFrame.From<Order>([new(1, "Widget", "EU", 19.99), new(2, "Gadget", "US", 5.5)]);
+df.WriteNdJson("orders.jsonl");
+df.WriteJson("orders.json");
+
+using var all = DataFrame.ReadJson("orders.json");
+using var typed = DataFrame.ReadJson("orders.jsonl", jsonFormat: JsonFormat.JsonLines,
+    schemaOverrides: new Dictionary<string, DataType> { ["Price"] = DataType.Float32 });
+
+df.Lazy().SinkJsonPartitioned("by-region", "Region", existingData: ExistingData.Append);
+using var regions = LazyFrame.ScanNdjson("by-region", hivePartitioning: true, rowIndexName: "row")
+    .Filter(Col("Price") > 10)
+    .Collect();
+
+record Order(long Id, string Name, string Region, double Price);
+```
+
+```fsharp
+open Polars.FSharp
+
+use df = DataFrame.ReadJson("orders.jsonl", jsonFormat = JsonFormat.JsonLines)
+use lf = LazyFrame.ScanNdjson("by-region", hivePartitioning = true)
+lf.Filter(pl.col "Price" .> pl.lit 10.0).SinkJson("expensive.jsonl.gz", compression = ExternalCompression.Gzip)
+```
+
+**Reading.** `schema` is the whole schema: nothing is inferred, fields it does not name are passed over, fields a record lacks are nulls. `schemaOverrides` types some inferred columns (with a schema, some of its columns). Otherwise the columns are inferred from the first `inferSchemaLen` records (100; 0 takes them all): integers and floats together are `Float64`, strings with anything else `String`, objects `Struct` (the union of their fields), arrays `List`; fields first seen after those records are passed over in newline-delimited JSON and are errors in a document. A `String` column takes any other JSON value as its JSON text, a `Binary` column base64 strings, `Date` and `Datetime` columns ISO 8601 strings, `Categorical` and `Enum` columns strings. A value its column cannot hold is an error naming the line (`JsonValueException`), or a null with `ignoreErrors`; input that is not JSON of the layout read is a `JsonFormatException`. A scan reports the same errors through the query that runs it.
+
+**Writing.** NaN and infinities are written as nulls; dates, times and datetimes as text (`2024-01-02 03:04:05.678`; with a time zone `2024-01-02T03:04:05.678+00:00`), durations as ISO 8601 durations (`PT1.5S`), decimals as strings with their full scale, binary values as base64, 128-bit integers as numbers.

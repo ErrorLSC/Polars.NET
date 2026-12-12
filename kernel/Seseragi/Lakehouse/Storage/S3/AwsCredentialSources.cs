@@ -2,7 +2,8 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Xml;
+using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -22,10 +23,6 @@ internal static class AwsCredentialSources
 
     private const string CredentialsPath = "latest/meta-data/iam/security-credentials";
 
-    /// <summary>The process-wide source for a configuration (see <see cref="SharedCredentials{T}"/>).</summary>
-    public static CachedCredential<AwsCredential> Shared(string[] parts, Func<CachedCredential<AwsCredential>> create) =>
-        SharedCredentials<AwsCredential>.Get(parts, create);
-
     /// <summary>
     /// The instance metadata service: an IMDSv2 session token, then the role and its credentials. With
     /// <paramref name="imdsv1Fallback"/> a refused token request (403) goes on without one (IMDSv1).
@@ -33,24 +30,15 @@ internal static class AwsCredentialSources
     public static CachedCredential<AwsCredential> Instance(string endpoint, bool imdsv1Fallback, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null)
     {
         endpoint = endpoint.TrimEnd('/');
-        return new(() =>
+        return new(async (async, ct) =>
         {
-            StoreResponse tokenResponse;
-            try
+            using StoreResponse tokenResponse = await TokenSources.SendToMachineAsync(() =>
             {
-                tokenResponse = HttpTransport.Send(() =>
-                {
-                    var request = new HttpRequestMessage(HttpMethod.Put, $"{endpoint}/latest/api/token");
-                    request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token-ttl-seconds", "600");
-                    return request;
-                }, retry, metadata: true, http: http);
-            }
-            catch (StorageException e) when (e.Status is null)
-            {
-                throw new StorageException(
-                    $"No AWS credentials are configured, and the instance metadata service at {endpoint} cannot be reached " +
-                    $"(not on EC2?): {e.Message}", inner: e);
-            }
+                var request = new HttpRequestMessage(HttpMethod.Put, $"{endpoint}/latest/api/token");
+                request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token-ttl-seconds", "600");
+                return request;
+            }, $"No AWS credentials are configured, and the instance metadata service at {endpoint} cannot be reached (not on EC2?)",
+                retry, http, async, ct).ConfigureAwait(false);
             string? token = null;
             if (tokenResponse.IsSuccess) token = Encoding.UTF8.GetString(tokenResponse.Body);
             else if (!(imdsv1Fallback && tokenResponse.Status == HttpStatusCode.Forbidden))
@@ -62,10 +50,12 @@ internal static class AwsCredentialSources
                 if (token is not null) request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token", token);
                 return request;
             }
-            StoreResponse roleResponse = HttpTransport.Send(() => Get($"{endpoint}/{CredentialsPath}/"), retry, metadata: true, http: http);
+            using StoreResponse roleResponse = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/"), retry, alsoRetry: null,
+                metadata: true, http, async, ct).ConfigureAwait(false);
             if (!roleResponse.IsSuccess) throw Failure(roleResponse, "find the instance's role in the instance metadata service");
             string role = Encoding.UTF8.GetString(roleResponse.Body);
-            StoreResponse credentials = HttpTransport.Send(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, metadata: true, http: http);
+            using StoreResponse credentials = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, alsoRetry: null,
+                metadata: true, http, async, ct).ConfigureAwait(false);
             if (!credentials.IsSuccess) throw Failure(credentials, "get the instance role's credentials");
             return FromJson(credentials.Body, "the instance metadata service");
         }, clock: clock) { Origin = $"instance metadata {endpoint}" + (imdsv1Fallback ? " (IMDSv1 fallback)" : "") };
@@ -73,24 +63,25 @@ internal static class AwsCredentialSources
 
     /// <summary>An ECS task role: the credentials endpoint plus the task's relative URI.</summary>
     public static CachedCredential<AwsCredential> Task(string url, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
-            StoreResponse response = HttpTransport.Send(() => new HttpRequestMessage(HttpMethod.Get, url), retry, http: http);
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retry, alsoRetry: null,
+                metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the task role's credentials");
             return FromJson(response.Body, "the container credentials endpoint");
         }, clock: clock) { Origin = $"task role {url}" };
 
     /// <summary>EKS Pod Identity: the full URI, authorized with the token the file holds (read for every fetch).</summary>
     public static CachedCredential<AwsCredential> Pod(string url, string tokenFile, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
-            string token = ReadTokenFile(tokenFile, "EKS Pod Identity token").TrimEnd('\r', '\n');
-            StoreResponse response = HttpTransport.Send(() =>
+            string token = TokenSources.ReadTokenFile(tokenFile, "EKS Pod Identity token").TrimEnd('\r', '\n');
+            using StoreResponse response = await HttpTransport.SendAsync(() =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.TryAddWithoutValidation("Authorization", token);
                 return request;
-            }, retry, http: http);
+            }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the pod's credentials");
             return FromJson(response.Body, "the container credentials endpoint");
         }, clock: clock) { Origin = $"pod identity {url}" };
@@ -109,11 +100,11 @@ internal static class AwsCredentialSources
     public static CachedCredential<AwsCredential> WebIdentity(
         string tokenFile, string roleArn, string sessionName, string endpoint, RetrySettings retry, bool allowHttp = false,
         Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
             if (!allowHttp && !endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 throw new StorageException("The STS endpoint for web identity credentials must use https.");
-            string token = ReadTokenFile(tokenFile, "web identity token");
+            string token = TokenSources.ReadTokenFile(tokenFile, "web identity token");
             var query = new List<KeyValuePair<string, string>>
             {
                 new("Action", "AssumeRoleWithWebIdentity"),
@@ -123,78 +114,61 @@ internal static class AwsCredentialSources
                 new("Version", "2011-06-15"),
                 new("WebIdentityToken", token),
             };
-            string url = endpoint + (endpoint.Contains('?') ? "&" : "?") + string.Join('&', query.Select(p =>
-                PercentEncoding.Encode(p.Key, encodeSlash: true) + "=" + PercentEncoding.Encode(p.Value, encodeSlash: true)));
-            StoreResponse response = HttpTransport.Send(() => new HttpRequestMessage(HttpMethod.Post, url), retry, http: http);
+            string url = PercentEncoding.AppendQuery(endpoint, query);
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, url), retry, alsoRetry: null,
+                metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "assume the role with the web identity token");
             return FromStsXml(response.Body);
         }, clock: clock) { Origin = $"web identity {roleArn} at {endpoint}" };
 
-    private static string ReadTokenFile(string path, string what)
+    /// <summary>A refused credential request: its status and what the service said (STS: the error's Code and Message; the metadata services: their text).</summary>
+    private static StorageException Failure(StoreResponse response, string what)
     {
-        try
-        {
-            return File.ReadAllText(path);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            throw new StorageException($"Cannot read the {what} file '{path}': {e.Message}", inner: e);
-        }
+        // STS answers an error document; the metadata services answer text.
+        var (code, message) = StoreXml.Error(response.Body);
+        string? said = code is null ? ObjectStoreClient.BodyText(response.Body) : message is null ? code : $"{code} ({message})";
+        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (said is null ? "." : $": {said}"), response.Status);
     }
 
-    private static StorageException Failure(StoreResponse response, string what) =>
-        new($"Failed to {what}: HTTP {(int)response.Status}.", response.Status);
+    private static readonly byte[][] CredentialFields = JsonFields.Names("AccessKeyId", "SecretAccessKey", "Token", "Expiration");
 
     /// <summary>The credentials of an instance metadata or container credentials answer.</summary>
-    internal static Temporary<AwsCredential> FromJson(byte[] body, string source)
+    internal static Temporary<AwsCredential> FromJson(ReadOnlySpan<byte> body, string source)
     {
+        Span<JsonSlot> f = stackalloc JsonSlot[4];
         try
         {
-            using var document = JsonDocument.Parse(body);
-            JsonElement root = document.RootElement;
-            string Text(string name) => root.GetProperty(name).GetString()
-                ?? throw new StorageException($"The answer of {source} has no {name}.");
+            StoreJson.Root(body, CredentialFields, f);
             return new Temporary<AwsCredential>(
-                new AwsCredential(Text("AccessKeyId"), Text("SecretAccessKey"), Text("Token")),
-                DateTimeOffset.Parse(Text("Expiration"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal));
+                new AwsCredential(Text(body, f[0], "AccessKeyId"), Text(body, f[1], "SecretAccessKey"), Text(body, f[2], "Token")),
+                StoreText.Time(JsonFields.Utf8(body, f[3], "Expiration")));
         }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             throw new StorageException($"The answer of {source} is not valid credentials.", inner: e);
         }
+
+        string Text(ReadOnlySpan<byte> json, JsonSlot field, string name) =>
+            StoreJson.Str(json, field) ?? throw new StorageException($"The answer of {source} has no {name}.");
     }
 
     /// <summary>The credentials of an <c>AssumeRoleWithWebIdentity</c> answer.</summary>
-    internal static Temporary<AwsCredential> FromStsXml(byte[] body)
+    internal static Temporary<AwsCredential> FromStsXml(ReadOnlySpan<byte> xml)
     {
-        string? keyId = null, secret = null, token = null, expiration = null;
+        Span<string?> found = [null, null, null, null];
         try
         {
-            using var reader = XmlReader.Create(new MemoryStream(body), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            while (!reader.EOF)
-            {
-                if (reader.NodeType != XmlNodeType.Element)
-                {
-                    reader.Read();
-                    continue;
-                }
-                switch (reader.LocalName)
-                {
-                    case "AccessKeyId": keyId = reader.ReadElementContentAsString(); break;
-                    case "SecretAccessKey": secret = reader.ReadElementContentAsString(); break;
-                    case "SessionToken": token = reader.ReadElementContentAsString(); break;
-                    case "Expiration": expiration = reader.ReadElementContentAsString(); break;
-                    default: reader.Read(); break;
-                }
-            }
+            StoreXml.FirstTexts(xml, ["AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration"], found);
         }
-        catch (XmlException e)
+        catch (FormatException e)
         {
-            throw new StorageException("The STS answer is not XML.", inner: e);
+            throw new StorageException($"The STS answer is not XML: {e.Message}", inner: e);
         }
+        string? keyId = found[0], secret = found[1], token = found[2], expiration = found[3];
         if (keyId is null || secret is null || token is null || expiration is null)
             throw new StorageException("The STS answer holds no credentials.");
-        return new Temporary<AwsCredential>(new AwsCredential(keyId, secret, token),
-            DateTimeOffset.Parse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal));
+        if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset expires))
+            throw new StorageException($"The STS answer's Expiration '{expiration}' is not a time.");
+        return new Temporary<AwsCredential>(new AwsCredential(keyId, secret, token), expires);
     }
 }

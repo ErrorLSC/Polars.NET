@@ -67,7 +67,7 @@ public readonly struct ListOps
     /// <inheritdoc cref="SeriesListOps.Gather(IntoExprColumn, bool)"/>
     public Expr Gather(IntoExprColumn indices,bool nullOnOob=false) => new(PolarsWrapper.ListGather(_expr.CloneHandle(),indices.Consume().Handle,nullOnOob));
     /// <inheritdoc cref="SeriesListOps.Gather(IntoExprColumn, bool)"/>
-    public Expr Gather(ReadOnlySpan<int> indices,bool nullOnOob=false) => Gather(Pl.Lit(indices),nullOnOob);
+    public Expr Gather(ReadOnlySpan<int> indices,bool nullOnOob=false) => Gather(Pl.Lit(indices).Implode(),nullOnOob);
     /// <inheritdoc cref="SeriesListOps.GatherEvery(IntoExprColumn,IntoExprColumn)"/>
     public Expr GatherEvery(IntoExprColumn n,IntoExprColumn offset) => new(PolarsWrapper.ListGatherEvery(_expr.CloneHandle(),n.Consume().Handle,offset.Consume().Handle));
     /// <inheritdoc cref="SeriesListOps.GatherEvery(IntoExprColumn)"/>
@@ -237,6 +237,8 @@ public readonly struct ListOps
     public Expr Explode(bool emptyAsNull=true,bool keepNulls=true) => _expr.Explode(emptyAsNull,keepNulls);
     /// <inheritdoc cref="SeriesListOps.ToArray"/>
     public Expr ToArray(long width) => new(PolarsWrapper.ListToArray(_expr.CloneHandle(),width));
+    /// <inheritdoc cref="SeriesListOps.ToMap"/>
+    public Expr ToMap() => new(PolarsWrapper.ListToMap(_expr.CloneHandle()));
     /// <inheritdoc cref="SeriesListOps.ToStruct(string[])"/>
     public Expr ToStruct(params string[] fields) => new(PolarsWrapper.ListToStruct(_expr.CloneHandle(),fields));
     /// <inheritdoc cref="SeriesListOps.ToStruct(Func{int,string},int)"/>

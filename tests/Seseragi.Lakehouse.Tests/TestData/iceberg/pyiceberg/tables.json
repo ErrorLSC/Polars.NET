@@ -1,0 +1,14 @@
+[
+ {
+  "name": "py_v1",
+  "format_version": 1,
+  "metadata_location": "file:///tmp/iceberg-corpus/pyiceberg/warehouse/db/py_v1/metadata/00005-5f305fd0-9436-436b-921d-686399609919.metadata.json",
+  "notes": "days(ts); 2 appends; delete id = 3 (CoW); add column extra"
+ },
+ {
+  "name": "py_v2",
+  "format_version": 2,
+  "metadata_location": "file:///tmp/iceberg-corpus/pyiceberg/warehouse/db/py_v2/metadata/00006-20d0c644-7ed8-496d-9f74-ae1c9071e96c.metadata.json",
+  "notes": "bucket(3, id), identity(s); 2 appends; overwrite id >= 15; delete id = 3 (CoW); add column extra"
+ }
+]

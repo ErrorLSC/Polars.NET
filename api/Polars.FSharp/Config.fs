@@ -5,7 +5,7 @@ open System.Collections.Generic
 open Polars.NET.Core.Wrappers
 open Polars.NET.Core.Enums
 open Polars.NET.Core.Config
-open Polars.NET.Linq
+open Polars.NET.Core.Linq
 
 [<RequireQualifiedAccess>]
 type Active =
@@ -220,6 +220,14 @@ module Config =
     /// </summary>
     let streamingChunkSize (size: ChunkSet) =
         fun () -> CoreConfig.StreamingChunkSize <- size.ToNative()
+
+    /// <summary>
+    /// Set the memory budget of the streaming engine in megabytes (1 MB = 1,000,000 bytes): when its data takes more,
+    /// sorts, joins and group-bys spill to disk. The smaller of this and half the memory the process may use applies.
+    /// As Python Polars' Config.set_memory_budget.
+    /// </summary>
+    let memoryBudget (mb: ChunkSet) =
+        fun () -> CoreConfig.OOCMemoryBudgetMB <- mb.ToNative()
 
     /// <summary>
     /// Set table cell alignment.

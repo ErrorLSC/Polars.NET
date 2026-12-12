@@ -8,8 +8,10 @@ using Apache.Arrow.Ipc;
 using System.Reflection;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Wrappers;
-using Kaminari.Sazanami.Arrow;
-using CArrowArrayStream = Kaminari.Sazanami.Arrow.CArrowArrayStream;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.Interop;
+using CArrowArrayStream = Kaminari.Sazanami.Arrow.Interop.CArrowArrayStream;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Arrow;
 /// <summary>
@@ -17,114 +19,6 @@ namespace Polars.NET.Core.Arrow;
 /// </summary>
 public static unsafe class ArrowStreamInterop
 {
-    // Context Object
-    private class ScanContext
-    {
-        public Func<IEnumerable<RecordBatch>> Factory = default!;
-        public Schema Schema = default!;
-        public List<IntPtr> AllocatedStreams = [];
-    }
-
-    /// <summary>
-    /// Perpare lazy scan context，then return GCHandle pointed to context.
-    /// </summary>
-    public static void* CreateScanContext<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.Interfaces)] T>(IEnumerable<T> data, int batchSize, Schema schema)
-    {
-        var context = new ScanContext
-        {
-            Factory = () => data.ToArrowBatches(batchSize),
-            Schema = schema
-        };
-
-        var gcHandle = GCHandle.Alloc(context);
-        return (void*)GCHandle.ToIntPtr(gcHandle);
-    }
-
-    // ---------------------------------------------------------
-    // Static Callback Delegate (for Rust callback)
-    // ---------------------------------------------------------
-
-    // Get steramfactory callback function pointer
-    public static delegate* unmanaged[Cdecl]<void*, CArrowArrayStream*> GetFactoryCallback()
-    {
-        return &StreamFactoryCallbackStatic;
-    }
-
-    // Get destroy context callback function pointer
-    public static delegate* unmanaged[Cdecl]<void*, void> GetDestroyCallback()
-    {
-        return &DestroyScanContextStatic;
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static CArrowArrayStream* StreamFactoryCallbackStatic(void* userData)
-    {
-        try
-        {
-            // Resume Context
-            var handle = GCHandle.FromIntPtr((IntPtr)userData);
-            var context = (ScanContext)handle.Target!;
-
-            // Create
-            var enumerable = context.Factory();
-            var rawEnumerator = enumerable.GetEnumerator();
-            var safeEnumerator = new SafeEnumerator<RecordBatch>(rawEnumerator);
-
-            // Alloc C Struct at Heap
-            var ptr = (CArrowArrayStream*)Marshal.AllocHGlobal(sizeof(CArrowArrayStream));
-
-            lock(context.AllocatedStreams)
-            {
-                context.AllocatedStreams.Add((IntPtr)ptr);
-            }
-
-            // Init Exporter and export
-            var exporter = new ArrowStreamExporter(safeEnumerator, context.Schema);
-            exporter.Export(ptr);
-
-            return ptr;
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[Polars.NET Critical] Error in Stream Factory Callback: {ex}");
-            return null;
-        }
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void DestroyScanContextStatic(void* userData)
-    {
-        try
-        {
-            var ptr = (IntPtr)userData;
-            if (ptr == IntPtr.Zero) return;
-
-            var handle = GCHandle.FromIntPtr(ptr);
-            if (handle.IsAllocated)
-            {
-                var context = (ScanContext)handle.Target!;
-
-                if (context.AllocatedStreams != null)
-                {
-                    lock(context.AllocatedStreams)
-                    {
-                        foreach (var streamPtr in context.AllocatedStreams)
-                        {
-                            Marshal.FreeHGlobal(streamPtr);
-                        }
-                        context.AllocatedStreams.Clear();
-                    }
-                }
-
-                handle.Free();
-            }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[Polars.NET Critical] Error in Destroy Callback: {ex}");
-        }
-    }
-
     // ---------------------------------------------------------
     // Eager Mode
     // ---------------------------------------------------------
@@ -132,6 +26,9 @@ public static unsafe class ArrowStreamInterop
     /// <summary>
     /// Eager Mode: Alloc C struct at current stack frame and call Rust to consume
     /// </summary>
+    /// <summary>The engine's names for 128-bit integer columns in a stream's schema, which the engine takes.</summary>
+    private static void PatchWideIntegers(Schema schema, nint exported) => WideIntegerFormats.PatchOwnedSchema(schema, (CArrowSchema*)exported);
+
     public static DataFrameHandle ImportEager(IEnumerable<RecordBatch> stream, Schema schema)
     {
         // Alloc Struct at Stack
@@ -139,7 +36,7 @@ public static unsafe class ArrowStreamInterop
 
         // Init Exporter
         using var enumerator = stream.GetEnumerator();
-        using var exporter = new ArrowStreamExporter(enumerator, schema);
+        using var exporter = new ArrowStreamExporter(enumerator, schema) { SchemaExported = PatchWideIntegers };
 
         exporter.Export(&cStream);
 
@@ -147,22 +44,43 @@ public static unsafe class ArrowStreamInterop
         return PolarsWrapper.DataFrameNewFromStream(&cStream);
     }
 
-    public static void* CreateDirectScanContext(
-        Func<IEnumerable<RecordBatch>> factory,
-        Schema schema)
+    /// <summary>
+    /// Eager import of batches in any standard Arrow layout (not just the engine's own, e.g. Utf8 rather than
+    /// Utf8View, Time32 rather than Time64[ns]): every column goes through the engine's type conversion.
+    /// </summary>
+    public static DataFrameHandle ImportEagerStrict(IEnumerable<RecordBatch> stream, Schema schema)
     {
-        var context = new ScanContext
-        {
-            Factory = factory,
-            Schema = schema
-        };
-
-        var gcHandle = GCHandle.Alloc(context);
-        return (void*)GCHandle.ToIntPtr(gcHandle);
+        var cStream = new CArrowArrayStream();
+        using var enumerator = stream.GetEnumerator();
+        using var exporter = new ArrowStreamExporter(enumerator, schema) { SchemaExported = PatchWideIntegers };
+        exporter.Export(&cStream);
+        return ErrorHelper.Check(NativeBindings.pl_dataframe_new_from_stream_strict_type(&cStream));
     }
 
     /// <summary>
-    /// Logic For Lazy Scan
+    /// A lazy scan of a stream opened each time the plan runs (any standard Arrow layout: the engine converts what it
+    /// takes), through the engine's I/O plugin bridge.
+    /// </summary>
+    /// <param name="streamFactory">Opens the stream each time the plan runs.</param>
+    /// <param name="schema">The stream's schema.</param>
+    public static LazyFrameHandle ScanStream(Func<IEnumerable<RecordBatch>> streamFactory, Schema schema)
+        => Scan(_ => streamFactory(), schema);
+
+    /// <summary>
+    /// A lazy scan whose stream is opened for what the query needs: the columns it reads and the leading rows it
+    /// keeps (<see cref="StreamScanRequest"/>), as the engine's optimizer found them. The factory may return more
+    /// (any columns of the schema, in any order, and more rows): the engine keeps only what was asked.
+    /// </summary>
+    /// <param name="streamFactory">Opens the stream for a request each time the plan runs.</param>
+    /// <param name="schema">The stream's full schema.</param>
+    /// <param name="name">Shown by explain (e.g. <c>excel[path]</c>; no secrets): <c>stream</c> when null.</param>
+    public static LazyFrameHandle ScanStream(Func<StreamScanRequest, IEnumerable<RecordBatch>> streamFactory, Schema schema, string? name = null)
+        => Scan(streamFactory, schema, name: name);
+
+    /// <summary>
+    /// As <see cref="ScanStream(Func{StreamScanRequest, IEnumerable{RecordBatch}}, Schema, string)"/>, with what the
+    /// streams read from: <paramref name="owner"/> is disposed once the engine releases the scan (the last frame reading
+    /// it, and any query still running on it, done), or now when the scan cannot be made.
     /// </summary>
     /// <param name="streamFactory">Opens the stream each time the plan runs.</param>
     /// <param name="schema">The stream's schema.</param>
@@ -175,8 +93,8 @@ public static unsafe class ArrowStreamInterop
         => Scan(streamFactory, schema, buffered: false, strict);
 
     /// <summary>
-    /// Reads the stream now into an anonymous temporary Arrow IPC file and scans that file. The engine owns the file:
-    /// it is removed when the last frame that scans it is released.
+    /// A lazy scan of a source that can be read only once (a DataReader): the first run of the query reads it (or
+    /// counts its rows), a later run fails with an error saying so.
     /// </summary>
     public static LazyFrameHandle ScanStreamBuffered(
         Func<IEnumerable<RecordBatch>> streamFactory,
@@ -198,8 +116,35 @@ public static unsafe class ArrowStreamInterop
         }
         finally
         {
-            CArrowSchema.Free(cSchema);
+            owner?.Dispose();
+            return Empty();
         }
+        // The engine's I/O plugin: the stream opened for the columns and leading rows the query needs, each run.
+        var scan = new IO.ManagedFrames.Scan(schema, null, 0, null);
+        return IO.Plugins.ManagedScans.Open(name ?? "stream", IO.Plugins.ManagedScans.Identity(), scan, null,
+            run => streamFactory(new StreamScanRequest(Asked(run.Columns), run.Limit)), static _ => false, owner ?? NoOwner.Instance,
+            filters: false, singlePass: singlePass);
+
+        // Every column: null (a source gives all); else the columns in the schema's order.
+        string[]? Asked(string[]? columns) =>
+            columns is null || columns.Length == schema.FieldsList.Count && columns.All(c => schema.GetFieldIndex(c) >= 0)
+                ? null
+                : [.. schema.FieldsList.Select(static f => f.Name).Where(columns.Contains)];
+    }
+
+    // No columns (an empty input read as an empty frame): no rows either.
+    private static LazyFrameHandle Empty()
+    {
+        using DataFrameHandle empty = PolarsWrapper.DataFrameNew([]);
+        return PolarsWrapper.DataFrameToLazy(empty);
+    }
+
+    /// <summary>Nothing to release.</summary>
+    private sealed class NoOwner : IDisposable
+    {
+        public static readonly NoOwner Instance = new();
+
+        public void Dispose() { }
     }
 
     private static int _streamByteOffset = -1;
@@ -212,6 +157,21 @@ public static unsafe class ArrowStreamInterop
         if (stream is SafePolarsExportStream exported)
         {
             stream = exported.Inner;
+        }
+
+        // The engine's own stream goes back to it as it is (moved out of the reader: a second import is refused).
+        if (stream is ArrowCStreamReader reader)
+        {
+            var moved = Apache.Arrow.C.CArrowArrayStream.Create();
+            try
+            {
+                reader.MoveTo((CArrowArrayStream*)moved);
+                return ErrorHelper.Check(NativeBindings.pl_dataframe_new_from_stream_strict_type((CArrowArrayStream*)moved));
+            }
+            finally
+            {
+                Apache.Arrow.C.CArrowArrayStream.Free(moved);
+            }
         }
 
         // Only an imported C stream holds the struct that can be moved out directly. Any other stream is a managed
@@ -303,17 +263,22 @@ public static unsafe class ArrowStreamInterop
     /// </summary>
     private static DataFrameHandle ImportManagedStream(IArrowArrayStream stream)
     {
-        var allocatedStream = Apache.Arrow.C.CArrowArrayStream.Create();
+        // The engine reads the stream through the exporter, which disposes it (and each batch) when released.
+        var cStream = new CArrowArrayStream();
+        using var exporter = new ArrowStreamExporter(Batches(stream), stream.Schema) { SchemaExported = PatchWideIntegers };
+        exporter.Export(&cStream);
+        return ErrorHelper.Check(NativeBindings.pl_dataframe_new_from_stream_strict_type(&cStream));
 
-        try
+        static IEnumerator<RecordBatch> Batches(IArrowArrayStream stream)
         {
-            Apache.Arrow.C.CArrowArrayStreamExporter.ExportArrayStream(stream, allocatedStream);
-            return ErrorHelper.Check(NativeBindings.pl_dataframe_new_from_stream_strict_type((CArrowArrayStream*)allocatedStream));
-        }
-        finally
-        {
-            Apache.Arrow.C.CArrowArrayStream.Free(allocatedStream);
-            GC.KeepAlive(stream);
+            try
+            {
+                while (DualMode.Sync(stream.ReadNextRecordBatchAsync()) is { } batch) yield return batch;
+            }
+            finally
+            {
+                stream.Dispose();
+            }
         }
     }
 
@@ -342,10 +307,16 @@ public static unsafe class ArrowStreamInterop
     /// <summary>
     /// Export Polars DataFrame to C# IArrowArrayStream
     /// </summary>
+    /// <param name="dfHandle">The frame.</param>
+    /// <param name="columnIndices">The columns exported (all when empty).</param>
+    /// <param name="seed">A seed for the engine's export.</param>
+    /// <param name="wideIntegers">Whether 128-bit integer columns come as decimal(38, 0) columns marked by field
+    /// metadata (<see cref="Kaminari.Sazanami.Data.Building.WideIntegers"/>) instead of failing the import.</param>
     public static IArrowArrayStream ExportToStream(
         DataFrameHandle dfHandle,
         ReadOnlySpan<int> columnIndices = default,
-        ulong? seed = null)
+        ulong? seed = null,
+        bool wideIntegers = false)
     {
         var cStream = Apache.Arrow.C.CArrowArrayStream.Create();
         int result;
@@ -372,7 +343,12 @@ public static unsafe class ArrowStreamInterop
 
         ErrorHelper.CheckStatus(result);
 
-        var managedStream = Apache.Arrow.C.CArrowArrayStreamImporter.ImportArrayStream(cStream);
+        // The reader moves the stream out of the struct; SafePolarsExportStream frees the struct. 128-bit integers come
+        // as marked decimals when asked (Apache.Arrow has no type for them).
+        var managedStream = new ArrowCStreamReader(cStream)
+        {
+            SchemaImporter = wideIntegers ? static schema => WideIntegerFormats.ImportSchema((CArrowSchema*)schema) : null,
+        };
 
         return new SafePolarsExportStream(managedStream, (IntPtr)cStream);
     }
@@ -470,8 +446,8 @@ public static unsafe class ArrowStreamInterop
         {
             try
             {
-                var schema = CArrowSchemaImporter.ImportSchema(schemaPtr);
-                var batch = CArrowArrayImporter.ImportRecordBatch(arrPtr, schema);
+                var schema = WideIntegerFormats.ImportSchema(schemaPtr);
+                var batch = ArrowCImport.ImportRecordBatch(arrPtr, schema);
                 ctx.UserAction(batch);
                 return 0; // Success
             }
@@ -497,36 +473,6 @@ public static unsafe class ArrowStreamInterop
         }
 
         return (ctx.KeepAliveCallback, cleanup, userDataPtr);
-    }
-
-    private class SafeEnumerator<T>(IEnumerator<T> inner) : IEnumerator<T>
-    {
-        private readonly IEnumerator<T> _inner = inner;
-
-        public T Current => _inner.Current;
-        object System.Collections.IEnumerator.Current => _inner.Current!;
-
-        public void Dispose()
-        {
-            try { _inner.Dispose(); } catch { /* Ignore dispose errors */ }
-        }
-
-        public bool MoveNext()
-        {
-            try
-            {
-                return _inner.MoveNext();
-            }
-            catch (Exception ex)
-            {
-                Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"[CRITICAL INTEROP ERROR] Stream iteration failed: {ex}");
-                Console.ResetColor();
-                return false;
-            }
-        }
-
-        public void Reset() => _inner.Reset();
     }
 }
 
@@ -571,7 +517,7 @@ public sealed class ArrowStreamEnumerable(IArrowArrayStream stream) : IEnumerabl
         {
             _current?.Dispose();
 
-            _current = stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult();
+            _current = DualMode.Sync(stream.ReadNextRecordBatchAsync());
 
             return _current != null;
         }

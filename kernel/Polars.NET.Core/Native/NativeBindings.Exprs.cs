@@ -101,6 +101,18 @@ unsafe internal partial class NativeBindings
     public static partial ExprHandle pl_expr_dotnet_float_order_key(ExprHandle expr);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_checked_sum(ExprHandle expr);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_checked_div(ExprHandle left, ExprHandle right, int kind, int precision, int scale);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_checked_cast(ExprHandle expr, DataTypeHandle target);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_checked_narrow(ExprHandle expr, int code, [MarshalAs(UnmanagedType.U1)] bool nullOnOverflow);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_decimal_to_float(ExprHandle expr, int code);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_float_to_decimal(ExprHandle expr, int precision, int scale);
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ExprHandle pl_expr_dotnet_float_to_string(ExprHandle expr, string negative, string positive, string separator, string nan, string positiveInfinity, string negativeInfinity);
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     public static partial ExprHandle pl_expr_require_listed_ints(ExprHandle expr, ReadOnlySpan<long> values, nuint valuesLen, string message);
     [LibraryImport(LibName)]
@@ -384,6 +396,14 @@ unsafe internal partial class NativeBindings
         [MarshalAs(UnmanagedType.LPUTF8Str)] string sep,
         [MarshalAs(UnmanagedType.U1)]bool ignoreNulls);
     [LibraryImport(LibName)] public static partial ExprHandle pl_expr_list_len(ExprHandle expr);
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_list_to_map(ExprHandle expr);
+    // --- Map namespace ---
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_map_entries(ExprHandle expr);
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_map_keys(ExprHandle expr);
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_map_values(ExprHandle expr);
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_map_len(ExprHandle expr);
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_map_contains_key(ExprHandle expr, ExprHandle key);
+    [LibraryImport(LibName)] public static partial ExprHandle pl_expr_map_get(ExprHandle expr, ExprHandle key);
     // List Aggs
     [LibraryImport(LibName)] public static partial ExprHandle pl_expr_list_sum(ExprHandle expr);
     [LibraryImport(LibName)] public static partial ExprHandle pl_expr_list_min(ExprHandle expr);

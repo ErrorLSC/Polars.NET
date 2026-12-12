@@ -1,0 +1,258 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Linq.Expressions;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
+
+namespace Kaminari.Seseragi.Files.Avro;
+
+/// <summary>
+/// Avro object container files (<c>.avro</c>) read as one table: files named, directories (every file below them),
+/// globs (<c>*</c>, <c>?</c>, <c>[...]</c>, <c>**</c> as a whole segment), or a list of files known beforehand, from the
+/// local file system or a store (<see cref="DatasetOptions.Store"/>). The columns are the first file's, every file's
+/// united (<see cref="DatasetSchemaMode"/>), or given (<see cref="DatasetOptions.Schema"/>); files' columns convert to
+/// the dataset's types by lossless widenings (<see cref="AvroDatasetReader"/>), columns they have beyond them are not
+/// read. Files' columns match the dataset's by name, or by Iceberg field id (<see cref="AvroDatasetOptions.FieldMatching"/>).
+/// Partition columns come from <c>key=value</c> directories (<see cref="DatasetOptions.Partitioning"/>).
+/// </summary>
+/// <remarks>
+/// Paths are expanded as dataframe engines expand them (see <see cref="DatasetOptions"/>). A dataset's columns are
+/// nullable: its files may declare them differently. Partition strings and the file path column are string views.
+/// </remarks>
+public sealed class AvroDataset : IDisposable, IAsyncDisposable
+{
+    /// <summary>How many headers are read at once (a dataset united by name reads every one when it opens).</summary>
+    internal const int HeadsAtOnce = 16;
+
+    private AvroDataset(IFileStore store, AvroDatasetOptions options, AvroDatasetFile[] files, FileVersions versions, Schema fileSchema, Partitions? partitions)
+    {
+        Store = store;
+        Options = options;
+        Files = files;
+        Versions = versions;
+        FileSchema = fileSchema;
+        Partitions = partitions;
+        Schema = new Schema(Columns(), fileSchema.Metadata);
+        DatasetFiles.CheckNames(options, Schema, message => new ArgumentException(message, nameof(options)));
+        PartitionSchema = partitions?.Schema(options.PartitionSchema);
+        if (options.FieldMatching == AvroFieldMatching.ByFieldId)
+            Ids = new FieldIdNames(fileSchema, options.NameMapping, name => partitions?.IndexOf(name) >= 0 || name == options.FilePathColumn || name == options.FileRowIndexColumn);
+    }
+
+    /// <summary>The partition values of the files (one row per file), when the dataset is partitioned.</summary>
+    internal Partitions? Partitions { get; }
+
+    /// <summary>
+    /// The partition columns, in the order of the keys: the type given in <see cref="DatasetOptions.PartitionSchema"/>,
+    /// else the type inferred (strings as views); null when the dataset is not partitioned.
+    /// </summary>
+    public Schema? PartitionSchema { get; }
+
+    /// <summary>Partition column <paramref name="index"/> as batches hold it: inferred strings as views when <paramref name="views"/>.</summary>
+    internal Field PartitionField(int index, bool views) => Partitions!.Field(index, Options.PartitionSchema, views);
+
+    /// <summary>The store the files are read from.</summary>
+    internal IFileStore Store { get; }
+
+    internal AvroDatasetOptions Options { get; }
+
+    /// <summary>The versions of the files read (a store learns them reading), so that later reads read the same.</summary>
+    internal FileVersions Versions { get; }
+
+    /// <summary>The dataset's columns from files (the first file's, united or given; nullable).</summary>
+    internal Schema FileSchema { get; }
+
+    /// <summary>The renaming of files' fields to the dataset's by field id, when matched so.</summary>
+    internal FieldIdNames? Ids { get; }
+
+    /// <summary>
+    /// The schema of the batches read with default options: the columns from files (the first file's, every file's
+    /// united, or the given ones; nullable), then the partition columns the files do not have, then the file path
+    /// column if asked.
+    /// </summary>
+    public Schema Schema { get; }
+
+    /// <summary>The files, in the order read.</summary>
+    public IReadOnlyList<AvroDatasetFile> Files { get; }
+
+    /// <summary>Opens the dataset at a path, a directory or a glob.</summary>
+    /// <exception cref="FileNotFoundException">No file is found.</exception>
+    /// <exception cref="AvroFormatException">
+    /// The first file (every file, united by name) is not an Avro object container file, or (united) no type holds a column's types in two files.
+    /// </exception>
+    public static AvroDataset Open(string pathOrGlob, AvroDatasetOptions? options = null) =>
+        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
+
+    /// <summary>Opens the dataset of several paths, directories or globs, read in the order given.</summary>
+    /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
+    public static AvroDataset Open(IEnumerable<string> pathsOrGlobs, AvroDatasetOptions? options = null) =>
+        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
+
+    /// <summary>Opens the dataset of files known beforehand (no listing): read in the order given.</summary>
+    /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
+    public static AvroDataset Open(IEnumerable<AvroDatasetFile> files, AvroDatasetOptions? options = null) =>
+        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
+
+    /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
+    public static ValueTask<AvroDataset> OpenAsync(string pathOrGlob, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: true, cancellationToken);
+
+    /// <inheritdoc cref="Open(IEnumerable{string}, AvroDatasetOptions?)"/>
+    public static ValueTask<AvroDataset> OpenAsync(IEnumerable<string> pathsOrGlobs, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: true, cancellationToken);
+
+    /// <inheritdoc cref="Open(IEnumerable{AvroDatasetFile}, AvroDatasetOptions?)"/>
+    public static ValueTask<AvroDataset> OpenAsync(IEnumerable<AvroDatasetFile> files, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: true, cancellationToken);
+
+    /// <summary>Opens a reader of the dataset's batches (see <see cref="AvroDatasetReader"/> for how the options apply).</summary>
+    /// <exception cref="ArgumentException">The options name columns the dataset lacks, are out of range, or give a reader schema.</exception>
+    public AvroDatasetReader OpenReader(AvroReadOptions? options = null) => new(this, options ?? new AvroReadOptions());
+
+    /// <summary>
+    /// Opens a reader of the dataset's rows as <typeparamref name="T"/>, of the columns its members map (columns from
+    /// files and partition columns), filtered by <paramref name="where"/> (pushed into the read: conjuncts over
+    /// partition members decide which files are read; see <see cref="AvroDatasetReader{T}"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException">The dataset has no column for a member, or the options are out of range.</exception>
+    /// <exception cref="NotSupportedException">A conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
+    public AvroDatasetReader<T> OpenReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
+        AvroReadOptions? options = null) => new(this, where, options);
+
+    /// <summary>Reads the rows of the dataset at a path, a directory or a glob as <typeparamref name="T"/> (see <see cref="AvroDatasetReader{T}"/>).</summary>
+    /// <inheritdoc cref="OpenReader{T}(Expression{Func{T, bool}}?, AvroReadOptions?)"/>
+    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
+        AvroDatasetOptions? datasetOptions = null, AvroReadOptions? readOptions = null)
+    {
+        using AvroDataset dataset = Open(pathOrGlob, datasetOptions);
+        using AvroDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        return reader.ReadList();
+    }
+
+    /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, AvroDatasetOptions?, AvroReadOptions?)"/>
+    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
+        Expression<Func<T, bool>>? where = null, AvroDatasetOptions? datasetOptions = null, AvroReadOptions? readOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using AvroDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
+        await using AvroDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The columns a filter reads: the columns from files (a partition column of the same name in its place), then the
+    /// other partition columns, then the file path column.
+    /// </summary>
+    internal Schema FilterSchema() => new(Columns(), null);
+
+    /// <summary>
+    /// The dataset's columns: the files' columns (a partition column of the same name in its place: the path's value
+    /// wins), then the other partition columns, then the file path and the file row index columns.
+    /// </summary>
+    /// <exception cref="ArgumentException">The file path or file row index column has the name of a column before it.</exception>
+    private List<Field> Columns() => DatasetFiles.Columns(FileSchema, Partitions, p => PartitionField(p, views: true), Options);
+
+    /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>
+    public void Dispose() { }
+
+    /// <inheritdoc/>
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private static async ValueTask<AvroDataset> OpenCoreAsync(string[] inputs, AvroDatasetOptions? options, bool useAsync, CancellationToken ct)
+    {
+        options ??= new AvroDatasetOptions();
+        options.Validate();
+        var (store, files, hiveStart) = await DatasetFiles.ExpandAsync(inputs, options, ct).ConfigureAwait(false);
+        return await FromFilesAsync(store, options, [.. files.Select(f => new AvroDatasetFile(f.Path, f.Size) { Listed = f.Listed })], hiveStart, useAsync, ct).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<AvroDataset> OpenCoreAsync(AvroDatasetFile[] files, AvroDatasetOptions? options, bool useAsync, CancellationToken ct)
+    {
+        options ??= new AvroDatasetOptions();
+        options.Validate();
+        var (store, hiveStart) = DatasetFiles.Given(files, options);
+        return await FromFilesAsync(store, options, files, hiveStart, useAsync, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The dataset of the files: the first one's header read for the schema (every one's, united by name; none, given);
+    /// partitions from the values given with the files, else from the paths after <paramref name="hiveStart"/> when set.
+    /// </summary>
+    private static async ValueTask<AvroDataset> FromFilesAsync(IFileStore store, AvroDatasetOptions options, AvroDatasetFile[] files, int? hiveStart,
+        bool useAsync, CancellationToken ct)
+    {
+        var versions = new FileVersions(files.Length);
+        useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
+        Schema schema;
+        if (options.Schema is { } declared) schema = DatasetFiles.Nullable(declared); // no file read
+        else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
+        {
+            var schemas = new Schema[files.Length];
+            await WorkGroup.ForAsync(files.Length, HeadsAtOnce,
+                async (i, token) => schemas[i] = await FileSchemaAsync(store, files[i], versions, i, options.Cache, useAsync, token).ConfigureAwait(false), useAsync, ct).ConfigureAwait(false);
+            schema = DatasetFiles.Union([.. files.Select((f, i) => (f.Path, schemas[i]))], options, message => new AvroFormatException(message));
+        }
+        else schema = DatasetFiles.Nullable(await FileSchemaAsync(store, files[0], versions, 0, options.Cache, useAsync, ct).ConfigureAwait(false));
+        DatasetFiles.CheckUnique(schema, files[0].Path, message => new AvroFormatException(message));
+        Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
+        DatasetShape.CheckDefaults(options, partitions, schema, files);
+        return new AvroDataset(store, options, files, versions, schema, partitions);
+    }
+
+    /// <summary>A file's columns as its writer schema gives them (Arrow fields, ids kept), from its header.</summary>
+    private static async ValueTask<Schema> FileSchemaAsync(IFileStore store, AvroDatasetFile file, FileVersions versions, int index, AvroReadCache? cache,
+        bool useAsync, CancellationToken ct)
+    {
+        IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
+        try
+        {
+            AvroFileHead head = await Named(file.Path, AvroFileHead.ReadAsync(source, useAsync, ct)).ConfigureAwait(false);
+            versions.Note(index, source);
+            return ArrowOf(WriterSchema(head, cache, file.Path));
+        }
+        finally
+        {
+            await DatasetFiles.CloseAsync(source, useAsync).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>A file's writer schema, parsed (or taken from <paramref name="cache"/>); errors name the file.</summary>
+    internal static AvroSchema WriterSchema(AvroFileHead head, AvroReadCache? cache, string path)
+    {
+        try
+        {
+            return cache is null ? AvroContainer.ParseSchema(head.SchemaBytes) : cache.GetOrAddWriter(head.SchemaBytes, () => AvroContainer.ParseSchema(head.SchemaBytes));
+        }
+        catch (AvroFormatException e)
+        {
+            throw InFile(path, e);
+        }
+
+    }
+
+    /// <summary>The Arrow fields of a writer schema's top-level fields (a non-record schema: one column <c>value</c>), ids kept.</summary>
+    internal static Schema ArrowOf(AvroSchema writer) =>
+        new([.. AvroReadSchema.TopLevelFields(writer).Select(f => AvroReadSchema.ToField(f.Name, f.Schema, f.FieldId))], null);
+
+    /// <summary>Awaits a file's operation; its errors name the file.</summary>
+    internal static async ValueTask<T> Named<T>(string path, ValueTask<T> operation)
+    {
+        try
+        {
+            return await operation.ConfigureAwait(false);
+        }
+        catch (AvroFormatException e) when (!e.Message.StartsWith(path + ": ", StringComparison.Ordinal))
+        {
+            throw InFile(path, e);
+        }
+        catch (IOException e) when (DatasetFiles.Unnamed(e, path))
+        {
+            throw DatasetFiles.InFile(path, e);
+        }
+    }
+
+    /// <summary>The error with the file it is about.</summary>
+    internal static AvroFormatException InFile(string path, AvroFormatException e) =>
+        e.Message.StartsWith(path + ": ", StringComparison.Ordinal) ? e : new($"{path}: {e.Message}", e);
+}

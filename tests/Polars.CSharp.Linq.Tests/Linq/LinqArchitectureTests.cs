@@ -7,7 +7,7 @@ namespace Polars.CSharp.Tests;
 /// Guards the layering of the compiler: Samidare is pure symbolic code that must not reference Polars.NET.Core
 /// or the Polars backend, and Sazanami sits below it.
 /// </summary>
-public class LinqArchitectureTests
+public partial class LinqArchitectureTests
 {
     private static readonly Regex ForbiddenInFrontend = new(
         @"\bPolars\.NET\.Core\b"
@@ -66,19 +66,31 @@ public class LinqArchitectureTests
     {
         Assert.Empty(ProjectReferences("kernel", "Sazanami", "Sazanami.csproj"));
         Assert.Equal(["Sazanami"], ProjectReferences("kernel", "Samidare", "Samidare.fsproj"));
-        Assert.Equal(["Sazanami", "Seseragi.Lakehouse"], ProjectReferences("kernel", "Polars.NET.Core", "Polars.NET.Core.csproj"));
+        // Core hosts the LINQ provider, the compiler's Polars backend: it reaches the compiler through its facade.
+        Assert.Equal(["Sazanami", "Samidare", "Seseragi.Lakehouse", "Seseragi.Files"], ProjectReferences("kernel", "Polars.NET.Core", "Polars.NET.Core.csproj"));
+        // File formats take row filters in the compiler's IR (pushdown), so they see Samidare too.
+        Assert.Equal(["Sazanami", "Samidare"], ProjectReferences("kernel", "Seseragi", "Files", "Seseragi.Files.csproj"));
         // IO kernels (table formats and their catalogs): they implement Samidare's contracts, so they may see the
         // compiler, never the other way round.
-        Assert.Equal(["Sazanami", "Samidare"], ProjectReferences("kernel", "Seseragi", "Lakehouse", "Seseragi.Lakehouse.csproj"));
+        Assert.Equal(["Sazanami", "Seseragi.Files", "Samidare"], ProjectReferences("kernel", "Seseragi", "Lakehouse", "Seseragi.Lakehouse.csproj"));
     }
 
-    // The object store clients stand on the BCL and the file system contracts only, so they can leave the lakehouse
-    // project for an engine of their own without being untangled first.
-    private static readonly Regex ForbiddenInStorage = new(
-        @"^\s*using\s+(?!System\b|Kaminari\.Seseragi\.Lakehouse\.(Storage|Engine)\b)[\w.]+\s*;"
-        + @"|\bKaminari\.(Samidare|Sazanami)\b"
-        + @"|\bKaminari\.Seseragi\.Lakehouse\.(?!Storage\b|Engine\b)\w+",
-        RegexOptions.Compiled);
+    // The object store clients stand on the BCL, the file system contracts and the shared HTTP transport
+    // (Kaminari.Sazanami.Network) only, so they can leave the lakehouse project for an engine of their own without
+    // being untangled first.
+    // Sazanami.Buffers too: storage moves bytes in native memory (NativeBufferWriter, NativeByteBuffer), off the managed heap.
+    // Seseragi.Files.IO too: the file store contracts and the write stream every store's uploads share (FileWriteStream),
+    // which moved there from the lakehouse when the dataset writers came; nothing else of the file formats.
+    // Sazanami.Concurrency too: DualMode, by which each storage call runs blocking or asynchronously from one implementation.
+    // Sazanami.Text too: the UTF-8 text kernels answers are read with (a body's first line cut at a character), and
+    // the span XML scanner of the stores' XML answers.
+    // Sazanami.Json too: token answers and OAuth errors read by field (JsonFields), as the catalogs read theirs.
+    [GeneratedRegex(
+        @"^\s*using\s+(?!System\b|Kaminari\.Seseragi\.Lakehouse\.(Storage|Engine)\b|Kaminari\.Sazanami\.(Network|Buffers|Concurrency|Text|Json)\b|Kaminari\.Seseragi\.Files\.IO\b)[\w.]+\s*;"
+        + @"|\bKaminari\.Samidare\b|\bKaminari\.Sazanami\.(?!Network\b|Buffers\b|Concurrency\b|Text\b|Json\b)\w+"
+        + @"|\bKaminari\.Seseragi\.Lakehouse\.(?!Storage\b|Engine\b)\w+"
+        + @"|\bKaminari\.Seseragi\.Files\.(?!IO\b)\w+")]
+    private static partial Regex ForbiddenInStorage();
 
     [Fact]
     [Trait("Architecture", "LinqLayering")]
@@ -87,12 +99,16 @@ public class LinqArchitectureTests
         var root = Path.Combine(FindRepoRoot(), "kernel", "Seseragi", "Lakehouse", "Storage");
         var violations = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
             .SelectMany(path => StripComments(File.ReadAllText(path)).Split('\n').Select((line, i) => (path, line, number: i + 1)))
-            .Where(x => ForbiddenInStorage.IsMatch(x.line))
+            .Where(x => ForbiddenInStorage().IsMatch(x.line))
             .Select(x => $"{Path.GetRelativePath(root, x.path)}:{x.number}: {x.line.Trim()}")
             .ToList();
 
-        Assert.True(violations.Count == 0, "Storage may use only System.* and Lakehouse.Engine:\n" + string.Join('\n', violations));
+        Assert.True(violations.Count == 0, "Storage may use only System.*, Lakehouse.Engine, Sazanami.Network, Sazanami.Buffers, Sazanami.Concurrency, Sazanami.Text, Sazanami.Json and Seseragi.Files.IO:\n" + string.Join('\n', violations));
     }
+
+    // The product's own names are no mention of the backend: its settings' environment variables (POLARS_NET_…).
+    [GeneratedRegex(@"\bPOLARS_NET_\w*")]
+    private static partial Regex ProductNames();
 
     [Theory]
     [Trait("Architecture", "LinqLayering")]
@@ -107,7 +123,7 @@ public class LinqArchitectureTests
             .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
                         && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             .SelectMany(path => File.ReadLines(path).Select((line, i) => (path, line, number: i + 1)))
-            .Where(x => x.line.Contains("polars", StringComparison.OrdinalIgnoreCase))
+            .Where(x => ProductNames().Replace(x.line, "").Contains("polars", StringComparison.OrdinalIgnoreCase))
             .Select(x => $"{Path.GetRelativePath(root, x.path)}:{x.number}: {x.line.Trim()}")
             .ToList();
 

@@ -3,10 +3,11 @@ namespace Kaminari.Samidare
 open Kaminari.Samidare
 open Kaminari.Samidare.IR
 open System
+open System.Globalization
 open System.Linq.Expressions
 open System.Reflection
-open Kaminari.Sazanami.Arrow
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Data.Udf
+open Kaminari.Sazanami.Marshalling
 open Kaminari.Samidare.Config
 
 [<AutoOpen>]
@@ -45,6 +46,13 @@ module internal OperatorAndUdfTranslator =
 
 
     let private isDecimalClrType (t: Type) = (match Nullable.GetUnderlyingType t with null -> t | u -> u) = typeof<decimal>
+
+    /// Whether every value of the integral type `source` is one of `target` (a checked conversion between them is a
+    /// plain one).
+    let private holdsEveryValue (target: Type) (source: Type) =
+        let core (t: Type) = match Nullable.GetUnderlyingType t with null -> t | u -> u
+        let bound (t: Type) (name: string) = Convert.ToDecimal((core t).GetField(name).GetValue(null))
+        bound target "MinValue" <= bound source "MinValue" && bound source "MaxValue" <= bound target "MaxValue"
 
     /// An integer type (or Nullable of one), excluding enums.
     let private isIntegralClrType (t: Type) =
@@ -96,7 +104,9 @@ module internal OperatorAndUdfTranslator =
         if isComparison && resultType = typeof<Nullable<bool>> then
             None
         elif op = ExpressionType.Add && (leftType = typeof<string> || rightType = typeof<string>) then
-            match leftS, rightS with
+            // Each operand as .NET's text of it; `leftType` and `rightType` are the operands' own (unboxed) types.
+            let text (t: Type) (s: ScalarExpr option) = s |> Option.bind (asDotNetText CultureInfo.CurrentCulture t)
+            match text leftType leftS, text rightType rightS with
             | Some l, Some r -> Some(ScalarExpr.Binary(BinaryOp.StringConcat, l, r))
             | _ -> None
         else
@@ -213,12 +223,13 @@ module internal OperatorAndUdfTranslator =
                 with ConversionFailure ->
                     None
             | _ -> None
-        // Intercept String concatenation (+) to synthesize native string concatenation
+        // String concatenation (+): each operand as .NET's text of it (ToString under the current culture).
         elif
             op = ExpressionType.Add
             && (left.Type = typeof<string> || right.Type = typeof<string>)
         then
-            match eval ctx left, eval ctx right with
+            let text (e: Expression) = eval ctx e |> Option.bind (asDotNetText CultureInfo.CurrentCulture (operandTextType e))
+            match text left, text right with
             | Some l, Some r -> Some(ScalarExpr.Binary(BinaryOp.StringConcat, l, r))
             | _ -> None
         else
@@ -268,12 +279,43 @@ module internal OperatorAndUdfTranslator =
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked when targetType = operand.Type || Nullable.GetUnderlyingType targetType = operand.Type ->
             eval ctx operand
+        // (E)Enum.Parse(typeof(E), text): the parse already gives the enum.
+        | ExpressionType.Convert when
+            (match operand with
+             | :? MethodCallExpression as call ->
+                 call.Method.DeclaringType = typeof<Enum>
+                 && call.Method.Name = "Parse"
+                 && not call.Method.IsGenericMethod
+                 && call.Arguments.Count > 0
+                 && (match call.Arguments.[0] with
+                     | :? ConstantExpression as c -> obj.ReferenceEquals(c.Value, ClrTypeHelper.UnwrapCoreType targetType)
+                     | _ -> false)
+             | _ -> false)
+            ->
+            eval ctx operand
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked when
             (ScalarExprOps.tryEnumUnderlyingType operand.Type).IsSome
             || (ScalarExprOps.tryEnumUnderlyingType targetType).IsSome
             ->
             eval ctx operand |> Option.bind (fun x -> translateEnumConvert x operand.Type targetType)
+        // A checked conversion (checked((int)x)) to an integer type that does not hold every value of the operand's
+        // (a narrower or other-signed integer, a floating value, which is truncated): the value, or null where .NET
+        // throws OverflowException (out of range, NaN; see NarrowOrNull). A decimal converts so checked or not: its
+        // explicit conversion (op_Explicit) truncates and throws out of range.
+        | ExpressionType.Convert
+        | ExpressionType.ConvertChecked when
+            isIntegralClrType targetType
+            && (if isDecimalClrType operand.Type then true
+                elif op = ExpressionType.Convert then false
+                elif isIntegralClrType operand.Type then not (holdsEveryValue targetType operand.Type)
+                else NaNSemantics.isFloatingClrType operand.Type)
+            ->
+            let core = match Nullable.GetUnderlyingType targetType with null -> targetType | u -> u
+            Option.map2
+                (fun x t -> ScalarExpr.Function(ScalarFunction.NarrowOrNull, [ x ], t))
+                (eval ctx operand)
+                (LogicalTypes.tryOfClrType core)
         // .NET converts a floating value to an integer by truncating and saturating: NaN is 0, and values beyond
         // the range give MinValue / MaxValue (the engine's cast gives null for them). This holds for every integer
         // target, including the narrow ones, as in .NET 11 ((byte)-2.7 is 0, (byte)300.5 is 255); .NET 10 and
@@ -347,7 +389,7 @@ module internal OperatorAndUdfTranslator =
         if isNull m || isNull m.DeclaringType then false
         else
             let asm = m.DeclaringType.Assembly
-            asm = typeof<Kaminari.Sazanami.Arrow.ArrowTypeResolver>.Assembly
+            asm = typeof<Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypeResolver>.Assembly
             || asm = typeof<TranslationContext>.Assembly
             || CompilationScope.Current.Backend.IsEngineAssembly asm
 

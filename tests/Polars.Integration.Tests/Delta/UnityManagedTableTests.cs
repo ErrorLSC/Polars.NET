@@ -66,6 +66,55 @@ public class UnityManagedTableTests(UnityCatalogFixture uc) : IClassFixture<Unit
     }
 
     [SparkFact]
+    public async Task LinqQueries_OverACatalogTableScan_LeaveOutTheFilesTheFilterRulesOut()
+    {
+        // Three inserts: the files of the middle one (ids 11..13) are then damaged.
+        string catalog = await uc.NewCatalogAsync();
+        string table = $"{catalog}.s.t";
+        LocalSpark.Run(["uc_sql", uc.Url, catalog,
+            $"CREATE TABLE {table} (id BIGINT, s STRING) USING delta TBLPROPERTIES ('delta.feature.catalogManaged' = 'supported')"]);
+        string location;
+        using (JsonDocument state = Load(catalog))
+            location = new Uri(state.RootElement.GetProperty("metadata").GetProperty("location").GetString()!).LocalPath;
+        string[] DataFiles() => Directory.GetFiles(location, "*.parquet", SearchOption.AllDirectories);
+        string[] middle = [];
+        foreach (int first in (int[])[1, 11, 21])
+        {
+            string[] before = DataFiles();
+            LocalSpark.Run(["uc_sql", uc.Url, catalog, $"INSERT INTO {table} VALUES ({first}, 'x'), ({first + 1}, 'y'), ({first + 2}, 'z')"]);
+            if (first == 11) middle = [.. DataFiles().Except(before)];
+        }
+        Assert.NotEmpty(middle);
+        foreach (string file in middle) File.WriteAllBytes(file, "not a parquet file"u8.ToArray());
+
+        using var client = new UnityCatalog(uc.Url, "");
+        using LazyFrame lf = client.ScanCatalogTable(catalog, "s", "t");
+        var rows = Polars.CSharp.Linq.LinqExtensions.AsQueryable<Row>(lf);
+        Assert.Equal([21L, 22L, 23L], rows.Where(r => r.id > 20).Select(r => r.id).ToList().Order());
+        Assert.Equal([1L, 2L, 3L], rows.Where(r => r.id < 5).Select(r => r.id).ToList().Order());
+        Assert.ThrowsAny<Exception>(() => rows.Where(r => r.id == 12).ToList());
+    }
+
+    private sealed record Renamed(long key, string name);
+
+    [SparkFact]
+    public async Task A_typed_merge_commits_through_the_catalog_and_Spark_sees_it()
+    {
+        var (catalog, table) = await SparksTableAsync();
+        using var client = new UnityCatalog(uc.Url, "");
+
+        // Keys named otherwise; named columns from the source; the rows no source row matches deleted by condition.
+        client.Table<Row>(catalog, "s", "t")
+            .Merge([new Renamed(2, "m"), new Renamed(4, "d")], t => t.id, s => s.key)
+            .WhenMatched(m => m.Update(set => set.Set(t => t.s, (t, s) => s.name)))
+            .WhenNotMatchedByTarget(n => n.Insert(set => set.Set(t => t.id, s => s.key).Set(t => t.s, s => s.name)))
+            .WhenNotMatchedBySource(t => t.id == 1, b => b.Delete())
+            .Execute();
+
+        Assert.Equal("""[{"id":2,"s":"m"},{"id":4,"s":"d"}]""", SparkRows(catalog, $"SELECT * FROM {table} ORDER BY id"));
+    }
+
+    [SparkFact]
     public async Task SparksTable_IsReadAndWrittenThroughTheCatalog_AndSparkSeesEveryCommit()
     {
         var (catalog, table) = await SparksTableAsync();
@@ -96,6 +145,36 @@ public class UnityManagedTableTests(UnityCatalogFixture uc) : IClassFixture<Unit
         Assert.All(Enumerable.Range(0, (int)latest + 1), v => Assert.True(File.Exists(Path.Combine(location, "_delta_log", $"{v:D20}.json")), $"version {v} published"));
         using JsonDocument history = JsonDocument.Parse(SparkRows(catalog, $"DESCRIBE HISTORY {table}"));
         Assert.Equal(3, history.RootElement.EnumerateArray().Count(r => r.GetProperty("engineInfo").GetString() == "Kaminari.Seseragi.Lakehouse"));
+    }
+
+    [SparkFact]
+    public async Task SparksTable_IsReadAndWrittenThroughTheCatalog_Asynchronously_AndSparkSeesEveryCommit()
+    {
+        var (catalog, table) = await SparksTableAsync();
+        using var client = new UnityCatalog(uc.Url, "");
+
+        using (LazyFrame scan = await client.ScanCatalogTableAsync(catalog, "s", "t"))
+        using (DataFrame read = scan.Sort("id").Collect())
+            Assert.Equal("(1, a) (2, b)", Rows(read));
+
+        // Append, delete, merge and update through the catalog, each awaited: the catalog-managed table's commits are the
+        // catalog's (ratified), as the blocking operations' are.
+        using (DataFrame more = DataFrame.From<Row>([new(3, "c")])) await more.Lazy().SinkCatalogTableAsync(client, catalog, "s", "t");
+        await client.DeleteCatalogRecordsAsync(catalog, "s", "t", Col("id") == 1);
+        using (DataFrame source = DataFrame.From<Row>([new(2, "m"), new(4, "d")]))
+            await source.Lazy().MergeCatalogRecords(client, catalog, "s", "t", ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync();
+        await client.UpdateCatalogRecordsAsync(catalog, "s", "t", Col("id") == 4, new Dictionary<string, Expr> { ["s"] = Lit("D") });
+
+        Assert.Equal("""[{"id":2,"s":"m"},{"id":3,"s":"c"},{"id":4,"s":"D"}]""", SparkRows(catalog, $"SELECT * FROM {table} ORDER BY id"));
+        using (JsonDocument state = Load(catalog)) Assert.Equal(5, state.RootElement.GetProperty("latest-table-version").GetInt64());
+        using (JsonDocument history = JsonDocument.Parse(SparkRows(catalog, $"DESCRIBE HISTORY {table}")))
+            Assert.Equal(4, history.RootElement.EnumerateArray().Count(r => r.GetProperty("engineInfo").GetString() == "Kaminari.Seseragi.Lakehouse"));
+
+        // A missing table: staged, version 0 written, registered, all awaited.
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a"), new(2, "b")])) await rows.Lazy().SinkCatalogTableAsync(client, catalog, "s", "made");
+        using (JsonDocument state = Load(catalog, "made"))
+            Assert.Equal("supported", state.RootElement.GetProperty("metadata").GetProperty("properties").GetProperty("delta.feature.catalogManaged").GetString());
+        Assert.Equal("""[{"id":1,"s":"a"},{"id":2,"s":"b"}]""", SparkRows(catalog, $"SELECT * FROM {catalog}.s.made ORDER BY id"));
     }
 
     [SparkFact]
@@ -325,5 +404,113 @@ public class UnityManagedTableTests(UnityCatalogFixture uc) : IClassFixture<Unit
         Assert.Equal(3, state.RootElement.GetProperty("latest-table-version").GetInt64()); // create, insert, two updates
         using JsonDocument history = JsonDocument.Parse(SparkRows(catalog, $"DESCRIBE HISTORY {table}"));
         Assert.Equal(["MERGE", "UPDATE"], history.RootElement.EnumerateArray().Take(2).Select(r => r.GetProperty("operation").GetString()));
+    }
+
+    // ---- REPLACE TABLE (Spark: managed, catalog-managed tables only) ----
+
+    private sealed record ReplacedRow(long id, int? w);
+
+    /// <summary>The actions of a table's version, from its published log.</summary>
+    private JsonElement[] VersionActions(string catalog, string name, long version)
+    {
+        using JsonDocument state = Load(catalog, name);
+        string location = new Uri(state.RootElement.GetProperty("metadata").GetProperty("location").GetString()!).LocalPath;
+        return [.. File.ReadAllLines(Path.Combine(location, "_delta_log", $"{version:D20}.json")).Select(l => JsonDocument.Parse(l).RootElement.Clone())];
+    }
+
+    private static JsonElement Single(JsonElement[] actions, string kind) => actions.Single(a => a.TryGetProperty(kind, out _)).GetProperty(kind);
+
+    /// <summary>A table's properties, with the values that differ table by table (generated names and ids) left out.</summary>
+    private static string Comparable(JsonElement configuration) => string.Join(",", configuration.EnumerateObject()
+        .Select(p => p.Name is "io.unitycatalog.tableId" || p.Name.StartsWith("delta.rowTracking.materialized", StringComparison.Ordinal)
+            ? p.Name : $"{p.Name}={p.Value.GetString()}")
+        .Order(StringComparer.Ordinal));
+
+    private static string Features(JsonElement protocol) =>
+        string.Join(",", protocol.GetProperty("writerFeatures").EnumerateArray().Select(f => f.GetString()).Order(StringComparer.Ordinal));
+
+    [SparkFact]
+    public async Task Replaced_TheTableKeepsWhatSparkKeeps_AndTheCatalogAndSparkSeeTheNewDefinition()
+    {
+        // Two equal tables Spark made: Spark replaces one, the kernel the other, with the same definition.
+        string catalog = await uc.NewCatalogAsync();
+        string[] tables = ["sp", "ours"];
+        LocalSpark.Run(["uc_sql", uc.Url, catalog, .. tables.SelectMany(t => (string[])[
+            $"CREATE TABLE {catalog}.s.{t} (id BIGINT, s STRING) USING delta TBLPROPERTIES ('foo' = 'bar', 'delta.checkpointInterval' = '7', 'delta.appendOnly' = 'false')",
+            $"INSERT INTO {catalog}.s.{t} VALUES (1, 'a'), (2, 'b')"]),
+            $"REPLACE TABLE {catalog}.s.sp (id BIGINT, w INT) USING delta TBLPROPERTIES ('k2' = 'v2')"]);
+        using var client = new UnityCatalog(uc.Url, "");
+        client.ReplaceCatalogTable(catalog, "s", "ours", PolarsSchema.From<ReplacedRow>(), properties: new() { ["k2"] = "v2" });
+
+        JsonElement[] spark = VersionActions(catalog, "sp", 2), ours = VersionActions(catalog, "ours", 2);
+        Assert.Equal("REPLACE TABLE", Single(ours, "commitInfo").GetProperty("operation").GetString());
+        Assert.Equal(2, ours.Count(a => a.TryGetProperty("remove", out _)));
+        JsonElement metadata = Single(ours, "metaData");
+        // Every delta.* property kept (foo dropped), as Spark; the table id too.
+        Assert.Equal(Comparable(Single(spark, "metaData").GetProperty("configuration")), Comparable(metadata.GetProperty("configuration")));
+        Assert.Equal(Single(VersionActions(catalog, "ours", 0), "metaData").GetProperty("id").GetString(), metadata.GetProperty("id").GetString());
+        // Under column mapping, id keeps its column id and w takes the next one, as Spark numbers them.
+        string Ids(JsonElement m) => string.Join(",", JsonDocument.Parse(m.GetProperty("schemaString").GetString()!).RootElement.GetProperty("fields")
+            .EnumerateArray().Select(f => $"{f.GetProperty("name").GetString()}:{f.GetProperty("metadata").GetProperty("delta.columnMapping.id").GetInt32()}"));
+        Assert.Equal(Ids(Single(spark, "metaData")), Ids(metadata));
+        Assert.Equal("id:1,w:3", Ids(metadata));
+
+        // The catalog has the new columns and properties.
+        using (JsonDocument state = Load(catalog, "ours"))
+        {
+            JsonElement m = state.RootElement.GetProperty("metadata");
+            Assert.Equal(["id", "w"], m.GetProperty("columns").GetProperty("fields").EnumerateArray().Select(f => f.GetProperty("name").GetString()));
+            Assert.Equal("v2", m.GetProperty("properties").GetProperty("k2").GetString());
+            Assert.False(m.GetProperty("properties").TryGetProperty("foo", out _));
+            Assert.Equal(2, state.RootElement.GetProperty("latest-table-version").GetInt64());
+        }
+        // Spark writes and reads it; time travel reads the old definition.
+        LocalSpark.Run("uc_sql", uc.Url, catalog, $"INSERT INTO {catalog}.s.ours VALUES (5, 50)");
+        Assert.Equal("""[{"id":5,"w":50}]""", SparkRows(catalog, $"SELECT * FROM {catalog}.s.ours"));
+        using (DataFrame read = client.ScanCatalogTable(catalog, "s", "ours").Collect())
+            Assert.Equal((1L, 5L, 50), (read.Height, (long)read["id"][0]!, (int)read["w"][0]!));
+        Assert.Equal("""[{"id":1,"s":"a"},{"id":2,"s":"b"}]""", SparkRows(catalog, $"SELECT * FROM {catalog}.s.ours VERSION AS OF 1 ORDER BY id"));
+    }
+
+    [SparkFact]
+    public async Task Replace_IsRefusedWhereSparkRefusesIt_OrWhereItWouldBreakTheTable_AndOrCreateCreates()
+    {
+        string catalog = await uc.NewCatalogAsync();
+        string external = Path.Combine(uc.Storage, $"ext_{Guid.NewGuid():N}");
+        LocalSpark.Run(["uc_sql", uc.Url, catalog,
+            $"CREATE TABLE {catalog}.s.t (id BIGINT, s STRING) USING delta TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')",
+            $"INSERT INTO {catalog}.s.t VALUES (1, 'a')",
+            $"ALTER TABLE {catalog}.s.t ADD CONSTRAINT pos CHECK (s <> 'x')",
+            $"CREATE TABLE {catalog}.s.e (id BIGINT) USING delta LOCATION 'file://{external}'"]);
+        using var client = new UnityCatalog(uc.Url, "");
+        string Refusal(Action action) => Assert.ThrowsAny<Exception>(action).Message;
+        PolarsSchema replaced = PolarsSchema.From<ReplacedRow>(), same = PolarsSchema.From<Row>();
+
+        // As Spark: an external table, and a missing one without orCreate.
+        Assert.Contains("Only a managed, catalog-managed table can be replaced", Refusal(() => client.ReplaceCatalogTable(catalog, "s", "e", replaced)));
+        Assert.Contains($"The catalog table {catalog}.s.none does not exist; use orCreate", Refusal(() => client.ReplaceCatalogTable(catalog, "s", "none", replaced)));
+        // A kept constraint the new schema cannot hold (Spark keeps it, and every insert then fails).
+        Assert.Contains("CHECK constraint 'pos' (s <> 'x')", Refusal(() => client.ReplaceCatalogTable(catalog, "s", "t", replaced)));
+        client.DropCatalogConstraint(catalog, "s", "t", "pos");
+        // As Spark: the change data feed (kept), column mapping and rows, and a column dropped.
+        Assert.Contains("change data feed (CDF)", Refusal(() => client.ReplaceCatalogTable(catalog, "s", "t", replaced)));
+        // What the catalog requires of a managed table, by any operation.
+        Assert.Contains("'delta.enableDeletionVectors'='true'", Refusal(() => client.ReplaceCatalogTable(
+            catalog, "s", "t", same, properties: new() { ["delta.enableDeletionVectors"] = "false" })));
+        Assert.Contains("'delta.enableDeletionVectors'='true'", Refusal(() => client.UnsetCatalogTableProperties(catalog, "s", "t", ["delta.enableDeletionVectors"])));
+        using (JsonDocument state = Load(catalog))
+            Assert.Equal(3, state.RootElement.GetProperty("latest-table-version").GetInt64());
+
+        // The same columns replace it (the change data feed stays on); orCreate names the operation.
+        client.ReplaceCatalogTable(catalog, "s", "t", same, orCreate: true);
+        JsonElement[] actions = VersionActions(catalog, "t", 4);
+        Assert.Equal("CREATE OR REPLACE TABLE", Single(actions, "commitInfo").GetProperty("operation").GetString());
+        Assert.Equal("true", Single(actions, "metaData").GetProperty("configuration").GetProperty("delta.enableChangeDataFeed").GetString());
+
+        // A missing table, with orCreate: created managed, as Spark's CREATE OR REPLACE TABLE.
+        client.ReplaceCatalogTable(catalog, "s", "n", replaced, orCreate: true);
+        Assert.Equal("CREATE OR REPLACE TABLE", Single(Version0Actions(catalog, "n"), "commitInfo").GetProperty("operation").GetString());
+        LocalSpark.Run("uc_sql", uc.Url, catalog, $"INSERT INTO {catalog}.s.n VALUES (7, 70)");
+        Assert.Equal("""[{"id":7,"w":70}]""", SparkRows(catalog, $"SELECT * FROM {catalog}.s.n"));
     }
 }

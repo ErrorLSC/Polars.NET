@@ -5,8 +5,8 @@ open System.Reflection
 open System.Linq.Expressions
 open Kaminari.Samidare
 open Kaminari.Samidare.IR
-open Kaminari.Sazanami.Arrow
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Data.Udf
+open Kaminari.Sazanami.Marshalling
 open Kaminari.Samidare.Config
 
 module AggTranslator =
@@ -439,6 +439,11 @@ module AggTranslator =
 
             tryTranslateToScalar ctx byBody
             |> Option.bind (fun byExpr ->
+                // An enum key compares by its underlying values.
+                let byExpr =
+                    match ScalarExprOps.tryEnumMapping byBody.Type with
+                    | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.Ordered, byExpr, mapping)
+                    | None -> byExpr
                 let targetExpr = ScalarExpr.Column memberInfo.Name
                 match m.Name with
                 | "MinBy" -> Some(ScalarExpr.Function(ScalarFunction.MinBy, [ targetExpr; byExpr ], LogicalType.Unknown))
@@ -521,7 +526,7 @@ module AggTranslator =
             | Some seq ->
                 evalGroupSeq groupParamName scalarColOpt wholeRowStructOpt rowShape seq
                 |> Option.bind getFilteredTarget
-                |> Option.bind (translateReductionOp m.Name)
+                |> Option.bind (translateReduction m)
             | None -> None
 
         // ---------------------------------------------------------------------
@@ -535,7 +540,7 @@ module AggTranslator =
                 let memberCol = ScalarExpr.Column memberInfo.Name
                 let resolvedWithTarget = { resolved with Target = Some memberCol }
                 getFilteredTarget resolvedWithTarget
-                |> Option.bind (translateReductionOp m.Name)
+                |> Option.bind (translateReduction m)
             | None -> None
 
         // ---------------------------------------------------------------------
@@ -561,6 +566,12 @@ module AggTranslator =
                 m
                 args
 
+        | MethodCall(m, _, args) when isFloatingClassification m ->
+            translateFloatingClassification (tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape) m args
+
+        | MethodCall(m, target, args) when m.DeclaringType = typeof<Convert> && isNull target ->
+            tryConvertEquivalent m args |> Option.bind (tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape)
+
         | :? ConditionalExpression as cond ->
             match
                 tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape cond.Test,
@@ -578,7 +589,10 @@ module AggTranslator =
             with
             // C# semantics as in row expressions (null, NaN, truncating and decimal division, string +).
             | Some leftS, Some rightS ->
-                OperatorAndUdfTranslator.combineBinary op (left.Type, Some leftS) (right.Type, Some rightS) cleanExpr.Type
+                // A string concatenation writes each operand as its own (unboxed) type's text.
+                let textual = op = ExpressionType.Add && (left.Type = typeof<string> || right.Type = typeof<string>)
+                let typeOf (e: Expression) = if textual then operandTextType e else e.Type
+                OperatorAndUdfTranslator.combineBinary op (typeOf left, Some leftS) (typeOf right, Some rightS) cleanExpr.Type
             | _ -> None
 
         | Unary(op, operand) ->

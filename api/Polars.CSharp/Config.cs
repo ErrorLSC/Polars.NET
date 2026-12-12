@@ -1,7 +1,7 @@
 using Polars.NET.Core.Wrappers;
 using Polars.NET.Core.Config;
 using Polars.NET.Core.Enums;
-using Polars.NET.Linq;
+using Polars.NET.Core.Linq;
 
 namespace Polars.CSharp;
 
@@ -357,6 +357,19 @@ public sealed class PolarsConfig
     public PolarsConfig SetStreamingChunkSize(ulong? size)
     {
         Apply(() => CoreConfig.StreamingChunkSize = size);
+        return this;
+    }
+    /// <summary>
+    /// Set the memory budget of the streaming engine in megabytes (1 MB = 1,000,000 bytes): when its data takes more,
+    /// sorts, joins and group-bys spill to disk (<c>POLARS_OOC_SPILL_DIR</c>, else a <c>polars-&lt;user&gt;/spill</c>
+    /// directory under <c>/var/tmp</c> on Linux, the temporary directory elsewhere). The budget that applies is the
+    /// smaller of this and half the memory the process may use (a container's limit, or the machine's; the fraction is
+    /// <c>POLARS_OOC_MEMORY_BUDGET_FRACTION</c>). As Python Polars' <c>Config.set_memory_budget</c>.
+    /// </summary>
+    /// <param name="mb">The budget in megabytes; null for the share of the memory alone.</param>
+    public PolarsConfig SetMemoryBudget(ulong? mb)
+    {
+        Apply(() => CoreConfig.OOCMemoryBudgetMB = mb);
         return this;
     }
     /// <summary>

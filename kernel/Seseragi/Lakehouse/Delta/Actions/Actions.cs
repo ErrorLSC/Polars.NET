@@ -42,6 +42,14 @@ public sealed class MetadataAction : DeltaAction
     public IReadOnlyDictionary<string, string> Configuration { get; init; } = EmptyMap.Instance;
     /// <summary>Creation time in milliseconds since the epoch, if recorded.</summary>
     public long? CreatedTime { get; init; }
+
+    /// <summary>The same metadata with the parts given replaced (null: kept).</summary>
+    internal MetadataAction With(string? schemaString = null, IReadOnlyList<string>? partitionColumns = null, IReadOnlyDictionary<string, string>? configuration = null) => new()
+    {
+        Id = Id, Name = Name, Description = Description, FormatProvider = FormatProvider, FormatOptions = FormatOptions,
+        SchemaString = schemaString ?? SchemaString, PartitionColumns = partitionColumns ?? PartitionColumns,
+        Configuration = configuration ?? Configuration, CreatedTime = CreatedTime,
+    };
 }
 
 /// <summary>Adds a data file to the table.</summary>
@@ -58,7 +66,62 @@ public sealed class AddAction : DeltaAction
     /// <summary>False when the action only rearranges existing data.</summary>
     public bool DataChange { get; init; } = true;
     /// <summary>File statistics as JSON text, if present.</summary>
-    public string? Stats { get; init; }
+    public string? Stats
+    {
+        // Read from the log, the statistics are kept as UTF-8 (StatsText) and made a string only when asked for.
+        get => _stats ??= _statsText is { } text ? System.Text.Encoding.UTF8.GetString(text.Span) : null;
+        init
+        {
+            _stats = value;
+            _statsText = null;
+        }
+    }
+
+    /// <summary>
+    /// The statistics as UTF-8 JSON text, when they were read as such (a commit's line); null otherwise (then see
+    /// <see cref="Stats"/>). File skipping reads them without making a string.
+    /// </summary>
+    internal ReadOnlyMemory<byte>? StatsText
+    {
+        get => _statsText;
+        init
+        {
+            _statsText = value;
+            _stats = null;
+        }
+    }
+
+    private string? _stats;
+    private ReadOnlyMemory<byte>? _statsText;
+
+    /// <summary>
+    /// The same file with its data change and row ids given (every other field kept; the statistics in the form they
+    /// are held, UTF-8 or a string).
+    /// </summary>
+    internal AddAction With(bool dataChange, long? baseRowId, long? defaultRowCommitVersion) => new()
+    {
+        Path = Path, PartitionValues = PartitionValues, Size = Size, ModificationTime = ModificationTime, DataChange = dataChange,
+        HeldStats = (_stats, _statsText), Tags = Tags, DeletionVector = DeletionVector, BaseRowId = baseRowId,
+        DefaultRowCommitVersion = defaultRowCommitVersion, ClusteringProvider = ClusteringProvider,
+    };
+
+    /// <summary>
+    /// The remove of this file as Spark writes one: with its extended metadata (partition values, size, deletion vector,
+    /// row tracking fields), at <paramref name="deletionTimestamp"/> (milliseconds since the epoch).
+    /// </summary>
+    public RemoveAction ToRemove(long deletionTimestamp, bool dataChange = true) => new()
+    {
+        Path = Path, DeletionTimestamp = deletionTimestamp, DataChange = dataChange, ExtendedFileMetadata = true,
+        PartitionValues = PartitionValues, Size = Size, DeletionVector = DeletionVector, BaseRowId = BaseRowId,
+        DefaultRowCommitVersion = DefaultRowCommitVersion,
+    };
+
+    /// <summary>The statistics as another add holds them (a copy keeps their form).</summary>
+    private (string? Text, ReadOnlyMemory<byte>? Utf8) HeldStats
+    {
+        init => (_stats, _statsText) = value;
+    }
+
     /// <summary>File tags, if present.</summary>
     public IReadOnlyDictionary<string, string?>? Tags { get; init; }
     /// <summary>The deletion vector of the file, if it has one.</summary>

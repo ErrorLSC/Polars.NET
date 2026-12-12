@@ -77,4 +77,11 @@ internal partial class NativeBindings
         [MarshalAs(UnmanagedType.U1)] bool active,
         [MarshalAs(UnmanagedType.U1)] bool hasValue);
 
+    // Polars.NET's native memory in the engine's out-of-core accounting (native_shim/src/ooc.rs).
+    [LibraryImport(LibName)]
+    public static partial ulong pl_ooc_host_reach(ulong target, ulong chunk, int mayBlock);
+    [LibraryImport(LibName)]
+    public static partial ulong pl_ooc_host_reserved();
+    [LibraryImport(LibName)]
+    public static partial ulong pl_ooc_memory_usage();
 }

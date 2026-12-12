@@ -1,6 +1,5 @@
-using System.Buffers;
 using System.Text;
-using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 
@@ -208,81 +207,33 @@ public sealed class UnityDataType
 
     /// <summary>
     /// The <c>type_json</c> form of a column of this type: a JSON object with the column name, the type,
-    /// <c>nullable</c> and empty <c>metadata</c>, as the service itself produces it.
+    /// <c>nullable</c> and empty <c>metadata</c>, as the service itself produces it (a Delta schema's field: every
+    /// field, element and value nullable).
     /// </summary>
-    public string ToTypeJson(string columnName)
-    {
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            WriteField(writer, columnName, this);
-        }
-        return Encoding.UTF8.GetString(buffer.WrittenSpan);
-    }
+    public string ToTypeJson(string columnName) => StructType.FieldJson(new StructField { Name = columnName, Type = ToDeltaType() }, columnName);
 
-    private static void WriteField(Utf8JsonWriter writer, string name, UnityDataType type)
+    /// <summary>The Delta type of this type (every struct field, array element and map value nullable, as Unity's columns are).</summary>
+    internal DeltaType ToDeltaType() => Kind switch
     {
-        writer.WriteStartObject();
-        writer.WriteString("name", name);
-        writer.WritePropertyName("type");
-        type.WriteType(writer);
-        writer.WriteBoolean("nullable", true);
-        writer.WriteStartObject("metadata");
-        writer.WriteEndObject();
-        writer.WriteEndObject();
-    }
-
-    private void WriteType(Utf8JsonWriter writer)
-    {
-        switch (Kind)
-        {
-            case UnityTypeKind.Boolean: writer.WriteStringValue("boolean"); break;
-            case UnityTypeKind.Byte: writer.WriteStringValue("byte"); break;
-            case UnityTypeKind.Short: writer.WriteStringValue("short"); break;
-            case UnityTypeKind.Int: writer.WriteStringValue("integer"); break;
-            case UnityTypeKind.Long: writer.WriteStringValue("long"); break;
-            case UnityTypeKind.Float: writer.WriteStringValue("float"); break;
-            case UnityTypeKind.Double: writer.WriteStringValue("double"); break;
-            case UnityTypeKind.Date: writer.WriteStringValue("date"); break;
-            case UnityTypeKind.Timestamp: writer.WriteStringValue("timestamp"); break;
-            case UnityTypeKind.TimestampNtz: writer.WriteStringValue("timestamp_ntz"); break;
-            case UnityTypeKind.String: writer.WriteStringValue("string"); break;
-            case UnityTypeKind.Binary: writer.WriteStringValue("binary"); break;
-            case UnityTypeKind.Null: writer.WriteStringValue("null"); break;
-            case UnityTypeKind.Decimal: writer.WriteStringValue(TypeText); break;
-            case UnityTypeKind.Array:
-                writer.WriteStartObject();
-                writer.WriteString("type", "array");
-                writer.WritePropertyName("elementType");
-                Element!.WriteType(writer);
-                writer.WriteBoolean("containsNull", true);
-                writer.WriteEndObject();
-                break;
-            case UnityTypeKind.Map:
-                writer.WriteStartObject();
-                writer.WriteString("type", "map");
-                writer.WritePropertyName("keyType");
-                Key!.WriteType(writer);
-                writer.WritePropertyName("valueType");
-                Value!.WriteType(writer);
-                writer.WriteBoolean("valueContainsNull", true);
-                writer.WriteEndObject();
-                break;
-            case UnityTypeKind.Struct:
-                writer.WriteStartObject();
-                writer.WriteString("type", "struct");
-                writer.WriteStartArray("fields");
-                foreach (var field in Fields)
-                {
-                    WriteField(writer, field.Name, field.Type);
-                }
-                writer.WriteEndArray();
-                writer.WriteEndObject();
-                break;
-            default:
-                throw new InvalidOperationException($"Unknown type kind {Kind}.");
-        }
-    }
+        UnityTypeKind.Boolean => new PrimitiveType(PrimitiveType.Boolean),
+        UnityTypeKind.Byte => new PrimitiveType(PrimitiveType.Byte),
+        UnityTypeKind.Short => new PrimitiveType(PrimitiveType.Short),
+        UnityTypeKind.Int => new PrimitiveType(PrimitiveType.Integer),
+        UnityTypeKind.Long => new PrimitiveType(PrimitiveType.Long),
+        UnityTypeKind.Float => new PrimitiveType(PrimitiveType.Float),
+        UnityTypeKind.Double => new PrimitiveType(PrimitiveType.Double),
+        UnityTypeKind.Date => new PrimitiveType(PrimitiveType.Date),
+        UnityTypeKind.Timestamp => new PrimitiveType(PrimitiveType.Timestamp),
+        UnityTypeKind.TimestampNtz => new PrimitiveType(PrimitiveType.TimestampNtz),
+        UnityTypeKind.String => new PrimitiveType(PrimitiveType.String),
+        UnityTypeKind.Binary => new PrimitiveType(PrimitiveType.Binary),
+        UnityTypeKind.Null => new PrimitiveType("null"),
+        UnityTypeKind.Decimal => new DecimalType(Precision, Scale),
+        UnityTypeKind.Array => new ArrayType(Element!.ToDeltaType(), containsNull: true),
+        UnityTypeKind.Map => new MapType(Key!.ToDeltaType(), Value!.ToDeltaType(), valueContainsNull: true),
+        UnityTypeKind.Struct => new StructType([.. Fields.Select(static f => new StructField { Name = f.Name, Type = f.Type.ToDeltaType() })]),
+        _ => throw new InvalidOperationException($"Unknown type kind {Kind}."),
+    };
 
     /// <inheritdoc/>
     public override string ToString() => TypeText;

@@ -52,6 +52,17 @@ public class CatalogManagedTests
     }
 
     [Fact]
+    public void History_ListsRatifiedCommitsNotYetPublished()
+    {
+        var (store, catalog) = NewTable();
+        catalog.RatifyStaged(1, string.Join("\n", CommitInfoLine(1001), Lines.Add("a.parquet")));
+
+        List<HistoryEntry> history = History.Read(new CatalogManagedFileSystem(store, catalog));
+        Assert.Equal([1L, 0L], history.Select(h => h.Version));
+        Assert.NotNull(history[0].CommitInfo);
+    }
+
+    [Fact]
     public void ACommit_IsStaged_Ratified_ThenPublished()
     {
         var (store, catalog) = NewTable();
@@ -286,9 +297,12 @@ public class CatalogManagedTests
         /// <summary>Runs once, when the next commit reaches the catalog (another writer winning the race).</summary>
         public Action? BeforeRatify { get; set; }
 
-        public CatalogLog GetLog() => new(_latest, [.. _ratified]);
+        public ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken) => ValueTask.FromResult(new CatalogLog(_latest, [.. _ratified]));
 
-        public CatalogCommitOutcome Ratify(CatalogCommit commit)
+        public ValueTask<CatalogCommitOutcome> RatifyAsync(CatalogCommit commit, bool async, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Ratify(commit));
+
+        private CatalogCommitOutcome Ratify(CatalogCommit commit)
         {
             if (Failure is not null) throw Failure;
             if (BeforeRatify is { } race)
@@ -317,15 +331,25 @@ public class CatalogManagedTests
     }
 
     /// <summary>Storage on which publishing a commit file always fails.</summary>
-    private sealed class FailingPublishes(MemoryFileSystem inner) : IWritableFileSystem
+    private sealed class FailingPublishes(MemoryFileSystem inner) : ForwardingFileSystem(inner)
     {
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) =>
-            path.StartsWith("_delta_log/0", StringComparison.Ordinal) ? throw new IOException("publish failed") : inner.TryCreate(path, content);
-        public void Overwrite(string path, ReadOnlyMemory<byte> content) => inner.Overwrite(path, content);
-        public bool Delete(string path) => inner.Delete(path);
-        public IReadOnlyList<FileEntry> ListAll(string directory) => inner.ListAll(directory);
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
-        public byte[]? ReadAll(string path) => inner.ReadAll(path);
-        public byte[]? ReadRange(string path, long offset, int length) => inner.ReadRange(path, offset, length);
+        public override ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            path.StartsWith("_delta_log/0", StringComparison.Ordinal)
+                ? throw new IOException("publish failed")
+                : base.TryCreateAsync(path, content, async, cancellationToken);
+    }
+
+    [Fact]
+    public void LiteVacuum_ReadsRatifiedCommitsNotYetPublished()
+    {
+        var (store, catalog) = NewTable();
+        catalog.RatifyStaged(1, string.Join("\n", CommitInfoLine(1001), Lines.Add("a.parquet")));
+        catalog.RatifyStaged(2, string.Join("\n", CommitInfoLine(1002), Lines.Remove("a.parquet")));
+        store.PutBytes("a.parquet", [1, 2, 3]);
+        var fs = new CatalogManagedFileSystem(store, catalog);
+
+        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), mode: VacuumMode.Lite, now: DateTimeOffset.FromUnixTimeMilliseconds(1002).AddDays(30));
+        Assert.Equal(["a.parquet"], result.Files);
+        Assert.Null(store.ReadAll("a.parquet"));
     }
 }

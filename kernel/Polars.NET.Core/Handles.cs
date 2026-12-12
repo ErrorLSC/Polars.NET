@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Polars.NET.Core.Native;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core;
 
@@ -69,6 +70,12 @@ public class DataFrameHandle : PolarsHandle
 // 4. LazyFrame Handle
 public class LazyFrameHandle : PolarsHandle
 {
+    /// <summary>
+    /// The Delta table this frame scans as it is (no operation applied since), to be scanned again with the rows a
+    /// query keeps, so files that hold none are left out; null for any other frame (a clone has none either).
+    /// </summary>
+    internal Delta.DeltaScanOrigin? DeltaOrigin { get; set; }
+
     protected override bool ReleaseHandle()
     {
         NativeBindings.pl_lazy_frame_free(handle);
@@ -179,7 +186,7 @@ public sealed class CatalogHandle : IDisposable
     internal CatalogHandle(Kaminari.Seseragi.Lakehouse.Catalog.Unity.UnityCatalogClient client) => Client = client;
 
     /// <summary>
-    /// The id of the renewable credential source of a table, for <see cref="Delta.HostCredentials.Key"/>: one per
+    /// The id of the renewable credential source of a table, for <see cref="Storage.HostCredentials.Key"/>: one per
     /// table and access, taking the credentials just vended. Renewal asks the catalog again; after this handle is
     /// disposed the credentials held are used until they expire.
     /// </summary>
@@ -187,8 +194,8 @@ public sealed class CatalogHandle : IDisposable
     {
         var current = Vended(vended);
         ulong id = _credentials.GetOrAdd((tableId, write), key =>
-            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials(() => Fetch(key.TableId, key.Write), current)));
-        Delta.HostCredentials.Get(id).Offer(current);
+            Storage.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchAsync(key.TableId, key.Write, a, ct), current)));
+        Storage.HostCredentials.Get(id).Offer(current);
         return id;
     }
 
@@ -201,23 +208,25 @@ public sealed class CatalogHandle : IDisposable
     {
         var current = Vended(vended);
         ulong id = _stagingCredentials.GetOrAdd(stagingTableId, key =>
-            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials(() => FetchStaging(key, location), current)));
-        Delta.HostCredentials.Get(id).Offer(current);
+            Storage.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchStagingAsync(key, location, a, ct), current)));
+        Storage.HostCredentials.Get(id).Offer(current);
         return id;
     }
 
-    private Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials FetchStaging(string stagingTableId, string location)
+    private async ValueTask<Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials> FetchStagingAsync(string stagingTableId, string location, bool async,
+        CancellationToken cancellationToken)
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(CatalogHandle), "The Unity Catalog connection is closed, so the staged table's credentials cannot be renewed.");
-        return Vended(Client.GetStagingTableCredentials(stagingTableId, location));
+        return Vended(await Client.GetStagingTableCredentialsCore(stagingTableId, location, async, cancellationToken).ConfigureAwait(false));
     }
 
-    private Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials Fetch(string tableId, bool write)
+    private async ValueTask<Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials> FetchAsync(string tableId, bool write, bool async,
+        CancellationToken cancellationToken)
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(CatalogHandle), "The Unity Catalog connection is closed, so the table's credentials cannot be renewed.");
-        return Vended(Client.GetTableCredentials(tableId, write));
+        return Vended(await Client.GetTableCredentialsCore(tableId, write, async, cancellationToken).ConfigureAwait(false));
     }
 
     private static Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials Vended(Kaminari.Seseragi.Lakehouse.Catalog.Unity.TemporaryCredentials credentials) =>
@@ -262,6 +271,25 @@ public class CollectBatchesHandle : PolarsHandle
         {
             NativeBindings.pl_collect_batches_free(handle);
         }
+        return true;
+    }
+}
+/// <summary>The Parquet scan options beyond the plain arguments (cast rules, hidden prefixes, decryption).</summary>
+public sealed class ParquetScanExtrasHandle : PolarsHandle
+{
+    protected override bool ReleaseHandle()
+    {
+        if (!IsInvalid) NativeBindings.pl_parquet_scan_extras_free(handle);
+        return true;
+    }
+}
+
+/// <summary>The Parquet write options beyond the plain arguments (metadata, Arrow schema, encryption).</summary>
+public sealed class ParquetWriteExtrasHandle : PolarsHandle
+{
+    protected override bool ReleaseHandle()
+    {
+        if (!IsInvalid) NativeBindings.pl_parquet_write_extras_free(handle);
         return true;
     }
 }

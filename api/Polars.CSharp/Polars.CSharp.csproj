@@ -23,12 +23,13 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\kernel\Polars.NET.Core\Polars.NET.Core.csproj" />
-    <ProjectReference Include="..\..\kernel\Polars.NET.Linq\Polars.NET.Linq.fsproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Polars.Tpcds.Sweep" />
     <InternalsVisibleTo Include="Polars.NET.ML" />
     <InternalsVisibleTo Include="Polars.CSharp.Tests" />
+    <InternalsVisibleTo Include="Polars.CSharp.Linq.Tests" />
     <InternalsVisibleTo Include="Polars.CSharp.Linq.Tests" />
     <InternalsVisibleTo Include="Polars.Integration.Tests" />
   </ItemGroup>

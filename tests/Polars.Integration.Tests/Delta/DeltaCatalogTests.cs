@@ -165,6 +165,35 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
 
     }
     [Fact]
+    [Trait("Catalog", "FileLocation")]
+    public void Test_ScanCatalogTable_AtAFileLocation_ReadsTheDirectoryItsTextNames()
+    {
+        // Unity Catalog names a local table by a file: URI, and takes no raw space in one: a table Spark creates at
+        // file:///dir/ext%20dir/t (UC 0.7, its Spark connector) has its files in the directory ext%20dir, as Hadoop
+        // reads the text; so do we, for the log and the data files alike.
+        var catalog = "main";
+        var schema = "default";
+        var table = $"file_location_{Guid.NewGuid():N}";
+        var expectedToken = "dapi-super-secret-token";
+        string root = Path.Combine(Path.GetTempPath(), $"seseragi_uc_file_{Guid.NewGuid():N}"), dir = Path.Combine(root, "ext%20dir", "t");
+        try
+        {
+            using (DataFrame df = DataFrame.From<IdRow>([new(1), new(2)])) df.WriteDelta(dir, mkdir: true);
+            SetupUnityCatalogMock(catalog, schema, table, "file://" + dir, expectedToken, "unused", "unused");
+            using var uc = new UnityCatalog(_catalogMockServer.Urls[0], expectedToken);
+            using var lf = uc.ScanCatalogTable(catalog, schema, table);
+            using var result = lf.Collect().Sort(["Id"]);
+            Assert.Equal([1, 2], result["Id"].ToArray<int>());
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private sealed record IdRow(int Id);
+
+    [Fact]
     [Trait("Catalog", "ScanRowIds")]
     public void Test_ScanCatalogTable_ReturnsRowIds_OfATableCreatedWithRowTracking()
     {
@@ -328,7 +357,7 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
 
         using (var dfError = DataFrame.FromColumns(new { Id = new[] { 5 }, Region = new[] { "West" } }))
         {
-            var ex = Assert.Throws<PolarsException>(() =>
+            var ex = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() =>
             {
                 dfError.WriteCatalogTable(
                     uc, catalog, schema, table,
@@ -969,7 +998,7 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
         Assert.Contains(201, remainingIds);
         Assert.Contains(250, remainingIds);
 
-        ulong newVersion = uc.DeltaRestore(
+        long newVersion = uc.DeltaRestore(
             catalog, schema, table,
             version: 0,
             cloudOptions: cloudOptions
@@ -1543,18 +1572,36 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
 
         Assert.True(historyDf.Height >= 2);
 
-        ulong newVersion = uc.DeltaRestore(
+        // As of the time version 1 was committed (given in another offset): version 1's rows.
+        long[] versions = historyDf["version"].ToArray<long>();
+        DateTime[] times = historyDf["timestamp"].ToArray<DateTime>();
+        DateTimeOffset AsOf(long version) =>
+            new DateTimeOffset(DateTime.SpecifyKind(times[Array.IndexOf(versions, version)], DateTimeKind.Utc)).ToOffset(TimeSpan.FromHours(2));
+        using (var v1Lf = uc.ScanCatalogTable(catalog, schema, table, version: 1, cloudOptions: cloudOptions))
+        using (var asOfLf = uc.ScanCatalogTable(catalog, schema, table, asOf: AsOf(1), cloudOptions: cloudOptions))
+            Assert.Equal(v1Lf.Collect().Height, asOfLf.Collect().Height);
+        Assert.Throws<ArgumentException>(() => uc.ScanCatalogTable(catalog, schema, table, version: 1, asOf: AsOf(1), cloudOptions: cloudOptions));
+
+        long newVersion = uc.DeltaRestore(
             catalog, schema, table,
             version: 0,
             cloudOptions: cloudOptions
         );
 
-        Assert.Equal(2UL, newVersion);
+        Assert.Equal(2L, newVersion);
 
         using var restoredLf = uc.ScanCatalogTable(catalog, schema, table, cloudOptions: cloudOptions);
         using var restoredDf = restoredLf.Collect().Sort("Id");
 
         Assert.Equal(3, restoredDf.Height);
+
+        // Back to version 1's state (five rows), as of its time: a new commit.
+        Assert.Equal(3L, uc.DeltaRestore(catalog, schema, table, asOf: AsOf(1), cloudOptions: cloudOptions));
+        using (var againLf = uc.ScanCatalogTable(catalog, schema, table, cloudOptions: cloudOptions))
+            Assert.Equal(5, againLf.Collect().Height);
+        Assert.Throws<ArgumentException>(() => uc.DeltaRestore(catalog, schema, table, cloudOptions: cloudOptions));
+        // And to version 0 again: the files version 1 added are no longer referenced, for the vacuum below.
+        Assert.Equal(4L, uc.DeltaRestore(catalog, schema, table, version: 0, cloudOptions: cloudOptions));
 
         long deletedFiles = uc.DeltaVacuum(
             catalog, schema, table,

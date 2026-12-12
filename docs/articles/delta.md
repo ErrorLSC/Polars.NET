@@ -10,10 +10,14 @@ Traditional .NET applications accessing Delta Lake often rely on external JVM br
 
 Polars.NET supports both Eager (`DataFrame`) and Lazy (`LazyFrame`) modes for Delta Lake tables:
 * **Reading**: Resolves the table from the `_delta_log` (checkpoints, deletion vectors, column mapping, type widening) and scans its files; LINQ queries also skip files by their statistics.
-* **Writing**: Streams the rows into Parquet files (nothing is collected in memory), split by partition and by size, and commits them as one ACID transaction. Statistics for data skipping come from the files' footers.
+* **Writing**: Streams the rows into Parquet files with Polars.NET's own Parquet writer (nothing is collected in memory; on a cloud store the bytes go up in parts as they are written), split by partition and by size, and commits them as one ACID transaction. Map columns are written as Parquet maps. Statistics for data skipping come from the files' footers.
 
 > [!NOTE] File sizes
-> `approxBytesPerFile` and the table's `delta.targetFileSize` (128 MB when unset) are measured the way the engine estimates rows **in memory**. Files on disk are smaller, being compressed: often several times smaller.
+> `approxBytesPerFile` and the table's `delta.targetFileSize` (128 MB when unset) are sizes **on disk**: a file closes when one more row would take it past the target, as far as its compressed bytes so far tell (files come close to it).
+
+> [!NOTE] Writer settings (environment variables)
+> * `POLARS_NET_DELTA_SINK_MEMORY` caps the memory the files being written hold together (pages not written yet, upload buffers, files still being published): a size (`2GiB`, `512MiB`) or a share of the memory the process may use (`25%`; a container's limit, not the machine's). By default an eighth of it, at least 256 MB. Beyond it, the largest files end their row groups early, then close early (smaller files): a partitioned write into many partitions may need more.
+> * Where Polars.NET's own storage clients do not serve the store (`https://` and SOCKS proxies, S3 Express, checksums, Microsoft Fabric, or `POLARS_NET_OBJECT_STORE=native`), the files go through the engine's object store, which takes each file whole: a file is held in memory until it closes, within the same cap.
 
 > [!TIP] File layout on object stores
 > With `DeltaTableProperties.RandomizeFilePrefixes` set to `true`, new files go into directories of random letters and digits (`Ab/part-…`, length `DeltaTableProperties.RandomPrefixLength`, 2 by default) instead of partition directories, spreading the requests over the store's prefixes, as Spark does. The partition values stay in the log, so partition filters skip files as before. Tables with column mapping always place files this way.
@@ -54,7 +58,7 @@ df.WriteDelta(
     mkdir: true
 );
 
-// 2. Lazily scan the Delta table (with automatic partition pruning)
+// 2. Lazily scan the Delta table and filter its rows
 var lf = LazyFrame.ScanDelta("./lake/devices");
 var collected = lf.Filter(Col("Device") == "A").Collect();
 
@@ -79,7 +83,7 @@ df.WriteDelta(
     mkdir = true
 )
 
-// 2. Scan and filter with partition pruning
+// 2. Scan and filter the rows
 let collected =
     LazyFrame.ScanDelta "./lake/devices"
     |> LazyFrame.filter (pl.col "Device" .== pl.lit "A")
@@ -88,32 +92,69 @@ let collected =
 
 :::
 
+### Skipping files with LINQ
+
+A LINQ query over the frame `ScanDelta` (or `ScanCatalogTable`) returns reads only the data files that may hold a row its `Where` keeps: the partition values and file statistics of the log rule the others out, before anything is read. It reads the version the scan read. What can rule files out: comparisons with values, ranges, `&&`, `||` and `!`, `Contains` on a list of values, null checks, `StartsWith` (ordinal), `double.IsNaN`, integer arithmetic and two columns compared, on top-level columns and struct fields. Not: array and map columns, culture-sensitive string comparisons (`CompareTo`), queries over a frame changed after the scan (`ScanDelta(...).Filter(...).AsQueryable()`), and scans with `nRows` or `rowIndexName` (leaving files out would change which rows those are). The DataFrame API's `Filter` filters the rows read but leaves no file out. Should the table not be scanned again (the catalog client was disposed, or the version's log was cleaned up), the query reads the frame whole: the same rows, without skipping.
+
+::: code-group
+
+```csharp [C# (LINQ)]
+using Polars.CSharp;
+using Polars.CSharp.Linq;
+
+using var lf = LazyFrame.ScanDelta("./lake/devices");
+// Only the files of partition A, and of those only files whose readings reach 50, are read.
+var high = lf.AsQueryable<DeviceReading>()
+    .Where(r => r.Device == "A" && r.Reading >= 50)
+    .ToList();
+
+record DeviceReading(int Id, string Device, double Reading);
+```
+
+```fsharp [F# (Query)]
+open Polars.FSharp
+open Polars.FSharp.Query
+
+type DeviceReading = { Id: int; Device: string; Reading: float }
+
+use lf = LazyFrame.ScanDelta "./lake/devices"
+let high =
+    query {
+        for r in lf.AsQueryable<DeviceReading>() do
+        where (r.Device = "A" && r.Reading >= 50.0)
+        select r
+    }
+    |> Seq.toList
+```
+
+:::
+
 ---
 
 ## 2. Time Travel & Point-in-Time Auditing
 
-Every commit to a Delta table records a discrete snapshot in the transaction log; the first write to a new table is version 0. You can query any prior snapshot by **Version** or by ISO-8601 **Timestamp** (a time without an offset is UTC; a commit's time is the time its log file was written, or its in-commit timestamp when the table has them):
+Every commit to a Delta table records a discrete snapshot in the transaction log; the first write to a new table is version 0. You can query any prior snapshot by **Version** or **as of a time** (`asOf`, a `DateTimeOffset`; a commit's time is the time its log file was written, or its in-commit timestamp when the table has them):
 
 ::: code-group
 
 ```csharp [C# (Fluent)]
 // 1. Query by table commit version (e.g., Version 1 snapshot)
-var v1Df = LazyFrame.ScanDelta("./lake/devices", version: 1UL).Collect();
+var v1Df = LazyFrame.ScanDelta("./lake/devices", version: 1).Collect();
 
 // 2. Query point-in-time snapshot by timestamp
 var snapshotDf = LazyFrame.ScanDelta(
     "./lake/devices",
-    datetime: "2026-02-09T12:00:00Z"
+    asOf: new DateTimeOffset(2026, 2, 9, 12, 0, 0, TimeSpan.Zero)
 ).Collect();
 ```
 
 ```fsharp [F# (Pipeline)]
 // 1. Query Version 1 snapshot
-let v1Df = LazyFrame.ScanDelta("./lake/devices", version = 1UL).Collect()
+let v1Df = LazyFrame.ScanDelta("./lake/devices", version = 1L).Collect()
 
 // 2. Query point-in-time snapshot
 let snapshotDf =
-    LazyFrame.ScanDelta("./lake/devices", datetime = "2026-02-09T12:00:00Z").Collect()
+    LazyFrame.ScanDelta("./lake/devices", asOf = DateTimeOffset(2026, 2, 9, 12, 0, 0, TimeSpan.Zero)).Collect()
 ```
 
 :::
@@ -137,7 +178,7 @@ If erroneous data is committed, `Delta.Restore` rolls back the table to any vali
 var historyDf = Delta.History("./lake/devices");
 
 // 2. Roll back table to Version 1 (records a new legitimate Restore commit)
-ulong newVersion = Delta.Restore("./lake/devices", version: 1UL);
+long newVersion = Delta.Restore("./lake/devices", version: 1);
 ```
 
 ```fsharp [F# (Pipeline)]
@@ -145,7 +186,7 @@ ulong newVersion = Delta.Restore("./lake/devices", version: 1UL);
 let historyDf = Delta.History "./lake/devices"
 
 // 2. Roll back to Version 1
-let newVersion = Delta.Restore("./lake/devices", version = 1UL)
+let newVersion = Delta.Restore("./lake/devices", version = 1L)
 ```
 
 :::
@@ -161,8 +202,8 @@ let newVersion = Delta.Restore("./lake/devices", version = 1UL)
 Frequent incremental writes create many small Parquet files. This fragmentation degrades read performance.
 
 Polars.NET provides native table maintenance operations:
-* **Bin-packing**: Merges small files into target sizes (e.g. 128 MB), and materializes deletion vectors.
-* **Z-Order Clustering**: Constructs multidimensional Space-Filling curves across high-cardinality filter columns to accelerate Parquet data skipping. As in Spark, partition filters may name partition columns only, and Z-order columns may not be partition columns.
+* **Bin-packing**: Merges small files into target sizes (e.g. 128 MB), and materializes deletion vectors. Small bins are rewritten several at a time (up to four, as long as their files together stay within 64 MiB; larger bins one at a time).
+* **Z-Order Clustering**: Rewrites every file of the chosen partitions with its rows sorted along a Z-order curve over the given columns, so that filters on any of them skip files, row groups and pages. As in Spark's `OPTIMIZE ZORDER BY`, each value is keyed by its range among up to 1,000 ranges sampled from its column, and the rows are cut into `max(1, ⌊bytes / target size⌋)` files; the ranges are spread over one width, so that a column of few values clusters as well as one of many. As in Spark, partition filters may name partition columns only, and Z-order columns may not be partition columns.
 * **Vacuum**: Purges obsolete data files older than the configured retention threshold.
 
 ::: code-group
@@ -257,7 +298,7 @@ let changes = cdcStream.Collect()
 
 In complex ETL pipelines, out-of-order evaluations of matched and non-matched conditions can cause unexpected data overwrites.
 
-Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANSI SQL MERGE semantics. As in Spark: a source row with a null key matches nothing, several source rows matching one target row are an error only when that row is updated or deleted, and source values are cast to the table's column types:
+Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANSI SQL MERGE semantics. As in Spark with Delta: a source row with a null key matches nothing; a target row that several source rows match fails the merge, unless the merge only inserts or its one clause of matched rows is an unconditional delete; source values are cast to the table's column types, struct values matched to the table's fields by name, and source columns the table lacks are passed over unless `canEvolve` adds them (a source column no clause takes is not looked at). A clause that takes whole rows needs every column of the table in the source, as Spark's `UPDATE SET *` and `INSERT *` do (identity and generated columns, whose values the table gives, excepted): a source lacking one is refused, unless the merge has `canEvolve`, which keeps an updated row's value and gives an inserted row the column's default (else null). With `canEvolve`, as Spark's `MERGE WITH SCHEMA EVOLUTION`, a clause that takes whole rows (`WhenMatchedUpdate()` or `WhenNotMatchedInsert()` without assignments) adds every source column the table lacks; otherwise only the source columns a matched update's or an insert's assignments name are added (in the source column's type: `Set("z", m => m.Source("x"))` adds the source's `z` and casts the value to it), and their struct fields merged; `WhenNotMatchedBySourceUpdate` adds none. A source struct lacking a field of the table's is refused, unless the merge has `canEvolve`: then a whole row's struct keeps an updated row's value of the field and gives an inserted row null, and an assigned struct gets null in every clause, as Spark writes it. Structs inside arrays and maps are taken alike (fields in another order matched by name), but there a field the source lacks is null in updated rows too, as Spark writes it (the elements do not correspond to the table row's); with `canEvolve`, fields they have beyond the table's are added (null in the table's other elements):
 
 ::: code-group
 
@@ -302,6 +343,61 @@ sourceBatch.MergeDeltaOrdered("./lake/devices", [| "Id" |], canEvolve = true)
 ```
 
 :::
+
+Clauses can name the columns they set, as SQL `UPDATE SET col = …` and `INSERT (cols) VALUES (…)`; values see both sides. `WhenNotMatchedBySourceUpdate` updates the target rows no source row matches, from the target's columns only (it reads the whole table). A column a clause gives no value keeps the target's value in an update, and takes its default (else null, or an identity column's next value) in an insert; generated columns are computed from the new row, and checked where a clause sets them:
+
+::: code-group
+
+```csharp [C# (Fluent)]
+var readings = DataFrame.From<DeviceReading>([new(2, "A", 86.5), new(9, "Z", 12.0)]);
+
+readings.MergeDeltaOrdered("./lake/devices", ["Id"])
+    // Matched: only the reading changes, the device stays.
+    .WhenMatchedUpdate(set: s => s.Set("Reading", m => m.Source("Reading")))
+    // New: the id and reading; the other columns take their defaults.
+    .WhenNotMatchedInsert(set: s => s.Set("Id", m => m.Source("Id")).Set("Reading", m => m.Source("Reading")))
+    // Devices this batch did not report: marked stale.
+    .WhenNotMatchedBySourceUpdate(s => s.Set("IsDeleted", Lit(true)), m => m.Target("Reading") < 0.0)
+    .Execute();
+
+record DeviceReading(int Id, string Device, double Reading);
+```
+
+```fsharp [F# (Pipeline)]
+let readings =
+    DataFrame.create [
+        pl.series "Id" [ 2; 9 ]
+        pl.series "Device" [ "A"; "Z" ]
+        pl.series "Reading" [ 86.5; 12.0 ]
+    ]
+
+readings.MergeDeltaOrdered("./lake/devices", [| "Id" |])
+    .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("Reading", m.SourceCol "Reading") ]))
+    .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("Id", m.SourceCol "Id"); ("Reading", m.SourceCol "Reading") ]))
+    .WhenNotMatchedBySourceUpdate(SetterSpec.Explicit(Map [ ("IsDeleted", pl.lit true) ]), (fun m -> m.TargetCol "Reading" .< pl.lit 0.0))
+    .Execute()
+```
+
+:::
+
+### Typed merges
+
+In C#, `Delta.Table<T>(path)` (and `UnityCatalog.Table<T>(catalog, schema, table)`) names a table by the type of its rows; its `Merge` takes a source of any rows (a list, an array, a LINQ query over a frame) and key selectors, and the clauses are lambdas over those types, compiled to the engine as LINQ queries are. Keys may have different names on the two sides. A clause of whole rows (`m.Update()`, `n.Insert()`, or no clause) sets the table's columns the source's type has: the others keep their values in an update and take their defaults in an insert. The same rules apply as above:
+
+```csharp
+var changes = new List<PriceChange> { new(2, 86.5, false), new(4, 0, true), new(9, 12.0, false) };
+
+Delta.Table<DeviceRow>("./lake/devices")
+    .Merge(changes, t => t.Id, s => s.DeviceId)
+    .WhenMatched((t, s) => s.Retired, m => m.Delete())
+    .WhenMatched((t, s) => s.Reading != t.Reading, m => m.Update(set => set.Set(t => t.Reading, (t, s) => s.Reading)))
+    .WhenNotMatchedByTarget(n => n.Insert(set => set.Set(t => t.Id, s => s.DeviceId).Set(t => t.Reading, s => s.Reading)))
+    .WhenNotMatchedBySource(t => t.Reading < 0, b => b.Update(set => set.Set(t => t.IsDeleted, true)))
+    .Execute();
+
+record DeviceRow(int Id, string Device, double Reading, bool IsDeleted);
+record PriceChange(int DeviceId, double Reading, bool Retired);
+```
 
 ### Deletion Vectors & Merge-on-Read (MoR)
 
@@ -353,6 +449,52 @@ sourceBatch.UpdateDelta("./lake/devices", [ "Id" ], condition = (Delta.Source "R
 ## 7. Concurrency
 
 Writers coordinate through the log alone: a commit is a put-if-absent of the next log file. When another writer committed first, a commit that does not conflict with it lands after it; a delete, update, merge or optimize that does conflict is planned again from the new table state and retried, up to `POLARS_DELTA_MAX_RETRIES` times (5 by default). Files written by a failed attempt are removed again.
+
+---
+
+## 8. Asynchronous operations
+
+Every operation that changes a table has an asynchronous form: writes and sinks (`WriteDeltaAsync`, `SinkDeltaAsync`), deletes, updates and merges (`Delta.DeleteAsync`, `Delta.UpdateAsync`, `UpdateDeltaAsync`, a merge builder's `ExecuteAsync`), the table operations (`CreateTableAsync`, `ReplaceTableAsync`, the column and constraint changes, `OptimizeAsync`, `VacuumAsync`, `RestoreAsync`, `CloneAsync`, `ConvertToDeltaAsync`, the feature and property changes), and Unity Catalog's (`ScanCatalogTableAsync`, `SinkCatalogTableAsync`, `DeleteCatalogRecordsAsync`, ...). So do the reads of the log: `Delta.DetailAsync`, `Delta.HistoryAsync`, `LazyFrame.ScanDeltaAsync` and `Delta.ReadChangeDataFeedAsync` (they make the frame; running it is the engine's, as for any frame). They return a `Task` (F#: `Task`, with an optional `cancellationToken`); the blocking forms stay.
+
+An asynchronous operation awaits the log, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into files) on a thread of its own: the calling thread is free while it runs. A blocking operation does it all on the calling thread, as before.
+
+A cancellation is honoured until the commit is sent: the engine stops at its next batch, and the files written are deleted, so the table is left as it was (a write that would have made the table makes none). Once the commit is sent it is not cancelled; it lands or fails as any commit, and a checkpoint or a catalog registration that follows it is not cancelled either.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+using DataFrame batch = DataFrame.From<Device>([new(1, 0.5), new(2, -1.0), new(3, 2.5)]);
+
+await batch.WriteDeltaAsync("./lake/devices", cancellationToken: cancel.Token);
+await Delta.DeleteAsync("./lake/devices", Pl.Col("Reading") < 0, cancellationToken: cancel.Token);
+await batch.Lazy().MergeDeltaOrdered("./lake/devices", ["Id"]).ExecuteAsync(cancel.Token);
+
+DeltaTableDetail detail = await Delta.DetailAsync("./lake/devices");
+using LazyFrame devices = await LazyFrame.ScanDeltaAsync("./lake/devices");
+Console.WriteLine($"version {detail.Version}: {devices.Collect().Height} rows");
+
+record Device(long Id, double Reading);
+```
+
+```fsharp [F# (Pipeline)]
+task {
+    use cancel = new CancellationTokenSource(TimeSpan.FromMinutes 5.0)
+    let batch = DataFrame.create [| Series.create("Id", [ 1L; 2L; 3L ]); Series.create("Reading", [ 0.5; -1.0; 2.5 ]) |]
+
+    do! batch.WriteDeltaAsync("./lake/devices", cancellationToken = cancel.Token)
+    do! Delta.DeleteAsync("./lake/devices", pl.col "Reading" .< pl.lit 0.0, cancellationToken = cancel.Token)
+    do! batch.MergeDeltaOrdered("./lake/devices", [ "Id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync(cancel.Token)
+
+    let! detail = Delta.DetailAsync "./lake/devices"
+    let! devices = LazyFrame.ScanDeltaAsync "./lake/devices"
+    printfn "version %d: %d rows" detail.Version (devices.Collect().Height)
+}
+```
+
+:::
+
+Stores the managed object store clients do not serve (reached through the engine's object store) are read and written blocking, also by the asynchronous operations.
 
 ---
 

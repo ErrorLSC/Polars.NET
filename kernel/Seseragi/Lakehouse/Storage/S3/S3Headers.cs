@@ -66,7 +66,7 @@ internal sealed record S3Headers(IReadOnlyDictionary<string, string> Put, IReadO
                         reason = "the customer encryption key is not base64";
                         return null;
                     }
-                    foreach (var headers in new[] { put, read })
+                    foreach (Dictionary<string, string> headers in (Dictionary<string, string>[])[put, read])
                     {
                         headers["x-amz-server-side-encryption-customer-algorithm"] = "AES256";
                         headers["x-amz-server-side-encryption-customer-key"] = key;

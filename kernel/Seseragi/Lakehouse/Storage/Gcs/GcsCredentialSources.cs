@@ -1,4 +1,4 @@
-using System.Text.Json;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.Gcs;
@@ -23,7 +23,7 @@ internal static class GcsCredentialSources
 
     /// <summary>The metadata server: its host name first, then its address.</summary>
     public static CachedCredential<string> MetadataServer(string host, string ip, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
             StoreResponse? answer = null;
             StorageException? failure = null;
@@ -32,15 +32,16 @@ internal static class GcsCredentialSources
             {
                 try
                 {
-                    answer = HttpTransport.Send(() =>
+                    answer = await HttpTransport.SendAsync(() =>
                     {
                         var request = new HttpRequestMessage(HttpMethod.Get,
                             $"http://{server}/computeMetadata/v1/instance/service-accounts/default/token?audience=https%3A%2F%2Fwww.googleapis.com%2Foauth2%2Fv4%2Ftoken");
                         request.Headers.TryAddWithoutValidation("Metadata-Flavor", "Google");
                         return request;
-                    }, retry, metadata: true, http: http);
+                    }, retry, alsoRetry: null, metadata: true, http, async, ct).ConfigureAwait(false);
                     if (answer.IsSuccess) break;
                     failure = new StorageException($"The metadata server {server} answered HTTP {(int)answer.Status}.", answer.Status);
+                    answer.Dispose();
                     answer = null;
                 }
                 catch (StorageException e)
@@ -54,7 +55,7 @@ internal static class GcsCredentialSources
                     $"No Google Cloud credentials are configured, and the metadata server ({host}, {ip}) gives no token " +
                     $"(not on Google Cloud?): {failure?.Message}", failure?.Status, inner: failure);
             }
-            return Token(answer.Body, "the metadata server", clock);
+            using (answer) return TokenSources.Token(answer.Body, "the metadata server", clock?.Invoke() ?? DateTimeOffset.UtcNow);
         }, MinTtl, clock)
         {
             Origin = $"metadata server {host} / {ip}",
@@ -71,9 +72,9 @@ internal static class GcsCredentialSources
     public static CachedCredential<string> AuthorizedUser(
         string clientId, string clientSecret, string refreshToken, RetrySettings retry, string? tokenUri = null,
         Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
-            StoreResponse response = HttpTransport.Send(() => new HttpRequestMessage(HttpMethod.Post, tokenUri ?? DefaultTokenUri)
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, tokenUri ?? DefaultTokenUri)
             {
                 Content = new FormUrlEncodedContent(
                 [
@@ -82,28 +83,11 @@ internal static class GcsCredentialSources
                     new("client_secret", clientSecret),
                     new("refresh_token", refreshToken),
                 ]),
-            }, retry, http: http);
-            if (!response.IsSuccess)
-                throw new StorageException($"Failed to refresh the gcloud user's token: HTTP {(int)response.Status}.", response.Status);
-            return Token(response.Body, "Google's token endpoint", clock);
+            }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
+            if (!response.IsSuccess) throw TokenSources.OAuthFailure(response, "refresh the gcloud user's token");
+            return TokenSources.Token(response.Body, "Google's token endpoint", clock?.Invoke() ?? DateTimeOffset.UtcNow);
         }, MinTtl, clock)
         {
             Origin = $"gcloud user of client {clientId}",
         };
-
-    private static Temporary<string> Token(byte[] body, string source, Func<DateTimeOffset>? clock)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(body);
-            JsonElement root = document.RootElement;
-            DateTimeOffset now = clock?.Invoke() ?? DateTimeOffset.UtcNow;
-            return new Temporary<string>(root.GetProperty("access_token").GetString()!,
-                now.AddSeconds(root.GetProperty("expires_in").GetInt64()));
-        }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
-        {
-            throw new StorageException($"The answer of {source} is not a valid token.", inner: e);
-        }
-    }
 }

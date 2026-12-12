@@ -312,7 +312,7 @@ try
 
     writeSnippet "delta_history" "Delta Lake ACID Transaction History (.History())" (deltaHistory.ToHtml())
 
-    let timeTravelDf = LazyFrame.ScanDelta(deltaTempDir, version = 1UL).Collect()
+    let timeTravelDf = LazyFrame.ScanDelta(deltaTempDir, version = 1L).Collect()
     writeSnippet "delta_time_travel" "Delta Lake Time Travel (Read Version 1)" (timeTravelDf.ToHtml())
 finally
     if Directory.Exists(deltaTempDir) then

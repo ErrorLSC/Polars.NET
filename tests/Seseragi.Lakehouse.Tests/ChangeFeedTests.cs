@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -50,6 +51,18 @@ public class ChangeFeedTests
         Assert.Empty(ChangeFeed.Read(fs, 3, 3));
         Assert.Contains("after the end", Assert.Throws<DeltaException>(() => ChangeFeed.Read(fs, 2, 1)).Message);
         Assert.Contains("not all in the log", Assert.Throws<DeltaException>(() => ChangeFeed.Read(fs, 0, 9)).Message);
+    }
+
+    [Fact]
+    public void Range_FromTheEarliestVersionLeftAfterCleanup_IsRead()
+    {
+        // Commits 0 and 1 cleaned up behind a checkpoint of version 2: the feed from version 2 on needs nothing before it.
+        MemoryFileSystem fs = Table();
+        Checkpoints.Write(fs, Snapshot.Load(fs, 2), s_t0);
+        fs.Delete(LogFile.CommitPath(0));
+        fs.Delete(LogFile.CommitPath(1));
+
+        Assert.Equal(["2:Cdc:_change_data/c1.parquet"], Describe(ChangeFeed.Read(fs, 2)));
     }
 
     [Fact]
@@ -217,12 +230,20 @@ public class ChangeFeedTests
 
         Assert.Equal(["1:DeletionVectorChange:a.parquet", "2:DeletionVectorChange:a.parquet", "3:Delete:a.parquet"], Describe(changes));
         var (deleted1, restored1) = changes[0].ChangedRows(fs);
-        Assert.Equal([2L, 5L], deleted1);
-        Assert.Empty(restored1);
+        using (deleted1)
+        using (restored1)
+        {
+            Assert.Equal([2L, 5L], deleted1.ToArray());
+            Assert.True(restored1.IsEmpty);
+        }
         var (deleted2, restored2) = changes[1].ChangedRows(fs);
-        Assert.Equal([7L, 9L], deleted2);
-        Assert.Equal([2L], restored2);
-        Assert.Equal([5L, 7L, 9L], DeletionVector.Read(fs, changes[2].DeletionVector!).DeletedRows);
+        using (deleted2)
+        using (restored2)
+        {
+            Assert.Equal([7L, 9L], deleted2.ToArray());
+            Assert.Equal([2L], restored2.ToArray());
+        }
+        Assert.Equal([5L, 7L, 9L], DeletionVectorRows.Read(fs, changes[2].DeletionVector!));
         Assert.Throws<InvalidOperationException>(() => changes[2].ChangedRows(fs));
     }
 }

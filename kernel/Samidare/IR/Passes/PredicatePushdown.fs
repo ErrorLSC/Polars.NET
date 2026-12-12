@@ -7,11 +7,7 @@ open Kaminari.Samidare.IR
 module internal PredicatePushdown =
 
     /// Decomposes a ScalarExpr conjunction into a list of independent conjuncts.
-    let rec splitConjuncts (expr: ScalarExpr) : ScalarExpr list =
-        match expr with
-        | ScalarExpr.Binary(BinaryOp.And, left, right) ->
-            splitConjuncts left @ splitConjuncts right
-        | other -> [ other ]
+    let splitConjuncts (expr: ScalarExpr) : ScalarExpr list = FilterShapes.conjuncts expr
 
     /// Recombines a list of conjuncts into a single conjunction expression.
     let combineConjuncts (conjuncts: ScalarExpr list) : ScalarExpr option =
@@ -31,6 +27,29 @@ module internal PredicatePushdown =
             || ScalarExprOps.dependsOnOtherRows expr
         )
 
+    /// A predicate over the `allowed` columns that holds wherever `pred` does, as strong as its AND / OR shape gives:
+    /// `(k = 1 AND sum > 0) OR k = 2` implies `k = 1 OR k = 2`. None when a branch of an OR has no part over them.
+    let rec private impliedOn (allowed: Set<string>) (pred: ScalarExpr) : ScalarExpr option =
+        match pred with
+        | ScalarExpr.Binary(BinaryOp.Or, left, right) ->
+            let rec disjuncts (e: ScalarExpr) =
+                match e with
+                | ScalarExpr.Binary(BinaryOp.Or, l, r) -> disjuncts l @ disjuncts r
+                | other -> [ other ]
+            match impliedOn allowed left, impliedOn allowed right with
+            | Some l, Some r ->
+                disjuncts l @ disjuncts r |> List.distinct |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b)) |> Some
+            | _ -> None
+        | ScalarExpr.Binary(BinaryOp.And, left, right) ->
+            match impliedOn allowed left, impliedOn allowed right with
+            | Some l, Some r -> Some(ScalarExpr.Binary(BinaryOp.And, l, r))
+            | Some one, None
+            | None, Some one -> Some one
+            | None, None -> None
+        | _ ->
+            let columns = ScalarExprOps.collectColumns pred
+            if not columns.IsEmpty && Set.isSubset columns allowed && isRowLocal pred then Some pred else None
+
     /// Attempts to push a single conjunct predicate down into a target plan.
     let rec pushdownConjunct (pred: ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
         match pred with
@@ -40,13 +59,18 @@ module internal PredicatePushdown =
         // Trivial false: no rows, but the plan's columns, which the stages above read.
         | ScalarExpr.Literal(LiteralValue.Bool false) -> LogicalPlan.Limit(plan, 0L, 0u)
 
-        // A predicate reading other rows would see fewer of them beneath this point.
-        | _ when not (isRowLocal pred) -> LogicalPlan.Filter(plan, pred)
+        // A predicate reading other rows would see fewer of them beneath this point; one that may fail the query would
+        // see rows the filters and joins beneath remove (the engine merges a filter into those below it). One that reads
+        // such a projected value or grouping key stops right beneath the projection or grouping, on the same rows.
+        | _ when not (isRowLocal pred) || ScalarExprOps.raises pred -> LogicalPlan.Filter(plan, pred)
 
         | _ ->
             let refCols = ScalarExprOps.collectColumns pred
 
             match plan with
+            // 0. A filter that already holds this conjunct (one pushed down by an earlier run of the pass).
+            | LogicalPlan.Filter(_, existing) when splitConjuncts existing |> List.contains pred -> plan
+
             // 1. Pushdown through Union: σ_p(R ∪ S) ≡ σ_p(R) ∪ σ_p(S)
             | LogicalPlan.Union(left, right, isAll) ->
                 let leftPushed = pushdownConjunct pred left
@@ -87,7 +111,7 @@ module internal PredicatePushdown =
                         LogicalPlan.Filter(plan, pred)
 
             // 4. Pushdown through Join
-            | LogicalPlan.Join(left, right, lOn, rOn, how, suffix, coalesce, nullEq) ->
+            | LogicalPlan.Join(left, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered) ->
                 let leftSchema = SchemaInference.inferPlanSchema left
                 let leftCols = leftSchema.ColumnNames |> Set.ofList
                 let rightSchema = SchemaInference.inferPlanSchema right
@@ -98,10 +122,10 @@ module internal PredicatePushdown =
                 | JoinKind.Cross ->
                     if not refCols.IsEmpty && Set.isSubset refCols leftCols then
                         let pushedLeft = pushdownConjunct pred left
-                        LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq)
+                        LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     elif not refCols.IsEmpty && Set.isSubset refCols rightCols && (Set.intersect refCols leftCols).IsEmpty then
                         let pushedRight = pushdownConjunct pred right
-                        LogicalPlan.Join(left, pushedRight, lOn, rOn, how, suffix, coalesce, nullEq)
+                        LogicalPlan.Join(left, pushedRight, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     else
                         LogicalPlan.Filter(plan, pred)
 
@@ -111,7 +135,7 @@ module internal PredicatePushdown =
                 | JoinKind.Anti ->
                     if not refCols.IsEmpty && Set.isSubset refCols leftCols then
                         let pushedLeft = pushdownConjunct pred left
-                        LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq)
+                        LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     else
                         LogicalPlan.Filter(plan, pred)
 
@@ -155,11 +179,16 @@ module internal PredicatePushdown =
                         | _ -> None)
                     |> Map.ofList
 
+                let onInput (keyPred: ScalarExpr) = ScalarExprOps.substitute (fun column -> keyExprs.TryFind column) keyPred
                 if not refCols.IsEmpty && refCols |> Set.forall keyExprs.ContainsKey then
-                    let onInput = ScalarExprOps.substitute (fun column -> keyExprs.TryFind column) pred
-                    LogicalPlan.GroupBy(pushdownConjunct onInput input, keys, aggs, having, maintainOrder)
+                    LogicalPlan.GroupBy(pushdownConjunct (onInput pred) input, keys, aggs, having, maintainOrder)
                 else
-                    LogicalPlan.Filter(plan, pred)
+                    // A disjunction whose every branch tests keys (beside aggregates) still drops whole groups by
+                    // what it implies about the keys; the predicate itself stays above.
+                    match impliedOn (keyExprs |> Map.keys |> Set.ofSeq) pred with
+                    | Some keyPred ->
+                        LogicalPlan.Filter(LogicalPlan.GroupBy(pushdownConjunct (onInput keyPred) input, keys, aggs, having, maintainOrder), pred)
+                    | None -> LogicalPlan.Filter(plan, pred)
 
             // Base case: cannot push down further
             | _ ->
@@ -170,8 +199,13 @@ module internal PredicatePushdown =
         match plan with
         | LogicalPlan.Filter(input, pred) ->
             let optimizedInput = apply input
-            let conjuncts = splitConjuncts pred
-            conjuncts
+            // A test every branch of a disjunction makes goes down on its own (a common subplan's filter is the
+            // disjunction of its consumers' filters, which often share all but one test: TPC-DS Q88).
+            let conjuncts = splitConjuncts pred |> FilterShapes.factorDisjunctions
+            // A conjunct reading other rows is evaluated on the filter's whole input, so it goes first: it stays here,
+            // and the row-local conjuncts stop above it (case 5) rather than move beneath and change its input.
+            let otherRows, rowLocal = conjuncts |> List.partition (isRowLocal >> not)
+            otherRows @ rowLocal
             |> List.fold (fun currentPlan conjunct -> pushdownConjunct conjunct currentPlan) optimizedInput
 
         | other ->

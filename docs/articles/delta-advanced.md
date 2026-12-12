@@ -1,6 +1,6 @@
 # Delta Lake: Advanced Table Features
 
-The table features beyond reading, writing and maintaining a table (see [Delta Lake & Modern Lakehouse Storage](/articles/delta)): identity columns and row tracking, liquid clustering, column changes, dropping table features, and variant columns. Each follows delta-spark 4.4 (Spark 4.2), and tables Spark or Databricks created with these features are read and written as Spark reads and writes them (variant tables are read only). What is not supported yet is listed in [Compatibility & Known Limitations](/articles/delta-limitations).
+The table features beyond reading, writing and maintaining a table (see [Delta Lake & Modern Lakehouse Storage](/articles/delta)): identity columns and row tracking, liquid clustering, column changes, check constraints, generated columns and column defaults, table details, replacing, cloning and converting tables, dropping table features, variant columns, catalog-managed tables and Iceberg compatibility (UniForm). Each follows delta-spark 4.4 (Spark 4.2), and tables Spark or Databricks created with these features are read and written as Spark reads and writes them (variant tables are read only). What is not supported yet is listed in [Compatibility & Known Limitations](/articles/delta-limitations).
 
 ---
 
@@ -50,7 +50,7 @@ let withIds = DataFrame.ReadDelta("./lake/orders", rowIdColumn = "row_id", rowCo
 
 ## 2. Liquid Clustering
 
-Liquid clustering (Spark's `CLUSTER BY`) lays out a table's data by up to four clustering columns, so that filters on any of them skip files, without partitioning the table. `Delta.CreateTable` (or a write that creates the table) takes the columns; `Delta.Optimize` then clusters the data: rows are cut into ranges of a Hilbert curve over the columns, each range written to its own files. Appends, updates, deletes and merges write unclustered files, as Spark's do; the next optimize clusters them, merging them with the small clustered cubes. `Delta.ClusterBy` changes the columns (none to stop clustering); data already clustered keeps its layout until an optimize with `full`. Tables Spark or Databricks clustered are read, written and optimized the same way, and Spark recognizes the files clustered here.
+Liquid clustering (Spark's `CLUSTER BY`) lays out a table's data by up to four clustering columns, so that filters on any of them skip files, without partitioning the table. `Delta.CreateTable` (or a write that creates the table) takes the columns; `Delta.Optimize` then clusters the data: rows are cut into ranges of a Hilbert curve over the columns, about one per target file size, each range written to one file. Appends, updates, deletes and merges write unclustered files, as Spark's do; the next optimize clusters them, merging them with the small clustered cubes. `Delta.ClusterBy` changes the columns (none to stop clustering); data already clustered keeps its layout until an optimize with `full`. Tables Spark or Databricks clustered are read, written and optimized the same way, and Spark recognizes the files clustered here.
 
 Clustering columns must be of a type with statistics (numbers, strings, dates, timestamps, decimals) and among the columns that get them (`delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`); a clustered table cannot be partitioned, and Z-ordering does not apply to it.
 
@@ -87,13 +87,14 @@ Delta.Optimize("./lake/events", full = true) |> ignore
 
 ## 3. Column Changes
 
-Columns are renamed, dropped, widened, commented and moved as Spark's `ALTER TABLE` does it: one commit that changes the schema, without rewriting data. Nested fields are named with dots, `element` for an array's element and `key` / `value` for a map's (`items.element.price`); a part holding a dot goes in backticks.
+Columns are added, renamed, dropped, widened, commented and moved as Spark's `ALTER TABLE` does it: one commit that changes the schema, without rewriting data. Nested fields are named with dots, `element` for an array's element and `key` / `value` for a map's (`items.element.price`); a part holding a dot goes in backticks.
 
+* `Delta.AddColumns` (`ADD COLUMNS`) adds nullable columns, or fields to a struct (`address.zip`, `items.element.price`), last or where `DeltaNewColumn` places them (`First`, `After`), with a comment if given; the rows already written read null for them. Under column mapping they get ids and physical names; a timestamp without time zone brings the `timestampNtz` feature (Spark asks for it first).
 * `Delta.RenameColumn` and `Delta.DropColumns` need column mapping (`delta.columnMapping.mode` = `name`, which `Delta.SetTableProperties` turns on for an existing table without rewriting it): data files keep their physical column names, so a renamed column reads its old data, and a dropped one is no longer read (a column added later under the same name is a new, empty column). Partition columns and `delta.dataSkippingStatsColumns` follow a rename. Partition columns, clustering columns (and structs holding one) and the last column of the table or of a struct cannot be dropped.
 * `Delta.DropColumnNotNull` (`ALTER COLUMN … DROP NOT NULL`) lets a column, a nested field, or an array's elements or a map's values (`items.element`, `tags.value`) hold nulls. There is no way back, in Spark either: Delta cannot make a nullable column NOT NULL again. Identity columns and map keys cannot be changed.
 * `Delta.SetColumnComment` (`ALTER COLUMN … COMMENT`) keeps the comment in the column's metadata, where Spark, Databricks and Unity Catalog show it. Array elements and map keys and values take no comment.
 * `Delta.MoveColumn` (`ALTER COLUMN … FIRST` / `AFTER`) moves a column, or a field within its struct, first or after another field of the same struct, named by its name only (`MoveColumn("address.zip", after: "city")`). Files hold columns by name, so only the schema's order changes; positional `INSERT INTO … VALUES` in Spark follows the new order.
-* These three always commit, also when nothing changes, as Spark does. Unity Catalog: `DropCatalogColumnNotNull`, `SetCatalogColumnComment`, `MoveCatalogColumn` (the catalog's columns follow).
+* These three always commit, also when nothing changes, as Spark does. Unity Catalog: `AddCatalogColumns`, `DropCatalogColumnNotNull`, `SetCatalogColumnComment`, `MoveCatalogColumn` (the catalog's columns follow).
 * `Delta.Purge` (Spark's `REORG TABLE … APPLY (PURGE)`; Unity Catalog: `PurgeCatalogTable`) removes what a drop or a delete only hides from the current files: the files that still hold a dropped column (at any depth) and the files with deletion vectors are rewritten without it, packed per partition, in one commit that changes no data; on a clustered table they become new clustered cubes, as Spark writes them. `partitionFilters` limits it to some partitions (Spark's `REORG TABLE … WHERE`, partition columns only; a null value matches a null partition). It returns the number of files rewritten, and commits nothing when no file needs it. The old files stay for time travel until `Delta.Vacuum` removes them, so purge and then vacuum to remove the data from storage. Catalog-managed tables refuse it, as Spark does.
 * `Delta.ChangeColumnType` needs type widening (`delta.enableTypeWidening` = `true`). Allowed: integers to wider integers, a wide enough decimal, or (from Int8, Int16, Int32) Float64; Float32 to Float64; decimals to wider decimals; Date to Datetime without a time zone (needs the `timestampNtz` feature). Older files are read in their own types and cast.
 
@@ -102,6 +103,7 @@ Columns are renamed, dropped, widened, commented and moved as Spark's `ALTER TAB
 ```csharp [C# (Fluent)]
 Delta.SetTableProperties("./lake/orders", new() { ["delta.columnMapping.mode"] = "name", ["delta.enableTypeWidening"] = "true" });
 
+Delta.AddColumns("./lake/orders", [new DeltaNewColumn("discount", DataType.Float64, Comment: "percent", After: "price")]);
 Delta.RenameColumn("./lake/orders", "customer", "client");
 Delta.RenameColumn("./lake/orders", "address.zip", "postcode");      // a nested field
 Delta.DropColumns("./lake/orders", ["comment", "address.line2"]);
@@ -117,6 +119,7 @@ Delta.Vacuum("./lake/orders", retentionHours: 168);                   // and, on
 ```fsharp [F# (Pipeline)]
 Delta.SetTableProperties("./lake/orders", [ "delta.columnMapping.mode", "name"; "delta.enableTypeWidening", "true" ])
 
+Delta.AddColumns("./lake/orders", [ DeltaNewColumn("discount", DataType.Float64, comment = "percent", after = "price") ])
 Delta.RenameColumn("./lake/orders", "customer", "client")
 Delta.RenameColumn("./lake/orders", "address.zip", "postcode")
 Delta.DropColumns("./lake/orders", [ "comment"; "address.line2" ])
@@ -131,7 +134,101 @@ Delta.Vacuum("./lake/orders", retentionHours = 168) |> ignore
 
 :::
 
-## 4. Dropping Table Features
+## 4. Check Constraints, Generated Columns and Column Defaults
+
+Tables hold Spark SQL expressions that every write applies, as Spark applies them: check constraints and column invariants every added row must make true, generated columns computed from the row's other columns, and column defaults for the columns the rows lack. Polars.NET evaluates them with Spark 4's semantics (see [Compatibility & Known Limitations](/articles/delta-limitations) for the functions covered), on appends, merges, updates and optimize, and declares them as Spark does:
+
+* `Delta.AddConstraint` (`ALTER TABLE … ADD CONSTRAINT … CHECK`) checks the table's rows first: when some make the expression false or null, it names how many and adds nothing. The name is kept lower-cased, as Spark keeps it, and the expression as written. `Delta.DropConstraint` drops one (`ifExists` skips a missing one); the `checkConstraints` feature stays until `Delta.DropFeature` drops it. A `delta.constraints.*` table property is refused: constraints are added only this way, so they are always checked.
+* A write with a row that makes a check constraint or a column invariant false or null fails with `DeltaConstraintViolationException` (the constraint, its expression and the row's values, in Spark's message); one with nulls in NOT NULL columns, nested fields included, with `DeltaNotNullViolationException` (the columns). Nothing is committed. Both are a `DeltaInvariantViolationException`, as Spark throws one class for both: catch it to handle every row the table refuses.
+* `CreateTable` declares generated columns (`DeltaGeneratedColumn`, Spark's `GENERATED ALWAYS AS`) and column defaults (`DeltaColumnDefault`, Spark's `DEFAULT`). A generation expression must be deterministic, of the column's type, and read neither the column itself nor another generated column (an identity column is fine); a generated column may be a partition column. A default must be a constant (`current_timestamp()` counts: one instant per write) of a type Spark stores in the column, whose value fits it. Writes compute a generated column the rows lack and check one they bring; an update computes it again from the new values.
+* `Delta.SetColumnDefault` / `Delta.DropColumnDefault` (`ALTER COLUMN … SET` / `DROP DEFAULT`) change a column's default; rows already written keep their values. Generated and identity columns take no default.
+* The features the declarations need (`checkConstraints`, `generatedColumns`, `allowColumnDefaults`) come into the protocol by themselves.
+* `Delta.SessionTimeZone` is the zone the expressions read instants in, as Spark's session time zone (`CAST(ts AS DATE)`, `hour(ts)`, `current_date()`): UTC by default. It is also the zone timestamp partition values and statistics written without a zone are read in: delta-spark before 3.3 and Spark's `CONVERT TO DELTA` write them in the writer's session time zone, which the log does not record. Set it, once for the process, to the zone of the Spark sessions writing the same tables, so both compute and read the same values.
+* Unity Catalog: `AddCatalogConstraint`, `DropCatalogConstraint`, `SetCatalogColumnDefault`, `DropCatalogColumnDefault`, and the same parameters on `CreateCatalogTable`.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+Delta.CreateTable(
+    "./lake/events",
+    PolarsSchema.From<Event>(),
+    partitionBy: ["Day"],
+    generatedColumns: [new DeltaGeneratedColumn("Day", "CAST(At AS DATE)")],
+    columnDefaults: [new DeltaColumnDefault("Source", "'web'")]);
+
+Delta.AddConstraint("./lake/events", "positive_amount", "Amount > 0");
+
+// Day is computed, Source defaults to 'web'; a row with Amount <= 0 fails the write.
+using var rows = DataFrame.From<NewEvent>([new(1, DateTimeOffset.UtcNow, 9.5m)]);
+rows.WriteDelta("./lake/events", mode: DeltaSaveMode.Append);
+
+Delta.SetColumnDefault("./lake/events", "Source", "'app'");
+Delta.DropConstraint("./lake/events", "positive_amount");
+
+record Event(long Id, DateTimeOffset At, decimal Amount, string Source, DateOnly Day);
+record NewEvent(long Id, DateTimeOffset At, decimal Amount);
+```
+
+```fsharp [F# (Pipeline)]
+Delta.CreateTable(
+    "./lake/events",
+    PolarsSchema([ "id", DataType.Int64; "at", DataType.Datetime(TimeUnit.Microseconds, "UTC"); "amount", DataType.Float64
+                   "source", DataType.String; "day", DataType.Date ]),
+    partitionBy = [ "day" ],
+    generatedColumns = [ DeltaGeneratedColumn("day", "CAST(at AS DATE)") ],
+    columnDefaults = [ DeltaColumnDefault("source", "'web'") ])
+
+Delta.AddConstraint("./lake/events", "positive_amount", "amount > 0")
+Delta.SetColumnDefault("./lake/events", "source", "'app'")
+Delta.DropConstraint("./lake/events", "positive_amount")
+```
+
+:::
+
+---
+
+## 5. Table Details, Replacing, Cloning and Converting
+
+* `Delta.Detail` tells what Spark's `DESCRIBE DETAIL` tells: id, location, creation and last commit times, version, partition and clustering columns, number and size of the files, properties, protocol versions and table features. It reads the log only. Unity Catalog: `CatalogTableDetail`.
+* `Delta.UnsetTableProperties` (`UNSET TBLPROPERTIES`) removes properties; a property that turned a feature on stops using it, the feature staying in the protocol until `Delta.DropFeature`. A property the table does not have is refused unless `ifExists`. Properties another operation owns are refused, naming it: `delta.columnMapping.mode` (`DropFeature("columnMapping")`), `delta.constraints.*` (`DropConstraint`), `delta.feature.*` and the protocol versions (`DropFeature`), and those the table keeps itself. Unity Catalog: `UnsetCatalogTableProperties`.
+* `Delta.ReplaceTable` (`REPLACE TABLE`; with `orCreate`, `CREATE OR REPLACE TABLE`) gives the table a new definition, as `CreateTable` takes one, in one commit that removes every row. The history stays (time travel reads the old definition until `Vacuum` removes its files) and the protocol is never lowered. Of the old properties the table keeps what Spark keeps: deletion vectors and row tracking turned on, the row ids going on after the old ones. Under column mapping (given again) the column ids go on after the old ones, and a column whose name (in any case) and type stay keeps its id, as Spark numbers them. A table with rows replaced with both column mapping and the change data feed on cannot lose a column (dropped, renamed or retyped), as in Spark. Unity Catalog: `ReplaceCatalogTable` (section 8).
+* `Delta.Clone` (`SHALLOW CLONE`) makes a new table whose version 0 refers to the source's files (data and deletion vectors) by their absolute paths, copying none, at the source's latest version or one given by `version` or `timestamp`; `properties` are set over the source's. The clone is written and maintained on its own: its writes, deletes and `Vacuum` never touch the source's files. The target must be an empty location, local for a local source, else in a bucket of the source's provider (the same bucket or another). A `Vacuum` of the source that deletes files the clone still refers to breaks the clone, as in Spark.
+* `Delta.ConvertToDelta` (`CONVERT TO DELTA`) turns a directory of Parquet files into a Delta table in place: version 0 lists the files, none rewritten, with the schema of their footers (the union of their columns; a column whose type differs between files is refused) and their footers' statistics (`collectStatistics: false` for none). Files in Hive directories (`key=value`) need `partitionBy`, the partition columns and their types. Every file outside names starting with `_` or `.` is read as Parquet. A directory that holds a Delta table already is left as it is.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+DeltaTableDetail detail = Delta.Detail("./lake/orders");
+Console.WriteLine($"{detail.NumFiles} files, {detail.SizeInBytes} bytes, features: {string.Join(", ", detail.TableFeatures)}");
+
+Delta.UnsetTableProperties("./lake/orders", ["delta.logRetentionDuration"]);
+
+Delta.Clone("./lake/orders", "./lake/orders_test", version: detail.Version);   // a test copy, no file copied
+
+Delta.ReplaceTable("./lake/staging", PolarsSchema.From<Staged>(), orCreate: true);
+
+// Hive-partitioned Parquet files written by another tool become a Delta table.
+Delta.ConvertToDelta("./lake/events_parquet", partitionBy: PolarsSchema.From<EventPartition>());
+
+record Staged(long Id, string Payload);
+record EventPartition(DateOnly Day);
+```
+
+```fsharp [F# (Pipeline)]
+let detail = Delta.Detail("./lake/orders")
+printfn "%d files, %d bytes" detail.NumFiles detail.SizeInBytes
+
+Delta.UnsetTableProperties("./lake/orders", [ "delta.logRetentionDuration" ])
+Delta.Clone("./lake/orders", "./lake/orders_test", version = detail.Version)
+Delta.ReplaceTable("./lake/staging", PolarsSchema([ "id", DataType.Int64; "payload", DataType.String ]), orCreate = true)
+Delta.ConvertToDelta("./lake/events_parquet", partitionBy = PolarsSchema([ "day", DataType.Date ]))
+```
+
+:::
+
+---
+
+## 6. Dropping Table Features
 
 `Delta.DropFeature` removes a table feature, as Spark's `ALTER TABLE … DROP FEATURE` does, so readers and writers that lack the feature can use the table again. The feature's traces go first, each step its own commit and each skipped when already done, so a drop that was interrupted is finished by running it again:
 
@@ -194,11 +291,11 @@ Delta.DropFeature("./lake/orders", DeltaTableFeatures.DeletionVectors, truncateH
 
 :::
 
-## 5. Variant Columns
+## 7. Variant Columns
 
-Tables with `VARIANT` columns (Spark 4 and Databricks semi-structured data, the `variantType` feature) are read, at any depth: top-level columns, struct fields, array elements and map values. A variant is read as it is stored, a struct of its `value` and `metadata` binaries (the Parquet Variant encoding), or, with `variantAsJson: true`, as JSON text, exactly as Spark's `to_json` renders it (timestamps in UTC). Such tables are read only.
+Tables with `VARIANT` columns (Spark 4 and Databricks semi-structured data, the `variantType` feature) are read, at any depth: top-level columns, struct fields, array elements and map values. A variant is read as it is stored, a struct of its `value` and `metadata` binaries (the Parquet Variant encoding), or, with `variantAsJson: true`, as JSON text, exactly as Spark's `to_json` renders it (timestamps in UTC; times and nanosecond timestamps, which Spark does not write, in the same style). Such tables are read only.
 
-The Polars engine cannot open these files yet, so Polars.NET reads them through a patch of its own: every file a scan selects is read whole into memory when the scan is created. See [Compatibility & Known Limitations](/articles/delta-limitations) for what that costs.
+The Polars engine cannot open these files yet, so Polars.NET's own Parquet reader reads them, only the columns and rows a query uses (see [Compatibility & Known Limitations](/articles/delta-limitations)).
 
 ::: code-group
 
@@ -218,7 +315,7 @@ let json = DataFrame.ReadDelta("./lake/events", variantAsJson = true) // payload
 
 :::
 
-## 6. Catalog-Managed Tables
+## 8. Catalog-Managed Tables
 
 A catalog-managed table (the `catalogManaged` feature, which Unity Catalog's managed Delta tables use) is committed to through its catalog rather than by writing log files: a writer stages a commit, the catalog ratifies it as the next version, and the commit is then published to `_delta_log`. The catalog is the authority on the table's latest version, which may include commits not published yet.
 
@@ -259,3 +356,83 @@ uc.DeleteCatalogRecords("main", "sales", "events", pl.col "id" .== pl.lit 3L)
 `CreateCatalogTable` (managed, the default) creates such a table as Delta Spark does with Unity Catalog: the catalog stages the table and says what its version 0 needs, version 0 is written at the location the catalog gives, and the catalog registers the table. The table gets the protocol and properties the catalog requires (Unity Catalog: deletion vectors, V2 checkpoints, in-commit timestamps, …) and, unless `properties` sets them otherwise, the ones it suggests (column mapping, row tracking, random file prefixes); a property contradicting a required one is refused before anything is written. Partition columns, clustering columns and identity columns are declared here, as with `Delta.CreateTable`.
 
 Writing to a table that does not exist (`SinkCatalogTable`, `WriteCatalogTable`, in any mode) creates it the same way, with the rows in version 0, as Spark's `saveAsTable` and `CREATE TABLE AS SELECT` do: its partitioning and clustering come from the write's `partitionBy` and `clusterBy`.
+
+`ReplaceCatalogTable` gives a managed table a new definition, as Spark's `REPLACE TABLE` does through Unity Catalog (with `orCreate`, `CREATE OR REPLACE TABLE`, which creates a missing table as `CreateCatalogTable` does): one commit, ratified by the catalog, that removes every row. Unlike a table replaced by its path, the table keeps its id and every `delta.*` property (column mapping, the change data feed, retention settings, check constraints, …), the given properties over them; other properties are dropped. Column ids go on after the old ones, a column whose name and type stay keeping its own. The catalog gets the new columns and properties, and time travel still reads the old definition. As in Spark, only a managed, catalog-managed table can be replaced (an external one is refused), and a table with rows, column mapping and the change data feed on cannot lose a column. A kept check constraint the new schema cannot hold is refused: drop it first with `DropCatalogConstraint`.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using var uc = new UnityCatalog("https://my-workspace.cloud.databricks.com", token);
+using var schema = PolarsSchema.From<Event>();
+uc.ReplaceCatalogTable("main", "sales", "events", schema, partitionBy: ["kind"], orCreate: true);
+
+record Event(long id, string kind, double amount);
+```
+
+```fsharp [F# (Pipeline)]
+use uc = new UnityCatalog("https://my-workspace.cloud.databricks.com", token)
+use schema = new PolarsSchema([ "id", DataType.Int64; "kind", DataType.String; "amount", DataType.Float64 ])
+uc.ReplaceCatalogTable("main", "sales", "events", schema, partitionBy = [ "kind" ], orCreate = true)
+```
+
+:::
+
+Whatever the operation, a commit that would set a property the catalog requires of a managed table to another value, or remove it, is refused before the catalog sees it (Unity Catalog 0.7 requires `delta.enableDeletionVectors`, `delta.enableInCommitTimestamps`, `delta.checkpointPolicy` = `v2`, `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`, and `io.unitycatalog.tableId` never changes).
+
+## 9. Iceberg Compatibility (UniForm)
+
+UniForm lets Iceberg readers read a Delta table: its data files are written so that Iceberg can take them as they are, and Iceberg metadata pointing at them is generated beside the Delta log. Polars.NET writes the files as Delta Spark 4.4 writes them for `delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3` (set one, with `CreateTable`, a write that creates the table, or `SetTableProperties`):
+
+* Every Parquet field has a field id, list elements and map keys and values included (their ids are kept in the schema, as `delta.columnMapping.nested.ids`).
+* The partition columns are also written into the files, after the other columns.
+* Every file has its row count in its statistics and is tagged with the compat version (`ICEBERG_COMPAT_VERSION`).
+* Version 3 needs row tracking, and the files it rewrites carry their row ids and row commit versions under Iceberg's field ids.
+
+A new table gets what the version needs: column mapping by name (`delta.columnMapping.mode`) and, for version 3, row tracking. An existing table needs column mapping first; turning version 3 on turns row tracking on too, unless row tracking was already on (Delta refuses that). Each commit is checked as Delta checks it:
+
+* Only one version is on at a time, and version 3 cannot be turned off.
+* Version 2 keeps deletion vectors off.
+* Column types must be ones Iceberg has. Decimal partition columns are refused.
+* The partition columns cannot change, and a column type can only change to a type Iceberg can also change it to (`int` to `long`, `float` to `double`, a wider decimal).
+* With version 3, column defaults must be literals.
+
+Turning the compat version off takes `iceberg` out of `delta.universalFormat.enabledFormats`.
+
+`Delta.UpgradeUniform` turns an existing table into a UniForm table, as Spark's `REORG TABLE … APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2))` does. In one commit it turns version 2 on (and an older version off), turns column mapping on by name if the table has none, turns deletion vectors off and raises the protocol. It then rewrites the files that are not tagged with version 2, leaving the deleted rows out, and finally sets `delta.universalFormat.enabledFormats` to `iceberg`. It returns the number of files rewritten. Run again, it commits nothing. Like Spark, it only upgrades to version 2.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using var schema = PolarsSchema.From<Order>();
+Delta.CreateTable("./lake/orders", schema, partitionBy: ["region"], properties: new()
+{
+    ["delta.enableIcebergCompatV2"] = "true",
+    ["delta.universalFormat.enabledFormats"] = "iceberg",
+});
+
+using var orders = DataFrame.From<Order>([new(1, "east", 9.5), new(2, "west", 3.0)]);
+orders.WriteDelta("./lake/orders", mode: DeltaSaveMode.Append);
+
+// An existing table: version 2 on, deleted rows purged, its files rewritten for Iceberg.
+long rewritten = Delta.UpgradeUniform("./lake/events");
+
+record Order(long id, string region, double amount);
+```
+
+```fsharp [F# (Pipeline)]
+use schema = new PolarsSchema([ "id", DataType.Int64; "region", DataType.String; "amount", DataType.Float64 ])
+Delta.CreateTable("./lake/orders", schema, partitionBy = [ "region" ],
+                  properties = [ ("delta.enableIcebergCompatV2", "true"); ("delta.universalFormat.enabledFormats", "iceberg") ])
+
+// An existing table: version 2 on, deleted rows purged, its files rewritten for Iceberg.
+let rewritten = Delta.UpgradeUniform("./lake/events")
+```
+
+:::
+
+The Iceberg metadata itself depends on where the table lives, as with Delta Spark 4.4, which writes it only for tables in a catalog:
+
+* **A managed table in Unity Catalog** (catalog-managed) gets its Iceberg metadata here, as Delta Spark writes it. Create it with version 3 (`CreateCatalogTable` with `delta.enableIcebergCompatV3` and `delta.universalFormat.enabledFormats` = `iceberg`; Unity Catalog's managed tables keep deletion vectors, which version 2 forbids), without rows, then write to it (Delta Spark's `CREATE TABLE … AS SELECT` cannot create such a table either). Every commit, whoever makes it (this library or Spark), is converted before the catalog takes it: a new `metadata/NNNNN-<uuid>.metadata.json` next to the table's data, holding one Iceberg snapshot per Delta commit that changes files (its sequence number the Delta version, deletion vectors as Iceberg deletion vectors in Delta's own files, each file's row ids those of Delta's row tracking), on top of the metadata the catalog recorded before; commits Spark made without converting are replayed. The catalog records the new metadata file with the commit and serves the table to Iceberg readers through its Iceberg REST API (`<catalog url>/api/2.1/unity-catalog/iceberg`, with the catalog's name as the warehouse). Polars.NET's `ScanIceberg` and Iceberg's Java reader (Spark) read these tables; pyiceberg 0.12 does not read their deletion vectors (it expects them in a Puffin file).
+* **A table at a path** keeps `delta.universalFormat.enabledFormats` as a property and gets Iceberg-ready files, but no Iceberg metadata. Once the table is registered in a catalog whose Spark has Delta's Iceberg converter (`delta-iceberg`), the converter takes these files at the table's next commit.
+
+Tables with `delta.enableIcebergCompatV1` on are refused: upgrade them first, with Spark or `Delta.UpgradeUniform`.

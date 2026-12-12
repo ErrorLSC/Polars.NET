@@ -75,7 +75,8 @@ const articlesSidebar = [
     items: [
       { text: 'Delta Lake & ACID Storage', link: '/articles/delta' },
       { text: 'Delta Lake: Advanced Features', link: '/articles/delta-advanced' },
-      { text: 'Delta Lake: Limitations', link: '/articles/delta-limitations' }
+      { text: 'Delta Lake: Limitations', link: '/articles/delta-limitations' },
+      { text: 'Apache Iceberg Tables', link: '/articles/iceberg' }
     ]
   },
   {

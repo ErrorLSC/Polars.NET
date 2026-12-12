@@ -1,7 +1,9 @@
+#nullable enable annotations
 using Polars.CSharp.Linq;
-using Polars.NET.Linq;
+using Polars.NET.Core.Linq;
 using Kaminari.Samidare;
 using Polars.NET.Core.Exceptions;
+using System.Text.RegularExpressions;
 
 namespace Polars.CSharp.Tests.Linq;
 
@@ -9,7 +11,7 @@ namespace Polars.CSharp.Tests.Linq;
 /// Regression tests for LINQ semantics the TPC-DS audit found broken: results are compared with LINQ to Objects
 /// (or with hand-computed values for Polars-only operators such as Rank and Std).
 /// </summary>
-public class LinqSemanticsRegressionTests
+public partial class LinqSemanticsRegressionTests
 {
     public class Kv
     {
@@ -137,6 +139,23 @@ public class LinqSemanticsRegressionTests
 
         Assert.Equal(expected.OrderBy(t => t.K).ThenBy(t => t.bk).ThenBy(t => t.z),
                      query.ToList().OrderBy(t => t.K).ThenBy(t => t.bk).ThenBy(t => t.z));
+    }
+
+    [Fact]
+    public void Cross_Join_Of_Several_Counts_Keeps_Each_Count()
+    {
+        // Each count is a column of the same name: the third join used to give its column the name the second had.
+        using var l = DataFrame.From(Left);
+        var rows = l.AsQueryable<Kv>();
+        IQueryable<long> CountAbove(long v) => rows.Where(x => x.V > v).GroupBy(_ => 1).Select(g => g.LongCount());
+        var (above0, above10, above20, above30) = (CountAbove(0), CountAbove(10), CountAbove(20), CountAbove(30));
+        var query = from a in above0
+                    from b in above10
+                    from c in above20
+                    from d in above30
+                    select new { a, b, c, d };
+
+        Assert.Equal([new { a = 3L, b = 2L, c = 1L, d = 0L }], query.ToList());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -325,10 +344,14 @@ public class LinqSemanticsRegressionTests
     private static string LogicalPlanOf<T>(IQueryable<T> query) =>
         (string)query.GetType().GetMethod("ExplainLogicalPlan")!.Invoke(query, null)!;
 
+    // The column the Decorrelation pass attaches a planned scalar subquery as.
+    [GeneratedRegex(@"__sq\d+_(agg|scalar|value)")]
+    private static partial Regex PlannedScalarColumn { get; }
+
     private static void AssertScalarIsPlanned<T>(IQueryable<T> query)
     {
         Assert.False(IsFullFallback(query));
-        Assert.Contains("__subquery_agg_u", LogicalPlanOf(query));
+        Assert.Matches(PlannedScalarColumn, LogicalPlanOf(query));
     }
 
     [Fact]
@@ -678,7 +701,7 @@ public class LinqSemanticsRegressionTests
         var outOfRange = q.Where(x => x.V > others.Select(y => y.V).ElementAt(5)).Select(x => x.K);
 
         // Compiling (Explain) does not run the subquery.
-        Assert.Contains("__subquery_agg_u", LogicalPlanOf(none));
+        Assert.Matches(PlannedScalarColumn, LogicalPlanOf(none));
 
         AssertSameFailure(() => Facts.Where(x => x.V > Others.Single(y => y.K == 99).V).ToList(), () => none.ToList());
         AssertSameFailure(() => Facts.Where(x => x.V > Others.Single(y => y.K > 7).V).ToList(), () => many.ToList());
@@ -944,6 +967,21 @@ public class LinqSemanticsRegressionTests
     public static string NullFor(int n) => n > 0 ? null : "neg";
 
     [Fact]
+    public void Udfs_Never_See_Rows_A_Filter_Beneath_Removed()
+    {
+        // Hundredth throws for N = 0: the rows with it are filtered out before the UDF's filter or projection.
+        using var df = DataFrame.From(GuardedRows);
+        var q = df.AsQueryable<Guarded>();
+
+        Assert.Equal(
+            GuardedRows.Where(x => x.N != 0).Where(x => Hundredth(x.N) > 10).Select(x => x.Id),
+            q.Where(x => x.N != 0).Where(x => Hundredth(x.N) > 10).Select(x => x.Id).ToList());
+        Assert.Equal(
+            GuardedRows.Where(x => x.N != 0).Select(x => new { x.Id, H = Hundredth(x.N) }).Where(x => x.H > 10).Select(x => x.Id),
+            q.Where(x => x.N != 0).Select(x => new { x.Id, H = Hundredth(x.N) }).Where(x => x.H > 10).Select(x => x.Id).ToList());
+    }
+
+    [Fact]
     public void Udfs_Run_Only_Where_Short_Circuit_Evaluation_Reaches_Them()
     {
         using var df = DataFrame.From(GuardedRows);
@@ -976,14 +1014,19 @@ public class LinqSemanticsRegressionTests
     }
 
     [Fact]
-    public void Udfs_Without_Short_Circuit_Still_Run_On_Every_Row()
+    public void Udfs_Without_Short_Circuit_Skip_The_Rows_Another_Conjunct_Removes()
     {
         using var df = DataFrame.From(GuardedRows);
         var q = df.AsQueryable<Guarded>();
 
-        // `&` evaluates both sides in C# too: the function throws on N = 0 either way.
+        // `&` evaluates both sides in C#, so LINQ to Objects throws on N = 0. The IR has one AND, and the conjuncts of a
+        // filter that cannot fail filter first (SEMANTICS.md, Rows a raising expression sees): the function never
+        // sees N = 0, as with `&&`.
         Assert.ThrowsAny<Exception>(() => GuardedRows.Where(x => x.N != 0 & Hundredth(x.N) > 10).ToList());
-        Assert.ThrowsAny<Exception>(() => q.Where(x => x.N != 0 & Hundredth(x.N) > 10).ToList());
+        Assert.Equal(
+            GuardedRows.Where(x => x.N != 0 && Hundredth(x.N) > 10).Select(x => x.Id),
+            q.Where(x => x.N != 0 & Hundredth(x.N) > 10).Select(x => x.Id).ToList());
+        // A projection runs it on every row.
         Assert.Equal(GuardedRows.Select(x => Third(x.S + "___")), q.Select(x => Third(x.S + "___")).ToList());
     }
 
@@ -1214,6 +1257,18 @@ public class LinqSemanticsRegressionTests
         AssertSameFailure(
             () => Overflowing.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.I) }).ToList(),
             () => q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.I) }).ToList());
+        // Per group: long, nullable int, distinct values (one exact sum each, narrowed back; a long's in the engine's
+        // 128-bit integers, not its decimals).
+        Assert.Contains("Int128", q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.L) }).Explain());
+        AssertSameFailure(
+            () => Overflowing.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.L) }).ToList(),
+            () => q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.L) }).ToList());
+        AssertSameFailure(
+            () => Overflowing.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.NI) }).ToList(),
+            () => q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.NI) }).ToList());
+        AssertSameFailure(
+            () => Overflowing.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Select(x => x.L).Distinct().Sum() }).ToList(),
+            () => q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Select(x => x.L).Distinct().Sum() }).ToList());
         AssertSameFailure(
             () => Overflowing.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Average(x => x.L) }).ToList(),
             () => q.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Average(x => x.L) }).ToList());
@@ -1234,9 +1289,247 @@ public class LinqSemanticsRegressionTests
         Assert.Equal(
             NearTheLimit.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.I), T = g.Sum(x => x.L) }).OrderBy(x => x.Key),
             [.. q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => x.I), T = g.Sum(x => x.L) }).OrderBy(x => x.Key)]);
+        // The sum per group is an int again: int arithmetic over it wraps at 32 bits, as .NET's.
+        Assert.Equal(
+            NearTheLimit.GroupBy(x => x.K).Select(g => new { g.Key, D = g.Sum(x => x.I) * 2 }).OrderBy(x => x.Key),
+            [.. q.GroupBy(x => x.K).Select(g => new { g.Key, D = g.Sum(x => x.I) * 2 }).OrderBy(x => x.Key)]);
+        // Nullable values (a group of nulls only sums to 0) and distinct values per group.
+        Assert.Equal(
+            NearTheLimit.GroupBy(x => x.K).Select(g => new { g.Key, N = g.Sum(x => x.NI), D = g.Select(x => x.L).Distinct().Sum() }).OrderBy(x => x.Key),
+            [.. q.GroupBy(x => x.K).Select(g => new { g.Key, N = g.Sum(x => x.NI), D = g.Select(x => x.L).Distinct().Sum() }).OrderBy(x => x.Key)]);
         Assert.Equal(
             NearTheLimit.Where(x => NearTheLimit.Where(y => y.K == x.K).Sum(y => y.L) > 0).Select(x => x.I),
             [.. q.Where(x => q.Where(y => y.K == x.K).Sum(y => y.L) > 0).Select(x => x.I)]);
+    }
+
+    public class Avg
+    {
+        public long K { get; set; }
+        public long L { get; set; }
+        public long? NL { get; set; }
+    }
+
+    // A double sum loses the 1 beside 2^62; the exact long sum keeps it.
+    private static readonly Avg[] Averaged =
+    [
+        new() { K = 1, L = 1L << 62, NL = null },
+        new() { K = 1, L = 1, NL = null },
+        new() { K = 1, L = -(1L << 62), NL = null },
+        new() { K = 2, L = 1L << 53, NL = 5 },
+        new() { K = 2, L = 1, NL = null },
+        new() { K = 2, L = 3, NL = -2 },
+    ];
+
+    [Fact]
+    public void Average_Of_Long_Is_The_Exact_Sum_Over_The_Count()
+    {
+        using var df = DataFrame.From(Averaged);
+        var q = df.AsQueryable<Avg>();
+        // As .NET: the exact long sum as a double over the count of values; a group of nulls only averages to null.
+        Assert.Equal(Averaged.Average(x => x.L), q.Average(x => x.L));
+        Assert.Equal(Averaged.Average(x => x.NL), q.Average(x => x.NL));
+        // No values: long throws as .NET does (no elements), long? is null.
+        AssertSameFailure(() => Averaged.Where(x => x.K > 5).Average(x => x.L), () => q.Where(x => x.K > 5).Average(x => x.L));
+        Assert.Null(q.Where(x => x.K > 5).Average(x => x.NL));
+        Assert.Null(q.Where(x => x.K == 1).Average(x => x.NL));
+        Assert.Contains("Int128", q.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Average(x => x.L) }).Explain());
+        Assert.Equal(
+            Averaged.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Average(x => x.L), N = g.Average(x => x.NL), D = g.Select(x => x.NL).Distinct().Average() }),
+            [.. q.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Average(x => x.L), N = g.Average(x => x.NL), D = g.Select(x => x.NL).Distinct().Average() }).OrderBy(x => x.Key)]);
+        // Under a scalar terminal, and per row through a correlated subquery.
+        Assert.Equal(
+            Averaged.GroupBy(x => x.K).Select(g => g.Average(x => x.L)).Max(),
+            q.GroupBy(x => x.K).Select(g => g.Average(x => x.L)).Max());
+        Assert.Equal(
+            Averaged.Select(x => new { x.L, A = Averaged.Where(y => y.K == x.K).Average(y => y.L) }),
+            [.. q.Select(x => new { x.L, A = q.Where(y => y.K == x.K).Average(y => y.L) })]);
+        // Distinct values per group overflow too.
+        using var overflowing = DataFrame.From(Overflowing);
+        var o = overflowing.AsQueryable<Num>();
+        AssertSameFailure(
+            () => Overflowing.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Select(x => x.L).Distinct().Average() }).ToList(),
+            () => o.GroupBy(x => x.K).Select(g => new { g.Key, A = g.Select(x => x.L).Distinct().Average() }).ToList());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Checked conversions (checked((int)x)) give null where .NET throws OverflowException (the value leaves the
+    // target's range, or is NaN); the engine's cast would wrap. They cannot throw: the engine evaluates both sides of
+    // `&&` and `?:` and merges filters, so a throwing conversion would fail on rows a guard excludes.
+    // ---------------------------------------------------------------------------------------------
+
+    public class Conv
+    {
+        public long L { get; set; }
+        public int I { get; set; }
+        public double D { get; set; }
+        public long? NL { get; set; }
+        public ulong U { get; set; }
+    }
+
+    private static readonly Conv[] InRange =
+    [
+        new() { L = int.MaxValue, I = 5, D = 2.9, NL = null, U = 7 },
+        new() { L = int.MinValue, I = 0, D = -2147483648.9, NL = -3, U = (ulong)long.MaxValue },
+    ];
+
+    [Fact]
+    public void Checked_Conversions_Keep_The_Values_In_Range()
+    {
+        using var df = DataFrame.From(InRange);
+        var q = df.AsQueryable<Conv>();
+        // Truncated toward zero; null stays null; a widening is a plain cast.
+        Assert.Equal(
+            InRange.Select(x => new { A = checked((int)x.L), B = checked((uint)x.I), C = checked((int)x.D), N = checked((int?)x.NL), W = checked((long)x.I), S = checked((long)x.U) }),
+            [.. q.Select(x => new { A = checked((int)x.L), B = checked((uint)x.I), C = checked((int)x.D), N = checked((int?)x.NL), W = checked((long)x.I), S = checked((long)x.U) })]);
+    }
+
+    [Fact]
+    public void Checked_Conversions_Give_Null_Where_Dotnet_Throws()
+    {
+        Overflows(new() { L = (long)int.MaxValue + 1 }, x => checked((int)x.L), null);
+        Overflows(new() { L = long.MinValue }, x => checked((int)x.L), null);
+        Overflows(new() { I = -1 }, x => checked((uint)x.I), null);
+        Overflows(new() { U = ulong.MaxValue }, x => checked((long)x.U), null);
+        Overflows(new() { NL = -1 }, x => checked((byte?)x.NL) ?? 0, 0);
+        Overflows(new() { D = double.NaN }, x => checked((int)x.D), null);
+        Overflows(new() { D = double.NegativeInfinity }, x => checked((long)x.D), null);
+        Overflows(new() { D = 2147483648.0 }, x => checked((int)x.D), null);
+        Overflows(new() { D = 9.2233720368547758E18 }, x => checked((long)x.D), null); // long.MaxValue as a double: 2^63
+
+        static void Overflows(Conv row, System.Linq.Expressions.Expression<Func<Conv, long?>> selector, long? expected)
+        {
+            Conv[] rows = [row];
+            using var df = DataFrame.From(rows);
+            Assert.Throws<OverflowException>(() => rows.Select(selector.Compile()).ToList());
+            Assert.Equal([expected], df.AsQueryable<Conv>().Select(selector).ToList());
+        }
+        // Into a non-nullable member, the null fails materialization.
+        Conv[] bad = [new() { L = long.MinValue }];
+        using var badDf = DataFrame.From(bad);
+        Assert.Throws<InvalidOperationException>(() => badDf.AsQueryable<Conv>().Select(x => checked((int)x.L)).ToList());
+    }
+
+    // A conversion .NET would fail on, guarded by `&&`, `?:` or an earlier Where, is never failed on: the rows the guard
+    // excludes give null, which the guard discards (the engine evaluates every row; HEAD of 1e921846 threw here).
+    [Fact]
+    public void Guarded_Conversions_Run_As_In_Dotnet()
+    {
+        Mix[] rows = [new() { Id = 1, D = 1.5, M = 2.5m, F = 3.5f }, new() { Id = 2, D = double.NaN, M = 3e9m, F = float.NaN }, new() { Id = 3, D = 1e300, M = -3e10m, F = float.PositiveInfinity }];
+        using var df = DataFrame.From(rows);
+        var q = df.AsQueryable<Mix>();
+        Assert.Equal(rows.Where(x => x.Id == 1 && (decimal)x.D > 0m).Select(x => x.Id), [.. q.Where(x => x.Id == 1 && (decimal)x.D > 0m).Select(x => x.Id)]);
+        Assert.Equal(rows.Where(x => x.Id == 1).Where(x => (decimal)x.D > 0m).Select(x => x.Id), [.. q.Where(x => x.Id == 1).Where(x => (decimal)x.D > 0m).Select(x => x.Id)]);
+        Assert.Equal(rows.Select(x => double.IsFinite(x.D) && x.D < 1e20 ? (decimal)x.D : 0m), [.. q.Select(x => double.IsFinite(x.D) && x.D < 1e20 ? (decimal)x.D : 0m)]);
+        Assert.Equal(rows.Where(x => x.M < 1e9m && x.M > -1e9m && (int)x.M > 0).Select(x => x.Id), [.. q.Where(x => x.M < 1e9m && x.M > -1e9m && (int)x.M > 0).Select(x => x.Id)]);
+        Assert.Equal(rows.Select(x => x.Id == 1 ? checked((int)x.D) : -1), [.. q.Select(x => x.Id == 1 ? checked((int)x.D) : -1)]);
+        Assert.Equal(rows.Select(x => float.IsNaN(x.F) || float.IsInfinity(x.F) ? 0 : Convert.ToInt32(x.F)), [.. q.Select(x => float.IsNaN(x.F) || float.IsInfinity(x.F) ? 0 : Convert.ToInt32(x.F))]);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Conversions between decimals and floating values follow .NET 11 on every runtime (the engine's casts round
+    // otherwise): a decimal as a double or a float is correctly rounded, once; a double or a float as a decimal is
+    // System.Decimal's value of its exact binary value, held at the provider's scale 18 rounded half to even
+    // (Math.Round(value, 18)). NaN, infinities and values from 1e20 up (beyond 20 integer digits) give null.
+    // ---------------------------------------------------------------------------------------------
+
+    public class Mix
+    {
+        public int Id { get; set; }
+        public float F { get; set; }
+        public double D { get; set; }
+        public decimal M { get; set; }
+        public double? ND { get; set; }
+        public decimal? NM { get; set; }
+    }
+
+    private static readonly Mix[] MixRows = BuildMixRows();
+
+    private static Mix[] BuildMixRows()
+    {
+        var random = new Random(17);
+        Mix[] edges =
+        [
+            new() { Id = -1, F = 0.1f, D = 0.1, M = 0.1m },
+            // The nearest double to M is the midpoint of 1 and the next float, which would tie to 1: (float)M is not
+            // (float)(double)M. System.Decimal keeps D to 19 fractional digits, ending in a 5 that ties to even at 18.
+            new() { Id = -2, F = 16777216f, D = 945001529.969741, M = 1.000000059604644776m, ND = -0.0, NM = -1.000000059604644776m },
+            new() { Id = -3, F = float.Epsilon, D = 99999999999999983616.0, M = -79228162514264.337593543950335m, ND = 1e-30, NM = 0.000000000000000001m },
+        ];
+        return
+        [
+            .. edges,
+            .. Enumerable.Range(0, 4000).Select(i => new Mix
+            {
+                Id = i,
+                F = (float)((random.NextDouble() - 0.5) * Math.Pow(10, random.Next(-3, 8))),
+                D = Math.Round((random.NextDouble() - 0.5) * Math.Pow(10, random.Next(-3, 12)), random.Next(1, 16)),
+                M = decimal.Round(new decimal(random.NextInt64(-999_999_999_999_999, 999_999_999_999_999)) / (decimal)Math.Pow(10, random.Next(0, 16)), 15),
+                ND = i % 3 == 0 ? null : random.NextDouble() * 1e6,
+                NM = i % 4 == 0 ? null : new decimal(random.NextInt64(-999_999_999_999, 999_999_999_999)) / 1_000_000m,
+            }),
+        ];
+    }
+
+    private static decimal Scale18(decimal value) => Math.Round(value, 18);
+    private static decimal? Scale18(decimal? value) => value is { } v ? Math.Round(v, 18) : null;
+
+    [Fact]
+    public void Decimal_To_Floating_Is_Correctly_Rounded()
+    {
+        using var df = DataFrame.From(MixRows);
+        var q = df.AsQueryable<Mix>();
+
+        Assert.Equal(MixRows.Select(x => (double)x.M), [.. q.Select(x => (double)x.M)]);
+        Assert.Equal(MixRows.Select(x => (float)x.M), [.. q.Select(x => (float)x.M)]);
+        Assert.Equal(MixRows.Select(x => (double?)x.NM), [.. q.Select(x => (double?)x.NM)]);
+        Assert.Equal(MixRows.Select(x => (float?)x.NM), [.. q.Select(x => (float?)x.NM)]);
+        Assert.Equal(MixRows.Select(x => decimal.ToDouble(x.M * 3m)), [.. q.Select(x => decimal.ToDouble(x.M * 3m))]);
+        Assert.Equal(MixRows.Where(x => (double)x.M < x.D).Select(x => x.Id), [.. q.Where(x => (double)x.M < x.D).Select(x => x.Id)]);
+        Assert.Equal(
+            MixRows.GroupBy(x => x.Id % 5).Select(g => new { g.Key, Max = g.Max(x => (double)x.M) }).OrderBy(r => r.Key),
+            [.. q.GroupBy(x => x.Id % 5).Select(g => new { g.Key, Max = g.Max(x => (double)x.M) }).OrderBy(r => r.Key)]);
+        // Runtime-independent: rounded once, not through the double (which ties to 1).
+        Assert.Equal([1.0000001f], [.. q.Where(x => x.Id == -2).Select(x => (float)x.M)]);
+        Assert.Equal([(float?)-1.0000001f], [.. q.Where(x => x.Id == -2).Select(x => (float?)x.NM)]);
+    }
+
+    [Fact]
+    public void Floating_To_Decimal_Is_The_Dotnet_Value_At_Scale_18()
+    {
+        using var df = DataFrame.From(MixRows);
+        var q = df.AsQueryable<Mix>();
+
+        Assert.Equal(MixRows.Select(x => Scale18((decimal)x.D)), [.. q.Select(x => (decimal)x.D)]);
+        Assert.Equal(MixRows.Select(x => Scale18((decimal)x.F)), [.. q.Select(x => (decimal)x.F)]);
+        Assert.Equal(MixRows.Select(x => Scale18((decimal?)x.ND)), [.. q.Select(x => (decimal?)x.ND)]);
+        Assert.Equal(MixRows.Select(x => Scale18((decimal)(x.D + x.F))), [.. q.Select(x => (decimal)(x.D + x.F))]);
+        Assert.Equal(MixRows.Where(x => (decimal)x.D > x.M).Select(x => x.Id), [.. q.Where(x => (decimal)x.D > x.M).Select(x => x.Id)]);
+        Assert.Equal(MixRows.Where(x => (decimal)x.F == 0.1m).Select(x => x.Id), [.. q.Where(x => (decimal)x.F == 0.1m).Select(x => x.Id)]);
+        Assert.Equal(
+            MixRows.GroupBy(x => x.Id % 5).Select(g => new { g.Key, Min = Scale18(g.Min(x => (decimal)x.F)) }).OrderBy(r => r.Key),
+            [.. q.GroupBy(x => x.Id % 5).Select(g => new { g.Key, Min = g.Min(x => (decimal)x.F) }).OrderBy(r => r.Key)]);
+        // Runtime-independent (.NET 10 rounded to 15 significant digits: 0.1, 945001529.969741): the exact values,
+        // System.Decimal's 19th digit tying to even at 18 for 945001529.969741 (one rounding would end in 645).
+        Assert.Equal(
+            [0.100000000000000006m, 945001529.969740986824035644m, 99999999999999983616m],
+            [.. q.Where(x => x.Id < 0).OrderByDescending(x => x.Id).Select(x => (decimal)x.D)]);
+        Assert.Equal([0.100000001490116119m], [.. q.Where(x => x.Id == -1).Select(x => (decimal)x.F)]);
+    }
+
+    [Fact]
+    public void Floating_To_Decimal_Gives_Null_On_NaN_Infinity_And_Beyond_20_Digits()
+    {
+        // .NET throws for the first four; System.Decimal holds the last three, the provider's decimal (20 integer
+        // digits) does not.
+        double[] values = [double.NaN, double.PositiveInfinity, double.NegativeInfinity, 8e28, 1e20, -1e20, 7e28];
+        Mix[] rows = [.. values.Select((d, i) => new Mix { Id = i, D = d })];
+        using var df = DataFrame.From(rows);
+        Assert.Equal(values.Select(_ => (decimal?)null), [.. df.AsQueryable<Mix>().Select(x => (decimal?)x.D)]);
+        // A null converts to null; a NaN in a row a filter drops before the projection is never converted.
+        Mix[] mixed = [new() { Id = 1, D = 1.5, ND = null }, new() { Id = 2, D = double.NaN }];
+        using var mixedDf = DataFrame.From(mixed);
+        Assert.Equal([(decimal?)null], [.. mixedDf.AsQueryable<Mix>().Where(x => x.Id == 1).Select(x => (decimal?)x.ND)]);
+        Assert.Equal([1.5m], [.. mixedDf.AsQueryable<Mix>().Where(x => x.Id == 1).Select(x => (decimal)x.D)]);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1710,5 +2003,141 @@ public class LinqSemanticsRegressionTests
         using var df = DataFrame.FromColumns(new { K = new long?[] { 1, null }, V = new long?[] { 10, 20 } });
         var q = df.AsQueryable<SKv>();
         Assert.Equal([true, false], q.Select(x => (SKv?)x).Select(x => x.HasValue).ToList());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Correlated subqueries (2026-11-25 probes): a negated comparison with a correlated aggregate, NaN correlation
+    // keys, and nested collections of unmatched rows.
+    // ---------------------------------------------------------------------------------------------
+
+    public class CorrOuter
+    {
+        public long K { get; set; }
+        public long? V { get; set; }
+        public double D { get; set; }
+        public int N { get; set; }
+    }
+
+    public class CorrInner
+    {
+        public long K { get; set; }
+        public long? V { get; set; }
+        public double D { get; set; }
+    }
+
+    private static readonly CorrOuter[] COuter =
+    [
+        new() { K = 1, V = 4, D = 0.5, N = 1 },
+        new() { K = 1, V = null, D = double.NaN, N = 9 },
+        new() { K = 2, V = 30, D = 5.0, N = 0 },
+        new() { K = 2, V = null, D = 1.0, N = 5 },
+        new() { K = 3, V = 7, D = double.NaN, N = 2 },
+        new() { K = 4, V = 1, D = 1.0, N = 3 },
+    ];
+
+    private static readonly CorrInner[] CInner =
+    [
+        new() { K = 1, V = 5, D = 1.0 },
+        new() { K = 1, V = null, D = double.NaN },
+        new() { K = 2, V = 20, D = 2.0 },
+        new() { K = 3, V = null, D = 3.0 },
+    ];
+
+    private static void AssertCorrelated(Func<IQueryable<CorrOuter>, IQueryable<CorrInner>, IQueryable<CorrOuter>> build)
+    {
+        using var lo = DataFrame.From(COuter);
+        using var li = DataFrame.From(CInner);
+        var query = build(lo.AsQueryable<CorrOuter>(), li.AsQueryable<CorrInner>());
+        var expected = build(COuter.AsQueryable(), CInner.AsQueryable()).AsEnumerable().Select(x => (x.K, x.N)).ToList();
+        var plan = ((IQueryExplainable)query).InspectPlan(true);
+        Assert.False(plan.IsFullFallback);
+        Assert.False(plan.HasClientPredicates);
+        Assert.Equal(expected, [.. query.Select(x => new { x.K, x.N }).AsEnumerable().Select(x => (x.K, x.N))]);
+    }
+
+    [Fact]
+    public void Negated_Comparison_With_A_Correlated_Aggregate_Keeps_Null_Rows()
+    {
+        // `!(a < agg)` used to become `a >= agg`, which drops the rows where a side is null (C# `!(null < x)` is true).
+        AssertCorrelated((o, i) => o.Where(x => !(x.V < i.Where(y => y.K == x.K).Max(y => y.V))));
+        AssertCorrelated((o, i) => o.Where(x => !(x.V >= i.Where(y => y.K == x.K).Sum(y => y.V))));
+        AssertCorrelated((o, i) => o.Where(x => !(i.Where(y => y.K == x.K).Max(y => y.V) > x.V)));
+        // with a theta condition
+        AssertCorrelated((o, i) => o.Where(x => !(x.V < i.Where(y => y.K == x.K && y.D < x.D).Max(y => y.V))));
+    }
+
+    [Fact]
+    public void Negated_Comparison_With_A_Correlated_Aggregate_Keeps_NaN_Rows()
+    {
+        // K = 4 has no inner rows, where LINQ's non-nullable Max throws: it is left out.
+        AssertCorrelated((o, i) => o.Where(x => x.K < 4).Where(x => !(x.D < i.Where(y => y.K == x.K).Max(y => y.D))));
+        AssertCorrelated((o, i) => o.Where(x => x.K < 4).Where(x => !(x.D >= i.Where(y => y.K == x.K).Max(y => y.D))));
+    }
+
+    public class NanKey
+    {
+        public long Id { get; set; }
+        public double A { get; set; }
+        public double? B { get; set; }
+    }
+
+    [Fact]
+    public void NaN_Correlation_Key_Never_Matches()
+    {
+        // C# `NaN == NaN` is false; a join key matches equal NaNs, so NaN inner keys are filtered out.
+        NanKey[] rows = [new() { Id = 1, A = 1, B = 1 }, new() { Id = 2, A = double.NaN, B = double.NaN }, new() { Id = 3, A = 3, B = null }];
+        using var df = DataFrame.From(rows);
+        var q = df.AsQueryable<NanKey>();
+        var r = rows.AsQueryable();
+        void Check(Func<IQueryable<NanKey>, IQueryable<NanKey>> build)
+        {
+            var query = build(q);
+            Assert.False(((IQueryExplainable)query).InspectPlan(true).IsFullFallback);
+            Assert.Equal(build(r).Select(x => x.Id).ToList(), query.Select(x => x.Id).ToList());
+        }
+        Check(s => s.Where(x => s.Any(y => y.A == x.A && y.Id != 0)));
+        Check(s => s.Where(x => !s.Any(y => y.A == x.A && y.Id != 0)));
+        Check(s => s.Where(x => s.Count(y => y.A == x.A) > 0));
+        Check(s => s.Where(x => s.Any(y => y.B == x.B)));
+        Check(s => s.Where(x => !s.Any(y => y.B == x.A)));
+        Check(s => s.Where(x => s.Any(y => y.A == x.A && y.Id < x.Id)));
+    }
+
+    [Fact]
+    public void Correlated_Collection_Of_An_Unmatched_Row_Is_Empty()
+    {
+        // The left join leaves no list for a row without matches; ToList / ToArray never yield null.
+        using var lo = DataFrame.From(COuter);
+        using var li = DataFrame.From(CInner);
+        var o = lo.AsQueryable<CorrOuter>();
+        var i = li.AsQueryable<CorrInner>();
+        var lists = o.Select(x => new { x.K, x.N, Vs = i.Where(y => y.K == x.K).Select(y => y.V).ToList() }).ToList();
+        var expectedLists = COuter.Select(x => new { x.K, x.N, Vs = CInner.Where(y => y.K == x.K).Select(y => y.V).ToList() }).ToList();
+        Assert.Equal(expectedLists.Select(x => (x.K, x.N, string.Join(",", x.Vs))), lists.Select(x => (x.K, x.N, string.Join(",", x.Vs))));
+        Assert.All(lists, x => Assert.NotNull(x.Vs));
+        var arrays = o.Select(x => new { x.K, Ds = i.Where(y => y.K == x.K && y.D < x.D).Select(y => y.D).ToArray() }).ToList();
+        var expectedArrays = COuter.Select(x => new { x.K, Ds = CInner.Where(y => y.K == x.K && y.D < x.D).Select(y => y.D).ToArray() }).ToList();
+        Assert.Equal(expectedArrays.Select(x => (x.K, string.Join(",", x.Ds))), arrays.Select(x => (x.K, string.Join(",", x.Ds))));
+        Assert.All(arrays, x => Assert.NotNull(x.Ds));
+    }
+
+    [Fact]
+    public void Subquery_With_Its_Own_Let_Reads_The_Outer_Let()
+    {
+        // C# query syntax names the transparent identifiers of an outer and an inner `let` alike: inside the
+        // subquery, the outer one must still read the outer row.
+        using var lo = DataFrame.From(COuter);
+        using var li = DataFrame.From(CInner);
+        static IQueryable<long> Filtered(IQueryable<CorrOuter> outer, IQueryable<CorrInner> inner) =>
+            from x in outer
+            let limit = x.N * 2
+            where (from y in inner let w = y.K * 10 where y.K == x.K && w > limit select y).Any()
+            select x.K * 100 + x.N;
+        static IQueryable<long> Counted(IQueryable<CorrOuter> outer, IQueryable<CorrInner> inner) =>
+            from x in outer
+            let limit = x.N * 2
+            select x.K * 1000 + (from y in inner let w = y.K * 10 where y.K == x.K && w > limit select y).Count();
+        Assert.Equal(Filtered(COuter.AsQueryable(), CInner.AsQueryable()).ToList(), Filtered(lo.AsQueryable<CorrOuter>(), li.AsQueryable<CorrInner>()).ToList());
+        Assert.Equal(Counted(COuter.AsQueryable(), CInner.AsQueryable()).ToList(), Counted(lo.AsQueryable<CorrOuter>(), li.AsQueryable<CorrInner>()).ToList());
     }
 }

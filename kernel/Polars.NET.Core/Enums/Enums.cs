@@ -31,7 +31,8 @@ public enum PlDataType : int
     UInt128 =25,
     Float16=26,
     Enum = 27,
-    Extension= 28
+    Extension= 28,
+    Map = 29
 }
 
 public enum PlJoinType : byte
@@ -213,6 +214,17 @@ public enum PlRoll :byte
     Backward = 2
 }
 
+/// <summary>What a checked (ANSI SQL) division computes; the shim's codes.</summary>
+public enum PlCheckedDivision
+{
+    /// <summary>The quotient: IEEE over floats, over decimals rounded half away from zero at the result's scale.</summary>
+    Divide = 0,
+    /// <summary>The integer quotient truncated toward zero.</summary>
+    IntegerDivide = 1,
+    /// <summary>The remainder of the truncated division (the dividend's sign).</summary>
+    Remainder = 2,
+}
+
 public enum PlWindowMapping: byte
 {
     GroupsToRows = 0,
@@ -329,12 +341,6 @@ public enum PlParallelStrategy: byte
     None=3
 }
 
-public enum PlCsvEncoding: byte
-{
-    UTF8=0,
-    LossyUTF8=1
-}
-
 public enum PlJsonFormat: byte
 {
     Json =0,
@@ -408,18 +414,8 @@ public enum PlAvroCompression : byte
 {
     Uncompressed = 0,
     Deflate = 1,
-    Snappy = 2
-}
-
-/// <summary>
-/// Defines the type of action to perform during a Delta Merge operation.
-/// </summary>
-public enum PlMergeActionType : byte
-{
-    MatchedUpdate = 0,
-    MatchedDelete = 1,
-    NotMatchedInsert = 2,
-    NotMatchedBySourceDelete = 3
+    Snappy = 2,
+    Zstandard = 3,
 }
 
 public enum PlCatalogTableType : byte

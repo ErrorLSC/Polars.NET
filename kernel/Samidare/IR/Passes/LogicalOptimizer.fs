@@ -10,6 +10,8 @@ module internal LogicalOptimizer =
         plan
         |> FilterNullSimplification.apply
         |> PredicatePushdown.apply
+        |> ConstantFilterFolding.apply
+        |> JoinKeyPredicateTransfer.apply
         |> ProjectionPruning.apply
         |> OuterJoinSimplification.apply
         |> AntiJoinRecognition.apply

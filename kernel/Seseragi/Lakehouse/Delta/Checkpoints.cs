@@ -1,15 +1,19 @@
 using System.Globalization;
 using System.Text.Json;
+using Apache.Arrow;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
-using Kaminari.Seseragi.Lakehouse.Parquet;
+using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
 /// <summary>
-/// Writes classic single-file checkpoints: the whole state of a table at one version in one Parquet file, so a
-/// reader does not replay every commit, plus the <c>_last_checkpoint</c> hint.
+/// Writes checkpoints: the whole state of a table at one version, so a reader does not replay every commit. A classic
+/// checkpoint is one Parquet file; under the v2 checkpoint policy it is a V2 checkpoint (JSON). Plus the
+/// <c>_last_checkpoint</c> hint, when a checkpoint is due, and the tombstone retention.
 /// </summary>
 public static class Checkpoints
 {
@@ -23,7 +27,6 @@ public static class Checkpoints
     public const string PolicyKey = "delta.checkpointPolicy";
 
     private const int DefaultInterval = 10;
-    private static readonly TimeSpan DefaultRetention = TimeSpan.FromDays(7);
 
     /// <summary>
     /// Whether a checkpoint is due at this snapshot's version: every <c>delta.checkpointInterval</c> commits (10 by
@@ -47,24 +50,29 @@ public static class Checkpoints
     /// <param name="snapshot">The state to write.</param>
     /// <param name="now">The clock that decides which tombstones have expired; the current time when null.</param>
     /// <returns>The table-relative path of the checkpoint.</returns>
-    public static string Write(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null)
+    public static string Write(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
+        DualMode.Sync(WriteAsync(fileSystem, snapshot, now, async: false, default));
+
+    /// <inheritdoc cref="Write"/>
+    public static async ValueTask<string> WriteAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
         // A catalog-managed table gets checkpoints only for published versions (the protocol's rule).
         if (CatalogManaged.IsCatalogManaged(snapshot.Protocol)
-            && !fileSystem.List(LogFile.LogDirectory, $"{snapshot.Version:D20}").Any(f => f.Path == LogFile.CommitPath(snapshot.Version)))
+            && !await CatalogManaged.IsPublishedAsync(fileSystem, snapshot.Version, async, cancellationToken).ConfigureAwait(false))
             throw new DeltaException($"Version {snapshot.Version} is not published yet: a checkpoint waits until it is.");
 
-        long expiredBefore = ((now ?? DateTimeOffset.UtcNow) - Retention(snapshot.Metadata)).ToUnixTimeMilliseconds();
-        RemoveAction[] tombstones = [.. snapshot.Tombstones.Where(r => r.DeletionTimestamp is null || r.DeletionTimestamp >= expiredBefore)];
+        RemoveAction[] tombstones = LiveTombstones(snapshot, now);
         // V2 checkpoints only under the v2 policy (Spark): a table keeping the feature with the classic policy (as while
         // the feature is being dropped) gets classic ones.
         bool v2 = (snapshot.Protocol.WriterFeatures ?? []).Contains(TableFeatures.V2Checkpoint)
             && snapshot.Metadata.Configuration.TryGetValue(PolicyKey, out string? policy) && policy == "v2";
 
+        // The file goes to the store as it is written (in parts on object stores); it appears whole at commit, and an
+        // exception on the way leaves nothing.
         string path;
-        byte[] content;
+        long sizeInBytes;
         int actionCount;
         if (v2)
         {
@@ -78,64 +86,125 @@ public static class Checkpoints
                 .. snapshot.Files.Select(WithoutDataChange),
                 .. tombstones.Select(WithoutDataChange),
             ];
-            content = ActionWriter.WriteCommit(actions);
-            actionCount = actions.Count;
             // A V2 checkpoint has a unique name, so writers checkpointing the same version never collide.
             path = $"{LogFile.LogDirectory}/{snapshot.Version:D20}.checkpoint.{Guid.NewGuid()}.json";
-            if (!fileSystem.TryCreate(path, content)) throw new DeltaException($"The checkpoint {path} already exists.");
+            using FileWriteStream file = fileSystem.OpenWrite(path, createOnly: true);
+            actionCount = ActionWriter.WriteCommit(actions, file);
+            sizeInBytes = file.Position;
+            if (!(async ? await file.CommitAsync(cancellationToken).ConfigureAwait(false) : file.Commit())) throw new DeltaException($"The checkpoint {path} already exists.");
         }
         else
         {
-            // Statistics as JSON text and, by default, typed (stats_parsed, partitionValues_parsed), as Spark writes them.
-            bool json = CheckpointStatistics.WritesJson(snapshot.Metadata);
-            CheckpointStatistics? typed = CheckpointStatistics.For(snapshot.Metadata, snapshot.Protocol);
-            List<IReadOnlyDictionary<string, object?>> rows =
-            [
-                Row("protocol", Protocol(snapshot.Protocol)),
-                Row("metaData", Metadata(snapshot.Metadata)),
-                .. snapshot.AppTransactions.Values.Select(t => Row("txn", Txn(t))),
-                .. snapshot.DomainMetadata.Values.Select(d => Row("domainMetadata", Domain(d))),
-                .. snapshot.Files.Select(a => Row("add", Add(a, json, typed))),
-                .. tombstones.Select(r => Row("remove", Remove(r))),
-            ];
-            content = MinimalParquetWriter.Write(Schema(json, typed), rows);
-            actionCount = rows.Count;
             path = $"{LogFile.LogDirectory}/{snapshot.Version:D20}.checkpoint.parquet";
             // The same version always gives the same checkpoint, so replacing one written concurrently is harmless.
-            fileSystem.Overwrite(path, content);
+            using FileWriteStream file = fileSystem.OpenWrite(path, createOnly: false);
+            actionCount = WriteParquet(file, snapshot, tombstones);
+            sizeInBytes = file.Position;
+            if (async) await file.CommitAsync(cancellationToken).ConfigureAwait(false);
+            else file.Commit();
         }
 
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, ActionWriter.JsonOptions))
+        var hint = new System.Buffers.ArrayBufferWriter<byte>(256); // a few hundred bytes
+        using (var json = new Utf8JsonWriter(hint, ActionWriter.JsonOptions))
         {
             json.WriteStartObject();
             json.WriteNumber("version", snapshot.Version);
             json.WriteNumber("size", actionCount);
-            json.WriteNumber("sizeInBytes", content.Length);
+            json.WriteNumber("sizeInBytes", sizeInBytes);
             json.WriteNumber("numOfAddFiles", snapshot.Files.Count);
             if (v2)
             {
                 json.WriteStartObject("v2Checkpoint");
                 json.WriteString("path", path[(LogFile.LogDirectory.Length + 1)..]);
-                json.WriteNumber("sizeInBytes", content.Length);
+                json.WriteNumber("sizeInBytes", sizeInBytes);
                 json.WriteNumber("modificationTime", (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds());
                 json.WriteEndObject();
             }
             json.WriteEndObject();
         }
         // The hint only ever moves forward; a stale or missing one costs readers a longer listing, nothing more.
-        if (LastCheckpointVersion(fileSystem) < snapshot.Version)
-            fileSystem.Overwrite($"{LogFile.LogDirectory}/_last_checkpoint", stream.ToArray());
+        if (!(await LogSegment.LastCheckpointVersionAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) >= snapshot.Version))
+            await fileSystem.OverwriteAsync(LogFile.LastCheckpointPath, hint.WrittenMemory, async, cancellationToken).ConfigureAwait(false);
         return path;
     }
 
-    /// <summary>Files in a checkpoint do not change data; they are the table as it is.</summary>
-    private static AddAction WithoutDataChange(AddAction a) => new()
+    /// <summary>
+    /// The tombstones a checkpoint keeps: those removed after the retention's start at <paramref name="now"/>, as Spark
+    /// keeps them (a remove without a time is read as time 0: expired).
+    /// </summary>
+    private static RemoveAction[] LiveTombstones(Snapshot snapshot, DateTimeOffset? now)
     {
-        Path = a.Path, PartitionValues = a.PartitionValues, Size = a.Size, ModificationTime = a.ModificationTime, DataChange = false,
-        Stats = a.Stats, Tags = a.Tags, DeletionVector = a.DeletionVector, BaseRowId = a.BaseRowId,
-        DefaultRowCommitVersion = a.DefaultRowCommitVersion, ClusteringProvider = a.ClusteringProvider,
-    };
+        long retainedAfter = ((now ?? DateTimeOffset.UtcNow) - Retention(snapshot.Metadata)).ToUnixTimeMilliseconds();
+        return [.. snapshot.Tombstones.Where(r => (r.DeletionTimestamp ?? 0) > retainedAfter)];
+    }
+
+    /// <summary>
+    /// Writes the classic checkpoint of the snapshot to a stream, its rows built straight into native Arrow batches of
+    /// <see cref="CheckpointBatches.BatchRows"/> rows, each encoded before the next is built; returns the number of
+    /// actions. Statistics as JSON text and, by default, typed (stats_parsed, partitionValues_parsed), as Spark writes them;
+    /// timestamps written without a zone read in <paramref name="zone"/> (the session time zone when not given).
+    /// </summary>
+    internal static int WriteParquet(Stream stream, Snapshot snapshot, IReadOnlyList<RemoveAction> tombstones, TimeZoneInfo? zone = null)
+    {
+        bool json = CheckpointStatistics.WritesJson(snapshot.Metadata);
+        CheckpointStatistics? typed = CheckpointStatistics.For(snapshot.Metadata, snapshot.Protocol, zone);
+        Apache.Arrow.Schema schema = ParquetNodeArrow.ArrowSchema(Schema(json, typed));
+        using var batches = new CheckpointBatches(schema, json, typed);
+        using ParquetWriter writer = ParquetWriter.Create(stream, schema, FileOptions);
+        int actions = 0;
+
+        // A failure on the way (a row the batches refuse, the stream, a cancellation) gives the file up: disposing the
+        // writer must not encode and send the buffered row group (a checkpoint is one) for nothing.
+        try
+        {
+            batches.AppendProtocol(snapshot.Protocol);
+            batches.AppendMetadata(snapshot.Metadata);
+            actions += 2;
+            foreach (TxnAction t in snapshot.AppTransactions.Values)
+            {
+                batches.AppendTxn(t);
+                Flush(full: true);
+                actions++;
+            }
+            foreach (DomainMetadataAction d in snapshot.DomainMetadata.Values)
+            {
+                batches.AppendDomain(d);
+                Flush(full: true);
+                actions++;
+            }
+            foreach (AddAction a in snapshot.Files)
+            {
+                batches.AppendAdd(a);
+                Flush(full: true);
+                actions++;
+            }
+            foreach (RemoveAction r in tombstones)
+            {
+                batches.AppendRemove(r);
+                Flush(full: true);
+                actions++;
+            }
+            Flush(full: false);
+            writer.Complete();
+            return actions;
+        }
+        catch
+        {
+            writer.Abort();
+            throw;
+        }
+
+        // Encodes the rows built so far: once a batch is full, or at the end.
+        void Flush(bool full)
+        {
+            if (batches.Rows == 0 || (full && batches.Rows < CheckpointBatches.BatchRows)) return;
+            using RecordBatch batch = batches.Export();
+            writer.Write(batch);
+        }
+    }
+
+    /// <summary>Files in a checkpoint do not change data; they are the table as it is.</summary>
+    private static AddAction WithoutDataChange(AddAction a) => a.With(dataChange: false, a.BaseRowId, a.DefaultRowCommitVersion);
 
     private static RemoveAction WithoutDataChange(RemoveAction r) => new()
     {
@@ -144,30 +213,9 @@ public static class Checkpoints
         DefaultRowCommitVersion = r.DefaultRowCommitVersion,
     };
 
-    private static long LastCheckpointVersion(IFileSystem fileSystem)
-    {
-        try
-        {
-            byte[]? bytes = fileSystem.ReadAll($"{LogFile.LogDirectory}/_last_checkpoint");
-            if (bytes is null) return -1;
-            using JsonDocument doc = JsonDocument.Parse(bytes);
-            return doc.RootElement.TryGetProperty("version", out JsonElement v) && v.TryGetInt64(out long version) ? version : -1;
-        }
-        catch (JsonException)
-        {
-            return -1;
-        }
-    }
-
     /// <summary>The tombstone retention: <c>interval N unit</c> as Delta writes it, 7 days when unset or unreadable.</summary>
-    internal static TimeSpan Retention(MetadataAction metadata) =>
-        metadata.Configuration.TryGetValue(TombstoneRetentionKey, out string? text) && TryParseInterval(text, out TimeSpan value)
-            ? value
-            : DefaultRetention;
+    internal static TimeSpan Retention(MetadataAction metadata) => Intervals.Of(metadata, TombstoneRetentionKey, Intervals.DefaultTombstoneRetention);
 
-    /// <summary>Reads a duration property such as <c>interval 7 days</c>.</summary>
-    /// <summary>Reads an interval property as Spark reads it (see <see cref="Intervals"/>); false when it cannot be used.</summary>
-    internal static bool TryParseInterval(string text, out TimeSpan value) => Intervals.TryRead(text, out value);
 
     // ------------------------------------------------------------------
     // The checkpoint schema (the classic one; every action column is a nullable struct)
@@ -183,6 +231,13 @@ public static class Checkpoints
 
     private static ParquetStruct DeletionVectorNode() => Struct("deletionVector",
         Str("storageType"), Str("pathOrInlineDv"), I32("offset"), I32("sizeInBytes"), I64("cardinality"), I64("maxRowIndex"));
+
+    /// <summary>
+    /// How checkpoint files are written, as Spark writes them: Snappy, statistics and page indexes, row groups of up to
+    /// 128 MiB of pages whatever the rows, no stored Arrow schema; the same actions always give the same bytes (a
+    /// checkpoint written concurrently for the same version may be replaced).
+    /// </summary>
+    private static readonly ParquetWriteOptions FileOptions = new() { RowGroupRows = int.MaxValue, StoreArrowSchema = false, LeaveOpen = true };
 
     /// <summary>The checkpoint schema; the <c>add</c> columns in Spark's order, statistics as the table asks.</summary>
     private static IReadOnlyList<ParquetNode> Schema(bool json, CheckpointStatistics? typed) =>
@@ -203,92 +258,4 @@ public static class Checkpoints
         Struct("protocol", I32("minReaderVersion"), I32("minWriterVersion"), Strings("readerFeatures"), Strings("writerFeatures")),
         Struct("domainMetadata", Str("domain"), Str("configuration"), Bool("removed")),
     ];
-
-    private static Dictionary<string, object?> Row(string column, Dictionary<string, object?> action) => new() { [column] = action };
-
-    private static IEnumerable<KeyValuePair<string, string?>>? NullablePairs(IReadOnlyDictionary<string, string?>? map) => map;
-
-    private static IEnumerable<KeyValuePair<string, string?>> Pairs(IReadOnlyDictionary<string, string> map) =>
-        map.Select(kv => new KeyValuePair<string, string?>(kv.Key, kv.Value));
-
-    private static Dictionary<string, object?>? DeletionVector(DeletionVectorDescriptor? dv) => dv is null ? null : new()
-    {
-        ["storageType"] = dv.StorageType,
-        ["pathOrInlineDv"] = dv.PathOrInlineDv,
-        ["offset"] = dv.Offset,
-        ["sizeInBytes"] = dv.SizeInBytes,
-        ["cardinality"] = dv.Cardinality,
-    };
-
-    private static Dictionary<string, object?> Protocol(ProtocolAction p) => new()
-    {
-        ["minReaderVersion"] = p.MinReaderVersion,
-        ["minWriterVersion"] = p.MinWriterVersion,
-        ["readerFeatures"] = p.ReaderFeatures,
-        ["writerFeatures"] = p.WriterFeatures,
-    };
-
-    private static Dictionary<string, object?> Metadata(MetadataAction m) => new()
-    {
-        ["id"] = m.Id,
-        ["name"] = m.Name,
-        ["description"] = m.Description,
-        ["format"] = new Dictionary<string, object?> { ["provider"] = m.FormatProvider, ["options"] = Pairs(m.FormatOptions) },
-        ["schemaString"] = m.SchemaString,
-        ["partitionColumns"] = m.PartitionColumns,
-        ["configuration"] = Pairs(m.Configuration),
-        ["createdTime"] = m.CreatedTime,
-    };
-
-    private static Dictionary<string, object?> Txn(TxnAction t) => new()
-    {
-        ["appId"] = t.AppId,
-        ["version"] = t.Version,
-        ["lastUpdated"] = t.LastUpdated,
-    };
-
-    private static Dictionary<string, object?> Domain(DomainMetadataAction d) => new()
-    {
-        ["domain"] = d.Domain,
-        ["configuration"] = d.Configuration,
-        ["removed"] = d.Removed,
-    };
-
-    private static Dictionary<string, object?> Add(AddAction a, bool json, CheckpointStatistics? typed)
-    {
-        Dictionary<string, object?> add = new()
-        {
-            ["path"] = a.Path,
-            ["partitionValues"] = NullablePairs(a.PartitionValues),
-            ["size"] = a.Size,
-            ["modificationTime"] = a.ModificationTime,
-            // Files in a checkpoint do not change data; they are the table as it is.
-            ["dataChange"] = false,
-            ["tags"] = NullablePairs(a.Tags),
-            ["deletionVector"] = DeletionVector(a.DeletionVector),
-            ["baseRowId"] = a.BaseRowId,
-            ["defaultRowCommitVersion"] = a.DefaultRowCommitVersion,
-            ["clusteringProvider"] = a.ClusteringProvider,
-        };
-        if (json) add["stats"] = a.Stats;
-        if (typed is not null)
-        {
-            add["partitionValues_parsed"] = typed.PartitionValue(a);
-            add["stats_parsed"] = typed.StatsValue(a.Stats);
-        }
-        return add;
-    }
-
-    private static Dictionary<string, object?> Remove(RemoveAction r) => new()
-    {
-        ["path"] = r.Path,
-        ["deletionTimestamp"] = r.DeletionTimestamp,
-        ["dataChange"] = false,
-        ["extendedFileMetadata"] = r.ExtendedFileMetadata,
-        ["partitionValues"] = NullablePairs(r.PartitionValues),
-        ["size"] = r.Size,
-        ["deletionVector"] = DeletionVector(r.DeletionVector),
-        ["baseRowId"] = r.BaseRowId,
-        ["defaultRowCommitVersion"] = r.DefaultRowCommitVersion,
-    };
 }

@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -35,7 +36,17 @@ public static partial class AlterTable
     /// </summary>
     /// <exception cref="DeltaException">The table has no column mapping, the column does not exist, or the new name
     /// is taken (names compare without regard to case, so changing only the case of a name is refused as in Spark).</exception>
-    public static long RenameColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now = null)
+    public static long RenameColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now = null) =>
+        DualMode.Sync(RenameColumnAsync(fileSystem, table, column, newName, now, async: false, default));
+
+    /// <inheritdoc cref="RenameColumn"/>
+    /// <remarks>
+    /// <c>dependents</c>, when given, is called with the column's path (in the schema's names) before it changes: it
+    /// refuses the change when expressions the kernel cannot read depend on the column (CHECK constraints, generated
+    /// columns; Spark's checkDependentExpressions).
+    /// </remarks>
+    public static async ValueTask<long> RenameColumnAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now, bool async,
+        CancellationToken cancellationToken, Action<IReadOnlyList<string>>? dependents = null)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -50,10 +61,11 @@ public static partial class AlterTable
         var parent = (StructType)TypeAt(schema, steps[..^1]);
         if (parent.Fields.FirstOrDefault(f => string.Equals(f.Name, newName, StringComparison.OrdinalIgnoreCase)) is { } taken)
             throw new DeltaException($"Cannot rename '{Display(steps)}': a column '{Display([.. steps[..^1], new Step(StepKind.Field, taken.Name)])}' already exists.");
+        dependents?.Invoke([.. steps.Select(s => s.Name)]);
 
         string old = steps[^1].Name;
         var renamed = (StructType)Replace(schema, steps[..^1], 0, type => new StructType(
-            [.. ((StructType)type).Fields.Select(f => f.Name == old ? Copy(f, name: newName) : f)]));
+            [.. ((StructType)type).Fields.Select(f => f.Name == old ? f.With(name: newName) : f)]));
         List<Step> newSteps = [.. steps[..^1], new Step(StepKind.Field, newName)];
 
         IReadOnlyList<string> partitionColumns = steps.Count == 1
@@ -62,11 +74,11 @@ public static partial class AlterTable
         var configuration = new Dictionary<string, string>(table.Metadata.Configuration);
         RewriteStatsColumns(configuration, steps, entry => [.. newSteps.Select(s => s.Name), .. entry.Skip(steps.Count)]);
 
-        return Transaction.Start(fileSystem, table, RenameColumnOperation)
+        return await Transaction.Start(fileSystem, table, RenameColumnOperation)
             .WithParameter("oldColumnPath", Display(steps))
             .WithParameter("newColumnPath", Display(newSteps))
             .SetMetadata(WithSchema(table.Metadata, renamed, partitionColumns, configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -83,7 +95,17 @@ public static partial class AlterTable
     /// <exception cref="DeltaException">The table has no column mapping, a column does not exist, is (or holds) a
     /// partition or clustering column, or dropping would leave the table or a struct without fields.</exception>
     public static long? DropColumns(
-        IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists = false, DateTimeOffset? now = null)
+        IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists = false, DateTimeOffset? now = null) =>
+        DualMode.Sync(DropColumnsAsync(fileSystem, table, columns, ifExists, now, async: false, default));
+
+    /// <inheritdoc cref="DropColumns"/>
+    /// <remarks>
+    /// <c>dependents</c>, when given, is called with the column's path (in the schema's names) before it changes: it
+    /// refuses the change when expressions the kernel cannot read depend on the column (CHECK constraints, generated
+    /// columns; Spark's checkDependentExpressions).
+    /// </remarks>
+    public static async ValueTask<long?> DropColumnsAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists, DateTimeOffset? now,
+        bool async, CancellationToken cancellationToken, Action<IReadOnlyList<string>>? dependents = null)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -123,6 +145,7 @@ public static partial class AlterTable
                 throw new DeltaException(steps.Count == 1
                     ? $"Cannot drop '{shown}': it is the table's only column."
                     : $"Cannot drop '{shown}': it is the only field of {Display(steps[..^1])}.");
+            dependents?.Invoke([.. steps.Select(s => s.Name)]);
             string name = steps[^1].Name;
             schema = (StructType)Replace(schema, steps[..^1], 0, type => new StructType([.. ((StructType)type).Fields.Where(f => f.Name != name)]));
             RewriteStatsColumns(configuration, steps, _ => null);
@@ -130,10 +153,10 @@ public static partial class AlterTable
         }
         if (dropped.Count == 0) return null;
 
-        return Transaction.Start(fileSystem, table, DropColumnsOperation)
+        return await Transaction.Start(fileSystem, table, DropColumnsOperation)
             .WithParameter("columns", JsonText.StringArray(dropped))
             .SetMetadata(WithSchema(table.Metadata, schema, table.PartitionColumns, configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -143,7 +166,17 @@ public static partial class AlterTable
     /// </summary>
     /// <exception cref="DeltaException">Type widening is not on, the column does not exist or is not of a primitive
     /// type, or the change is not a widening (or needs a table feature the table lacks).</exception>
-    public static long? ChangeColumnType(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now = null)
+    public static long? ChangeColumnType(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now = null) =>
+        DualMode.Sync(ChangeColumnTypeAsync(fileSystem, table, column, type, now, async: false, default));
+
+    /// <inheritdoc cref="ChangeColumnType"/>
+    /// <remarks>
+    /// <c>dependents</c>, when given, is called with the column's path (in the schema's names) before it changes: it
+    /// refuses the change when expressions the kernel cannot read depend on the column (CHECK constraints, generated
+    /// columns; Spark's checkDependentExpressions).
+    /// </remarks>
+    public static async ValueTask<long?> ChangeColumnTypeAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now, bool async,
+        CancellationToken cancellationToken, Action<IReadOnlyList<string>>? dependents = null)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -162,6 +195,7 @@ public static partial class AlterTable
         if (!SchemaEvolution.WideningEnabled(table.Metadata, table.Protocol))
             throw new DeltaException(
                 $"Changing '{shown}' from {current} to {type} needs type widening: set {SchemaEvolution.EnableTypeWideningKey} to true first.");
+        dependents?.Invoke([.. steps.Select(s => s.Name)]);
 
         // The table's schema with the one type replaced, merged in as a widening write would: the change is recorded
         // where Spark records it (on the field, or on the nearest field with the path to the element, key or value).
@@ -171,12 +205,12 @@ public static partial class AlterTable
 
         // Spark records the field as asked for: its path as the name, the new type, its metadata before this change.
         StructField recorded = steps[^1].Kind == StepKind.Field
-            ? Copy(FieldAt(schema, steps), type: type)
+            ? FieldAt(schema, steps).With(type: type)
             : new StructField { Name = shown, Type = type, Nullable = steps[^1].Kind != StepKind.Key && ContainsNull(TypeAt(schema, steps[..^1])) };
-        return Transaction.Start(fileSystem, table, ChangeColumnOperation)
+        return await Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(recorded, shown))
             .SetMetadata(changed)
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
 
         static bool ContainsNull(DeltaType container) => container switch
         {
@@ -191,7 +225,11 @@ public static partial class AlterTable
     /// … DROP NOT NULL</c>. Committed even when it already may, as Spark commits it. Returns the version committed.
     /// </summary>
     /// <exception cref="DeltaException">The column does not exist, is a map key, or is an identity column.</exception>
-    public static long DropNotNull(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now = null)
+    public static long DropNotNull(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now = null) =>
+        DualMode.Sync(DropNotNullAsync(fileSystem, table, column, now, async: false, default));
+
+    /// <inheritdoc cref="DropNotNull"/>
+    public static async ValueTask<long> DropNotNullAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -210,7 +248,7 @@ public static partial class AlterTable
                 StructField field = FieldAt(schema, steps);
                 if (field.Metadata.ContainsKey(IdentityColumns.StartKey))
                     throw new DeltaException($"ALTER COLUMN is not supported for IDENTITY columns ('{shown}').");
-                recorded = Copy(field, nullable: true);
+                recorded = field.With(nullable: true);
                 changed = WithField(schema, steps, recorded);
                 break;
             default:
@@ -224,7 +262,7 @@ public static partial class AlterTable
                 recorded = new StructField { Name = shown, Type = TypeAt(schema, steps), Nullable = true };
                 break;
         }
-        return CommitChange(fileSystem, table, changed, recorded, shown, position: null, now);
+        return await CommitChangeAsync(fileSystem, table, changed, recorded, shown, position: null, now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -233,7 +271,11 @@ public static partial class AlterTable
     /// as Spark commits it. Returns the version committed.
     /// </summary>
     /// <exception cref="DeltaException">The column does not exist, or names an array element or a map key or value.</exception>
-    public static long SetComment(IWritableFileSystem fileSystem, Snapshot table, string column, string comment, DateTimeOffset? now = null)
+    public static long SetComment(IWritableFileSystem fileSystem, Snapshot table, string column, string comment, DateTimeOffset? now = null) =>
+        DualMode.Sync(SetCommentAsync(fileSystem, table, column, comment, now, async: false, default));
+
+    /// <inheritdoc cref="SetComment"/>
+    public static async ValueTask<long> SetCommentAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string comment, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -246,8 +288,8 @@ public static partial class AlterTable
         if (steps[^1].Kind != StepKind.Field)
             throw new DeltaException($"Can't add a comment to {shown}. Adding a comment to a map key/value or array element is not supported.");
         StructField field = FieldAt(schema, steps);
-        StructField commented = Copy(field, metadata: new Dictionary<string, string>(field.Metadata) { [CommentKey] = comment });
-        return CommitChange(fileSystem, table, WithField(schema, steps, commented), commented, shown, position: null, now);
+        StructField commented = field.With(metadata: new Dictionary<string, string>(field.Metadata) { [CommentKey] = comment });
+        return await CommitChangeAsync(fileSystem, table, WithField(schema, steps, commented), commented, shown, position: null, now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -262,7 +304,11 @@ public static partial class AlterTable
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The column or <paramref name="after"/> does not exist, or the column names an
     /// array element or a map key or value.</exception>
-    public static long MoveColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string? after, DateTimeOffset? now = null)
+    public static long MoveColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string? after, DateTimeOffset? now = null) =>
+        DualMode.Sync(MoveColumnAsync(fileSystem, table, column, after, now, async: false, default));
+
+    /// <inheritdoc cref="MoveColumn"/>
+    public static async ValueTask<long> MoveColumnAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string? after, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -277,8 +323,7 @@ public static partial class AlterTable
         var parent = (StructType)TypeAt(schema, steps[..^1]);
         StructField field = FieldAt(schema, steps);
         StructField? anchor = after is null ? null
-            : parent.Fields.FirstOrDefault(f => f.Name == after)
-              ?? parent.Fields.FirstOrDefault(f => string.Equals(f.Name, after, StringComparison.OrdinalIgnoreCase))
+            : FieldNamed(parent, after)
               ?? throw new DeltaException(steps.Count == 1
                   ? $"The column '{after}' is not in the table's schema."
                   : $"{Display(steps[..^1])} has no field '{after}'.");
@@ -290,25 +335,30 @@ public static partial class AlterTable
             fields.Insert(anchor is null ? 0 : fields.IndexOf(anchor) + 1, field);
             return new StructType(fields);
         });
-        return CommitChange(fileSystem, table, changed, field, shown, anchor is null ? "FIRST" : $"AFTER {anchor.Name}", now);
+        return await CommitChangeAsync(fileSystem, table, changed, field, shown, anchor is null ? "FIRST" : $"AFTER {anchor.Name}", now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Spark's <c>CHANGE COLUMN</c> commit: the field as changed (named by its path), the position when moved.</summary>
-    private static long CommitChange(
-        IWritableFileSystem fileSystem, Snapshot table, StructType schema, StructField recorded, string shown, string? position, DateTimeOffset? now)
+    private static ValueTask<long> CommitChangeAsync(
+        IWritableFileSystem fileSystem, Snapshot table, StructType schema, StructField recorded, string shown, string? position, DateTimeOffset? now,
+        bool async, CancellationToken cancellationToken)
     {
         Transaction transaction = Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(recorded, shown, typeName: true));
         if (position is not null) transaction.WithParameter("position", position);
         return transaction
             .SetMetadata(WithSchema(table.Metadata, schema, table.PartitionColumns, table.Metadata.Configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken);
     }
 
     /// <summary>The schema with the field the path ends in replaced.</summary>
     private static StructType WithField(StructType schema, List<Step> steps, StructField field) =>
         (StructType)Replace(schema, steps[..^1], 0, type => new StructType(
             [.. ((StructType)type).Fields.Select(f => f.Name == steps[^1].Name ? field : f)]));
+
+    /// <summary>A struct's field by name: the one of that exact name, else one of that name in another case.</summary>
+    private static StructField? FieldNamed(StructType type, string name) =>
+        type.Fields.FirstOrDefault(f => f.Name == name) ?? type.Fields.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
 
     private enum StepKind { Field, Element, Key, Value }
 
@@ -323,9 +373,11 @@ public static partial class AlterTable
     }
 
     /// <summary>The steps of a column path in the schema; field names match without regard to case.</summary>
-    private static List<Step> Resolve(StructType schema, string column)
+    private static List<Step> Resolve(StructType schema, string column) => Resolve(schema, ColumnNames.Split(column), column);
+
+    /// <summary>The steps of a column path given by its parts (<paramref name="column"/> names it in messages).</summary>
+    private static List<Step> Resolve(StructType schema, IReadOnlyList<string> parts, string column)
     {
-        IReadOnlyList<string> parts = ColumnNames.Split(column);
         List<Step> steps = [];
         DeltaType type = schema;
         foreach (string part in parts)
@@ -333,8 +385,7 @@ public static partial class AlterTable
             switch (type)
             {
                 case StructType s:
-                    StructField field = s.Fields.FirstOrDefault(f => f.Name == part)
-                        ?? s.Fields.FirstOrDefault(f => string.Equals(f.Name, part, StringComparison.OrdinalIgnoreCase))
+                    StructField field = FieldNamed(s, part)
                         ?? throw new DeltaException(steps.Count == 0
                             ? $"The column '{column}' is not in the table's schema."
                             : $"The column '{column}' is not in the table's schema: {Display(steps)} has no field '{part}'.");
@@ -408,7 +459,7 @@ public static partial class AlterTable
         return (type, step.Kind) switch
         {
             (StructType s, StepKind.Field) => new StructType(
-                [.. s.Fields.Select(f => f.Name == step.Name ? Copy(f, type: Replace(f.Type, steps, index + 1, change)) : f)]),
+                [.. s.Fields.Select(f => f.Name == step.Name ? f.With(type: Replace(f.Type, steps, index + 1, change)) : f)]),
             (ArrayType a, StepKind.Element) => new ArrayType(Replace(a.ElementType, steps, index + 1, change), a.ContainsNull),
             (MapType m, StepKind.Key) => new MapType(Replace(m.KeyType, steps, index + 1, change), m.ValueType, m.ValueContainsNull),
             (MapType m, StepKind.Value) => new MapType(m.KeyType, Replace(m.ValueType, steps, index + 1, change), m.ValueContainsNull),
@@ -416,12 +467,6 @@ public static partial class AlterTable
         };
     }
 
-    private static StructField Copy(
-        StructField field, string? name = null, DeltaType? type = null, bool? nullable = null, IReadOnlyDictionary<string, string>? metadata = null) => new()
-    {
-        Name = name ?? field.Name, Type = type ?? field.Type, Nullable = nullable ?? field.Nullable, Metadata = metadata ?? field.Metadata,
-        JsonMetadataKeys = field.JsonMetadataKeys,
-    };
 
     /// <summary>
     /// Rewrites the entries of <c>delta.dataSkippingStatsColumns</c> at or below the column <paramref name="steps"/>
@@ -449,10 +494,6 @@ public static partial class AlterTable
     }
 
     private static MetadataAction WithSchema(
-        MetadataAction metadata, StructType schema, IReadOnlyList<string> partitionColumns, IReadOnlyDictionary<string, string> configuration) => new()
-    {
-        Id = metadata.Id, Name = metadata.Name, Description = metadata.Description, FormatProvider = metadata.FormatProvider,
-        FormatOptions = metadata.FormatOptions, SchemaString = schema.ToJson(), PartitionColumns = partitionColumns,
-        Configuration = configuration, CreatedTime = metadata.CreatedTime,
-    };
+        MetadataAction metadata, StructType schema, IReadOnlyList<string> partitionColumns, IReadOnlyDictionary<string, string> configuration) =>
+        metadata.With(schema.ToJson(), partitionColumns, configuration);
 }

@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.NET.Core.Delta;
 using Pl = Polars.CSharp.Polars;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 
@@ -28,6 +29,9 @@ public enum GcsSignIn
 /// </summary>
 public static class RealGcs
 {
+    /// <summary>The tests on GCS: one at a time, cleaned up once all are done (a class's cleanup would take another's files).</summary>
+    public const string Collection = "Real GCS";
+
     private sealed record Settings(string Bucket, string? Project, string KeyFile);
 
     private static readonly Lazy<Settings?> s_settings = new(Load);
@@ -177,7 +181,8 @@ public sealed class RealGcsCleanup : IDisposable
 /// file, key JSON, access token), put-if-absent races, and the Delta kernel end to end.
 /// </summary>
 [Trait("RealCloud", "Gcs")]
-public sealed class RealCloudGcsTests : IClassFixture<RealGcsCleanup>
+[Collection(RealGcs.Collection)]
+public sealed class RealCloudGcsTests
 {
     private static string Backend => ObjectStoreFileSystem.ConfiguredBackend == ObjectStoreBackend.Native ? "native" : "managed";
 
@@ -199,22 +204,9 @@ public sealed class RealCloudGcsTests : IClassFixture<RealGcsCleanup>
     [InlineData(GcsSignIn.OAuthToken)]
     public void TheFileSystemContract_Holds(GcsSignIn signIn)
     {
-        var contract = new Contract(RealGcs.Args(signIn));
-        var checks = typeof(FileSystemContract).GetMethods(BindingFlags.Public | BindingFlags.Instance)
-            .Where(m => m.GetCustomAttribute<FactAttribute>() is not null).ToList();
-        Assert.True(checks.Count >= 10);
-        var failures = new List<string>();
-        foreach (MethodInfo check in checks)
-        {
-            try
-            {
-                check.Invoke(contract, null);
-            }
-            catch (TargetInvocationException e)
-            {
-                failures.Add($"{check.Name}: {e.InnerException?.GetType().Name}: {e.InnerException?.Message}");
-            }
-        }
+        // Large streamed files once: managed, with the key file.
+        var contract = new Contract(RealGcs.Args(signIn)) { LargeStreams = signIn == GcsSignIn.KeyFile && Backend == "managed" };
+        List<string> failures = FileSystemContract.RunAll(contract);
         Assert.True(failures.Count == 0, $"{Backend} {signIn}: " + string.Join("\n", failures));
     }
 

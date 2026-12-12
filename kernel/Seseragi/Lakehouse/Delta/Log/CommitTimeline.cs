@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
@@ -44,39 +45,40 @@ public sealed class CommitTimeline
 
     /// <summary>Reads the timeline of a table.</summary>
     /// <exception cref="DeltaTableNotFoundException">The location holds no Delta table.</exception>
-    public static CommitTimeline Load(IFileSystem fileSystem, IParquetReader? parquet = null)
+    public static CommitTimeline Load(IFileSystem fileSystem) => DualMode.Sync(LoadAsync(fileSystem, async: false, default));
+
+    /// <inheritdoc cref="Load(IFileSystem)"/>
+    public static async ValueTask<CommitTimeline> LoadAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-
-        List<LogFile> commits = LogSegment.ListCommits(fileSystem);
-        if (commits.Count == 0)
-            throw new DeltaTableNotFoundException("No Delta table found: the log directory holds no commit.");
-
-        // Keep the contiguous run that ends at the latest version: a gap means older commits were cleaned up.
-        int first = commits.Count - 1;
-        while (first > 0 && commits[first - 1].Version == commits[first].Version - 1) first--;
-        if (first > 0) commits.RemoveRange(0, first);
-
-        return Build(fileSystem, commits, Snapshot.Load(fileSystem, null, parquet).Metadata);
+        List<LogFile> commits = await ContiguousCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        return Build(fileSystem, commits, (await Snapshot.LoadHeadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false)).Metadata);
     }
 
     /// <summary>The timeline of a table whose latest metadata is already known.</summary>
-    internal static CommitTimeline Load(IFileSystem fileSystem, MetadataAction latestMetadata)
+    internal static CommitTimeline Load(IFileSystem fileSystem, MetadataAction latestMetadata) =>
+        DualMode.Sync(LoadAsync(fileSystem, latestMetadata, async: false, default));
+
+    /// <inheritdoc cref="Load(IFileSystem, MetadataAction)"/>
+    internal static async ValueTask<CommitTimeline> LoadAsync(IFileSystem fileSystem, MetadataAction latestMetadata, bool async, CancellationToken cancellationToken) =>
+        Build(fileSystem, await ContiguousCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false), latestMetadata);
+
+    /// <summary>The commits of the contiguous run that ends at the latest version: a gap means older commits were cleaned up.</summary>
+    private static async ValueTask<List<LogFile>> ContiguousCommitsAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
-        List<LogFile> commits = LogSegment.ListCommits(fileSystem);
+        List<LogFile> commits = await LogSegment.ListCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
         if (commits.Count == 0)
             throw new DeltaTableNotFoundException("No Delta table found: the log directory holds no commit.");
         int first = commits.Count - 1;
         while (first > 0 && commits[first - 1].Version == commits[first].Version - 1) first--;
         if (first > 0) commits.RemoveRange(0, first);
-        return Build(fileSystem, commits, latestMetadata);
+        return commits;
     }
 
     private static CommitTimeline Build(IFileSystem fileSystem, List<LogFile> commits, MetadataAction latestMetadata)
     {
         long inCommitFrom = long.MaxValue;
-        if (latestMetadata.Configuration.TryGetValue(InCommitTimestampsKey, out string? enabled)
-            && string.Equals(enabled, "true", StringComparison.OrdinalIgnoreCase))
+        if (TableFeatures.IsTrue(latestMetadata.Configuration, InCommitTimestampsKey))
         {
             // Without an enablement version the feature was on from the table's first commit.
             inCommitFrom = latestMetadata.Configuration.TryGetValue(EnablementVersionKey, out string? v) && long.TryParse(v, out long from)
@@ -89,43 +91,61 @@ public sealed class CommitTimeline
 
     /// <summary>The commit time of a version.</summary>
     /// <exception cref="DeltaException">The commit of the version is not in the log.</exception>
-    public DateTimeOffset TimestampOf(long version) => DateTimeOffset.FromUnixTimeMilliseconds(MillisAt(IndexOf(version)));
+    public DateTimeOffset TimestampOf(long version) => DualMode.Sync(TimestampOfAsync(version, async: false, default));
+
+    /// <inheritdoc cref="TimestampOf"/>
+    public async ValueTask<DateTimeOffset> TimestampOfAsync(long version, bool async, CancellationToken cancellationToken) =>
+        DateTimeOffset.FromUnixTimeMilliseconds(await MillisAtAsync(IndexOf(version), async, cancellationToken).ConfigureAwait(false));
 
     /// <summary>The latest version committed at or before a time; the latest version when the time is after it.</summary>
     /// <exception cref="DeltaException">The time is before the earliest commit still in the log.</exception>
-    public long VersionAsOf(DateTimeOffset timestamp)
+    public long VersionAsOf(DateTimeOffset timestamp) => DualMode.Sync(VersionAsOfAsync(timestamp, async: false, default));
+
+    /// <inheritdoc cref="VersionAsOf"/>
+    public async ValueTask<long> VersionAsOfAsync(DateTimeOffset timestamp, bool async, CancellationToken cancellationToken) =>
+        await VersionAtOrBeforeAsync(timestamp, async, cancellationToken).ConfigureAwait(false)
+        ?? throw new DeltaException(
+            $"The time {timestamp:O} is before the earliest version still in the log (version {EarliestVersion}, committed at {await TimestampOfAsync(EarliestVersion, async, cancellationToken).ConfigureAwait(false):O}).");
+
+    /// <summary>The latest version committed at or before a time (the latest version when the time is after it), or null when the time is before the earliest commit still in the log.</summary>
+    internal async ValueTask<long?> VersionAtOrBeforeAsync(DateTimeOffset timestamp, bool async, CancellationToken cancellationToken)
     {
         long target = timestamp.ToUnixTimeMilliseconds();
-        if (MillisAt(0) > target)
-            throw new DeltaException(
-                $"The time {timestamp:O} is before the earliest version still in the log (version {EarliestVersion}, committed at {TimestampOf(EarliestVersion):O}).");
+        if (await MillisAtAsync(0, async, cancellationToken).ConfigureAwait(false) > target) return null;
 
         // Times increase with the version, so the answer is the last index whose time is not after the target.
         int low = 0, high = _commits.Count - 1;
         while (low < high)
         {
             int mid = low + (high - low + 1) / 2;
-            if (MillisAt(mid) <= target) low = mid;
+            if (await MillisAtAsync(mid, async, cancellationToken).ConfigureAwait(false) <= target) low = mid;
             else high = mid - 1;
         }
         return _commits[low].Version;
     }
 
     /// <summary>The earliest version committed at or after a time, or null when the time is after the last commit.</summary>
-    public long? VersionAtOrAfter(DateTimeOffset timestamp)
+    public long? VersionAtOrAfter(DateTimeOffset timestamp) => DualMode.Sync(VersionAtOrAfterAsync(timestamp, async: false, default));
+
+    /// <inheritdoc cref="VersionAtOrAfter"/>
+    public async ValueTask<long?> VersionAtOrAfterAsync(DateTimeOffset timestamp, bool async, CancellationToken cancellationToken)
     {
         long target = timestamp.ToUnixTimeMilliseconds();
-        if (MillisAt(_commits.Count - 1) < target) return null;
+        if (await MillisAtAsync(_commits.Count - 1, async, cancellationToken).ConfigureAwait(false) < target) return null;
 
         int low = 0, high = _commits.Count - 1;
         while (low < high)
         {
             int mid = low + (high - low) / 2;
-            if (MillisAt(mid) >= target) high = mid;
+            if (await MillisAtAsync(mid, async, cancellationToken).ConfigureAwait(false) >= target) high = mid;
             else low = mid + 1;
         }
         return _commits[low].Version;
     }
+
+    /// <summary>The file of the commit of a version, as the log lists it (a catalog's ratified commit may not be published yet).</summary>
+    /// <exception cref="DeltaException">The commit of the version is not in the log.</exception>
+    internal string PathOf(long version) => _commits[IndexOf(version)].Entry.Path;
 
     private int IndexOf(long version)
     {
@@ -135,15 +155,14 @@ public sealed class CommitTimeline
         return (int)index;
     }
 
-    private long MillisAt(int index)
+    private async ValueTask<long> MillisAtAsync(int index, bool async, CancellationToken cancellationToken)
     {
         long version = _commits[index].Version;
         if (version < _inCommitFrom) return _fileTimes[index];
 
         if (_inCommitCache.TryGetValue(version, out long cached)) return cached;
-        byte[] content = _fileSystem.ReadAll(_commits[index].Entry.Path)
-            ?? throw new DeltaException($"The commit of version {version} disappeared while reading the log.");
-        foreach (DeltaAction action in ActionParser.ParseCommit(content))
+        foreach (DeltaAction action in await ActionParser.ParseFileAsync(_fileSystem, _commits[index].Entry.Path, async, cancellationToken).ConfigureAwait(false)
+            ?? throw new DeltaException($"The commit of version {version} disappeared while reading the log."))
         {
             if (action is CommitInfoAction { InCommitTimestamp: long time })
             {

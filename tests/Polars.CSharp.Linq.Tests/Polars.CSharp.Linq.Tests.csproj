@@ -29,8 +29,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- DuckDB's TPC-DS texts (tpcds_queries()), read by the SQL frontend tests. -->
+    <None Include="Sql/Tpcds/*.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
-    <ProjectReference Include="..\..\kernel\Polars.NET.Linq\Polars.NET.Linq.fsproj" />
   </ItemGroup>
 
 </Project>

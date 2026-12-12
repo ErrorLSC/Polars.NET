@@ -6,8 +6,8 @@ using System.Runtime.CompilerServices;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using Polars.NET.Core.Wrappers;
-using Kaminari.Sazanami.Arrow;
-using Kaminari.Sazanami.Helpers;
+using Kaminari.Sazanami.Marshalling;
+using Kaminari.Sazanami.Data.Mapping;
 
 namespace Polars.NET.Core.Helpers;
 
@@ -50,7 +50,7 @@ public static class SeriesFactory
     /// <summary>
     /// Generic type entry for Series create
     /// </summary>
-    public static SeriesHandle CreateGenericType<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.Interfaces)] T>(string name, IEnumerable<T> data)
+    public static SeriesHandle CreateGenericType<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string name, IEnumerable<T> data)
     {
         // 1. Array fast path 
         if (data is T[] array)
@@ -72,7 +72,7 @@ public static class SeriesFactory
         else if (data is Array arr && arr.Rank > 1)
         {
             // Not Create(string, Array): an array of rank 2 never takes its run-time generic path (enums are rank 1).
-            var fixedHandle = CreateFixedArray(name, arr) ?? CreateFromArrowViaReflection(name, arr);
+            var fixedHandle = CreateFixedArray(name, arr) ?? throw MultiDimensional(arr);
             if (fixedHandle != null && !fixedHandle.IsInvalid)
             {
                 return fixedHandle;
@@ -90,9 +90,8 @@ public static class SeriesFactory
             }
         }
 
-        // 3. Arrow
-        using var arrowArray = ArrowConverter.Build(data);
-        return ArrowFfiBridge.ImportSeries(name, arrowArray);
+        // 3. Arrow, built in native memory (Sazanami's column builder)
+        return FromColumnBuilder(name, data);
     }
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static SeriesHandle CreateSpan<T>(string name, ReadOnlySpan<T> data)
@@ -751,18 +750,59 @@ public static class SeriesFactory
     }
 
     // --- Helpers ---
+    [RequiresDynamicCode("Arrays of element types only known at run time (enums, nested types) build generic code; with native AOT, use the typed overloads.")]
     private static SeriesHandle CreateFromArrowViaReflection(string name, Array array)
     {
-        if (array.Rank != 1)
+        if (array.Rank != 1) throw MultiDimensional(array);
+
+        // The column builder of the runtime element type (reflection).
+        Type elementType = array.GetType().GetElementType()!;
+        try
         {
-            throw new NotSupportedException(
-                $"Multi-dimensional arrays are only supported for numeric element types, not '{array.GetType()}'.");
+            return (SeriesHandle)FromColumnBuilderDef.MakeGenericMethod(elementType).Invoke(null, [name, array])!;
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Throw(ex.InnerException);
+            throw;
+        }
+    }
+
+    private static NotSupportedException MultiDimensional(Array array) =>
+        new($"Multi-dimensional arrays are only supported for numeric element types, not '{array.GetType()}'.");
+
+    private static readonly MethodInfo FromColumnBuilderDef =
+        typeof(SeriesFactory).GetMethod(nameof(FromColumnBuilder), BindingFlags.NonPublic | BindingFlags.Static)!;
+
+    private static readonly MethodInfo CastDef = typeof(Enumerable).GetMethod(nameof(Enumerable.Cast), BindingFlags.Public | BindingFlags.Static)!;
+
+    /// <summary>
+    /// The values as one Arrow array built in native memory (Sazanami's column builder), imported as a Series. Objects
+    /// whose first non-null value is a class (not a string) are read as that class (a struct column) when they all are;
+    /// other objects as their text (always under native AOT, which cannot make the class's builder at run time).
+    /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "Objects are read as their run-time class as before: reflection by design.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Guarded by RuntimeFeature.IsDynamicCodeSupported, which the analyzer of a net8.0 target does not see as a guard.")]
+    private static SeriesHandle FromColumnBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string name, IEnumerable<T> data)
+    {
+        if (RuntimeFeature.IsDynamicCodeSupported && typeof(T) == typeof(object)
+            && data.FirstOrDefault(static v => v is not null)?.GetType() is { IsClass: true } runtime && runtime != typeof(string))
+        {
+            try
+            {
+                object typed = CastDef.MakeGenericMethod(runtime).Invoke(null, [data])!;
+                return (SeriesHandle)FromColumnBuilderDef.MakeGenericMethod(runtime).Invoke(null, [name, typed])!;
+            }
+            catch (TargetInvocationException ex) when (ex.InnerException is InvalidCastException)
+            {
+                // Objects of several classes: their text, below.
+            }
         }
 
-        // ArrowConverter.Build<T> for the runtime element type (reflection; formerly a dynamic call).
-        using var arrowArray = ArrowConverter.BuildSingleColumn(array)
-            ?? throw new NotSupportedException($"Cannot convert '{array.GetType()}' to an Arrow array.");
-        return ArrowFfiBridge.ImportSeries(name, arrowArray);
+        using var builder = new Kaminari.Sazanami.Data.Building.ArrowColumnBuilder<T>();
+        foreach (T value in data) builder.Append(value);
+        using var array = builder.ExportArray();
+        return ArrowFfiBridge.ImportSeries(name, array);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

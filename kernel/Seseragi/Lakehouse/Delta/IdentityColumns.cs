@@ -50,10 +50,10 @@ public static class IdentityColumns
 
     /// <summary>The identity columns of a schema (top-level columns only, as Delta allows them).</summary>
     /// <exception cref="DeltaProtocolException">An identity column is not a long, or its metadata is incomplete.</exception>
-    public static IReadOnlyList<IdentityColumn> Of(StructType schema)
+    public static List<IdentityColumn> Of(StructType schema)
     {
         ArgumentNullException.ThrowIfNull(schema);
-        var result = new List<IdentityColumn>();
+        List<IdentityColumn> result = [];
         foreach (StructField field in schema.Fields)
         {
             if (!field.Metadata.Keys.Any(k => k.StartsWith("delta.identity.", StringComparison.Ordinal))) continue;
@@ -118,7 +118,7 @@ public static class IdentityColumns
         ArgumentNullException.ThrowIfNull(marks);
         if (marks.Count == 0) return metadata;
         StructType schema = StructType.Parse(metadata.SchemaString);
-        var fields = schema.Fields.Select(field =>
+        StructField[] fields = [.. schema.Fields.Select(field =>
         {
             if (!marks.TryGetValue(field.Name, out long mark)) return field;
             var values = new Dictionary<string, string>(field.Metadata, StringComparer.Ordinal)
@@ -133,8 +133,8 @@ public static class IdentityColumns
                 Metadata = values,
                 JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { HighWaterMarkKey },
             };
-        }).ToList();
-        return WithSchema(metadata, new StructType(fields).ToJson());
+        })];
+        return metadata.With(new StructType(fields).ToJson());
     }
 
     /// <summary>
@@ -151,10 +151,4 @@ public static class IdentityColumns
             .ToDictionary(c => c.Name, c => now[c.Name]);
         return WithHighWaterMarks(target, marks);
     }
-
-    private static MetadataAction WithSchema(MetadataAction m, string schemaString) => new()
-    {
-        Id = m.Id, Name = m.Name, Description = m.Description, FormatProvider = m.FormatProvider, FormatOptions = m.FormatOptions,
-        SchemaString = schemaString, PartitionColumns = m.PartitionColumns, Configuration = m.Configuration, CreatedTime = m.CreatedTime,
-    };
 }

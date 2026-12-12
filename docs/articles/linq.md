@@ -1,6 +1,6 @@
 # LINQ Provider (`IQueryable`) & F# Query CE
 
-Polars.NET contains a production-grade LINQ expression-tree compiler (`Polars.NET.Linq`) that translates standard C# `IQueryable<T>` queries and F# `query { }` computation expressions into a logical plan, [optimizes it](#_10-how-queries-are-optimized), and runs it as a native Rust `LazyFrame`. All 22 TPC-H and 99 TPC-DS queries are written as LINQ in the test suite and run natively. Results follow .NET semantics, as defined by the [LINQ Semantics Contract](/articles/linq-semantics).
+Polars.NET contains a production-grade LINQ expression-tree compiler (in `Polars.NET.Core`, which `Polars.CSharp` and `Polars.FSharp` reference) that translates standard C# `IQueryable<T>` queries and F# `query { }` computation expressions into a logical plan, [optimizes it](#_10-how-queries-are-optimized), and runs it as a native Rust `LazyFrame`. All 22 TPC-H and 99 TPC-DS queries are written as LINQ in the test suite and run natively. Results follow .NET semantics, as defined by the [LINQ Semantics Contract](/articles/linq-semantics).
 
 When a query is fully pushed down, Polars executes multithreaded SIMD kernels in Rust and directly yields a `DataFrame` **without allocating a single intermediate .NET row object**.
 
@@ -263,7 +263,8 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `Split(sep[, count][, StringSplitOptions.None])`, `Split(sep)[i]`, `Normalize([form])`, `CompareTo(other)` | The separator must be a constant, and the count a constant up to 32. Other options or larger counts run as a managed UDF |
 | `Equals(other[, StringComparison])`, `string.Equals(a, b[, StringComparison])` | |
 | `string.IsNullOrEmpty`, `string.IsNullOrWhiteSpace` | |
-| `a + b`, `string.Concat(a, b, ...)`, interpolation, `string.Format(constantFormat, ...)`, `string.Join(constantSep, items)` | A null operand reads as `""`. A format with an alignment or specifier (`{0,8}`, `{0:F2}`) or escaped braces runs as a managed UDF, as does `string.Concat(x)` with one non-string argument |
+| `a + b`, `string.Concat(a, b, ...)`, interpolation, `string.Format(constantFormat, ...)`, `string.Join(constantSep, items)` | A null operand reads as `""`; values are written as .NET writes them (see *Strings*). A format with an alignment or specifier (`{0,8}`, `{0:F2}`) or escaped braces runs as a managed UDF |
+| `x.ToString()`, `x.ToString(culture)` and `Convert.ToString(x)` of numbers, `bool`, `DateTime`, `DateOnly`, `TimeOnly` | As .NET writes them under the current culture or the one given (see *Strings*) |
 | `char.ToUpper(c)`, `char.ToLower(c)` and the invariant forms | |
 | `Encoding.UTF8.GetByteCount(s)` | Any other `Encoding` runs as a managed UDF |
 | `Math` / `MathF`: `Abs`, `Ceiling`, `Floor`, `Truncate`, `Sign`, `Round` (digits, `MidpointRounding`), `Min`, `Max`, `Clamp`, `Sqrt`, `Cbrt`, `Exp`, `Log`, `Log2`, `Log10`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Atan2`, `Sinh`, `Cosh`, `Tanh`, `Pow`, `PI`, `E`, `Tau` | `MathF` results are `Float64` columns |
@@ -271,18 +272,21 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `decimal.Round`, `Floor`, `Ceiling`, `Truncate`, `ToDouble` and the other `decimal.ToXxx` conversions; `d.ToString()`, `d.ToString("F2")` | Only `F` formats are native |
 | `int`, `long`, `short`, `byte`, `sbyte`, `uint`, `ulong`, `ushort`, `decimal`, `double`, `bool` `.Parse(s)` | A failed parse gives null |
 | `Convert.ToInt16/32/64`, `ToUInt16/32/64`, `ToByte`, `ToSByte`, `ToDecimal`, `ToDouble`, `ToSingle`, `ToBoolean` over a string; `Convert.ToInt32(s, base)`, `Convert.ToInt64(s, base)`; `ToHexString`, `FromHexString`, `ToBase64String`, `FromBase64String` | |
-| Numeric casts `(int)x`, `(double)x`, ... | Follow `Query Semantics` (wrap or saturate) |
+| `Convert.ToXxx` between numbers and `bool` (also of a boxed value, and with an `IFormatProvider`); `Convert.ToString(bool)` | As in .NET: a floating or decimal value converted to an integer is rounded half to even, and a value out of range (or NaN) gives null (see *Where .NET would throw*); `ToBoolean(x)` is `x != 0`; a null string or boxed null converts to 0; `Convert.ToDateTime(s)` is `DateTime.Parse(s)` |
+| `double.IsNaN`, `IsInfinity`, `IsPositiveInfinity`, `IsNegativeInfinity`, `IsFinite`, `IsRealNumber`, `IsNormal`, `IsSubnormal`, `IsInteger`, `IsEvenInteger`, `IsOddInteger`, and the same on `float` and `Half` | `IsNegative`, `IsPositive` and `IsPow2` run as a managed UDF |
+| `char.IsDigit`, `IsNumber`, `IsLetter`, `IsLetterOrDigit`, `IsUpper`, `IsLower`, `IsPunctuation`, `IsSymbol`, `IsSeparator`, `IsControl`, `IsWhiteSpace` (also `(s, index)`), `IsAscii`, `IsAsciiDigit`, `IsAsciiLetter` and the other `IsAsciiXxx` | Unicode categories as .NET classifies them, for every char a string can hold |
+| Numeric casts `(int)x`, `(double)x`, ... | Follow `Query Semantics` (wrap or saturate). A `decimal` cast to an integer truncates, as in .NET; out of range (where .NET throws, checked or not) it gives null |
 | `DateTime`, `DateOnly`, `TimeOnly`, `DateTimeOffset`: `Year`, `Month`, `Day`, `DayOfYear`, `DayOfWeek`, `Hour`, `Minute`, `Second`, `Millisecond`, `Microsecond`, `Nanosecond`, `Date`, `TimeOfDay` | |
 | `AddDays`, `AddHours`, `AddMinutes`, `AddSeconds` | The amount must be a constant |
 | `TimeSpan`: `TotalDays`, `TotalHours`, `TotalMinutes`, `TotalSeconds`, `TotalMilliseconds`, `TotalMicroseconds`, `TotalNanoseconds`, `Days`, `Hours`, `Minutes`, `Seconds`, `Milliseconds`, `Microseconds`, `Nanoseconds`, also on a date subtraction | |
-| `ToString(constantFormat)`, `DateTime.Parse`, `DateTime.ParseExact`, `DateOnly.Parse`, `DateOnly.ParseExact`, `TimeOnly.Parse`, `TimeOnly.ParseExact`, `DateTime.IsLeapYear` | |
+| `ToString(constantFormat)`, `DateTime.Parse`, `DateTime.ParseExact`, `DateOnly.Parse`, `DateOnly.ParseExact`, `TimeOnly.Parse`, `TimeOnly.ParseExact`, `DateTime.IsLeapYear` | `Parse` reads ISO 8601 text (`2024-01-02`, `2024-01-02 10:00`, `2024-01-02T10:00:00.25`) row by row; other text takes one format inferred from the column's first value, so use `ParseExact` for it. Values keep microseconds |
 | `Regex.IsMatch`, `Regex.Count`, `Regex.Split`, `Regex.Replace`, `Regex.Match(...).Success`, `.Value`, `.Groups[i].Value`, `.Groups["name"].Value`, `Regex.Matches(...).Count`, `Regex.Matches(...).Select(m => m.Value)`, `Regex.Escape` | Static or instance form, with a constant pattern. Any other `Matches` selector runs as a managed UDF. `RegexOptions.IgnoreCase`, `Multiline`, `Singleline` and `IgnorePatternWhitespace` are honored. A pattern the Rust engine rejects, such as one with lookaround, runs as a managed UDF |
 | `JsonDocument.Parse(s).RootElement.GetProperty(k)...GetString()/GetInt32()/GetInt64()/GetDouble()/GetSingle()/GetDecimal()/GetBoolean()/GetInt16()/GetByte()`, `JsonNode.Parse(s)["k"]`, `(int)node`, `node.GetValue<T>()`, `JsonSerializer.Deserialize<T>(s).Member`, `JsonSerializer.Serialize(value)` | Paths must be constants; serializer options are not honored |
 | List columns: `arr[i]`, `Length`, `Count`, `Count()`, `Contains(x)`, `First()`, `Last()`, `ElementAt(i)`, `Sum()`, `Average()`, `Min()`, `Max()`, `Distinct()`, `Reverse()`, `Order()`, `OrderDescending()`, `OrderBy(x => x)`, `OrderByDescending(x => x)`, `Any()`, `Any(pred)`, `All(pred)`, `Select(selector)`, `Take(n)`, `TakeLast(n)`, `Skip(n)`, `string.Join(sep, list)` | `Union`, `Intersect` and `Except` are native between two list columns; with an in-memory operand they run on the client |
 | `collection.Contains(x.Id)` over an in-memory collection | Compiles to an `IN` predicate |
 | `SelectMany(x => x.Tags)` | Compiles to `Explode` |
 | Group aggregates: `Sum`, `Average`, `Min`, `Max`, `Count`, `LongCount`, `First`, `FirstOrDefault`, `Last`, `LastOrDefault`, `ElementAt`, `MinBy(...).Member`, `MaxBy(...).Member`, `ToList`, `ToArray`, `string.Join(sep, g.Select(...))`, composed with `Where`, `Select`, `OrderBy`, `ThenBy`, `Take`, `Skip`, `Distinct`, `DistinctBy` | |
-| `enum.ToString()`, `enum.Equals(other)`, `enum.HasFlag(flag)`, `(int)e`, `(Enum)i` | |
+| `enum.ToString()`, `enum.ToString("G")`, `enum.ToString("D")`, `enum.Equals(other)`, `enum.HasFlag(flag)`, `enum.CompareTo(other)`, `(int)e`, `(Enum)i`, `Enum.GetName`, `Enum.IsDefined`, `Enum.Parse` (with or without `ignoreCase`), `Convert.ToString(e)`, `Convert.ToInt32(e)` and the other `Convert.ToXxx` | See `Enums` under `Query Semantics`. `ToString("X")` and `ToString("F")` run as managed UDFs |
 | `Nullable<T>.Value`, `.HasValue`, `x == null`, `x != null`, `a ?? b`, `x ? a : b` | |
 | Operators `+ - * / % && \|\| ! & \| ^`, `<<` and `>>` with a constant count, comparisons | Follow `Query Semantics` |
 
@@ -290,7 +294,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 
 These members are not translated. Those that take row values run as managed UDFs by default, and the others follow the client evaluation policy:
 
-* **Managed UDF**: `AddMonths`, `AddYears`, `AddMilliseconds`, `AddDays(columnValue)`, `int.ToString()`, `double.ToString(format)`, `double.IsNaN`, `float.Parse`, `Guid.Parse`, `char.IsDigit` and the other `char.IsXxx`, `Count(predicate)` and `Sum(selector)` over a list column.
+* **Managed UDF**: `AddMonths`, `AddYears`, `AddMilliseconds`, `AddDays(columnValue)`, `double.ToString(format)`, `float.Parse`, `Guid.Parse`, `Count(predicate)` and `Sum(selector)` over a list column.
 * **Client evaluation**: a method that takes the whole row object, and any other expression with no translation and no column inputs. Under the Strict policy it throws `PolarsPushdownException` in `Where`, and runs on the client in a final `Select`.
 
 ---
@@ -665,11 +669,27 @@ For `double`, `float` and `Half`:
   (`(byte)-2.7 == 254`); the provider deliberately follows .NET 11 on every runtime.
 * `decimal` values are fixed-point in Polars. A decimal division keeps 18 fractional digits (C# keeps up to 28
   significant digits), and a value carries its column's scale, so `ToString()` may print `2.500` for `2.5m`.
+* Conversions between `decimal` and `double` / `float` follow .NET 11 on every runtime. `(double)m` and `(float)m`
+  give the nearest value, rounded once. `(decimal)x` converts the exact binary value of `x` (`(decimal)0.1f` is
+  `0.100000001490116119`, where .NET 10 gave `0.1`) and keeps 18 fractional digits, rounded as
+  `Math.Round(value, 18)`. `NaN`, an infinity or a value of `1e20` or more in magnitude gives null (.NET throws
+  `OverflowException` below 7.9e28 only for `NaN` and infinities: `System.Decimal` holds up to 7.9e28, the
+  provider's decimals 20 integer digits). A conversion of a captured
+  variable or constant (`(decimal)threshold`) is computed by .NET before the query runs, so it follows the
+  runtime the application runs on.
 
 ### Strings
 
 * Concatenation (`a + b`, `string.Concat`, `string.Format`, interpolation, `string.Join`) reads null as `""`, as in
   .NET.
+* A value's text (concatenation, interpolation, `string.Format`, `ToString()`, `Convert.ToString`) is .NET's under the
+  current culture, or the culture a call names (`x.ToString(CultureInfo.InvariantCulture)`): `double` and `float` in
+  .NET's shortest round-trip form (`2`, `1E+17`, `1E-05`, `-0`, `∞`), integers and `decimal` with the culture's signs
+  and decimal separator, `bool` as `True` / `False`, `DateTime`, `DateOnly` and `TimeOnly` by the culture's general
+  patterns (`12/31/2023 10:05:00 AM` in en-US). The culture is the one current when the query is compiled; a query
+  compiled under another culture is compiled again. A `decimal` keeps its column's scale (`2.50` in a `decimal(10, 2)`
+  column), where .NET keeps each value's own; the text of a date in a culture with another calendar (Thai Buddhist,
+  Persian, ...) or non-English month, day or AM/PM names is left to .NET, as a managed UDF.
 * **Strings sort and compare ordinally**, by Unicode code point: `"Banana" < "apple" < "äpfel"`. This applies to
   `OrderBy`, `ThenBy`, `Min` / `Max` over strings, and `CompareTo`. .NET defaults to the current culture, so orderings over mixed-case or
   accented text can differ from LINQ to Objects. `string.Compare(a, b, ...)` is evaluated exactly as in .NET.
@@ -677,15 +697,35 @@ For `double`, `float` and `Half`:
   `DistinctBy(..., comparer)`, `GroupBy(..., comparer)`) is not translated. The whole query is evaluated in .NET
   under the client evaluation policy: Strict raises `PolarsPushdownException`, Allow runs it with LINQ to Objects.
 
+### Enums
+
+* A .NET enum is read from a Polars `Enum` column (what `DataFrame.From` writes: its member names in the order of their
+  values), from an integer column of its values, or from a column of its member names (`String` or `Categorical`, as
+  files written elsewhere hold them). A `[Flags]` enum is stored as its integer.
+* Comparisons, sorting (`OrderBy`, `ThenBy`) and `Min` / `Max` follow the members' values, as in .NET, in every
+  layout: over names, `x.Side > Side.Buy` compares with the names of the members whose values are greater.
+* A column of names holds member names exactly, as written: an alias (a second member of the same value) reads as
+  its value; any other text (another case, a number) fails materialization with `FormatException`.
+* `Enum.GetName` gives null for a value no member has, `ToString()` its number, as in .NET.
+
 ### Where .NET would throw
 
 Polars does not raise per-row exceptions, so a few operations that throw in .NET produce null instead (as EF Core
 does):
 
 * indexing past the end of a list or array, `Substring` beyond the string's length;
+* a key a dictionary lacks (`d[k]` on a map column; `GetValueOrDefault` gives the default as in .NET), and any member
+  of a null dictionary (`ContainsKey`, `Count`, `Keys`, ...);
 * a member or method called on a null value (`x.Name.Length` with `Name` null);
-* a failed `Parse` (`int.Parse`, `DateTime.Parse`);
-* integer or decimal division or remainder by zero.
+* a failed `Parse` (`int.Parse`, `DateTime.Parse`, `Enum.Parse` of text that is neither a member's name nor a number;
+  a comma-separated list of names is not combined);
+* integer or decimal division or remainder by zero;
+* a conversion out of range or of `NaN` that .NET checks: `checked((int)x)`, a `decimal` cast to an integer,
+  `Convert.ToInt32(x)` and the other `Convert.ToXxx` between numbers, `(decimal)x` of a `double` or `float`.
+
+The engine evaluates every row of an expression, both sides of `&&` and `?:` included, and merges consecutive
+`Where` filters, so an operation that failed would fail on rows your query guards against
+(`!double.IsNaN(x.D) && (decimal)x.D > 0m`); the null keeps such queries working as in .NET.
 
 If such a null reaches a non-nullable member of your result type, materialization throws
 `InvalidOperationException` naming the member and the column, so it never silently becomes `0` or `default`.

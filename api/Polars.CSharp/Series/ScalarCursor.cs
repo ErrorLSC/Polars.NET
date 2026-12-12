@@ -6,7 +6,7 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Helpers;
 using Pl = Polars.CSharp.Polars;
-using Kaminari.Sazanami.Arrow;
+using Kaminari.Sazanami.Data.Mapping;
 
 namespace Polars.CSharp;
 
@@ -280,6 +280,7 @@ public partial class Series : IDisposable
                 DataTypeKind.List => GetValue<object>(index),
                 DataTypeKind.Struct => GetValue<object>(index),
                 DataTypeKind.Array => GetValue<object>(index),
+                DataTypeKind.Map => GetValue<object>(index),
 
                 _ => throw new NotSupportedException($"Indexer not supported for type {DataType.Kind}")
             };

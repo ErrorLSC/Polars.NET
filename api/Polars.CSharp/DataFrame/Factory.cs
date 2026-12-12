@@ -7,7 +7,9 @@ using System.Diagnostics.CodeAnalysis;
 using System.Buffers;
 using Polars.NET.Core.Wrappers;
 using Pl = Polars.CSharp.Polars;
-using Kaminari.Sazanami.Arrow;
+using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Data.Database;
+using Kaminari.Sazanami.Data.Mapping;
 
 namespace Polars.CSharp;
 
@@ -214,7 +216,7 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// </summary>
     public static DataFrame FromEnumerable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data, int batchSize = 100_000, Apache.Arrow.Schema? providedSchema = null)
     {
-        var schema = providedSchema ?? ArrowConverter.GetSchemaFromType<T>();
+        var schema = providedSchema ?? ArrowRowBuilder<T>.Schema;
         var stream = data.ToArrowBatches(batchSize);
 
         var handle = ArrowStreamInterop.ImportEager(stream, schema);
@@ -270,13 +272,16 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
             var overrides = schemaOverrides?.Consume();
 
             IReadOnlyList<string>? targetKeys = actualSchema?.Keys.ToList();
+            // Nested dictionaries of object values are records (structs) unless the schema makes their column a map.
+            HashSet<string> mapColumns = [.. MapColumns(actualSchema), .. MapColumns(overrides)];
 
             // 1. Single-call ingestion into native DataFrameHandle via Core
             var handle = DataFrameBuilder.FromDicts(
                 data,
                 targetKeys,
                 strict,
-                (int?)inferSchemaLength
+                (int?)inferSchemaLength,
+                mapColumns.Count > 0 ? mapColumns : null
             );
 
             var df = new DataFrame(handle);
@@ -309,6 +314,9 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
             }
 
             return df;
+
+            static IEnumerable<string> MapColumns(IReadOnlyDictionary<string, DataType>? columns) =>
+                columns is null ? [] : columns.Where(static c => c.Value.Kind == DataTypeKind.Map).Select(static c => c.Key);
         }
         finally
         {

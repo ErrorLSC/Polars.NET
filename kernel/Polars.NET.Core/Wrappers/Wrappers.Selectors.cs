@@ -14,10 +14,17 @@ public readonly partial struct PolarsWrapper
     /// Select columns by name.
     /// </summary>
     public static SelectorHandle SelectorCols(string[] names)
-        => ErrorHelper.Check(NativeBindings.pl_selector_cols(names, (nuint)names.Length));
+    {
+        // Null names would reach the engine as null pointers (a panic there).
+        ArgumentNullException.ThrowIfNull(names);
+        if (Array.IndexOf(names, null) >= 0) throw new ArgumentException("A column name is null.", nameof(names));
+        return ErrorHelper.Check(NativeBindings.pl_selector_cols(names, (nuint)names.Length));
+    }
 
     public static SelectorHandle SelectorExclude(SelectorHandle sel, string[] names)
     {
+        ArgumentNullException.ThrowIfNull(names);
+        if (Array.IndexOf(names, null) >= 0) throw new ArgumentException("A column name is null.", nameof(names));
         var h = NativeBindings.pl_selector_exclude(sel, names, (nuint)names.Length);
         sel.TransferOwnership();
         return ErrorHelper.Check(h);
@@ -58,6 +65,7 @@ public readonly partial struct PolarsWrapper
     public static SelectorHandle SelectorEnum() => ErrorHelper.Check(NativeBindings.pl_selector_enum_type());
     public static SelectorHandle SelectorNested() => ErrorHelper.Check(NativeBindings.pl_selector_nested());
     public static SelectorHandle SelectorStruct() => ErrorHelper.Check(NativeBindings.pl_selector_struct());
+    public static SelectorHandle SelectorMap() => ErrorHelper.Check(NativeBindings.pl_selector_map());
     public static SelectorHandle SelectorTemporal() => ErrorHelper.Check(NativeBindings.pl_selector_temporal());
     public static SelectorHandle SelectorList(SelectorHandle? selector)
     {

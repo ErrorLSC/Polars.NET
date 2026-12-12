@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
@@ -19,8 +20,8 @@ internal sealed record HttpOptions(string? ProxyUrl, string? ProxyCaPem, string?
     public static readonly HttpOptions Default = new(null, null, null, false);
 
     /// <summary>The configuration keys these options come from (canonical client key names).</summary>
-    public static readonly IReadOnlySet<string> Keys =
-        new HashSet<string>(StringComparer.Ordinal) { "proxy_url", "proxy_ca_certificate", "proxy_excludes", "allow_invalid_certificates" };
+    public static readonly FrozenSet<string> Keys =
+        FrozenSet.ToFrozenSet(["proxy_url", "proxy_ca_certificate", "proxy_excludes", "allow_invalid_certificates"]);
 
     /// <summary>What tells option sets apart (for sharing clients and credentials).</summary>
     public string Key => string.Join('\0', ProxyUrl ?? "", ProxyCaPem ?? "", ProxyExcludes ?? "", AllowInvalidCertificates ? "insecure" : "");

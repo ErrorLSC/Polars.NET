@@ -7,11 +7,11 @@ open System.Collections.Concurrent
 open System.Linq
 open System.Linq.Expressions
 open System.Reflection
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 
 /// Global reflection cache for LINQ / Enumerable / Queryable methods and managed delegate factories.
 [<AbstractClass; Sealed>]
-type internal LinqReflectionCache private () =
+type LinqReflectionCache private () =
     static let enumerableMethods =
         typeof<Enumerable>.GetMethods(BindingFlags.Public ||| BindingFlags.Static)
 

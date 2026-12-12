@@ -34,6 +34,16 @@ public readonly partial struct PolarsWrapper
     {
         // Set .NET environment variable
         Environment.SetEnvironmentVariable(key, value);
+        // The memory budget's fraction removed: the engine's default again (Polars.NET's, not Polars' own).
+        if (key == Config.CoreConfig.OOCMemoryBudgetFractionKey)
+        {
+            Config.CoreConfig.DefaultOOCMemoryBudgetApplied = false;
+            if (value is null)
+            {
+                Config.CoreConfig.ApplyDefaultOOCMemoryBudget();
+                return;
+            }
+        }
         // Set Rust environment variable
         if (value == null)
         {
@@ -55,6 +65,28 @@ public readonly partial struct PolarsWrapper
         // ReloadEnvVar(key);
         ErrorHelper.CheckVoid();
     }
+    /// <summary>Sets an environment variable on the native side only (the managed environment left as it is); null removes it.</summary>
+    internal static void SetNativeEnvVar(string key, string? value)
+    {
+        if (value == null)
+        {
+            NativeBindings.pl_set_env_var(key, nint.Zero);
+        }
+        else
+        {
+            nint utf8Ptr = Marshal.StringToCoTaskMemUTF8(value);
+            try
+            {
+                NativeBindings.pl_set_env_var(key, utf8Ptr);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(utf8Ptr);
+            }
+        }
+        ErrorHelper.CheckVoid();
+    }
+
     public static void ReloadEnvVar(string key)
     {
         NativeBindings.pl_config_reload_var(key);

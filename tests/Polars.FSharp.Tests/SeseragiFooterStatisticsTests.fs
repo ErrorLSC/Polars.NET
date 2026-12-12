@@ -11,7 +11,7 @@ open Polars.NET.Core.Enums
 open Polars.NET.Core.Wrappers
 open Kaminari.Seseragi.Lakehouse.Delta
 open Kaminari.Seseragi.Lakehouse.Delta.Schema
-open Kaminari.Seseragi.Lakehouse.Parquet
+open Kaminari.Seseragi.Files.Parquet
 
 /// Two JSON values equal: numbers by value, everything else exactly.
 let rec private same (a: JsonElement) (b: JsonElement) =
@@ -116,4 +116,4 @@ let ``Footers of files the engine writes parse, and a damaged footer is refused`
     Assert.Equal(10L, metadata.RowCount)
     Assert.Equal(10L, metadata.RowGroups |> Seq.sumBy (fun g -> g.RowCount))
     Assert.Equal(1L, (FileStatistics.NullCounts metadata).["s"])
-    Assert.Throws<IO.InvalidDataException>(fun () -> ParquetMetadata.FromFile(ReadOnlySpan "PAR1 not really PAR1"B) |> ignore) |> ignore
+    Assert.Throws<ParquetFormatException>(fun () -> ParquetMetadata.FromFile(ReadOnlySpan "PAR1 not really PAR1"B) |> ignore) |> ignore

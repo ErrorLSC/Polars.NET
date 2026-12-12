@@ -3,6 +3,7 @@ using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -269,11 +270,7 @@ public class TransactionTests
     }
 
     [Theory]
-    [InlineData("allowColumnDefaults", null, null)]
-    [InlineData("invariants", "delta.invariants", null)]
-    [InlineData("generatedColumns", "delta.generationExpression", null)]
     [InlineData("identityColumns", "delta.identity.start", null)]
-    [InlineData("checkConstraints", null, "delta.constraints.positive")]
     public void UnsupportedWriterFeatures_AreRefused(string feature, string? fieldKey, string? propertyKey)
     {
         string schema = fieldKey is null
@@ -296,6 +293,67 @@ public class TransactionTests
             var legacy = new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 6 };
             Assert.Throws<DeltaProtocolException>(() => Transaction.Create(fs, legacy, metadata).Commit());
         }
+    }
+
+    /// <summary>CHECK constraints and column invariants are enforced on the rows a write adds (Core binds them), so a
+    /// table using them can be committed to, at writer version 7 and at the older versions that imply them.</summary>
+    [Theory]
+    [InlineData("invariants", "delta.invariants", null, 2)]
+    [InlineData("checkConstraints", null, "delta.constraints.positive", 3)]
+    public void ConstraintFeatures_AreWritable(string feature, string? fieldKey, string? propertyKey, int legacyVersion)
+    {
+        // The first field's metadata holds the invariant.
+        const string empty = "\"metadata\":{}";
+        int first = Schema.IndexOf(empty, StringComparison.Ordinal);
+        string schema = fieldKey is null
+            ? Schema
+            : Schema[..first] + $"\"metadata\":{{\"{fieldKey}\":\"{{\\\"expression\\\": {{\\\"expression\\\": \\\"id > 0\\\"}}}}\"}}" + Schema[(first + empty.Length)..];
+        var metadata = new MetadataAction
+        {
+            Id = "t1", SchemaString = schema, PartitionColumns = ["p"],
+            Configuration = propertyKey is null ? [] : new Dictionary<string, string> { [propertyKey] = "id > 0" },
+        };
+        var fs = new MemoryFileSystem();
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 7, WriterFeatures = [feature] }, metadata).Commit();
+        var legacy = new MemoryFileSystem();
+        Transaction.Create(legacy, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = legacyVersion }, metadata).Commit();
+        Assert.Equal([new DeltaConstraint(fieldKey is null ? "positive" : "EXPRESSION(('id > 0))", "id > 0")], Constraints.Of(Snapshot.Load(legacy).Metadata));
+    }
+
+    /// <summary>Generated columns are computed and checked on the rows a write adds (Core binds them), so a table with
+    /// one can be committed to; its check is Spark's <c>Generated Column</c>.</summary>
+    [Fact]
+    public void GeneratedColumns_AreWritable()
+    {
+        const string empty = "\"metadata\":{}";
+        int first = Schema.IndexOf(empty, StringComparison.Ordinal);
+        var metadata = new MetadataAction
+        {
+            Id = "t1", PartitionColumns = ["p"],
+            SchemaString = Schema[..first] + "\"metadata\":{\"delta.generationExpression\":\"id + 1\"}" + Schema[(first + empty.Length)..],
+        };
+        var fs = new MemoryFileSystem();
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 4 }, metadata).Commit();
+        var generated = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType.Parse(Snapshot.Load(fs).Metadata.SchemaString).Fields[0];
+        Assert.Equal([new DeltaConstraint("Generated Column", $"{generated.Name} <=> id + 1", $"`{generated.Name}` <=> (id + 1)")], Constraints.Of(Snapshot.Load(fs).Metadata));
+    }
+
+    /// <summary>Column defaults are given to the rows a write adds (Core binds them), so a table with the feature can be
+    /// committed to.</summary>
+    [Fact]
+    public void ColumnDefaults_AreWritable()
+    {
+        const string empty = "\"metadata\":{}";
+        int first = Schema.IndexOf(empty, StringComparison.Ordinal);
+        var metadata = new MetadataAction
+        {
+            Id = "t1", PartitionColumns = ["p"],
+            SchemaString = Schema[..first] + "\"metadata\":{\"CURRENT_DEFAULT\":\"42\"}" + Schema[(first + empty.Length)..],
+        };
+        var fs = new MemoryFileSystem();
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 7, WriterFeatures = ["allowColumnDefaults"] }, metadata).Commit();
+        var schema = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType.Parse(Snapshot.Load(fs).Metadata.SchemaString);
+        Assert.Equal([new DeltaColumnDefault(schema.Fields[0].Name, "42")], Constraints.ColumnDefaults(schema));
     }
 
     private static JsonDocument CommitInfo(MemoryFileSystem fs, long version)

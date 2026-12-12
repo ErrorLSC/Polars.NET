@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 using Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -53,7 +54,7 @@ public class S3ClientTests
             ["x-amz-date"] = "20130524T000000Z",
             ["x-amz-storage-class"] = "REDUCED_REDUNDANCY",
         };
-        Assert.Equal("/test%24file.text", "/" + SigV4.Encode("test$file.text", encodeSlash: false));
+        Assert.Equal("/test%24file.text", "/" + PercentEncoding.Encode("test$file.text", encodeSlash: false));
         Assert.Equal("98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd", Signature(SigV4.Authorization(
             "PUT", "/test%24file.text", "", put, bodyHash, S3Example, "us-east-1", "s3", Time("20130524T000000Z"))));
 
@@ -87,7 +88,7 @@ public class S3ClientTests
     [InlineData("p=1+1=2/a&b@c;d~_.-", "p%3D1%2B1%3D2/a%26b%40c%3Bd~_.-")]
     public void Paths_AreEncodedOnce_AndSentVerbatim(string key, string encoded)
     {
-        Assert.Equal(encoded, SigV4.Encode(key, encodeSlash: false));
+        Assert.Equal(encoded, PercentEncoding.Encode(key, encodeSlash: false));
         // What is signed is what goes on the wire: the URI must not re-escape or unescape anything.
         var uri = new Uri("http://localhost:9000/bucket/" + encoded, new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true });
         Assert.Equal("/bucket/" + encoded, uri.AbsolutePath);
@@ -107,20 +108,122 @@ public class S3ClientTests
               <NextContinuationToken>abc==</NextContinuationToken>
             </ListBucketResult>
             """;
-        var (objects, next) = S3Client.ParseListing(Encoding.UTF8.GetBytes(xml));
+        var (objects, next) = S3Client.ParseListing(Encoding.UTF8.GetBytes(xml), "t/");
         Assert.Equal(["t/a&b.json", "t/p=東京 50%/c.json"], objects.Select(o => o.Key));
         Assert.Equal([12L, 0L], objects.Select(o => o.Size));
         Assert.Equal(new DateTimeOffset(2026, 11, 11, 10, 0, 1, 500, TimeSpan.Zero), objects[1].LastModified);
         Assert.Equal("abc==", next);
 
-        var (_, last) = S3Client.ParseListing(Encoding.UTF8.GetBytes(xml.Replace("<IsTruncated>true", "<IsTruncated>false")));
+        var (_, last) = S3Client.ParseListing(Encoding.UTF8.GetBytes(xml.Replace("<IsTruncated>true", "<IsTruncated>false")), "t/");
         Assert.Null(last);
+    }
+
+    private static (List<ObjectInfo> Objects, string? Next) Listing(byte[] xml) => S3Client.ParseListing(xml, "t/");
+
+    [Fact]
+    public void Listing_reads_keys_as_XML_gives_them()
+    {
+        // A byte order mark, a key split by a comment and a CDATA section (read as one text), OOXML-looking escapes and
+        // entities left as the key's own text, a Prefix inside CommonPrefixes that is not the page's, empty elements.
+        string xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>b</Name><Prefix>t/</Prefix><IsTruncated>false</IsTruncated><NextContinuationToken/>
+              <Contents><Key>t/a<!-- c -->b<![CDATA[<&>]]>c</Key><Size> 7 </Size></Contents>
+              <Contents><Key>t/_x0041_&#x4E1C;&lt;.json</Key><Owner><ID>o</ID><Key>not this</Key></Owner></Contents>
+              <Contents><Key></Key></Contents>
+              <CommonPrefixes><Prefix>t/dir/</Prefix></CommonPrefixes>
+            </ListBucketResult>
+            """;
+        var (objects, next) = Listing([.. Encoding.UTF8.Preamble, .. Encoding.UTF8.GetBytes(xml)]);
+        Assert.Equal(["t/ab<&>c", "t/_x0041_东<.json", ""], objects.Select(o => o.Key));
+        Assert.Equal([7L, 0L, 0L], objects.Select(o => o.Size));
+        Assert.Equal(DateTimeOffset.UnixEpoch, objects[0].LastModified);
+        Assert.Null(next);
+    }
+
+    [Theory]
+    [InlineData("2026-11-11T10:00:01.500Z", "2026-11-11T10:00:01.5000000+00:00")]
+    [InlineData("2026-11-11T12:00:01+02:00", "2026-11-11T10:00:01.0000000+00:00")]
+    [InlineData("2026-11-11T10:00:01.123456789Z", "2026-11-11T10:00:01.1234567+00:00")]
+    [InlineData(" 2026-11-11T10:00:01 ", "2026-11-11T10:00:01.0000000+00:00")]
+    [InlineData("Wed, 11 Nov 2026 10:00:01 GMT", "2026-11-11T10:00:01.0000000+00:00")]
+    [InlineData("11/11/2026 10:00:01", "2026-11-11T10:00:01.0000000+00:00")]
+    public void Listing_times_are_read_as_instants(string text, string expected)
+    {
+        var (objects, _) = Listing(Encoding.UTF8.GetBytes($"<ListBucketResult><Contents><Key>k</Key><LastModified>{text}</LastModified></Contents></ListBucketResult>"));
+        Assert.Equal(expected, objects[0].LastModified.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public void Keys_up_to_start_after_are_dropped_when_a_store_ignores_it()
+    {
+        using var server = new FakeHttpServer(_ => (200, """
+            <ListBucketResult><IsTruncated>false</IsTruncated>
+              <Contents><Key>t/a</Key></Contents><Contents><Key>t/b</Key></Contents><Contents><Key>t/c</Key></Contents>
+            </ListBucketResult>
+            """));
+        var client = new S3Client(server.Url + "/bucket", "us-east-1", null, new RetrySettings(0, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)));
+        Assert.Equal(["t/c"], client.List("t/", delimited: false, startAfter: "t/b").Select(o => o.Key));
+        Assert.Equal(["t/a", "t/b", "t/c"], client.List("t/", delimited: false, startAfter: "t/").Select(o => o.Key));
+        Assert.Contains("start-after=t%2Fb", Assert.Single(server.Requests, r => r.PathAndQuery.Contains("start-after=t%2Fb", StringComparison.Ordinal)).PathAndQuery);
+    }
+
+    [Fact]
+    public void A_truncated_listing_without_a_continuation_token_is_refused()
+    {
+        // A store that serves only ListObjectsV1 answers list-type=2 with a V1 page: truncated, a NextMarker, no token.
+        string xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>b</Name><Prefix>t/_delta_log/</Prefix><Marker></Marker><NextMarker>t/_delta_log/01.json</NextMarker><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated>
+              <Contents><Key>t/_delta_log/01.json</Key><LastModified>2026-11-11T10:00:00.000Z</LastModified><Size>12</Size></Contents>
+            </ListBucketResult>
+            """;
+        var e = Assert.Throws<StorageException>(() => S3Client.ParseListing(Encoding.UTF8.GetBytes(xml), "t/_delta_log/"));
+        Assert.Contains("listing of 't/_delta_log/' is cut short and names no NextContinuationToken", e.Message);
+        Assert.Throws<StorageException>(() => S3Client.ParseListing(Encoding.UTF8.GetBytes(
+            xml.Replace("<NextMarker>t/_delta_log/01.json</NextMarker>", "<NextContinuationToken></NextContinuationToken>")), "t/_delta_log/"));
     }
 
     private static readonly Dictionary<string, string> NoEnvironment = [];
 
+    [Fact]
+    public void UnsignedPayload_IsReadAsObjectStoreNamesIt_AndChecked()
+    {
+        Dictionary<string, string> keys = new() { ["aws_region"] = "r", ["aws_access_key_id"] = "id", ["aws_secret_access_key"] = "s" };
+        Assert.Null(Resolve(keys)!.UnsignedPayload);
+        Assert.True(Resolve(new(keys) { ["aws_unsigned_payload"] = "true" })!.UnsignedPayload);
+        Assert.False(Resolve(new(keys) { ["unsigned_payload"] = "false" })!.UnsignedPayload);
+        Assert.True(Resolve(keys, new() { ["AWS_UNSIGNED_PAYLOAD"] = "true" })!.UnsignedPayload);
+        Assert.Null(S3Settings.Resolve("bucket", new Dictionary<string, string>(keys) { ["aws_unsigned_payload"] = "maybe" }, NoEnvironment, null, out string? reason));
+        Assert.Contains("unsigned_payload", reason);
+    }
+
     private static S3Settings? Resolve(Dictionary<string, string> options, Dictionary<string, string>? environment = null, string? configFile = null) =>
         S3Settings.Resolve("bucket", options, environment ?? NoEnvironment, configFile, out _);
+
+    [Fact]
+    public async Task A_bucket_named_without_a_region_has_it_looked_up_in_the_callers_mode()
+    {
+        var keys = new Dictionary<string, string> { ["aws_access_key_id"] = "id", ["aws_secret_access_key"] = "s" };
+        List<(string Bucket, bool Async)> asked = [];
+        S3Settings.RegionLookup lookup = (bucket, _, async, _) =>
+        {
+            asked.Add((bucket, async));
+            return ValueTask.FromResult<string?>(bucket == "found" ? "eu-west-3" : null);
+        };
+        var (found, _) = await S3Settings.ResolveAsync("found", keys, NoEnvironment, null, lookup, null, null, async: true, default);
+        Assert.Equal("eu-west-3", found!.Region);
+        Assert.Equal("https://s3.eu-west-3.amazonaws.com/found", found.BucketEndpoint);
+        var (lost, reason) = await S3Settings.ResolveAsync("lost", keys, NoEnvironment, null, lookup, null, null, async: false, default);
+        Assert.Null(lost);
+        Assert.Contains("could not be looked up", reason);
+        // A region or an endpoint named: nothing is asked.
+        Assert.NotNull((await S3Settings.ResolveAsync("named", new Dictionary<string, string>(keys) { ["aws_region"] = "us-west-2" }, NoEnvironment, null, lookup, null, null, true, default)).Settings);
+        Assert.NotNull((await S3Settings.ResolveAsync("named", new Dictionary<string, string>(keys) { ["aws_endpoint"] = "http://minio:9000" }, NoEnvironment, null, lookup, null, null, true, default)).Settings);
+        Assert.Equal([("found", true), ("lost", false)], asked);
+    }
 
     [Fact]
     public void Settings_FollowTheKeyNamesAndPrecedence()
@@ -135,6 +238,8 @@ public class S3ClientTests
         Assert.Equal("us-west-2", Resolve(new(keys) { ["default_region"] = "eu-west-1" }, new() { ["AWS_DEFAULT_REGION"] = "us-west-2" })!.Region);
         Assert.Equal("ap-east-1", Resolve(new(keys) { ["default_region"] = "eu-west-1" }, configFile: "[default]\nregion = ap-east-1\n")!.Region);
         Assert.Equal("eu-west-1", Resolve(new(keys) { ["default_region"] = "eu-west-1" })!.Region);
+        // Variables count by their upper-case AWS_ prefix only (as the library reads the environment).
+        Assert.Equal("eu-west-1", Resolve(new(keys) { ["default_region"] = "eu-west-1" }, new() { ["aws_region"] = "us-west-2", ["REGION"] = "us-west-2" })!.Region);
 
         // Credentials from the environment, a session token, path style vs virtual-hosted, an endpoint.
         S3Settings fromEnv = Resolve(new() { ["region"] = "r" }, new() { ["AWS_ACCESS_KEY_ID"] = "e", ["AWS_SECRET_ACCESS_KEY"] = "s", ["AWS_SESSION_TOKEN"] = "t" })!;

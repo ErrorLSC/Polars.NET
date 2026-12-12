@@ -144,7 +144,9 @@ type ``Basic Functionality Tests`` () =
 
         let planOptimized = lf2.Explain true
         printfn "\n=== Query Plan Optimized===\n%s\n==================" planOptimized
-        Assert.Contains("Csv SCAN", planOptimized)
+        // CSV is read by the managed reader through the seseragi I/O plugin (the filter pushed to its reader).
+        Assert.Contains("SCAN [csv[", planOptimized)
+        Assert.Contains("filters rows by", planOptimized)
     [<Fact>]
     member _.``Arrow Integration: Import C# Arrow Data to Polars`` () =
 
@@ -470,7 +472,8 @@ type ``Basic Functionality Tests`` () =
 
         Assert.Equal(int64 count, df.Height)
         Assert.Equal("Val_99999", df.Column("Value").ToSeqOption<string>() |> Seq.last |> Option.get)
-        let expectedType = DataType.Datetime(TimeUnit.Microseconds, "")
+        // Naive (System.DateTime): no time zone, not a zone named "".
+        let expectedType = DataType.Datetime(TimeUnit.Microseconds)
 
         Assert.Equal(expectedType, df.Schema.["Timestamp"])
 

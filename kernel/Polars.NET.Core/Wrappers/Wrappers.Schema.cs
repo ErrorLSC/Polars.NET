@@ -5,7 +5,7 @@ using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
-using Kaminari.Sazanami.Arrow;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -31,6 +31,9 @@ public readonly partial struct PolarsWrapper
             NativeBindings.pl_schema_new(names, typePtrs, (UIntPtr)names.Length)
         );
     }
+    /// <summary>A copy of the schema owned by the caller (the given one may be released meanwhile).</summary>
+    public static SchemaHandle SchemaClone(SchemaHandle schema) => ErrorHelper.Check(NativeBindings.pl_schema_clone(schema));
+
     /// <summary>
     /// Get the length of Schema
     /// </summary>
@@ -157,6 +160,8 @@ public readonly partial struct PolarsWrapper
             StructType str => NewStructType(
                 [.. str.Fields.Select(f => f.Name)],
                 [.. str.Fields.Select(f => MapArrowToDataTypeHandle(f.DataType))]),
+
+            MapType map => NewMapType(MapArrowToDataTypeHandle(map.KeyField.DataType), MapArrowToDataTypeHandle(map.ValueField.DataType)),
 
             NullType => NewPrimitiveType((int)PlDataType.Null),
             _ => NewPrimitiveType((int)PlDataType.Unknown)

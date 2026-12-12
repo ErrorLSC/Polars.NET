@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Encodings;
+
 namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
 /// <summary>Points at the deletion vector of a data file: the rows of the file that no longer exist.</summary>
@@ -24,95 +27,69 @@ public sealed class DeletionVectorDescriptor
 
     /// <summary>
     /// For storage type <c>u</c>, the table-relative path of the vector file,
-    /// <c>[prefix/]deletion_vector_UUID.bin</c>. For <c>p</c>, the absolute path as stored.
+    /// <c>[prefix/]deletion_vector_UUID.bin</c>. For <c>p</c>, the absolute path the log stores (a URI), decoded: plain,
+    /// as a file system takes it (<see cref="Storage.StorageLocations"/>).
     /// </summary>
     /// <exception cref="DeltaException">The vector is inline, or the descriptor is malformed.</exception>
-    public string FilePath()
+    public string FilePath() => StorageType switch
     {
-        switch (StorageType)
+        "p" => Uri.UnescapeDataString(PathOrInlineDv),
+        "u" => UuidPath(PathOrInlineDv),
+        _ => throw new DeltaException($"Deletion vector of storage type '{StorageType}' has no file."),
+    };
+
+    /// <summary><c>[prefix/]deletion_vector_UUID.bin</c> of a <c>u</c> descriptor's text: a prefix, then the UUID in 20 Z85 characters.</summary>
+    [SkipLocalsInit] // the UUID's bytes are written before they are read
+    private static string UuidPath(string text)
+    {
+        if (text.Length < 20) throw new DeltaException($"Malformed deletion vector descriptor: '{text}' is shorter than the 20 characters of a UUID.");
+        string prefix = text[..^20];
+        Span<byte> bytes = stackalloc byte[16];
+        Decode(text.AsSpan(text.Length - 20), bytes);
+        // The 16 bytes are the UUID in big-endian order.
+        string name = $"deletion_vector_{new Guid(bytes, bigEndian: true):D}.bin";
+        return prefix.Length == 0 ? name : $"{prefix}/{name}";
+    }
+
+    /// <summary>Z85 text decoded, its refusal a malformed descriptor's.</summary>
+    private static int Decode(ReadOnlySpan<char> text, Span<byte> bytes)
+    {
+        try
         {
-            case "p":
-                return PathOrInlineDv;
-            case "u":
-            {
-                if (PathOrInlineDv.Length < 20)
-                    throw new DeltaException($"Malformed deletion vector descriptor: '{PathOrInlineDv}'.");
-                string prefix = PathOrInlineDv[..^20];
-                byte[] bytes = Z85.Decode(PathOrInlineDv.AsSpan(PathOrInlineDv.Length - 20));
-                // The 16 bytes are the UUID in big-endian order.
-                var uuid = new Guid(bytes, bigEndian: true);
-                string name = $"deletion_vector_{uuid:D}.bin";
-                return prefix.Length == 0 ? name : $"{prefix}/{name}";
-            }
-            default:
-                throw new DeltaException($"Deletion vector of storage type '{StorageType}' has no file.");
+            return Z85.Decode(text, bytes);
+        }
+        catch (FormatException e)
+        {
+            throw new DeltaException($"Malformed deletion vector descriptor: {e.Message}", e);
         }
     }
 
-    /// <summary>For storage type <c>i</c>, the serialized vector.</summary>
-    public byte[] InlineBytes()
+    /// <summary>For storage type <c>i</c>, the bytes <see cref="InlineBytes"/> decodes into (the vector padded to whole 4-byte groups).</summary>
+    /// <exception cref="DeltaException">The vector is not inline, or its text is not Z85.</exception>
+    public int InlineBufferLength
     {
-        if (!IsInline) throw new DeltaException($"Deletion vector of storage type '{StorageType}' is not inline.");
+        get
+        {
+            if (!IsInline) throw new DeltaException($"Deletion vector of storage type '{StorageType}' is not inline.");
+            return PathOrInlineDv.Length % 5 == 0
+                ? Z85.DecodedLength(PathOrInlineDv.Length)
+                : throw new DeltaException($"Malformed deletion vector descriptor: the inline vector's text has {PathOrInlineDv.Length} characters, not a multiple of 5.");
+        }
+    }
+
+    /// <summary>
+    /// For storage type <c>i</c>, decodes the serialized vector into <paramref name="buffer"/> (at least
+    /// <see cref="InlineBufferLength"/> bytes: stack or native memory) and returns it, without the padding.
+    /// </summary>
+    /// <exception cref="DeltaException">The vector is not inline, its text is not Z85, or it is shorter than its size.</exception>
+    public ReadOnlySpan<byte> InlineBytes(Span<byte> buffer)
+    {
+        int padded = InlineBufferLength;
+        if (buffer.Length < padded) throw new ArgumentException($"The buffer holds {buffer.Length} bytes, the vector needs {padded}.", nameof(buffer));
         // The encoder pads the vector to a multiple of four bytes; the descriptor carries the true size.
-        byte[] padded = Z85.Decode(PathOrInlineDv);
-        if (SizeInBytes > padded.Length)
-            throw new DeltaException($"The inline deletion vector holds {padded.Length} bytes but its descriptor says {SizeInBytes}.");
-        return padded.Length == SizeInBytes ? padded : padded[..SizeInBytes];
-    }
-}
-
-/// <summary>The Z85 text encoding of binary data: every 4 bytes become 5 characters.</summary>
-internal static class Z85
-{
-    private const string Alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
-    private static readonly sbyte[] s_decode = BuildDecode();
-
-    private static sbyte[] BuildDecode()
-    {
-        var table = new sbyte[128];
-        Array.Fill(table, (sbyte)-1);
-        for (int i = 0; i < Alphabet.Length; i++) table[Alphabet[i]] = (sbyte)i;
-        return table;
-    }
-
-    public static byte[] Decode(ReadOnlySpan<char> text)
-    {
-        if (text.Length % 5 != 0) throw new DeltaException("Z85 text length is not a multiple of 5.");
-        var bytes = new byte[text.Length / 5 * 4];
-        for (int i = 0, o = 0; i < text.Length; i += 5, o += 4)
-        {
-            ulong value = 0;
-            for (int j = 0; j < 5; j++)
-            {
-                char c = text[i + j];
-                int digit = c < 128 ? s_decode[c] : -1;
-                if (digit < 0) throw new DeltaException($"Invalid Z85 character '{c}'.");
-                value = value * 85 + (uint)digit;
-            }
-            // A group above 2^32 - 1 is not valid Z85, but Delta's reference decoder (Java Base85Codec)
-            // computes the group as a long and keeps the low 32 bits, and tables in the wild rely on it.
-            // Follow the reference: the shifts below keep only the low 32 bits.
-            bytes[o] = (byte)(value >> 24);
-            bytes[o + 1] = (byte)(value >> 16);
-            bytes[o + 2] = (byte)(value >> 8);
-            bytes[o + 3] = (byte)value;
-        }
-        return bytes;
-    }
-
-    public static string Encode(ReadOnlySpan<byte> bytes)
-    {
-        if (bytes.Length % 4 != 0) throw new DeltaException("Z85 input length is not a multiple of 4.");
-        var chars = new char[bytes.Length / 4 * 5];
-        for (int i = 0, o = 0; i < bytes.Length; i += 4, o += 5)
-        {
-            uint value = (uint)(bytes[i] << 24 | bytes[i + 1] << 16 | bytes[i + 2] << 8 | bytes[i + 3]);
-            for (int j = 4; j >= 0; j--)
-            {
-                chars[o + j] = Alphabet[(int)(value % 85)];
-                value /= 85;
-            }
-        }
-        return new string(chars);
+        if (SizeInBytes > padded)
+            throw new DeltaException($"The inline deletion vector holds {padded} bytes but its descriptor says {SizeInBytes}.");
+        Decode(PathOrInlineDv, buffer);
+        return buffer[..SizeInBytes];
     }
 }

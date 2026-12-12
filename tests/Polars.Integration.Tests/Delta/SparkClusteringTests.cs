@@ -153,8 +153,8 @@ public class SparkClusteringTests
         InRoot(root =>
         {
             using var df = DataFrame.FromColumns(new { id = new long[] { 1 }, a = new[] { "x" }, flag = new[] { true }, c = new long[] { 1 }, d = new long[] { 1 }, e = new long[] { 1 } });
-            PolarsException Fails(string[]? partitionBy, string[] clusterBy, Dictionary<string, string>? properties = null) =>
-                Assert.Throws<PolarsException>(() => DeltaKernelWrite.Write(
+            Exception Fails(string[]? partitionBy, string[] clusterBy, Dictionary<string, string>? properties = null) =>
+                Refusals.Of(() => DeltaKernelWrite.Write(
                     Path.Combine(root, Guid.NewGuid().ToString("N")), df.Lazy().CloneHandle(), KernelWriteMode.ErrorIfExists, partitionBy,
                     configuration: properties, clusterBy: clusterBy));
             Assert.Contains("cannot both be specified", Fails(["a"], ["id"]).Message);
@@ -165,11 +165,11 @@ public class SparkClusteringTests
             // ALTER on a partitioned table is refused; on an unclustered one it turns clustering on.
             string partitioned = Path.Combine(root, "partitioned"), plain = Path.Combine(root, "plain");
             DeltaKernelWrite.Write(partitioned, df.Lazy().CloneHandle(), KernelWriteMode.ErrorIfExists, ["a"]);
-            Assert.Contains("partitioned table", Assert.Throws<PolarsException>(() => DeltaKernelAlter.ClusterBy(partitioned, ["id"])).Message);
+            Assert.Contains("partitioned table", Refusals.Of(() => DeltaKernelAlter.ClusterBy(partitioned, ["id"])).Message);
             DeltaKernelWrite.Write(plain, df.Lazy().CloneHandle(), KernelWriteMode.ErrorIfExists);
             Assert.Null(DeltaKernelAlter.ClusterBy(plain, [])); // NONE on an unclustered table: nothing to do
             Assert.NotNull(DeltaKernelAlter.ClusterBy(plain, ["id"]));
-            Assert.Contains("ZORDER BY", Assert.Throws<PolarsException>(() => DeltaKernelOptimize.Optimize(plain, zOrderColumns: ["a"])).Message);
+            Assert.Contains("ZORDER BY", Refusals.Of(() => DeltaKernelOptimize.Optimize(plain, zOrderColumns: ["a"])).Message);
             LocalSpark.Run("sql", plain, "OPTIMIZE {table}");
             Assert.All(Load(plain).Files, f => Assert.Equal("""["id"]""", f.Tags![Clustering.CubeColumnsTag]));
         });

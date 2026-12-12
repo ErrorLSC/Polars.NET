@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -30,7 +30,6 @@
     <PackageReference Include="WireMock.Net" Version="2.19.0" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
   </ItemGroup>
 
   <ItemGroup>
@@ -42,15 +41,23 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
-    <Compile Include="..\Seseragi.Lakehouse.Tests\FakeHttpServer.cs" Link="Fixtures\FakeHttpServer.cs" />
     <Compile Include="..\Seseragi.Lakehouse.Tests\TestCertificates.cs" Link="Fixtures\TestCertificates.cs" />
-    <ProjectReference Include="..\..\kernel\Polars.NET.Linq\Polars.NET.Linq.fsproj" />
+    <Compile Include="..\Seseragi.Lakehouse.Tests\SnapshotAssert.cs" Link="Fixtures\SnapshotAssert.cs" />
     <ProjectReference Include="..\..\extension\Polars.NET.ML\Polars.NET.ML.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <None Include="Spark/delta_interop.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Spark/iceberg_rest.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Python/polaris_tables.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Python/pyiceberg_read.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Python/pyiceberg_buckets.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Python/parquet_schema.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures/Java/PlanningServer.java" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Spark/iceberg_path.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Spark/delta_uniform.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

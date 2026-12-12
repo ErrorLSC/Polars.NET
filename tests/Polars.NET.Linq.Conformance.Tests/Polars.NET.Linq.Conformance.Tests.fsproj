@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net10.0</TargetFrameworks>
+    <TargetFrameworks>net11.0</TargetFrameworks>
     <IsPackable>false</IsPackable>
     <GenerateProgramFile>true</GenerateProgramFile>
     <IsTestProject>true</IsTestProject>
@@ -15,11 +15,22 @@
     <Compile Include="Harness.fs" />
     <Compile Include="NullLogicConformance.fs" />
     <Compile Include="StringAndMembershipConformance.fs" />
+    <Compile Include="MapConformance.fs" />
     <Compile Include="AggregationConformance.fs" />
     <Compile Include="OrderingAndJoinConformance.fs" />
     <Compile Include="FrameAndAssertionConformance.fs" />
     <Compile Include="ReshapeConformance.fs" />
     <Compile Include="FloatConformance.fs" />
+    <Compile Include="SubqueryConformance.fs" />
+    <Compile Include="CheckedDivisionConformance.fs" />
+    <Compile Include="SparkFunctionConformance.fs" />
+    <Compile Include="SparkExpressionConformance.fs" />
+    <Compile Include="RaisingRowsConformance.fs" />
+    <Compile Include="TextCastConformance.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Spark/spark-expressions.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

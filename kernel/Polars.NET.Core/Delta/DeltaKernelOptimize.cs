@@ -1,14 +1,20 @@
+using System.Collections.Frozen;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Parquet;
 using Apache.Arrow;
-using Kaminari.Sazanami.Curves;
 using Kaminari.Sazanami.Ordering;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.IO;
+using Polars.NET.Core.Helpers;
+using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
 
@@ -39,8 +45,6 @@ internal sealed record CubeSizes(long Min, long Target)
 /// </summary>
 internal static class DeltaKernelOptimize
 {
-    private const string ZPrefix = "__seseragi_z";
-
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="targetFileSize">The size, in bytes, files are compacted toward.</param>
     /// <param name="partitionFilters">Only partitions whose partition columns have these values (text, as in the log).</param>
@@ -50,63 +54,116 @@ internal static class DeltaKernelOptimize
     /// FULL); otherwise only new data is clustered.</param>
     /// <param name="cubeSizes">The cube sizes of clustering; null for Spark's defaults (tests make them small).</param>
     public static DeltaOptimizeResult Optimize(
-        string tablePath, long targetFileSize = 128L * 1024 * 1024, IReadOnlyDictionary<string, string?>? partitionFilters = null,
+        string tablePath, long targetFileSize = KernelWriteOptions.DefaultTargetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters = null,
         string[]? zOrderColumns = null, CloudArgs? cloud = null, bool full = false, CubeSizes? cubeSizes = null) =>
-        // Retried as a whole on a commit conflict (the files to compact are chosen anew).
-        ConflictRetry.Run(() => OptimizeOnce(tablePath, targetFileSize, partitionFilters, zOrderColumns, cloud, full, cubeSizes ?? CubeSizes.Default));
+        DualMode.Sync(OptimizeAsync(tablePath, targetFileSize, partitionFilters, zOrderColumns, cloud, full, cubeSizes, async: false, default));
 
-    private static DeltaOptimizeResult OptimizeOnce(
-        string tablePath, long targetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters,
-        string[]? zOrderColumns, CloudArgs? cloud, bool full, CubeSizes cubeSizes)
+    /// <inheritdoc cref="Optimize"/>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the optimize until its commit is sent (the files written are then deleted).</param>
+    public static ValueTask<DeltaOptimizeResult> OptimizeAsync(
+        string tablePath, long targetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters, string[]? zOrderColumns, CloudArgs? cloud,
+        bool full, CubeSizes? cubeSizes, bool async, CancellationToken cancellationToken)
     {
         if (targetFileSize <= 0) throw new ArgumentOutOfRangeException(nameof(targetFileSize), "The target file size must be positive.");
         if (zOrderColumns is { Length: 0 }) zOrderColumns = null;
+        CubeSizes cubes = cubeSizes ?? CubeSizes.Default;
+        // Retried as a whole on a commit conflict (the files to compact are chosen anew).
+        return ConflictRetry.RunAsync(
+            (a, ct) => RunAsync(tablePath, cloud, table => PlanOptimize(table, targetFileSize, partitionFilters, zOrderColumns, full, cubes, ct), a, ct),
+            async, cancellationToken);
+    }
+
+    /// <summary>A commit planned: the transaction, the files it removes and adds, and how many files were considered.</summary>
+    private sealed record Pending(Transaction Transaction, DmlPlan Plan, int ConsideredFiles);
+
+    /// <summary>
+    /// Opens the table, runs the engine's part (<paramref name="prepare"/>: null when there is nothing to do) and commits
+    /// what it planned; the table closed whatever happens (its files deleted again unless committed).
+    /// </summary>
+    private static async ValueTask<DeltaOptimizeResult> RunAsync(
+        string tablePath, CloudArgs? cloud, Func<DmlTable, Pending?> prepare, bool async, CancellationToken cancellationToken)
+    {
+        DmlTable table = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            Snapshot snapshot = table.Snapshot;
-            if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
-            {
-                if (zOrderColumns is not null)
-                    throw new PolarsException(
-                        $"OPTIMIZE for a Delta table with clustering cannot specify ZORDER BY. Please remove ZORDER BY ({string.Join(", ", zOrderColumns)}).");
-                if (partitionFilters is { Count: > 0 }) PartitionFilters(snapshot, partitionFilters); // no partitions: always refused
-                return Cluster(table, tablePath, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cloud);
-            }
-            if (full) throw new PolarsException("OPTIMIZE FULL is only supported for clustered tables.");
-            List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
-            Check(snapshot, zOrderColumns);
-
-            // Files of the chosen partitions, by partition.
-            List<List<AddAction>> partitions = [.. ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
-
-            List<List<AddAction>> bins = zOrderColumns is null
-                ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
-                : partitions; // Z-ordering rewrites every file of a chosen partition
-            if (bins.Count == 0) return new DeltaOptimizeResult(null, 0, 0, 0, 0, 0);
-
-            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            foreach (List<AddAction> bin in bins)
-                Rewrite(table, bin, zOrderColumns, targetFileSize, plan);
-
-            var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
-            // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
-            transaction.ReadFiles(bins.SelectMany(b => b));
-            transaction.WithParameter("predicate", WherePredicate(partitionFilters))
-                .WithParameter("zOrderBy", JsonText.StringArray(zOrderColumns ?? []))
-                .WithParameter("clusterBy", "[]")
-                .WithParameter("auto", false);
-            return Commit(table, tablePath, transaction, plan, partitions.Sum(p => p.Count), cloud);
+            Pending? pending = await EngineWork.RunAsync(_ => prepare(table), async, cancellationToken).ConfigureAwait(false);
+            return pending is null
+                ? new DeltaOptimizeResult(null, 0, 0, 0, 0, 0)
+                : await CommitAsync(table, tablePath, pending, async, cancellationToken).ConfigureAwait(false);
         }
-        catch (DeltaException e)
+        finally
         {
-            throw new PolarsException(e.Message, e);
+            await table.CloseAsync(async).ConfigureAwait(false);
         }
     }
 
-    /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
-    private static DeltaOptimizeResult Commit(DmlTable table, string tablePath, Transaction transaction, DmlPlan plan, int consideredFiles, CloudArgs? cloud)
+    private static Pending? PlanOptimize(
+        DmlTable table, long targetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters, string[]? zOrderColumns, bool full,
+        CubeSizes cubeSizes, CancellationToken cancellationToken)
     {
+        Snapshot snapshot = table.Snapshot;
+        if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
+        {
+            if (zOrderColumns is not null)
+                throw new DeltaException(
+                    $"OPTIMIZE for a Delta table with clustering cannot specify ZORDER BY. Please remove ZORDER BY ({string.Join(", ", zOrderColumns)}).");
+            if (partitionFilters is { Count: > 0 })
+                throw new DeltaException(
+                    "OPTIMIZE command for Delta table with clustering doesn't support partition predicates. Please remove the predicates: "
+                    + string.Join(", ", partitionFilters.Select(static f => f.Value is null ? $"isnull({f.Key})" : $"({f.Key} = {f.Value})")) + ".");
+            return Cluster(table, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cancellationToken);
+        }
+        if (full) throw new DeltaException("OPTIMIZE FULL is only supported for clustered tables.");
+        List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
+        string[]? zOrderBy = ZOrderColumns(snapshot, zOrderColumns);
+
+        // Files of the chosen partitions, by partition.
+        List<List<AddAction>> partitions = [.. ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
+
+        List<List<AddAction>> bins = zOrderBy is null
+            ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
+            : partitions; // Z-ordering rewrites every file of a chosen partition
+        if (bins.Count == 0) return null;
+
+        var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        RewriteBins(table, bins, zOrderBy, targetFileSize, plan, cancellationToken);
+
+        var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
+        // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
+        transaction.ReadFiles(bins.SelectMany(b => b));
+        transaction.WithParameter("predicate", WherePredicate(partitionFilters))
+            .WithParameter("zOrderBy", JsonText.StringArray(zOrderColumns ?? []))
+            .WithParameter("clusterBy", "[]")
+            .WithParameter("auto", false);
+        return new Pending(transaction, plan, partitions.Sum(p => p.Count));
+
+        // Bins of one partition's files to compact into one file each: files below half the target size, or with a
+        // deletion vector, packed in size order up to 1.2 times the target. A bin worth no rewrite (a single file
+        // without a deletion vector) is dropped.
+        static IEnumerable<List<AddAction>> CompactionBins(List<AddAction> files, long target) =>
+            Pack(files.Where(f => f.Size < target / 2 || f.DeletionVector is not null), target)
+                .Where(bin => bin.Count > 1 || bin.Any(f => f.DeletionVector is not null));
+
+        // The Z-order columns by the table's names (given in any case, as Spark resolves them); checked.
+        static string[]? ZOrderColumns(Snapshot snapshot, string[]? zOrderColumns) => zOrderColumns is null ? null : [.. zOrderColumns.Select(column =>
+        {
+            StructField field = snapshot.Schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
+                ?? throw new DeltaException(
+                    $"The table has no column '{column}' to Z-order by (its columns: {string.Join(", ", snapshot.Schema.Fields.Select(f => f.Name))}).");
+            if (snapshot.PartitionColumns.Contains(field.Name))
+                throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
+            if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
+                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
+            return field.Name;
+        })];
+    }
+
+    /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
+    private static async ValueTask<DeltaOptimizeResult> CommitAsync(
+        DmlTable table, string tablePath, Pending pending, bool async, CancellationToken cancellationToken)
+    {
+        (Transaction transaction, DmlPlan plan, int consideredFiles) = pending;
         foreach (RemoveAction remove in plan.Removes) transaction.Add(remove);
         foreach (AddAction add in plan.Adds) transaction.Add(add);
         long removedBytes = plan.Removes.Sum(r => r.Size ?? 0), addedBytes = plan.Adds.Sum(a => a.Size);
@@ -127,32 +184,9 @@ internal static class DeltaKernelOptimize
                        .WithMetric("p75FileSize", Percentile(0.75));
         }
 
-        long version = transaction.Commit();
-        DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud);
+        long version = await DeltaKernelWrite.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
-
-    private static void Check(Snapshot snapshot, string[]? zOrderColumns)
-    {
-        foreach (string column in zOrderColumns ?? [])
-        {
-            StructField field = snapshot.Schema.Field(column) ?? throw new PolarsException($"The table has no column '{column}' to Z-order by.");
-            if (snapshot.PartitionColumns.Contains(column))
-                throw new PolarsException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
-            if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
-                throw new PolarsException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
-        }
-        if (zOrderColumns is { Length: > 63 }) throw new PolarsException("Z-ordering takes at most 63 columns.");
-    }
-
-    /// <summary>
-    /// Bins of one partition's files to compact into one file each: files below half the target size, or with a
-    /// deletion vector, packed in size order up to 1.2 times the target. A bin worth no rewrite (a single file
-    /// without a deletion vector) is dropped.
-    /// </summary>
-    private static IEnumerable<List<AddAction>> CompactionBins(List<AddAction> files, long target) =>
-        Pack(files.Where(f => f.Size < target / 2 || f.DeletionVector is not null), target)
-            .Where(bin => bin.Count > 1 || bin.Any(f => f.DeletionVector is not null));
 
     /// <summary>Files of one partition packed in size order into bins of up to 1.2 times the target size.</summary>
     private static IEnumerable<List<AddAction>> Pack(IEnumerable<AddAction> files, long target)
@@ -195,48 +229,49 @@ internal static class DeltaKernelOptimize
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <param name="choose">The files to rewrite, from the table as it is now.</param>
-    /// <param name="targetFileSize">The size, in bytes, files are packed toward.</param>
     /// <param name="predicate">The commit's <c>predicate</c> parameter, as Spark records the REORG's WHERE.</param>
-    internal static DeltaOptimizeResult? Reorg(
-        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize = 128L * 1024 * 1024,
-        string predicate = "[]") =>
-        ConflictRetry.Run(() =>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels the rewrite until its commit is sent.</param>
+    internal static async ValueTask<DeltaOptimizeResult?> ReorgAsync(
+        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, string predicate, bool async,
+        CancellationToken cancellationToken)
+    {
+        const long targetFileSize = KernelWriteOptions.DefaultTargetFileSize;
+        // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
+        DeltaOptimizeResult result = await ConflictRetry.RunAsync(
+            (a, ct) => RunAsync(tablePath, cloud, table => PlanReorg(table, choose, targetFileSize, predicate, ct), a, ct),
+            async, cancellationToken).ConfigureAwait(false);
+        return result.Version is null ? null : result;
+    }
+
+    private static Pending? PlanReorg(
+        DmlTable table, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize, string predicate, CancellationToken cancellationToken)
+    {
+        Snapshot snapshot = table.Snapshot;
+        IReadOnlyList<AddAction> files = choose(table);
+        if (files.Count == 0) return null;
+
+        var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
         {
-            try
-            {
-                // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
-                using DmlTable table = DmlTable.Open(tablePath, cloud);
-                Snapshot snapshot = table.Snapshot;
-                IReadOnlyList<AddAction> files = choose(table);
-                if (files.Count == 0) return (DeltaOptimizeResult?)null;
+            // On a clustered table Spark rewrites through clustering: the files become new cubes of the
+            // current clustering columns.
+            List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
+            string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
+            foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
+                ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan, cancellationToken);
+            foreach (AddAction file in files) plan.Remove(file, dataChange: false);
+        }
+        else
+        {
+            RewriteBins(table, [.. ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize))], null, targetFileSize, plan, cancellationToken);
+        }
 
-                var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
-                {
-                    // On a clustered table Spark rewrites through clustering: the files become new cubes of the
-                    // current clustering columns.
-                    List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
-                    string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
-                    foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
-                        ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan);
-                    foreach (AddAction file in files) plan.Remove(file, dataChange: false);
-                }
-                else
-                {
-                    foreach (List<AddAction> bin in ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize)))
-                        Rewrite(table, bin, null, targetFileSize, plan);
-                }
-
-                var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
-                transaction.ReadFiles(files);
-                transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
-                return Commit(table, tablePath, transaction, plan, files.Count, cloud);
-            }
-            catch (DeltaException e)
-            {
-                throw new PolarsException(e.Message, e);
-            }
-        });
+        var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
+        transaction.ReadFiles(files);
+        transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
+        return new Pending(transaction, plan, files.Count);
+    }
 
     /// <summary>
     /// Spark's <c>REORG TABLE … APPLY (PURGE)</c>: rewrites the files with deletion vectors and the files that still
@@ -248,14 +283,15 @@ internal static class DeltaKernelOptimize
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <param name="partitionFilters">Only partitions whose partition columns have these values (text as in the log;
     /// null: the column is null), as Spark's <c>REORG TABLE … WHERE</c>; null or empty: the whole table.</param>
-    internal static DeltaOptimizeResult? Purge(string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters = null)
+    internal static ValueTask<DeltaOptimizeResult?> PurgeAsync(
+        string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters, bool async, CancellationToken cancellationToken)
     {
-        if (partitionFilters is not { Count: > 0 }) return Reorg(tablePath, cloud, PurgeFiles);
-        return Reorg(tablePath, cloud, table =>
+        if (partitionFilters is not { Count: > 0 }) return ReorgAsync(tablePath, cloud, PurgeFiles, "[]", async, cancellationToken);
+        return ReorgAsync(tablePath, cloud, table =>
         {
             List<(string Column, string? Value)> filters = PartitionFilters(table.Snapshot, partitionFilters);
             return [.. PurgeFiles(table).Where(file => InPartitions(table.Snapshot, file, filters))];
-        }, predicate: WherePredicate(partitionFilters));
+        }, WherePredicate(partitionFilters), async, cancellationToken);
     }
 
     /// <summary>
@@ -263,9 +299,9 @@ internal static class DeltaKernelOptimize
     /// Spark resolves them); empty when none. Refuses other columns as Spark does.
     /// </summary>
     private static List<(string Column, string? Value)> PartitionFilters(Snapshot snapshot, IReadOnlyDictionary<string, string?>? filters) =>
-        [.. (filters ?? new Dictionary<string, string?>()).Select(f => (
+        [.. (filters ?? FrozenDictionary<string, string?>.Empty).Select(f => (
             snapshot.PartitionColumns.FirstOrDefault(c => string.Equals(c, f.Key, StringComparison.OrdinalIgnoreCase))
-                ?? throw new PolarsException(
+                ?? throw new DeltaException(
                     $"Predicate references non-partition column '{f.Key}'. Only the partition columns may be referenced: [{string.Join(", ", snapshot.PartitionColumns)}]"),
             f.Value))];
 
@@ -303,26 +339,44 @@ internal static class DeltaKernelOptimize
         return [.. extra.Concat(deleted).Distinct()];
     }
 
-    /// <summary>Replaces the files of a bin (all of one partition) with files holding their live rows.</summary>
-    private static void Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, DmlPlan plan)
+    /// <summary>
+    /// Replaces the files of each bin (all of one partition) with files holding their live rows: small bins written
+    /// several at once (<see cref="RewriteGroups.Window"/>), their files planned in the bins' order (the files of bins written meanwhile when one fails are deleted
+    /// with the table's other uncommitted files).
+    /// </summary>
+    private static void RewriteBins(DmlTable table, List<List<AddAction>> bins, string[]? zOrderColumns, long target, DmlPlan plan, CancellationToken cancellationToken)
+    {
+        foreach ((List<AddAction> bin, List<AddAction> added) in OrderedParallel.Map(bins, bin =>
+                 {
+                     cancellationToken.ThrowIfCancellationRequested();
+                     return (bin, Rewrite(table, bin, zOrderColumns, target, plan.Now, cancellationToken));
+                 }, RewriteGroups.Window(bins.Select(static b => b.Sum(static f => f.Size)))))
+        {
+            foreach (AddAction add in added) plan.Adds.Add(Rearranged(add));
+            foreach (AddAction file in bin) plan.Remove(file, dataChange: false);
+        }
+    }
+
+    /// <summary>The files holding the live rows of a bin (all of one partition), written to replace it.</summary>
+    private static List<AddAction> Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, long now, CancellationToken cancellationToken)
     {
         StructType schema = table.Snapshot.Schema;
-        LazyFrameHandle rows = DmlTable.Concat([.. bin.Select(f => table.ScanFile(f))])!;
+        LazyFrameHandle Rows() => EngineExprs.Concat([.. bin.Select(f => table.ScanFile(f))])!;
 
         // A compacted bin is streamed into one file: bins are packed by size on disk, and splitting by the sink's
         // in-memory estimate would leave small files that the next optimize compacts again. Z-ordered rows are cut
-        // in order into files of about the target size on disk, by rows.
+        // in order, by rows, into Spark's number of files: max(1, ⌊bytes on disk / target⌋).
+        LazyFrameHandle rows;
         ulong maxRows = 0;
-        if (zOrderColumns is not null)
+        if (zOrderColumns is null) rows = Rows();
+        else
         {
-            rows = ZOrder(rows, zOrderColumns, schema, table.RowIdColumns, out long height);
-            long inputBytes = bin.Sum(f => f.Size);
-            long files = Math.Max(1, (inputBytes + target - 1) / target);
+            long height = bin.Sum(table.LiveRows);
+            long files = Math.Max(1, bin.Sum(f => f.Size) / target);
             maxRows = (ulong)Math.Max(1, (height + files - 1) / files);
+            rows = ZOrdered(Rows, zOrderColumns, height);
         }
-        foreach (AddAction add in DeltaKernelWrite.WriteFiles(table, rows, schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0))
-            plan.Adds.Add(Rearranged(add));
-        foreach (AddAction file in bin) plan.Remove(file, dataChange: false);
+        return DeltaKernelWrite.WriteFiles(table, rows, schema, now, checkNotNull: false, maxRows, approxBytesPerFile: 0, cancellationToken: cancellationToken);
     }
 
     /// <summary>The same file, marked as rows rearranged rather than changed (clustered files with their cube).</summary>
@@ -334,7 +388,8 @@ internal static class DeltaKernelOptimize
         ModificationTime = add.ModificationTime,
         DataChange = false,
         Stats = add.Stats,
-        Tags = tags ?? add.Tags,
+        // The file's own tags (the IcebergCompat version) stay beside the clustering ones.
+        Tags = tags is null ? add.Tags : add.Tags is null ? tags : new Dictionary<string, string?>([.. add.Tags, .. tags], StringComparer.Ordinal),
         ClusteringProvider = clusteringProvider ?? add.ClusteringProvider,
     };
 
@@ -356,8 +411,8 @@ internal static class DeltaKernelOptimize
     /// no commit. In Spark's order (new files, then by cube id) the files are packed into cubes of about
     /// <see cref="CubeSizes.Target"/>, each clustered on its own; one commit for all.
     /// </summary>
-    private static DeltaOptimizeResult Cluster(
-        DmlTable table, string tablePath, List<StructField[]> columns, long target, bool full, CubeSizes cubeSizes, CloudArgs? cloud)
+    private static Pending? Cluster(
+        DmlTable table, List<StructField[]> columns, long target, bool full, CubeSizes cubeSizes, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
         string[] names = [.. columns.Select(Clustering.LogicalName)];
@@ -378,11 +433,11 @@ internal static class DeltaKernelOptimize
             : [];
         // A single cube alone is left as it is (Spark's filterOutSingleZCubes); two small ones are merged.
         if (fresh.Count == 0 && stale.Count == 0 && smallCubes.Select(CubeId).Distinct().Count() <= 1)
-            return new DeltaOptimizeResult(null, 0, 0, 0, 0, 0);
+            return null;
         List<AddAction> files = [.. fresh, .. smallCubes, .. stale];
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        foreach (List<AddAction> cube in CubeBins(files, cubeSizes)) ClusterCube(table, cube, columns, target, cubeColumns, plan);
+        foreach (List<AddAction> cube in CubeBins(files, cubeSizes)) ClusterCube(table, cube, columns, target, cubeColumns, plan, cancellationToken);
         foreach (AddAction file in files) plan.Remove(file, dataChange: false);
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
@@ -393,7 +448,7 @@ internal static class DeltaKernelOptimize
                    .WithParameter("auto", false)
                    .WithParameter("isFull", full)
                    .WithParameter("zOrderBy", "[]");
-        return Commit(table, tablePath, transaction, plan, files.Count, cloud);
+        return new Pending(transaction, plan, files.Count);
     }
 
     /// <summary>
@@ -421,54 +476,73 @@ internal static class DeltaKernelOptimize
     /// <summary>
     /// Writes the rows of <paramref name="files"/> as one new cube into <paramref name="plan"/>. The rows are cut
     /// into ranges of a Hilbert curve over each column's range ids (boundaries from a sample) and every range is
-    /// written to its own files; rows are not sorted within a file (Spark's default). One pass over the data
-    /// besides the sample; nothing is collected but the sample.
+    /// written to one file (cut only past twice its share of rows); rows are not sorted within a file (Spark's
+    /// default). One pass over the data besides the sample; nothing is collected but the sample.
     /// </summary>
     private static void ClusterCube(
-        DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan)
+        DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan, CancellationToken cancellationToken)
     {
-        long totalRows = files.Sum(f => Math.Max(0, (f.ParsedStats?.NumRecords ?? 0) - (f.DeletionVector?.Cardinality ?? 0)));
+        long totalRows = files.Sum(table.LiveRows);
         long totalBytes = files.Sum(f => f.Size);
-        int buckets = (int)Math.Clamp((totalBytes + target - 1) / target, 1, 1 << 20);
+        int buckets = (int)Math.Clamp(totalBytes / target, 1, 1 << 20); // Spark's max(1, ⌊bytes / target⌋)
 
         // The sample: every n-th row's clustering columns.
         ExprHandle[] Keys() => [.. columns.Select((path, i) => PolarsWrapper.Alias(PathExpr(path), $"c{i}"))];
-        LazyFrameHandle Rows() => DmlTable.Concat([.. files.Select(f => table.ScanFile(f))])!;
-        long step = Math.Max(1, totalRows / SampleRows);
+        LazyFrameHandle Rows() => EngineExprs.Concat([.. files.Select(f => table.ScanFile(f))])!;
         RangeBoundaries[] boundaries;
         ulong[] bucketBoundaries;
-        using (LazyFrameHandle indexed = PolarsWrapper.LazyFrameWithRowIndex(Rows(), SampleIndexColumn, 0))
+        using (RecordBatch batch = Sample(Rows, Keys(), totalRows))
         {
-            LazyFrameHandle sampled = PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(indexed),
-                PolarsWrapper.Eq(PolarsWrapper.Rem(PolarsWrapper.Col(SampleIndexColumn), PolarsWrapper.Lit(step)), PolarsWrapper.Lit(0L)));
-            using DataFrameHandle sample = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(sampled, Keys()), PlEngine.Streaming);
-            using RecordBatch batch = ArrowFfiBridge.ExportDataFrame(sample);
-            boundaries = [.. Enumerable.Range(0, columns.Count).Select(i => RangeBoundaries.FromSample(batch.Column(i), RangeIds))];
-            ulong[] sampleKeys = KeysOf([.. Enumerable.Range(0, columns.Count).Select(batch.Column)], boundaries, batch.Length);
-            bucketBoundaries = ClusteringKeys.BucketBoundaries(sampleKeys, buckets);
+            IArrowArray[] sample = [.. Enumerable.Range(0, columns.Count).Select(batch.Column)];
+            boundaries = [.. sample.Select(c => RangeBoundaries.FromSample(c, RangeIds))];
+            bucketBoundaries = ClusteringKeys.BucketBoundaries(sample, boundaries, buckets, Random.Shared);
         }
 
-        // The data: every row's bucket, from its key; the sink writes each bucket to its own files.
+        // The data: every row's bucket, from its key; the sink writes each bucket to its own file.
         ExprHandle[] keys = Keys();
-        ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], arrays =>
-        {
-            ulong[] rowKeys = KeysOf(arrays, boundaries, arrays[0].Length);
-            var ids = new UInt32Array.Builder().Reserve(rowKeys.Length);
-            foreach (ulong key in rowKeys) ids.Append(ClusteringKeys.Bucket(bucketBoundaries, key));
-            return ids.Build();
-        }, PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32)), BucketColumn);
+        using DataTypeHandle uint32 = PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32);
+        ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], Buckets, uint32), BucketColumn);
         LazyFrameHandle bucketed = PolarsWrapper.LazyWithColumns(Rows(), [bucket]);
 
-        // Files of about the target size: a bucket holds about that much; a skewed one (equal keys) is cut by rows.
-        ulong maxRows = (ulong)Math.Max(1, (totalRows + buckets - 1) / buckets);
+        // Files of about the target size: a bucket holds about that much, give or take what the sample missed, and is one
+        // file (as Spark's); only a bucket past twice its share (equal keys) is cut by rows, so that none leaves a sliver.
+        ulong maxRows = 2 * (ulong)Math.Max(1, (totalRows + buckets - 1) / buckets);
         var tags = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             [Clustering.CubeIdTag] = Guid.NewGuid().ToString(),
             [Clustering.CubeColumnsTag] = cubeColumns,
         };
         foreach (AddAction add in DeltaKernelWrite.WriteFiles(
-                     table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn))
+                     table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn,
+                     cancellationToken: cancellationToken))
             plan.Adds.Add(Rearranged(add, tags, Clustering.Provider));
+
+        // The engine's arrays are released as soon as the buckets are made (else they wait for the collector).
+        IArrowArray Buckets(IReadOnlyList<IArrowArray> arrays)
+        {
+            try
+            {
+                return ClusteringKeys.Buckets(arrays, boundaries, bucketBoundaries, Random.Shared);
+            }
+            finally
+            {
+                foreach (IArrowArray array in arrays) array.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Every n-th row of <paramref name="keys"/> over <paramref name="rows"/> (<paramref name="count"/> rows, of which
+    /// about <see cref="SampleRows"/> are taken), as one batch for the caller to dispose.
+    /// </summary>
+    private static RecordBatch Sample(Func<LazyFrameHandle> rows, ExprHandle[] keys, long count)
+    {
+        long step = Math.Max(1, count / SampleRows);
+        using LazyFrameHandle indexed = PolarsWrapper.LazyFrameWithRowIndex(rows(), SampleIndexColumn, 0);
+        LazyFrameHandle sampled = PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(indexed),
+            PolarsWrapper.Eq(PolarsWrapper.Rem(PolarsWrapper.Col(SampleIndexColumn), PolarsWrapper.Lit(step)), PolarsWrapper.Lit(0L)));
+        using DataFrameHandle sample = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(sampled, keys), PlEngine.Streaming);
+        return ArrowFfiBridge.ExportDataFrame(sample);
     }
 
     /// <summary>The expression of a clustering column (a nested field by its path).</summary>
@@ -479,70 +553,35 @@ internal static class DeltaKernelOptimize
         return expr;
     }
 
-    /// <summary>The curve keys of rows: their range ids per column along the Hilbert curve, with a noise byte.</summary>
-    private static ulong[] KeysOf(IReadOnlyList<IArrowArray> columns, RangeBoundaries[] boundaries, int rows)
-    {
-        int bits = ClusteringKeys.BitsFor(boundaries.Max(b => b.RangeCount));
-        var ids = new ReadOnlyMemory<uint>[columns.Count];
-        for (int i = 0; i < columns.Count; i++)
-        {
-            var column = new uint[rows];
-            boundaries[i].Assign(columns[i], column);
-            ids[i] = column;
-        }
-        var keys = new ulong[rows];
-        ClusteringKeys.Compute(ids, bits, Random.Shared, keys);
-        return keys;
-    }
-
     /// <summary>
-    /// Sorts rows along a Z-order curve over the columns. The engine gives each column's zero-based dense rank
-    /// (nulls first) and sorts; the curve itself is <see cref="SpaceFillingCurve"/>: ranks quantized to an equal
-    /// number of bits, interleaved into 128-bit keys.
+    /// The rows (of <paramref name="height"/> live rows; taken from <paramref name="rows"/> twice: a sample, then the data)
+    /// sorted along a Z-order curve over the columns. As Spark's OPTIMIZE ZORDER BY keys them: each value's range id
+    /// among at most <see cref="RangeIds"/> ranges cut from a sample, the ids interleaved, column 0 first; then, unlike
+    /// Spark, the ids are scaled to one width (<see cref="ClusteringKeys.Scaled"/>) so that a column of few values
+    /// clusters too, and the rows are sorted (Spark's <c>mdc.sortWithinFiles</c>) so that row groups and pages skip as
+    /// well as files. The engine sorts by the key, made batch by batch, spilling when it must: nothing but the sample
+    /// is collected.
     /// </summary>
-    private static LazyFrameHandle ZOrder(LazyFrameHandle rows, string[] columns, StructType schema, string[] rowIds, out long height)
+    private static LazyFrameHandle ZOrdered(Func<LazyFrameHandle> rows, string[] columns, long height)
     {
-        int k = columns.Length;
-        int bits = SpaceFillingCurve.BitsPerDimension(k);
-        using DataTypeHandle uint64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt64);
+        RangeBoundaries[] boundaries;
+        using (RecordBatch sample = Sample(rows, [.. columns.Select((c, i) => PolarsWrapper.Alias(PolarsWrapper.Col(c), $"c{i}"))], height))
+            boundaries = [.. Enumerable.Range(0, columns.Length).Select(i => RangeBoundaries.FromSample(sample.Column(i), RangeIds))];
+        using DataTypeHandle binary = PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary);
+        ExprHandle key = PolarsWrapper.MapMany(PolarsWrapper.Col(columns[0]), [.. columns.Skip(1).Select(PolarsWrapper.Col)], Keys, binary);
+        return PolarsWrapper.LazyFrameSort(rows(), [key], [false], [false], maintainOrder: false);
 
-        var ranks = new ExprHandle[k];
-        for (int i = 0; i < k; i++)
+        // The engine's arrays are released as soon as the keys are made (else they wait for the collector).
+        IArrowArray Keys(IReadOnlyList<IArrowArray> values)
         {
-            ExprHandle rank = PolarsWrapper.ExprCast(
-                PolarsWrapper.Rank(PolarsWrapper.Col(columns[i]), PlRankMethod.Dense, false, null),
-                PolarsWrapper.DataTypeExprFromDataType(uint64), strict: true, wrapNumerical: false);
-            // Zero-based, nulls sharing 0 with the smallest value.
-            ranks[i] = PolarsWrapper.Alias(
-                PolarsWrapper.FillNull(PolarsWrapper.Sub(rank, PolarsWrapper.Lit(1UL)), PolarsWrapper.Lit(0UL)), $"{ZPrefix}{i}");
+            try
+            {
+                return ClusteringKeys.ZOrderKeys(values, boundaries);
+            }
+            finally
+            {
+                foreach (IArrowArray v in values) v.Dispose();
+            }
         }
-        using DataFrameHandle ranked = PolarsWrapper.LazyCollect(PolarsWrapper.LazyWithColumns(rows, ranks), PlEngine.Auto);
-
-        int rowCount = checked((int)PolarsWrapper.DataFrameHeight(ranked));
-        height = rowCount;
-        var coordinates = new ReadOnlyMemory<ulong>[k];
-        for (int i = 0; i < k; i++)
-        {
-            ulong[] ordinals = DmlTable.UInt64Column(ranked, $"{ZPrefix}{i}");
-            ulong max = ordinals.Length == 0 ? 0 : ordinals.Max();
-            SpaceFillingCurve.Quantize(ordinals, max, bits, ordinals);
-            coordinates[i] = ordinals;
-        }
-        var keys = new UInt128[rowCount];
-        SpaceFillingCurve.ZOrder(coordinates, bits, keys);
-        ulong[] high = new ulong[rowCount], low = new ulong[rowCount];
-        for (int p = 0; p < rowCount; p++)
-        {
-            high[p] = (ulong)(keys[p] >> 64);
-            low[p] = (ulong)keys[p];
-        }
-
-        LazyFrameHandle keyed = PolarsWrapper.LazyWithColumns(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(ranked)),
-        [
-            PolarsWrapper.Alias(PolarsWrapper.Lit(PolarsWrapper.SeriesNew(ZPrefix + "hi", high)), ZPrefix + "hi"),
-            PolarsWrapper.Alias(PolarsWrapper.Lit(PolarsWrapper.SeriesNew(ZPrefix + "lo", low)), ZPrefix + "lo"),
-        ]);
-        keyed = PolarsWrapper.LazyFrameSort(keyed, [PolarsWrapper.Col(ZPrefix + "hi"), PolarsWrapper.Col(ZPrefix + "lo")], [false], [false], maintainOrder: true);
-        return PolarsWrapper.LazySelect(keyed, [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. rowIds.Select(PolarsWrapper.Col)]);
     }
 }

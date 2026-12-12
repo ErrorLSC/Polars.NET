@@ -5,11 +5,11 @@ open System.Collections
 open System.Linq.Expressions
 open System.Runtime.CompilerServices
 open Kaminari.Samidare
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 
 /// How the rows of a plan must be reshaped before they are materialized as a given element type.
 [<RequireQualifiedAccess>]
-type internal RowPacking =
+type RowPacking =
     /// The plan's columns are the element's members.
     | NotNeeded
     /// The plan with the element's entity members packed into struct columns.
@@ -44,7 +44,7 @@ module internal EntityPacking =
             leftNames, rightNames, nullExtendedColumns left, nullExtendedColumns right |> Set.map rename
 
         match plan with
-        | LogicalPlan.Join(left, right, _, _, how, suffixOpt, _, _) ->
+        | LogicalPlan.Join(left, right, _, _, how, suffixOpt, _, _, joinOrdered) ->
             let leftNames, rightNames, leftExt, rightExt =
                 joined left right (defaultArg suffixOpt LinqConstants.DefaultRightSuffix)
 

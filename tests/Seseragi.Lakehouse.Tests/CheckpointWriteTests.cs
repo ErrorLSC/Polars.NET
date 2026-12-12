@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -25,6 +26,22 @@ public class CheckpointWriteTests
     public void TombstoneRetention_ReadsTheIntervalProperty(string value, double hours) =>
         Assert.Equal(TimeSpan.FromHours(hours), Checkpoints.Retention(Metadata((Checkpoints.TombstoneRetentionKey, value))));
 
+    [Theory]
+    [InlineData("""{"version":"0"}""")]
+    [InlineData("""{"version":null}""")]
+    [InlineData("[1]")]
+    [InlineData("5")]
+    public void A_hint_that_names_no_version_is_ignored_by_readers_and_replaced_by_the_next_checkpoint(string hint)
+    {
+        var fs = new MemoryFileSystem();
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, Metadata()).Add(new AddAction { Path = "a.parquet" }).Commit();
+        fs.Put("_delta_log/_last_checkpoint", hint);
+        Snapshot table = Snapshot.Load(fs);
+        Assert.Single(table.Files);
+        Checkpoints.Write(fs, table);
+        Assert.StartsWith("""{"version":0,""", System.Text.Encoding.UTF8.GetString(fs.ReadAll("_delta_log/_last_checkpoint")!));
+    }
+
     [Fact]
     public void Checkpoints_AreDueEveryInterval_AndTombstonesExpire()
     {
@@ -36,10 +53,11 @@ public class CheckpointWriteTests
         Transaction.Start(fs, Snapshot.Load(fs), "DELETE")
             .Add(new RemoveAction { Path = "a.parquet", DeletionTimestamp = day.AddDays(-3).ToUnixTimeMilliseconds() })
             .Add(new RemoveAction { Path = "b.parquet", DeletionTimestamp = day.AddHours(-1).ToUnixTimeMilliseconds() })
+            .Add(new RemoveAction { Path = "untimed.parquet" }) // Spark reads no time as 0: expired
             .Commit();
         Snapshot v1 = Snapshot.Load(fs);
         Assert.False(Checkpoints.IsDue(v1));
-        Assert.Equal(["a.parquet", "b.parquet"], v1.Tombstones.Select(t => t.Path).Order());
+        Assert.Equal(["a.parquet", "b.parquet", "untimed.parquet"], v1.Tombstones.Select(t => t.Path).Order());
 
         Transaction.Start(fs, v1, "WRITE").Add(new AddAction { Path = "c.parquet" }).Commit();
         Snapshot v2 = Snapshot.Load(fs);
@@ -89,10 +107,9 @@ public class CheckpointWriteTests
         Assert.Contains("\"v2Checkpoint\":{\"path\":\"" + path["_delta_log/".Length..] + "\"",
             System.Text.Encoding.UTF8.GetString(fs.ReadAll("_delta_log/_last_checkpoint")!));
 
-        // With the commits gone, the checkpoint alone gives the state (a JSON checkpoint needs no Parquet reader
-        // to be parsed, but checkpoints are only used when one is given).
+        // With the commits gone, the checkpoint alone gives the state.
         for (int v = 0; v <= 2; v++) fs.Delete($"_delta_log/{v:D20}.json");
-        Snapshot fromCheckpoint = Snapshot.Load(fs, parquet: new FakeParquetReader(fs));
+        Snapshot fromCheckpoint = Snapshot.Load(fs);
         Assert.Equal(2, fromCheckpoint.Version);
         Assert.Equal(["b.parquet"], fromCheckpoint.Files.Select(f => f.Path));
         Assert.Equal(3, fromCheckpoint.AppTransactions["app"].Version);

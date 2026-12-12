@@ -1,6 +1,7 @@
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -15,20 +16,23 @@ public static class History
 {
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="limit">The number of newest commits; 0 for all.</param>
-    /// <param name="parquet">Reads Parquet checkpoints; needed when the earliest commits were cleaned up.</param>
-    public static List<HistoryEntry> Read(IFileSystem fileSystem, int limit = 0, IParquetReader? parquet = null)
+    public static List<HistoryEntry> Read(IFileSystem fileSystem, int limit = 0) =>
+        DualMode.Sync(ReadAsync(fileSystem, limit, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    public static async ValueTask<List<HistoryEntry>> ReadAsync(IFileSystem fileSystem, int limit, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         if (limit < 0) throw new ArgumentOutOfRangeException(nameof(limit), "The limit cannot be negative.");
-        CommitTimeline timeline = CommitTimeline.Load(fileSystem, parquet);
-        var entries = new List<HistoryEntry>();
+        CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        List<HistoryEntry> entries = [];
         for (long version = timeline.LatestVersion; version >= timeline.EarliestVersion; version--)
         {
             if (limit > 0 && entries.Count == limit) break;
-            byte[]? commit = fileSystem.ReadAll(LogFile.CommitPath(version));
-            if (commit is null) continue; // only a checkpoint left for it
-            CommitInfoAction? info = ActionParser.ParseCommit(commit).OfType<CommitInfoAction>().FirstOrDefault();
-            entries.Add(new HistoryEntry(version, timeline.TimestampOf(version), info));
+            // The commit file the timeline lists (for a catalog-managed table, a ratified commit not yet published too).
+            if ((await ActionParser.ParseFileAsync(fileSystem, timeline.PathOf(version), async, cancellationToken).ConfigureAwait(false)) is not { } actions) continue; // only a checkpoint left for it
+            CommitInfoAction? info = actions.OfType<CommitInfoAction>().FirstOrDefault();
+            entries.Add(new HistoryEntry(version, await timeline.TimestampOfAsync(version, async, cancellationToken).ConfigureAwait(false), info));
         }
         return entries;
     }

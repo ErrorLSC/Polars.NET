@@ -1,11 +1,11 @@
 using Pl = Polars.CSharp.Polars;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Helpers;
-using Polars.NET.Linq.Backend.Polars;
+using Polars.NET.Core.Linq.Backend;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
-using Kaminari.Sazanami.Helpers;
+using Kaminari.Sazanami.Marshalling;
 
 namespace Polars.CSharp.Tests;
 
@@ -158,7 +158,7 @@ public class EnumColumnTests
         Assert.True(FSharpOption<LogicalType>.get_IsSome(logical));
         Assert.Equal(LogicalType.NewEnum(ListModule.OfArray(["Black", "Green", "Blue", "Red"])), logical!.Value);
 
-        var dtype = new DataType(PolarsVocabulary.toDataTypeHandle(logical.Value), DataTypeKind.Enum);
+        var dtype = new DataType(PolarsVocabulary.ToDataTypeHandle(logical.Value), DataTypeKind.Enum);
         Assert.Equal(["Black", "Green", "Blue", "Red"], dtype.EnumCategories!.GetCategories());
     }
 
@@ -234,8 +234,11 @@ public class EnumColumnTests
             var cStream = Apache.Arrow.C.CArrowArrayStream.Create();
             try
             {
+                // A third party's producer and consumer of the stream (banned in the library, see BannedSymbols.txt).
+#pragma warning disable RS0030
                 Apache.Arrow.C.CArrowArrayStreamExporter.ExportArrayStream(reader, cStream);
                 using var foreign = Apache.Arrow.C.CArrowArrayStreamImporter.ImportArrayStream(cStream);
+#pragma warning restore RS0030
                 using var back = DataFrame.FromArrowStream(foreign);
 
                 AssertSameEnumColumns(df, back);

@@ -1,6 +1,10 @@
 namespace Polars.FSharp
-open Kaminari.Sazanami.Arrow
-open Kaminari.Sazanami.Data
+open Kaminari.Sazanami.Arrow.Interop
+open Kaminari.Sazanami.Arrow.TypeSystem
+open Kaminari.Sazanami.Concurrency
+open Kaminari.Sazanami.Data.Building
+open Kaminari.Sazanami.Data.Database
+open Polars.NET.Core.Arrow
 
 [<AutoOpen>]
 module DataReaderRead =
@@ -28,16 +32,16 @@ module DataReaderRead =
                 // =========================================================
                 if buffered then
                     // Read now into a temporary Arrow IPC file the engine owns (removed with the last frame).
-                    let schema = ArrowConverter.GetSchemaFromType<'T>()
+                    let schema = ArrowRowBuilder<'T>.Schema
                     let factory = Func<IEnumerable<RecordBatch>>(fun () ->
                         seq {
                             let mutable hasYielded = false
-                            for batch in ArrowConverter.ToArrowBatches(data, size).Prefetch() do
+                            for batch in ArrowStreamingExtensions.ToArrowBatches(data, size).Prefetch() do
                                 hasYielded <- true
                                 yield batch
                                 batch.Dispose()
                             if not hasYielded then
-                                let emptyBatch = ArrowConverter.GetEmptyBatch<'T>()
+                                let emptyBatch = ArrowStreamingExtensions.EmptyBatch<'T>()
                                 yield emptyBatch
                                 emptyBatch.Dispose()
                         })
@@ -47,13 +51,13 @@ module DataReaderRead =
                 // 2. Streaming Mode (Memory Safety & Lazy Fallback)
                 // =========================================================
                 else
-                    let schema = ArrowConverter.GetSchemaFromType<'T>()
+                    let schema = ArrowRowBuilder<'T>.Schema
 
                     let streamFactory = Func<IEnumerable<RecordBatch>>(fun () ->
                         seq {
                             let mutable hasYielded = false
                             
-                            let batches = ArrowConverter.ToArrowBatches(data, size).Prefetch()
+                            let batches = ArrowStreamingExtensions.ToArrowBatches(data, size).Prefetch()
 
                             for batch in batches do
                                 hasYielded <- true
@@ -61,7 +65,7 @@ module DataReaderRead =
                                 batch.Dispose()
                             
                             if not hasYielded then
-                                let emptyBatch = ArrowConverter.GetEmptyBatch<'T>()
+                                let emptyBatch = ArrowStreamingExtensions.EmptyBatch<'T>()
                                 yield emptyBatch
                                 emptyBatch.Dispose()
                         }
@@ -117,18 +121,14 @@ module DataReaderRead =
                 let handle = ArrowStreamInterop.ScanStream(factory, schema)
                 new LazyFrame(handle)
         /// <summary>
-        /// [Lazy][Streaming] Scan a database DataReader directly.
+        /// [Lazy][Streaming] Scan a database DataReader directly. A reader is read once: the first run of the query
+        /// reads it, a later run fails (scan a factory, <c>ScanDb(unit -> IDataReader)</c>, to run the query again).
         /// </summary>
         static member ScanDb(reader: IDataReader, ?batchSize: int) : LazyFrame =
             let size = defaultArg batchSize 50_000
             let schema = reader.GetArrowSchema()
-            
-            let stream = reader.ToArrowBatches(size).Prefetch() 
-            
-            let factory = Func<IEnumerable<RecordBatch>>(fun () -> stream)
-            let handle = ArrowStreamInterop.ScanStream(factory, schema)
-            
-            new LazyFrame(handle)
+            let factory = Func<IEnumerable<RecordBatch>>(fun () -> reader.ToArrowBatches(size).Prefetch())
+            new LazyFrame(ArrowStreamInterop.ScanStreamOnce(factory, schema))
     type DataFrame with
         /// <summary>
         /// [Eager] Create a DataFrame from an IDataReader (e.g. SqlDataReader).

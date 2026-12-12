@@ -1,31 +1,27 @@
-using System.Collections.Concurrent;
-using System.Globalization;
+using System.Collections.Frozen;
+using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Bitmaps;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Skipping;
+using Kaminari.Seseragi.Lakehouse.Delta.Skipping;
+using Kaminari.Samidare.IR;
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Parquet;
+using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 
-namespace Polars.NET.Core.Delta;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Storage;
 
-/// <summary>
-/// Reads Parquet files for the Delta kernel with the engine: scan the file, hand its rows over as JSON lines.
-/// </summary>
-public sealed class EngineParquetReader(string tableRoot, CloudArgs? cloud = null) : IParquetReader
-{
-    /// <inheritdoc/>
-    public byte[] ReadAsJsonLines(string path)
-    {
-        LazyFrameHandle lf = DeltaKernelScan.ScanFiles([DeltaKernelScan.Combine(tableRoot, path)], cloud ?? CloudArgs.Local, null, null);
-        using DataFrameHandle df = PolarsWrapper.LazyCollect(lf, PlEngine.Auto);
-        using NativeBuffer buffer = PolarsWrapper.WriteJsonNativeMemory(df, PlJsonFormat.JsonLines);
-        return buffer.Memory.ToArray();
-    }
-}
+namespace Polars.NET.Core.Delta;
 
 /// <summary>How a Delta table is read, beyond which version.</summary>
 /// <param name="NRows">The most rows to return; null for all.</param>
@@ -43,6 +39,7 @@ public sealed class EngineParquetReader(string tableRoot, CloudArgs? cloud = nul
 /// name; null for none. The table must have row tracking on.</param>
 /// <param name="RowCommitVersionColumn">Adds the version that last changed each row (row tracking; Spark's
 /// <c>_metadata.row_commit_version</c>) under this name; null for none. The table must have row tracking on.</param>
+/// <param name="VariantAsJson">Read variant columns, at any depth, as their JSON text (Spark's <c>to_json</c>).</param>
 public sealed record KernelScanOptions(
     ulong? NRows = null,
     string? RowIndexName = null,
@@ -72,6 +69,9 @@ public static class DeltaKernelScan
 {
     internal const string RowIndexColumn = "__seseragi_row_index";
 
+    /// <summary>Tests only: told how many data files each scan of a snapshot made in this async flow reads.</summary>
+    internal static readonly AsyncLocal<Action<int>?> ScannedFilesForTests = new();
+
     /// <summary>A row's id under row tracking (Int64), as <see cref="ScanFile"/> gives it on request.</summary>
     internal const string RowIdColumn = "__seseragi_row_id";
 
@@ -97,45 +97,50 @@ public static class DeltaKernelScan
         KernelScanOptions? options = null) =>
         ScanPath(tablePath, version, asOf, filter, cloud, scannedFiles: null, options);
 
-    /// <summary>
-    /// The time of a time-travel read given as text: ISO-8601 (RFC 3339), such as <c>2026-02-09T12:00:00Z</c>; a time
-    /// without an offset is UTC.
-    /// </summary>
-    /// <exception cref="ArgumentException">The text is not such a time.</exception>
-    public static DateTimeOffset ParseAsOf(string text)
-    {
-        ArgumentNullException.ThrowIfNull(text);
-        if (DateTimeOffset.TryParse(text.Trim(), System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AllowWhiteSpaces, out DateTimeOffset time))
-            return time;
-        throw new ArgumentException($"'{text}' is not an ISO-8601 time such as 2026-02-09T12:00:00Z.", nameof(text));
-    }
 
     /// <summary>As <see cref="Scan"/>, reporting how many data files are scanned.</summary>
+    /// <param name="rowFilter">Rows a query keeps (the query compiler's IR, by logical column name): leaves out files
+    /// that cannot hold one, as <paramref name="filter"/> does.</param>
     internal static LazyFrameHandle ScanPath(
         string tablePath, long? version, DateTimeOffset? asOf, Predicate? filter, CloudArgs? cloud, Action<int>? scannedFiles,
-        KernelScanOptions? options = null)
+        KernelScanOptions? options = null, ScalarExpr? rowFilter = null) =>
+        ScanPath(tablePath, version, asOf, filter, cloud, scannedFiles, options, rowFilter, out _, out _);
+
+    /// <summary>As <see cref="ScanPath(string, long?, DateTimeOffset?, Predicate?, CloudArgs?, Action{int}?, KernelScanOptions?, ScalarExpr?)"/>, giving the version read.</summary>
+    internal static LazyFrameHandle ScanPath(
+        string tablePath, long? version, DateTimeOffset? asOf, Predicate? filter, CloudArgs? cloud, Action<int>? scannedFiles,
+        KernelScanOptions? options, ScalarExpr? rowFilter, out long readVersion, out bool castsTypes)
+    {
+        (LazyFrameHandle frame, readVersion, castsTypes) =
+            DualMode.Sync(ScanPathAsync(tablePath, version, asOf, filter, cloud, scannedFiles, options, rowFilter, async: false, default));
+        return frame;
+    }
+
+    /// <summary>
+    /// As <see cref="ScanPath(string, long?, DateTimeOffset?, Predicate?, CloudArgs?, Action{int}?, KernelScanOptions?, ScalarExpr?, out long, out bool)"/>:
+    /// the table's log read asynchronously when <paramref name="async"/>; the frame's runs are not concerned.
+    /// </summary>
+    /// <returns>The frame, the version read, and whether the given schema changes a column's type.</returns>
+    internal static async ValueTask<(LazyFrameHandle Frame, long ReadVersion, bool CastsTypes)> ScanPathAsync(
+        string tablePath, long? version, DateTimeOffset? asOf, Predicate? filter, CloudArgs? cloud, Action<int>? scannedFiles,
+        KernelScanOptions? options, ScalarExpr? rowFilter, bool async, CancellationToken cancellationToken)
     {
         if (version.HasValue && asOf.HasValue)
             throw new ArgumentException("Give a version or a time, not both.");
 
         // A local table is read with plain file calls; anything with a scheme goes through the object store.
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
 
         try
         {
-            var parquet = new EngineParquetReader(root, cloud);
             Snapshot snapshot = asOf is DateTimeOffset time
-                ? Snapshot.LoadAsOf(fileSystem, time, parquet)
-                : Snapshot.Load(fileSystem, version, parquet);
-            LazyFrameHandle scanned = ScanSnapshot(fileSystem, root, snapshot, filter, cloud, scannedFiles, options);
-            if (options is null) return scanned;
+                ? await Snapshot.LoadAsOfAsync(fileSystem, time, async, cancellationToken).ConfigureAwait(false)
+                : await Snapshot.LoadAsync(fileSystem, version, async, cancellationToken).ConfigureAwait(false);
+            LazyFrameHandle scanned = ScanSnapshot(fileSystem, root, snapshot, filter, cloud, scannedFiles, options, rowFilter);
+            if (options is null) return (scanned, snapshot.Version, false);
             if (options.VariantAsJson) scanned = VariantColumns.AsJson(scanned, snapshot.Schema);
-            return ApplyOptions(scanned, snapshot.Schema, options);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
+            bool castsTypes = options.Schema is SchemaHandle wanted && CastsTypes(wanted, scanned);
+            return (ApplyOptions(scanned, snapshot.Schema, options), snapshot.Version, castsTypes);
         }
         finally
         {
@@ -160,11 +165,26 @@ public static class DeltaKernelScan
     public static LazyFrameHandle ReadChangeFeed(
         string tablePath, long startVersion, long? endVersion = null, bool requireEnabled = true, CloudArgs? cloud = null,
         bool allowSchemaChanges = false) =>
-        WithTable(tablePath, cloud, (fileSystem, root, parquet) =>
+        DualMode.Sync(ReadChangeFeedAsync(tablePath, startVersion, endVersion, requireEnabled, cloud, allowSchemaChanges, async: false, default));
+
+    /// <inheritdoc cref="ReadChangeFeed(string, long, long?, bool, CloudArgs?, bool)"/>
+    /// <param name="async">Whether the table's log is read asynchronously (the frame's runs are not concerned).</param>
+    public static async ValueTask<LazyFrameHandle> ReadChangeFeedAsync(
+        string tablePath, long startVersion, long? endVersion, bool requireEnabled, CloudArgs? cloud, bool allowSchemaChanges, bool async,
+        CancellationToken cancellationToken)
+    {
+        var (fileSystem, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+        try
         {
-            ChangeRange range = ChangeFeed.ReadRange(fileSystem, startVersion, endVersion, requireEnabled, parquet, allowSchemaChanges);
+            ChangeRange range = await ChangeFeed.ReadRangeAsync(fileSystem, startVersion, endVersion, requireEnabled, allowSchemaChanges, async,
+                cancellationToken).ConfigureAwait(false);
             return ChangeFrame(fileSystem, root, range.ReadSnapshot, range.Files, cloud ?? CloudArgs.Local);
-        });
+        }
+        finally
+        {
+            (fileSystem as IDisposable)?.Dispose();
+        }
+    }
 
     /// <summary>
     /// Reads the row-level changes of the commits made from <paramref name="start"/> to <paramref name="end"/>,
@@ -173,26 +193,23 @@ public static class DeltaKernelScan
     public static LazyFrameHandle ReadChangeFeed(
         string tablePath, DateTimeOffset start, DateTimeOffset? end = null, bool requireEnabled = true, CloudArgs? cloud = null,
         bool allowSchemaChanges = false) =>
-        WithTable(tablePath, cloud, (fileSystem, root, parquet) =>
-        {
-            ChangeRange? range = ChangeFeed.ReadRangeBetween(fileSystem, start, end, requireEnabled, parquet, allowSchemaChanges);
-            return range is null
-                ? ChangeFrame(fileSystem, root, Snapshot.Load(fileSystem, null, parquet), [], cloud ?? CloudArgs.Local)
-                : ChangeFrame(fileSystem, root, range.ReadSnapshot, range.Files, cloud ?? CloudArgs.Local);
-        });
+        DualMode.Sync(ReadChangeFeedAsync(tablePath, start, end, requireEnabled, cloud, allowSchemaChanges, async: false, default));
 
-    private static LazyFrameHandle WithTable(
-        string tablePath, CloudArgs? cloud, Func<IFileSystem, string, IParquetReader, LazyFrameHandle> body)
+    /// <inheritdoc cref="ReadChangeFeed(string, DateTimeOffset, DateTimeOffset?, bool, CloudArgs?, bool)"/>
+    /// <param name="async">Whether the table's log is read asynchronously (the frame's runs are not concerned).</param>
+    public static async ValueTask<LazyFrameHandle> ReadChangeFeedAsync(
+        string tablePath, DateTimeOffset start, DateTimeOffset? end, bool requireEnabled, CloudArgs? cloud, bool allowSchemaChanges, bool async,
+        CancellationToken cancellationToken)
     {
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
-
+        var (fileSystem, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
-            return body(fileSystem, root, new EngineParquetReader(root, cloud));
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
+            ChangeRange? range = await ChangeFeed.ReadRangeBetweenAsync(fileSystem, start, end, requireEnabled, allowSchemaChanges, async,
+                cancellationToken).ConfigureAwait(false);
+            return range is null
+                ? ChangeFrame(fileSystem, root, await Snapshot.LoadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false), [],
+                    cloud ?? CloudArgs.Local)
+                : ChangeFrame(fileSystem, root, range.ReadSnapshot, range.Files, cloud ?? CloudArgs.Local);
         }
         finally
         {
@@ -204,20 +221,18 @@ public static class DeltaKernelScan
         IFileSystem fileSystem, string tableRoot, Snapshot snapshot, List<ChangeFile> changes, CloudArgs cloud)
     {
         StructType schema = snapshot.Schema;
-        var partitionColumns = new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal);
-        string[] widened = WidenedColumns(snapshot);
-        string? variants = VariantTable(snapshot, tableRoot);
+        (HashSet<string> partitionColumns, string[] widened, string? variants) = FileScanContext.Of(snapshot, tableRoot);
 
-        var frames = new List<LazyFrameHandle>();
+        List<LazyFrameHandle> frames = [];
         try
         {
             foreach (ChangeFile change in changes)
             {
                 if (partitionColumns.Count > 0 && change.PartitionValues is null)
-                    throw new PolarsException(
+                    throw new DeltaException(
                         $"The commit of version {change.Version} removed '{change.Path}' without recording its partition values, so its rows cannot be reported.");
 
-                string path = Combine(tableRoot, change.DecodedPath);
+                string path = StoragePaths.Combine(tableRoot, change.DecodedPath);
                 IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, schema, variants);
                 switch (change.Kind)
                 {
@@ -232,10 +247,11 @@ public static class DeltaKernelScan
                     case ChangeFileKind.Insert or ChangeFileKind.Delete:
                     {
                         // Rows the deletion vector marks were not live: not inserted by an add, already gone at a remove.
-                        long[] dead = change.DeletionVector is null ? [] : DeletionVector.Read(fileSystem, change.DeletionVector).DeletedRows;
+                        using DeletionVector? dead = change.DeletionVector is null ? null : DeletionVector.Read(fileSystem, change.DeletionVector);
+                        bool anyDead = dead is { Cardinality: > 0 };
                         using SchemaHandle fileSchema = PhysicalFileSchema(schema, partitionColumns, oldTypes: oldTypes);
-                        LazyFrameHandle lf = ScanFiles([path], cloud, fileSchema, dead.Length > 0 ? RowIndexColumn : null, variantTable: variants);
-                        if (dead.Length > 0) lf = FilterRows(lf, dead, keep: false);
+                        LazyFrameHandle lf = ScanFiles([path], cloud, fileSchema, anyDead ? RowIndexColumn : null, variantTable: variants);
+                        if (anyDead) lf = FilterRows(lf, dead!.Rows, keep: false);
                         frames.Add(ProjectChange(lf, snapshot, change, partitionColumns, change.Kind == ChangeFileKind.Insert ? "insert" : "delete", oldTypes));
                         break;
                     }
@@ -243,10 +259,11 @@ public static class DeltaKernelScan
                     case ChangeFileKind.DeletionVectorChange:
                     {
                         var (deleted, restored) = change.ChangedRows(fileSystem);
-                        (long[], string)[] items = [(deleted, "delete"), (restored, "insert")];
+                        using RoaringBitmap64 deletedRows = deleted, restoredRows = restored;
+                        (RoaringBitmap64, string)[] items = [(deleted, "delete"), (restored, "insert")];
                         foreach (var (rows, changeType) in items)
                         {
-                            if (rows.Length == 0) continue;
+                            if (rows.IsEmpty) continue;
                             using SchemaHandle fileSchema = PhysicalFileSchema(schema, partitionColumns, oldTypes: oldTypes);
                             LazyFrameHandle lf = FilterRows(ScanFiles([path], cloud, fileSchema, RowIndexColumn, variantTable: variants), rows, keep: true);
                             frames.Add(ProjectChange(lf, snapshot, change, partitionColumns, changeType, oldTypes));
@@ -269,10 +286,6 @@ public static class DeltaKernelScan
             // Keep the order of the commits.
             return PolarsWrapper.LazyConcat(all, PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: true);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             foreach (LazyFrameHandle frame in frames) frame.Dispose();
@@ -283,7 +296,7 @@ public static class DeltaKernelScan
     private static LazyFrameHandle ProjectChange(
         LazyFrameHandle lf, Snapshot snapshot, ChangeFile change, HashSet<string> partitionColumns, string? changeType,
         IReadOnlyDictionary<string, DeltaType> oldTypes) =>
-        Project(lf, snapshot, change.PartitionValues, partitionColumns, oldTypes, exprs =>
+        Project(lf, snapshot, change.Path, change.PartitionValues, partitionColumns, oldTypes, exprs =>
         {
             exprs.Add(changeType is null
                 ? PolarsWrapper.Col(ChangeTypeColumn)
@@ -296,14 +309,25 @@ public static class DeltaKernelScan
             exprs.Add(PolarsWrapper.Alias(time, CommitTimestampColumn));
         });
 
-    /// <summary>Scans the files of a snapshot.</summary>
-    /// <param name="fileSystem">The table storage, used to read deletion vectors.</param>
-    /// <param name="tableRoot">The location data file paths are relative to.</param>
-    /// <param name="snapshot">The table state to read.</param>
-    /// <param name="filter">Leaves out files that cannot hold a matching row. It does not filter rows.</param>
-    /// <param name="cloud">Cloud settings used to read the data files; null for a local table.</param>
-    public static LazyFrameHandle Scan(IFileSystem fileSystem, string tableRoot, Snapshot snapshot, Predicate? filter = null, CloudArgs? cloud = null) =>
-        ScanSnapshot(fileSystem, tableRoot, snapshot, filter, cloud, scannedFiles: null);
+    /// <summary>Whether a given schema gives a column of the frame another type than it has.</summary>
+    private static bool CastsTypes(SchemaHandle wanted, LazyFrameHandle frame)
+    {
+        var types = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (name, type) in PolarsSchemaExtractor.GetFields(frame))
+        {
+            using (type) types[name] = PolarsWrapper.GetDataTypeString(type);
+        }
+        ulong count = PolarsWrapper.GetSchemaLen(wanted);
+        for (ulong i = 0; i < count; i++)
+        {
+            PolarsWrapper.GetSchemaFieldAt(wanted, i, out string name, out DataTypeHandle type);
+            using (type)
+            {
+                if (types.TryGetValue(name, out string? had) && had != PolarsWrapper.GetDataTypeString(type)) return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>
     /// The scan options that act on the whole result: the columns of <see cref="KernelScanOptions.Schema"/> (strict
@@ -311,6 +335,12 @@ public static class DeltaKernelScan
     /// </summary>
     private static LazyFrameHandle ApplyOptions(LazyFrameHandle lf, StructType tableSchema, KernelScanOptions options)
     {
+        if (options.RowIndexName is not null && options.RowIndexOffset > int.MaxValue)
+        {
+            lf.Dispose();
+            throw new ArgumentOutOfRangeException(nameof(options),
+                $"The row index offset {options.RowIndexOffset} is above {int.MaxValue}, the largest the engine takes; give a smaller one.");
+        }
         if (options.Schema is SchemaHandle wanted)
         {
             ulong count = PolarsWrapper.GetSchemaLen(wanted);
@@ -327,7 +357,7 @@ public static class DeltaKernelScan
                     {
                         foreach (ExprHandle e in exprs.Take((int)i)) e.Dispose();
                         lf.Dispose();
-                        throw new PolarsException($"The schema names the column '{name}', which the Delta table does not have.");
+                        throw new DeltaException($"The schema names the column '{name}', which the Delta table does not have.");
                     }
                     exprs[i] = PolarsWrapper.Alias(
                         PolarsWrapper.ExprCast(PolarsWrapper.Col(name), PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false),
@@ -336,12 +366,7 @@ public static class DeltaKernelScan
             }
             lf = PolarsWrapper.LazySelect(lf, exprs);
         }
-        if (options.RowIndexName is string index)
-        {
-            if (options.RowIndexOffset > int.MaxValue)
-                throw new ArgumentOutOfRangeException(nameof(options), $"The row index offset {options.RowIndexOffset} is too large.");
-            lf = PolarsWrapper.LazyFrameWithRowIndex(lf, index, (int)options.RowIndexOffset);
-        }
+        if (options.RowIndexName is string index) lf = PolarsWrapper.LazyFrameWithRowIndex(lf, index, (int)options.RowIndexOffset);
         if (options.NRows is ulong n)
             lf = PolarsWrapper.LazySlice(lf, 0, (uint)Math.Min(n, uint.MaxValue));
         return lf;
@@ -349,23 +374,29 @@ public static class DeltaKernelScan
 
     private static LazyFrameHandle ScanSnapshot(
         IFileSystem fileSystem, string tableRoot, Snapshot snapshot, Predicate? filter, CloudArgs? cloud, Action<int>? scannedFiles,
-        KernelScanOptions? options = null)
+        KernelScanOptions? options = null, ScalarExpr? rowFilter = null)
     {
         string? pathColumn = options?.IncludePathColumn;
         Action<List<ExprHandle>>? keepPath = pathColumn is null ? null : exprs => exprs.Add(PolarsWrapper.Col(pathColumn));
         cloud ??= CloudArgs.Local;
         StructType schema = snapshot.Schema;
-        IReadOnlyList<AddAction> files = filter is null ? snapshot.Files : snapshot.FilesMatching(filter);
+        IReadOnlyList<AddAction> files = (filter, rowFilter) switch
+        {
+            (null, null) => snapshot.Files,
+            (_, null) => snapshot.FilesMatching(filter),
+            (null, _) => snapshot.FilesMatching(rowFilter),
+            _ => snapshot.FilesMatching(ScalarExpr.NewBinary(BinaryOp.And, FileFilter.ToFilter(filter, snapshot.Schema), rowFilter)),
+        };
         scannedFiles?.Invoke(files.Count);
+        ScannedFilesForTests.Value?.Invoke(files.Count);
 
-        var partitionColumns = new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal);
-        string[] widened = WidenedColumns(snapshot);
-        string? variants = VariantTable(snapshot, tableRoot);
+        var context = FileScanContext.Of(snapshot, tableRoot);
+        (HashSet<string> partitionColumns, string[] widened, string? variants) = context;
 
         // Files that share their partition values (and, after a date column was widened, their physical type for
         // it) are scanned together; a file with a deletion vector on its own.
         var groups = new Dictionary<string, (List<AddAction> Files, IReadOnlyDictionary<string, DeltaType> AsDate)>(StringComparer.Ordinal);
-        var withVectors = new List<AddAction>();
+        List<AddAction> withVectors = [];
         (string RowId, string CommitVersion)? tracking = options is { WantsRowTracking: true } ? RowTrackingColumns(snapshot) : null;
         foreach (AddAction file in files)
         {
@@ -376,33 +407,40 @@ public static class DeltaKernelScan
                 withVectors.Add(file);
                 continue;
             }
-            IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(Combine(tableRoot, file.DecodedPath), cloud, widened, snapshot.Schema, variants);
+            IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(StoragePaths.Combine(tableRoot, file.DecodedPath), cloud, widened, snapshot.Schema, variants);
             string key = PartitionKey(snapshot, file) + "|" + string.Join(",", oldTypes.OrderBy(t => t.Key, StringComparer.Ordinal).Select(t => $"{t.Key}:{t.Value}"));
             if (!groups.TryGetValue(key, out var group)) groups[key] = group = ([], oldTypes);
             group.Files.Add(file);
         }
 
-        var frames = new List<LazyFrameHandle>();
+        List<LazyFrameHandle> frames = [];
         try
         {
-            foreach (var (group, oldTypes) in groups.Values)
+            // A table with variant columns is read by the managed reader: its files as one dataset, partition values
+            // as the dataset's partition columns (one reader at full parallelism instead of one per partition), unless
+            // a widened column needs each file's own types.
+            LazyFrameHandle? together = variants is not null && widened.Length == 0 && groups.Count > 0
+                ? ScanVariantTable(snapshot, tableRoot, [.. groups.Values.SelectMany(g => g.Files)], partitionColumns, cloud, options, rowFilter, keepPath)
+                : null;
+            if (together is not null) frames.Add(together);
+            else foreach (var (group, oldTypes) in groups.Values)
             {
                 using SchemaHandle fileSchema = PhysicalFileSchema(schema, partitionColumns, oldTypes: oldTypes);
-                string[] paths = [.. group.Select(f => Combine(tableRoot, f.DecodedPath))];
+                string[] paths = [.. group.Select(f => StoragePaths.Combine(tableRoot, f.DecodedPath))];
                 LazyFrameHandle lf = ScanFiles(paths, cloud, fileSchema, null, options, variants);
-                frames.Add(Project(lf, snapshot, group[0].PartitionValues, partitionColumns, oldTypes, keepPath));
+                frames.Add(Project(lf, snapshot, group[0].Path, group[0].PartitionValues, partitionColumns, oldTypes, keepPath));
             }
 
             foreach (AddAction file in withVectors)
                 frames.Add(ScanFile(fileSystem, tableRoot, snapshot, file, cloud, options: options,
-                    rowTracking: tracking, rowIdAs: options?.RowIdColumn, rowCommitVersionAs: options?.RowCommitVersionColumn));
+                    rowTracking: tracking, rowIdAs: options?.RowIdColumn, rowCommitVersionAs: options?.RowCommitVersionColumn, context: context));
 
             if (frames.Count == 0)
             {
                 using SchemaHandle logical = LogicalSchema(schema);
                 using DataFrameHandle empty = PolarsWrapper.DataFrameFromSchema(logical, 0);
                 LazyFrameHandle none = PolarsWrapper.DataFrameToLazy(empty);
-                var extra = new List<ExprHandle>();
+                List<ExprHandle> extra = [];
                 if (pathColumn is not null)
                 {
                     using DataTypeHandle text = PolarsWrapper.NewPrimitiveType((int)PlDataType.String);
@@ -411,8 +449,8 @@ public static class DeltaKernelScan
                 }
                 if (tracking is not null)
                 {
-                    if (options!.RowIdColumn is string id) extra.Add(PolarsWrapper.Alias(DmlTable.NullInt64(), id));
-                    if (options.RowCommitVersionColumn is string version) extra.Add(PolarsWrapper.Alias(DmlTable.NullInt64(), version));
+                    if (options!.RowIdColumn is string id) extra.Add(PolarsWrapper.Alias(EngineExprs.NullInt64(), id));
+                    if (options.RowCommitVersionColumn is string version) extra.Add(PolarsWrapper.Alias(EngineExprs.NullInt64(), version));
                 }
                 return extra.Count == 0 ? none : PolarsWrapper.LazyWithColumns(none, [.. extra]);
             }
@@ -421,13 +459,23 @@ public static class DeltaKernelScan
             if (all.Length == 1) return all[0];
             return PolarsWrapper.LazyConcat(all, PlConcatType.Vertical, rechunk: options?.Rechunk ?? false, parallel: true, toSupertypes: false, maintainOrder: false);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             foreach (LazyFrameHandle frame in frames) frame.Dispose();
+        }
+
+        static string PartitionKey(Snapshot snapshot, AddAction file)
+        {
+            if (snapshot.PartitionColumns.Count == 0) return "";
+            var sb = new System.Text.StringBuilder();
+            foreach (var (name, value) in snapshot.PartitionValuesOf(file))
+            {
+                // Length-prefixed so that no two different sets of values share a key.
+                sb.Append(name.Length).Append(':').Append(name);
+                if (value is null) sb.Append("=N;");
+                else sb.Append("=V").Append(value.Length).Append(':').Append(value).Append(';');
+            }
+            return sb.ToString();
         }
     }
 
@@ -443,31 +491,34 @@ public static class DeltaKernelScan
     /// <exception cref="DeltaException">Row ids are asked for but the file has no base row id.</exception>
     internal static LazyFrameHandle ScanFile(
         IFileSystem fileSystem, string tableRoot, Snapshot snapshot, AddAction file, CloudArgs cloud,
-        long[]? dropRows = null, long[]? onlyRows = null, bool withRowIndex = false, KernelScanOptions? options = null,
-        (string RowId, string CommitVersion)? rowTracking = null, string? rowIdAs = RowIdColumn, string? rowCommitVersionAs = RowCommitVersionColumn)
+        RoaringBitmap64? dropRows = null, RoaringBitmap64? onlyRows = null, bool withRowIndex = false, KernelScanOptions? options = null,
+        (string RowId, string CommitVersion)? rowTracking = null, string? rowIdAs = RowIdColumn, string? rowCommitVersionAs = RowCommitVersionColumn,
+        FileScanContext? context = null)
     {
-        var partitionColumns = new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal);
-        long[] dead = file.DeletionVector is null ? [] : DeletionVector.Read(fileSystem, file.DeletionVector).DeletedRows;
-        if (dropRows is { Length: > 0 }) dead = DeletionVector.FromRows(dead.Concat(dropRows)).DeletedRows;
-        bool needIndex = withRowIndex || dead.Length > 0 || onlyRows is not null || rowTracking is not null;
+        (HashSet<string> partitionColumns, string[] widened, string? variants) = context ?? FileScanContext.Of(snapshot, tableRoot);
+        using DeletionVector? vector = file.DeletionVector is null ? null : DeletionVector.Read(fileSystem, file.DeletionVector);
+        using RoaringBitmap64? merged = vector is not null && dropRows is { IsEmpty: false } ? vector.Rows.Union(dropRows) : null;
+        RoaringBitmap64? dead = merged ?? (dropRows is { IsEmpty: false } ? dropRows : vector?.Rows);
+        bool anyDead = dead is { IsEmpty: false };
+        bool needIndex = withRowIndex || anyDead || onlyRows is not null || rowTracking is not null;
         if (rowTracking is not null && (file.BaseRowId is null || file.DefaultRowCommitVersion is null))
-            throw new DeltaException($"The file {file.Path} of a table with row tracking has no base row id or default row commit version.");
+            throw new DeltaException(
+                $"The file {file.Path} of a table with row tracking has no base row id or default row commit version: the table's row "
+                + "tracking metadata is incomplete. Turning row tracking on again in Spark (ALTER TABLE ... SET TBLPROPERTIES "
+                + $"('{RowTracking.EnableKey}' = 'true')) backfills it.");
 
-        string path = Combine(tableRoot, file.DecodedPath);
-        string? variants = VariantTable(snapshot, tableRoot);
-        IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, WidenedColumns(snapshot), snapshot.Schema, variants);
+        string path = StoragePaths.Combine(tableRoot, file.DecodedPath);
+        IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, snapshot.Schema, variants);
         string[] materialized = rowTracking is var (idName, versionName) ? [idName, versionName] : [];
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns, oldTypes: oldTypes, int64Columns: materialized);
         LazyFrameHandle lf = ScanFiles([path], cloud, fileSchema, needIndex ? RowIndexColumn : null, options, variants);
-        if (dead.Length > 0) lf = FilterRows(lf, dead, keep: false);
+        if (anyDead) lf = FilterRows(lf, dead!, keep: false);
         if (onlyRows is not null) lf = FilterRows(lf, onlyRows, keep: true);
         string? pathColumn = options?.IncludePathColumn;
 
-        return Project(lf, snapshot, file.PartitionValues, partitionColumns, oldTypes, exprs =>
+        return Project(lf, snapshot, file.Path, file.PartitionValues, partitionColumns, oldTypes, exprs =>
         {
-            using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-            ExprHandle Index() =>
-                PolarsWrapper.ExprCast(PolarsWrapper.Col(RowIndexColumn), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
+            static ExprHandle Index() => EngineExprs.Int64(PolarsWrapper.Col(RowIndexColumn));
             if (withRowIndex) exprs.Add(PolarsWrapper.Alias(Index(), RowIndexColumn));
             if (pathColumn is not null && !withRowIndex) exprs.Add(PolarsWrapper.Col(pathColumn));
             if (rowTracking is var (rowId, commitVersion))
@@ -486,26 +537,37 @@ public static class DeltaKernelScan
     }
 
     /// <summary>The materialized row tracking columns of a table whose rows' ids are asked for.</summary>
-    /// <exception cref="PolarsException">The table does not have row tracking on.</exception>
+    /// <exception cref="DeltaException">The table does not have row tracking on.</exception>
     private static (string RowId, string CommitVersion) RowTrackingColumns(Snapshot snapshot) =>
         RowTracking.IsEnabled(snapshot.Protocol, snapshot.Metadata) && RowTracking.MaterializedColumns(snapshot.Metadata) is { } columns
             ? columns
-            : throw new PolarsException(
+            : throw new DeltaException(
                 $"Row ids and row commit versions need row tracking, which the table does not have on; turn it on with the table property {RowTracking.EnableKey}.");
 
-    private static readonly IReadOnlyDictionary<string, DeltaType> NoOldTypes = new Dictionary<string, DeltaType>();
+    private static readonly FrozenDictionary<string, DeltaType> NoOldTypes = FrozenDictionary<string, DeltaType>.Empty;
 
     /// <summary>
     /// The physical names of the data columns with a widened type at any depth (type widening). The engine casts
     /// only some types up while scanning (not decimals, not dates to timestamps, not inside lists), so for these
     /// the scan reads each file's own types and casts them to the table's.
     /// </summary>
+    /// <summary>
+    /// What every file scan of one snapshot needs from its schema, worked out once: the partition columns, the
+    /// widened columns (<see cref="WidenedColumns"/>), and the table root when the managed reader reads it (variants).
+    /// </summary>
+    internal sealed record FileScanContext(HashSet<string> PartitionColumns, string[] Widened, string? Variants)
+    {
+        public static FileScanContext Of(Snapshot snapshot, string tableRoot) =>
+            new(new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal), WidenedColumns(snapshot), VariantTable(snapshot, tableRoot));
+    }
+
     private static string[] WidenedColumns(Snapshot snapshot) =>
         [.. snapshot.Schema.Fields
             .Where(f => !snapshot.PartitionColumns.Contains(f.Name) && Widened(f)) // partition values are text
             .Select(f => f.PhysicalName)];
 
-    private static bool Widened(StructField field) => TypeChanges(field).Count > 0 || WidenedInside(field.Type);
+    // A record that cannot be read counts as widened: each file is then read in its own types, which is always right.
+    private static bool Widened(StructField field) => SchemaEvolution.TypeChanges(field) is not { Count: 0 } || WidenedInside(field.Type);
 
     private static bool WidenedInside(DeltaType type) => type switch
     {
@@ -514,21 +576,6 @@ public static class DeltaKernelScan
         MapType m => WidenedInside(m.KeyType) || WidenedInside(m.ValueType),
         _ => false,
     };
-
-    /// <summary>The field's type widening history (<c>delta.typeChanges</c>).</summary>
-    private static List<(string From, string To, string? FieldPath)> TypeChanges(StructField field)
-    {
-        var result = new List<(string, string, string?)>();
-        if (!field.Metadata.TryGetValue("delta.typeChanges", out string? json)) return result;
-        using var doc = System.Text.Json.JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return result;
-        foreach (var change in doc.RootElement.EnumerateArray())
-        {
-            string? Text(string name) => change.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
-            result.Add((Text("fromType") ?? "", Text("toType") ?? "", Text("fieldPath")));
-        }
-        return result;
-    }
 
     /// <summary>
     /// Of <paramref name="candidates"/>, the columns the file at <paramref name="path"/> holds in another type than
@@ -571,7 +618,7 @@ public static class DeltaKernelScan
                         fileFields[name] = type;
                     }
                     bool changed = false;
-                    var fields = new List<StructField>(s.Fields.Count);
+                    List<StructField> fields = [];
                     foreach (StructField f in s.Fields)
                     {
                         // A field the file lacks (added later) is read as null in the table's type.
@@ -594,19 +641,12 @@ public static class DeltaKernelScan
                 using DataTypeHandle inner = PolarsWrapper.GetInnerType(file);
                 return OldType(a.ElementType, inner) is { } old ? new ArrayType(old, a.ContainsNull) : null;
             }
-            case MapType m when kind is PlDataType.List:
+            case MapType m when kind is PlDataType.Map:
             {
-                // A map is read as a list of key/value structs.
-                using DataTypeHandle entry = PolarsWrapper.GetInnerType(file);
-                if (PolarsWrapper.GetDataTypeKind(entry) != PlDataType.Struct || PolarsWrapper.GetStructLen(entry) != 2) return null;
-                PolarsWrapper.GetStructField(entry, 0, out _, out DataTypeHandle keyType);
-                PolarsWrapper.GetStructField(entry, 1, out _, out DataTypeHandle valueType);
-                using (keyType)
-                using (valueType)
-                {
-                    DeltaType? key = OldType(m.KeyType, keyType), value = OldType(m.ValueType, valueType);
-                    return key is null && value is null ? null : new MapType(key ?? m.KeyType, value ?? m.ValueType, m.ValueContainsNull);
-                }
+                using DataTypeHandle keyType = PolarsWrapper.GetMapKeyType(file);
+                using DataTypeHandle valueType = PolarsWrapper.GetMapValueType(file);
+                DeltaType? key = OldType(m.KeyType, keyType), value = OldType(m.ValueType, valueType);
+                return key is null && value is null ? null : new MapType(key ?? m.KeyType, value ?? m.ValueType, m.ValueContainsNull);
             }
             case StructType or ArrayType or MapType:
                 return null;
@@ -633,12 +673,12 @@ public static class DeltaKernelScan
     }
 
     /// <param name="variantTable">The table's root when it has variant columns: its files are then read through
-    /// <see cref="ScanPatched"/>.</param>
+    /// <see cref="ScanManaged"/>.</param>
     internal static LazyFrameHandle ScanFiles(
         string[] paths, CloudArgs cloud, SchemaHandle? schema, string? rowIndexName, KernelScanOptions? options = null,
         string? variantTable = null) =>
         variantTable is not null
-            ? ScanPatched(variantTable, paths, cloud, schema, rowIndexName, options)
+            ? ScanManaged(paths, cloud, schema, rowIndexName, options)
             : PolarsWrapper.ScanParquetFiles(
             paths,
             parallel: options?.Parallel ?? PlParallelStrategy.Auto,
@@ -660,97 +700,214 @@ public static class DeltaKernelScan
             cloudKeys: cloud.Keys,
             cloudValues: cloud.Values);
 
-    // ------------------------------------------------------------------ OUR OWN PATCH: variant tables (TEMPORARY)
-
-    /// <summary>Tables already warned about in this process.</summary>
-    private static readonly ConcurrentDictionary<string, bool> WarnedVariantTables = new(StringComparer.Ordinal);
+    // ------------------------------------------------------------------ variant tables: the managed Parquet reader
 
     /// <summary>The table's root when its schema has variant columns (at any depth), else null.</summary>
     private static string? VariantTable(Snapshot snapshot, string tableRoot) => VariantColumns.HasVariant(snapshot.Schema) ? tableRoot : null;
 
-
     /// <summary>
-    /// OUR OWN PATCH around the engine (see <see cref="VariantFooter"/>): each file of a table with variant columns
-    /// is read whole into memory, the VARIANT annotations are removed from its footer, and the engine scans the
-    /// patched bytes, one file after another, with the policies of a path scan. No ranged reads: every byte of every
-    /// file is read from storage (the engine still decodes only the columns and row groups it needs). Warns once per table and process. Delete with
-    /// <see cref="VariantFooter"/> once the engine reads VARIANT.
+    /// The files read by Seseragi's Parquet reader, which opens VARIANT (the engine cannot yet), with the policies of
+    /// <see cref="ScanFiles"/>: the columns of <paramref name="schema"/> (the first file's when null), those a file
+    /// lacks as nulls, others ignored, types converted leniently; a row index (each file's row numbers when one file
+    /// is read) and a path column when asked. Nothing is read when the frame is created (with no schema, the first
+    /// file's footer); each run reads only the columns and leading rows the query uses, by ranged reads.
     /// </summary>
-    private static LazyFrameHandle ScanPatched(
-        string tableRoot, string[] paths, CloudArgs cloud, SchemaHandle? schema, string? rowIndexName, KernelScanOptions? options)
+    /// <param name="datasetFiles">The files with what is known of them (sizes, partition values); null: <paramref name="paths"/> alone.</param>
+    /// <param name="partitionSchema">The types of the partition columns <paramref name="datasetFiles"/> give values of.</param>
+    /// <param name="filter">Rows a query keeps (the query compiler's IR, by the files' column names): the reader leaves
+    /// out the row groups and pages that cannot hold one and the rows it can tell fail it (the query still filters).</param>
+    private static LazyFrameHandle ScanManaged(
+        string[] paths, CloudArgs cloud, SchemaHandle? schema, string? rowIndexName, KernelScanOptions? options,
+        ParquetDatasetFile[]? datasetFiles = null, Apache.Arrow.Schema? partitionSchema = null, ScalarExpr? filter = null)
     {
-        if (WarnedVariantTables.TryAdd(tableRoot, true))
+        Apache.Arrow.Schema? given = null;
+        if (schema is not null)
         {
-            string warning =
-                $"[Polars.NET] Warning: the Delta table at {tableRoot} has variant columns, which the Parquet engine cannot open yet. " +
-                "Polars.NET works around it with its own patch: every data file the scan selects is read whole into memory when the scan " +
-                "is created (not when it is collected) and its footer patched; the files stay in memory until the frame is released. " +
-                "Every byte of those files is read from storage (no ranged reads), though the engine still decodes only the columns " +
-                "and row groups it needs; a Head() or a filter still reads every file.";
-            Console.Error.WriteLine(warning);
-            System.Diagnostics.Trace.TraceWarning(warning);
+            using DataFrameHandle empty = PolarsWrapper.DataFrameFromSchema(schema, 0);
+            given = PolarsWrapper.ArrowSchemaOf(empty);
         }
+        ParquetDatasetFile[] files = datasetFiles ?? [.. paths.Select(p => new ParquetDatasetFile(p))];
+        string? pathColumn = options?.IncludePathColumn;
+        int parallelism = options?.Parallel == PlParallelStrategy.None ? 1 : Environment.ProcessorCount;
 
-        var frames = new List<LazyFrameHandle>(paths.Length);
+        // The stream's schema: the reader's (row index first, then the columns, then the path column). The store and
+        // dataset it is read from stay with the scan, to tell which filters the reader applies exactly.
+        var probeStorage = ManagedStorage.Open(paths, cloud);
+        ParquetDataset? probeDataset = null;
+        Apache.Arrow.Schema streamSchema;
         try
         {
-            foreach (string path in paths)
+            probeDataset = ParquetDataset.Open(files, DatasetOptionsFor(probeStorage.Store));
+            using var reader = probeDataset.OpenReader(new ParquetReadOptions { RowIndexColumn = rowIndexName, Int96Timezone = "UTC" });
+            streamSchema = reader.Schema;
+        }
+        catch
+        {
+            probeDataset?.Dispose();
+            probeStorage.Dispose();
+            throw;
+        }
+        ParquetDataset probe = probeDataset;
+        // The row index keeps the reader's numbering (each file's rows when one file is read): no filter over it.
+        var scan = new IO.ManagedFrames.Scan(streamSchema, null, 0, null);
+        return IO.Plugins.ManagedScans.Open($"delta[{IO.Plugins.ManagedScans.Shown(paths.Length == 1 ? paths[0] : $"{paths.Length} files")}]",
+            IO.Plugins.ManagedScans.Identity(), scan, null, Batches, Exactly, new ProbeOwner(probe, probeStorage),
+            engineOnly: rowIndexName is null ? [] : [rowIndexName]);
+
+        ParquetDatasetOptions DatasetOptionsFor(IFileStore? store) => new()
+        {
+            Store = store,
+            Schema = given,
+            AllowMissingColumns = true,
+            AllowLossyCasts = true,
+            Partitioning = HivePartitioning.Off,
+            PartitionSchema = partitionSchema,
+            FilePathColumn = pathColumn,
+        };
+
+        // The query compiler's filter (rows it keeps; it still filters) and the engine's (those reported applied are
+        // applied exactly).
+        ScalarExpr? Both(ScalarExpr? engine) => (filter, engine) switch
+        {
+            ({ } a, { } b) => ScalarExpr.NewBinary(BinaryOp.And, a, b),
+            var (a, b) => a ?? b,
+        };
+
+        bool Exactly(ScalarExpr engine)
+        {
+            using var reader = probe.OpenReader(new ParquetReadOptions { Int96Timezone = "UTC", Filter = Both(engine), FilterRows = true });
+            return reader.FiltersExactly;
+        }
+
+        IEnumerable<Apache.Arrow.RecordBatch> Batches(IO.Plugins.ScanRun run)
+        {
+            using var storage = ManagedStorage.Open(paths, cloud);
+            using var dataset = ParquetDataset.Open(files, DatasetOptionsFor(storage.Store));
+            string[]? columns = run.Columns is { } asked
+                ? [.. asked.Where(c => c != rowIndexName && c != pathColumn)]
+                : null;
+            // Some column is read to count the rows (the row index or the path alone hold none of their own).
+            if (columns is []) columns = [dataset.Schema.FieldsList[0].Name];
+            ScalarExpr? rows = Both(run.Filter);
+            using var reader = dataset.OpenReader(new ParquetReadOptions
             {
-                byte[] file = VariantFooter.Strip(ReadWhole(path, cloud), path);
-                LazyFrameHandle lf = PolarsWrapper.ScanParquetBuffer(
-                    NativeBytes.Share(file), schema, rowIndexName,
-                    parallel: options?.Parallel ?? PlParallelStrategy.Auto,
-                    lowMemory: options?.LowMemory ?? false,
-                    useStatistics: options?.UseStatistics ?? true,
-                    ignoreExtraColumns: true,
-                    lenientCasts: true,
-                    rechunk: options?.Rechunk ?? false,
-                    cache: options?.Cache ?? true);
-                if (options?.IncludePathColumn is string pathColumn)
-                    lf = PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(path), pathColumn)]);
-                frames.Add(lf);
+                Columns = columns,
+                MaxRows = run.Limit,
+                RowIndexColumn = rowIndexName,
+                MaxDegreeOfParallelism = parallelism,
+                Int96Timezone = "UTC", // a Spark TIMESTAMP: the instants the table's type says
+                Filter = rows,
+                FilterRows = rows is not null,
+            });
+            foreach (var batch in reader.ReadBatches()) yield return batch;
+        }
+    }
+
+    /// <summary>The dataset a managed scan tells exact filters by, and its store: released with the scan.</summary>
+    private sealed class ProbeOwner(ParquetDataset dataset, ManagedStorage storage) : IDisposable
+    {
+        public void Dispose()
+        {
+            try
+            {
+                dataset.Dispose();
             }
-            LazyFrameHandle[] all = [.. frames];
-            frames.Clear(); // from here the result owns them
-            return all.Length == 1
-                ? all[0]
-                : PolarsWrapper.LazyConcat(all, PlConcatType.Vertical, rechunk: options?.Rechunk ?? false, parallel: true, toSupertypes: false, maintainOrder: true);
+            finally
+            {
+                storage.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The files of a table with variant columns (none with a deletion vector or a widened column) read by
+    /// <see cref="ScanManaged"/> as one dataset: a partition column is the dataset's, of the file's partition value
+    /// (named by its physical name); the table's columns in schema order under their logical names, then
+    /// <paramref name="extra"/>. A row filter (by logical names) prunes when the names are the files' (no column
+    /// mapping). Null when a partition column's type cannot be a dataset's partition column.
+    /// </summary>
+    private static LazyFrameHandle? ScanVariantTable(
+        Snapshot snapshot, string tableRoot, AddAction[] files, HashSet<string> partitionColumns, CloudArgs cloud,
+        KernelScanOptions? options, ScalarExpr? rowFilter, Action<List<ExprHandle>>? extra)
+    {
+        StructField[] partitions = [.. snapshot.Schema.Fields.Where(f => partitionColumns.Contains(f.Name))];
+        Apache.Arrow.Schema? partitionSchema = null;
+        if (partitions.Length > 0)
+        {
+            using SchemaHandle logical = LogicalSchema(snapshot.Schema);
+            using DataFrameHandle empty = PolarsWrapper.DataFrameFromSchema(logical, 0);
+            Apache.Arrow.Schema arrow = PolarsWrapper.ArrowSchemaOf(empty);
+            Apache.Arrow.Field[] fields = [.. partitions.Select(p => new Apache.Arrow.Field(p.PhysicalName, arrow.GetFieldByName(p.Name).DataType, nullable: true))];
+            if (!fields.All(f => PartitionType(f.DataType))) return null;
+            partitionSchema = new Apache.Arrow.Schema(fields, null);
+        }
+        ParquetDatasetFile[] datasetFiles = [.. files.Select(f => new ParquetDatasetFile(
+            StoragePaths.Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f), f.Path)))];
+        bool mapped = snapshot.ColumnMappingMode != ColumnMappingMode.None;
+        using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns);
+        LazyFrameHandle lf = ScanManaged([.. datasetFiles.Select(f => f.Path)], cloud, fileSchema, null, options,
+            datasetFiles, partitionSchema, mapped ? null : rowFilter);
+
+        List<ExprHandle> exprs = [];
+        try
+        {
+            foreach (StructField field in snapshot.Schema.Fields)
+            {
+                ExprHandle column = PolarsWrapper.Col(field.PhysicalName);
+                exprs.Add(PolarsWrapper.Alias(partitionColumns.Contains(field.Name) ? column : ToLogical(column, field.Type), field.Name));
+            }
+            extra?.Invoke(exprs);
+            ExprHandle[] all = [.. exprs];
+            exprs.Clear();
+            return PolarsWrapper.LazySelect(lf, all);
         }
         finally
         {
-            foreach (LazyFrameHandle frame in frames) frame.Dispose();
+            foreach (ExprHandle expr in exprs) expr.Dispose();
         }
 
-        static byte[] ReadWhole(string path, CloudArgs cloud)
+        // The types a dataset's partition column may have (binary may not).
+        static bool PartitionType(Apache.Arrow.Types.IArrowType type) => type is Apache.Arrow.Types.BooleanType
+            or Apache.Arrow.Types.Int8Type or Apache.Arrow.Types.Int16Type or Apache.Arrow.Types.Int32Type or Apache.Arrow.Types.Int64Type
+            or Apache.Arrow.Types.FloatType or Apache.Arrow.Types.DoubleType or Apache.Arrow.Types.Decimal128Type
+            or Apache.Arrow.Types.Date32Type or Apache.Arrow.Types.TimestampType
+            or Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType;
+
+        // A file's partition values by physical name, as the log writes them, read by PartitionText as the dataset
+        // takes them: decimals as text at their scale, other values typed; null for null.
+        Dictionary<string, object?> PartitionValues(Dictionary<string, string?> byLogicalName, string file)
         {
-            if (!path.Contains("://", StringComparison.Ordinal))
-                return File.Exists(path) ? File.ReadAllBytes(path) : throw new PolarsException($"The data file {path} does not exist.");
-            int slash = path.LastIndexOf('/');
-            using var store = new ObjectStoreFileSystem(path[..slash], cloud);
-            return store.ReadAll(path[(slash + 1)..]) ?? throw new PolarsException($"The data file {path} does not exist.");
+            var values = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (StructField field in partitions)
+            {
+                string? text = byLogicalName[field.Name];
+                PartitionValue value = PartitionText.Parse(text, field.Type, field.Name, file, DeltaSession.Zone, historicOffsets: true);
+                values[field.PhysicalName] = value.Kind switch
+                {
+                    PartitionKind.Null => null,
+                    PartitionKind.Boolean => value.Boolean,
+                    PartitionKind.Integer => value.Integer,
+                    PartitionKind.Float => (float)value.Real,
+                    PartitionKind.Double => value.Real,
+                    PartitionKind.Decimal => value.ToText(),
+                    PartitionKind.Date or PartitionKind.Timestamp or PartitionKind.TimestampNtz => Temporal(field, text!, value),
+                    _ => value.Text,
+                };
+            }
+            return values;
         }
-    }
 
-    internal static string Combine(string root, string relative)
-    {
-        if (relative.Contains("://", StringComparison.Ordinal) || Path.IsPathRooted(relative)) return relative;
-        return root.Contains("://", StringComparison.Ordinal)
-            ? root.TrimEnd('/') + "/" + relative
-            : Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
-    }
-
-    private static string PartitionKey(Snapshot snapshot, AddAction file)
-    {
-        if (snapshot.PartitionColumns.Count == 0) return "";
-        var sb = new System.Text.StringBuilder();
-        foreach (var (name, value) in snapshot.PartitionValuesOf(file))
+        // The managed reader takes dates and timestamps as .NET values: within .NET's years.
+        static object Temporal(StructField field, string value, PartitionValue parsed)
         {
-            // Length-prefixed so that no two different sets of values share a key.
-            sb.Append(name.Length).Append(':').Append(name);
-            if (value is null) sb.Append("=N;");
-            else sb.Append("=V").Append(value.Length).Append(':').Append(value).Append(';');
+            long units = parsed.Integer;
+            bool date = parsed.Kind == PartitionKind.Date;
+            (long min, long max) = date ? (-IsoTemporal.UnixEpochDayNumber, 3_652_058L - IsoTemporal.UnixEpochDayNumber) : (MinMicros, MaxMicros); // DateOnly's, DateTime's range
+            if (units < min || units > max)
+                throw new DeltaException(
+                    $"The partition value '{value}' of column '{field.Name}' lies outside the years 1 to 9999, the years a table with variant columns is read in.");
+            return date ? DateOnly.FromDayNumber(IsoTemporal.UnixEpochDayNumber + (int)units) : DateTime.UnixEpoch.AddTicks(units * TimeSpan.TicksPerMicrosecond);
         }
-        return sb.ToString();
     }
 
     /// <summary>
@@ -758,12 +915,12 @@ public static class DeltaKernelScan
     /// column as a constant of the file's partition value. <paramref name="extra"/> adds columns after them.
     /// </summary>
     private static LazyFrameHandle Project(
-        LazyFrameHandle lf, Snapshot snapshot, IReadOnlyDictionary<string, string?>? loggedPartitionValues,
+        LazyFrameHandle lf, Snapshot snapshot, string file, IReadOnlyDictionary<string, string?>? loggedPartitionValues,
         HashSet<string> partitionColumns, IReadOnlyDictionary<string, DeltaType>? oldTypes = null, Action<List<ExprHandle>>? extra = null)
     {
         Dictionary<string, string?>? partitionValues =
-            partitionColumns.Count > 0 ? snapshot.LogicalPartitionValues(loggedPartitionValues ?? EmptyValues) : null;
-        var exprs = new List<ExprHandle>();
+            partitionColumns.Count > 0 ? snapshot.LogicalPartitionValues(loggedPartitionValues!) : null; // logged for every file of a partitioned table
+        List<ExprHandle> exprs = [];
         try
         {
             foreach (StructField field in snapshot.Schema.Fields)
@@ -776,15 +933,14 @@ public static class DeltaKernelScan
                         // A file from before the column was widened: its values in the older type, cast up
                         // (a date becomes midnight of that day).
                         // Cast under the physical names (the file's), then renamed.
-                        using DataTypeHandle target = ToEngineType(field.Type, physicalNames: true);
-                        column = PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(target), strict: true, wrapNumerical: false);
+                        column = CastTo(column, field.Type, physicalNames: true);
                     }
                     exprs.Add(PolarsWrapper.Alias(ToLogical(column, field.Type), field.Name));
                     continue;
                 }
 
                 using DataTypeHandle type = ToEngineType(field.Type, physicalNames: false);
-                ExprHandle literal = PartitionLiteral(field, partitionValues![field.Name]);
+                ExprHandle literal = PartitionLiteral(field, partitionValues![field.Name], file);
                 ExprHandle cast = PolarsWrapper.ExprCast(literal, PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false);
                 exprs.Add(PolarsWrapper.Alias(cast, field.Name));
             }
@@ -799,44 +955,72 @@ public static class DeltaKernelScan
         }
     }
 
-    private static readonly IReadOnlyDictionary<string, string?> EmptyValues = new Dictionary<string, string?>();
-
     /// <summary>Keeps, or drops, the rows of a frame at the given positions. The frame must carry the row index column.</summary>
-    private static LazyFrameHandle FilterRows(LazyFrameHandle lf, long[] rows, bool keep)
+    private static LazyFrameHandle FilterRows(LazyFrameHandle lf, RoaringBitmap64 rows, bool keep)
     {
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        ExprHandle row = PolarsWrapper.ExprCast(
-            PolarsWrapper.Col(RowIndexColumn), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
-        ExprHandle isListed = PolarsWrapper.IsIn(
-            row, PolarsWrapper.Implode(PolarsWrapper.Lit(PolarsWrapper.SeriesNew("rows", rows)), maintainOrder: false), nullsEqual: false);
+        ExprHandle isListed = RowIsListed(rows);
         return PolarsWrapper.LazyFilter(lf, keep ? isListed : PolarsWrapper.Not(isListed));
     }
 
-    /// <summary>A partition value as a literal; the log keeps it as text. The caller casts it to the column type.</summary>
-    private static ExprHandle PartitionLiteral(StructField field, string? value)
-    {
-        if (value is null) return PolarsWrapper.LitNull();
-        // An empty string stands for null except in a string column, where writers differ; follow the protocol: null.
-        if (value.Length == 0) return PolarsWrapper.LitNull();
+    /// <summary>The most ranges a row set is matched by as range tests; more go into one set membership test.</summary>
+    private const int MaxRangeTests = 8;
 
-        if (field.Type is PrimitiveType primitive)
+    /// <summary>
+    /// A boolean expression: whether the row (by <see cref="RowIndexColumn"/>) is one of <paramref name="rows"/>. A set
+    /// of a few ranges (a deleted block of rows) becomes range tests; any other set a membership test against its
+    /// rows, copied into the engine from native memory.
+    /// </summary>
+    internal static ExprHandle RowIsListed(RoaringBitmap64 rows)
+    {
+        static ExprHandle Row() => EngineExprs.Int64(PolarsWrapper.Col(RowIndexColumn));
+
+        int ranges = 0;
+        foreach (var _ in rows.Ranges)
         {
-            switch (primitive.Name)
-            {
-                case PrimitiveType.Date
-                    when DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date):
-                    return PolarsWrapper.Lit(date);
-                case PrimitiveType.Timestamp or PrimitiveType.TimestampNtz
-                    when DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts):
-                    return PolarsWrapper.Lit(ts.UtcDateTime);
-                case PrimitiveType.Boolean when bool.TryParse(value, out bool flag):
-                    return PolarsWrapper.Lit(flag);
-                case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean:
-                    throw new PolarsException($"The partition value '{value}' of column '{field.Name}' is not a valid {primitive.Name}.");
-            }
+            if (++ranges > MaxRangeTests) break;
         }
-        return PolarsWrapper.Lit(value);
+        if (ranges == 0) return PolarsWrapper.Lit(false);
+        if (ranges <= MaxRangeTests && rows.Cardinality > 2L * ranges)
+        {
+            ExprHandle? any = null;
+            foreach (var (start, count) in rows.Ranges)
+            {
+                ExprHandle test = PolarsWrapper.IsBetween(Row(), PolarsWrapper.Lit(start), PolarsWrapper.Lit(start + count - 1), PlClosedInterval.Both);
+                any = any is null ? test : PolarsWrapper.Or(any, test);
+            }
+            return any!;
+        }
+
+        using var values = new NativeArray<long>(checked((int)rows.Cardinality));
+        Span<long> span = values.AsSpan(0, (int)rows.Cardinality);
+        rows.CopyTo(span);
+        return PolarsWrapper.IsIn(
+            Row(), PolarsWrapper.Implode(PolarsWrapper.Lit(PolarsWrapper.SeriesNew("rows", span)), maintainOrder: false), nullsEqual: false);
     }
+
+    /// <summary>
+    /// A partition value as a literal, read from the log's text by <see cref="PartitionText"/> (in the session time
+    /// zone, <see cref="DeltaSession.Zone"/>): a decimal as its text at the column's scale, dates as days, timestamps as
+    /// microseconds, other values typed. The caller casts it to the column type.
+    /// </summary>
+    private static ExprHandle PartitionLiteral(StructField field, string? text, string file)
+    {
+        PartitionValue value = PartitionText.Parse(text, field.Type, field.Name, file, DeltaSession.Zone, historicOffsets: true);
+        return value.Kind switch
+        {
+            PartitionKind.Null => PolarsWrapper.LitNull(),
+            PartitionKind.Boolean => PolarsWrapper.Lit(value.Boolean),
+            PartitionKind.Integer or PartitionKind.Timestamp or PartitionKind.TimestampNtz => PolarsWrapper.Lit(value.Integer),
+            PartitionKind.Date => PolarsWrapper.Lit((int)value.Integer),
+            PartitionKind.Float => PolarsWrapper.Lit((float)value.Real),
+            PartitionKind.Double => PolarsWrapper.Lit(value.Real),
+            PartitionKind.Decimal => PolarsWrapper.Lit(value.ToText()!),
+            _ => PolarsWrapper.Lit(value.Text!),
+        };
+    }
+
+    private static readonly long MinMicros = (DateTime.MinValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
+    private static readonly long MaxMicros = (DateTime.MaxValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
 
     /// <summary>Whether a column has a field, at some depth, whose physical name differs from its logical one.</summary>
     internal static bool NeedsRenaming(DeltaType type) => type switch
@@ -887,10 +1071,11 @@ public static class DeltaKernelScan
 
             case MapType m:
             {
-                // A map is a list of key/value structs; the entry names are fixed, their contents may be renamed.
+                // Renamed through its entries (key / value structs; the entry names are fixed, their contents may be
+                // renamed), then a map again: the entries keep their order, null maps stay null.
                 ExprHandle key = PolarsWrapper.Alias(Renamed(PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["key"]), m.KeyType, toPhysical), "key");
                 ExprHandle value = PolarsWrapper.Alias(Renamed(PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["value"]), m.ValueType, toPhysical), "value");
-                return PolarsWrapper.ListEval(column, PolarsWrapper.AsStruct([key, value]));
+                return PolarsWrapper.ListToMap(PolarsWrapper.ListEval(PolarsWrapper.MapEntries(column), PolarsWrapper.AsStruct([key, value])));
             }
 
             default:
@@ -945,7 +1130,30 @@ public static class DeltaKernelScan
         return handle;
     }
 
-    /// <summary>The engine type of a Delta type. Timestamps are microseconds; a map is a list of key/value structs.</summary>
+    /// <summary>
+    /// A column strictly cast to the engine type of a table type (an older file's values, or data written). The engine
+    /// casts a map's values but never its keys, so a type holding maps is cast through their entries (lists of key /
+    /// value structs), then made maps again.
+    /// </summary>
+    internal static ExprHandle CastTo(ExprHandle column, DeltaType type, bool physicalNames)
+    {
+        using DataTypeHandle target = ToEngineType(type, physicalNames);
+        if (HasMap(type))
+        {
+            using DataTypeHandle entries = ToEngineType(type, physicalNames, mapsAsEntries: true);
+            column = PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(entries), strict: true, wrapNumerical: false);
+        }
+        return PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(target), strict: true, wrapNumerical: false);
+
+        static bool HasMap(DeltaType t) => t switch
+        {
+            MapType => true,
+            ArrayType a => HasMap(a.ElementType),
+            StructType s => s.Fields.Any(f => HasMap(f.Type)),
+            _ => false,
+        };
+    }
+
     /// <summary>The engine type a table column is read as (logical field names).</summary>
     internal static DataTypeHandle EngineType(DeltaType type) => ToEngineType(type, physicalNames: false);
 
@@ -966,7 +1174,11 @@ public static class DeltaKernelScan
         return PolarsWrapper.NewStructType(VariantFields, [value, metadata]);
     }
 
-    private static DataTypeHandle ToEngineType(DeltaType type, bool physicalNames, bool variantAsJson = false)
+    /// <summary>
+    /// The engine type of a Delta type (timestamps in microseconds); with <paramref name="mapsAsEntries"/>, maps as
+    /// their entries: lists of key / value structs.
+    /// </summary>
+    private static DataTypeHandle ToEngineType(DeltaType type, bool physicalNames, bool variantAsJson = false, bool mapsAsEntries = false)
     {
         switch (type)
         {
@@ -986,7 +1198,7 @@ public static class DeltaKernelScan
                     PrimitiveType.Timestamp => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, "UTC"),
                     PrimitiveType.TimestampNtz => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, null),
                     PrimitiveType.Variant => variantAsJson ? PolarsWrapper.NewPrimitiveType((int)PlDataType.String) : VariantType(),
-                    _ => throw new PolarsException($"The Delta type '{p.Name}' cannot be read yet."),
+                    _ => throw new DeltaProtocolException($"The Delta type '{p.Name}' cannot be read yet."),
                 };
 
             case DecimalType d:
@@ -994,15 +1206,16 @@ public static class DeltaKernelScan
 
             case ArrayType a:
             {
-                using DataTypeHandle element = ToEngineType(a.ElementType, physicalNames, variantAsJson);
+                using DataTypeHandle element = ToEngineType(a.ElementType, physicalNames, variantAsJson, mapsAsEntries);
                 return PolarsWrapper.NewListType(element);
             }
 
             case MapType m:
             {
-                using DataTypeHandle key = ToEngineType(m.KeyType, physicalNames, variantAsJson);
-                using DataTypeHandle value = ToEngineType(m.ValueType, physicalNames, variantAsJson);
-                using DataTypeHandle entry = PolarsWrapper.NewStructType(["key", "value"], [key, value]);
+                using DataTypeHandle key = ToEngineType(m.KeyType, physicalNames, variantAsJson, mapsAsEntries);
+                using DataTypeHandle value = ToEngineType(m.ValueType, physicalNames, variantAsJson, mapsAsEntries);
+                if (!mapsAsEntries) return PolarsWrapper.NewMapType(key, value);
+                using DataTypeHandle entry = PolarsWrapper.NewStructType(["key", "value"], [PolarsWrapper.CloneHandle(key), PolarsWrapper.CloneHandle(value)]);
                 return PolarsWrapper.NewListType(entry);
             }
 
@@ -1015,7 +1228,7 @@ public static class DeltaKernelScan
                     for (int i = 0; i < names.Length; i++)
                     {
                         names[i] = physicalNames ? s.Fields[i].PhysicalName : s.Fields[i].Name;
-                        types[i] = ToEngineType(s.Fields[i].Type, physicalNames, variantAsJson);
+                        types[i] = ToEngineType(s.Fields[i].Type, physicalNames, variantAsJson, mapsAsEntries);
                     }
                     return PolarsWrapper.NewStructType(names, types);
                 }
@@ -1026,7 +1239,7 @@ public static class DeltaKernelScan
             }
 
             default:
-                throw new PolarsException($"The Delta type '{type}' cannot be read yet.");
+                throw new DeltaProtocolException($"The Delta type '{type}' cannot be read yet.");
         }
     }
 }

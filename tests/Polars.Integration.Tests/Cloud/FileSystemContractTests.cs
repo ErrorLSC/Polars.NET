@@ -1,4 +1,7 @@
+using System.Buffers;
+using System.Reflection;
 using System.Text;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Kaminari.Seseragi.Lakehouse.Storage.Azure;
@@ -9,6 +12,8 @@ using Azure.Storage.Sas;
 using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
 using Polars.NET.Core.Delta;
+using Kaminari.Seseragi.Files.IO;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 
@@ -19,15 +24,48 @@ namespace Polars.Integration.Tests;
 /// </summary>
 public abstract class FileSystemContract
 {
+    /// <summary>
+    /// Runs every check of the contract on one implementation (each theory once per data row, asynchronous checks to
+    /// their end), for runs outside the test framework's discovery (real clouds); the failures, one line each.
+    /// </summary>
+    public static List<string> RunAll(FileSystemContract contract)
+    {
+        var checks = typeof(FileSystemContract).GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .Where(static m => m.GetCustomAttribute<FactAttribute>() is not null).ToList();
+        Assert.True(checks.Count >= 10);
+        List<string> failures = [];
+        foreach (MethodInfo check in checks)
+        {
+            object?[][] rows = check.GetCustomAttribute<TheoryAttribute>() is null
+                ? [[]]
+                : [.. check.GetCustomAttributes<InlineDataAttribute>().SelectMany(d => d.GetData(check))];
+            foreach (object?[] row in rows)
+            {
+                try
+                {
+                    if (check.Invoke(contract, row.Length == 0 ? null : row) is Task task) task.GetAwaiter().GetResult();
+                }
+                catch (Exception e)
+                {
+                    Exception failure = e is TargetInvocationException { InnerException: { } inner } ? inner : e;
+                    failures.Add($"{check.Name}({string.Join(", ", row)}): {failure.GetType().Name}: {failure.Message}");
+                }
+            }
+        }
+        return failures;
+    }
+
     /// <summary>A fresh, empty root no other test uses.</summary>
     protected abstract string NewRoot();
 
     /// <summary>A file system rooted at <paramref name="root"/>.</summary>
     protected abstract IWritableFileSystem Open(string root);
 
-    /// <summary>The absolute URI of a file below <paramref name="root"/>, as a table log would write it (percent-encoded).</summary>
-    protected virtual string AbsoluteUri(string root, string relative) =>
-        root.TrimEnd('/') + "/" + string.Join('/', relative.Split('/').Select(Uri.EscapeDataString));
+    /// <summary>The absolute location of a file below <paramref name="root"/>, plain (as a file system takes paths, never decoded).</summary>
+    protected virtual string AbsoluteUri(string root, string relative) => root.TrimEnd('/') + "/" + relative;
+
+    /// <summary>Whether a list, write or delete of an absolute location is refused (an object store reads files outside its root, nothing more).</summary>
+    protected virtual bool RefusesAbsoluteWrites => true;
 
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
 
@@ -130,6 +168,54 @@ public abstract class FileSystemContract
     });
 
     [Fact]
+    public void Reads_GoIntoTheCallersMemory_AsTheContractSays() => With((fs, _) =>
+    {
+        byte[] content = [.. Enumerable.Range(0, 300).Select(i => (byte)(i * 7))];
+        Assert.True(fs.TryCreate("data.bin", content));
+        Assert.True(fs.TryCreate("empty.bin", ReadOnlyMemory<byte>.Empty));
+
+        // A whole file is appended to what the caller's buffer holds; a missing one writes nothing.
+        var into = new ArrayBufferWriter<byte>();
+        into.Write("head"u8);
+        Assert.True(fs.TryReadAll("data.bin", into));
+        Assert.Equal([.. "head"u8, .. content], into.WrittenSpan.ToArray());
+        Assert.False(fs.TryReadAll("missing.bin", into));
+        Assert.True(fs.TryReadAll("empty.bin", into));
+        Assert.Equal(4 + content.Length, into.WrittenCount);
+
+        // A range lands in the span given (here on the stack), nothing past what it read; the count tells how much.
+        Span<byte> guarded = stackalloc byte[64];
+        guarded.Fill(0xEE);
+        Span<byte> destination = guarded.Slice(8, 40);
+        Assert.Equal(40, fs.ReadRange("data.bin", 100, destination));
+        Assert.True(destination.SequenceEqual(content.AsSpan(100, 40)));
+        guarded.Fill(0xEE);
+        Assert.Equal(20, fs.ReadRange("data.bin", 280, destination)); // cut where the file ends
+        Assert.True(destination[..20].SequenceEqual(content.AsSpan(280)));
+        Assert.True(guarded[..8].IndexOfAnyExcept((byte)0xEE) < 0 && guarded[28..].IndexOfAnyExcept((byte)0xEE) < 0, "a read wrote past its bytes");
+        Assert.Equal(0, fs.ReadRange("data.bin", 300, destination));   // at the end
+        Assert.Equal(0, fs.ReadRange("data.bin", 5000, destination));  // past it
+        Assert.Equal(-1, fs.ReadRange("missing.bin", 0, destination));
+
+        // An empty destination asks whether the file exists.
+        Assert.Equal(0, fs.ReadRange("data.bin", 0, Span<byte>.Empty));
+        Assert.Equal(0, fs.ReadRange("empty.bin", 0, Span<byte>.Empty));
+        Assert.Equal(-1, fs.ReadRange("missing.bin", 0, Span<byte>.Empty));
+        Assert.True(fs.Exists("data.bin"));
+        Assert.True(fs.Exists("empty.bin"));
+        Assert.False(fs.Exists("missing.bin"));
+
+        // A whole file in native memory, until disposed.
+        FileBytes bytes = fs.ReadFile("data.bin")!;
+        Assert.Equal(content.Length, bytes.Length);
+        Assert.True(bytes.Span.SequenceEqual(content));
+        bytes.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => bytes.Span.Length);
+        Assert.Null(fs.ReadFile("missing.bin"));
+        using (FileBytes empty = fs.ReadFile("empty.bin")!) Assert.Equal(0, empty.Length);
+    });
+
+    [Fact]
     public void EmptyAndLargeFiles_RoundTrip() => With((fs, _) =>
     {
         Assert.True(fs.TryCreate("empty", ReadOnlyMemory<byte>.Empty));
@@ -155,17 +241,23 @@ public abstract class FileSystemContract
         fs.Overwrite("dir/data.bin", content);
         Assert.True(fs.TryCreate("empty", ReadOnlyMemory<byte>.Empty));
 
-        FileTail end = tails.ReadTail("dir/data.bin", 10)!.Value;
-        Assert.Equal(100, end.Size);
-        Assert.Equal(content[^10..], end.Bytes);
-        FileTail all = tails.ReadTail("dir/data.bin", 1000)!.Value;
-        Assert.Equal(100, all.Size);
-        Assert.Equal(content, all.Bytes);
-        FileTail empty = tails.ReadTail("empty", 10)!.Value;
-        Assert.Equal(0, empty.Size);
-        Assert.Empty(empty.Bytes);
+        using (FileTail end = tails.ReadTail("dir/data.bin", 10)!)
+        {
+            Assert.Equal(100, end.Size);
+            Assert.Equal(content[^10..], end.Span.ToArray());
+        }
+        using (FileTail all = tails.ReadTail("dir/data.bin", 1000)!)
+        {
+            Assert.Equal(100, all.Size);
+            Assert.Equal(content, all.Span.ToArray());
+        }
+        using (FileTail empty = tails.ReadTail("empty", 10)!)
+        {
+            Assert.Equal(0, empty.Size);
+            Assert.True(empty.Span.IsEmpty);
+        }
         Assert.Null(tails.ReadTail("missing.bin", 10));
-        Assert.Equal(content[^4..], tails.ReadTail(AbsoluteUri(root, "dir/data.bin"), 4)!.Value.Bytes);
+        using (FileTail outside = tails.ReadTail(AbsoluteUri(root, "dir/data.bin"), 4)!) Assert.Equal(content[^4..], outside.Span.ToArray());
     });
 
     [Fact]
@@ -232,9 +324,11 @@ public abstract class FileSystemContract
     [Fact]
     public void AbsoluteUris_AreRead_InsideAndOutsideTheRoot() => With((fs, root) =>
     {
-        Assert.True(fs.TryCreate("dv/deletion vector 1.bin", Bytes("inside")));
-        Assert.Equal("inside", Text(fs.ReadAll(AbsoluteUri(root, "dv/deletion vector 1.bin"))));
-        Assert.Equal("side", Text(fs.ReadRange(AbsoluteUri(root, "dv/deletion vector 1.bin"), 2, 4)));
+        // Plain text: a %41 or # in a name is that text (a log's encoded paths are decoded before they come here).
+        Assert.True(fs.TryCreate("dv/deletion vector%41 #1.bin", Bytes("inside")));
+        Assert.Equal("inside", Text(fs.ReadAll(AbsoluteUri(root, "dv/deletion vector%41 #1.bin"))));
+        Assert.Equal("side", Text(fs.ReadRange(AbsoluteUri(root, "dv/deletion vector%41 #1.bin"), 2, 4)));
+        Assert.Null(fs.ReadAll(AbsoluteUri(root, "dv/deletion vectorA #1.bin")));
         Assert.Null(fs.ReadAll(AbsoluteUri(root, "dv/missing.bin")));
 
         // A file of another location (a shallow clone's source, say), read through this file system.
@@ -242,11 +336,137 @@ public abstract class FileSystemContract
         IWritableFileSystem otherFs = Open(other);
         try
         {
-            Assert.True(otherFs.TryCreate("data/part 1=a.parquet", Bytes("outside")));
-            Assert.Equal("outside", Text(fs.ReadAll(AbsoluteUri(other, "data/part 1=a.parquet"))));
-            Assert.Equal("outs", Text(fs.ReadRange(AbsoluteUri(other, "data/part 1=a.parquet"), 0, 4)));
+            Assert.True(otherFs.TryCreate("data/p=a%2541/part 1.parquet", Bytes("outside")));
+            Assert.Equal("outside", Text(fs.ReadAll(AbsoluteUri(other, "data/p=a%2541/part 1.parquet"))));
+            Assert.Equal("outs", Text(fs.ReadRange(AbsoluteUri(other, "data/p=a%2541/part 1.parquet"), 0, 4)));
         }
         finally { Dispose(otherFs); }
+    });
+
+    [Fact]
+    public void AbsoluteUris_AreNotListedWrittenOrDeleted() => With((fs, root) =>
+    {
+        if (!RefusesAbsoluteWrites) return;
+        string file = AbsoluteUri(root, "x.bin");
+        Assert.Throws<ArgumentException>(() => fs.TryCreate(file, Bytes("x")));
+        Assert.Throws<ArgumentException>(() => fs.Delete(file));
+        Assert.Throws<ArgumentException>(() => fs.List(AbsoluteUri(root, "dir")));
+        Assert.Throws<ArgumentException>(() => fs.ListAll(AbsoluteUri(root, "dir")));
+        Assert.Null(fs.ReadAll("x.bin")); // nothing written under a mangled key
+    });
+
+    // ---- streamed writes ----
+
+    /// <summary>
+    /// Whether a large file can replace another in parts here (fake-gcs takes no XML multipart uploads, which the
+    /// managed GCS store uses for replacing; creating uses resumable uploads, which it takes).
+    /// </summary>
+    protected virtual bool MultipartOverwrite => true;
+
+    /// <summary>
+    /// Whether the checks write large files (in parts). Real-cloud runs repeat the contract per sign-in and backend;
+    /// one run per cloud writes them, the others keep to small files (the large ones cost seconds each far away).
+    /// </summary>
+    public bool LargeStreams { get; init; } = true;
+
+    /// <summary>More than two parts of the managed stores' default part size (10 MiB): written in parts.</summary>
+    protected const int LargeSize = 2 * 10 * 1024 * 1024 + 12345;
+
+    private static byte[] Random(int length, int seed)
+    {
+        var bytes = new byte[length];
+        new Random(seed).NextBytes(bytes);
+        return bytes;
+    }
+
+    /// <summary>Writes in pieces of uneven sizes (a writer's buffers rarely match parts).</summary>
+    private static async Task WriteInPieces(FileWriteStream stream, byte[] content, bool async)
+    {
+        for (int offset = 0, piece = 1; offset < content.Length; piece = piece * 7 % 1_000_003)
+        {
+            int count = Math.Min(Math.Max(piece, 1), content.Length - offset);
+            if (async) await stream.WriteAsync(content.AsMemory(offset, count));
+            else stream.Write(content.AsSpan(offset, count));
+            offset += count;
+        }
+    }
+
+    private async Task WithAsync(Func<IWritableFileSystem, Task> check)
+    {
+        IWritableFileSystem fs = Open(NewRoot());
+        try { await check(fs); }
+        finally { Dispose(fs); }
+    }
+
+    [Theory]
+    [InlineData(10, true, false)]
+    [InlineData(0, true, true)]
+    [InlineData(LargeSize, true, false)]
+    [InlineData(LargeSize, true, true)]
+    [InlineData(LargeSize, false, false)]
+    [InlineData(LargeSize, false, true)]
+    public Task StreamedWrites_AppearWhole_OnlyAtCommit(int size, bool createOnly, bool async) => WithAsync(async fs =>
+    {
+        if (size == LargeSize && (!LargeStreams || (!createOnly && !MultipartOverwrite))) return;
+        byte[] content = Random(size, size + (createOnly ? 1 : 0));
+        if (!createOnly) Assert.True(fs.TryCreate("data/f.bin", Bytes("old")));
+        await using (FileWriteStream stream = fs.OpenWrite("data/f.bin", createOnly))
+        {
+            await WriteInPieces(stream, content, async);
+            Assert.Equal(size, stream.Position);
+            Assert.Equal(createOnly ? null : "old", fs.ReadAll("data/f.bin") is { } before ? Text(before) : null);
+            Assert.True(async ? await stream.CommitAsync() : stream.Commit());
+        }
+        Assert.Equal(content, fs.ReadAll("data/f.bin"));
+        Assert.Equal([("data/f.bin", (long)size)], fs.ListAll("").Select(e => (e.Path, e.Size)));
+    });
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(LargeSize)]
+    public Task StreamedCreate_OfAnExistingFile_IsRefused_AndLeavesItAsItWas(int size) => WithAsync(async fs =>
+    {
+        if (size == LargeSize && !LargeStreams) return;
+        Assert.True(fs.TryCreate("f.bin", Bytes("first")));
+        await using (FileWriteStream stream = fs.OpenWrite("f.bin", createOnly: true))
+        {
+            await stream.WriteAsync(Random(size, 7));
+            Assert.False(await stream.CommitAsync());
+        }
+        Assert.Equal("first", Text(fs.ReadAll("f.bin")));
+        Assert.Single(fs.ListAll(""));
+    });
+
+    [Fact]
+    public Task StreamedCreates_OfOnePath_OneWins() => WithAsync(async fs =>
+    {
+        int size = LargeStreams ? LargeSize : 1000;
+        byte[] a = Random(size, 11), b = Random(size, 12);
+        await using FileWriteStream first = fs.OpenWrite("_delta_log/00000000000000000010.checkpoint.parquet", createOnly: true);
+        await using FileWriteStream second = fs.OpenWrite("_delta_log/00000000000000000010.checkpoint.parquet", createOnly: true);
+        await Task.WhenAll(first.WriteAsync(a).AsTask(), second.WriteAsync(b).AsTask());
+        bool[] won = await Task.WhenAll(first.CommitAsync().AsTask(), second.CommitAsync().AsTask());
+        Assert.Single(won, true);
+        Assert.Equal(won[0] ? a : b, fs.ReadAll("_delta_log/00000000000000000010.checkpoint.parquet"));
+        Assert.Single(fs.ListAll(""));
+    });
+
+    [Theory]
+    [InlineData(10)]
+    [InlineData(LargeSize)]
+    public Task StreamedWrites_NotCommitted_LeaveNothing(int size) => WithAsync(async fs =>
+    {
+        if (size == LargeSize && !LargeStreams) return;
+        await using (FileWriteStream stream = fs.OpenWrite("f.bin", createOnly: true))
+            await stream.WriteAsync(Random(size, 13));
+        if (MultipartOverwrite || size < LargeSize)
+        {
+            using FileWriteStream stream = fs.OpenWrite("g.bin", createOnly: false);
+            stream.Write(Random(size, 14));
+        }
+        Assert.Null(fs.ReadAll("f.bin"));
+        Assert.Null(fs.ReadAll("g.bin"));
+        Assert.Empty(fs.ListAll(""));
     });
 }
 
@@ -259,8 +479,9 @@ public sealed class LocalFileSystemContractTests : FileSystemContract, IDisposab
 
     protected override IWritableFileSystem Open(string root) => new LocalFileSystem(root);
 
+    // As Spark (Hadoop) names a local file: file:/dir/file, plain here.
     protected override string AbsoluteUri(string root, string relative) =>
-        new Uri(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar))).AbsoluteUri;
+        "file:" + Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
 
     public void Dispose()
     {
@@ -404,7 +625,7 @@ public sealed class ManagedS3FileSystemContractTests(MinioFixture minio) : FileS
         var (keyId, secret, token) = AssumeRole(minio);
         string expiration = DateTime.UtcNow.AddMinutes(14).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
         string json = $$"""{"Code":"Success","AccessKeyId":"{{keyId}}","SecretAccessKey":"{{secret}}","Token":"{{token}}","Expiration":"{{expiration}}"}""";
-        using var imds = new Seseragi.Lakehouse.Tests.FakeHttpServer(r => (r.Method, r.PathAndQuery) switch
+        using var imds = new Polars.TestSupport.FakeHttpServer(r => (r.Method, r.PathAndQuery) switch
         {
             ("PUT", "/latest/api/token") => (200, "session"),
             ("GET", "/latest/meta-data/iam/security-credentials/") => (200, "test-role"),
@@ -436,7 +657,7 @@ public sealed class ManagedS3FileSystemContractTests(MinioFixture minio) : FileS
         var (keyId, secret, token) = AssumeRole(minio);
         string expiration = DateTime.UtcNow.AddMinutes(14).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
         string json = $$"""{"AccessKeyId":"{{keyId}}","SecretAccessKey":"{{secret}}","Token":"{{token}}","Expiration":"{{expiration}}"}""";
-        using var agent = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+        using var agent = new Polars.TestSupport.FakeHttpServer(r =>
             r.PathAndQuery == "/v1/credentials" && r.Headers.GetValueOrDefault("Authorization") == "pod-token" ? (200, json) : (401, ""));
         string tokenFile = Path.GetTempFileName();
         try
@@ -710,6 +931,8 @@ internal static class GcsKeys
 [Trait("FileSystemContract", "Cloud")]
 public sealed class ManagedGcsFileSystemContractTests(FakeGcsFixture gcs) : FileSystemContract, IClassFixture<FakeGcsFixture>
 {
+    protected override bool MultipartOverwrite => false;
+
     protected override string NewRoot() => $"gs://{FakeGcsFixture.BucketName}/managed_{Guid.NewGuid():N}";
 
     protected override IWritableFileSystem Open(string root) => GcsKeys.Open(root, GcsKeys.Of(gcs));
@@ -770,9 +993,11 @@ public sealed class ManagedGcsFileSystemContractTests(FakeGcsFixture gcs) : File
         string file = Path.GetRelativePath(local, Directory.EnumerateFiles(local, "*.parquet").First()).Replace('\\', '/');
         byte[] bytes = File.ReadAllBytes(Path.Combine(local, file));
         using var native = new ObjectStoreFileSystem($"gs://{FakeGcsFixture.BucketName}/{FakeGcsFixture.Prefix}/{table}", GcsKeys.Args(gcs), ObjectStoreBackend.Native);
-        FileTail tail = native.ReadTail(file, 100)!.Value;
-        Assert.Equal(bytes.Length, tail.Size);
-        Assert.Equal(bytes[^100..], tail.Bytes);
+        using (FileTail tail = native.ReadTail(file, 100)!)
+        {
+            Assert.Equal(bytes.Length, tail.Size);
+            Assert.Equal(bytes[^100..], tail.Span.ToArray());
+        }
         Assert.Null(native.ReadTail("missing.parquet", 100));
     }
 
@@ -795,6 +1020,8 @@ public sealed class ManagedGcsFileSystemContractTests(FakeGcsFixture gcs) : File
 [Trait("FileSystemContract", "Cloud")]
 public sealed class ManagedGcsSmallPagesContractTests(FakeGcsFixture gcs) : FileSystemContract, IClassFixture<FakeGcsFixture>
 {
+    protected override bool MultipartOverwrite => false;
+
     protected override string NewRoot() => $"gs://{FakeGcsFixture.BucketName}/pages_{Guid.NewGuid():N}";
 
     protected override IWritableFileSystem Open(string root) => GcsKeys.Open(root, GcsKeys.Of(gcs), pageSize: 2);
@@ -811,7 +1038,7 @@ public sealed class AzureTokenCredentialTests
     private const string EmptyListing =
         """<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="data"><Blobs /><NextMarker /></EnumerationResults>""";
 
-    private static (int, string) Blobs(Seseragi.Lakehouse.Tests.SeenRequest r, string token) =>
+    private static (int, string) Blobs(Polars.TestSupport.SeenRequest r, string token) =>
         r.PathAndQuery.StartsWith("/acct/data?", StringComparison.Ordinal) && r.PathAndQuery.Contains("comp=list")
             ? r.Headers.GetValueOrDefault("Authorization") == "Bearer " + token ? (200, EmptyListing) : (403, "")
             : (404, "");
@@ -833,7 +1060,7 @@ public sealed class AzureTokenCredentialTests
     [Fact]
     public void AClientSecret_ServesBothStores()
     {
-        using var server = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+        using var server = new Polars.TestSupport.FakeHttpServer(r =>
             r is { Method: "POST", PathAndQuery: "/tenant-1/oauth2/v2.0/token" } && r.Body.Contains("client_secret=s3cret")
                 ? (200, """{"token_type":"Bearer","expires_in":3599,"access_token":"from-secret"}""")
                 : Blobs(r, "from-secret"));
@@ -852,7 +1079,7 @@ public sealed class AzureTokenCredentialTests
         try
         {
             File.WriteAllText(tokenFile, "federated-jwt");
-            using var server = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+            using var server = new Polars.TestSupport.FakeHttpServer(r =>
                 r is { Method: "POST", PathAndQuery: "/tenant-2/oauth2/v2.0/token" } && r.Body.Contains("client_assertion=federated-jwt")
                     ? (200, """{"token_type":"Bearer","expires_in":3599,"access_token":"from-federation"}""")
                     : Blobs(r, "from-federation"));
@@ -873,7 +1100,7 @@ public sealed class AzureTokenCredentialTests
     public void AManagedIdentity_ServesBothStores()
     {
         string expiresOn = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
-        using var server = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+        using var server = new Polars.TestSupport.FakeHttpServer(r =>
             r.PathAndQuery.StartsWith("/msi?", StringComparison.Ordinal) && r.Headers.GetValueOrDefault("metadata") == "true"
                 ? (200, $$"""{"access_token":"from-msi","expires_on":"{{expiresOn}}","token_type":"Bearer"}""")
                 : Blobs(r, "from-msi"));
@@ -892,7 +1119,7 @@ public sealed class S3RequestHeaderTests
     [Fact]
     public void EncryptionAndRequesterPays_AreSentAsTheEngineSendsThem()
     {
-        using var s3 = new Seseragi.Lakehouse.Tests.FakeHttpServer(r => r.Method switch
+        using var s3 = new Polars.TestSupport.FakeHttpServer(r => r.Method switch
         {
             "PUT" => (200, ""),
             "GET" => (200, "x"),
@@ -970,7 +1197,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
 
     public void Dispose() => _certificates.Dispose();
 
-    private static (int, string) AnyS3(Seseragi.Lakehouse.Tests.SeenRequest r) => r.Method switch
+    private static (int, string) AnyS3(Polars.TestSupport.SeenRequest r) => r.Method switch
     {
         "PUT" => (200, ""),
         "GET" => (200, "x"),
@@ -979,7 +1206,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
 
     private static readonly string[] S3Headers = ["ETag: \"e\"", "Last-Modified: Wed, 11 Nov 2026 09:00:00 GMT"];
 
-    private static Seseragi.Lakehouse.Tests.FakeHttpServer S3(System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null) =>
+    private static Polars.TestSupport.FakeHttpServer S3(System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null) =>
         new(AnyS3, certificate) { ResponseHeaders = S3Headers };
 
     /// <summary>Writes and reads one file through each store; the failures, by store (none: it worked).</summary>
@@ -1046,7 +1273,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
     public void AProxy_CarriesTheRequests_UnlessTheHostIsExcluded()
     {
         // The store's host does not resolve: only the proxy can reach it.
-        using var proxy = new Seseragi.Lakehouse.Tests.FakeHttpServer(AnyS3) { ResponseHeaders = S3Headers };
+        using var proxy = new Polars.TestSupport.FakeHttpServer(AnyS3) { ResponseHeaders = S3Headers };
         BothWork(RoundTrip("http://s3.invalid:9000", new() { ["aws_proxy_url"] = proxy.Url }));
         Assert.Contains(proxy.Requests, r => r is { Method: "PUT", PathAndQuery: "http://s3.invalid:9000/bucket/t/a.json" });
 
@@ -1058,7 +1285,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
     [Fact]
     public void Https_GoesThroughTheProxysTunnel()
     {
-        using var proxy = new Seseragi.Lakehouse.Tests.FakeHttpServer(AnyS3)
+        using var proxy = new Polars.TestSupport.FakeHttpServer(AnyS3)
         {
             ResponseHeaders = S3Headers,
             TunnelCertificate = _certificates.Server("s3.invalid"),
@@ -1078,7 +1305,10 @@ public sealed class ManagedTailRequestTests(MinioFixture minio, AzuriteFixture a
     {
         fs.Overwrite("t.bin", new byte[1000]);
         int count = Kaminari.Seseragi.Lakehouse.Storage.Http.HttpTransport.CountRequests(() =>
-            Assert.Equal(1000, fs.ReadTail("t.bin", 100)!.Value.Size));
+        {
+            using FileTail tail = fs.ReadTail("t.bin", 100)!;
+            Assert.Equal(1000, tail.Size);
+        });
         return count;
     }
 

@@ -1,5 +1,5 @@
-using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
@@ -46,23 +46,21 @@ public static class RowTracking
 
     /// <summary>Whether row ids are stable: the feature is supported and turned on.</summary>
     public static bool IsEnabled(ProtocolAction protocol, MetadataAction metadata) =>
-        IsSupported(protocol) && IsTrue(metadata, EnableKey);
+        IsSupported(protocol) && TableFeatures.IsTrue(metadata.Configuration, EnableKey);
 
     /// <summary>Whether new files get no row ids although the feature is supported.</summary>
     /// <exception cref="DeltaProtocolException">Row tracking is both turned on and suspended.</exception>
     public static bool IsSuspended(MetadataAction metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
-        bool suspended = IsTrue(metadata, SuspendedKey);
-        if (suspended && IsTrue(metadata, EnableKey))
+        bool suspended = TableFeatures.IsTrue(metadata.Configuration, SuspendedKey);
+        if (suspended && TableFeatures.IsTrue(metadata.Configuration, EnableKey))
             throw new DeltaProtocolException(
                 $"Illegal table state: the table properties {EnableKey} and {SuspendedKey} are both set to true. " +
                 "Set either of them to false.");
         return suspended;
     }
 
-    private static bool IsTrue(MetadataAction metadata, string key) =>
-        metadata.Configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The names of the hidden columns of materialized row ids and commit versions, when the table names them.</summary>
     public static (string RowId, string CommitVersion)? MaterializedColumns(MetadataAction metadata)
@@ -94,6 +92,8 @@ public static class RowTracking
         return domains.TryGetValue(Domain, out DomainMetadataAction? domain) ? HighWaterMark(domain) : null;
     }
 
+    private static readonly byte[][] MarkName = JsonFields.Names("rowIdHighWaterMark");
+
     /// <summary>The row id high water mark a <c>delta.rowTracking</c> domain action records; null when removed.</summary>
     /// <exception cref="DeltaProtocolException">The configuration is not the domain's JSON.</exception>
     public static long? HighWaterMark(DomainMetadataAction domain)
@@ -102,28 +102,33 @@ public static class RowTracking
         if (domain.Removed) return null;
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(domain.Configuration);
-            return doc.RootElement.TryGetProperty("rowIdHighWaterMark", out JsonElement mark) ? mark.GetInt64() : null;
+            return JsonFields.ReadText(domain.Configuration, static utf8 =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                JsonFields.Object(utf8, MarkName, f, "The domain");
+                if (!f[0].IsPresent) return null;
+                if (f[0].Type == JsonTokenType.Null) throw new FormatException("The mark is null.");
+                return JsonFields.Int64(utf8, f[0], "rowIdHighWaterMark");
+            });
         }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             throw new DeltaProtocolException($"The {Domain} domain holds '{domain.Configuration}', which is not a row id high water mark.");
         }
     }
 
     /// <summary>The domain action recording a high water mark, as Spark writes it.</summary>
-    public static DomainMetadataAction DomainFor(long highWaterMark)
+    public static DomainMetadataAction DomainFor(long highWaterMark) => new()
     {
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, ActionWriter.JsonOptions))
+        Domain = Domain,
+        Configuration = JsonText.Write(json =>
         {
             json.WriteStartObject();
             json.WriteNumber("rowIdHighWaterMark", highWaterMark);
             json.WriteString("domainName", Domain);
             json.WriteEndObject();
-        }
-        return new DomainMetadataAction { Domain = Domain, Configuration = Encoding.UTF8.GetString(stream.ToArray()) };
-    }
+        }),
+    };
 
     /// <summary>
     /// The actions with fresh row ids for every added file that has none: consecutive ranges after
@@ -139,7 +144,7 @@ public static class RowTracking
     public static (List<DeltaAction> Actions, bool Assigned) AssignFresh(IEnumerable<DeltaAction> actions, ref long? highWaterMark, long version)
     {
         ArgumentNullException.ThrowIfNull(actions);
-        var result = new List<DeltaAction>();
+        List<DeltaAction> result = [];
         bool assigned = false;
         foreach (DeltaAction action in actions)
         {
@@ -157,20 +162,7 @@ public static class RowTracking
                 if (rows > 0) highWaterMark = baseRowId + rows - 1;
                 assigned = true;
             }
-            result.Add(new AddAction
-            {
-                Path = add.Path,
-                PartitionValues = add.PartitionValues,
-                Size = add.Size,
-                ModificationTime = add.ModificationTime,
-                DataChange = add.DataChange,
-                Stats = add.Stats,
-                Tags = add.Tags,
-                DeletionVector = add.DeletionVector,
-                BaseRowId = baseRowId,
-                DefaultRowCommitVersion = add.DefaultRowCommitVersion ?? version,
-                ClusteringProvider = add.ClusteringProvider,
-            });
+            result.Add(add.With(add.DataChange, baseRowId, add.DefaultRowCommitVersion ?? version));
         }
         return (result, assigned);
     }

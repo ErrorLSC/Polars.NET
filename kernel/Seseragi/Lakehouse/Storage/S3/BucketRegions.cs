@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -11,14 +12,14 @@ internal static class BucketRegions
 {
     private static readonly ConcurrentDictionary<string, string> Known = new(StringComparer.Ordinal);
 
-    /// <summary>The bucket's region, or null when S3 does not say.</summary>
-    public static string? Find(string bucket, RetrySettings retry, HttpOptions? http = null)
+    /// <summary>The bucket's region, or null when S3 does not say; asked asynchronously or (false) on the calling thread.</summary>
+    public static async ValueTask<string?> FindAsync(string bucket, RetrySettings retry, HttpOptions http, bool async, CancellationToken cancellationToken)
     {
         if (Known.TryGetValue(bucket, out string? region)) return region;
         try
         {
-            StoreResponse response = HttpTransport.Send(
-                () => new HttpRequestMessage(HttpMethod.Head, $"https://{bucket}.s3.amazonaws.com"), retry, http: http);
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Head, $"https://{bucket}.s3.amazonaws.com"),
+                retry, alsoRetry: null, metadata: false, http, async, cancellationToken).ConfigureAwait(false);
             region = response.Header("x-amz-bucket-region");
         }
         catch (StorageException)

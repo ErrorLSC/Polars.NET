@@ -1,0 +1,55 @@
+# Kaminari.Sazanami.Grouping
+
+The distinct keys of a few key columns over a run of Arrow batches, each numbered once: what a partitioned write
+groups rows by, and what a probe (an equality delete, a join's build side) looks keys up in. Look here before writing a
+hash table of composite keys, or serializing keys per row to group them, of your own.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| Each row's group within its batch, and each group's id across all batches (new keys numbered in order of first appearance) | `KeyGroups.Assign` |
+| The group of each row of another batch, without adding keys (a probe, an anti-join's membership test) | `KeyGroups.Find(keys, nullsEqual, groups)` |
+| A batch's rows put in group order, from the ids `Assign` gives | `Ordering.CountingSort.Permutation`, then `Arrow.Compute.ArrowTake` |
+| The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
+
+The other types of the folder (`KeyKind`, `BatchKey`, `StoredKeys`, `KeyImage`, the key readers) are how `KeyGroups`
+reads and stores keys.
+
+## KeyGroups
+
+`new KeyGroups(keyCount, emptyIsNull)` groups by `keyCount` columns (at least one).
+
+* **`Assign(keys, ids, groups, firstRows)`** takes one batch's key columns (all of one length) and fills, for that
+  batch:
+  * `ids`: each row's group within the batch, `0..`, in order of first appearance in the batch (dense, as
+    `CountingSort` wants them);
+  * `groups`: each batch group's global id (keys not seen before are added and numbered on);
+  * `firstRows`: the row where each batch group first appears.
+
+  It returns the batch's group count. Each span must hold at least the batch's rows.
+* **`Find(keys, nullsEqual, groups)`** gives each row's global group, or -1 for a key never assigned, and returns how
+  many rows were found. With `nullsEqual`, a null key value equals a null (as `Assign` groups them); without, a row
+  with a null key value finds nothing (SQL equality). The caller always says which.
+* **Columns keep their first batch's kind and type.** A later batch may change a string or binary column's layout
+  (plain, large, view) or send a dictionary of the same value type; another type throws `ArgumentException`. Nested
+  types are not keys (`NotSupportedException`).
+* **Memory:** the keys seen live in native memory, column by column; `Clear()` forgets them and keeps the memory,
+  `Dispose()` frees it. `ScratchBytes` is what it holds.
+* **Not thread-safe**, `Find` included: a probe shared by threads reading side by side takes a lock.
+
+## Key equality
+
+Keys are equal as the IR's grouping takes them (`kernel/Samidare/IR/SEMANTICS.md`, Grouping keys):
+
+* null equals null, column by column;
+* every floating NaN is one value, and -0.0 equals 0.0;
+* strings and binaries by their bytes, whatever their layout;
+* dictionary arrays by the values their entries stand for;
+* other values by what they store.
+
+`emptyIsNull` (per column, off by default) takes an empty string or binary as null, as Hive partition values do.
+
+Keys are hashed and compared column by column, never serialized per row: a value of up to 64 bits is its own
+normalized image, a 128-bit value is itself, and a string or binary is imaged by its length and first 12 bytes (the
+layout of an inline Arrow view), its whole bytes compared only when the images agree and it is longer than that.

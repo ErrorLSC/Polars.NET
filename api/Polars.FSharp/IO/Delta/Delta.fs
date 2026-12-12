@@ -1,9 +1,10 @@
 namespace Polars.FSharp
 
+open System.Threading
+open System.Threading.Tasks
 open Polars.NET.Core.Wrappers
 open Polars.NET.Core.Helpers
 open System
-open Kaminari.Sazanami.Helpers
 
 /// <summary>
 /// Common Delta Lake Table Features.
@@ -143,15 +144,123 @@ type DeltaIdentityColumn(column: string, ?start: int64, ?step: int64, ?generated
     member _.GeneratedAlways = defaultArg generatedAlways true
 
 /// <summary>
+/// A generated column to declare in Delta.CreateTable: its value is a Spark SQL expression over the row's other
+/// columns (Spark's GENERATED ALWAYS AS (…)). Writes compute it where the rows lack the column and check a value given
+/// for it; updates compute it again from the new values.
+/// </summary>
+/// <param name="column">A top-level column of the schema, not an identity column; it may be a partition column.</param>
+/// <param name="expression">The expression, as Spark writes it (CAST(ts AS DATE), upper(s)): deterministic, reading
+/// neither the column itself nor another generated column, of the column's type exactly.</param>
+type DeltaGeneratedColumn(column: string, expression: string) =
+    /// <summary>The column.</summary>
+    member _.Column = column
+    /// <summary>The generation expression.</summary>
+    member _.Expression = expression
+
+/// <summary>
+/// A column default to declare in Delta.CreateTable (or set with Delta.SetColumnDefault): the value a write gives the
+/// column where its rows lack it (Spark's DEFAULT …). A value given, null included, is kept.
+/// </summary>
+/// <param name="column">A top-level column of the schema, not a generated or an identity column.</param>
+/// <param name="expression">A constant Spark SQL expression (42, 'n/a', current_timestamp()) of a type Spark stores in
+/// the column, whose value fits it.</param>
+type DeltaColumnDefault(column: string, expression: string) =
+    /// <summary>The column.</summary>
+    member _.Column = column
+    /// <summary>The default.</summary>
+    member _.Expression = expression
+
+/// <summary>A column to add with Delta.AddColumns; it is nullable (Delta adds no NOT NULL column).</summary>
+/// <param name="column">The column, or dotted for a field of a struct (address.zip; element / key / value through
+/// arrays and maps: items.element.price; a part holding a dot in backticks). Every part but the last names what exists.</param>
+/// <param name="dataType">Its type, as data of this type would be written.</param>
+/// <param name="comment">Its comment.</param>
+/// <param name="after">The field of the same struct to place it after, by its name only; omitted to place it last (or first, with first).</param>
+/// <param name="first">Place it first in its struct.</param>
+type DeltaNewColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool) =
+    /// <summary>The column.</summary>
+    member _.Column = column
+    /// <summary>Its type.</summary>
+    member _.DataType = dataType
+    /// <summary>Its comment, or null.</summary>
+    member _.Comment = Option.toObj comment
+    /// <summary>The field to place it after, or null.</summary>
+    member _.After = Option.toObj after
+    /// <summary>Whether it goes first.</summary>
+    member _.First = defaultArg first false
+
+/// <summary>What Delta.Detail tells about a table, as Spark's DESCRIBE DETAIL, at its latest version.</summary>
+type DeltaTableDetail =
+    { /// <summary>Always delta.</summary>
+      Format: string
+      /// <summary>The table's id.</summary>
+      Id: string
+      /// <summary>The name its metadata holds, if any.</summary>
+      Name: string option
+      /// <summary>The description its metadata holds, if any.</summary>
+      Description: string option
+      /// <summary>Where it is: the URL given, or the local directory made absolute.</summary>
+      Location: string
+      /// <summary>When it was created, if recorded.</summary>
+      CreatedAt: DateTimeOffset option
+      /// <summary>When its latest version was committed.</summary>
+      LastModified: DateTimeOffset
+      /// <summary>Its latest version.</summary>
+      Version: int64
+      /// <summary>Its partition columns.</summary>
+      PartitionColumns: string list
+      /// <summary>Its liquid clustering columns, dotted for nested fields.</summary>
+      ClusteringColumns: string list
+      /// <summary>The data files of the latest version.</summary>
+      NumFiles: int64
+      /// <summary>Their total size.</summary>
+      SizeInBytes: int64
+      /// <summary>Its table properties.</summary>
+      Properties: Map<string, string>
+      /// <summary>The protocol's reader version.</summary>
+      MinReaderVersion: int
+      /// <summary>The protocol's writer version.</summary>
+      MinWriterVersion: int
+      /// <summary>The table features its protocol supports, sorted.</summary>
+      TableFeatures: string list }
+
+    static member internal Of(d: Kaminari.Seseragi.Lakehouse.Delta.TableDetail) =
+        { Format = "delta"; Id = d.Id; Name = Option.ofObj d.Name; Description = Option.ofObj d.Description; Location = d.Location
+          CreatedAt = Option.ofNullable d.CreatedAt; LastModified = d.LastModified; Version = d.Version
+          PartitionColumns = List.ofSeq d.PartitionColumns; ClusteringColumns = List.ofSeq d.ClusteringColumns
+          NumFiles = d.NumFiles; SizeInBytes = d.SizeInBytes
+          Properties = d.Properties |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+          MinReaderVersion = d.MinReaderVersion; MinWriterVersion = d.MinWriterVersion; TableFeatures = List.ofSeq d.TableFeatures }
+
+/// <summary>
 /// Methods for DeltaLake 
 /// </summary>
 type Delta =
 
     /// <summary>
+    /// The session time zone (Spark's spark.sql.session.timeZone): the zone the SQL expressions of check constraints,
+    /// column invariants, generated columns and column defaults read instants in, as Spark reads them in its
+    /// session's zone (CAST(ts AS DATE), hour(ts), current_date()); and the zone timestamp partition values and
+    /// statistics written without one are read in (delta-spark before 3.3 and Spark's CONVERT TO DELTA write them in
+    /// the writer's session time zone, which the log does not record; scans, file skipping, checkpoints, ConvertToDelta
+    /// and UniForm read them as Spark reads them in its session's zone). An IANA name such as America/Los_Angeles; UTC
+    /// by default. Set it to the zone of the Spark sessions that write the same tables, so both compute and read the
+    /// same values. Process-wide: each write reads it once, when it starts. Before 1973 a region zone's offsets (local
+    /// mean time) are known here to the minute only: file skipping keeps such files, a scan reads them with that
+    /// offset, and ConvertToDelta and UniForm refuse such a value. Fails on a name that is not an IANA time zone this
+    /// machine knows.
+    /// </summary>
+    static member SessionTimeZone
+        with get () = PolarsWrapper.DeltaSessionTimeZone
+        and set (value: string) = PolarsWrapper.DeltaSessionTimeZone <- value
+
+    /// <summary>
     /// Creates an empty Delta table (version 0), as Spark's <c>CREATE TABLE</c>: the schema, partition columns,
-    /// table properties and identity columns given. Writes then append to it; identity columns get their values
-    /// generated (identity columns can only be declared when a table is created). Fails when a table exists at the
-    /// path, or when a declaration is not valid.
+    /// table properties, identity columns, generated columns and column defaults given. Writes then append to it;
+    /// identity columns get their values generated (identity columns can only be declared when a table is created),
+    /// generated columns are computed, columns with a default get it where the rows lack them; the features the
+    /// declarations need come into the protocol. Fails when a table exists at the path, or when a declaration is not
+    /// valid. CHECK constraints are added afterwards with Delta.AddConstraint (a delta.constraints.* property is refused).
     /// </summary>
     /// <param name="path">The table location: a local directory or a cloud URL.</param>
     /// <param name="schema">The columns of the table.</param>
@@ -159,39 +268,489 @@ type Delta =
     /// <param name="clusterBy">Liquid clustering columns (dotted for nested fields, at most four), as Spark's CLUSTER BY: Delta.Optimize clusters the table's data by them. Cannot be combined with partitionBy; the columns must be of a type with statistics and among the columns that get them.</param>
     /// <param name="properties">Table properties, such as DeltaTableProperties.EnableRowTracking; the features they turn on come into the protocol.</param>
     /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns, checked as Spark checks them (see DeltaGeneratedColumn).</param>
+    /// <param name="columnDefaults">Column defaults, checked as Spark checks them (see DeltaColumnDefault).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    static member CreateTable(
-        path: string,
-        schema: PolarsSchema,
-        ?partitionBy: seq<string>,
-        ?clusterBy: seq<string>,
-        ?properties: seq<string * string>,
-        ?identityColumns: seq<DeltaIdentityColumn>,
-        ?cloudOptions: CloudOptions
-    ) =
-        let props = defaultArg properties Seq.empty |> Seq.toArray
-        let identity = defaultArg identityColumns Seq.empty |> Seq.toArray
-        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaCreateTable(
-            path,
-            schema.Handle,
-            (match partitionBy with Some p -> Seq.toArray p | None -> null),
-            (props |> Array.map fst),
-            (props |> Array.map snd),
-            (identity |> Array.map (fun c -> c.Column)),
-            (identity |> Array.map (fun c -> c.Start)),
-            (identity |> Array.map (fun c -> c.Step)),
-            (identity |> Array.map (fun c -> c.GeneratedAlways)),
-            cProv,
-            cRet,
-            cToMs,
-            cInitMs,
-            cMaxMs,
-            cCache,
-            cKeys,
-            cVals,
-            (match clusterBy with Some c -> Seq.toArray c | None -> null)
-        )
+    static member CreateTable(path: string, schema: PolarsSchema, ?partitionBy: seq<string>, ?clusterBy: seq<string>,
+        ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>,
+        ?columnDefaults: seq<DeltaColumnDefault>, ?cloudOptions: CloudOptions) =
+        Delta.CreateTableCore(false, CancellationToken.None, path, schema, ?partitionBy = partitionBy, ?clusterBy = clusterBy,
+            ?properties = properties, ?identityColumns = identityColumns, ?generatedColumns = generatedColumns, ?columnDefaults = columnDefaults,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Creates an empty Delta table (version 0), as Spark's <c>CREATE TABLE</c>: the schema, partition columns,
+    /// table properties, identity columns, generated columns and column defaults given. Writes then append to it;
+    /// identity columns get their values generated (identity columns can only be declared when a table is created),
+    /// generated columns are computed, columns with a default get it where the rows lack them; the features the
+    /// declarations need come into the protocol. Fails when a table exists at the path, or when a declaration is not
+    /// valid. CHECK constraints are added afterwards with Delta.AddConstraint (a delta.constraints.* property is refused).
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns.</param>
+    /// <param name="clusterBy">Liquid clustering columns (dotted for nested fields, at most four), as Spark's CLUSTER BY: Delta.Optimize clusters the table's data by them. Cannot be combined with partitionBy; the columns must be of a type with statistics and among the columns that get them.</param>
+    /// <param name="properties">Table properties, such as DeltaTableProperties.EnableRowTracking; the features they turn on come into the protocol.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns, checked as Spark checks them (see DeltaGeneratedColumn).</param>
+    /// <param name="columnDefaults">Column defaults, checked as Spark checks them (see DeltaColumnDefault).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member CreateTableAsync(path: string, schema: PolarsSchema, ?partitionBy: seq<string>, ?clusterBy: seq<string>,
+        ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>,
+        ?columnDefaults: seq<DeltaColumnDefault>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.CreateTableCore(true, defaultArg cancellationToken CancellationToken.None, path, schema, ?partitionBy = partitionBy,
+            ?clusterBy = clusterBy, ?properties = properties, ?identityColumns = identityColumns, ?generatedColumns = generatedColumns,
+            ?columnDefaults = columnDefaults, ?cloudOptions = cloudOptions)
+
+    static member internal CreateTableCore(async: bool, cancellationToken: CancellationToken, path: string, schema: PolarsSchema,
+        ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>,
+        ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let props = defaultArg properties Seq.empty |> Seq.toArray
+            let identity = defaultArg identityColumns Seq.empty |> Seq.toArray
+            let generated = defaultArg generatedColumns Seq.empty |> Seq.toArray
+            let defaults = defaultArg columnDefaults Seq.empty |> Seq.toArray
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaCreateTableAsync(
+                            path,
+                            schema.Handle,
+                            (match partitionBy with Some p -> Seq.toArray p | None -> null),
+                            (props |> Array.map fst),
+                            (props |> Array.map snd),
+                            (identity |> Array.map (fun c -> c.Column)),
+                            (identity |> Array.map (fun c -> c.Start)),
+                            (identity |> Array.map (fun c -> c.Step)),
+                            (identity |> Array.map (fun c -> c.GeneratedAlways)),
+                            cProv,
+                            cRet,
+                            cToMs,
+                            cInitMs,
+                            cMaxMs,
+                            cCache,
+                            cKeys,
+                            cVals,
+                            (match clusterBy with Some c -> Seq.toArray c | None -> null),
+                            (generated |> Array.map (fun c -> c.Column)),
+                            (generated |> Array.map (fun c -> c.Expression)),
+                            (defaults |> Array.map (fun c -> c.Column)),
+                            (defaults |> Array.map (fun c -> c.Expression)), replace = false, orCreate = false, async = async,
+                            cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
+
+    /// <summary>
+    /// Adds a CHECK constraint, as Spark's ALTER TABLE … ADD CONSTRAINT: every row a write adds must then make the
+    /// expression true (false or null fails the write). The table's rows are checked first: when some violate it, it
+    /// is not added. One metadata commit, on the version checked (a concurrent write makes it check again); the
+    /// checkConstraints feature comes into the protocol. Timestamps are read in Delta.SessionTimeZone.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="name">The constraint's name, any case (kept lower-cased, as Spark keeps it); not one the table has.</param>
+    /// <param name="expression">A Boolean Spark SQL expression over the table's columns (a &gt; 0, length(s) &lt; 10 OR s IS NULL), deterministic, kept as written.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member AddConstraint(path: string, name: string, expression: string, ?cloudOptions: CloudOptions) =
+        Delta.AddConstraintCore(false, CancellationToken.None, path, name, expression, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Adds a CHECK constraint, as Spark's ALTER TABLE … ADD CONSTRAINT: every row a write adds must then make the
+    /// expression true (false or null fails the write). The table's rows are checked first: when some violate it, it
+    /// is not added. One metadata commit, on the version checked (a concurrent write makes it check again); the
+    /// checkConstraints feature comes into the protocol. Timestamps are read in Delta.SessionTimeZone.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="name">The constraint's name, any case (kept lower-cased, as Spark keeps it); not one the table has.</param>
+    /// <param name="expression">A Boolean Spark SQL expression over the table's columns (a &gt; 0, length(s) &lt; 10 OR s IS NULL), deterministic, kept as written.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member AddConstraintAsync(path: string, name: string, expression: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.AddConstraintCore(true, defaultArg cancellationToken CancellationToken.None, path, name, expression, ?cloudOptions = cloudOptions)
+
+    static member internal AddConstraintCore(async: bool, cancellationToken: CancellationToken, path: string, name: string, expression: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaAddConstraintAsync(path, name, expression, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>
+    /// Drops a CHECK constraint, as Spark's ALTER TABLE … DROP CONSTRAINT: one metadata commit. The checkConstraints
+    /// feature stays (drop it with Delta.DropFeature once the table has no constraint).
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="name">The constraint's name, any case.</param>
+    /// <param name="ifExists">Skip a constraint the table does not have instead of failing (nothing is committed then).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member DropConstraint(path: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions) =
+        Delta.DropConstraintCore(false, CancellationToken.None, path, name, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Drops a CHECK constraint, as Spark's ALTER TABLE … DROP CONSTRAINT: one metadata commit. The checkConstraints
+    /// feature stays (drop it with Delta.DropFeature once the table has no constraint).
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="name">The constraint's name, any case.</param>
+    /// <param name="ifExists">Skip a constraint the table does not have instead of failing (nothing is committed then).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DropConstraintAsync(path: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.DropConstraintCore(true, defaultArg cancellationToken CancellationToken.None, path, name, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions)
+
+    static member internal DropConstraintCore(async: bool, cancellationToken: CancellationToken, path: string, name: string, ?ifExists: bool,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaDropConstraintAsync(path, name, defaultArg ifExists false, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>
+    /// Sets the default of a column, as Spark's ALTER TABLE … ALTER COLUMN … SET DEFAULT: one metadata commit; rows
+    /// already written keep their values. The default is checked as one declared in Delta.CreateTable (see
+    /// DeltaColumnDefault); the allowColumnDefaults feature comes into the protocol when the table has none.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">A top-level column, any case; not a generated or an identity column.</param>
+    /// <param name="expression">A constant Spark SQL expression, kept as written.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member SetColumnDefault(path: string, column: string, expression: string, ?cloudOptions: CloudOptions) =
+        Delta.SetColumnDefaultCore(false, CancellationToken.None, path, column, expression, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Sets the default of a column, as Spark's ALTER TABLE … ALTER COLUMN … SET DEFAULT: one metadata commit; rows
+    /// already written keep their values. The default is checked as one declared in Delta.CreateTable (see
+    /// DeltaColumnDefault); the allowColumnDefaults feature comes into the protocol when the table has none.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">A top-level column, any case; not a generated or an identity column.</param>
+    /// <param name="expression">A constant Spark SQL expression, kept as written.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member SetColumnDefaultAsync(path: string, column: string, expression: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.SetColumnDefaultCore(true, defaultArg cancellationToken CancellationToken.None, path, column, expression, ?cloudOptions = cloudOptions)
+
+    static member internal SetColumnDefaultCore(async: bool, cancellationToken: CancellationToken, path: string, column: string, expression: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaSetColumnDefaultAsync(path, column, expression, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>
+    /// Drops the default of a column, as Spark's ALTER TABLE … ALTER COLUMN … DROP DEFAULT: one metadata commit, none
+    /// when the column has no default.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">A top-level column, any case.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member DropColumnDefault(path: string, column: string, ?cloudOptions: CloudOptions) =
+        Delta.DropColumnDefaultCore(false, CancellationToken.None, path, column, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Drops the default of a column, as Spark's ALTER TABLE … ALTER COLUMN … DROP DEFAULT: one metadata commit, none
+    /// when the column has no default.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">A top-level column, any case.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DropColumnDefaultAsync(path: string, column: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.DropColumnDefaultCore(true, defaultArg cancellationToken CancellationToken.None, path, column, ?cloudOptions = cloudOptions)
+
+    static member internal DropColumnDefaultCore(async: bool, cancellationToken: CancellationToken, path: string, column: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaDropColumnDefaultAsync(path, column, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>
+    /// Replaces a table's definition, as Spark's REPLACE TABLE (with orCreate, CREATE OR REPLACE TABLE): one commit with
+    /// the new schema, partitioning, clustering, properties and declarations (as Delta.CreateTable takes them), removing
+    /// every row. The history stays; the protocol is never lowered; of the old properties the table keeps what Spark
+    /// keeps (deletion vectors and row tracking turned on). Unlike Spark's CREATE OR REPLACE on a path, any definition
+    /// replaces the old one.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns.</param>
+    /// <param name="clusterBy">Liquid clustering columns.</param>
+    /// <param name="properties">Table properties.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns.</param>
+    /// <param name="columnDefaults">Column defaults.</param>
+    /// <param name="orCreate">Create the table when there is none (false by default: refused).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member ReplaceTable(path: string, schema: PolarsSchema, ?partitionBy: seq<string>, ?clusterBy: seq<string>,
+        ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>,
+        ?columnDefaults: seq<DeltaColumnDefault>, ?orCreate: bool, ?cloudOptions: CloudOptions) =
+        Delta.ReplaceTableCore(false, CancellationToken.None, path, schema, ?partitionBy = partitionBy, ?clusterBy = clusterBy,
+            ?properties = properties, ?identityColumns = identityColumns, ?generatedColumns = generatedColumns, ?columnDefaults = columnDefaults,
+            ?orCreate = orCreate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Replaces a table's definition, as Spark's REPLACE TABLE (with orCreate, CREATE OR REPLACE TABLE): one commit with
+    /// the new schema, partitioning, clustering, properties and declarations (as Delta.CreateTable takes them), removing
+    /// every row. The history stays; the protocol is never lowered; of the old properties the table keeps what Spark
+    /// keeps (deletion vectors and row tracking turned on). Unlike Spark's CREATE OR REPLACE on a path, any definition
+    /// replaces the old one.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns.</param>
+    /// <param name="clusterBy">Liquid clustering columns.</param>
+    /// <param name="properties">Table properties.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns.</param>
+    /// <param name="columnDefaults">Column defaults.</param>
+    /// <param name="orCreate">Create the table when there is none (false by default: refused).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ReplaceTableAsync(path: string, schema: PolarsSchema, ?partitionBy: seq<string>, ?clusterBy: seq<string>,
+        ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>,
+        ?columnDefaults: seq<DeltaColumnDefault>, ?orCreate: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.ReplaceTableCore(true, defaultArg cancellationToken CancellationToken.None, path, schema, ?partitionBy = partitionBy,
+            ?clusterBy = clusterBy, ?properties = properties, ?identityColumns = identityColumns, ?generatedColumns = generatedColumns,
+            ?columnDefaults = columnDefaults, ?orCreate = orCreate, ?cloudOptions = cloudOptions)
+
+    static member internal ReplaceTableCore(async: bool, cancellationToken: CancellationToken, path: string, schema: PolarsSchema,
+        ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>,
+        ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>, ?orCreate: bool,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let props = defaultArg properties Seq.empty |> Seq.toArray
+            let identity = defaultArg identityColumns Seq.empty |> Seq.toArray
+            let generated = defaultArg generatedColumns Seq.empty |> Seq.toArray
+            let defaults = defaultArg columnDefaults Seq.empty |> Seq.toArray
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaCreateTableAsync(
+                            path,
+                            schema.Handle,
+                            (match partitionBy with Some p -> Seq.toArray p | None -> null),
+                            (props |> Array.map fst),
+                            (props |> Array.map snd),
+                            (identity |> Array.map (fun c -> c.Column)),
+                            (identity |> Array.map (fun c -> c.Start)),
+                            (identity |> Array.map (fun c -> c.Step)),
+                            (identity |> Array.map (fun c -> c.GeneratedAlways)),
+                            cProv,
+                            cRet,
+                            cToMs,
+                            cInitMs,
+                            cMaxMs,
+                            cCache,
+                            cKeys,
+                            cVals,
+                            (match clusterBy with Some c -> Seq.toArray c | None -> null),
+                            (generated |> Array.map (fun c -> c.Column)),
+                            (generated |> Array.map (fun c -> c.Expression)),
+                            (defaults |> Array.map (fun c -> c.Column)),
+                            (defaults |> Array.map (fun c -> c.Expression)),
+                            true,
+                            defaultArg orCreate false, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
+
+    /// <summary>
+    /// Adds columns, as Spark's ALTER TABLE … ADD COLUMNS: one metadata commit; rows already written read null for
+    /// them. Nested fields are added to their struct. Under column mapping they get ids and physical names; a column
+    /// holding timestamps without time zone brings the timestampNtz feature. Fails, committing nothing, when a column
+    /// exists already (names compare without regard to case), its parent is not a struct, or after names no field.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The columns, added in order.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member AddColumns(path: string, columns: seq<DeltaNewColumn>, ?cloudOptions: CloudOptions) =
+        Delta.AddColumnsCore(false, CancellationToken.None, path, columns, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Adds columns, as Spark's ALTER TABLE … ADD COLUMNS: one metadata commit; rows already written read null for
+    /// them. Nested fields are added to their struct. Under column mapping they get ids and physical names; a column
+    /// holding timestamps without time zone brings the timestampNtz feature. Fails, committing nothing, when a column
+    /// exists already (names compare without regard to case), its parent is not a struct, or after names no field.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The columns, added in order.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member AddColumnsAsync(path: string, columns: seq<DeltaNewColumn>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.AddColumnsCore(true, defaultArg cancellationToken CancellationToken.None, path, columns, ?cloudOptions = cloudOptions)
+
+    static member internal AddColumnsCore(async: bool, cancellationToken: CancellationToken, path: string, columns: seq<DeltaNewColumn>,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let added = Seq.toArray columns
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let handles = added |> Array.map (fun c -> c.DataType.CreateHandle())
+            try
+                let! __r1 = PolarsWrapper.DeltaAddColumnsAsync(
+                                path, (added |> Array.map (fun c -> c.Column)), handles, (added |> Array.map (fun c -> c.Comment)),
+                                (added |> Array.map (fun c -> c.After)), (added |> Array.map (fun c -> c.First)), cKeys, cVals, async = async,
+                                cancellationToken = cancellationToken)
+                return __r1
+            finally
+                for h in handles do h.Dispose()
+        }
+
+    /// <summary>
+    /// Removes table properties, as Spark's ALTER TABLE … UNSET TBLPROPERTIES: one metadata commit, none when nothing is
+    /// removed. Refused, naming the operation to use instead: delta.columnMapping.mode (Delta.DropFeature),
+    /// delta.constraints.* (Delta.DropConstraint), delta.feature.* and the protocol versions (Delta.DropFeature), and the
+    /// properties the table keeps itself.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="keys">The properties; a delta. key matches without regard to case.</param>
+    /// <param name="ifExists">Skip properties the table does not have instead of failing.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member UnsetTableProperties(path: string, keys: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions) =
+        Delta.UnsetTablePropertiesCore(false, CancellationToken.None, path, keys, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Removes table properties, as Spark's ALTER TABLE … UNSET TBLPROPERTIES: one metadata commit, none when nothing is
+    /// removed. Refused, naming the operation to use instead: delta.columnMapping.mode (Delta.DropFeature),
+    /// delta.constraints.* (Delta.DropConstraint), delta.feature.* and the protocol versions (Delta.DropFeature), and the
+    /// properties the table keeps itself.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="keys">The properties; a delta. key matches without regard to case.</param>
+    /// <param name="ifExists">Skip properties the table does not have instead of failing.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member UnsetTablePropertiesAsync(path: string, keys: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.UnsetTablePropertiesCore(true, defaultArg cancellationToken CancellationToken.None, path, keys, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions)
+
+    static member internal UnsetTablePropertiesCore(async: bool, cancellationToken: CancellationToken, path: string, keys: seq<string>,
+        ?ifExists: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaUnsetTablePropertiesAsync(path, Seq.toArray keys, defaultArg ifExists false, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>
+    /// What Spark's DESCRIBE DETAIL tells about a table at its latest version. Reads the log only; any table that can
+    /// be read is described.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member Detail(path: string, ?cloudOptions: CloudOptions) : DeltaTableDetail =
+        Delta.DetailCore(false, CancellationToken.None, path, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// What Spark's DESCRIBE DETAIL tells about a table at its latest version. Reads the log only; any table that can
+    /// be read is described.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DetailAsync(path: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.DetailCore(true, defaultArg cancellationToken CancellationToken.None, path, ?cloudOptions = cloudOptions)
+
+    static member internal DetailCore(async: bool, cancellationToken: CancellationToken, path: string,
+        ?cloudOptions: CloudOptions) : Task<DeltaTableDetail> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaDetailAsync(path, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            return DeltaTableDetail.Of(__r1)
+        }
+
+    /// <summary>
+    /// Shallow-clones a table, as Spark's CREATE TABLE … SHALLOW CLONE: a new table whose version 0 refers to the
+    /// source's data files by their absolute paths, copying none. The target must be an empty location on the same
+    /// store (both local, or the same bucket). A Vacuum of the source that deletes files the clone refers to breaks it.
+    /// </summary>
+    /// <param name="sourcePath">The table to clone.</param>
+    /// <param name="targetPath">Where the clone goes.</param>
+    /// <param name="version">The source version to clone; its latest when omitted.</param>
+    /// <param name="asOf">The source version current at this time (not with version).</param>
+    /// <param name="properties">Table properties set on the clone, over the source's.</param>
+    /// <param name="cloudOptions">Cloud storage configuration, for both tables.</param>
+    static member Clone(sourcePath: string, targetPath: string, ?version: int64, ?asOf: DateTimeOffset, ?properties: seq<string * string>,
+        ?cloudOptions: CloudOptions) =
+        Delta.CloneCore(false, CancellationToken.None, sourcePath, targetPath, ?version = version, ?asOf = asOf, ?properties = properties,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Shallow-clones a table, as Spark's CREATE TABLE … SHALLOW CLONE: a new table whose version 0 refers to the
+    /// source's data files by their absolute paths, copying none. The target must be an empty location on the same
+    /// store (both local, or the same bucket). A Vacuum of the source that deletes files the clone refers to breaks it.
+    /// </summary>
+    /// <param name="sourcePath">The table to clone.</param>
+    /// <param name="targetPath">Where the clone goes.</param>
+    /// <param name="version">The source version to clone; its latest when omitted.</param>
+    /// <param name="asOf">The source version current at this time (not with version).</param>
+    /// <param name="properties">Table properties set on the clone, over the source's.</param>
+    /// <param name="cloudOptions">Cloud storage configuration, for both tables.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member CloneAsync(sourcePath: string, targetPath: string, ?version: int64, ?asOf: DateTimeOffset, ?properties: seq<string * string>,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.CloneCore(true, defaultArg cancellationToken CancellationToken.None, sourcePath, targetPath, ?version = version, ?asOf = asOf,
+            ?properties = properties, ?cloudOptions = cloudOptions)
+
+    static member internal CloneCore(async: bool, cancellationToken: CancellationToken, sourcePath: string, targetPath: string, ?version: int64,
+        ?asOf: DateTimeOffset, ?properties: seq<string * string>, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let props = defaultArg properties Seq.empty |> Seq.toArray
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaCloneAsync(
+                            sourcePath, targetPath, Option.toNullable version, Option.toNullable asOf,
+                            (props |> Array.map fst), (props |> Array.map snd), cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>
+    /// Turns a directory of Parquet files into a Delta table in place, as Spark's CONVERT TO DELTA: version 0 lists every
+    /// file (none is rewritten) with the schema their footers hold and, unless collectStatistics is false, their
+    /// statistics. Nothing is done when the directory holds a Delta table already.
+    /// </summary>
+    /// <param name="path">The directory. Every file outside names starting with _ or . is read as Parquet.</param>
+    /// <param name="partitionBy">The partition columns and their types, when the files lie in Hive directories.</param>
+    /// <param name="collectStatistics">Give each file the statistics of its footer (true by default).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    static member ConvertToDelta(path: string, ?partitionBy: PolarsSchema, ?collectStatistics: bool, ?cloudOptions: CloudOptions) =
+        Delta.ConvertToDeltaCore(false, CancellationToken.None, path, ?partitionBy = partitionBy, ?collectStatistics = collectStatistics,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Turns a directory of Parquet files into a Delta table in place, as Spark's CONVERT TO DELTA: version 0 lists every
+    /// file (none is rewritten) with the schema their footers hold and, unless collectStatistics is false, their
+    /// statistics. Nothing is done when the directory holds a Delta table already.
+    /// </summary>
+    /// <param name="path">The directory. Every file outside names starting with _ or . is read as Parquet.</param>
+    /// <param name="partitionBy">The partition columns and their types, when the files lie in Hive directories.</param>
+    /// <param name="collectStatistics">Give each file the statistics of its footer (true by default).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ConvertToDeltaAsync(path: string, ?partitionBy: PolarsSchema, ?collectStatistics: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.ConvertToDeltaCore(true, defaultArg cancellationToken CancellationToken.None, path, ?partitionBy = partitionBy,
+            ?collectStatistics = collectStatistics, ?cloudOptions = cloudOptions)
+
+    static member internal ConvertToDeltaCore(async: bool, cancellationToken: CancellationToken, path: string, ?partitionBy: PolarsSchema,
+        ?collectStatistics: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaConvertToDeltaAsync(
+                            path, (match partitionBy with Some p -> p.Handle | None -> null), defaultArg collectStatistics true, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Changes the liquid clustering columns of a table, as Spark's ALTER TABLE … CLUSTER BY (no columns: CLUSTER BY
@@ -202,8 +761,28 @@ type Delta =
     /// <param name="columns">The clustering columns, dotted for nested fields; at most four. Empty for none.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member ClusterBy(path: string, columns: seq<string>, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaClusterBy(path, Seq.toArray columns, cKeys, cVals)
+        Delta.ClusterByCore(false, CancellationToken.None, path, columns, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Changes the liquid clustering columns of a table, as Spark's ALTER TABLE … CLUSTER BY (no columns: CLUSTER BY
+    /// NONE). A table that is not clustered becomes clustered; a partitioned one cannot. Data already clustered keeps
+    /// its layout until Delta.Optimize with full; new data is clustered by the new columns.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The clustering columns, dotted for nested fields; at most four. Empty for none.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ClusterByAsync(path: string, columns: seq<string>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.ClusterByCore(true, defaultArg cancellationToken CancellationToken.None, path, columns, ?cloudOptions = cloudOptions)
+
+    static member internal ClusterByCore(async: bool, cancellationToken: CancellationToken, path: string, columns: seq<string>,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaClusterByAsync(path, Seq.toArray columns, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Renames a column, as Spark's ALTER TABLE … RENAME COLUMN: one metadata commit, no data is rewritten. Needs column
@@ -215,8 +794,30 @@ type Delta =
     /// <param name="newName">The new name (of the last part, for a nested field). Names compare without regard to case: a name the struct already has, even differing only in case, is refused.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member RenameColumn(path: string, column: string, newName: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaRenameColumn(path, column, newName, cKeys, cVals)
+        Delta.RenameColumnCore(false, CancellationToken.None, path, column, newName, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Renames a column, as Spark's ALTER TABLE … RENAME COLUMN: one metadata commit, no data is rewritten. Needs column
+    /// mapping (set delta.columnMapping.mode to name first). Partition columns and the columns named in
+    /// delta.dataSkippingStatsColumns are renamed with it.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, any case; dotted for a nested field, with element for an array's element and key / value for a map's (items.element.price); a part holding a dot in backticks.</param>
+    /// <param name="newName">The new name (of the last part, for a nested field). Names compare without regard to case: a name the struct already has, even differing only in case, is refused.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member RenameColumnAsync(path: string, column: string, newName: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.RenameColumnCore(true, defaultArg cancellationToken CancellationToken.None, path, column, newName, ?cloudOptions = cloudOptions)
+
+    static member internal RenameColumnCore(async: bool, cancellationToken: CancellationToken, path: string, column: string, newName: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaRenameColumnAsync(path, column, newName, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Drops columns, as Spark's ALTER TABLE … DROP COLUMNS: one metadata commit; the data stays in the files until they
@@ -229,8 +830,33 @@ type Delta =
     /// <param name="ifExists">Skip columns the table does not have instead of failing (no commit when none exists).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member DropColumns(path: string, columns: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaDropColumns(path, Seq.toArray columns, defaultArg ifExists false, cKeys, cVals)
+        Delta.DropColumnsCore(false, CancellationToken.None, path, columns, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Drops columns, as Spark's ALTER TABLE … DROP COLUMNS: one metadata commit; the data stays in the files until they
+    /// are rewritten (Delta.Purge) but is no longer read, and a column added later under the same name is a new column. Needs column
+    /// mapping. Partition columns, clustering columns (and structs holding them) and the last column of the table or of
+    /// a struct cannot be dropped.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The columns, named as in Delta.RenameColumn.</param>
+    /// <param name="ifExists">Skip columns the table does not have instead of failing (no commit when none exists).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DropColumnsAsync(path: string, columns: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.DropColumnsCore(true, defaultArg cancellationToken CancellationToken.None, path, columns, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions)
+
+    static member internal DropColumnsCore(async: bool, cancellationToken: CancellationToken, path: string, columns: seq<string>, ?ifExists: bool,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaDropColumnsAsync(path, Seq.toArray columns, defaultArg ifExists false, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Widens the type of a column, as Spark's ALTER TABLE … ALTER COLUMN … TYPE: one metadata commit; older files are
@@ -244,9 +870,33 @@ type Delta =
     /// <param name="dataType">The new type, as data of this type would be written (Int64 is Delta's long, and so on).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member ChangeColumnType(path: string, column: string, dataType: DataType, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        use handle = dataType.CreateHandle()
-        PolarsWrapper.DeltaChangeColumnType(path, column, handle, cKeys, cVals)
+        Delta.ChangeColumnTypeCore(false, CancellationToken.None, path, column, dataType, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Widens the type of a column, as Spark's ALTER TABLE … ALTER COLUMN … TYPE: one metadata commit; older files are
+    /// read in their own type and cast. Needs type widening (set delta.enableTypeWidening to true first). Allowed:
+    /// integers to wider integers or Float64 (from Int8, Int16, Int32) or a wide enough decimal, Float32 to Float64,
+    /// decimals to wider decimals, Date to Datetime without a time zone (the table needs the timestampNtz feature).
+    /// No commit when the column has the type already.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in Delta.RenameColumn; an array element or map key or value too.</param>
+    /// <param name="dataType">The new type, as data of this type would be written (Int64 is Delta's long, and so on).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ChangeColumnTypeAsync(path: string, column: string, dataType: DataType, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.ChangeColumnTypeCore(true, defaultArg cancellationToken CancellationToken.None, path, column, dataType, ?cloudOptions = cloudOptions)
+
+    static member internal ChangeColumnTypeCore(async: bool, cancellationToken: CancellationToken, path: string, column: string, dataType: DataType,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            use handle = dataType.CreateHandle()
+            let! __r1 = PolarsWrapper.DeltaChangeColumnTypeAsync(path, column, handle, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Lets a column hold nulls, as Spark's ALTER TABLE … ALTER COLUMN … DROP NOT NULL: one metadata commit (also when
@@ -257,8 +907,27 @@ type Delta =
     /// <param name="column">The column, named as in Delta.RenameColumn; element / value for the elements of an array or the values of a map.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member DropColumnNotNull(path: string, column: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaDropColumnNotNull(path, column, cKeys, cVals)
+        Delta.DropColumnNotNullCore(false, CancellationToken.None, path, column, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Lets a column hold nulls, as Spark's ALTER TABLE … ALTER COLUMN … DROP NOT NULL: one metadata commit (also when
+    /// the column already may). Delta has no way back: a nullable column cannot be made NOT NULL again, in Spark
+    /// either. Identity columns and map keys cannot be changed.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in Delta.RenameColumn; element / value for the elements of an array or the values of a map.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DropColumnNotNullAsync(path: string, column: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.DropColumnNotNullCore(true, defaultArg cancellationToken CancellationToken.None, path, column, ?cloudOptions = cloudOptions)
+
+    static member internal DropColumnNotNullCore(async: bool, cancellationToken: CancellationToken, path: string, column: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaDropColumnNotNullAsync(path, column, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Sets the comment of a column, as Spark's ALTER TABLE … ALTER COLUMN … COMMENT: one metadata commit; the comment
@@ -270,8 +939,30 @@ type Delta =
     /// <param name="comment">The comment (empty is kept as an empty comment).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member SetColumnComment(path: string, column: string, comment: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaSetColumnComment(path, column, comment, cKeys, cVals)
+        Delta.SetColumnCommentCore(false, CancellationToken.None, path, column, comment, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Sets the comment of a column, as Spark's ALTER TABLE … ALTER COLUMN … COMMENT: one metadata commit; the comment
+    /// is kept in the column's metadata (comment), where Spark, Databricks and Unity Catalog read it. Array elements
+    /// and map keys and values take no comment.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in Delta.RenameColumn.</param>
+    /// <param name="comment">The comment (empty is kept as an empty comment).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member SetColumnCommentAsync(path: string, column: string, comment: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.SetColumnCommentCore(true, defaultArg cancellationToken CancellationToken.None, path, column, comment, ?cloudOptions = cloudOptions)
+
+    static member internal SetColumnCommentCore(async: bool, cancellationToken: CancellationToken, path: string, column: string, comment: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaSetColumnCommentAsync(path, column, comment, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Moves a column, or a field within its struct, as Spark's ALTER TABLE … ALTER COLUMN … FIRST / AFTER: one
@@ -283,15 +974,36 @@ type Delta =
     /// <param name="after">The column of the same struct to place it after, by its name only; omitted to place it first.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     static member MoveColumn(path: string, column: string, ?after: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DeltaMoveColumn(path, column, Option.toObj after, cKeys, cVals)
+        Delta.MoveColumnCore(false, CancellationToken.None, path, column, ?after = after, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Moves a column, or a field within its struct, as Spark's ALTER TABLE … ALTER COLUMN … FIRST / AFTER: one
+    /// metadata commit that changes the order of the schema only (files hold columns by name, so no data is
+    /// rewritten). Partition and clustering columns move too.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in Delta.RenameColumn.</param>
+    /// <param name="after">The column of the same struct to place it after, by its name only; omitted to place it first.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member MoveColumnAsync(path: string, column: string, ?after: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.MoveColumnCore(true, defaultArg cancellationToken CancellationToken.None, path, column, ?after = after, ?cloudOptions = cloudOptions)
+
+    static member internal MoveColumnCore(async: bool, cancellationToken: CancellationToken, path: string, column: string, ?after: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DeltaMoveColumnAsync(path, column, Option.toObj after, cKeys, cVals, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Represents a column from the incoming Source LazyFrame.
     /// (Internally maps to "{name}_src_tmp")
     /// </summary>
     static member Source(columnName: string) =
-        Expr.Col $"{columnName}_src_tmp"
+        Expr.Col (columnName + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
 
     /// <summary>
     /// Represents a column from the existing Target Delta Table.
@@ -313,31 +1025,51 @@ type Delta =
     /// <param name="path">Path to the Delta table.</param>
     /// <param name="predicate">Filter expression to identify rows to delete.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    static member Delete(
-        path: string,
-        predicate: Expr,
-        ?cloudOptions: CloudOptions
-    ) =
-        // 1. Unpack Cloud Options
-        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
-            CloudOptions.ParseCloudOptions cloudOptions
+    static member Delete(path: string, predicate: Expr, ?cloudOptions: CloudOptions) =
+        Delta.DeleteCore(false, CancellationToken.None, path, predicate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        // 2. Safely clone the expression handle
-        use clonedPredicate = predicate.CloneHandle()
+    /// <summary>
+    /// Deletes rows from a Delta Lake table that match a given predicate.
+    /// <para>
+    /// By default, this operation performs a Copy-on-Write (CoW), meaning any underlying data files containing matching rows are entirely rewritten.
+    /// </para>
+    /// <para>
+    /// Note: If Deletion Vectors are enabled on the table, this operation automatically shifts to a Merge-on-Read (MoR) approach. 
+    /// Instead of expensive file rewrites, deleted rows are swiftly marked in a separate deletion vector file, which drastically improves deletion performance.
+    /// </para>
+    /// </summary>
+    /// <param name="path">Path to the Delta table.</param>
+    /// <param name="predicate">Filter expression to identify rows to delete.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DeleteAsync(path: string, predicate: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.DeleteCore(true, defaultArg cancellationToken CancellationToken.None, path, predicate, ?cloudOptions = cloudOptions)
 
-        // 3. Native Call
-        PolarsWrapper.DeltaDelete(
-            path,
-            clonedPredicate,
-            cProv,
-            cRet,
-            cToMs,
-            cInitMs,
-            cMaxMs,
-            cCache,
-            cKeys,
-            cVals
-        )
+    static member internal DeleteCore(async: bool, cancellationToken: CancellationToken, path: string, predicate: Expr,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            // 1. Unpack Cloud Options
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            // 2. Safely clone the expression handle
+            use clonedPredicate = predicate.CloneHandle()
+
+            // 3. Native Call
+            let! __r1 = PolarsWrapper.DeltaDeleteAsync(
+                            path,
+                            clonedPredicate,
+                            cProv,
+                            cRet,
+                            cToMs,
+                            cInitMs,
+                            cMaxMs,
+                            cCache,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Updates the columns of the rows that match a predicate, as SQL <c>UPDATE table SET col = expr WHERE predicate</c>.
@@ -354,41 +1086,63 @@ type Delta =
     /// <param name="set">Column names paired with the expressions of their new values.</param>
     /// <param name="predicate">Filter expression to identify rows to update; omit to update every row.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    static member Update(
-        path: string,
-        set: seq<string * Expr>,
-        ?predicate: Expr,
-        ?cloudOptions: CloudOptions
-    ) =
-        let pairs = set |> Seq.toArray
-        if String.IsNullOrEmpty path then raise (ArgumentException("The path is empty.", nameof path))
-        if pairs.Length = 0 then raise (ArgumentException("An update sets at least one column.", nameof set))
+    static member Update(path: string, set: seq<string * Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) =
+        Delta.UpdateCore(false, CancellationToken.None, path, set, ?predicate = predicate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals =
-            CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Updates the columns of the rows that match a predicate, as SQL <c>UPDATE table SET col = expr WHERE predicate</c>.
+    /// <para>
+    /// Each value is evaluated over the row before the update and cast to the column's type; a value that does not fit
+    /// fails the update. Columns not named in <c>set</c> keep their values. With no predicate every row is updated.
+    /// </para>
+    /// <para>
+    /// Identity columns cannot be updated; an update that sets one throws. Tables with deletion vectors, the change data
+    /// feed or row tracking are handled as by <c>Delete</c>: with row tracking the updated rows keep their row ids.
+    /// </para>
+    /// </summary>
+    /// <param name="path">Path to the Delta table.</param>
+    /// <param name="set">Column names paired with the expressions of their new values.</param>
+    /// <param name="predicate">Filter expression to identify rows to update; omit to update every row.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member UpdateAsync(path: string, set: seq<string * Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.UpdateCore(true, defaultArg cancellationToken CancellationToken.None, path, set, ?predicate = predicate, ?cloudOptions = cloudOptions)
 
-        // The native call consumes the handles it is given.
-        let columns = pairs |> Array.map fst
-        let values = pairs |> Array.map (fun (_, value) -> value.CloneHandle())
-        let clonedPredicate =
-            match predicate with
-            | Some p -> p.CloneHandle()
-            | None -> null
+    static member internal UpdateCore(async: bool, cancellationToken: CancellationToken, path: string, set: seq<string * Expr>, ?predicate: Expr,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let pairs = set |> Seq.toArray
+            if String.IsNullOrEmpty path then raise (ArgumentException("The path is empty.", nameof path))
+            if pairs.Length = 0 then raise (ArgumentException("An update sets at least one column.", nameof set))
 
-        PolarsWrapper.DeltaUpdate(
-            path,
-            clonedPredicate,
-            columns,
-            values,
-            cProv,
-            cRet,
-            cToMs,
-            cInitMs,
-            cMaxMs,
-            cCache,
-            cKeys,
-            cVals
-        )
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals =
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            // The native call consumes the handles it is given.
+            let columns = pairs |> Array.map fst
+            let values = pairs |> Array.map (fun (_, value) -> value.CloneHandle())
+            let clonedPredicate =
+                match predicate with
+                | Some p -> p.CloneHandle()
+                | None -> null
+
+            let! __r1 = PolarsWrapper.DeltaUpdateAsync(
+                            path,
+                            clonedPredicate,
+                            columns,
+                            values,
+                            cProv,
+                            cRet,
+                            cToMs,
+                            cInitMs,
+                            cMaxMs,
+                            cCache,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Recursively delete files and directories in the table that are no longer needed by the table for maintaining the transaction history.
@@ -407,105 +1161,128 @@ type Delta =
     /// </param>
     /// <param name="vacuumModeFull">
     /// Specifies the vacuum mode:
-    /// <para>false (Lite): Only removes files that are explicitly referenced as removed in the transaction log. Faster.</para>
-    /// <para>true (Full): Scans the entire storage directory to find and remove any files not referenced in the transaction log (including orphan files from failed writes). Slower but more thorough.</para>
+    /// <para>true (Full, the default, as in Spark): lists the whole table and removes every file past the retention that the table no longer references, orphan files of failed writes included.</para>
+    /// <para>false (Lite, Spark's <c>VACUUM LITE</c>): removes only the files the log removed, read from the commits made before the retention since the last vacuum; no listing. Refused when the log no longer holds those commits (after log cleanup): run a full vacuum once.</para>
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
     /// <returns>The number of files deleted (or selected for deletion in dry-run mode).</returns>
-    static member Vacuum(
-        path: string,
-        ?retentionHours: int,
-        ?enforceRetention: bool,
-        ?dryRun: bool,
-        ?vacuumModeFull: bool,
-        ?cloudOptions: CloudOptions
-    ) : int64 =
-        let pRetention = defaultArg retentionHours -1
-        
-        if retentionHours.IsSome && retentionHours.Value < 0 then
-            invalidArg "retentionHours" "Retention hours cannot be negative."
-
-        let pEnforce = defaultArg enforceRetention true
-        let pDryRun = defaultArg dryRun false
-        let pFull = defaultArg vacuumModeFull false
-
-        // Vacuum doesn't need full retry mechanisms, just auth keys
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-
-        PolarsWrapper.Vacuum(
-            path,
-            pRetention,
-            pEnforce,
-            pDryRun,
-            pFull,
-            cKeys,
-            cVals
-        )
+    static member Vacuum(path: string, ?retentionHours: int, ?enforceRetention: bool, ?dryRun: bool, ?vacuumModeFull: bool,
+        ?cloudOptions: CloudOptions) : int64 =
+        Delta.VacuumCore(false, CancellationToken.None, path, ?retentionHours = retentionHours, ?enforceRetention = enforceRetention,
+            ?dryRun = dryRun, ?vacuumModeFull = vacuumModeFull, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
-    /// Restores the Delta table to a previous state defined by a specific version or timestamp.
+    /// Recursively delete files and directories in the table that are no longer needed by the table for maintaining the transaction history.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table (e.g., "s3://bucket/table").</param>
+    /// <param name="retentionHours">
+    /// The retention threshold in hours. Files removed before this threshold will be deleted. 
+    /// Set to -1 to use the default retention period configured in the table (usually 168 hours / 7 days).
+    /// </param>
+    /// <param name="enforceRetention">
+    /// If true, prevents the vacuum command from deleting files that have not yet reached the retention threshold. 
+    /// Setting this to false allows forcing deletion of recent files (use with caution).
+    /// </param>
+    /// <param name="dryRun">
+    /// If true, simply returns the number of files that would be deleted, without actually deleting them.
+    /// </param>
+    /// <param name="vacuumModeFull">
+    /// Specifies the vacuum mode:
+    /// <para>true (Full, the default, as in Spark): lists the whole table and removes every file past the retention that the table no longer references, orphan files of failed writes included.</para>
+    /// <para>false (Lite, Spark's <c>VACUUM LITE</c>): removes only the files the log removed, read from the commits made before the retention since the last vacuum; no listing. Refused when the log no longer holds those commits (after log cleanup): run a full vacuum once.</para>
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
+    /// <returns>The number of files deleted (or selected for deletion in dry-run mode).</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member VacuumAsync(path: string, ?retentionHours: int, ?enforceRetention: bool, ?dryRun: bool, ?vacuumModeFull: bool,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.VacuumCore(true, defaultArg cancellationToken CancellationToken.None, path, ?retentionHours = retentionHours,
+            ?enforceRetention = enforceRetention, ?dryRun = dryRun, ?vacuumModeFull = vacuumModeFull, ?cloudOptions = cloudOptions)
+
+    static member internal VacuumCore(async: bool, cancellationToken: CancellationToken, path: string, ?retentionHours: int, ?enforceRetention: bool,
+        ?dryRun: bool, ?vacuumModeFull: bool, ?cloudOptions: CloudOptions) : Task<int64> =
+        task {
+            let pRetention = defaultArg retentionHours -1
+        
+            if retentionHours.IsSome && retentionHours.Value < 0 then
+                invalidArg "retentionHours" "Retention hours cannot be negative."
+
+            let pEnforce = defaultArg enforceRetention true
+            let pDryRun = defaultArg dryRun false
+            let pFull = defaultArg vacuumModeFull true
+
+            // Vacuum doesn't need full retry mechanisms, just auth keys
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.VacuumAsync(
+                            path,
+                            pRetention,
+                            pEnforce,
+                            pDryRun,
+                            pFull,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
+
+    /// <summary>
+    /// Restores the Delta table to a previous state: a version, or the version current at a time.
     /// <para>Note: This operation creates a new commit (version) that reflects the state of the table at the target point.</para>
     /// </summary>
     /// <param name="path">The root URI of the Delta table.</param>
-    /// <param name="version">The specific version number to restore to. Set to null if restoring by timestamp.</param>
-    /// <param name="timestamp">The timestamp to restore to. Set to null if restoring by version.</param>
+    /// <param name="version">The version to restore to (not with asOf).</param>
+    /// <param name="asOf">Restore to the latest version committed at or before this time (not with version).</param>
     /// <param name="ignoreMissingFiles">
-    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum). 
+    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum).
     /// If false, it will fail if any required files are missing.
     /// </param>
     /// <param name="protocolDowngradeAllowed">Whether to allow downgrading the Delta Protocol version during restore (rarely needed).</param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    /// <returns>The new version number of the table after the restore operation.</returns>
-    static member Restore(
-        path: string,
-        ?version: uint64,
-        ?timestamp: System.DateTime,
-        ?ignoreMissingFiles: bool,
-        ?protocolDowngradeAllowed: bool,
-        ?cloudOptions: CloudOptions
-    ) : uint64 =
-        // 1. Validation: Version and Timestamp are mutually exclusive
-        if version.IsSome && timestamp.IsSome then
-            invalidArg "version/timestamp" "Cannot specify both 'version' and 'timestamp' for Restore."
-        
-        if version.IsNone && timestamp.IsNone then
-            invalidArg "version/timestamp" "Must specify either 'version' or 'timestamp' for Restore."
+    /// <returns>The new version number of the table after the restore operation (the current one when the table is already as the target).</returns>
+    static member Restore(path: string, ?version: int64, ?asOf: DateTimeOffset, ?ignoreMissingFiles: bool, ?protocolDowngradeAllowed: bool,
+        ?cloudOptions: CloudOptions) : int64 =
+        Delta.RestoreCore(false, CancellationToken.None, path, ?version = version, ?asOf = asOf, ?ignoreMissingFiles = ignoreMissingFiles,
+            ?protocolDowngradeAllowed = protocolDowngradeAllowed, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        // 2. Prepare Parameters
-        // Rust uses -1 to indicate "not set" for timestamp, and 0 for version
-        let targetVer = defaultArg version 0UL
-        
-        let targetTs = 
-            match timestamp with
-            | Some dt -> 
-                // Convert DateTime to Unix Milliseconds
-                let utcTime = dt.ToUniversalTime()
-                let ts = System.DateTimeOffset(utcTime).ToUnixTimeMilliseconds()
-                
-                // FFI Defense: Unix timestamp could theoretically be negative (pre-1970).
-                // Since we use -1 as a sentinel, we must disallow timestamps before 1970-01-01 00:00:00.000 UTC.
-                if ts < 0L then
-                    invalidArg "timestamp" "Restore timestamp must be >= 1970-01-01T00:00:00.000Z"
-                ts
-            | None -> -1L
+    /// <summary>
+    /// Restores the Delta table to a previous state: a version, or the version current at a time.
+    /// <para>Note: This operation creates a new commit (version) that reflects the state of the table at the target point.</para>
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="version">The version to restore to (not with asOf).</param>
+    /// <param name="asOf">Restore to the latest version committed at or before this time (not with version).</param>
+    /// <param name="ignoreMissingFiles">
+    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum).
+    /// If false, it will fail if any required files are missing.
+    /// </param>
+    /// <param name="protocolDowngradeAllowed">Whether to allow downgrading the Delta Protocol version during restore (rarely needed).</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <returns>The new version number of the table after the restore operation (the current one when the table is already as the target).</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member RestoreAsync(path: string, ?version: int64, ?asOf: DateTimeOffset, ?ignoreMissingFiles: bool, ?protocolDowngradeAllowed: bool,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.RestoreCore(true, defaultArg cancellationToken CancellationToken.None, path, ?version = version, ?asOf = asOf,
+            ?ignoreMissingFiles = ignoreMissingFiles, ?protocolDowngradeAllowed = protocolDowngradeAllowed, ?cloudOptions = cloudOptions)
 
-        let pIgnore = defaultArg ignoreMissingFiles false
-        let pDowngrade = defaultArg protocolDowngradeAllowed false
+    static member internal RestoreCore(async: bool, cancellationToken: CancellationToken, path: string, ?version: int64, ?asOf: DateTimeOffset,
+        ?ignoreMissingFiles: bool, ?protocolDowngradeAllowed: bool, ?cloudOptions: CloudOptions) : Task<int64> =
+        task {
+            if version.IsSome = asOf.IsSome then
+                invalidArg "version/asOf" "Give a version or a time to restore to (one of them)."
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.RestoreAsync(
+                            path,
+                            Option.toNullable version,
+                            Option.toNullable asOf,
+                            defaultArg ignoreMissingFiles false,
+                            defaultArg protocolDowngradeAllowed false,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
-        // 3. Parse Cloud Options
-        // We only need keys/values for the Delta Lake object store
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-
-        // 4. Call Wrapper
-        PolarsWrapper.Restore(
-            path,
-            targetVer,
-            targetTs,
-            pIgnore,
-            pDowngrade,
-            cKeys,
-            cVals
-        )
     /// <summary>
     /// Returns provenance information, including the operation, user, timestamp, etc., for each write to a table.
     /// </summary>
@@ -513,58 +1290,72 @@ type Delta =
     /// <param name="limit">The number of latest commits to retrieve. Set to 0 (default) to retrieve all history.</param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
     /// <returns>A DataFrame containing the commit history.</returns>
-    static member History(
-        path: string,
-        ?limit: int,
-        ?cloudOptions: CloudOptions
-    ) : DataFrame =
-        let pLimit = defaultArg limit 0
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+    static member History(path: string, ?limit: int, ?cloudOptions: CloudOptions) : DataFrame =
+        Delta.HistoryCore(false, CancellationToken.None, path, ?limit = limit, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Returns provenance information, including the operation, user, timestamp, etc., for each write to a table.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="limit">The number of latest commits to retrieve. Set to 0 (default) to retrieve all history.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <returns>A DataFrame containing the commit history.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member HistoryAsync(path: string, ?limit: int, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.HistoryCore(true, defaultArg cancellationToken CancellationToken.None, path, ?limit = limit, ?cloudOptions = cloudOptions)
+
+    static member internal HistoryCore(async: bool, cancellationToken: CancellationToken, path: string, ?limit: int,
+        ?cloudOptions: CloudOptions) : Task<DataFrame> =
+        task {
+            let pLimit = defaultArg limit 0
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
         
-        // Fetch JSON string from Rust core
-        let json = PolarsWrapper.History(path, pLimit, cKeys, cVals)
-        let buffer = System.Text.Encoding.UTF8.GetBytes json
+            // Fetch JSON string from Rust core
+            let! __r1 = PolarsWrapper.HistoryAsync(path, pLimit, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            let json = __r1
+            let buffer = System.Text.Encoding.UTF8.GetBytes json
         
-        let mutable df = DataFrame.ReadJson(buffer, jsonFormat = JsonFormat.Json, inferSchemaLen = 2000UL)
+            let mutable df = DataFrame.ReadJson(buffer, jsonFormat = JsonFormat.Json, inferSchemaLen = 2000UL)
 
-        // =========================================================
-        // Post-Processing
-        // =========================================================
-        let cols = df.ColumnNames |> Seq.toList
+            // =========================================================
+            // Post-Processing
+            // =========================================================
+            let cols = df.ColumnNames |> Seq.toList
 
-        // i64 -> Datetime
-        if Seq.contains "timestamp" cols then
-            let expr = Expr.Col("timestamp").Cast((DataType.Datetime(TimeUnit.Milliseconds, "UCT"))).Alias "timestamp"
-            df <- df.WithColumns [ expr :> IColumnExpr ]
+            // i64 -> Datetime
+            if Seq.contains "timestamp" cols then
+                let expr = Expr.Col("timestamp").Cast((DataType.Datetime(TimeUnit.Milliseconds, "UCT"))).Alias "timestamp"
+                df <- df.WithColumns [ expr :> IColumnExpr ]
 
-        // operationParameters (Struct -> Columns)
-        if Seq.contains "operationParameters" cols then
-            df <- df.UnnestColumn "operationParameters"
+            // operationParameters (Struct -> Columns)
+            if Seq.contains "operationParameters" cols then
+                df <- df.UnnestColumn "operationParameters"
 
-        if Seq.contains "operationMetrics" cols then
-            df <- df.UnnestColumn "operationMetrics"
+            if Seq.contains "operationMetrics" cols then
+                df <- df.UnnestColumn "operationMetrics"
 
-        // Sort by version/timestamp
-        if Seq.contains "version" cols then
-            df <- df.Sort("version", descending = true)
-        else
-            df <- df.Sort("timestamp", descending = true)
+            // Sort by version/timestamp
+            if Seq.contains "version" cols then
+                df <- df.Sort("version", descending = true)
+            else
+                df <- df.Sort("timestamp", descending = true)
 
-        // Reorder columns to put priority info first
-        let priorityCols = [| "version"; "timestamp"; "operation"; "mode"; "predicate"; "userName" |]
-        let currentCols = df.ColumnNames |> Seq.toArray
+            // Reorder columns to put priority info first
+            let priorityCols = [| "version"; "timestamp"; "operation"; "mode"; "predicate"; "userName" |]
+            let currentCols = df.ColumnNames |> Seq.toArray
         
-        let selection = 
-            priorityCols 
-            |> Array.filter (fun c -> Array.contains c currentCols)
+            let selection = 
+                priorityCols 
+                |> Array.filter (fun c -> Array.contains c currentCols)
         
-        let rest = 
-            currentCols 
-            |> Array.filter (fun c -> not (Array.contains c priorityCols))
+            let rest = 
+                currentCols 
+                |> Array.filter (fun c -> not (Array.contains c priorityCols))
             
-        let finalCols = Array.append selection rest
+            let finalCols = Array.append selection rest
         
-        df.Select(finalCols |> Array.map Expr.Col |> Array.map (fun x -> x :> IColumnExpr))
+            return df.Select(finalCols |> Array.map Expr.Col |> Array.map (fun x -> x :> IColumnExpr))
+        }
 
     /// <summary>
     /// Optimizes the layout of the Delta table by compacting small files (bin-packing) and optionally applying Z-Order clustering.
@@ -591,59 +1382,83 @@ type Delta =
     /// <param name="full">On a table with liquid clustering, also recluster the data clustered by earlier clustering columns (Spark's OPTIMIZE FULL); without it only new data is clustered.</param>
     /// <returns>The number of new data files created during the optimization process.</returns>
     /// <remarks>On a table with liquid clustering (Delta.ClusterBy), optimize clusters the data by the clustering columns (a Hilbert curve over them) instead of compacting it; zOrderColumns cannot be given then.</remarks>
-    static member Optimize(
-        path: string,
-        ?targetSizeMb: int64,
-        ?partitionFilters: seq<string * string>,
-        ?zOrderColumns: seq<string>,
-        ?cloudOptions: CloudOptions,
-        ?full: bool
-    ) : int64 =
-        // 1. Validation
-        if System.String.IsNullOrWhiteSpace path then
-            invalidArg "path" "Path cannot be empty."
+    static member Optimize(path: string, ?targetSizeMb: int64, ?partitionFilters: seq<string * string>, ?zOrderColumns: seq<string>,
+        ?cloudOptions: CloudOptions, ?full: bool) : int64 =
+        Delta.OptimizeCore(false, CancellationToken.None, path, ?targetSizeMb = targetSizeMb, ?partitionFilters = partitionFilters,
+            ?zOrderColumns = zOrderColumns, ?cloudOptions = cloudOptions, ?full = full).GetAwaiter().GetResult()
 
-        let pTargetSize = defaultArg targetSizeMb 128L
-        if pTargetSize <= 0L then
-            invalidArg "targetSizeMb" "Target size must be greater than 0 MB."
+    /// <summary>
+    /// Optimizes the layout of the Delta table by compacting small files (bin-packing) and optionally applying Z-Order clustering.
+    /// <para>
+    /// This operation significantly improves read performance by reducing the number of files and co-locating related data.
+    /// </para>
+    /// <para>
+    /// Note: If Deletion Vectors (DV) are enabled on the table, any soft-deleted rows tracked by the vectors 
+    /// will be physically removed (materialized) from the newly compacted Parquet files, effectively clearing 
+    /// the deletion vectors for the optimized partitions.
+    /// </para>
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="targetSizeMb">The target file size in Megabytes for the compacted files (default: 128 MB).</param>
+    /// <param name="partitionFilters">
+    /// Optional sequence of partition key-value pairs to restrict optimization to specific partitions.
+    /// <para>Example: <c>[ ("date", "2024-01-01") ]</c></para>
+    /// </param>
+    /// <param name="zOrderColumns">
+    /// Optional sequence of column names to apply Z-Order clustering. 
+    /// <para>Z-Ordering co-locates data based on these columns, significantly speeding up queries that filter on them.</para>
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials and configuration.</param>
+    /// <param name="full">On a table with liquid clustering, also recluster the data clustered by earlier clustering columns (Spark's OPTIMIZE FULL); without it only new data is clustered.</param>
+    /// <returns>The number of new data files created during the optimization process.</returns>
+    /// <remarks>On a table with liquid clustering (Delta.ClusterBy), optimize clusters the data by the clustering columns (a Hilbert curve over them) instead of compacting it; zOrderColumns cannot be given then.</remarks>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member OptimizeAsync(path: string, ?targetSizeMb: int64, ?partitionFilters: seq<string * string>, ?zOrderColumns: seq<string>,
+        ?cloudOptions: CloudOptions, ?full: bool, ?cancellationToken: CancellationToken) =
+        Delta.OptimizeCore(true, defaultArg cancellationToken CancellationToken.None, path, ?targetSizeMb = targetSizeMb,
+            ?partitionFilters = partitionFilters, ?zOrderColumns = zOrderColumns, ?cloudOptions = cloudOptions, ?full = full)
 
-        // 2. Prepare Parameters
-        let filterJson = 
-            match partitionFilters with
-            | Some filters -> 
-                let d = dict filters // Convert F# seq to IDictionary
-                if d.Count > 0 then JsonDictionaryWriter.SerializeDictionary(d) else null
-            | None -> null
+    static member internal OptimizeCore(async: bool, cancellationToken: CancellationToken, path: string, ?targetSizeMb: int64,
+        ?partitionFilters: seq<string * string>, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions, ?full: bool) : Task<int64> =
+        task {
+            // 1. Validation
+            if System.String.IsNullOrWhiteSpace path then
+                invalidArg "path" "Path cannot be empty."
 
-        let zOrderColsArr = 
-            match zOrderColumns with
-            | Some cols -> 
-                let arr = cols |> Seq.toArray
-                if arr.Length > 0 then arr else null
-            | None -> null
+            let pTargetSize = defaultArg targetSizeMb 128L
+            if pTargetSize <= 0L then
+                invalidArg "targetSizeMb" "Target size must be greater than 0 MB."
 
-        // 3. Parse Cloud Options
-        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
-            CloudOptions.ParseCloudOptions cloudOptions
+            // 2. Prepare Parameters: partition filters as columns and values side by side
+            let filters = partitionFilters |> Option.map Array.ofSeq
+            let zOrderColsArr = zOrderColumns |> Option.map Seq.toArray |> Option.toObj
 
-        // 4. Call Wrapper
-        let result = PolarsWrapper.Optimize(
-            path,
-            pTargetSize,
-            filterJson,
-            zOrderColsArr,
-            cProv,
-            cRet,
-            cToMs,
-            cInitMs,
-            cMaxMs,
-            cCache,
-            cKeys,
-            cVals,
-            defaultArg full false
-        )
+            // 3. Parse Cloud Options
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
+                CloudOptions.ParseCloudOptions cloudOptions
 
-        int64 result
+            // 4. Call Wrapper
+            let! __r1 = PolarsWrapper.OptimizeAsync(
+                    path,
+                    pTargetSize,
+                    filters |> Option.map (Array.map fst) |> Option.toObj,
+                    filters |> Option.map (Array.map snd) |> Option.toObj,
+                    zOrderColsArr,
+                    cProv,
+                    cRet,
+                    cToMs,
+                    cInitMs,
+                    cMaxMs,
+                    cCache,
+                    cKeys,
+                    cVals,
+                    defaultArg full false, async = async, cancellationToken = cancellationToken
+                )
+            let result = __r1
+
+            return int64 result
+        }
+
     /// <summary>
     /// Drops a table feature, as Spark's ALTER TABLE … DROP FEATURE: the feature's traces are removed first
     /// (its properties turned off, and for deletion vectors, type widening and column mapping the data files rewritten),
@@ -667,8 +1482,45 @@ type Delta =
     /// <param name="cloudOptions">Cloud storage credentials.</param>
     /// <param name="truncateHistory">Delete the history instead of protecting it (Spark's TRUNCATE HISTORY).</param>
     static member DropFeature(path: string, featureName: string, ?cloudOptions: CloudOptions, ?truncateHistory: bool) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.DropFeature(path, featureName, cKeys, cVals, defaultArg truncateHistory false)
+        Delta.DropFeatureCore(false, CancellationToken.None, path, featureName, ?cloudOptions = cloudOptions,
+            ?truncateHistory = truncateHistory).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Drops a table feature, as Spark's ALTER TABLE … DROP FEATURE: the feature's traces are removed first
+    /// (its properties turned off, and for deletion vectors, type widening and column mapping the data files rewritten),
+    /// each step its own commit, then the feature leaves the protocol. A reader feature (deletionVectors, typeWidening,
+    /// columnMapping, v2Checkpoint, vacuumProtocolCheck) is dropped under checkpoint protection: three empty commits
+    /// with checkpoints, then the drop, so readers without the feature can read the table at once (no waiting for the
+    /// history to expire); the table gets the checkpointProtection writer feature. Writer features (inCommitTimestamp,
+    /// rowTracking, domainMetadata, checkConstraints) are dropped in one commit. An interrupted drop is finished by
+    /// running it again. appendOnly, invariants, changeDataFeed, generatedColumns, identityColumns, timestampNtz and
+    /// clustering cannot be dropped.
+    /// With truncateHistory (Spark's DROP FEATURE … TRUNCATE HISTORY; reader features and checkpointProtection only)
+    /// the history is deleted instead of protected, which cannot be undone: time travel to the deleted versions ends.
+    /// The traces are removed and an empty commit is checkpointed; when traces had to be removed, the call fails asking
+    /// to wait. Once the history is older than delta.dropFeatureTruncateHistory.retentionDuration (24 hours), running
+    /// it again deletes the log before that checkpoint and drops the feature, with no checkpoint protection.
+    /// checkpointProtection itself can only be dropped this way, once the history before its protected version is that
+    /// old. A transaction that runs longer than that retention while the history is truncated can corrupt the table.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="featureName">The feature, any case (see DeltaTableFeatures).</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="truncateHistory">Delete the history instead of protecting it (Spark's TRUNCATE HISTORY).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member DropFeatureAsync(path: string, featureName: string, ?cloudOptions: CloudOptions, ?truncateHistory: bool,
+        ?cancellationToken: CancellationToken) =
+        Delta.DropFeatureCore(true, defaultArg cancellationToken CancellationToken.None, path, featureName, ?cloudOptions = cloudOptions,
+            ?truncateHistory = truncateHistory)
+
+    static member internal DropFeatureCore(async: bool, cancellationToken: CancellationToken, path: string, featureName: string,
+        ?cloudOptions: CloudOptions, ?truncateHistory: bool) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.DropFeatureAsync(path, featureName, cKeys, cVals, defaultArg truncateHistory false, async = async,
+                cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>
     /// Purges deleted rows and dropped columns from the table's current files, as Spark's REORG TABLE … APPLY
@@ -683,9 +1535,75 @@ type Delta =
     /// column is null), as Spark's REORG TABLE … WHERE; other columns are refused. Omitted: the whole table.</param>
     /// <returns>The number of files rewritten; 0 when no file needed it (nothing is committed then).</returns>
     static member Purge(path: string, ?cloudOptions: CloudOptions, ?partitionFilters: seq<string * string>) =
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-        let filters = partitionFilters |> Option.map Array.ofSeq
-        int64 (PolarsWrapper.DeltaPurge(path, cKeys, cVals, filters |> Option.map (Array.map fst) |> Option.toObj, filters |> Option.map (Array.map snd) |> Option.toObj))
+        Delta.PurgeCore(false, CancellationToken.None, path, ?cloudOptions = cloudOptions,
+            ?partitionFilters = partitionFilters).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Purges deleted rows and dropped columns from the table's current files, as Spark's REORG TABLE … APPLY
+    /// (PURGE): the files with deletion vectors and the files that still hold the data of dropped columns (DropColumns
+    /// under column mapping only hides them) are rewritten with their live rows and the table's columns, packed per
+    /// partition, in one commit that changes no data. The old files stay for time travel until Vacuum removes them,
+    /// so purge and then vacuum to remove the data from storage.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="partitionFilters">Only the partitions whose partition columns have these values (a null value: the
+    /// column is null), as Spark's REORG TABLE … WHERE; other columns are refused. Omitted: the whole table.</param>
+    /// <returns>The number of files rewritten; 0 when no file needed it (nothing is committed then).</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member PurgeAsync(path: string, ?cloudOptions: CloudOptions, ?partitionFilters: seq<string * string>,
+        ?cancellationToken: CancellationToken) =
+        Delta.PurgeCore(true, defaultArg cancellationToken CancellationToken.None, path, ?cloudOptions = cloudOptions,
+            ?partitionFilters = partitionFilters)
+
+    static member internal PurgeCore(async: bool, cancellationToken: CancellationToken, path: string, ?cloudOptions: CloudOptions,
+        ?partitionFilters: seq<string * string>) : Task<int64> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let filters = partitionFilters |> Option.map Array.ofSeq
+            let! __r1 = PolarsWrapper.DeltaPurgeAsync(path, cKeys, cVals, filters |> Option.map (Array.map fst) |> Option.toObj,
+                filters |> Option.map (Array.map snd) |> Option.toObj, async = async, cancellationToken = cancellationToken)
+            return int64 (__r1)
+        }
+
+    /// <summary>
+    /// Upgrades the table to IcebergCompat version 2, the writer side of UniForm (Iceberg), as Spark's REORG TABLE …
+    /// APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2)): one commit turns the version on (with column mapping by
+    /// name and deletion vectors off), the files written before are rewritten as the version writes them (their live
+    /// rows, the partition columns in the files, field ids on every field, the version's tag), and
+    /// delta.universalFormat.enabledFormats is set to iceberg. A new table gets a version from its properties instead
+    /// (delta.enableIcebergCompatV2 or delta.enableIcebergCompatV3 in CreateTable). The Iceberg metadata itself is
+    /// written by a catalog that keeps it (Spark converts a commit to a table in a catalog).
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="icebergCompatVersion">The version: 2 (as in Delta, version 3 is set when the table is created). Default 2.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <returns>The number of files rewritten.</returns>
+    static member UpgradeUniform(path: string, ?icebergCompatVersion: int, ?cloudOptions: CloudOptions) =
+        Delta.UpgradeUniformCore(false, CancellationToken.None, path, defaultArg icebergCompatVersion 2, ?cloudOptions = cloudOptions)
+            .GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Upgrades the table to IcebergCompat version 2, the writer side of UniForm (Iceberg), as Spark's REORG TABLE …
+    /// APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2)); see UpgradeUniform.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="icebergCompatVersion">The version: 2 (as in Delta, version 3 is set when the table is created). Default 2.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    /// <returns>The number of files rewritten.</returns>
+    static member UpgradeUniformAsync(path: string, ?icebergCompatVersion: int, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.UpgradeUniformCore(true, defaultArg cancellationToken CancellationToken.None, path, defaultArg icebergCompatVersion 2,
+            ?cloudOptions = cloudOptions)
+
+    static member internal UpgradeUniformCore(async: bool, cancellationToken: CancellationToken, path: string, icebergCompatVersion: int,
+        ?cloudOptions: CloudOptions) : Task<int64> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! rewritten = PolarsWrapper.DeltaUpgradeUniformAsync(path, icebergCompatVersion, cKeys, cVals, async = async,
+                                                                    cancellationToken = cancellationToken)
+            return int64 rewritten
+        }
 
     /// <summary>
     /// Enables a specific feature on the Delta Table.
@@ -701,24 +1619,47 @@ type Delta =
     /// If false, and the current protocol is too low, the operation will fail.
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    static member AddFeature(
-        path: string,
-        featureName: string,
-        ?allowProtocolIncrease: bool,
-        ?cloudOptions: CloudOptions
-    ) =
-        let pAllow = defaultArg allowProtocolIncrease true
-        
-        // Configuration updates only need cloud auth credentials
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+    static member AddFeature(path: string, featureName: string, ?allowProtocolIncrease: bool, ?cloudOptions: CloudOptions) =
+        Delta.AddFeatureCore(false, CancellationToken.None, path, featureName, ?allowProtocolIncrease = allowProtocolIncrease,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        PolarsWrapper.AddFeature(
-            path,
-            featureName,
-            pAllow,
-            cKeys,
-            cVals
-        )
+    /// <summary>
+    /// Enables a specific feature on the Delta Table.
+    /// <para>
+    /// WARNING: Enabling features may upgrade the Delta Protocol version (e.g., to Reader v3 / Writer v7).
+    /// Older readers may not be able to read the table after this operation.
+    /// </para>
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="featureName">The name of the feature to enable (use <see cref="DeltaTableFeatures"/> constants).</param>
+    /// <param name="allowProtocolIncrease">
+    /// If true, allows the operation to upgrade the table's Protocol Version if the feature requires it.
+    /// If false, and the current protocol is too low, the operation will fail.
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member AddFeatureAsync(path: string, featureName: string, ?allowProtocolIncrease: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.AddFeatureCore(true, defaultArg cancellationToken CancellationToken.None, path, featureName,
+            ?allowProtocolIncrease = allowProtocolIncrease, ?cloudOptions = cloudOptions)
+
+    static member internal AddFeatureCore(async: bool, cancellationToken: CancellationToken, path: string, featureName: string,
+        ?allowProtocolIncrease: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let pAllow = defaultArg allowProtocolIncrease true
+        
+            // Configuration updates only need cloud auth credentials
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.AddFeatureAsync(
+                            path,
+                            featureName,
+                            pAllow,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Sets or updates properties on the Delta Table.
@@ -729,32 +1670,50 @@ type Delta =
     /// If true, the operation fails if you try to update a property that doesn't strictly exist (rarely used, default false).
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    static member SetTableProperties(
-        path: string,
-        properties: seq<string * string>,
-        ?raiseIfNotExists: bool,
-        ?cloudOptions: CloudOptions
-    ) =
-        let propsArr = properties |> Seq.toArray
-        if propsArr.Length = 0 then
-            invalidArg "properties" "Properties sequence cannot be empty."
+    static member SetTableProperties(path: string, properties: seq<string * string>, ?raiseIfNotExists: bool, ?cloudOptions: CloudOptions) =
+        Delta.SetTablePropertiesCore(false, CancellationToken.None, path, properties, ?raiseIfNotExists = raiseIfNotExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        // Elegantly unzip the array of tuples into two separate arrays of keys and values
-        let propKeys, propValues = Array.unzip propsArr
+    /// <summary>
+    /// Sets or updates properties on the Delta Table.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="properties">A sequence of key-value pairs to set.</param>
+    /// <param name="raiseIfNotExists">
+    /// If true, the operation fails if you try to update a property that doesn't strictly exist (rarely used, default false).
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member SetTablePropertiesAsync(path: string, properties: seq<string * string>, ?raiseIfNotExists: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        Delta.SetTablePropertiesCore(true, defaultArg cancellationToken CancellationToken.None, path, properties,
+            ?raiseIfNotExists = raiseIfNotExists, ?cloudOptions = cloudOptions)
 
-        let pRaise = defaultArg raiseIfNotExists false
+    static member internal SetTablePropertiesCore(async: bool, cancellationToken: CancellationToken, path: string, properties: seq<string * string>,
+        ?raiseIfNotExists: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let propsArr = properties |> Seq.toArray
+            if propsArr.Length = 0 then
+                invalidArg "properties" "Properties sequence cannot be empty."
+
+            // Elegantly unzip the array of tuples into two separate arrays of keys and values
+            let propKeys, propValues = Array.unzip propsArr
+
+            let pRaise = defaultArg raiseIfNotExists false
         
-        // Configuration updates only need cloud auth credentials
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            // Configuration updates only need cloud auth credentials
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
 
-        PolarsWrapper.SetTableProperties(
-            path,
-            propKeys,
-            propValues,
-            pRaise,
-            cKeys,
-            cVals
-        )
+            let! __r1 = PolarsWrapper.SetTablePropertiesAsync(
+                            path,
+                            propKeys,
+                            propValues,
+                            pRaise,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Reads the Change Data Feed (CDC) stream for a Delta table between the specified versions.
@@ -766,82 +1725,120 @@ type Delta =
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream.</returns>
-    static member ReadChangeDataFeed(
-        path: string,
-        startVersion: int64,
-        endVersion: int64,
-        ?cloudOptions: CloudOptions,
-        ?allowSchemaChanges: bool
-    ) : LazyFrame =
-        if startVersion > endVersion then
-            invalidArg "startVersion" "startVersion cannot be greater than endVersion."
+    static member ReadChangeDataFeed(path: string, startVersion: int64, endVersion: int64, ?cloudOptions: CloudOptions,
+        ?allowSchemaChanges: bool) : LazyFrame =
+        Delta.ReadChangeDataFeedCore(false, CancellationToken.None, path, startVersion, endVersion, ?cloudOptions = cloudOptions,
+            ?allowSchemaChanges = allowSchemaChanges).GetAwaiter().GetResult()
 
-        let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
-            CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Reads the Change Data Feed (CDC) stream for a Delta table between the specified versions.
+    /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
+    /// </summary>
+    /// <param name="path">The URI or local path of the Delta table.</param>
+    /// <param name="startVersion">The starting version (inclusive).</param>
+    /// <param name="endVersion">The ending version (inclusive).</param>
+    /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
+    /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
+    /// <returns>A LazyFrame containing the change data stream.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ReadChangeDataFeedAsync(path: string, startVersion: int64, endVersion: int64, ?cloudOptions: CloudOptions,
+        ?allowSchemaChanges: bool, ?cancellationToken: CancellationToken) =
+        Delta.ReadChangeDataFeedCore(true, defaultArg cancellationToken CancellationToken.None, path, startVersion, endVersion,
+            ?cloudOptions = cloudOptions, ?allowSchemaChanges = allowSchemaChanges)
 
-        let handle =
-            PolarsWrapper.DeltaReadCdc(
-                path,
-                startVersion,
-                endVersion,
-                provider,
-                retries,
-                timeout,
-                initBackoff,
-                maxBackoff,
-                cacheTtl,
-                keys,
-                values,
-                defaultArg allowSchemaChanges false
-            )
+    static member internal ReadChangeDataFeedCore(async: bool, cancellationToken: CancellationToken, path: string, startVersion: int64,
+        endVersion: int64, ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : Task<LazyFrame> =
+        task {
+            if startVersion > endVersion then
+                invalidArg "startVersion" "startVersion cannot be greater than endVersion."
 
-        new LazyFrame(handle)
+            let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.DeltaReadCdcAsync(
+                            path,
+                            startVersion,
+                            endVersion,
+                            provider,
+                            retries,
+                            timeout,
+                            initBackoff,
+                            maxBackoff,
+                            cacheTtl,
+                            keys,
+                            values,
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
+                        )
+            let handle =
+                __r1
+
+            return new LazyFrame(handle)
+        }
 
     /// <summary>
     /// Reads the Change Data Feed (CDC) stream for a Delta table between the specified datetimes.
     /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
     /// </summary>
     /// <param name="path">The URI or local path of the Delta table.</param>
-    /// <param name="startTimestamp">The starting datetime (inclusive).</param>
-    /// <param name="endTimestamp">Optional. The ending datetime (inclusive). Defaults to DateTime.UtcNow if null.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
-    static member ReadChangeDataFeed(
-        path: string,
-        startTimestamp: System.DateTime,
-        ?endTimestamp: System.DateTime,
-        ?cloudOptions: CloudOptions,
-        ?allowSchemaChanges: bool
-    ) : LazyFrame =
-        let actualEnd = defaultArg endTimestamp System.DateTime.UtcNow
+    static member ReadChangeDataFeed(path: string, startTimestamp: System.DateTimeOffset, ?endTimestamp: System.DateTimeOffset,
+        ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : LazyFrame =
+        Delta.ReadChangeDataFeedCore(false, CancellationToken.None, path, startTimestamp, ?endTimestamp = endTimestamp, ?cloudOptions = cloudOptions,
+            ?allowSchemaChanges = allowSchemaChanges).GetAwaiter().GetResult()
 
-        if startTimestamp > actualEnd then
-            invalidArg "startTimestamp" "startTimestamp cannot be greater than endTimestamp."
+    /// <summary>
+    /// Reads the Change Data Feed (CDC) stream for a Delta table between the specified datetimes.
+    /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
+    /// </summary>
+    /// <param name="path">The URI or local path of the Delta table.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
+    /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
+    /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
+    /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ReadChangeDataFeedAsync(path: string, startTimestamp: System.DateTimeOffset, ?endTimestamp: System.DateTimeOffset,
+        ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool, ?cancellationToken: CancellationToken) =
+        Delta.ReadChangeDataFeedCore(true, defaultArg cancellationToken CancellationToken.None, path, startTimestamp, ?endTimestamp = endTimestamp,
+            ?cloudOptions = cloudOptions, ?allowSchemaChanges = allowSchemaChanges)
 
-        let startMs = System.DateTimeOffset(startTimestamp.ToUniversalTime()).ToUnixTimeMilliseconds()
-        let endMs = System.DateTimeOffset(actualEnd.ToUniversalTime()).ToUnixTimeMilliseconds()
+    static member internal ReadChangeDataFeedCore(async: bool, cancellationToken: CancellationToken, path: string,
+        startTimestamp: System.DateTimeOffset, ?endTimestamp: System.DateTimeOffset, ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : Task<LazyFrame> =
+        task {
+            let actualEnd = defaultArg endTimestamp System.DateTimeOffset.UtcNow
 
-        let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
-            CloudOptions.ParseCloudOptions cloudOptions
+            if startTimestamp > actualEnd then
+                invalidArg "startTimestamp" "startTimestamp cannot be greater than endTimestamp."
 
-        let handle =
-            PolarsWrapper.DeltaReadCdcByTime(
-                path,
-                startMs,
-                endMs,
-                provider,
-                retries,
-                timeout,
-                initBackoff,
-                maxBackoff,
-                cacheTtl,
-                keys,
-                values,
-                defaultArg allowSchemaChanges false
-            )
+            let startMs = startTimestamp.ToUnixTimeMilliseconds()
+            let endMs = actualEnd.ToUnixTimeMilliseconds()
 
-        new LazyFrame(handle)
+            let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.DeltaReadCdcByTimeAsync(
+                            path,
+                            startMs,
+                            endMs,
+                            provider,
+                            retries,
+                            timeout,
+                            initBackoff,
+                            maxBackoff,
+                            cacheTtl,
+                            keys,
+                            values,
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
+                        )
+            let handle =
+                __r1
+
+            return new LazyFrame(handle)
+        }
 
 /// <summary>
 /// Databricks Unity Catalog Client
@@ -886,85 +1883,83 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="rowIdColumn">Adds each row's row id (Int64) under this name: stable across updates, merges and optimize (Spark's <c>_metadata.row_id</c>). The table must have row tracking on (<c>delta.enableRowTracking</c>).</param>
     /// <param name="rowCommitVersionColumn">Adds the version that last changed each row (Int64) under this name (Spark's <c>_metadata.row_commit_version</c>). The table must have row tracking on.</param>
     /// <param name="variantAsJson">Reads variant columns (at any depth) as JSON text, as Spark's <c>to_json</c> renders them, instead of as stored (a struct of the <c>value</c> and <c>metadata</c> binaries). Timestamps in variants are rendered in UTC.</param>
-    member this.ScanCatalogTable(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        ?version: uint64,
-        ?datetime: string,
-        ?nRows: uint64,
-        ?parallelStrategy: ParallelStrategy,
-        ?lowMemory: bool,
-        ?useStatistics: bool,
-        ?glob: bool,
-        ?rechunk: bool,
-        ?cache: bool,
-        ?rowIndexName: string,
-        ?rowIndexOffset: uint32,
-        ?includePathColumn: string,
-        ?schema: PolarsSchema,
-        ?hivePartitioning: bool,
-        ?hivePartitionSchema: PolarsSchema,
-        ?tryParseHiveDates: bool,
-        ?cloudOptions: CloudOptions,
-        ?rowIdColumn: string,
-        ?rowCommitVersionColumn: string,
-        ?variantAsJson: bool) =
+    member this.ScanCatalogTable(catalogName: string, schemaName: string, tableName: string, ?version: int64, ?asOf: DateTimeOffset, ?nRows: uint64,
+        ?parallelStrategy: ParallelStrategy, ?lowMemory: bool, ?useStatistics: bool, ?rechunk: bool, ?cache: bool, ?rowIndexName: string,
+        ?rowIndexOffset: uint32, ?includePathColumn: string, ?schema: PolarsSchema, ?cloudOptions: CloudOptions, ?rowIdColumn: string,
+        ?rowCommitVersionColumn: string, ?variantAsJson: bool) =
+        this.ScanCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, ?version = version, ?asOf = asOf, ?nRows = nRows,
+            ?parallelStrategy = parallelStrategy, ?lowMemory = lowMemory, ?useStatistics = useStatistics, ?rechunk = rechunk, ?cache = cache,
+            ?rowIndexName = rowIndexName, ?rowIndexOffset = rowIndexOffset, ?includePathColumn = includePathColumn, ?schema = schema,
+            ?cloudOptions = cloudOptions, ?rowIdColumn = rowIdColumn, ?rowCommitVersionColumn = rowCommitVersionColumn,
+            ?variantAsJson = variantAsJson).GetAwaiter().GetResult()
 
-        if version.IsSome && datetime.IsSome then
-            invalidArg "version" "Cannot specify both 'version' and 'datetime' for Delta Time Travel."
+    /// <summary>
+    /// Scans a table managed by Unity Catalog into a <see cref="LazyFrame"/>.
+    /// This method performs a two-step resolution: 
+    /// 1. It fetches the physical storage location and dynamic credentials from Unity Catalog.
+    /// 2. It initializes a Polars scan on the underlying Delta files using the resolved credentials.
+    /// Credentials that expire are fetched again before they do, also when the frame is collected long after; once
+    /// this catalog is disposed, the frame works until the credentials it holds expire.
+    /// </summary>
+    /// <param name="rowIdColumn">Adds each row's row id (Int64) under this name: stable across updates, merges and optimize (Spark's <c>_metadata.row_id</c>). The table must have row tracking on (<c>delta.enableRowTracking</c>).</param>
+    /// <param name="rowCommitVersionColumn">Adds the version that last changed each row (Int64) under this name (Spark's <c>_metadata.row_commit_version</c>). The table must have row tracking on.</param>
+    /// <param name="variantAsJson">Reads variant columns (at any depth) as JSON text, as Spark's <c>to_json</c> renders them, instead of as stored (a struct of the <c>value</c> and <c>metadata</c> binaries). Timestamps in variants are rendered in UTC.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.ScanCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, ?version: int64, ?asOf: DateTimeOffset,
+        ?nRows: uint64, ?parallelStrategy: ParallelStrategy, ?lowMemory: bool, ?useStatistics: bool, ?rechunk: bool, ?cache: bool,
+        ?rowIndexName: string, ?rowIndexOffset: uint32, ?includePathColumn: string, ?schema: PolarsSchema, ?cloudOptions: CloudOptions,
+        ?rowIdColumn: string, ?rowCommitVersionColumn: string, ?variantAsJson: bool, ?cancellationToken: CancellationToken) =
+        this.ScanCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, ?version = version,
+            ?asOf = asOf, ?nRows = nRows, ?parallelStrategy = parallelStrategy, ?lowMemory = lowMemory, ?useStatistics = useStatistics,
+            ?rechunk = rechunk, ?cache = cache, ?rowIndexName = rowIndexName, ?rowIndexOffset = rowIndexOffset,
+            ?includePathColumn = includePathColumn, ?schema = schema, ?cloudOptions = cloudOptions, ?rowIdColumn = rowIdColumn,
+            ?rowCommitVersionColumn = rowCommitVersionColumn, ?variantAsJson = variantAsJson)
 
-        let parallelStrat = defaultArg parallelStrategy ParallelStrategy.Auto
-        let lowMem = defaultArg lowMemory false
-        let useStats = defaultArg useStatistics true
-        let useGlob = defaultArg glob true
-        let doRechunk = defaultArg rechunk false
-        let doCache = defaultArg cache true
-        let rowIdxOffset = defaultArg rowIndexOffset 0u
-        let useHivePart = defaultArg hivePartitioning true
-        let parseHiveDates = defaultArg tryParseHiveDates true
+    member internal this.ScanCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?version: int64, ?asOf: DateTimeOffset, ?nRows: uint64, ?parallelStrategy: ParallelStrategy, ?lowMemory: bool, ?useStatistics: bool, ?rechunk: bool, ?cache: bool, ?rowIndexName: string, ?rowIndexOffset: uint32, ?includePathColumn: string, ?schema: PolarsSchema, ?cloudOptions: CloudOptions, ?rowIdColumn: string, ?rowCommitVersionColumn: string, ?variantAsJson: bool) : Task<LazyFrame> =
+        task {
 
-        let schemaHandle = match schema with Some s -> s.Handle | None -> null
-        let hiveSchemaHandle = match hivePartitionSchema with Some s -> s.Handle | None -> null
+            if version.IsSome && asOf.IsSome then
+                invalidArg "version/asOf" "Give a version or a time to read the table at, not both."
 
-        let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values = 
-            CloudOptions.ParseCloudOptions cloudOptions
+            let schemaHandle = match schema with Some s -> s.Handle | None -> null
 
-        let h = PolarsWrapper.ScanCatalogTable(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            Option.toNullable version,
-            Option.toObj datetime,
-            Option.toNullable nRows,
-            parallelStrat.ToNative(),
-            lowMem,
-            useStats,
-            useGlob,
-            doRechunk, 
-            doCache,   
-            Option.toObj rowIndexName,
-            rowIdxOffset,
-            Option.toObj includePathColumn,
-            schemaHandle,     
-            useHivePart,
-            hiveSchemaHandle, 
-            parseHiveDates,
-            provider, 
-            retries,
-            retryTimeoutMs,
-            retryInitBackoffMs,
-            retryMaxBackoffMs,
-            cacheTtl,
-            keys,
-            values,
-            Option.toObj rowIdColumn,
-            Option.toObj rowCommitVersionColumn,
-            defaultArg variantAsJson false
-        )
+            let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values =
+                CloudOptions.ParseCloudOptions cloudOptions
 
-        new LazyFrame(h)
+            let! __r1 = PolarsWrapper.ScanCatalogTableAsync(
+                    this.Handle,
+                    catalogName,
+                    schemaName,
+                    tableName,
+                    Option.toNullable version,
+                    Option.toNullable asOf,
+                    Option.toNullable nRows,
+                    (defaultArg parallelStrategy ParallelStrategy.Auto).ToNative(),
+                    defaultArg lowMemory false,
+                    defaultArg useStatistics true,
+                    defaultArg rechunk false,
+                    defaultArg cache true,
+                    Option.toObj rowIndexName,
+                    defaultArg rowIndexOffset 0u,
+                    Option.toObj includePathColumn,
+                    schemaHandle,
+                    provider,
+                    retries,
+                    retryTimeoutMs,
+                    retryInitBackoffMs,
+                    retryMaxBackoffMs,
+                    cacheTtl,
+                    keys,
+                    values,
+                    Option.toObj rowIdColumn,
+                    Option.toObj rowCommitVersionColumn,
+                    defaultArg variantAsJson false, rowFilter = Unchecked.defaultof<_>, scannedFiles = null, async = async, cancellationToken = cancellationToken
+                )
+            let h = __r1
+
+            return new LazyFrame(h)
+        }
 
 
     /// <summary>
@@ -972,94 +1967,100 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// exist is created as a managed, catalog-managed table with the rows as its version 0, as Spark's
     /// CREATE TABLE AS SELECT (see CreateCatalogTable), whatever the mode.
     /// </summary>
-    member this.SinkCatalogTable(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        lf: LazyFrame,
-        ?partitionBy: Selector,
-        ?mode: DeltaSaveMode,
-        ?canEvolve: bool,
-        ?includeKeys: bool,
-        ?keysPreGrouped: bool,
-        ?maxRowsPerFile: int,
-        ?approxBytesPerFile: int64,
-        ?compression: ParquetCompression,
-        ?compressionLevel: int,
-        ?statistics: bool,
-        ?rowGroupSize: uint32,
-        ?dataPageSize: uint32,
-        ?compatLevel: int,
-        ?maintainOrder: bool,
-        ?syncOnClose: SyncOnClose,
-        ?mkdir: bool,
-        ?cloudOptions: CloudOptions,
-        ?clusterBy: seq<string>) =
+    member this.SinkCatalogTable(catalogName: string, schemaName: string, tableName: string, lf: LazyFrame, ?partitionBy: Selector,
+        ?mode: DeltaSaveMode, ?canEvolve: bool, ?includeKeys: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64,
+        ?compression: ParquetCompression, ?compressionLevel: int, ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int,
+        ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?mkdir: bool, ?cloudOptions: CloudOptions, ?clusterBy: seq<string>) =
+        this.SinkCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, lf, ?partitionBy = partitionBy, ?mode = mode,
+            ?canEvolve = canEvolve, ?includeKeys = includeKeys, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
+            ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel, ?statistics = statistics,
+            ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?compatLevel = compatLevel, ?maintainOrder = maintainOrder,
+            ?syncOnClose = syncOnClose, ?mkdir = mkdir, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy).GetAwaiter().GetResult()
 
-        let saveMode = defaultArg mode DeltaSaveMode.Append
-        let evolve = defaultArg canEvolve false
-        let incKeys = defaultArg includeKeys true
-        let preGrouped = defaultArg keysPreGrouped false
-        let maxRows = defaultArg maxRowsPerFile 0
-        let approxBytes = defaultArg approxBytesPerFile 0L
-        let comp = defaultArg compression ParquetCompression.Snappy
-        let compLevel = defaultArg compressionLevel -1
-        let stats = defaultArg statistics true
-        let rowGrpSize = defaultArg rowGroupSize 0u
-        let dataPgSize = defaultArg dataPageSize 0u
-        let compat = defaultArg compatLevel -1
-        let order = defaultArg maintainOrder true
-        let syncClose = defaultArg syncOnClose SyncOnClose.NoSync
-        let makeDir = defaultArg mkdir false
+    /// <summary>
+    /// Sink the LazyFrame to a Unity Catalog managed Delta Lake table with partition discovery. A table that does not
+    /// exist is created as a managed, catalog-managed table with the rows as its version 0, as Spark's
+    /// CREATE TABLE AS SELECT (see CreateCatalogTable), whatever the mode.
+    /// </summary>
+    member this.SinkCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, lf: LazyFrame, ?partitionBy: Selector,
+        ?mode: DeltaSaveMode, ?canEvolve: bool, ?includeKeys: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64,
+        ?compression: ParquetCompression, ?compressionLevel: int, ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int,
+        ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?mkdir: bool, ?cloudOptions: CloudOptions, ?clusterBy: seq<string>,
+        ?cancellationToken: CancellationToken) =
+        this.SinkCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, lf,
+            ?partitionBy = partitionBy, ?mode = mode, ?canEvolve = canEvolve, ?includeKeys = includeKeys, ?keysPreGrouped = keysPreGrouped,
+            ?maxRowsPerFile = maxRowsPerFile, ?approxBytesPerFile = approxBytesPerFile, ?compression = compression,
+            ?compressionLevel = compressionLevel, ?statistics = statistics, ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize,
+            ?compatLevel = compatLevel, ?maintainOrder = maintainOrder, ?syncOnClose = syncOnClose, ?mkdir = mkdir, ?cloudOptions = cloudOptions,
+            ?clusterBy = clusterBy)
 
-        let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values = 
-            CloudOptions.ParseCloudOptions cloudOptions
+    member internal this.SinkCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, lf: LazyFrame, ?partitionBy: Selector, ?mode: DeltaSaveMode, ?canEvolve: bool, ?includeKeys: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64, ?compression: ParquetCompression, ?compressionLevel: int, ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?mkdir: bool, ?cloudOptions: CloudOptions, ?clusterBy: seq<string>) : Task<unit> =
+        task {
 
-        use partitionByH = 
-            match partitionBy with 
-            | Some p -> p.CloneHandle() 
-            | None -> null
+            let saveMode = defaultArg mode DeltaSaveMode.Append
+            let evolve = defaultArg canEvolve false
+            let incKeys = defaultArg includeKeys true
+            let preGrouped = defaultArg keysPreGrouped false
+            let maxRows = defaultArg maxRowsPerFile 0
+            let approxBytes = defaultArg approxBytesPerFile 0L
+            let comp = defaultArg compression ParquetCompression.Snappy
+            let compLevel = defaultArg compressionLevel -1
+            let stats = defaultArg statistics true
+            let rowGrpSize = defaultArg rowGroupSize 0u
+            let dataPgSize = defaultArg dataPageSize 0u
+            let compat = defaultArg compatLevel -1
+            let order = defaultArg maintainOrder true
+            let syncClose = defaultArg syncOnClose SyncOnClose.NoSync
+            let makeDir = defaultArg mkdir false
 
-        let actualMaxRows = if maxRows > 0 then unativeint maxRows else 0un
-        let actualApproxBytes = if approxBytes > 0L then uint64 approxBytes else 0UL
+            let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values = 
+                CloudOptions.ParseCloudOptions cloudOptions
 
-        PolarsWrapper.SinkCatalogTable(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            lf.Handle,
-            // --- Delta Options ---
-            saveMode.ToNative(), 
-            evolve,
-            // --- Partition Params ---
-            partitionByH,
-            incKeys,
-            preGrouped,
-            actualMaxRows,
-            actualApproxBytes,
-            // --- Parquet Options ---
-            comp.ToNative(),
-            compLevel,
-            stats,
-            (if rowGrpSize > 0u then unativeint rowGrpSize else 0un),
-            (if dataPgSize > 0u then unativeint dataPgSize else 0un),
-            compat, 
-            // --- Unified Options ---
-            order,
-            syncClose.ToNative(),
-            makeDir,
-            // --- Cloud Params ---
-            provider,
-            retries,
-            retryTimeoutMs,
-            retryInitBackoffMs,
-            retryMaxBackoffMs,
-            cacheTtl,
-            keys,
-            values,
-            (match clusterBy with Some c -> Seq.toArray c | None -> null)
-        )
+            use partitionByH = 
+                match partitionBy with 
+                | Some p -> p.CloneHandle() 
+                | None -> null
+
+            let actualMaxRows = if maxRows > 0 then unativeint maxRows else 0un
+            let actualApproxBytes = if approxBytes > 0L then uint64 approxBytes else 0UL
+
+            let! __r1 = PolarsWrapper.SinkCatalogTableAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            lf.Handle,
+                            // --- Delta Options ---
+                            saveMode.ToNative(), 
+                            evolve,
+                            // --- Partition Params ---
+                            partitionByH,
+                            preGrouped,
+                            actualMaxRows,
+                            actualApproxBytes,
+                            // --- Parquet Options ---
+                            comp.ToNative(),
+                            compLevel,
+                            (if rowGrpSize > 0u then unativeint rowGrpSize else 0un),
+                            (if dataPgSize > 0u then unativeint dataPgSize else 0un),
+                            // --- Unified Options ---
+                            order,
+                            syncClose.ToNative(),
+                            // --- Cloud Params ---
+                            provider,
+                            retries,
+                            retryTimeoutMs,
+                            retryInitBackoffMs,
+                            retryMaxBackoffMs,
+                            cacheTtl,
+                            keys,
+                            values,
+                            (match clusterBy with Some c -> Seq.toArray c | None -> null), async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
+
     /// <summary>
     /// Changes the liquid clustering columns of a catalog table (no columns: none); see Delta.ClusterBy.
     /// </summary>
@@ -1069,8 +2070,32 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="columns">The clustering columns, dotted for nested fields; at most four. Empty for none.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
     member this.ClusterCatalogTable(catalogName: string, schemaName: string, tableName: string, columns: seq<string>, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogClusterBy(this.Handle, catalogName, schemaName, tableName, Seq.toArray columns, keys, values)
+        this.ClusterCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, columns,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Changes the liquid clustering columns of a catalog table (no columns: none); see Delta.ClusterBy.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="columns">The clustering columns, dotted for nested fields; at most four. Empty for none.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.ClusterCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, columns: seq<string>,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.ClusterCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, columns,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.ClusterCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, columns: seq<string>, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogClusterByAsync(this.Handle, catalogName, schemaName, tableName, Seq.toArray columns, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
     /// <summary>Renames a column of a catalog table; see Delta.RenameColumn.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
@@ -1078,9 +2103,33 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="column">The column, dotted for a nested field.</param>
     /// <param name="newName">The new name.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.RenameCatalogColumn(catalogName: string, schemaName: string, tableName: string, column: string, newName: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogRenameColumn(this.Handle, catalogName, schemaName, tableName, column, newName, keys, values)
+    member this.RenameCatalogColumn(catalogName: string, schemaName: string, tableName: string, column: string, newName: string,
+        ?cloudOptions: CloudOptions) =
+        this.RenameCatalogColumnCore(false, CancellationToken.None, catalogName, schemaName, tableName, column, newName,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Renames a column of a catalog table; see Delta.RenameColumn.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">The column, dotted for a nested field.</param>
+    /// <param name="newName">The new name.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.RenameCatalogColumnAsync(catalogName: string, schemaName: string, tableName: string, column: string, newName: string,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.RenameCatalogColumnCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column, newName,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.RenameCatalogColumnCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, newName: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogRenameColumnAsync(this.Handle, catalogName, schemaName, tableName, column, newName, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
     /// <summary>Drops columns of a catalog table; see Delta.DropColumns.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
@@ -1088,9 +2137,33 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="columns">The columns, dotted for nested fields.</param>
     /// <param name="ifExists">Skip columns the table does not have.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.DropCatalogColumns(catalogName: string, schemaName: string, tableName: string, columns: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogDropColumns(this.Handle, catalogName, schemaName, tableName, Seq.toArray columns, defaultArg ifExists false, keys, values)
+    member this.DropCatalogColumns(catalogName: string, schemaName: string, tableName: string, columns: seq<string>, ?ifExists: bool,
+        ?cloudOptions: CloudOptions) =
+        this.DropCatalogColumnsCore(false, CancellationToken.None, catalogName, schemaName, tableName, columns, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Drops columns of a catalog table; see Delta.DropColumns.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="columns">The columns, dotted for nested fields.</param>
+    /// <param name="ifExists">Skip columns the table does not have.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DropCatalogColumnsAsync(catalogName: string, schemaName: string, tableName: string, columns: seq<string>, ?ifExists: bool,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.DropCatalogColumnsCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, columns,
+            ?ifExists = ifExists, ?cloudOptions = cloudOptions)
+
+    member internal this.DropCatalogColumnsCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, columns: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogDropColumnsAsync(this.Handle, catalogName, schemaName, tableName, Seq.toArray columns,
+                defaultArg ifExists false, keys, values, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
     /// <summary>Widens the type of a column of a catalog table; see Delta.ChangeColumnType.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
@@ -1098,10 +2171,34 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="column">The column, dotted for a nested field.</param>
     /// <param name="dataType">The new type.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.ChangeCatalogColumnType(catalogName: string, schemaName: string, tableName: string, column: string, dataType: DataType, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        use handle = dataType.CreateHandle()
-        PolarsWrapper.CatalogChangeColumnType(this.Handle, catalogName, schemaName, tableName, column, handle, keys, values)
+    member this.ChangeCatalogColumnType(catalogName: string, schemaName: string, tableName: string, column: string, dataType: DataType,
+        ?cloudOptions: CloudOptions) =
+        this.ChangeCatalogColumnTypeCore(false, CancellationToken.None, catalogName, schemaName, tableName, column, dataType,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Widens the type of a column of a catalog table; see Delta.ChangeColumnType.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">The column, dotted for a nested field.</param>
+    /// <param name="dataType">The new type.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.ChangeCatalogColumnTypeAsync(catalogName: string, schemaName: string, tableName: string, column: string, dataType: DataType,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.ChangeCatalogColumnTypeCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column,
+            dataType, ?cloudOptions = cloudOptions)
+
+    member internal this.ChangeCatalogColumnTypeCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, dataType: DataType, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            use handle = dataType.CreateHandle()
+            let! __r1 = PolarsWrapper.CatalogChangeColumnTypeAsync(this.Handle, catalogName, schemaName, tableName, column, handle, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
     /// <summary>Lets a column of a catalog table hold nulls; see Delta.DropColumnNotNull.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
@@ -1109,8 +2206,30 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="column">The column, dotted for a nested field.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
     member this.DropCatalogColumnNotNull(catalogName: string, schemaName: string, tableName: string, column: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogDropColumnNotNull(this.Handle, catalogName, schemaName, tableName, column, keys, values)
+        this.DropCatalogColumnNotNullCore(false, CancellationToken.None, catalogName, schemaName, tableName, column,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Lets a column of a catalog table hold nulls; see Delta.DropColumnNotNull.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">The column, dotted for a nested field.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DropCatalogColumnNotNullAsync(catalogName: string, schemaName: string, tableName: string, column: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.DropCatalogColumnNotNullCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.DropCatalogColumnNotNullCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogDropColumnNotNullAsync(this.Handle, catalogName, schemaName, tableName, column, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
     /// <summary>Sets the comment of a column of a catalog table; see Delta.SetColumnComment.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
@@ -1118,9 +2237,268 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="column">The column, dotted for a nested field.</param>
     /// <param name="comment">The comment.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.SetCatalogColumnComment(catalogName: string, schemaName: string, tableName: string, column: string, comment: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogSetColumnComment(this.Handle, catalogName, schemaName, tableName, column, comment, keys, values)
+    member this.SetCatalogColumnComment(catalogName: string, schemaName: string, tableName: string, column: string, comment: string,
+        ?cloudOptions: CloudOptions) =
+        this.SetCatalogColumnCommentCore(false, CancellationToken.None, catalogName, schemaName, tableName, column, comment,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Sets the comment of a column of a catalog table; see Delta.SetColumnComment.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">The column, dotted for a nested field.</param>
+    /// <param name="comment">The comment.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.SetCatalogColumnCommentAsync(catalogName: string, schemaName: string, tableName: string, column: string, comment: string,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.SetCatalogColumnCommentCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column,
+            comment, ?cloudOptions = cloudOptions)
+
+    member internal this.SetCatalogColumnCommentCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, comment: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogSetColumnCommentAsync(this.Handle, catalogName, schemaName, tableName, column, comment, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>Adds a CHECK constraint to a catalog table; see Delta.AddConstraint.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="name">The constraint's name.</param>
+    /// <param name="expression">A Boolean Spark SQL expression over the table's columns.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.AddCatalogConstraint(catalogName: string, schemaName: string, tableName: string, name: string, expression: string,
+        ?cloudOptions: CloudOptions) =
+        this.AddCatalogConstraintCore(false, CancellationToken.None, catalogName, schemaName, tableName, name, expression,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Adds a CHECK constraint to a catalog table; see Delta.AddConstraint.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="name">The constraint's name.</param>
+    /// <param name="expression">A Boolean Spark SQL expression over the table's columns.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.AddCatalogConstraintAsync(catalogName: string, schemaName: string, tableName: string, name: string, expression: string,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.AddCatalogConstraintCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, name, expression,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.AddCatalogConstraintCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, name: string, expression: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogAddConstraintAsync(this.Handle, catalogName, schemaName, tableName, name, expression, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>Drops a CHECK constraint of a catalog table; see Delta.DropConstraint.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="name">The constraint's name.</param>
+    /// <param name="ifExists">Skip a constraint the table does not have instead of failing.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.DropCatalogConstraint(catalogName: string, schemaName: string, tableName: string, name: string, ?ifExists: bool,
+        ?cloudOptions: CloudOptions) =
+        this.DropCatalogConstraintCore(false, CancellationToken.None, catalogName, schemaName, tableName, name, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Drops a CHECK constraint of a catalog table; see Delta.DropConstraint.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="name">The constraint's name.</param>
+    /// <param name="ifExists">Skip a constraint the table does not have instead of failing.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DropCatalogConstraintAsync(catalogName: string, schemaName: string, tableName: string, name: string, ?ifExists: bool,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.DropCatalogConstraintCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, name,
+            ?ifExists = ifExists, ?cloudOptions = cloudOptions)
+
+    member internal this.DropCatalogConstraintCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogDropConstraintAsync(this.Handle, catalogName, schemaName, tableName, name, defaultArg ifExists false,
+                keys, values, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>Sets the default of a column of a catalog table; see Delta.SetColumnDefault.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">A top-level column.</param>
+    /// <param name="expression">A constant Spark SQL expression.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.SetCatalogColumnDefault(catalogName: string, schemaName: string, tableName: string, column: string, expression: string,
+        ?cloudOptions: CloudOptions) =
+        this.SetCatalogColumnDefaultCore(false, CancellationToken.None, catalogName, schemaName, tableName, column, expression,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Sets the default of a column of a catalog table; see Delta.SetColumnDefault.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">A top-level column.</param>
+    /// <param name="expression">A constant Spark SQL expression.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.SetCatalogColumnDefaultAsync(catalogName: string, schemaName: string, tableName: string, column: string, expression: string,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.SetCatalogColumnDefaultCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column,
+            expression, ?cloudOptions = cloudOptions)
+
+    member internal this.SetCatalogColumnDefaultCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, expression: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogSetColumnDefaultAsync(this.Handle, catalogName, schemaName, tableName, column, expression, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>Drops the default of a column of a catalog table; see Delta.DropColumnDefault.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">A top-level column.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.DropCatalogColumnDefault(catalogName: string, schemaName: string, tableName: string, column: string, ?cloudOptions: CloudOptions) =
+        this.DropCatalogColumnDefaultCore(false, CancellationToken.None, catalogName, schemaName, tableName, column,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Drops the default of a column of a catalog table; see Delta.DropColumnDefault.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">A top-level column.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DropCatalogColumnDefaultAsync(catalogName: string, schemaName: string, tableName: string, column: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.DropCatalogColumnDefaultCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.DropCatalogColumnDefaultCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogDropColumnDefaultAsync(this.Handle, catalogName, schemaName, tableName, column, keys, values,
+                async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>Adds columns to a catalog table; see Delta.AddColumns.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="columns">The columns to add.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.AddCatalogColumns(catalogName: string, schemaName: string, tableName: string, columns: seq<DeltaNewColumn>,
+        ?cloudOptions: CloudOptions) =
+        this.AddCatalogColumnsCore(false, CancellationToken.None, catalogName, schemaName, tableName, columns,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Adds columns to a catalog table; see Delta.AddColumns.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="columns">The columns to add.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.AddCatalogColumnsAsync(catalogName: string, schemaName: string, tableName: string, columns: seq<DeltaNewColumn>,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.AddCatalogColumnsCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, columns,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.AddCatalogColumnsCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, columns: seq<DeltaNewColumn>, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let added = Seq.toArray columns
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let handles = added |> Array.map (fun c -> c.DataType.CreateHandle())
+            try
+                let! __r1 = PolarsWrapper.CatalogAddColumnsAsync(
+                                this.Handle, catalogName, schemaName, tableName, (added |> Array.map (fun c -> c.Column)), handles,
+                                (added |> Array.map (fun c -> c.Comment)), (added |> Array.map (fun c -> c.After)),
+                                (added |> Array.map (fun c -> c.First)), keys, values, async = async, cancellationToken = cancellationToken)
+                return __r1
+            finally
+                for h in handles do h.Dispose()
+        }
+
+    /// <summary>Removes table properties of a catalog table; see Delta.UnsetTableProperties.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="keys">The properties.</param>
+    /// <param name="ifExists">Skip properties the table does not have instead of failing.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.UnsetCatalogTableProperties(catalogName: string, schemaName: string, tableName: string, keys: seq<string>, ?ifExists: bool,
+        ?cloudOptions: CloudOptions) =
+        this.UnsetCatalogTablePropertiesCore(false, CancellationToken.None, catalogName, schemaName, tableName, keys, ?ifExists = ifExists,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Removes table properties of a catalog table; see Delta.UnsetTableProperties.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="keys">The properties.</param>
+    /// <param name="ifExists">Skip properties the table does not have instead of failing.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.UnsetCatalogTablePropertiesAsync(catalogName: string, schemaName: string, tableName: string, keys: seq<string>, ?ifExists: bool,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.UnsetCatalogTablePropertiesCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, keys,
+            ?ifExists = ifExists, ?cloudOptions = cloudOptions)
+
+    member internal this.UnsetCatalogTablePropertiesCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, keys: seq<string>, ?ifExists: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogUnsetTablePropertiesAsync(this.Handle, catalogName, schemaName, tableName, Seq.toArray keys,
+                defaultArg ifExists false, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
+    /// <summary>What Spark's DESCRIBE DETAIL tells about a catalog table; see Delta.Detail.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.CatalogTableDetail(catalogName: string, schemaName: string, tableName: string, ?cloudOptions: CloudOptions) : DeltaTableDetail =
+        this.CatalogTableDetailCore(false, CancellationToken.None, catalogName, schemaName, tableName,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>What Spark's DESCRIBE DETAIL tells about a catalog table; see Delta.Detail.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.CatalogTableDetailAsync(catalogName: string, schemaName: string, tableName: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.CatalogTableDetailCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.CatalogTableDetailCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?cloudOptions: CloudOptions) : Task<DeltaTableDetail> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogTableDetailAsync(this.Handle, catalogName, schemaName, tableName, keys, values, async = async,
+                cancellationToken = cancellationToken)
+            return DeltaTableDetail.Of(__r1)
+        }
+
     /// <summary>Moves a column of a catalog table; see Delta.MoveColumn.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
@@ -1128,9 +2506,33 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="column">The column, dotted for a nested field.</param>
     /// <param name="after">The column of the same struct to place it after (its name only); omitted to place it first.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.MoveCatalogColumn(catalogName: string, schemaName: string, tableName: string, column: string, ?after: string, ?cloudOptions: CloudOptions) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogMoveColumn(this.Handle, catalogName, schemaName, tableName, column, Option.toObj after, keys, values)
+    member this.MoveCatalogColumn(catalogName: string, schemaName: string, tableName: string, column: string, ?after: string,
+        ?cloudOptions: CloudOptions) =
+        this.MoveCatalogColumnCore(false, CancellationToken.None, catalogName, schemaName, tableName, column, ?after = after,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Moves a column of a catalog table; see Delta.MoveColumn.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="column">The column, dotted for a nested field.</param>
+    /// <param name="after">The column of the same struct to place it after (its name only); omitted to place it first.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.MoveCatalogColumnAsync(catalogName: string, schemaName: string, tableName: string, column: string, ?after: string,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.MoveCatalogColumnCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, column,
+            ?after = after, ?cloudOptions = cloudOptions)
+
+    member internal this.MoveCatalogColumnCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, column: string, ?after: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogMoveColumnAsync(this.Handle, catalogName, schemaName, tableName, column, Option.toObj after, keys,
+                values, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
+
     /// <summary>
     /// Initializes a MERGE (Upsert) operation against a Unity Catalog table using a <see cref="LazyFrame"/> as the data source.
     /// This method provides an ACID-compliant way to perform atomic updates, inserts, or deletes by joining the source data with the target table.
@@ -1205,44 +2607,182 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="clusterBy">Liquid clustering columns of a managed table (see Delta.CreateTable).</param>
     /// <param name="properties">Table properties of a managed table. A property the catalog requires cannot be set to another value.</param>
     /// <param name="identityColumns">Identity columns of a managed table.</param>
+    /// <param name="generatedColumns">Generated columns of a managed table (see Delta.CreateTable).</param>
+    /// <param name="columnDefaults">Column defaults of a managed table (see Delta.CreateTable).</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.CreateCatalogTable(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        polarsSchema: PolarsSchema,
-        ?tableType: CatalogTableType,
-        ?storageLocation: string,
-        ?partitionBy: seq<string>,
-        ?clusterBy: seq<string>,
-        ?properties: seq<string * string>,
-        ?identityColumns: seq<DeltaIdentityColumn>,
+    member this.CreateCatalogTable(catalogName: string, schemaName: string, tableName: string, polarsSchema: PolarsSchema,
+        ?tableType: CatalogTableType, ?storageLocation: string, ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>,
+        ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>,
         ?cloudOptions: CloudOptions) =
+        this.CreateCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, polarsSchema, ?tableType = tableType,
+            ?storageLocation = storageLocation, ?partitionBy = partitionBy, ?clusterBy = clusterBy, ?properties = properties,
+            ?identityColumns = identityColumns, ?generatedColumns = generatedColumns, ?columnDefaults = columnDefaults,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        let actualTableType = defaultArg tableType CatalogTableType.Managed
-        let props = defaultArg properties Seq.empty |> Seq.toArray
-        let identity = defaultArg identityColumns Seq.empty |> Seq.toArray
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Creates a table in Unity Catalog. A managed table is created as Delta Spark creates one through the catalog's
+    /// Delta API: the catalog stages it, version 0 is written at the location the catalog gives, then the catalog
+    /// registers it. Such a table is catalog-managed (catalogManaged): it is read and written through the catalog
+    /// (ScanCatalogTable, SinkCatalogTable, …), never by its path. It gets the protocol and properties the catalog
+    /// requires and, unless properties sets them otherwise, those it suggests (Unity Catalog suggests column mapping,
+    /// row tracking and random file prefixes), as Spark. An external table is only registered at storageLocation:
+    /// create its Delta table there first (Delta.CreateTable).
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog where the table will be created.</param>
+    /// <param name="schemaName">The name of the schema (database) within the catalog.</param>
+    /// <param name="tableName">The name of the table to be created.</param>
+    /// <param name="polarsSchema">The columns of the table.</param>
+    /// <param name="tableType">Managed (the default): the catalog chooses the location and manages the table. External: the data stays at storageLocation.</param>
+    /// <param name="storageLocation">The location of an external table (e.g., s3://my-bucket/path/).</param>
+    /// <param name="partitionBy">Partition columns of a managed table.</param>
+    /// <param name="clusterBy">Liquid clustering columns of a managed table (see Delta.CreateTable).</param>
+    /// <param name="properties">Table properties of a managed table. A property the catalog requires cannot be set to another value.</param>
+    /// <param name="identityColumns">Identity columns of a managed table.</param>
+    /// <param name="generatedColumns">Generated columns of a managed table (see Delta.CreateTable).</param>
+    /// <param name="columnDefaults">Column defaults of a managed table (see Delta.CreateTable).</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.CreateCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, polarsSchema: PolarsSchema,
+        ?tableType: CatalogTableType, ?storageLocation: string, ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>,
+        ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.CreateCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, polarsSchema,
+            ?tableType = tableType, ?storageLocation = storageLocation, ?partitionBy = partitionBy, ?clusterBy = clusterBy, ?properties = properties,
+            ?identityColumns = identityColumns, ?generatedColumns = generatedColumns, ?columnDefaults = columnDefaults, ?cloudOptions = cloudOptions)
 
-        PolarsWrapper.CreateCatalogTable(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            polarsSchema.Handle,
-            actualTableType.ToNative(),
-            Option.toObj storageLocation,
-            (match partitionBy with Some p -> Seq.toArray p | None -> null),
-            (match clusterBy with Some c -> Seq.toArray c | None -> null),
-            (props |> Array.map fst),
-            (props |> Array.map snd),
-            (identity |> Array.map (fun c -> c.Column)),
-            (identity |> Array.map (fun c -> c.Start)),
-            (identity |> Array.map (fun c -> c.Step)),
-            (identity |> Array.map (fun c -> c.GeneratedAlways)),
-            cKeys,
-            cVals
-        )
+    member internal this.CreateCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, polarsSchema: PolarsSchema, ?tableType: CatalogTableType, ?storageLocation: string, ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+
+            let actualTableType = defaultArg tableType CatalogTableType.Managed
+            let props = defaultArg properties Seq.empty |> Seq.toArray
+            let identity = defaultArg identityColumns Seq.empty |> Seq.toArray
+            let generated = defaultArg generatedColumns Seq.empty |> Seq.toArray
+            let defaults = defaultArg columnDefaults Seq.empty |> Seq.toArray
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.CreateCatalogTableAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            polarsSchema.Handle,
+                            actualTableType.ToNative(),
+                            Option.toObj storageLocation,
+                            (match partitionBy with Some p -> Seq.toArray p | None -> null),
+                            (match clusterBy with Some c -> Seq.toArray c | None -> null),
+                            (props |> Array.map fst),
+                            (props |> Array.map snd),
+                            (identity |> Array.map (fun c -> c.Column)),
+                            (identity |> Array.map (fun c -> c.Start)),
+                            (identity |> Array.map (fun c -> c.Step)),
+                            (identity |> Array.map (fun c -> c.GeneratedAlways)),
+                            cKeys,
+                            cVals,
+                            (generated |> Array.map (fun c -> c.Column)),
+                            (generated |> Array.map (fun c -> c.Expression)),
+                            (defaults |> Array.map (fun c -> c.Column)),
+                            (defaults |> Array.map (fun c -> c.Expression)), async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
+
+    /// <summary>
+    /// Replaces a managed table's definition, as Delta Spark's REPLACE TABLE through Unity Catalog (with orCreate,
+    /// CREATE OR REPLACE TABLE): one commit, ratified by the catalog, with the new schema, partitioning, clustering,
+    /// properties and declarations (as CreateCatalogTable takes them), removing every row. As in Spark, the table keeps
+    /// its id, its history (time travel reads the old definition), its protocol and every delta.* property, the given
+    /// ones over them (other properties are dropped); under column mapping, a column whose name and type stay keeps
+    /// its column id. The catalog gets the new columns. Only a managed, catalog-managed table can be replaced, as in
+    /// Spark. Also refused: a CHECK constraint the table keeps that the new schema cannot hold (drop it first with
+    /// DropCatalogConstraint), and, on a table with the change data feed on, column mapping and rows, a new schema
+    /// that drops or renames a column.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog.</param>
+    /// <param name="schemaName">The name of the schema.</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="polarsSchema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns.</param>
+    /// <param name="clusterBy">Liquid clustering columns (see Delta.CreateTable).</param>
+    /// <param name="properties">Table properties. A property the catalog requires cannot be set to another value.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns (see Delta.CreateTable).</param>
+    /// <param name="columnDefaults">Column defaults (see Delta.CreateTable).</param>
+    /// <param name="orCreate">Create the table (managed) when the catalog has none; otherwise that is refused.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    member this.ReplaceCatalogTable(catalogName: string, schemaName: string, tableName: string, polarsSchema: PolarsSchema, ?partitionBy: seq<string>,
+        ?clusterBy: seq<string>, ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>,
+        ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>, ?orCreate: bool, ?cloudOptions: CloudOptions) =
+        this.ReplaceCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, polarsSchema, ?partitionBy = partitionBy,
+            ?clusterBy = clusterBy, ?properties = properties, ?identityColumns = identityColumns, ?generatedColumns = generatedColumns,
+            ?columnDefaults = columnDefaults, ?orCreate = orCreate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Replaces a managed table's definition, as Delta Spark's REPLACE TABLE through Unity Catalog (with orCreate,
+    /// CREATE OR REPLACE TABLE): one commit, ratified by the catalog, with the new schema, partitioning, clustering,
+    /// properties and declarations (as CreateCatalogTable takes them), removing every row. As in Spark, the table keeps
+    /// its id, its history (time travel reads the old definition), its protocol and every delta.* property, the given
+    /// ones over them (other properties are dropped); under column mapping, a column whose name and type stay keeps
+    /// its column id. The catalog gets the new columns. Only a managed, catalog-managed table can be replaced, as in
+    /// Spark. Also refused: a CHECK constraint the table keeps that the new schema cannot hold (drop it first with
+    /// DropCatalogConstraint), and, on a table with the change data feed on, column mapping and rows, a new schema
+    /// that drops or renames a column.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog.</param>
+    /// <param name="schemaName">The name of the schema.</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="polarsSchema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns.</param>
+    /// <param name="clusterBy">Liquid clustering columns (see Delta.CreateTable).</param>
+    /// <param name="properties">Table properties. A property the catalog requires cannot be set to another value.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns (see Delta.CreateTable).</param>
+    /// <param name="columnDefaults">Column defaults (see Delta.CreateTable).</param>
+    /// <param name="orCreate">Create the table (managed) when the catalog has none; otherwise that is refused.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.ReplaceCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, polarsSchema: PolarsSchema,
+        ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>,
+        ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>, ?orCreate: bool, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.ReplaceCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, polarsSchema,
+            ?partitionBy = partitionBy, ?clusterBy = clusterBy, ?properties = properties, ?identityColumns = identityColumns,
+            ?generatedColumns = generatedColumns, ?columnDefaults = columnDefaults, ?orCreate = orCreate, ?cloudOptions = cloudOptions)
+
+    member internal this.ReplaceCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, polarsSchema: PolarsSchema, ?partitionBy: seq<string>, ?clusterBy: seq<string>, ?properties: seq<string * string>, ?identityColumns: seq<DeltaIdentityColumn>, ?generatedColumns: seq<DeltaGeneratedColumn>, ?columnDefaults: seq<DeltaColumnDefault>, ?orCreate: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+
+            let props = defaultArg properties Seq.empty |> Seq.toArray
+            let identity = defaultArg identityColumns Seq.empty |> Seq.toArray
+            let generated = defaultArg generatedColumns Seq.empty |> Seq.toArray
+            let defaults = defaultArg columnDefaults Seq.empty |> Seq.toArray
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.ReplaceCatalogTableAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            polarsSchema.Handle,
+                            (match partitionBy with Some p -> Seq.toArray p | None -> null),
+                            (match clusterBy with Some c -> Seq.toArray c | None -> null),
+                            (props |> Array.map fst),
+                            (props |> Array.map snd),
+                            (identity |> Array.map (fun c -> c.Column)),
+                            (identity |> Array.map (fun c -> c.Start)),
+                            (identity |> Array.map (fun c -> c.Step)),
+                            (identity |> Array.map (fun c -> c.GeneratedAlways)),
+                            (generated |> Array.map (fun c -> c.Column)),
+                            (generated |> Array.map (fun c -> c.Expression)),
+                            (defaults |> Array.map (fun c -> c.Column)),
+                            (defaults |> Array.map (fun c -> c.Expression)),
+                            defaultArg orCreate false,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Deletes (drops) a table from the Unity Catalog. 
@@ -1252,17 +2792,34 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="catalogName">The name of the catalog containing the table.</param>
     /// <param name="schemaName">The name of the schema (database) containing the table.</param>
     /// <param name="tableName">The name of the table to be deleted.</param>
-    member this.DeleteCatalogTable(
-        catalogName: string,
-        schemaName: string,
-        tableName: string) =
+    member this.DeleteCatalogTable(catalogName: string, schemaName: string, tableName: string) =
+        this.DeleteCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName).GetAwaiter().GetResult()
 
-        PolarsWrapper.DeleteCatalogTable(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName
-        )
+    /// <summary>
+    /// Deletes (drops) a table from the Unity Catalog. 
+    /// For Managed tables, this typically removes both the metadata and the underlying physical data. 
+    /// For External tables, only the metadata registration is removed, leaving the physical data intact in your cloud storage.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog containing the table.</param>
+    /// <param name="schemaName">The name of the schema (database) containing the table.</param>
+    /// <param name="tableName">The name of the table to be deleted.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DeleteCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, ?cancellationToken: CancellationToken) =
+        this.DeleteCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName)
+
+    member internal this.DeleteCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string) : Task<unit> =
+        task {
+
+            let! __r1 = PolarsWrapper.DeleteCatalogTableAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
+
     /// <summary>
     /// Updates the columns of the rows of a Unity Catalog table that match a predicate, as SQL
     /// <c>UPDATE table SET col = expr WHERE predicate</c>; see Delta.Update. Catalog-managed tables are committed
@@ -1274,37 +2831,57 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="set">Column names paired with the expressions of their new values.</param>
     /// <param name="predicate">Filter expression to identify rows to update; omit to update every row.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
-    member this.UpdateCatalogRecords(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        set: seq<string * Expr>,
-        ?predicate: Expr,
+    member this.UpdateCatalogRecords(catalogName: string, schemaName: string, tableName: string, set: seq<string * Expr>, ?predicate: Expr,
         ?cloudOptions: CloudOptions) =
+        this.UpdateCatalogRecordsCore(false, CancellationToken.None, catalogName, schemaName, tableName, set, ?predicate = predicate,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        let pairs = set |> Seq.toArray
-        if pairs.Length = 0 then raise (ArgumentException("An update sets at least one column.", nameof set))
-        let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values =
-            CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Updates the columns of the rows of a Unity Catalog table that match a predicate, as SQL
+    /// <c>UPDATE table SET col = expr WHERE predicate</c>; see Delta.Update. Catalog-managed tables are committed
+    /// through the catalog.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog containing the table.</param>
+    /// <param name="schemaName">The name of the schema (database) containing the table.</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="set">Column names paired with the expressions of their new values.</param>
+    /// <param name="predicate">Filter expression to identify rows to update; omit to update every row.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.UpdateCatalogRecordsAsync(catalogName: string, schemaName: string, tableName: string, set: seq<string * Expr>, ?predicate: Expr,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.UpdateCatalogRecordsCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, set,
+            ?predicate = predicate, ?cloudOptions = cloudOptions)
 
-        // The native call consumes the handles it is given.
-        PolarsWrapper.UpdateCatalogRecords(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            (match predicate with Some p -> p.CloneHandle() | None -> null),
-            (pairs |> Array.map fst),
-            (pairs |> Array.map (fun (_, value) -> value.CloneHandle())),
-            provider,
-            retries,
-            retryTimeoutMs,
-            retryInitBackoffMs,
-            retryMaxBackoffMs,
-            cacheTtl,
-            keys,
-            values
-        )
+    member internal this.UpdateCatalogRecordsCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, set: seq<string * Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+
+            let pairs = set |> Seq.toArray
+            if pairs.Length = 0 then raise (ArgumentException("An update sets at least one column.", nameof set))
+            let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values =
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            // The native call consumes the handles it is given.
+            let! __r1 = PolarsWrapper.UpdateCatalogRecordsAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            (match predicate with Some p -> p.CloneHandle() | None -> null),
+                            (pairs |> Array.map fst),
+                            (pairs |> Array.map (fun (_, value) -> value.CloneHandle())),
+                            provider,
+                            retries,
+                            retryTimeoutMs,
+                            retryInitBackoffMs,
+                            retryMaxBackoffMs,
+                            cacheTtl,
+                            keys,
+                            values, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Deletes records from a Unity Catalog table that match the specified predicate.
@@ -1317,33 +2894,53 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="tableName">The name of the table from which records will be removed.</param>
     /// <param name="predicate">A boolean <see cref="Expr"/> defining the condition for rows to be deleted.</param>
     /// <param name="cloudOptions">Cloud-specific configurations including storage credentials and retry policies for concurrent conflicts.</param>
-    member this.DeleteCatalogRecords(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        predicate: Expr,
-        ?cloudOptions: CloudOptions) =
+    member this.DeleteCatalogRecords(catalogName: string, schemaName: string, tableName: string, predicate: Expr, ?cloudOptions: CloudOptions) =
+        this.DeleteCatalogRecordsCore(false, CancellationToken.None, catalogName, schemaName, tableName, predicate,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values = 
-            CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Deletes records from a Unity Catalog table that match the specified predicate.
+    /// This operation is ACID-compliant and leverages the underlying Delta Lake protocol. 
+    /// If Deletion Vectors (DVs) are enabled on the table, it performs a metadata-only delete; 
+    /// otherwise, it performs a physical rewrite of the affected data files.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog containing the table.</param>
+    /// <param name="schemaName">The name of the schema (database) containing the table.</param>
+    /// <param name="tableName">The name of the table from which records will be removed.</param>
+    /// <param name="predicate">A boolean <see cref="Expr"/> defining the condition for rows to be deleted.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations including storage credentials and retry policies for concurrent conflicts.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DeleteCatalogRecordsAsync(catalogName: string, schemaName: string, tableName: string, predicate: Expr, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.DeleteCatalogRecordsCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, predicate,
+            ?cloudOptions = cloudOptions)
 
-        use clonedPredicate = predicate.CloneHandle()
+    member internal this.DeleteCatalogRecordsCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, predicate: Expr, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
 
-        PolarsWrapper.DeleteCatalogRecords(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            clonedPredicate,
-            provider, 
-            retries,
-            retryTimeoutMs,
-            retryInitBackoffMs,
-            retryMaxBackoffMs,
-            cacheTtl,
-            keys,
-            values
-        )
+            let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values = 
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            use clonedPredicate = predicate.CloneHandle()
+
+            let! __r1 = PolarsWrapper.DeleteCatalogRecordsAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            clonedPredicate,
+                            provider, 
+                            retries,
+                            retryTimeoutMs,
+                            retryInitBackoffMs,
+                            retryMaxBackoffMs,
+                            cacheTtl,
+                            keys,
+                            values, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Optimizes the storage layout of a Unity Catalog Delta table by compacting small files and optionally applying Z-Order clustering.
@@ -1369,56 +2966,80 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="cloudOptions">Cloud-specific configurations, including storage credentials and retry logic.</param>
     /// <param name="full">On a table with liquid clustering, also recluster the data clustered by earlier clustering columns (see Delta.Optimize).</param>
     /// <returns>The total number of files that were successfully compacted/optimized during the operation.</returns>
-    member this.OptimizeCatalogTable(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        ?targetSizeMb: int64,
-        ?partitionFilters: Map<string, string>,
-        ?zOrderColumns: seq<string>,
-        ?cloudOptions: CloudOptions,
-        ?full: bool) =
+    member this.OptimizeCatalogTable(catalogName: string, schemaName: string, tableName: string, ?targetSizeMb: int64, ?partitionFilters: Map<string,
+        string>, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions, ?full: bool) =
+        this.OptimizeCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, ?targetSizeMb = targetSizeMb,
+            ?partitionFilters = partitionFilters, ?zOrderColumns = zOrderColumns, ?cloudOptions = cloudOptions, ?full = full).GetAwaiter().GetResult()
 
-        let targetSize = defaultArg targetSizeMb 128L
-        if targetSize <= 0L then
-            invalidArg "targetSizeMb" "Target size must be greater than 0 MB."
+    /// <summary>
+    /// Optimizes the storage layout of a Unity Catalog Delta table by compacting small files and optionally applying Z-Order clustering.
+    /// This operation significantly improves read performance by reducing file-open overhead and enabling efficient data skipping.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Compaction:</b> Groups small Parquet files into larger ones based on the target size.
+    /// </para>
+    /// <para>
+    /// <b>Z-Ordering:</b> If <paramref name="zOrderColumns"/> are provided, the data is rearranged into multidimensional clusters. 
+    /// </para>
+    /// <para>
+    /// <b>Deletion Vector (DV) Materialization:</b> If the table uses DVs, this operation physically removes any soft-deleted rows.
+    /// </para>
+    /// </remarks>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table to optimize.</param>
+    /// <param name="targetSizeMb">The target size for the compacted Parquet files in Megabytes. Default is 128 MB.</param>
+    /// <param name="partitionFilters">Optional filters to limit the optimization to specific partitions. If null, the entire table is processed.</param>
+    /// <param name="zOrderColumns">An optional collection of column names to use for Z-Order clustering.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, including storage credentials and retry logic.</param>
+    /// <param name="full">On a table with liquid clustering, also recluster the data clustered by earlier clustering columns (see Delta.Optimize).</param>
+    /// <returns>The total number of files that were successfully compacted/optimized during the operation.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.OptimizeCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, ?targetSizeMb: int64,
+        ?partitionFilters: Map<string, string>, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions, ?full: bool,
+        ?cancellationToken: CancellationToken) =
+        this.OptimizeCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName,
+            ?targetSizeMb = targetSizeMb, ?partitionFilters = partitionFilters, ?zOrderColumns = zOrderColumns, ?cloudOptions = cloudOptions,
+            ?full = full)
 
-        let filterJson = 
-            match partitionFilters with
-            | Some filters when not filters.IsEmpty -> 
-                JsonDictionaryWriter.SerializeDictionary(filters)
-            | _ -> null
+    member internal this.OptimizeCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?targetSizeMb: int64, ?partitionFilters: Map<string, string>, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions, ?full: bool) : Task<int64> =
+        task {
 
-        let zOrderColsArr =
-            match zOrderColumns with
-            | Some cols -> 
-                let arr = Seq.toArray cols
-                if arr.Length = 0 then null else arr
-            | None -> null
+            let targetSize = defaultArg targetSizeMb 128L
+            if targetSize <= 0L then
+                invalidArg "targetSizeMb" "Target size must be greater than 0 MB."
 
-        let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values = 
-            CloudOptions.ParseCloudOptions cloudOptions
+            let filters = partitionFilters |> Option.map Map.toArray
+            let zOrderColsArr = zOrderColumns |> Option.map Seq.toArray |> Option.toObj
 
-        let result = PolarsWrapper.CatalogOptimize(
-            this.Handle,
-            catalogName, 
-            schemaName, 
-            tableName, 
-            targetSize,
-            filterJson,
-            zOrderColsArr,
-            provider,
-            retries,
-            timeout,
-            initBackoff,
-            maxBackoff,
-            cacheTtl,
-            keys,
-            values,
-            defaultArg full false
-        )
+            let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values = 
+                CloudOptions.ParseCloudOptions cloudOptions
 
-        int64 result
+            let! __r1 = PolarsWrapper.CatalogOptimizeAsync(
+                    this.Handle,
+                    catalogName, 
+                    schemaName, 
+                    tableName, 
+                    targetSize,
+                    filters |> Option.map (Array.map fst) |> Option.toObj,
+                    filters |> Option.map (Array.map snd) |> Option.toObj,
+                    zOrderColsArr,
+                    provider,
+                    retries,
+                    timeout,
+                    initBackoff,
+                    maxBackoff,
+                    cacheTtl,
+                    keys,
+                    values,
+                    defaultArg full false, async = async, cancellationToken = cancellationToken
+                )
+            let result = __r1
+
+            return int64 result
+        }
 
     /// <summary>
     /// Physically deletes data files that are no longer referenced by the Delta table and are older than the specified retention threshold.
@@ -1447,45 +3068,89 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// </param>
     /// <param name="dryRun">If true, the method returns the number of files that *would* be deleted without actually removing them.</param>
     /// <param name="vacuumModeFull">
-    /// If true, performs a full scan of the object store to find unreferenced files. 
-    /// If false (Lite mode), uses the Delta log to identify files to be removed.
+    /// True (the default, as in Spark): lists the whole table and removes every file past the retention it no longer
+    /// references. False (Spark's <c>VACUUM LITE</c>): only the files the log removed, read from the commits since the
+    /// last vacuum; refused when the log no longer holds them (run a full vacuum once).
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
     /// <returns>The total number of physical files deleted from storage (or identified for deletion if <paramref name="dryRun"/> is true).</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="retentionHours"/> is a negative value.</exception>
-    member this.DeltaVacuum(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        ?retentionHours: int,
-        ?enforceRetention: bool,
-        ?dryRun: bool,
-        ?vacuumModeFull: bool,
-        ?cloudOptions: CloudOptions) =
+    member this.DeltaVacuum(catalogName: string, schemaName: string, tableName: string, ?retentionHours: int, ?enforceRetention: bool, ?dryRun: bool,
+        ?vacuumModeFull: bool, ?cloudOptions: CloudOptions) =
+        this.DeltaVacuumCore(false, CancellationToken.None, catalogName, schemaName, tableName, ?retentionHours = retentionHours,
+            ?enforceRetention = enforceRetention, ?dryRun = dryRun, ?vacuumModeFull = vacuumModeFull,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Physically deletes data files that are no longer referenced by the Delta table and are older than the specified retention threshold.
+    /// This operation helps reduce storage costs and ensures compliance by removing historical data that is no longer needed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Warning:</b> This is a destructive operation. Once files are vacuumed, you can no longer "Time Travel" to versions 
+    /// that relied on those files.
+    /// </para>
+    /// <para>
+    /// <b>Retention Period:</b> By default, Delta Lake prevents deleting files younger than 168 hours (7 days) to protect 
+    /// active readers and concurrent transactions.
+    /// </para>
+    /// </remarks>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table to vacuum.</param>
+    /// <param name="retentionHours">
+    /// The number of hours to retain historical files. Files modified within this window will not be deleted. 
+    /// If null, the table's default retention setting is used.
+    /// </param>
+    /// <param name="enforceRetention">
+    /// If true, the operation will fail if <paramref name="retentionHours"/> is less than the table's minimum retention 
+    /// (usually 168h). Set to false only for emergency cleanup, at the risk of corrupting active readers.
+    /// </param>
+    /// <param name="dryRun">If true, the method returns the number of files that *would* be deleted without actually removing them.</param>
+    /// <param name="vacuumModeFull">
+    /// True (the default, as in Spark): lists the whole table and removes every file past the retention it no longer
+    /// references. False (Spark's <c>VACUUM LITE</c>): only the files the log removed, read from the commits since the
+    /// last vacuum; refused when the log no longer holds them (run a full vacuum once).
+    /// </param>
+    /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
+    /// <returns>The total number of physical files deleted from storage (or identified for deletion if <paramref name="dryRun"/> is true).</returns>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="retentionHours"/> is a negative value.</exception>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DeltaVacuumAsync(catalogName: string, schemaName: string, tableName: string, ?retentionHours: int, ?enforceRetention: bool,
+        ?dryRun: bool, ?vacuumModeFull: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.DeltaVacuumCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName,
+            ?retentionHours = retentionHours, ?enforceRetention = enforceRetention, ?dryRun = dryRun, ?vacuumModeFull = vacuumModeFull,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.DeltaVacuumCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?retentionHours: int, ?enforceRetention: bool, ?dryRun: bool, ?vacuumModeFull: bool, ?cloudOptions: CloudOptions) : Task<int64> =
+        task {
+
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
         
-        match retentionHours with
-        | Some hours when hours < 0 -> invalidArg "retentionHours" "Retention hours cannot be negative."
-        | _ -> ()
+            match retentionHours with
+            | Some hours when hours < 0 -> invalidArg "retentionHours" "Retention hours cannot be negative."
+            | _ -> ()
 
-        let retentionArg = defaultArg retentionHours -1
-        let enforce = defaultArg enforceRetention true
-        let dry = defaultArg dryRun false
-        let fullMode = defaultArg vacuumModeFull false
+            let retentionArg = defaultArg retentionHours -1
+            let enforce = defaultArg enforceRetention true
+            let dry = defaultArg dryRun false
+            let fullMode = defaultArg vacuumModeFull true
 
-        PolarsWrapper.CatalogVacuum(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            retentionArg,
-            enforce,
-            dry,
-            fullMode,
-            keys,
-            values
-        )
+            let! __r1 = PolarsWrapper.CatalogVacuumAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            retentionArg,
+                            enforce,
+                            dry,
+                            fullMode,
+                            keys,
+                            values, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Restores a Unity Catalog Delta table to a previous state based on a version number or a timestamp.
@@ -1505,82 +3170,100 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
     /// <param name="tableName">The name of the table to restore.</param>
     /// <param name="version">
-    /// The specific Delta table version to restore to. 
-    /// Mutually exclusive with <paramref name="timestamp"/>.
+    /// The specific Delta table version to restore to.
+    /// Mutually exclusive with <paramref name="asOf"/>.
     /// </param>
-    /// <param name="timestamp">
-    /// The specific <see cref="DateTime"/> to restore the table state to. 
+    /// <param name="asOf">
+    /// Restore the table to the latest version committed at or before this time.
     /// Mutually exclusive with <paramref name="version"/>.
     /// </param>
     /// <param name="ignoreMissingFiles">
-    /// If true, allows the restore to proceed even if some underlying data files are missing from storage. 
+    /// If true, allows the restore to proceed even if some underlying data files are missing from storage.
     /// Use with caution as this may result in a partial restoration.
     /// </param>
     /// <param name="protocolDowngradeAllowed">
-    /// If true, allows the table to be restored to a version that requires a lower protocol reader/writer version 
+    /// If true, allows the table to be restored to a version that requires a lower protocol reader/writer version
     /// than the current one.
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
-    /// <returns>The new version number of the table after the restore operation is committed.</returns>
+    /// <returns>The new version number of the table after the restore operation is committed (the current one when the table is already as the target).</returns>
     /// <exception cref="ArgumentException">
-    /// Thrown when both <paramref name="version"/> and <paramref name="timestamp"/> are provided, 
+    /// Thrown when both <paramref name="version"/> and <paramref name="asOf"/> are provided,
     /// or when neither is provided.
     /// </exception>
-    member this.DeltaRestore(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        ?version: uint64,
-        ?timestamp: System.DateTime,
-        ?ignoreMissingFiles: bool,
-        ?protocolDowngradeAllowed: bool,
-        ?cloudOptions: CloudOptions
-    ) =
-        // 1. Validation: Version and Timestamp are mutually exclusive
-        if version.IsSome && timestamp.IsSome then
-            invalidArg "version/timestamp" "Cannot specify both 'version' and 'timestamp' for DeltaRestore."
-        
-        if version.IsNone && timestamp.IsNone then
-            invalidArg "version/timestamp" "Must specify either 'version' or 'timestamp' for DeltaRestore."
+    member this.DeltaRestore(catalogName: string, schemaName: string, tableName: string, ?version: int64, ?asOf: DateTimeOffset,
+        ?ignoreMissingFiles: bool, ?protocolDowngradeAllowed: bool, ?cloudOptions: CloudOptions) : int64 =
+        this.DeltaRestoreCore(false, CancellationToken.None, catalogName, schemaName, tableName, ?version = version, ?asOf = asOf,
+            ?ignoreMissingFiles = ignoreMissingFiles, ?protocolDowngradeAllowed = protocolDowngradeAllowed,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        // 2. Prepare Parameters
-        // Rust uses 0 to indicate "not set" for version
-        let targetVer = defaultArg version 0UL
-        
-        // Rust uses -1 to indicate "not set" for timestamp
-        let targetTs = 
-            match timestamp with
-            | Some dt -> 
-                // Convert DateTime to Unix Milliseconds
-                let utcTime = dt.ToUniversalTime()
-                let ts = System.DateTimeOffset(utcTime).ToUnixTimeMilliseconds()
-                
-                // FFI Defense: Unix timestamp could theoretically be negative (pre-1970).
-                // Since we use -1 as a sentinel, we must disallow timestamps before 1970-01-01 00:00:00.000 UTC.
-                if ts < 0L then
-                    invalidArg "timestamp" "DeltaRestore timestamp must be >= 1970-01-01T00:00:00.000Z"
-                ts
-            | None -> -1L
+    /// <summary>
+    /// Restores a Unity Catalog Delta table to a previous state based on a version number or a timestamp.
+    /// This operation is atomic and ACID-compliant.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>How it works:</b> Instead of physically deleting newer data, Restore creates a new commit in the transaction log 
+    /// that reverts the table's metadata and file references to the target state. 
+    /// </para>
+    /// <para>
+    /// <b>Safety:</b> This operation will fail if any required data files have been physically removed (e.g., by a <c>Vacuum</c> operation) 
+    /// unless <paramref name="ignoreMissingFiles"/> is set to true.
+    /// </para>
+    /// </remarks>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table to restore.</param>
+    /// <param name="version">
+    /// The specific Delta table version to restore to.
+    /// Mutually exclusive with <paramref name="asOf"/>.
+    /// </param>
+    /// <param name="asOf">
+    /// Restore the table to the latest version committed at or before this time.
+    /// Mutually exclusive with <paramref name="version"/>.
+    /// </param>
+    /// <param name="ignoreMissingFiles">
+    /// If true, allows the restore to proceed even if some underlying data files are missing from storage.
+    /// Use with caution as this may result in a partial restoration.
+    /// </param>
+    /// <param name="protocolDowngradeAllowed">
+    /// If true, allows the table to be restored to a version that requires a lower protocol reader/writer version
+    /// than the current one.
+    /// </param>
+    /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
+    /// <returns>The new version number of the table after the restore operation is committed (the current one when the table is already as the target).</returns>
+    /// <exception cref="ArgumentException">
+    /// Thrown when both <paramref name="version"/> and <paramref name="asOf"/> are provided,
+    /// or when neither is provided.
+    /// </exception>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DeltaRestoreAsync(catalogName: string, schemaName: string, tableName: string, ?version: int64, ?asOf: DateTimeOffset,
+        ?ignoreMissingFiles: bool, ?protocolDowngradeAllowed: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.DeltaRestoreCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, ?version = version,
+            ?asOf = asOf, ?ignoreMissingFiles = ignoreMissingFiles, ?protocolDowngradeAllowed = protocolDowngradeAllowed,
+            ?cloudOptions = cloudOptions)
 
-        let ignoreMissing = defaultArg ignoreMissingFiles false
-        let protocolDowngrade = defaultArg protocolDowngradeAllowed false
+    member internal this.DeltaRestoreCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?version: int64, ?asOf: DateTimeOffset, ?ignoreMissingFiles: bool, ?protocolDowngradeAllowed: bool, ?cloudOptions: CloudOptions) : Task<int64> =
+        task {
+            if version.IsSome = asOf.IsSome then
+                invalidArg "version/asOf" "Give a version or a time to restore to (one of them)."
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogRestoreAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            Option.toNullable version,
+                            Option.toNullable asOf,
+                            defaultArg ignoreMissingFiles false,
+                            defaultArg protocolDowngradeAllowed false,
+                            keys,
+                            values, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
-        // 3. Parse Cloud Options
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-
-        // 4. Call Wrapper
-        PolarsWrapper.CatalogRestore(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            targetVer,
-            targetTs,
-            ignoreMissing,
-            protocolDowngrade,
-            keys,
-            values
-        )
     /// <summary>
     /// Retrieves the commit history (audit trail) for a Unity Catalog Delta table as a <see cref="DataFrame"/>.
     /// This includes metadata about who performed what operation, when it occurred, and what parameters were used.
@@ -1605,61 +3288,95 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="limit">The maximum number of history commits to retrieve. If 0, retrieves all available history.</param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
     /// <returns>A <see cref="DataFrame"/> containing the flattened and formatted history of the table.</returns>
-    member this.DeltaHistory(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        ?limit: int,
-        ?cloudOptions: CloudOptions) : DataFrame =
+    member this.DeltaHistory(catalogName: string, schemaName: string, tableName: string, ?limit: int, ?cloudOptions: CloudOptions) : DataFrame =
+        this.DeltaHistoryCore(false, CancellationToken.None, catalogName, schemaName, tableName, ?limit = limit,
+            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        let pLimit = defaultArg limit 0
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Retrieves the commit history (audit trail) for a Unity Catalog Delta table as a <see cref="DataFrame"/>.
+    /// This includes metadata about who performed what operation, when it occurred, and what parameters were used.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Data Processing:</b> The raw JSON history from the Delta log is automatically processed:
+    /// <list type="bullet">
+    /// <item><description>Timestamps are cast to UTC <see cref="DataType.Datetime"/>.</description></item>
+    /// <item><description>Complex fields like <c>operationMetrics</c> and <c>operationParameters</c> are unnested into flat columns.</description></item>
+    /// <item><description>Columns are reordered to place essential information (version, timestamp, operation) at the beginning.</description></item>
+    /// </list>
+    /// </para>
+    /// <para>
+    /// <b>Note on Versioning:</b> For standard DML operations, the version column might be null in the raw log; 
+    /// rows are sorted by version or timestamp in descending order (latest first) by default.
+    /// </para>
+    /// </remarks>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table to audit.</param>
+    /// <param name="limit">The maximum number of history commits to retrieve. If 0, retrieves all available history.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
+    /// <returns>A <see cref="DataFrame"/> containing the flattened and formatted history of the table.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DeltaHistoryAsync(catalogName: string, schemaName: string, tableName: string, ?limit: int, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.DeltaHistoryCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, ?limit = limit,
+            ?cloudOptions = cloudOptions)
 
-        // Fetch JSON string from Rust core via Unity Catalog
-        let json = PolarsWrapper.CatalogHistory(this.Handle, catalogName, schemaName, tableName, pLimit, keys, values)
-        let buffer = System.Text.Encoding.UTF8.GetBytes json
+    member internal this.DeltaHistoryCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?limit: int, ?cloudOptions: CloudOptions) : Task<DataFrame> =
+        task {
+
+            let pLimit = defaultArg limit 0
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+
+            // Fetch JSON string from Rust core via Unity Catalog
+            let! __r1 = PolarsWrapper.CatalogHistoryAsync(this.Handle, catalogName, schemaName, tableName, pLimit, keys, values, async = async,
+                cancellationToken = cancellationToken)
+            let json = __r1
+            let buffer = System.Text.Encoding.UTF8.GetBytes json
         
-        let mutable df = DataFrame.ReadJson(buffer, jsonFormat = JsonFormat.Json, inferSchemaLen = 2000UL)
+            let mutable df = DataFrame.ReadJson(buffer, jsonFormat = JsonFormat.Json, inferSchemaLen = 2000UL)
 
-        // =========================================================
-        // Post-Processing
-        // =========================================================
-        let cols = df.ColumnNames |> Seq.toList
+            // =========================================================
+            // Post-Processing
+            // =========================================================
+            let cols = df.ColumnNames |> Seq.toList
 
-        // i64 -> Datetime
-        if Seq.contains "timestamp" cols then
-            let expr = Expr.Col("timestamp").Cast(DataType.Datetime(TimeUnit.Milliseconds,"UCT")).Alias("timestamp")
-            df <- df.WithColumns [ expr :> IColumnExpr ]
+            // i64 -> Datetime
+            if Seq.contains "timestamp" cols then
+                let expr = Expr.Col("timestamp").Cast(DataType.Datetime(TimeUnit.Milliseconds,"UCT")).Alias("timestamp")
+                df <- df.WithColumns [ expr :> IColumnExpr ]
 
-        // operationMetrics (Struct -> Columns)
-        if Seq.contains "operationMetrics" cols then
-            df <- df.UnnestColumn "operationMetrics"
+            // operationMetrics (Struct -> Columns)
+            if Seq.contains "operationMetrics" cols then
+                df <- df.UnnestColumn "operationMetrics"
 
-        // operationParameters (Struct -> Columns)
-        if Seq.contains "operationParameters" cols then
-            df <- df.UnnestColumn "operationParameters"
+            // operationParameters (Struct -> Columns)
+            if Seq.contains "operationParameters" cols then
+                df <- df.UnnestColumn "operationParameters"
 
-        // Sort by version/timestamp
-        if Seq.contains "version" cols then
-            df <- df.Sort("version", descending = true)
-        else
-            df <- df.Sort("timestamp", descending = true)
+            // Sort by version/timestamp
+            if Seq.contains "version" cols then
+                df <- df.Sort("version", descending = true)
+            else
+                df <- df.Sort("timestamp", descending = true)
 
-        // Reorder columns to put priority info first
-        let priorityCols = [| "version"; "timestamp"; "operation"; "mode"; "predicate"; "userName" |]
-        let currentCols = df.ColumnNames |> Seq.toArray
+            // Reorder columns to put priority info first
+            let priorityCols = [| "version"; "timestamp"; "operation"; "mode"; "predicate"; "userName" |]
+            let currentCols = df.ColumnNames |> Seq.toArray
         
-        let selection = 
-            priorityCols 
-            |> Array.filter (fun c -> Array.contains c currentCols)
+            let selection = 
+                priorityCols 
+                |> Array.filter (fun c -> Array.contains c currentCols)
         
-        let rest = 
-            currentCols 
-            |> Array.filter (fun c -> not (Array.contains c priorityCols))
+            let rest = 
+                currentCols 
+                |> Array.filter (fun c -> not (Array.contains c priorityCols))
             
-        let finalCols = Array.append selection rest
+            let finalCols = Array.append selection rest
         
-        df.Select(finalCols |> Array.map Expr.Col |> Array.map (fun x -> x :> IColumnExpr))
+            return df.Select(finalCols |> Array.map Expr.Col |> Array.map (fun x -> x :> IColumnExpr))
+        }
 
     /// <summary>Drops a table feature of a catalog table; see Delta.DropFeature.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
@@ -1668,9 +3385,32 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="featureName">The feature, any case.</param>
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
     /// <param name="truncateHistory">Delete the history instead of protecting it (Spark's TRUNCATE HISTORY).</param>
-    member this.DropFeature(catalogName: string, schemaName: string, tableName: string, featureName: string, ?cloudOptions: CloudOptions, ?truncateHistory: bool) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        PolarsWrapper.CatalogDropFeature(this.Handle, catalogName, schemaName, tableName, featureName, keys, values, defaultArg truncateHistory false)
+    member this.DropFeature(catalogName: string, schemaName: string, tableName: string, featureName: string, ?cloudOptions: CloudOptions,
+        ?truncateHistory: bool) =
+        this.DropFeatureCore(false, CancellationToken.None, catalogName, schemaName, tableName, featureName, ?cloudOptions = cloudOptions,
+            ?truncateHistory = truncateHistory).GetAwaiter().GetResult()
+
+    /// <summary>Drops a table feature of a catalog table; see Delta.DropFeature.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="featureName">The feature, any case.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="truncateHistory">Delete the history instead of protecting it (Spark's TRUNCATE HISTORY).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.DropFeatureAsync(catalogName: string, schemaName: string, tableName: string, featureName: string, ?cloudOptions: CloudOptions,
+        ?truncateHistory: bool, ?cancellationToken: CancellationToken) =
+        this.DropFeatureCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, featureName,
+            ?cloudOptions = cloudOptions, ?truncateHistory = truncateHistory)
+
+    member internal this.DropFeatureCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, featureName: string, ?cloudOptions: CloudOptions, ?truncateHistory: bool) : Task<unit> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let! __r1 = PolarsWrapper.CatalogDropFeatureAsync(this.Handle, catalogName, schemaName, tableName, featureName, keys, values,
+                defaultArg truncateHistory false, async = async, cancellationToken = cancellationToken)
+            return __r1
+        }
 
     /// <summary>Purges deleted rows and dropped columns from a catalog table's files; see Delta.Purge.</summary>
     /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
@@ -1679,11 +3419,33 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
     /// <param name="partitionFilters">Only these partitions; see Delta.Purge.</param>
     /// <returns>The number of files rewritten; 0 when no file needed it.</returns>
-    member this.PurgeCatalogTable(catalogName: string, schemaName: string, tableName: string, ?cloudOptions: CloudOptions, ?partitionFilters: seq<string * string>) =
-        let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-        let filters = partitionFilters |> Option.map Array.ofSeq
-        int64 (PolarsWrapper.CatalogPurge(this.Handle, catalogName, schemaName, tableName, keys, values,
-                                          filters |> Option.map (Array.map fst) |> Option.toObj, filters |> Option.map (Array.map snd) |> Option.toObj))
+    member this.PurgeCatalogTable(catalogName: string, schemaName: string, tableName: string, ?cloudOptions: CloudOptions,
+        ?partitionFilters: seq<string * string>) =
+        this.PurgeCatalogTableCore(false, CancellationToken.None, catalogName, schemaName, tableName, ?cloudOptions = cloudOptions,
+            ?partitionFilters = partitionFilters).GetAwaiter().GetResult()
+
+    /// <summary>Purges deleted rows and dropped columns from a catalog table's files; see Delta.Purge.</summary>
+    /// <param name="catalogName">The name of the catalog (e.g., "main").</param>
+    /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="cloudOptions">Cloud-specific configurations, laid under the credentials the catalog vends.</param>
+    /// <param name="partitionFilters">Only these partitions; see Delta.Purge.</param>
+    /// <returns>The number of files rewritten; 0 when no file needed it.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.PurgeCatalogTableAsync(catalogName: string, schemaName: string, tableName: string, ?cloudOptions: CloudOptions,
+        ?partitionFilters: seq<string * string>, ?cancellationToken: CancellationToken) =
+        this.PurgeCatalogTableCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName,
+            ?cloudOptions = cloudOptions, ?partitionFilters = partitionFilters)
+
+    member internal this.PurgeCatalogTableCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, ?cloudOptions: CloudOptions, ?partitionFilters: seq<string * string>) : Task<int64> =
+        task {
+            let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
+            let filters = partitionFilters |> Option.map Array.ofSeq
+            let! __r1 = PolarsWrapper.CatalogPurgeAsync(this.Handle, catalogName, schemaName, tableName, keys, values,
+                                                   filters |> Option.map (Array.map fst) |> Option.toObj, filters |> Option.map (Array.map snd) |> Option.toObj, async = async, cancellationToken = cancellationToken)
+            return int64 (__r1)
+        }
 
     /// <summary>
     /// Adds a feature to the Unity Catalog Delta table.
@@ -1696,27 +3458,46 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// If true, allows the operation to upgrade the table's Protocol Version if the feature requires it.
     /// </param>
     /// <param name="cloudOptions">Optional cloud storage options and retry policies.</param>
-    member this.AddFeature(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        featureName: string,
-        ?allowProtocolIncrease: bool,
-        ?cloudOptions: CloudOptions
-    ) =
-        let pAllow = defaultArg allowProtocolIncrease true
-        let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+    member this.AddFeature(catalogName: string, schemaName: string, tableName: string, featureName: string, ?allowProtocolIncrease: bool,
+        ?cloudOptions: CloudOptions) =
+        this.AddFeatureCore(false, CancellationToken.None, catalogName, schemaName, tableName, featureName,
+            ?allowProtocolIncrease = allowProtocolIncrease, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
-        PolarsWrapper.CatalogAddFeature(
-            this.Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            featureName,
-            pAllow,
-            cKeys,
-            cVals
-        )
+    /// <summary>
+    /// Adds a feature to the Unity Catalog Delta table.
+    /// </summary>
+    /// <param name="catalogName">The catalog name.</param>
+    /// <param name="schemaName">The schema name.</param>
+    /// <param name="tableName">The table name.</param>
+    /// <param name="featureName">The feature name (e.g. "deletionVectors").</param>
+    /// <param name="allowProtocolIncrease">
+    /// If true, allows the operation to upgrade the table's Protocol Version if the feature requires it.
+    /// </param>
+    /// <param name="cloudOptions">Optional cloud storage options and retry policies.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.AddFeatureAsync(catalogName: string, schemaName: string, tableName: string, featureName: string, ?allowProtocolIncrease: bool,
+        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.AddFeatureCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, featureName,
+            ?allowProtocolIncrease = allowProtocolIncrease, ?cloudOptions = cloudOptions)
+
+    member internal this.AddFeatureCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string, tableName: string,
+        featureName: string, ?allowProtocolIncrease: bool, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let pAllow = defaultArg allowProtocolIncrease true
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.CatalogAddFeatureAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            featureName,
+                            pAllow,
+                            cKeys,
+                            cVals, async = async, cancellationToken = cancellationToken
+                        )
+            return __r1
+        }
 
     /// <summary>
     /// Reads the Change Data Feed (CDC) stream for a Unity Catalog Delta table between the specified versions.
@@ -1730,41 +3511,60 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream.</returns>
-    member this.ReadChangeDataFeed(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        startVersion: int64,
-        endVersion: int64,
-        ?cloudOptions: CloudOptions,
-        ?allowSchemaChanges: bool
-    ) : LazyFrame =
-        if startVersion > endVersion then
-            invalidArg "startVersion" "startVersion cannot be greater than endVersion."
+    member this.ReadChangeDataFeed(catalogName: string, schemaName: string, tableName: string, startVersion: int64, endVersion: int64,
+        ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : LazyFrame =
+        this.ReadChangeDataFeedCore(false, CancellationToken.None, catalogName, schemaName, tableName, startVersion, endVersion,
+            ?cloudOptions = cloudOptions, ?allowSchemaChanges = allowSchemaChanges).GetAwaiter().GetResult()
 
-        let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
-            CloudOptions.ParseCloudOptions cloudOptions
+    /// <summary>
+    /// Reads the Change Data Feed (CDC) stream for a Unity Catalog Delta table between the specified versions.
+    /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog.</param>
+    /// <param name="schemaName">The name of the schema/database.</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="startVersion">The starting version (inclusive).</param>
+    /// <param name="endVersion">The ending version (inclusive).</param>
+    /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
+    /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
+    /// <returns>A LazyFrame containing the change data stream.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.ReadChangeDataFeedAsync(catalogName: string, schemaName: string, tableName: string, startVersion: int64, endVersion: int64,
+        ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool, ?cancellationToken: CancellationToken) =
+        this.ReadChangeDataFeedCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, startVersion,
+            endVersion, ?cloudOptions = cloudOptions, ?allowSchemaChanges = allowSchemaChanges)
 
-        let handle =
-            PolarsWrapper.CatalogReadCdc(
-                this.Handle,
-                catalogName,
-                schemaName,
-                tableName,
-                uint64 startVersion,
-                uint64 endVersion,
-                provider,
-                retries,
-                timeout,
-                initBackoff,
-                maxBackoff,
-                cacheTtl,
-                keys,
-                values,
-                defaultArg allowSchemaChanges false
-            )
+    member internal this.ReadChangeDataFeedCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, startVersion: int64, endVersion: int64, ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : Task<LazyFrame> =
+        task {
+            if startVersion > endVersion then
+                invalidArg "startVersion" "startVersion cannot be greater than endVersion."
 
-        new LazyFrame(handle)
+            let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.CatalogReadCdcAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            uint64 startVersion,
+                            uint64 endVersion,
+                            provider,
+                            retries,
+                            timeout,
+                            initBackoff,
+                            maxBackoff,
+                            cacheTtl,
+                            keys,
+                            values,
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
+                        )
+            let handle =
+                __r1
+
+            return new LazyFrame(handle)
+        }
 
     /// <summary>
     /// Reads the Change Data Feed (CDC) stream for a Unity Catalog Delta table between the specified datetimes.
@@ -1773,51 +3573,70 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="catalogName">The name of the catalog.</param>
     /// <param name="schemaName">The name of the schema/database.</param>
     /// <param name="tableName">The name of the table.</param>
-    /// <param name="startTimestamp">The starting datetime (inclusive).</param>
-    /// <param name="endTimestamp">Optional. The ending datetime (inclusive). Defaults to DateTime.UtcNow if null.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
-    member this.ReadChangeDataFeed(
-        catalogName: string,
-        schemaName: string,
-        tableName: string,
-        startTimestamp: System.DateTime,
-        ?endTimestamp: System.DateTime,
-        ?cloudOptions: CloudOptions,
-        ?allowSchemaChanges: bool
-    ) : LazyFrame =
-        let actualEnd = defaultArg endTimestamp System.DateTime.UtcNow
+    member this.ReadChangeDataFeed(catalogName: string, schemaName: string, tableName: string, startTimestamp: System.DateTimeOffset,
+        ?endTimestamp: System.DateTimeOffset, ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : LazyFrame =
+        this.ReadChangeDataFeedCore(false, CancellationToken.None, catalogName, schemaName, tableName, startTimestamp, ?endTimestamp = endTimestamp,
+            ?cloudOptions = cloudOptions, ?allowSchemaChanges = allowSchemaChanges).GetAwaiter().GetResult()
 
-        if startTimestamp > actualEnd then
-            invalidArg "startTimestamp" "startTimestamp cannot be greater than endTimestamp."
+    /// <summary>
+    /// Reads the Change Data Feed (CDC) stream for a Unity Catalog Delta table between the specified datetimes.
+    /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
+    /// </summary>
+    /// <param name="catalogName">The name of the catalog.</param>
+    /// <param name="schemaName">The name of the schema/database.</param>
+    /// <param name="tableName">The name of the table.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
+    /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
+    /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
+    /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    member this.ReadChangeDataFeedAsync(catalogName: string, schemaName: string, tableName: string, startTimestamp: System.DateTimeOffset,
+        ?endTimestamp: System.DateTimeOffset, ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool, ?cancellationToken: CancellationToken) =
+        this.ReadChangeDataFeedCore(true, defaultArg cancellationToken CancellationToken.None, catalogName, schemaName, tableName, startTimestamp,
+            ?endTimestamp = endTimestamp, ?cloudOptions = cloudOptions, ?allowSchemaChanges = allowSchemaChanges)
 
-        let startMs = System.DateTimeOffset(startTimestamp.ToUniversalTime()).ToUnixTimeMilliseconds()
-        let endMs = System.DateTimeOffset(actualEnd.ToUniversalTime()).ToUnixTimeMilliseconds()
+    member internal this.ReadChangeDataFeedCore(async: bool, cancellationToken: CancellationToken, catalogName: string, schemaName: string,
+        tableName: string, startTimestamp: System.DateTimeOffset, ?endTimestamp: System.DateTimeOffset, ?cloudOptions: CloudOptions, ?allowSchemaChanges: bool) : Task<LazyFrame> =
+        task {
+            let actualEnd = defaultArg endTimestamp System.DateTimeOffset.UtcNow
 
-        let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
-            CloudOptions.ParseCloudOptions cloudOptions
+            if startTimestamp > actualEnd then
+                invalidArg "startTimestamp" "startTimestamp cannot be greater than endTimestamp."
 
-        let handle =
-            PolarsWrapper.CatalogReadCdcByTime(
-                this.Handle,
-                catalogName,
-                schemaName,
-                tableName,
-                startMs,
-                endMs,
-                provider,
-                retries,
-                timeout,
-                initBackoff,
-                maxBackoff,
-                cacheTtl,
-                keys,
-                values,
-                defaultArg allowSchemaChanges false
-            )
+            let startMs = startTimestamp.ToUnixTimeMilliseconds()
+            let endMs = actualEnd.ToUnixTimeMilliseconds()
 
-        new LazyFrame(handle)
+            let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
+                CloudOptions.ParseCloudOptions cloudOptions
+
+            let! __r1 = PolarsWrapper.CatalogReadCdcByTimeAsync(
+                            this.Handle,
+                            catalogName,
+                            schemaName,
+                            tableName,
+                            startMs,
+                            endMs,
+                            provider,
+                            retries,
+                            timeout,
+                            initBackoff,
+                            maxBackoff,
+                            cacheTtl,
+                            keys,
+                            values,
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
+                        )
+            let handle =
+                __r1
+
+            return new LazyFrame(handle)
+        }
 
 /// <summary>
 /// Builder for Delta Merge (Upsert) operations.
@@ -1834,7 +3653,22 @@ and DeltaMergeBuilder private (
     schemaName: string option,
     tableName: string option
 ) =
-    let actions = ResizeArray<MergeActionType * Expr>()
+    // The clauses in the order they are added: a condition over the target's and the source's columns, the setters.
+    let clauses = ResizeArray<Polars.NET.Core.Merging.MergeClauseKind * (MergeContext -> Expr) * SetterSpec option>()
+    let always: MergeContext -> Expr = fun _ -> pl.lit true
+
+    let add kind (condition: MergeContext -> Expr) set (builder: DeltaMergeBuilder) =
+        clauses.Add((kind, condition, set))
+        builder
+
+    // The table's rows, for setters that read the target frame.
+    let target () =
+        match catalog with
+        | Some cat -> cat.ScanCatalogTable(catalogName.Value, schemaName.Value, tableName.Value, ?cloudOptions = cloudOptions)
+        | None ->
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            new LazyFrame(PolarsWrapper.ScanDelta(path.Value, Nullable(), Nullable(), Nullable(), ParallelStrategy.Auto.ToNative(), false, true, false, true,
+                                                  null, 0u, null, null, cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, null, null, false))
 
     /// <summary>
     /// Physical Path Merge Builder
@@ -1849,68 +3683,127 @@ and DeltaMergeBuilder private (
         new DeltaMergeBuilder(sourceLf, mergeKeys, canEvolve, cloudOptions, None, Some catalog, Some catalogName, Some schemaName, Some tableName)
 
     /// <summary>
-    /// Update the matched target row with source data.
+    /// Updates the matched target rows to the source's rows (a source lacking a table column is refused unless the merge
+    /// evolves: then it keeps its value; identity and generated columns are not looked for).
     /// </summary>
     member this.WhenMatchedUpdate(?condition: Expr) =
-        actions.Add((MergeActionType.MatchedUpdate, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (fun _ -> c) None this
+
+    /// <summary>
+    /// Updates the matched target rows (that meet the condition): the columns the setters name, to their values over
+    /// the target's columns (<c>ctx.TargetCol</c>) and the source's (<c>ctx.SourceCol</c>).
+    /// </summary>
+    member this.WhenMatchedUpdate(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (defaultArg condition always) (Some set) this
+
+    /// <summary>
+    /// Updates the matched target rows (that meet the condition) at the table's columns the source has, to the source's
+    /// values (the others keep theirs): an update by some columns, as UpdateDelta makes.
+    /// </summary>
+    member internal this.WhenMatchedUpdateOfSourceColumns(?condition: Expr) =
+        let c = defaultArg condition (pl.lit true)
+        let set =
+            SetterSpec.Dynamic(fun ctx ->
+                use source = sourceLf.Schema
+                use table = ctx.TargetFrame.Schema
+                let given = Set.ofSeq source.Names
+                table.Names |> Seq.filter given.Contains |> Seq.map (fun name -> name, ctx.SourceCol name) |> Map.ofSeq)
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (fun _ -> c) (Some set) this
 
     /// <summary>
     /// Delete the matched target row.
     /// </summary>
     member this.WhenMatchedDelete(?condition: Expr) =
-        actions.Add((MergeActionType.MatchedDelete, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedDelete (fun _ -> c) None this
 
     /// <summary>
-    /// Insert a new row from the source data when it does not match any target row.
+    /// Inserts the source rows no target row matches (a source lacking a table column is refused unless the merge evolves:
+    /// then the column takes its default, else null; identity and generated columns are not looked for).
     /// </summary>
     member this.WhenNotMatchedInsert(?condition: Expr) =
-        actions.Add((MergeActionType.NotMatchedInsert, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedInsert (fun _ -> c) None this
+
+    /// <summary>
+    /// Inserts the source rows no target row matches (that meet the condition): the columns the setters name (the
+    /// others take their defaults, else null).
+    /// </summary>
+    member this.WhenNotMatchedInsert(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedInsert (defaultArg condition always) (Some set) this
+
+    /// <summary>
+    /// Updates the target rows no source row matches (that meet the condition): the columns the setters name, from the
+    /// target's columns only (those rows have no source row). Reads the whole table.
+    /// </summary>
+    member this.WhenNotMatchedBySourceUpdate(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedBySourceUpdate (defaultArg condition always) (Some set) this
 
     /// <summary>
     /// Delete the target row when it does not exist in the source data.
     /// </summary>
     member this.WhenNotMatchedBySourceDelete(?condition: Expr) =
-        actions.Add((MergeActionType.NotMatchedBySourceDelete, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedBySourceDelete (fun _ -> c) None this
 
     /// <summary>
     /// Executes the constructed merge operation against the Delta Table.
     /// </summary>
-    member this.Execute() =
-        if actions.Count = 0 then
-            this.WhenMatchedUpdate() |> ignore
-            this.WhenNotMatchedInsert() |> ignore
+    member this.Execute() = this.ExecuteCore(false, CancellationToken.None).GetAwaiter().GetResult()
 
-        let actionTypes = actions |> Seq.map (fun (t, _) -> t.ToNative()) |> Seq.toArray
-        let actionExprs = actions |> Seq.map (fun (_, expr) -> expr.CloneHandle()) |> Seq.toArray
+    /// <summary>Executes the constructed merge operation against the Delta Table, asynchronously.</summary>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    member this.ExecuteAsync(?cancellationToken: CancellationToken) : Task<unit> =
+        this.ExecuteCore(true, defaultArg cancellationToken CancellationToken.None)
 
-        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
+    member internal this.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<unit> =
+      task {
+        // The target frame is opened only for setters that ask for it.
+        let frame = lazy (target ())
+        let ctx =
+            { SourceCol = fun name -> pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
+              TargetCol = pl.col
+              TargetFrame = Unchecked.defaultof<LazyFrame> }
+
+        let assignments (set: SetterSpec option) : System.Collections.Generic.IReadOnlyList<Polars.NET.Core.Merging.MergeAssignment> =
+            match set with
+            | None -> null
+            | Some spec ->
+                let map =
+                    match spec with
+                    | SetterSpec.Explicit m -> m
+                    | SetterSpec.Dynamic f -> f { ctx with TargetFrame = frame.Force() }
+                map |> Seq.map (fun kv -> Polars.NET.Core.Merging.MergeAssignment(kv.Key, kv.Value.CloneHandle())) |> ResizeArray :> System.Collections.Generic.IReadOnlyList<_>
+
+        let made =
+            clauses
+            |> Seq.map (fun (kind, condition, set) -> new Polars.NET.Core.Merging.MergeClause(kind, (condition ctx).CloneHandle(), assignments set))
+            |> ResizeArray
+
+        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals =
             CloudOptions.ParseCloudOptions cloudOptions
 
         match catalog with
         | Some cat ->
-            PolarsWrapper.CatalogMergeOrdered(
+            do! PolarsWrapper.CatalogMergeOrderedAsync(
                 cat.Handle,
                 catalogName.Value,
                 schemaName.Value,
                 tableName.Value,
                 sourceLf.CloneHandle(),
                 mergeKeys,
-                actionTypes,
-                actionExprs,
+                made,
                 canEvolve,
-                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals
+                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken
             )
         | None ->
-            PolarsWrapper.DeltaMergeOrdered(
-                sourceLf.CloneHandle(), 
+            do! PolarsWrapper.DeltaMergeOrderedAsync(
+                sourceLf.CloneHandle(),
                 path.Value,
                 mergeKeys,
-                actionTypes,
-                actionExprs,
+                made,
                 canEvolve,
-                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals
+                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken
             )
+      }

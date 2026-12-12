@@ -1,4 +1,5 @@
 using Polars.NET.Core;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -8,115 +9,62 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// <summary>
     /// Read a delta table into a new DataFrame
     /// </summary>
-    /// <inheritdoc cref="LazyFrame.ScanDelta(string, ulong?, string?, ulong?, ParallelStrategy, bool, bool, bool, bool, bool, string?, uint, string?, IntoSchema?, bool, IntoSchema?, bool, CloudOptions?, string?, string?, bool)"/>
+    /// <inheritdoc cref="LazyFrame.ScanDelta(string, long?, DateTimeOffset?, ulong?, ParallelStrategy, bool, bool, bool, bool, string?, uint, string?, IntoSchema?, CloudOptions?, string?, string?, bool)"/>
     public static DataFrame ReadDelta(
         string path,
-        ulong? version = null,
-        string? datetime = null,
+        long? version = null,
+        DateTimeOffset? asOf = null,
         ulong? nRows = null,
         ParallelStrategy parallel = ParallelStrategy.Auto,
         bool lowMemory = false,
         bool useStatistics = true,
-        bool glob = true,
         bool rechunk = false,
         bool cache = true,
         string? rowIndexName = null,
         uint rowIndexOffset = 0,
         string? includePathColumn = null,
         IntoSchema? schema = null,
-        bool hivePartitioning = true,
-        IntoSchema? hivePartitionSchema = null,
-        bool tryParseHiveDates = true,
         CloudOptions? cloudOptions = null,
         string? rowIdColumn = null,
         string? rowCommitVersionColumn = null,
         bool variantAsJson = false)
     {
-
-        var lf = LazyFrame.ScanDelta(
-            path,
-            version,
-            datetime,
-            nRows,
-            parallel,
-            lowMemory,
-            useStatistics,
-            glob,
-            rechunk,
-            cache,
-            rowIndexName,
-            rowIndexOffset,
-            includePathColumn,
-            schema,
-            hivePartitioning,
-            hivePartitionSchema,
-            tryParseHiveDates,
-            cloudOptions,
-            rowIdColumn,
-            rowCommitVersionColumn,
-            variantAsJson
-        );
-
-        return lf.Collect();
+        using var lf = LazyFrame.ScanDelta(path, version, asOf, nRows, parallel, lowMemory, useStatistics, rechunk, cache, rowIndexName,
+            rowIndexOffset, includePathColumn, schema, cloudOptions, rowIdColumn, rowCommitVersionColumn, variantAsJson);
+        return lf.CollectEagerRead();
     }
 
     /// <summary>
     /// Write a DataFrame into a delta table
     /// </summary>
     /// <inheritdoc cref="LazyFrame.SinkDelta(string, IntoSelector?, DeltaSaveMode, bool, bool, bool, int, long, ParquetCompression, int, bool, uint, uint, int, bool, SyncOnClose, bool, CloudOptions?, IEnumerable{string}?)"/>
-    public void WriteDelta(
-        string path,
-        IntoSelector? partitionBy = null,
-        DeltaSaveMode mode = DeltaSaveMode.Append,
-        bool canEvolve = false,
-        bool includeKeys = true,
-        bool keysPreGrouped = false,
-        int maxRowsPerFile = 0,
-        long approxBytesPerFile = 0,
-        ParquetCompression compression = ParquetCompression.Snappy,
-        int compressionLevel = -1,
-        bool statistics = true,
-        uint rowGroupSize = 0,
-        uint dataPageSize = 0,
-        int compatLevel = -1,
-        bool maintainOrder = true,
-        SyncOnClose syncOnClose = SyncOnClose.None,
-        bool mkdir = false,
-        CloudOptions? cloudOptions = null,
-        IEnumerable<string>? clusterBy = null)
-    {
-        var lf = Lazy();
-        lf.SinkDelta(
-            path,
-            partitionBy,
-            // --- Delta Options ---
-            mode,
-            canEvolve,
-            // --- Partition Params ---
+    public void WriteDelta(string path, IntoSelector? partitionBy = null, DeltaSaveMode mode = DeltaSaveMode.Append, bool canEvolve = false,
+        bool includeKeys = true, bool keysPreGrouped = false, int maxRowsPerFile = 0, long approxBytesPerFile = 0,
+        ParquetCompression compression = ParquetCompression.Snappy, int compressionLevel = -1, bool statistics = true, uint rowGroupSize = 0,
+        uint dataPageSize = 0, int compatLevel = -1, bool maintainOrder = true, SyncOnClose syncOnClose = SyncOnClose.None, bool mkdir = false,
+        CloudOptions? cloudOptions = null, IEnumerable<string>? clusterBy = null) =>
+        DualMode.Sync(WriteDeltaCore(path, partitionBy, mode, canEvolve, keysPreGrouped, maxRowsPerFile, approxBytesPerFile,
+            compression, compressionLevel, rowGroupSize, dataPageSize, maintainOrder, syncOnClose, cloudOptions, clusterBy, async: false, default));
 
-            includeKeys,
-            keysPreGrouped,
-            maxRowsPerFile,
-            approxBytesPerFile,
+    /// <inheritdoc cref="WriteDelta(string, IntoSelector?, DeltaSaveMode, bool, bool, bool, int, long, ParquetCompression, int, bool, uint, uint, int, bool, SyncOnClose, bool, CloudOptions?, IEnumerable{string})"/>
+    public Task WriteDeltaAsync(string path, IntoSelector? partitionBy = null, DeltaSaveMode mode = DeltaSaveMode.Append, bool canEvolve = false,
+        bool includeKeys = true, bool keysPreGrouped = false, int maxRowsPerFile = 0, long approxBytesPerFile = 0,
+        ParquetCompression compression = ParquetCompression.Snappy, int compressionLevel = -1, bool statistics = true, uint rowGroupSize = 0,
+        uint dataPageSize = 0, int compatLevel = -1, bool maintainOrder = true, SyncOnClose syncOnClose = SyncOnClose.None, bool mkdir = false,
+        CloudOptions? cloudOptions = null, IEnumerable<string>? clusterBy = null, CancellationToken cancellationToken = default) =>
+        WriteDeltaCore(path, partitionBy, mode, canEvolve, keysPreGrouped, maxRowsPerFile, approxBytesPerFile, compression,
+            compressionLevel, rowGroupSize, dataPageSize, maintainOrder, syncOnClose, cloudOptions, clusterBy, async: true, cancellationToken).AsTask();
 
-            // --- Parquet Options ---
-            compression,
-            compressionLevel,
-            statistics,
-            rowGroupSize,
-            dataPageSize,
-            compatLevel,
+    // The public methods' includeKeys, statistics, compatLevel and mkdir are ignored since 1.2.0: they stop there.
+    internal ValueTask WriteDeltaCore(string path, IntoSelector? partitionBy, DeltaSaveMode mode, bool canEvolve,
+        bool keysPreGrouped, int maxRowsPerFile, long approxBytesPerFile, ParquetCompression compression, int compressionLevel,
+        uint rowGroupSize, uint dataPageSize, bool maintainOrder, SyncOnClose syncOnClose, CloudOptions? cloudOptions,
+        IEnumerable<string>? clusterBy, bool async, CancellationToken cancellationToken) =>
+        Lazy().SinkDeltaCore(path, partitionBy, mode, canEvolve, keysPreGrouped: keysPreGrouped, maxRowsPerFile: maxRowsPerFile,
+            approxBytesPerFile: approxBytesPerFile, compression: compression, compressionLevel: compressionLevel, rowGroupSize: rowGroupSize,
+            dataPageSize: dataPageSize, maintainOrder: maintainOrder, syncOnClose: syncOnClose, cloudOptions: cloudOptions, clusterBy: clusterBy,
+            async: async, cancellationToken: cancellationToken);
 
-            // --- Unified Options ---
-            maintainOrder,
-            syncOnClose,
-            mkdir,
-
-            // --- Cloud Params ---
-            cloudOptions,
-            clusterBy
-        );
-    }
     /// <summary>
     /// Starts a fluent builder to merge a DataFrame into a Delta Lake table with strict, order-preserving SQL MERGE semantics.
     /// <para>
@@ -127,7 +75,7 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// </summary>
     /// <param name="path">The URI to the target Delta Lake table (local or cloud).</param>
     /// <param name="mergeKeys">The column names to join on (must exist in both the Source DataFrame and Target Delta table).</param>
-    /// <param name="canEvolve">If set to true, allows schema evolution (e.g., adding new columns from the Source to the Target). Default is false.</param>
+    /// <param name="canEvolve">Whether the merge evolves the table's schema as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>: the source's columns a clause takes (every one for a clause of whole rows, an update or insert without assignments; else those a matched update's or an insert's assignments name) are added where the table lacks them, their struct fields merged, and assigned structs may lack fields (written null). Default is false: source columns the table lacks are passed over.</param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g., AWS S3, Azure Blob).</param>
     /// <returns>A <see cref="DeltaMergeBuilder"/> instance used to chain match conditions, culminating in a call to <c>.Execute()</c>.</returns>
     /// <example>
@@ -167,7 +115,24 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
         CloudOptions? cloudOptions = null)
     {
         var builder = MergeDeltaOrdered(path, mergeKeys, false, cloudOptions);
-        (condition is null ? builder.WhenMatchedUpdate() : builder.WhenMatchedUpdate(condition)).Execute();
+        builder.WhenMatchedUpdateOfSourceColumns(condition).Execute();
+    }
+
+    /// <inheritdoc cref="UpdateDelta(string, string[], Expr?, CloudOptions?)"/>
+    /// <param name="path">The URI to the target Delta Lake table (local or cloud).</param>
+    /// <param name="mergeKeys">The columns that identify a row, present in both this frame and the table.</param>
+    /// <param name="condition">Optional: only matched rows satisfying it are updated. Evaluated as in <c>WhenMatchedUpdate</c>.</param>
+    /// <param name="cloudOptions">Cloud storage credentials and configuration.</param>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public Task UpdateDeltaAsync(
+        string path,
+        string[] mergeKeys,
+        Expr? condition = null,
+        CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        var builder = MergeDeltaOrdered(path, mergeKeys, false, cloudOptions);
+        return builder.WhenMatchedUpdateOfSourceColumns(condition).ExecuteAsync(cancellationToken);
     }
 
     /// <summary>
@@ -185,7 +150,24 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
         CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
-        MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdate(condition).Execute();
+        MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdateOfSourceColumns(condition).Execute();
+    }
+
+    /// <inheritdoc cref="UpdateDelta(string, string[], Func{MergeContext, Expr}, CloudOptions?)"/>
+    /// <param name="path">The URI to the target Delta Lake table (local or cloud).</param>
+    /// <param name="mergeKeys">The columns that identify a row, present in both this frame and the table.</param>
+    /// <param name="condition">Builds the condition; <c>m.Source(name)</c> is this frame's column, <c>m.Target(name)</c> the table's.</param>
+    /// <param name="cloudOptions">Cloud storage credentials and configuration.</param>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public Task UpdateDeltaAsync(
+        string path,
+        string[] mergeKeys,
+        Func<MergeContext, Expr> condition,
+        CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+        return MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdateOfSourceColumns(condition).ExecuteAsync(cancellationToken);
     }
 
 

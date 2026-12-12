@@ -42,6 +42,19 @@ public class LogFileTests
     [Fact]
     public void CommitPath_PadsTo20Digits() =>
         Assert.Equal("_delta_log/00000000000000000042.json", LogFile.CommitPath(42));
+
+    [Theory]
+    [InlineData("_delta_log/00000000000000000007.json", true)]
+    [InlineData("_delta_log/0000000000000000007.json", false)]
+    [InlineData("_delta_log/000000000000000000007.json", false)]
+    [InlineData("_delta_log/0000000000000000000x.json", false)]
+    [InlineData("_delta_log/00000000000000000007.crc", false)]
+    [InlineData("_delta_log/00000000000000000007.checkpoint.parquet", false)]
+    [InlineData("_delta_logx00000000000000000007.json", false)]
+    [InlineData("t/_delta_log/0000000000000007.json", false)]
+    [InlineData("00000000000000000007.json", false)]
+    public void A_commit_path_is_the_log_directory_twenty_digits_and_json(string path, bool commit) =>
+        Assert.Equal(commit, LogFile.IsCommitPath(path));
 }
 
 public class ActionParserTests
@@ -104,31 +117,28 @@ public class DeletionVectorDescriptorTests
         Assert.Equal("u^-aqEH.-t@S}K{vb[*k^", bare.UniqueId);
     }
 
-    [Fact]
-    public void Z85_RoundTrips_AndMatchesTheReferenceVector()
+    [Theory]
+    [InlineData("i", "abc")]
+    [InlineData("i", "ab\"cd")]
+    [InlineData("u", "^-aqEH.-t@S}K{vb[*k\"")]
+    public void A_descriptor_whose_Z85_is_malformed_is_a_DeltaException(string storage, string text)
     {
-        byte[] reference = [0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B];
-        Assert.Equal("HelloWorld", Z85.Encode(reference));
-        Assert.Equal(reference, Z85.Decode("HelloWorld"));
-        Assert.Throws<DeltaException>(() => Z85.Decode("abc"));
-        Assert.Throws<DeltaException>(() => Z85.Decode("ab\"cd"));
-    }
-
-    [Fact]
-    public void Z85_GroupAbove32Bits_KeepsTheLowBits_LikeTheReferenceDecoder()
-    {
-        // "#####" is 85^5 - 1, above 2^32 - 1. Delta's Base85Codec keeps the low 32 bits.
-        uint low = unchecked((uint)(85L * 85 * 85 * 85 * 85 - 1));
-        byte[] expected = [(byte)(low >> 24), (byte)(low >> 16), (byte)(low >> 8), (byte)low];
-        Assert.Equal(expected, Z85.Decode("#####"));
+        var dv = new DeletionVectorDescriptor { StorageType = storage, PathOrInlineDv = text, SizeInBytes = 4, Cardinality = 1 };
+        var e = storage == "u"
+            ? Assert.Throws<DeltaException>(() => dv.FilePath())
+            : Assert.Throws<DeltaException>(() => dv.InlineBytes(new byte[64]));
+        Assert.StartsWith("Malformed deletion vector descriptor", e.Message);
     }
 
     [Fact]
     public void Inline_And_AbsolutePath()
     {
         var inline = new DeletionVectorDescriptor { StorageType = "i", PathOrInlineDv = "HelloWorld", SizeInBytes = 8, Cardinality = 1 };
-        Assert.Equal(8, inline.InlineBytes().Length);
-        Assert.Equal(6, new DeletionVectorDescriptor { StorageType = "i", PathOrInlineDv = "HelloWorld", SizeInBytes = 6, Cardinality = 1 }.InlineBytes().Length);
+        Assert.Equal(8, inline.InlineBufferLength);
+        Assert.Equal([0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B], inline.InlineBytes(new byte[8]).ToArray());
+        Assert.Equal(6, new DeletionVectorDescriptor { StorageType = "i", PathOrInlineDv = "HelloWorld", SizeInBytes = 6, Cardinality = 1 }.InlineBytes(new byte[8]).Length);
+        Assert.Throws<ArgumentException>(() => inline.InlineBytes(new byte[7]));
+        Assert.Contains("says 9", Assert.Throws<DeltaException>(() => new DeletionVectorDescriptor { StorageType = "i", PathOrInlineDv = "HelloWorld", SizeInBytes = 9, Cardinality = 1 }.InlineBytes(new byte[8])).Message);
         Assert.Throws<DeltaException>(inline.FilePath);
 
         var absolute = new DeletionVectorDescriptor { StorageType = "p", PathOrInlineDv = "s3://b/dv.bin", SizeInBytes = 8, Cardinality = 1 };
@@ -206,5 +216,45 @@ public class LocalFileSystemTests
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void Protocols_are_normalized_and_features_classified_as_Spark_does()
+    {
+        // Dropping the last writer feature leaves the lowest protocol, (1, 1).
+        ProtocolAction last = TableFeatures.WithoutFeature(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 7, WriterFeatures = ["domainMetadata"] }, "domainMetadata", protect: false);
+        Assert.Equal((1, 1, true), (last.MinReaderVersion, last.MinWriterVersion, last.WriterFeatures is null));
+
+        // variantType is a reader and writer feature.
+        Assert.True(TableFeatures.IsReaderWriterFeature(TableFeatures.VariantType));
+        Assert.True(TableFeatures.IsReaderWriterFeature(TableFeatures.VariantTypePreview));
+        Assert.False(TableFeatures.IsReaderWriterFeature(TableFeatures.DomainMetadata));
+
+        // The column mapping mode in any case; another value names the ones it takes.
+        Assert.Equal(ColumnMappingMode.Name, TableFeatures.ColumnMappingModeOf(new Dictionary<string, string> { [TableFeatures.ColumnMappingModeKey] = "Name" }));
+        Assert.Contains("none, name or id", Assert.Throws<DeltaProtocolException>(() => TableFeatures.ColumnMappingModeOf(new Dictionary<string, string> { [TableFeatures.ColumnMappingModeKey] = "x" })).Message);
+    }
+
+    [Theory]
+    [InlineData("""{"metaData":{"id":"t","schemaString":"{}","partitionColumns":["a",null]}}""", "The list 'partitionColumns' holds a null.")]
+    [InlineData("""{"protocol":{"minReaderVersion":1,"minWriterVersion":2,"writerFeatures":[null]}}""", "The list 'writerFeatures' holds a null.")]
+    [InlineData("""{"protocol":{"minReaderVersion":4294967297,"minWriterVersion":2}}""", "The field 'minReaderVersion' of a 'protocol' action is 4294967297")]
+    [InlineData("""{"add":{"path":"a","size":1,"modificationTime":1,"dataChange":true,"deletionVector":{"storageType":"u","pathOrInlineDv":"x","sizeInBytes":-1,"cardinality":1}}}""", "The field 'sizeInBytes' of a 'deletionVector' action is -1")]
+    public void Odd_values_in_actions_are_refused_naming_the_field(string line, string refusal) =>
+        Assert.Contains(refusal, Assert.Throws<DeltaException>(() => ActionParser.ParseCommit(Encoding.UTF8.GetBytes(line))).Message);
+
+    [Fact]
+    public void A_column_invariant_that_is_not_an_object_is_a_protocol_refusal()
+    {
+        StructType schema = StructType.Parse("""{"type":"struct","fields":[{"name":"x","type":"integer","nullable":true,"metadata":{"delta.invariants":"[1]"}}]}""");
+        Assert.Contains("column invariant of 'x'", Assert.Throws<DeltaProtocolException>(() => Constraints.Of(schema, new Dictionary<string, string>())).Message);
+    }
+
+    [Fact]
+    public void Statistics_that_are_not_UTF8_are_written_with_replacement_characters()
+    {
+        var add = new AddAction { Path = "a.parquet", Size = 1, StatsText = new byte[] { (byte)'{', 0xFF, (byte)'}' } };
+        AddAction read = ActionParser.ParseCommit(ActionWriter.WriteCommit([add])).OfType<AddAction>().Single();
+        Assert.Equal("{\uFFFD}", read.Stats);
     }
 }

@@ -7,9 +7,11 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.NET.Core;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 
@@ -41,6 +43,7 @@ public static class LocalSpark
     /// </summary>
     public static List<JsonDocument> Run(params string[] args)
     {
+        SparkTests.EnsureEnabled();
         if (Environment.GetEnvironmentVariable("SESERAGI_SPARK_SERVER") == "0") return RunOnce(args);
         s_slots.Wait();
         SparkServer? server = null;
@@ -79,6 +82,7 @@ public static class LocalSpark
         start.ArgumentList.Add(Script);
         foreach (string arg in args) start.ArgumentList.Add(arg);
         start.Environment["JAVA_HOME"] = JavaHome;
+        SparkTests.UseLocalDirs(start);
         return start;
     }
 
@@ -100,16 +104,18 @@ public static class LocalSpark
 
         private readonly Process _process;
         private readonly System.Text.StringBuilder _stderr = new();
+        private readonly System.Text.StringBuilder _head = new(); // the first lines: why a process that died at start died
 
         private SparkServer(Process process)
         {
             _process = process;
-            // Drain stderr all the time, or Spark blocks once the pipe fills; keep the tail for error messages.
+            // Drain stderr all the time, or Spark blocks once the pipe fills; keep the head and the tail for error messages.
             process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data is null) return;
                 lock (_stderr)
                 {
+                    if (_head.Length < 4000) _head.AppendLine(e.Data);
                     _stderr.AppendLine(e.Data);
                     if (_stderr.Length > 64_000) _stderr.Remove(0, _stderr.Length - 32_000);
                 }
@@ -135,7 +141,14 @@ public static class LocalSpark
             {
                 string? line = _process.StandardOutput.ReadLine();
                 if (line is null)
-                    throw new ServerGoneException($"The Spark process ended unexpectedly:\n{Tail()}");
+                {
+                    // Waiting for the exit also waits for the rest of stderr.
+                    _process.WaitForExit(15_000);
+                    string exit = _process.HasExited ? $"exit code {_process.ExitCode}" : "still running";
+                    string head;
+                    lock (_stderr) head = _head.ToString();
+                    throw new ServerGoneException($"The Spark process ended unexpectedly ({exit}); stderr starts:\n{head}\n... and ends:\n{Tail()}");
+                }
                 if (!line.StartsWith('{')) continue;
                 JsonDocument doc = JsonDocument.Parse(line);
                 if (doc.RootElement.TryGetProperty("done", out _)) return results;
@@ -170,24 +183,73 @@ public static class LocalSpark
     }
 }
 
-/// <summary>A fact that runs only where a local Spark is set up (see <see cref="LocalSpark"/>).</summary>
-public sealed class SparkFactAttribute : FactAttribute
+/// <summary>
+/// Whether tests that start Spark run: they take minutes (the whole Spark set about half an hour), so they are off
+/// unless SESERAGI_RUN_SPARK=1. AGENTS.md: start them only with clear evidence that the change needs them.
+/// </summary>
+public static class SparkTests
 {
-    public SparkFactAttribute()
+    public const string Variable = "SESERAGI_RUN_SPARK";
+
+    public static bool Enabled => Environment.GetEnvironmentVariable(Variable) == "1";
+
+    /// <summary>
+    /// Points a Spark process's scratch (its copies of the jars, shuffle and spill files: SPARK_LOCAL_DIRS) at
+    /// /var/tmp/seseragi-spark-$USER on disk, unless the environment names a place. /tmp may be a small tmpfs with a
+    /// per-user quota: each process copies about 100 MB of jars there at start, and several starting together failed
+    /// with "Disk quota exceeded".
+    /// </summary>
+    public static void UseLocalDirs(ProcessStartInfo start)
     {
-        if (!LocalSpark.Available)
-            Skip = $"No local Spark: set SESERAGI_SPARK_PYTHON / SESERAGI_SPARK_JAVA_HOME (looked for {LocalSpark.Python} and {LocalSpark.JavaHome}).";
+        if (Environment.GetEnvironmentVariable("SPARK_LOCAL_DIRS") is { Length: > 0 }) return;
+        string dir = Path.Combine("/var/tmp", $"seseragi-spark-{Environment.UserName}");
+        Directory.CreateDirectory(dir);
+        start.Environment["SPARK_LOCAL_DIRS"] = dir;
     }
+
+    /// <summary>Why a test that starts Spark is skipped, or null when it runs.</summary>
+    public static string? SkipReason(bool available, string setUp) =>
+        !Enabled ? $"Spark tests are off by default: set {Variable}=1 (only when the change needs them, see AGENTS.md)."
+        : !available ? setUp
+        : null;
+
+    /// <summary>
+    /// Refuses to start Spark while the Spark tests are off: a test that starts it without one of the Spark attributes
+    /// fails here, instead of starting Spark in a run that was not meant to.
+    /// </summary>
+    public static void EnsureEnabled()
+    {
+        if (!Enabled)
+            throw new InvalidOperationException("This test starts Spark but is not marked as a Spark test: give it [SparkFact]/[SparkTheory] "
+                + $"(Delta) or [IcebergSparkFact]/[IcebergSparkTheory] (Iceberg), which skip it unless {Variable}=1.");
+    }
+
+    internal static string? DeltaSkipReason => SkipReason(LocalSpark.Available,
+        $"No local Spark: set SESERAGI_SPARK_PYTHON / SESERAGI_SPARK_JAVA_HOME (looked for {LocalSpark.Python} and {LocalSpark.JavaHome}).");
 }
 
-/// <summary>A theory that runs only where a local Spark is set up (see <see cref="LocalSpark"/>).</summary>
+/// <summary>A fact that starts the local Spark with Delta (see <see cref="LocalSpark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
+public sealed class SparkFactAttribute : FactAttribute
+{
+    public SparkFactAttribute() => Skip = SparkTests.DeltaSkipReason;
+}
+
+/// <summary>A theory that starts the local Spark with Delta (see <see cref="LocalSpark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
 public sealed class SparkTheoryAttribute : TheoryAttribute
 {
-    public SparkTheoryAttribute()
-    {
-        if (!LocalSpark.Available)
-            Skip = $"No local Spark: set SESERAGI_SPARK_PYTHON / SESERAGI_SPARK_JAVA_HOME (looked for {LocalSpark.Python} and {LocalSpark.JavaHome}).";
-    }
+    public SparkTheoryAttribute() => Skip = SparkTests.DeltaSkipReason;
+}
+
+/// <summary>A fact that starts Spark with Iceberg (<see cref="Fixtures.IcebergOracles.Spark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
+public sealed class IcebergSparkFactAttribute : FactAttribute
+{
+    public IcebergSparkFactAttribute() => Skip = Fixtures.IcebergOracles.SparkSkipReason;
+}
+
+/// <summary>A theory that starts Spark with Iceberg (<see cref="Fixtures.IcebergOracles.Spark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
+public sealed class IcebergSparkTheoryAttribute : TheoryAttribute
+{
+    public IcebergSparkTheoryAttribute() => Skip = Fixtures.IcebergOracles.SparkSkipReason;
 }
 
 /// <summary>
@@ -441,7 +503,7 @@ public class SparkInteropTests
         string root = Path.Combine(Path.GetTempPath(), $"seseragi_spark_{Guid.NewGuid():N}");
         try
         {
-            static ExprHandle Src(string column) => PolarsWrapper.Col(column + DeltaKernelMerge.SourceSuffix);
+            static ExprHandle Src(string column) => PolarsWrapper.Col(column + Polars.NET.Core.Merging.MergeJoin.SourceSuffix);
             static MergeClause[] Clauses() =>
             [
                 new(MergeClauseKind.MatchedDelete, PolarsWrapper.Lt(Src("price"), PolarsWrapper.Lit(0.0))),
@@ -569,7 +631,7 @@ public class SparkInteropTests
         try
         {
             static ExprHandle Id(int value) => PolarsWrapper.Eq(PolarsWrapper.Col("id"), PolarsWrapper.Lit(value));
-            static Snapshot Load(string path) => Snapshot.Load(new LocalFileSystem(path), parquet: new EngineParquetReader(path));
+            static Snapshot Load(string path) => Snapshot.Load(new LocalFileSystem(path));
             static void AllPrefixed(string path, int length) => Assert.All(Load(path).Files, f =>
                 Assert.Matches($"^[0-9A-Za-z]{{{length}}}/part-", f.Path));
 
@@ -818,7 +880,7 @@ public class SparkInteropTests
             CreateTable(vectors, Checkpointed());
             Assert.Equal(2, DeltaKernelAlter.AddFeature(vectors, "deletionVectors"));
             DeltaKernelDelete.Delete(vectors, PolarsWrapper.Eq(PolarsWrapper.Col("id"), PolarsWrapper.Lit(2)));
-            Assert.Contains(Snapshot.Load(new LocalFileSystem(vectors), parquet: new EngineParquetReader(vectors)).Files, f => f.DeletionVector is not null);
+            Assert.Contains(Snapshot.Load(new LocalFileSystem(vectors)).Files, f => f.DeletionVector is not null);
             JsonDocument afterDelete = LocalSpark.Run("delete", vectors, "id IN (1, 6)")[0];
             AssertSameRows(vectors, afterDelete.RootElement.GetProperty("rows"), KernelRows(DeltaKernelScan.Scan(vectors)));
             Assert.Equal(7, afterDelete.RootElement.GetProperty("rows").GetArrayLength());
@@ -860,9 +922,9 @@ public class SparkInteropTests
             DeltaKernelAlter.SetTableProperties(timed, new Dictionary<string, string> { ["delta.enableInCommitTimestamps"] = "true" });
             Write(timed, Typed([11], "east"), KernelWriteMode.Append);
             LocalSpark.Run("sql", timed, "INSERT INTO {table} SELECT * FROM {table} WHERE id = 1");
-            Snapshot afterInsert = Snapshot.Load(new LocalFileSystem(timed), parquet: new EngineParquetReader(timed));
+            Snapshot afterInsert = Snapshot.Load(new LocalFileSystem(timed));
             long enabledAt = long.Parse(afterInsert.Metadata.Configuration[CommitTimeline.EnablementTimestampKey]);
-            Assert.Equal(2, Snapshot.LoadAsOf(new LocalFileSystem(timed), DateTimeOffset.FromUnixTimeMilliseconds(enabledAt), new EngineParquetReader(timed)).Version);
+            Assert.Equal(2, Snapshot.LoadAsOf(new LocalFileSystem(timed), DateTimeOffset.FromUnixTimeMilliseconds(enabledAt)).Version);
             Assert.Contains("\"inCommitTimestamp\"", File.ReadAllText(Path.Combine(timed, "_delta_log", "00000000000000000003.json")));
             Assert.Equal(12, LocalSpark.Run("read", timed)[0].RootElement.GetProperty("rows").GetArrayLength());
             AssertCheckpointed(timed);
@@ -1070,11 +1132,16 @@ public class SparkInteropTests
                     PolarsWrapper.Col(DeltaKernelScan.RowIdColumn),
                     PolarsWrapper.Col(DeltaKernelScan.RowCommitVersionColumn),
                 ]), PlEngine.Auto);
-            long[] ids = DmlTable.Int64Column(df, "id"), rowIds = DmlTable.Int64Column(df, DeltaKernelScan.RowIdColumn),
-                versions = DmlTable.Int64Column(df, DeltaKernelScan.RowCommitVersionColumn);
+            long[] ids = Longs(df, "id"), rowIds = Longs(df, DeltaKernelScan.RowIdColumn), versions = Longs(df, DeltaKernelScan.RowCommitVersionColumn);
             for (int i = 0; i < ids.Length; i++) result.Add((ids[i], rowIds[i], versions[i]));
         }
-        return [.. result.OrderBy(r => r.Item1)];
+        return [.. result.OrderBy(r => r.Item1).ThenBy(r => r.Item2)];
+
+        static long[] Longs(DataFrameHandle df, string name)
+        {
+            using var column = (Apache.Arrow.Int64Array)Polars.NET.Core.Helpers.EngineExprs.ArrowColumn(df, name);
+            return column.Values.ToArray();
+        }
     }
 
     /// <summary>Spark's _metadata.row_id and row_commit_version equal the kernel's, and the ids are unique.</summary>
@@ -1083,7 +1150,7 @@ public class SparkInteropTests
         JsonDocument spark = LocalSpark.Run("row_ids", table)[0];
         var expected = spark.RootElement.GetProperty("rows").EnumerateArray()
             .Select(r => (r.GetProperty("id").GetInt64(), r.GetProperty("row_id").GetInt64(), r.GetProperty("row_commit_version").GetInt64()))
-            .ToList();
+            .OrderBy(r => r.Item1).ThenBy(r => r.Item2).ToList(); // rows of one id in row id order (files come in any order)
         var actual = KernelRowIds(table);
         Assert.True(expected.SequenceEqual(actual), $"{step}: Spark {string.Join(" ", expected)} / kernel {string.Join(" ", actual)}");
         Assert.Equal(actual.Count, actual.Select(r => r.RowId).Distinct().Count());
@@ -1108,6 +1175,44 @@ public class SparkInteropTests
         flag = ids.Select(i => i % 2 == 0).ToArray(),
         note = ids.Select(i => i == 2 ? null : new string('x', i * 20)).ToArray(),
     });
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
+    public void NonFinitePartitionValues_RoundTripWithSpark()
+    {
+        // NaN and the infinities have no JSON number; their partition values are Java's Double.toString both ways.
+        string root = Path.Combine(Path.GetTempPath(), $"seseragi_spark_{Guid.NewGuid():N}");
+        string[] expected = ["NaN", "Infinity", "-Infinity", "1.5", ""];
+        try
+        {
+            // The kernel writes, Spark reads (the values as Spark prints them: JSON has no NaN either).
+            string ours = Path.Combine(root, "ours");
+            using (var df = DataFrame.FromColumns(new { Id = new[] { 1, 2, 3, 4, 5 }, P = new double?[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, 1.5, null } }))
+                Write(ours, df, KernelWriteMode.ErrorIfExists, ["P"]);
+            JsonElement rows = LocalSpark.Run("query", ours, "SELECT Id, CAST(P AS STRING) AS P FROM {table} ORDER BY Id")[0].RootElement.GetProperty("rows");
+            Assert.Equal(expected, rows.EnumerateArray().Select(r => r.GetProperty("P").GetString() ?? ""));
+
+            // Spark writes, the kernel reads: Spark's partition values are the same strings.
+            string theirs = Path.Combine(root, "theirs");
+            LocalSpark.Run("query", theirs, "CREATE TABLE {table} (Id INT, P DOUBLE) USING delta PARTITIONED BY (P)");
+            LocalSpark.Run("query", theirs, "INSERT INTO {table} VALUES (1, double('NaN')), (2, double('Infinity')), (3, double('-Infinity')), (4, 1.5), (5, NULL)");
+            string[] logged = [.. Directory.GetFiles(Path.Combine(theirs, "_delta_log"), "*.json")
+                .SelectMany(File.ReadLines).Select(l => JsonDocument.Parse(l).RootElement)
+                .Where(a => a.TryGetProperty("add", out _)).Select(a => a.GetProperty("add").GetProperty("partitionValues").GetProperty("P").GetString() ?? "")
+                .OrderBy(v => v, StringComparer.Ordinal)];
+            Assert.Equal(expected.OrderBy(v => v, StringComparer.Ordinal), logged);
+            using DataFrameHandle read = PolarsWrapper.LazyCollect(PolarsWrapper.LazyFrameSort(DeltaKernelScan.Scan(theirs), [PolarsWrapper.Col("Id")], [false], [false], maintainOrder: false), PlEngine.Auto);
+            using Apache.Arrow.RecordBatch batch = Polars.NET.Core.Arrow.ArrowFfiBridge.ExportDataFrame(read);
+            var p = (Apache.Arrow.DoubleArray)batch.Column(batch.Schema.GetFieldIndex("P"));
+            Assert.True(double.IsNaN(p.GetValue(0)!.Value));
+            Assert.Equal([double.PositiveInfinity, double.NegativeInfinity, 1.5], [p.GetValue(1)!.Value, p.GetValue(2)!.Value, p.GetValue(3)!.Value]);
+            Assert.True(p.IsNull(4));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
 
     private static void Write(string path, DataFrame df, KernelWriteMode mode, string[]? partitionBy = null)
     {
@@ -1146,7 +1251,7 @@ public class SparkInteropTests
             }
         }
         using DataFrameHandle df = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(lf, [.. exprs]), PlEngine.Auto);
-        using NativeBuffer json = PolarsWrapper.WriteJsonNativeMemory(df, PlJsonFormat.Json);
+        using NativeBuffer json = Polars.NET.Core.Json.ManagedJson.WriteJsonNativeMemory(df, PlJsonFormat.Json);
         using JsonDocument doc = JsonDocument.Parse(json.Memory.ToArray());
         return doc.RootElement.Clone();
     }

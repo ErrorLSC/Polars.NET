@@ -1,8 +1,10 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Skipping;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -72,45 +74,94 @@ public sealed class Snapshot
     /// The data files that can hold a row matching a predicate, judged by partition values and file statistics.
     /// Files are left out only when it is certain they hold none.
     /// </summary>
-    public List<AddAction> FilesMatching(Predicate predicate)
-    {
-        var filter = new Skipping.FileFilter(Schema, PartitionColumns, predicate);
-        var files = new List<AddAction>();
-        foreach (AddAction file in Files)
-        {
-            if (filter.MightMatch(file)) files.Add(file);
-        }
-        return files;
-    }
+    public List<AddAction> FilesMatching(Predicate predicate) => FilesMatching(new Skipping.FileFilter(Schema, PartitionColumns, predicate));
+
+    /// <summary>
+    /// The data files that can hold a row a filter of the query compiler's IR keeps (columns by logical name), judged
+    /// by partition values and file statistics. Files are left out only when it is certain they hold none.
+    /// </summary>
+    public List<AddAction> FilesMatching(Kaminari.Samidare.IR.ScalarExpr filter) =>
+        FilesMatching(new Skipping.FileFilter(Schema, PartitionColumns, filter));
+
+    private List<AddAction> FilesMatching(Skipping.FileFilter filter) => filter.Matching(Files);
 
     /// <summary>Reads the table at its latest version, or at <paramref name="version"/>.</summary>
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="version">The version to read, or null for the latest.</param>
-    /// <param name="parquet">
-    /// Reads checkpoints. Without it the state is rebuilt from the JSON commits alone, which works only while the
-    /// log still starts at version 0.
-    /// </param>
     /// <exception cref="DeltaTableNotFoundException">The location holds no Delta table.</exception>
     /// <exception cref="DeltaProtocolException">The table needs a feature this kernel does not implement.</exception>
     /// <exception cref="DeltaException">The version does not exist or the log is not valid.</exception>
-    public static Snapshot Load(IFileSystem fileSystem, long? version = null, IParquetReader? parquet = null)
+    public static Snapshot Load(IFileSystem fileSystem, long? version = null) => Load(fileSystem, version, useCheckpoints: true);
+
+    /// <summary>
+    /// Reads the table; without <paramref name="useCheckpoints"/> from the commits alone (which works only while the
+    /// log still starts at version 0): tests compare the two.
+    /// </summary>
+    internal static Snapshot Load(IFileSystem fileSystem, long? version, bool useCheckpoints) =>
+        DualMode.Sync(LoadAsync(fileSystem, version, useCheckpoints, async: false, default));
+
+    /// <inheritdoc cref="Load(IFileSystem, long?)"/>
+    /// <param name="fileSystem">The table storage.</param>
+    /// <param name="version">The version to read, or null for the latest.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    public static ValueTask<Snapshot> LoadAsync(IFileSystem fileSystem, long? version, bool async, CancellationToken cancellationToken) =>
+        LoadAsync(fileSystem, version, useCheckpoints: true, async, cancellationToken);
+
+    private static async ValueTask<Snapshot> LoadAsync(IFileSystem fileSystem, long? version, bool useCheckpoints, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
+        (LogSegment segment, LogReplay replay) = await ReplayAsync(fileSystem, version, useCheckpoints, CheckpointContent.All, async, cancellationToken)
+            .ConfigureAwait(false);
+        return new Snapshot
+        {
+            Version = segment.Version,
+            Protocol = replay.Protocol!,
+            Metadata = replay.Metadata!,
+            Files = replay.ActiveFiles(),
+            AppTransactions = replay.AppTransactions,
+            DomainMetadata = replay.LiveDomainMetadata(),
+            Tombstones = replay.Tombstones,
+            CommitFileTime = segment.LastModified,
+        };
+    }
 
-        LogSegment segment = LogSegment.Find(fileSystem, version, useCheckpoints: parquet is not null);
+    /// <summary>
+    /// The protocol and metadata of the table at its latest version, or at <paramref name="version"/>, without its
+    /// files: a checkpoint is read for its protocol and metadata columns only.
+    /// </summary>
+    /// <exception cref="DeltaTableNotFoundException">The location holds no Delta table.</exception>
+    /// <exception cref="DeltaProtocolException">The table needs a feature this kernel does not implement.</exception>
+    /// <exception cref="DeltaException">The version does not exist or the log is not valid.</exception>
+    internal static TableHead LoadHead(IFileSystem fileSystem, long? version = null) =>
+        DualMode.Sync(LoadHeadAsync(fileSystem, version, async: false, default));
+
+    /// <inheritdoc cref="LoadHead"/>
+    internal static async ValueTask<TableHead> LoadHeadAsync(IFileSystem fileSystem, long? version, bool async, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        (LogSegment segment, LogReplay replay) = await ReplayAsync(fileSystem, version, useCheckpoints: true, CheckpointContent.ProtocolAndMetadata,
+            async, cancellationToken).ConfigureAwait(false);
+        return new TableHead(segment.Version, replay.Protocol!, replay.Metadata!);
+    }
+
+    /// <summary>Replays the log up to a version and checks that the result can be read.</summary>
+    private static async ValueTask<(LogSegment Segment, LogReplay Replay)> ReplayAsync(
+        IFileSystem fileSystem, long? version, bool useCheckpoints, CheckpointContent content, bool async, CancellationToken cancellationToken)
+    {
+        LogSegment segment = await LogSegment.FindAsync(fileSystem, version, useCheckpoints, async, cancellationToken).ConfigureAwait(false);
 
         // Newest first: the commits from the last one back, then the checkpoint they build on.
         var replay = new LogReplay();
         for (int i = segment.Commits.Count - 1; i >= 0; i--)
         {
             LogFile commit = segment.Commits[i];
-            byte[] content = fileSystem.ReadAll(commit.Entry.Path)
-                ?? throw new DeltaException($"The commit of version {commit.Version} disappeared while reading the log.");
-            replay.Apply(ActionParser.ParseCommit(content));
+            replay.Apply(await ActionParser.ParseFileAsync(fileSystem, commit.Entry.Path, async, cancellationToken).ConfigureAwait(false)
+                ?? throw new DeltaException($"The commit of version {commit.Version} disappeared while reading the log."));
         }
         foreach (LogFile file in segment.Checkpoint)
         {
-            ApplyCheckpointFile(fileSystem, parquet!, replay, file);
+            await ApplyCheckpointFileAsync(fileSystem, replay, file, content, async, cancellationToken).ConfigureAwait(false);
         }
 
         ProtocolAction protocol = replay.Protocol ?? throw new DeltaException("The log holds no protocol action.");
@@ -121,20 +172,8 @@ public sealed class Snapshot
         if (CatalogManaged.IsCatalogManaged(protocol) && CatalogManaged.CatalogOf(fileSystem) is null)
             throw new DeltaProtocolException(
                 "The table is catalog-managed (catalogManaged): it is read and written through the catalog that manages it, not by its path.");
-
-        var snapshot = new Snapshot
-        {
-            Version = segment.Version,
-            Protocol = protocol,
-            Metadata = metadata,
-            Files = replay.ActiveFiles(),
-            AppTransactions = replay.AppTransactions,
-            DomainMetadata = replay.LiveDomainMetadata(),
-            Tombstones = replay.Tombstones,
-            CommitFileTime = segment.LastModified,
-        };
-        if (snapshot.ColumnMappingMode != ColumnMappingMode.None) EnsureMapped(snapshot.Schema);
-        return snapshot;
+        if (TableFeatures.ColumnMappingModeOf(metadata) != ColumnMappingMode.None) EnsureMapped(StructType.Parse(metadata.SchemaString));
+        return (segment, replay);
     }
 
     /// <summary>Under column mapping every field, nested ones included, must carry a physical name and an id.</summary>
@@ -165,38 +204,56 @@ public sealed class Snapshot
     /// <paramref name="timestamp"/>. A time after the last commit gives the latest version.
     /// </summary>
     /// <exception cref="DeltaException">The time is before the earliest commit still in the log.</exception>
-    public static Snapshot LoadAsOf(IFileSystem fileSystem, DateTimeOffset timestamp, IParquetReader? parquet = null)
+    public static Snapshot LoadAsOf(IFileSystem fileSystem, DateTimeOffset timestamp) =>
+        DualMode.Sync(LoadAsOfAsync(fileSystem, timestamp, async: false, default));
+
+    /// <inheritdoc cref="LoadAsOf"/>
+    public static async ValueTask<Snapshot> LoadAsOfAsync(IFileSystem fileSystem, DateTimeOffset timestamp, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        long version = CommitTimeline.Load(fileSystem, parquet).VersionAsOf(timestamp);
-        return Load(fileSystem, version, parquet);
+        CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        long version = await timeline.VersionAsOfAsync(timestamp, async, cancellationToken).ConfigureAwait(false);
+        return await LoadAsync(fileSystem, version, async, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void ApplyCheckpointFile(IFileSystem fileSystem, IParquetReader parquet, LogReplay replay, LogFile file)
+    private static async ValueTask ApplyCheckpointFileAsync(IFileSystem fileSystem, LogReplay replay, LogFile file, CheckpointContent content, bool async,
+        CancellationToken cancellationToken)
     {
         string path = file.Entry.Path;
         List<DeltaAction> actions;
         if (path.EndsWith(".json", StringComparison.Ordinal))
         {
-            byte[] content = fileSystem.ReadAll(path)
+            actions = await ActionParser.ParseFileAsync(fileSystem, path, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaException($"The checkpoint {path} disappeared while reading the log.");
-            actions = ActionParser.ParseCommit(content);
         }
         else
         {
-            actions = ActionParser.ParseCheckpointRows(parquet.ReadAsJsonLines(path));
+            actions = await CheckpointReader.ReadAsync(fileSystem, path, file.Entry.Size, content, async, cancellationToken).ConfigureAwait(false);
         }
         replay.Apply(actions);
+        if (content != CheckpointContent.All) return;
 
         // A V2 checkpoint keeps its file actions in sidecar files.
         foreach (DeltaAction action in actions)
         {
             if (action is not SidecarAction sidecar) continue;
-            // A sidecar is a file name inside _delta_log/_sidecars, or an absolute URI the engine resolves.
-            string sidecarPath = sidecar.Path.Contains("://", StringComparison.Ordinal)
-                ? sidecar.Path
-                : $"{LogFile.LogDirectory}/_sidecars/{sidecar.Path}";
-            replay.Apply(ActionParser.ParseCheckpointRows(parquet.ReadAsJsonLines(sidecarPath)));
+            // A sidecar is a file name inside _delta_log/_sidecars, or an absolute URI; both encoded, as the log writes paths.
+            string sidecarPath = Uri.UnescapeDataString(sidecar.Path);
+            if (!StorageLocations.IsAbsolute(sidecarPath)) sidecarPath = $"{LogFile.LogDirectory}/_sidecars/{sidecarPath}";
+            replay.Apply(await CheckpointReader.ReadAsync(fileSystem, sidecarPath, sidecar.SizeInBytes, CheckpointContent.All, async, cancellationToken)
+                .ConfigureAwait(false));
         }
     }
+}
+
+/// <summary>The protocol and metadata of a table at one version, without its files.</summary>
+internal sealed record TableHead(long Version, ProtocolAction Protocol, MetadataAction Metadata)
+{
+    private StructType? _schema;
+
+    /// <summary>The table schema.</summary>
+    public StructType Schema => _schema ??= StructType.Parse(Metadata.SchemaString);
+
+    /// <summary>How columns are found in the data files.</summary>
+    public ColumnMappingMode ColumnMappingMode => TableFeatures.ColumnMappingModeOf(Metadata);
 }

@@ -43,6 +43,7 @@
     <Compile Include="Expr/ArrayOps.fs" />
     <Compile Include="Expr/NameOps.fs" />
     <Compile Include="Expr/StructOps.fs" />
+    <Compile Include="Expr/MapOps.fs" />
     <Compile Include="Types.fs" />
     <Compile Include="Lit.fs" />
     <Compile Include="Operations/Cast.fs" />
@@ -64,6 +65,7 @@
     <Compile Include="Series/Series.ListOps.fs" />
     <Compile Include="Series/Series.ArrayOps.fs" />
     <Compile Include="Series/Series.StructOps.fs" />
+    <Compile Include="Series/Series.MapOps.fs" />
     <Compile Include="Series/Series.DtOps.fs" />
     <Compile Include="Series/Series.Iteration.fs" />
     <Compile Include="Series/Series.Namespaces.fs" />
@@ -71,6 +73,7 @@
     <Compile Include="IO/CSV/Write.fs" />
     <Compile Include="IO/JSON/Read.fs" />
     <Compile Include="IO/JSON/Write.fs" />
+    <Compile Include="IO/Parquet/Options.fs" />
     <Compile Include="IO/Parquet/Read.fs" />
     <Compile Include="IO/Parquet/Write.fs" />
     <Compile Include="IO/IPC/Read.fs" />
@@ -111,13 +114,16 @@
     <Compile Include="IO/Delta/Delta.fs" />
     <Compile Include="IO/Delta/Read.fs" />
     <Compile Include="IO/Delta/Write.fs" />
+    <Compile Include="IO/Iceberg/Read.fs" />
+    <Compile Include="IO/Iceberg/Merge.fs" />
+    <Compile Include="IO/Iceberg/Catalog.fs" />
+    <Compile Include="IO/Iceberg/Write.fs" />
     <Compile Include="IO/Catalog.fs" />
     <Compile Include="IO/ADO.NET/DataExtensions.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="../../kernel/Polars.NET.Core/Polars.NET.Core.csproj" />
-    <ProjectReference Include="..\..\kernel\Polars.NET.Linq\Polars.NET.Linq.fsproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -129,6 +135,12 @@
     <PackageReference Include="Apache.Arrow" Version="23.0.0" />
     <PackageReference Include="Apache.Arrow.Adbc" Version="0.24.0" />
     <PackageReference Include="System.Numerics.Tensors" Version="10.0.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Pinned: the implicit version follows the SDK that builds (SDK 11 made it 11.x, a dependency every consumer
+         would have to meet); the oldest the libraries support, as Samidare, Sazanami and Core pin it. -->
+    <PackageReference Update="FSharp.Core" Version="8.0.100" />
   </ItemGroup>
 
 </Project>

@@ -9,6 +9,7 @@ open Xunit
 open Polars.FSharp
 open Kaminari.Seseragi.Lakehouse.Delta
 open Kaminari.Seseragi.Lakehouse.Engine
+open Polars.NET.Core.Storage
 
 let private numRecords (stats: string) =
     Assert.False(isNull stats, "the data file has no statistics")
@@ -30,7 +31,7 @@ let private assertKernelAgrees (path: string) (partitionColumns: string list) =
 
     for v in 0L .. latest.Version do
         let snapshot = Snapshot.Load(fs, Nullable v)
-        use expected = LazyFrame.ScanDelta(path, version = uint64 v).Collect()
+        use expected = LazyFrame.ScanDelta(path, version = v).Collect()
 
         Assert.Equal(v, snapshot.Version)
         Assert.Equal(expected.Height, liveRows snapshot)
@@ -57,19 +58,29 @@ let private assertKernelAgrees (path: string) (partitionColumns: string list) =
 
     latest
 
-/// A Parquet reader for the kernel built on the engine: scan the file, write its rows as JSON lines.
-type private EngineParquetReader(tablePath: string) =
-    member val Reads = ResizeArray<string>() with get
+/// A table's storage that records the checkpoint files read.
+type private CheckpointCounting(inner: IFileSystem) =
+    member val Reads = System.Collections.Concurrent.ConcurrentBag<string>() with get
 
-    interface IParquetReader with
-        member this.ReadAsJsonLines(path: string) =
-            this.Reads.Add path
-            let temp = Path.Combine(Path.GetTempPath(), $"seseragi_rows_{Guid.NewGuid():N}.ndjson")
-            try
-                LazyFrame.ScanParquet(Path.Combine(tablePath, path)).SinkNdJson temp
-                File.ReadAllBytes temp
-            finally
-                if File.Exists temp then File.Delete temp
+    interface IFileSystem with
+        member _.ListAsync(directory, startFrom, async, cancellationToken) = inner.ListAsync(directory, startFrom, async, cancellationToken)
+        member this.TryReadAllAsync(path, into, async, cancellationToken) =
+            if path.Contains ".checkpoint." || path.Contains "_sidecars/" then this.Reads.Add path
+            inner.TryReadAllAsync(path, into, async, cancellationToken)
+        member this.ReadRangeAsync(path, offset, destination, version, async, cancellationToken) =
+            if path.Contains ".checkpoint." || path.Contains "_sidecars/" then this.Reads.Add path
+            inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken)
+
+/// A whole file as an array (for assertions; the kernel reads into native memory), or null when missing.
+let private readAll (fs: IFileSystem) (path: string) : byte[] =
+    let into = System.Buffers.ArrayBufferWriter<byte>()
+    if fs.TryReadAll(path, into) then into.WrittenSpan.ToArray() else null
+
+/// Up to length bytes from offset as an array (for assertions), or null when the file is missing.
+let private readRange (fs: IFileSystem) (path: string) (offset: int64) (length: int) : byte[] =
+    let bytes = Array.zeroCreate<byte> length
+    let read = fs.ReadRange(path, offset, Span<byte>(bytes))
+    if read < 0 then null else bytes[.. read - 1]
 
 let private fileKeys (snapshot: Snapshot) =
     snapshot.Files
@@ -181,10 +192,12 @@ let private liveRowsFromFiles (path: string) (fs: IFileSystem) (snapshot: Snapsh
         let rows = Convert.ToInt64(df.Row(0).[0])
         let deleted =
             if isNull f.DeletionVector then 0L
-            else Kaminari.Seseragi.Lakehouse.Delta.Actions.DeletionVector.Read(fs, f.DeletionVector).Cardinality
+            else
+                use vector = Kaminari.Seseragi.Lakehouse.Delta.Actions.DeletionVector.Read(fs, f.DeletionVector)
+                vector.Cardinality
         rows - deleted)
 
-/// Tables written by Spark or Databricks, read through their checkpoints with the engine as Parquet reader.
+/// Tables written by Spark or Databricks, read through their checkpoints.
 /// expectedRows: the live row count when known; -1 to compare with the engine's own reader; -2 when the sample
 /// ships without its data files.
 [<Theory>]
@@ -198,14 +211,13 @@ let private liveRowsFromFiles (path: string) (fs: IFileSystem) (snapshot: Snapsh
 [<InlineData("with-short-dv", false, 7L)>]
 let ``Kernel reads tables other engines wrote`` (name: string, hasCheckpoint: bool, expectedRows: int64) =
     let path = sampleTable name
-    let fs = LocalFileSystem path
-    let reader = EngineParquetReader path
-    let snapshot = Snapshot.Load(fs, parquet = reader)
+    let fs = CheckpointCounting(LocalFileSystem path)
+    let snapshot = Snapshot.Load fs
 
-    Assert.Equal(hasCheckpoint, reader.Reads.Count > 0)
+    Assert.Equal(hasCheckpoint, fs.Reads.Count > 0)
 
     // The same state must come out of the JSON commits alone.
-    let fromCommits = Snapshot.Load fs
+    let fromCommits = Snapshot.Load(fs, Nullable(), false)
     let keys (s: Snapshot) =
         s.Files
         |> Seq.map (fun f ->
@@ -265,10 +277,9 @@ let ``Delta Acceptance Tests reader case`` (caseName: string, expectedName: stri
     let expectedVersion = metadata.RootElement.GetProperty("version").GetInt64()
 
     let fs = LocalFileSystem tablePath
-    let reader = EngineParquetReader tablePath
     let snapshot =
-        if expectedName = "latest" then Snapshot.Load(fs, parquet = reader)
-        else Snapshot.Load(fs, Nullable expectedVersion, reader)
+        if expectedName = "latest" then Snapshot.Load fs
+        else Snapshot.Load(fs, Nullable expectedVersion)
 
     Assert.Equal(expectedVersion, snapshot.Version)
     Assert.Equal(metadata.RootElement.GetProperty("min_reader_version").GetInt32(), snapshot.Protocol.MinReaderVersion)
@@ -302,7 +313,7 @@ let ``Delta Acceptance Tests content through the kernel scan`` (caseName: string
     Assert.Equal(expectedRaw.Height, actual.Height)
 
     // Order rows by the plain columns, then compare everything.
-    let snapshot = Snapshot.Load(LocalFileSystem tablePath, version, EngineParquetReader tablePath)
+    let snapshot = Snapshot.Load(LocalFileSystem tablePath, version)
     let sortColumns =
         snapshot.Schema.Fields
         |> Seq.filter (fun f -> f.Type :? Schema.PrimitiveType && f.Type.ToString() <> "binary" || f.Type :? Schema.DecimalType)
@@ -362,7 +373,7 @@ let ``Kernel scan reads files narrower than the table schema`` () =
 let ``Object store file system agrees with the local one`` (name: string) =
     let path = sampleTable name
     let local = LocalFileSystem path
-    use store = new Polars.NET.Core.Delta.ObjectStoreFileSystem(path)
+    use store = new Polars.NET.Core.Storage.ObjectStoreFileSystem(path)
     let fs = store :> IFileSystem
 
     for dir in [ "_delta_log"; "_delta_log/_sidecars"; ""; "no_such_directory" ] do
@@ -382,31 +393,30 @@ let ``Object store file system agrees with the local one`` (name: string) =
     Assert.Contains(fs.List("_delta_log", exactName), fun f -> f.Path = "_delta_log/" + exactName)
 
     let first = (local.List "_delta_log").[0].Path
-    let whole = local.ReadAll first
-    Assert.Equal<byte[]>(whole, fs.ReadAll first)
+    let whole = readAll local first
+    Assert.Equal<byte[]>(whole, readAll fs first)
     // An absolute URI, as the log may hold for files outside the table.
     let absolute = Uri(Path.Combine(path, first)).AbsoluteUri
-    Assert.Equal<byte[]>(whole, fs.ReadAll absolute)
-    Assert.Equal<byte[]>(whole, local.ReadAll absolute)
-    Assert.Equal<byte[]>(local.ReadRange(first, 5L, 20), fs.ReadRange(first, 5L, 20))
-    Assert.Equal<byte[]>(local.ReadRange(first, int64 whole.Length - 3L, 50), fs.ReadRange(first, int64 whole.Length - 3L, 50))
-    Assert.Empty(fs.ReadRange(first, int64 whole.Length + 10L, 5))
-    Assert.Null(fs.ReadAll "_delta_log/missing.json")
-    Assert.Null(fs.ReadRange("missing/missing.bin", 0L, 4))
+    Assert.Equal<byte[]>(whole, readAll fs absolute)
+    Assert.Equal<byte[]>(whole, readAll local absolute)
+    Assert.Equal<byte[]>(readRange local first 5L 20, readRange fs first 5L 20)
+    Assert.Equal<byte[]>(readRange local first (int64 whole.Length - 3L) 50, readRange fs first (int64 whole.Length - 3L) 50)
+    Assert.Empty(readRange fs first (int64 whole.Length + 10L) 5)
+    Assert.Null(readAll fs "_delta_log/missing.json")
+    Assert.Null(readRange fs "missing/missing.bin" 0L 4)
 
     // The same snapshot comes out, and deletion vectors read through range requests.
-    let reader = EngineParquetReader path
-    let viaLocal = Snapshot.Load(local, parquet = reader)
-    let viaStore = Snapshot.Load(fs, parquet = reader)
+    let viaLocal = Snapshot.Load local
+    let viaStore = Snapshot.Load fs
     Assert.Equal(viaLocal.Version, viaStore.Version)
     Assert.Equal<string list>(
         viaLocal.Files |> Seq.map (fun f -> f.Path) |> Seq.sort |> List.ofSeq,
         viaStore.Files |> Seq.map (fun f -> f.Path) |> Seq.sort |> List.ofSeq)
     for file in viaStore.Files do
         if not (isNull file.DeletionVector) then
-            Assert.Equal<int64[]>(
-                Kaminari.Seseragi.Lakehouse.Delta.Actions.DeletionVector.Read(local, file.DeletionVector).DeletedRows,
-                Kaminari.Seseragi.Lakehouse.Delta.Actions.DeletionVector.Read(fs, file.DeletionVector).DeletedRows)
+            use viaLocalRows = Kaminari.Seseragi.Lakehouse.Delta.Actions.DeletionVector.Read(local, file.DeletionVector)
+            use viaStoreRows = Kaminari.Seseragi.Lakehouse.Delta.Actions.DeletionVector.Read(fs, file.DeletionVector)
+            Assert.True(viaLocalRows.Rows.SetEquals(viaStoreRows.Rows))
 
 /// A table given as a URL takes the object-store road end to end: log, checkpoint, deletion vectors and data.
 [<Theory>]
@@ -513,7 +523,7 @@ let ``Change feed needs the feature unless waived`` () =
         (frame [4] "west").WriteDelta(path, mode = DeltaSaveMode.Append)
         Delta.Delete(path, pl.col "id" .< pl.lit 3)
 
-        let ex = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
+        let ex = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () ->
             Polars.NET.Core.Delta.DeltaKernelScan.ReadChangeFeed(path, 0L) |> ignore)
         Assert.Contains("not enabled", ex.Message)
         // The public API is the kernel: it refuses too (the old engine read such a table).
@@ -533,8 +543,8 @@ type KernelRow = { id: int; region: string; price: float }
 
 /// A LINQ query over the table read by the kernel; `scanned` receives the number of data files of each scan.
 let private kernelQuery (path: string) (scanned: ResizeArray<int>) =
-    let source = Polars.NET.Linq.Backend.Polars.DeltaKernelSource(path, Nullable(), Action<int>(scanned.Add))
-    Polars.NET.Linq.PolarsQuery<KernelRow>(source, FSharpRowCursorMaterializer(), Polars.NET.Linq.QueryLanguage.FSharp)
+    let source = Polars.NET.Core.Linq.Backend.DeltaKernelSource.Of(path, Nullable(), Action<int>(scanned.Add))
+    Polars.NET.Core.Linq.PolarsQuery<KernelRow>(source, FSharpRowCursorMaterializer(), Polars.NET.Core.Linq.QueryLanguage.FSharp)
 
 let private assertScanned (expected: int) (scanned: ResizeArray<int>) =
     Assert.NotEmpty scanned
@@ -573,9 +583,9 @@ let ``LINQ filters reach the kernel and skip files`` () =
         Assert.Equal<int list>([ 27..30 ], query { for r in q do where (r.price > 40.0); select r } |> ids)
         assertScanned 1 scanned
 
-        // No filter at all.
+        // No filter at all: the frame the source was made from, not a new scan.
         Assert.Equal(30, query { for r in q do select r } |> Seq.length)
-        assertScanned 3 scanned)
+        Assert.Empty scanned)
 
 // ---------------------------------------------------------------------------------------------------------------
 // Column mapping inside nested types
@@ -592,14 +602,14 @@ let ``Nested column mapping gets logical names back at every depth`` () =
         let oneElementList e = Polars.NET.Core.Wrappers.PolarsWrapper.ConcatList [| e |]
 
         // The data file, under physical names: col-s = struct{col-x, col-l: list<struct{col-z}>}, null in row 3;
-        // col-m = map<string, struct{col-v}> (a list of key/value entries).
+        // col-m = map<string, struct{col-v}> (a Parquet MAP, as Spark writes one).
         use source = DataFrame.create [| Series.create("id", [ 1; 2; 3 ]); Series.create("x", [ 10; 20; 30 ]); Series.create("z", [ "a"; "b"; "c" ]) |]
         let s =
             Polars.NET.Core.Wrappers.PolarsWrapper.IfElse(
                 Polars.NET.Core.Wrappers.PolarsWrapper.Eq(col "id", Polars.NET.Core.Wrappers.PolarsWrapper.Lit 3),
                 Polars.NET.Core.Wrappers.PolarsWrapper.LitNull(),
                 asStruct [ W(col "x", "col-x"); W(oneElementList (asStruct [ W(col "z", "col-z") ]), "col-l") ])
-        let m = oneElementList (asStruct [ W(col "z", "key"); W(asStruct [ W(col "x", "col-v") ], "value") ])
+        let m = Polars.NET.Core.Wrappers.PolarsWrapper.ListToMap(oneElementList (asStruct [ W(col "z", "key"); W(asStruct [ W(col "x", "col-v") ], "value") ]))
         let lf = Polars.NET.Core.Wrappers.PolarsWrapper.LazySelect(source.Lazy().CloneHandle(), [| W(col "id", "col-id"); W(s, "col-s"); W(m, "col-m") |])
         use physical = new DataFrame(Polars.NET.Core.Wrappers.PolarsWrapper.LazyCollect(lf, Polars.NET.Core.Enums.PlEngine.Auto))
         let dataFile = Path.Combine(path, "part-0.parquet")
@@ -633,12 +643,12 @@ let ``Nested column mapping gets logical names back at every depth`` () =
 
         use table = (new LazyFrame(Polars.NET.Core.Delta.DeltaKernelScan.Scan path)).Collect()
         use sorted = table.Sort(pl.col "id")
-        use json = Polars.NET.Core.Wrappers.PolarsWrapper.WriteJsonNativeMemory(sorted.Handle, Polars.NET.Core.Enums.PlJsonFormat.JsonLines)
+        use json = Polars.NET.Core.Json.ManagedJson.WriteJsonNativeMemory(sorted.Handle, Polars.NET.Core.Enums.PlJsonFormat.JsonLines)
         let lines = Text.Encoding.UTF8.GetString(json.Memory.Span).Split('\n', StringSplitOptions.RemoveEmptyEntries)
         Assert.Equal<string[]>(
-            [| """{"id":1,"s":{"x":10,"l":[{"z":"a"}]},"m":[{"key":"a","value":{"v":10}}]}"""
-               """{"id":2,"s":{"x":20,"l":[{"z":"b"}]},"m":[{"key":"b","value":{"v":20}}]}"""
-               """{"id":3,"s":null,"m":[{"key":"c","value":{"v":30}}]}""" |],
+            [| """{"id":1,"s":{"x":10,"l":[{"z":"a"}]},"m":{"a":{"v":10}}}"""
+               """{"id":2,"s":{"x":20,"l":[{"z":"b"}]},"m":{"b":{"v":20}}}"""
+               """{"id":3,"s":null,"m":{"c":{"v":30}}}""" |],
             lines))
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -678,7 +688,7 @@ let ``Tables the kernel commits are read by the engine at every version`` () =
 
         let expected = [ [ 1; 2; 3 ]; [ 1; 2; 3; 4; 5 ]; [ 4; 5 ] ]
         for version, ids in List.indexed expected do
-            use viaEngine = LazyFrame.ScanDelta(path, version = uint64 version).Collect()
+            use viaEngine = LazyFrame.ScanDelta(path, version = int64 version).Collect()
             use sorted = viaEngine.Sort(pl.col "id")
             Assert.Equal<int list>(ids, sorted.["id"].ToArray<int>() |> List.ofArray)
             Assert.Equal<string list>([ "id"; "region"; "price" ] |> List.sort, viaEngine.ColumnNames |> Seq.sort |> List.ofSeq)
@@ -743,13 +753,13 @@ let ``Kernel writes tables the engine reads: create, append, overwrite`` () =
         use third = typedFrame [ 6 ] "north"
         Assert.Equal(0L, kernelWrite path first Polars.NET.Core.Delta.KernelWriteMode.ErrorIfExists [| "region" |])
         Assert.Equal(1L, kernelWrite path second Polars.NET.Core.Delta.KernelWriteMode.Append null)
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () ->
             kernelWrite path third Polars.NET.Core.Delta.KernelWriteMode.ErrorIfExists null |> ignore) |> ignore
         Assert.Equal(2L, kernelWrite path third Polars.NET.Core.Delta.KernelWriteMode.Overwrite null)
 
         // The engine reads every version with the values written, types included.
         for version, expected in [ 0, [ first ]; 1, [ first; second ]; 2, [ third ] ] do
-            use viaEngine = LazyFrame.ScanDelta(path, version = uint64 version).Collect()
+            use viaEngine = LazyFrame.ScanDelta(path, version = int64 version).Collect()
             let columns = first.ColumnNames |> Seq.map pl.col |> List.ofSeq
             use actual = viaEngine.Select(columns).Sort(pl.col "id")
             use wanted = DataFrame.ConcatVertical(expected |> Seq.map (fun d -> d.Clone())).Sort(pl.col "id")
@@ -834,18 +844,17 @@ let ``Kernel checkpoints give the state of the log, and other readers use them``
         Assert.Equal(8L, hint.RootElement.GetProperty("version").GetInt64())
 
         // Through the checkpoint or from the commits alone, every version has the same state.
-        let fs = LocalFileSystem path
-        let reader = EngineParquetReader path
+        let fs = CheckpointCounting(LocalFileSystem path)
         for v in [ 4L; 5L; 8L; 10L ] do
-            let viaCheckpoint = Snapshot.Load(fs, Nullable v, reader)
-            let fromCommits = Snapshot.Load(fs, Nullable v)
+            let viaCheckpoint = Snapshot.Load(fs, Nullable v)
+            let fromCommits = Snapshot.Load(fs, Nullable v, false)
             let files (s: Snapshot) = s.Files |> Seq.map (fun f -> f.Path, f.Stats, f.Size, f.PartitionValues.["region"]) |> Seq.sort |> List.ofSeq
             Assert.Equal<(string * string * int64 * string) list>(files fromCommits, files viaCheckpoint)
             let tombstones (s: Snapshot) = s.Tombstones |> Seq.map (fun r -> r.Path) |> Seq.sort |> List.ofSeq
             Assert.Equal<string list>(tombstones fromCommits, tombstones viaCheckpoint)
             Assert.Equal(fromCommits.Metadata.SchemaString, viaCheckpoint.Metadata.SchemaString)
             Assert.Equal<string list>(List.ofSeq fromCommits.Metadata.Configuration.Keys, List.ofSeq viaCheckpoint.Metadata.Configuration.Keys)
-        Assert.True(reader.Reads.Count > 0)
+        Assert.True(fs.Reads.Count > 0)
 
         // The current engine reads the checkpoint with its own Parquet reader, and gets the same rows.
         assertKernelAgrees path [ "region" ] |> ignore
@@ -886,7 +895,7 @@ let ``Kernel cleans up the expired log after a checkpoint, and the table stays r
         use atSix = (new LazyFrame(Polars.NET.Core.Delta.DeltaKernelScan.Scan(path, Nullable 6L))).Collect()
         Assert.Equal(7L, atSix.Height)
         // A version whose log is gone cannot be read any more.
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () ->
             Polars.NET.Core.Delta.DeltaKernelScan.Scan(path, Nullable 2L) |> ignore) |> ignore
         // The current engine reads the cleaned table too.
         use viaEngine = LazyFrame.ScanDelta(path).Collect()

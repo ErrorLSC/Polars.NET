@@ -1,0 +1,1 @@
+T:System.Threading.Tasks.Parallel;Its loops wait at the end for a queued task of their own, which a caller outside the thread pool cannot run: on a busy pool the caller waits for a free worker. Use Kaminari.Sazanami.Concurrency.WorkGroup.For / ForAsync (AGENTS.md: work on the pool is help, never a dependency)

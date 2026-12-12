@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net10.0</TargetFrameworks>
+    <TargetFrameworks>net11.0</TargetFrameworks>
     <IsPackable>false</IsPackable>
     <GenerateProgramFile>true</GenerateProgramFile>
     <IsTestProject>true</IsTestProject>
@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="LeakCheck.fs" />
     <Compile Include="TestUtils.fs" />
     <Compile Include="BasicTests.fs" />
     <Compile Include="ExprTests.fs" />
@@ -32,13 +33,17 @@
     <Compile Include="SeseragiCatalogCredentialsTests.fs" />
     <Compile Include="SeseragiScanOptionsTests.fs" />
     <Compile Include="SeseragiRowTrackingIdentityTests.fs" />
+    <Compile Include="IcebergTests.fs" />
+    <Compile Include="IcebergWriteTests.fs" />
     <Compile Include="QueryTests.fs" />
     <Compile Include="ConfigTests.fs" />
     <Compile Include="DataFrameTests.fs" />
+    <Compile Include="EagerEngineTests.fs" />
     <Compile Include="AsyncTests.fs" />
     <Compile Include="StreamWriteTests.fs" />
     <Compile Include="StreamWriteTests.ParquetCsv.fs" />
     <Compile Include="StreamWriteTests.JsonAvro.fs" />
+    <Compile Include="AvroManagedTests.fs" />
     <Compile Include="TpchLinqTests.fs" />
     <Compile Include="LogicalPlanOptimizerTests.fs" />
     <Compile Include="GroupOrderRelaxationTests.fs" />
@@ -46,6 +51,9 @@
     <Compile Include="PredicatePushdownTests.fs" />
     <Compile Include="JoinReorderingTests.fs" />
     <Compile Include="SemiJoinReductionTests.fs" />
+    <Compile Include="ConstantFilterFoldingTests.fs" />
+    <Compile Include="SharedConsumerFiltersTests.fs" />
+    <Compile Include="JoinKeyPredicateTransferTests.fs" />
     <Compile Include="ScanFilterHintsTests.fs" />
     <Compile Include="AntiJoinRecognitionTests.fs" />
     <Compile Include="OuterJoinSimplificationTests.fs" />
@@ -55,10 +63,18 @@
     <Compile Include="GroupingSetsCascadeTests.fs" />
     <Compile Include="UnionAggregateFlatteningTests.fs" />
     <Compile Include="QueryNestedEntityTests.fs" />
+    <Compile Include="FSharp11ExpressionShapeTests.fs" />
     <Compile Include="EnumColumnTests.fs" />
     <Compile Include="SubqueryGraftingTests.fs" />
     <Compile Include="QueryOptionSemanticsTests.fs" />
     <Compile Include="DisplayTests.fs" />
+    <Compile Include="MapTypeTests.fs" />
+    <Compile Include="SqlParserTests.fs" />
+    <Compile Include="SqlExpressionTests.fs" />
+    <Compile Include="SqlQueryTests.fs" />
+    <Compile Include="SparkExpressionTests.fs" />
+    <Compile Include="ParquetEngineOptionsTests.fs" />
+    <Compile Include="LakeAsyncTests.fs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -73,6 +89,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\Seseragi.Files.Tests\TestData\excel\calamine\*.xlsb" Link="TestData\excel\calamine\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\excel\calamine\issues.xls" Link="TestData\excel\calamine\issues.xls" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.FSharp\Polars.FSharp.fsproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Lakehouse\Seseragi.Lakehouse.csproj" />
   </ItemGroup>

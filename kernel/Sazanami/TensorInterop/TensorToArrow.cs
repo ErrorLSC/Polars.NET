@@ -5,7 +5,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Arrow;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 
 namespace Kaminari.Sazanami.TensorInterop;
 
@@ -30,7 +31,7 @@ public static partial class ArrowTensorInterop
             // memcpy 2
             dataBuffer = new ArrowBuffer.Builder<byte>(byteLength)
                             .Append(MemoryMarshal.AsBytes(flatSpan))
-                            .Build();
+                            .Build(PooledArrowAllocator.Instance);
         }
         finally
         {
@@ -79,7 +80,7 @@ public static partial class ArrowTensorInterop
 
         ArrowBuffer dataBuffer = new ArrowBuffer.Builder<byte>(byteLength)
                                     .Append(MemoryMarshal.AsBytes(span))
-                                    .Build();
+                                    .Build(PooledArrowAllocator.Instance);
 
         var arrayData = new ArrayData(
             dataType: arrowType,

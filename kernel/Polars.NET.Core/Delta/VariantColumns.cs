@@ -1,8 +1,10 @@
-using System.Buffers;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Buffers;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
-using Kaminari.Seseragi.Lakehouse.Variant;
+using Kaminari.Sazanami.Variants;
+using Kaminari.Sazanami.Data.Mapping;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
@@ -54,23 +56,19 @@ internal static class VariantColumns
             (PrimitiveType, StructArray variant) => Json(variant),
             (DeltaStructType s, StructArray structs) => Struct(structs, s),
             (DeltaArrayType a, LargeListArray list) => List(list, a.ElementType),
-            (DeltaMapType m, LargeListArray list) => List(list, new DeltaStructType(
-            [
-                new StructField { Name = "key", Type = m.KeyType },
-                new StructField { Name = "value", Type = m.ValueType },
-            ])),
+            (DeltaMapType m, MapArray map) => Map(map, m),
             _ => throw new PolarsException($"A variant column came back from the engine as {array.Data.DataType.Name}, not as a struct of binaries."),
         };
 
         // Variants (structs of their value and metadata binaries) as JSON strings. A null variant is a null struct
         // (the binaries under it hold placeholders) and stays null.
-        static StringViewArray Json(StructArray variants)
+        static IArrowArray Json(StructArray variants)
         {
             var type = (ArrowStructType)variants.Data.DataType;
             IArrowArray value = variants.Fields[type.GetFieldIndex("value")];
             IArrowArray metadata = variants.Fields[type.GetFieldIndex("metadata")];
-            var builder = new StringViewArray.Builder();
-            var text = new ArrayBufferWriter<byte>();
+            using var builder = new NativeBinaryViewBuilder(StringViewType.Default);
+            using var text = new NativeBufferWriter(256);
             for (int i = 0; i < variants.Length; i++)
             {
                 if (variants.IsNull(i))
@@ -79,19 +77,11 @@ internal static class VariantColumns
                     continue;
                 }
                 text.ResetWrittenCount();
-                VariantJson.Write(Bytes(metadata, i), Bytes(value, i), text);
+                VariantJson.Write(BinaryValues.Of(metadata, i), BinaryValues.Of(value, i), text);
                 builder.Append(text.WrittenSpan);
             }
-            return builder.Build();
+            return builder.ExportArray();
         }
-
-        static ReadOnlySpan<byte> Bytes(IArrowArray binaries, int index) => binaries switch
-        {
-            BinaryViewArray view => view.GetBytes(index),
-            LargeBinaryArray large => large.GetBytes(index),
-            BinaryArray plain => plain.GetBytes(index),
-            _ => throw new PolarsException($"A variant's binaries came back from the engine as {binaries.Data.DataType.Name}."),
-        };
 
         // A struct's children are slices of the struct's rows: converted one by one, the struct rebuilt around them.
         static StructArray Struct(StructArray structs, DeltaStructType type)
@@ -108,6 +98,24 @@ internal static class VariantColumns
             return new StructArray(new ArrowStructType(fields), structs.Length, children, validity, nulls);
         }
 
+        // A map's entries converted as a struct of its key and value (all of them, as for a list), its offsets kept.
+        static MapArray Map(MapArray map, DeltaMapType type)
+        {
+            StructArray entries = Struct(map.KeyValues, new DeltaStructType(
+            [
+                new StructField { Name = "key", Type = type.KeyType },
+                new StructField { Name = "value", Type = type.ValueType },
+            ]));
+            var offsets = new ArrowBuffer.Builder<int>(map.Length + 1);
+            offsets.Append(map.ValueOffsets);
+            var (validity, nulls) = Validity(map);
+            var source = (Apache.Arrow.Types.MapType)map.Data.DataType;
+            var entryFields = ((ArrowStructType)entries.Data.DataType).Fields;
+            var mapType = new Apache.Arrow.Types.MapType(new Field(source.KeyField.Name, entryFields[0].DataType, false),
+                new Field(source.ValueField.Name, entryFields[1].DataType, true), source.KeySorted);
+            return new MapArray(mapType, map.Length, offsets.Build(PooledArrowAllocator.Instance), entries, validity, nulls);
+        }
+
         // A list's offsets point into its whole values array (not sliced): all of it is converted, the offsets kept.
         static LargeListArray List(LargeListArray list, DeltaType elementType)
         {
@@ -116,7 +124,7 @@ internal static class VariantColumns
             offsets.Append(list.ValueOffsets);
             var (validity, nulls) = Validity(list);
             var listType = new LargeListType(new Field(((LargeListType)list.Data.DataType).ValueField.Name, values.Data.DataType, true));
-            return new LargeListArray(listType, list.Length, offsets.Build(), values, validity, nulls);
+            return new LargeListArray(listType, list.Length, offsets.Build(PooledArrowAllocator.Instance), values, validity, nulls);
         }
 
         // The validity bitmap of an array from its first row on (the array may be a slice), and its null count.
@@ -125,7 +133,7 @@ internal static class VariantColumns
             if (array.NullCount == 0) return (ArrowBuffer.Empty, 0);
             var bitmap = new ArrowBuffer.BitmapBuilder(array.Length);
             for (int i = 0; i < array.Length; i++) bitmap.Append(!array.IsNull(i));
-            return (bitmap.Build(), array.NullCount);
+            return (bitmap.Build(PooledArrowAllocator.Instance), array.NullCount);
         }
     }
 }

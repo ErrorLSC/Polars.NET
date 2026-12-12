@@ -1,8 +1,11 @@
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Polars.NET.Core.Arrow;
-using Kaminari.Sazanami.Arrow;
-using Kaminari.Sazanami.Data;
+using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Data.Database;
+using Kaminari.Sazanami.Data.Mapping;
 
 namespace Polars.CSharp;
 
@@ -23,14 +26,14 @@ public partial class LazyFrame : IDisposable
     /// Scan Enumberable As LazyFrame
     /// </summary>
     /// <returns></returns>
-    public static LazyFrame ScanEnumerable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.Interfaces)] T>(
+    public static LazyFrame ScanEnumerable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         IEnumerable<T> data, 
         Schema? schema = null, 
         int batchSize = 100_000,
         bool useBuffered = false)
     {
         // 1. Get Schema (Cached)
-        schema ??= ArrowConverter.GetSchemaFromType<T>();
+        schema ??= ArrowRowBuilder<T>.Schema;
 
         IEnumerable<RecordBatch> SafeGenerator()
         {
@@ -44,7 +47,7 @@ public partial class LazyFrame : IDisposable
 
             if (!hasYielded)
             {
-                yield return ArrowConverter.GetEmptyBatch<T>();
+                yield return ArrowStreamingExtensions.EmptyBatch<T>();
             }
         }
 
@@ -61,8 +64,10 @@ public partial class LazyFrame : IDisposable
     }
 
     /// <summary>
-    /// Scan RecordBatch Stream
-    /// If schema is provied, first batch won't be consumed for getting schema.
+    /// A lazy scan of a stream of record batches of <paramref name="schema"/>'s columns and types. A stream is read once:
+    /// the first run of the query reads it (each batch is released once handed to the engine), a later run fails
+    /// with an error saying so; to run a query again, collect it once and reuse the frame, or scan a source that can be
+    /// opened again (<see cref="ScanDatabase(Func{System.Data.IDataReader}, int)"/>, <see cref="ScanEnumerable"/>).
     /// </summary>
     public static LazyFrame ScanRecordBatches(IEnumerable<RecordBatch> stream, Schema schema)
     {

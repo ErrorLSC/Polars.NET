@@ -124,3 +124,15 @@ type ConfigTests () =
         Assert.Contains("pl-expr-tree", exprHtml)
         let exprDump = invokeToDump expr
         Assert.NotNull(exprDump)
+    [<Fact>]
+    [<Trait("Config", "MemoryBudget")>]
+    member _.``The streaming engine's memory budget is set in megabytes, the fraction defaulting to half`` () =
+        Config.restoreDefaults()
+        try
+            Assert.Equal(Some 0.5, Option.ofNullable CoreConfig.OOCMemoryBudgetFraction)
+            Config.withConfig [ Config.memoryBudget (ChunkSet.Set 1500UL) ] (fun () ->
+                Assert.Equal(Some "1500", Config.tryGet "POLARS_OOC_MEMORY_BUDGET_MB"))
+            Assert.Null(Config.tryGet "POLARS_OOC_MEMORY_BUDGET_MB" |> Option.toObj)
+            Assert.Equal(Some 0.5, Option.ofNullable CoreConfig.OOCMemoryBudgetFraction)
+        finally
+            Config.restoreDefaults()

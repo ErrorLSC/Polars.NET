@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -145,12 +146,24 @@ public class LogCleanupTests
         }
         // A sidecar a remaining checkpoint refers to, and two nobody refers to: one old, one recent.
         string referencing = "_delta_log/00000000000000000004.checkpoint.11111111-1111-1111-1111-111111111111.json";
-        fs.Put(referencing, """{"checkpointMetadata":{"version":4}}""" + "\n" + """{"sidecar":{"path":"kept.parquet","sizeInBytes":1,"modificationTime":1}}""");
-        fs.Put("_delta_log/_sidecars/kept.parquet", "x");
+        // (A whole checkpoint of version 4, which may be chosen over the written one: commit 0's protocol and metadata,
+        // the files in the sidecar.)
+        byte[] kept = CheckpointParquet.Write(CheckpointParquet.Classic(),
+            [.. Enumerable.Range(1, 4).Select(v => $$$"""{"add":{"path":"f{{{v}}}.parquet","size":0,"modificationTime":0,"dataChange":false}}""")]);
+        fs.Put(referencing, string.Join("\n",
+            """{"checkpointMetadata":{"version":4}}""",
+            System.Text.Encoding.UTF8.GetString(fs.ReadAll("_delta_log/00000000000000000000.json")!).Trim(),
+            $$$"""{"sidecar":{"path":"kept.parquet","sizeInBytes":{{{kept.Length}}},"modificationTime":1}}"""));
+        fs.PutBytes("_delta_log/_sidecars/kept.parquet", kept);
         fs.Put("_delta_log/_sidecars/orphan.parquet", "x");
         fs.Put("_delta_log/_sidecars/fresh.parquet", "x", DateTimeOffset.UtcNow.AddDays(40));
+        // A sidecar named by a URI, as other writers may name it, is the same file name in _sidecars.
+        Snapshot loaded = Snapshot.Load(fs);
+        fs.Put(referencing, System.Text.Encoding.UTF8.GetString(fs.ReadAll(referencing)!)
+            + "\n" + """{"sidecar":{"path":"s3://bucket/table/_delta_log/_sidecars/by%20uri.parquet","sizeInBytes":1,"modificationTime":1}}""");
+        fs.Put("_delta_log/_sidecars/by uri.parquet", "x");
 
-        IReadOnlyList<string> deleted = LogCleanup.Run(fs, Snapshot.Load(fs), DateTimeOffset.UtcNow.AddDays(31));
+        IReadOnlyList<string> deleted = LogCleanup.Run(fs, loaded, DateTimeOffset.UtcNow.AddDays(31));
 
         string[] log = [.. fs.List("_delta_log").Select(f => f.Path)];
         Assert.Contains(latestCheckpoint!, log);           // the boundary (version 4) stays
@@ -159,7 +172,7 @@ public class LogCleanupTests
         Assert.DoesNotContain("_delta_log/00000000000000000003.json", log);
         Assert.Contains("_delta_log/00000000000000000004.json", log);
         string[] sidecars = [.. fs.List("_delta_log/_sidecars").Select(f => f.Path)];
-        Assert.Equal(["_delta_log/_sidecars/fresh.parquet", "_delta_log/_sidecars/kept.parquet"], sidecars);
+        Assert.Equal(["_delta_log/_sidecars/by uri.parquet", "_delta_log/_sidecars/fresh.parquet", "_delta_log/_sidecars/kept.parquet"], sidecars);
         Assert.Contains("_delta_log/_sidecars/orphan.parquet", deleted);
     }
 }

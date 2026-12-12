@@ -105,7 +105,10 @@ module internal SchemaInference =
             else
                 match fn with
                 | ScalarFunction.BitLeftShift
-                | ScalarFunction.BitRightShift ->
+                | ScalarFunction.BitRightShift
+                // A group's distinct values (Distinct in a group chain) are of the values' type: a sum over them is
+                // checked as any other.
+                | ScalarFunction.Unique ->
                     match args with
                     | left :: _ -> inferScalarType schema left
                     | [] -> LogicalType.Unknown
@@ -130,6 +133,20 @@ module internal SchemaInference =
                         | LogicalType.ListOf element -> element
                         | _ -> LogicalType.Unknown
                     | [] -> LogicalType.Unknown
+                // A map's value, keys and values take its declared types.
+                | ScalarFunction.MapGet
+                | ScalarFunction.MapKeys
+                | ScalarFunction.MapValues ->
+                    match args with
+                    | map :: _ ->
+                        match inferScalarType schema map with
+                        | LogicalType.Arrow(:? Apache.Arrow.Types.MapType as m) ->
+                            match fn with
+                            | ScalarFunction.MapGet -> LogicalType.Arrow m.ValueField.DataType
+                            | ScalarFunction.MapKeys -> LogicalType.ListOf(LogicalType.Arrow m.KeyField.DataType)
+                            | _ -> LogicalType.ListOf(LogicalType.Arrow m.ValueField.DataType)
+                        | _ -> LogicalType.Unknown
+                    | [] -> LogicalType.Unknown
                 | _ -> returnType
 
         | ScalarExpr.Aggregation(kind, innerOpt, _) ->
@@ -145,10 +162,15 @@ module internal SchemaInference =
             | AggKind.Std _
             | AggKind.Var _ -> LogicalTypes.Float64
             | AggKind.Sum
+            | AggKind.SumOrNull
             | AggKind.Min
             | AggKind.Max
+            | AggKind.MinNanLargest
+            | AggKind.MaxNanLargest
             | AggKind.First
             | AggKind.Last
+            | AggKind.FirstNonNull
+            | AggKind.LastNonNull
             | AggKind.Quantile _
             | AggKind.List ->
                 match innerOpt with
@@ -171,17 +193,23 @@ module internal SchemaInference =
             | _ -> LogicalType.Unknown
         | ScalarExpr.Slice _ -> LogicalType.Unknown
 
-        | ScalarExpr.Subquery(_, kind) ->
+        | ScalarExpr.Subquery(_, plan, kind) ->
             match kind with
-            | SubqueryKind.Exists _
-            | SubqueryKind.InSubquery _ -> LogicalTypes.Boolean
-            | SubqueryKind.ScalarScalar -> LogicalType.Unknown
+            | SubqueryKind.Exists
+            | SubqueryKind.In _ -> LogicalTypes.Boolean
+            | SubqueryKind.Scalar ->
+                match (inferPlanSchema plan).Fields with
+                | [ field ] -> field.DataType
+                | _ -> LogicalType.Unknown
+        | ScalarExpr.OuterColumn(_, _, dataType) -> dataType
 
         | ScalarExpr.Alias(inner, _) -> inferScalarType schema inner
         | ScalarExpr.Udf(_, _, returnType, _) -> returnType
         | ScalarExpr.InList _ -> LogicalTypes.Boolean
-        | ScalarExpr.EnumConvert(conversion, _, mapping) ->
+        | ScalarExpr.EnumConvert(conversion, inner, mapping) ->
             match conversion with
+            | EnumConversion.Ordered -> inferScalarType schema inner
+            | EnumConversion.IsDefined -> LogicalTypes.Boolean
             | EnumConversion.ToValue -> mapping.Underlying
             | EnumConversion.FromValue -> LogicalType.Enum mapping.Categories
             | EnumConversion.ToName -> LogicalTypes.String
@@ -191,7 +219,7 @@ module internal SchemaInference =
     // =========================================================================
 
     /// The schema of a plan's output, inferred once per node within a compilation (see PlanSchemaCache).
-    let rec inferPlanSchema (plan: LogicalPlan) : LogicalSchema =
+    and inferPlanSchema (plan: LogicalPlan) : LogicalSchema =
         match PlanSchemaCache.Current with
         | null -> computePlanSchema plan
         | cache ->
@@ -261,7 +289,7 @@ module internal SchemaInference =
                 Fields = updatedFields @ brandNewFields
             }
 
-        | LogicalPlan.Join(left, right, _, _, how, suffixOpt, _, _) ->
+        | LogicalPlan.Join(left, right, _, _, how, suffixOpt, _, _, joinOrdered) ->
             match how with
             | JoinKind.Semi
             | JoinKind.Anti -> inferPlanSchema left

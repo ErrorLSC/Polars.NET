@@ -1,0 +1,1162 @@
+using System.Diagnostics;
+using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Excel;
+using Kaminari.Seseragi.Files.Ipc;
+using Kaminari.Seseragi.Files.Json;
+using Kaminari.Seseragi.Files.Orc;
+using Kaminari.Seseragi.Files.Parquet;
+using Xunit.Abstractions;
+using static Polars.CSharp.Polars;
+
+namespace Polars.Config.Tests;
+
+/// <summary>
+/// Blocking calls finish on a thread pool with no worker to spare: every worker but the caller's own is held and the
+/// pool may not grow, so work a blocking call queued to the pool and then waits for never runs unless the caller does
+/// it itself. Work on the pool is help, never a dependency (a caller on a busy pool — a web server, a parallel loop,
+/// parallel tests — otherwise waits for the pool to add threads, about one a second). The pool's limits are
+/// process-wide, hence here, in the serial project.
+/// </summary>
+public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
+{
+    // A call that needs a worker of its own waits until the held workers let go after this long.
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
+
+    private const int Rows = 20_000;
+
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"starved_pool_{Guid.NewGuid():N}");
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_dir)) Directory.Delete(_dir, true);
+    }
+
+    private static readonly string[] Finishing =
+    [
+        "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
+        "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
+        "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
+        "parquet typed reader", "parquet reader, rows filtered", "parquet reader, source not local, rows by the page index", "parquet reader, a row group in slices",
+        "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
+        "avro dataset reader", "orc dataset reader", "orc dataset reader, a stripe in slices", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
+        "orc dataset united", "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
+        "iceberg publish (a copy)",
+        "csv writer", "json writer", "csv dataset writer", "json dataset writer", "ipc writer",
+        "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
+        "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
+        "database read (prefetched batches)", "ordered maps, stopped early",
+        "iceberg compaction, groups side by side", "delta optimize, bins side by side",
+        "excel writer", "excel reader", "excel reader, stream that cannot seek",
+        "excel reader, ods", "excel reader, xls", "excel workbook sheets, ods", "excel workbook sheets, xls",
+        "parquet writer, Bloom filters and order checked", "parquet writer, encrypted",
+        "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
+        "parquet footers, tails read", "parquet footers, sizes listed",
+    ];
+
+    // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
+    // (a caller's, a long-running one) cannot.
+    private static readonly string[] Places = ["on a pool thread", "on a thread of its own"];
+
+    public static IEnumerable<object[]> Calls() => Finishing.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    [Theory]
+    [MemberData(nameof(Calls))]
+    public void A_blocking_call_finishes_with_no_worker_to_spare(string call, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        TimeSpan took = Measure(Arrange(call), place, spare: 0);
+        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"{call} {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): work it queued to the pool ran only once the held workers let go.");
+    }
+
+    private static readonly string[] AsyncCalls = ["ipc stream write async", "ipc sink async", "parquet sink async"];
+
+    public static IEnumerable<object[]> Asynchronous() => AsyncCalls.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// An asynchronous call waited for with one worker of the pool free (its continuations' worker) finishes: none of its
+    /// parts holds a worker while it waits for another (native output written on a thread of its own, its pump on the
+    /// pool), so one is enough.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Asynchronous))]
+    public void An_async_call_finishes_with_one_worker_to_spare(string call, string place)
+    {
+        // Output past the pipe's pause threshold (about 1 MB): the native writer waits for the pump.
+        DataFrame frame = Frame(200_000);
+        Func<Stream, Task> write = call switch
+        {
+            "ipc stream write async" => stream => frame.WriteIpcStreamAsync(stream),
+            "ipc sink async" => stream => frame.Lazy().SinkIpcAsync(stream),
+            "parquet sink async" => stream => frame.Lazy().SinkParquetAsync(stream, ParquetCompression.None),
+            _ => throw new ArgumentException(call),
+        };
+        long written = 0;
+        TimeSpan took = Measure(() =>
+        {
+            using var stream = new MemoryStream();
+            write(stream).GetAwaiter().GetResult();
+            written = stream.Length;
+        }, place, spare: 1);
+        frame.Dispose();
+        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms, {written} bytes");
+        Assert.True(written > 2 << 20, $"{call} wrote {written} bytes: too few to fill the pipe");
+        Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+    }
+
+    public static IEnumerable<object[]> AllPlaces() => Places.Select(place => (object[])[place]);
+
+    private static readonly string[] ManagedAsyncWrites = ["parquet writer async, caller's batches", "parquet writer async, writer's batches", "parquet typed writer async"];
+
+    public static IEnumerable<object[]> ManagedAsynchronous() => ManagedAsyncWrites.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// A managed asynchronous write (its row groups written behind as tasks), waited for with one worker of the pool
+    /// free, finishes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ManagedAsynchronous))]
+    public void A_managed_async_write_finishes_with_one_worker_to_spare(string call, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        TimeSpan took = Measure(() =>
+        {
+            using var stream = File.Create(At("w.parquet"));
+            switch (call)
+            {
+                case "parquet typed writer async":
+                    ParquetWriter.WriteRowsAsync(stream, AsyncRows(Make(Rows)), new ParquetWriteOptions { RowGroupRows = 4096, BatchOwnership = BatchOwnership.Writer })
+                        .GetAwaiter().GetResult();
+                    break;
+                default:
+                    var ownership = call.EndsWith("caller's batches") ? BatchOwnership.Caller : BatchOwnership.Writer;
+                    ParquetWriter.WriteAsync(stream, SortedIds(1000).Schema, Batches(), new ParquetWriteOptions { RowGroupRows = 30_000, BatchOwnership = ownership })
+                        .GetAwaiter().GetResult();
+                    break;
+            }
+        }, place, spare: 1);
+        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+
+        static async IAsyncEnumerable<RecordBatch> Batches()
+        {
+            for (int k = 0; k < 8; k++)
+            {
+                await Task.Yield();
+                yield return SortedIds(20_000);
+            }
+        }
+
+        static async IAsyncEnumerable<Row> AsyncRows(Row[] rows)
+        {
+            foreach (Row row in rows)
+            {
+                if (row.Id % 4096 == 0) await Task.Yield();
+                yield return row;
+            }
+        }
+    }
+
+    private static readonly string[] AsyncDatasetWrites =
+    [
+        "parquet dataset writer", "csv dataset writer", "json dataset writer", "ipc dataset writer", "avro dataset writer",
+        "parquet typed dataset writer", "csv typed dataset writer", "json typed dataset writer", "ipc typed dataset writer", "avro typed dataset writer",
+    ];
+
+    public static IEnumerable<object[]> AsynchronousDatasetWrites() => AsyncDatasetWrites.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// An asynchronous dataset write to a local store, waited for with no worker of the pool to spare, finishes: its rows
+    /// are grouped and encoded on the calling thread, a file published there when no helper takes it (no hop to the pool).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AsynchronousDatasetWrites))]
+    public void An_async_dataset_write_finishes_with_no_worker_to_spare(string call, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        string path = At("d");
+        Func<Task> write = call switch
+        {
+            "parquet dataset writer" => () => ParquetDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "csv dataset writer" => () => CsvDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "json dataset writer" => () => JsonDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "ipc dataset writer" => () => IpcDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "avro dataset writer" => () => AvroDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "parquet typed dataset writer" => () => ParquetDatasetWriter.WriteRowsAsync(path, Make(Rows), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "csv typed dataset writer" => () => CsvDatasetWriter.WriteRowsAsync(path, Make(Rows), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "json typed dataset writer" => () => JsonDatasetWriter.WriteRowsAsync(path, Make(Rows), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "ipc typed dataset writer" => () => IpcDatasetWriter.WriteRowsAsync(path, Make(Rows), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }),
+            _ => () => AvroDatasetWriter.WriteRowsAsync(path, Make(Rows), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }),
+        };
+        TimeSpan took = Measure(() => write().GetAwaiter().GetResult(), place, spare: 0);
+        output.WriteLine($"{call} async {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"{call} async {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s).");
+        Assert.Equal(4, Directory.GetDirectories(path).Length);
+    }
+
+    private static readonly Schema PartedSchema = new(
+        [new Apache.Arrow.Field("Id", Apache.Arrow.Types.Int64Type.Default, false), new Apache.Arrow.Field("Part", Apache.Arrow.Types.StringType.Default, false)], null);
+
+    // Batches of rows in 4 parts, made on the caller's thread (no hop to the pool of their own).
+    private static async IAsyncEnumerable<RecordBatch> PartedBatches()
+    {
+        for (int b = 0; b < 4; b++)
+        {
+            await Task.CompletedTask;
+            int rows = Rows / 4, first = b * rows;
+            yield return new RecordBatch(PartedSchema,
+            [
+                new Int64Array.Builder().AppendRange(Enumerable.Range(first, rows).Select(i => (long)i)).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance),
+                new StringArray.Builder().AppendRange(Enumerable.Range(first, rows).Select(i => $"p{i % 4}")).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance),
+            ], rows);
+        }
+    }
+
+    private static readonly string[] AsyncClosedSources = ["parquet", "csv", "json", "ipc", "avro", "orc"];
+
+    public static IEnumerable<object[]> AsynchronouslyClosedSources() => AsyncClosedSources.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// A blocking dataset read whose store opens sources that close only asynchronously, and need the pool to (an
+    /// outside store's), finishes with no worker of the pool to spare: a file let go starts its source's disposal and
+    /// does not wait for it; every source is closed once the pool is free again.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AsynchronouslyClosedSources))]
+    public void A_dataset_read_of_sources_closed_asynchronously_finishes_with_no_worker_to_spare(string format, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        string glob = format switch
+        {
+            "orc" => OrcCopies("d"),
+            _ => DatasetOf(format),
+        };
+        var store = new ClosedAsynchronously(new Kaminari.Seseragi.Files.IO.LocalFileStore());
+        long expected = format == "orc" ? 7500 : Rows;
+        TimeSpan took = Measure(() =>
+        {
+            long rows;
+            switch (format)
+            {
+                case "parquet": { using var d = ParquetDataset.Open(glob, new ParquetDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "csv": { using var d = CsvDataset.Open(glob, new CsvDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "json": { using var d = JsonDataset.Open(glob, new JsonDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "ipc": { using var d = IpcDataset.Open(glob, new IpcDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "avro": { using var d = AvroDataset.Open(glob, new AvroDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                default: { using var d = OrcDataset.Open(glob, new OrcDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+            }
+            Assert.Equal(expected, rows);
+        }, place, spare: 0);
+        output.WriteLine($"{format} dataset read, sources closed asynchronously, {place}: {took.TotalMilliseconds:F0} ms, {store.Opened} sources");
+        Assert.True(took < Limit, $"{format} dataset read {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): a source's disposal was waited for.");
+        Assert.True(store.Opened > 0);
+        for (var waited = Stopwatch.StartNew(); store.Closed < store.Opened && waited.Elapsed < TimeSpan.FromSeconds(10);) Thread.Sleep(10);
+        Assert.Equal(store.Opened, store.Closed);
+    }
+
+    /// <summary>
+    /// Iceberg's position deletes read blocking from a store whose sources close only asynchronously, and need the pool
+    /// to, finish with no worker of the pool to spare: the delete file's source is let go without waiting for its
+    /// disposal, which ends once the pool is free again.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AllPlaces))]
+    public void Position_deletes_read_from_sources_closed_asynchronously_finish_with_no_worker_to_spare(string place)
+    {
+        Directory.CreateDirectory(_dir);
+        string deletes = At("deletes.parquet");
+        var path = new StringArray.Builder().AppendRange(["data.parquet", "data.parquet", "other.parquet"]).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var pos = new Int64Array.Builder().AppendRange([2L, 7L, 1L]).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var schema = new Schema([new Apache.Arrow.Field("file_path", path.Data.DataType, false), new Apache.Arrow.Field("pos", pos.Data.DataType, false)], null);
+        using (var batch = new RecordBatch(schema, [path, pos], 3))
+        using (var writer = ParquetWriter.Create(File.Create(deletes), schema))
+        {
+            writer.Write(batch);
+            writer.Complete();
+        }
+        Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.ContentFile Entry(string at, Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.FileContent content, long rows, long size) => new()
+        {
+            Status = Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.EntryStatus.Added, DataSequenceNumber = 1, FileSequenceNumber = 1, Content = content,
+            FilePath = at, FileFormat = "PARQUET", SpecId = 0, Partition = [], RecordCount = rows, FileSizeInBytes = size,
+        };
+        var task = new Kaminari.Seseragi.Lakehouse.Iceberg.Scan.ScanTask(
+            Entry("data.parquet", Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.FileContent.Data, 10, 100),
+            [Entry(deletes, Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.FileContent.PositionDeletes, 3, new FileInfo(deletes).Length)], null, []);
+        var store = new ClosedAsynchronously(new Kaminari.Seseragi.Files.IO.LocalFileStore());
+        long kept = 0;
+        TimeSpan took = Measure(() => kept = new Kaminari.Seseragi.Lakehouse.Iceberg.Scan.PositionDeletes(store, static p => p).Kept(task)!.RowCount, place, spare: 0);
+        output.WriteLine($"position deletes, source closed asynchronously, {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"position deletes {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): a source's disposal was waited for.");
+        Assert.Equal(8, kept);
+        Assert.Equal(1, store.Opened);
+        for (var waited = Stopwatch.StartNew(); store.Closed < store.Opened && waited.Elapsed < TimeSpan.FromSeconds(10);) Thread.Sleep(10);
+        Assert.Equal(1, store.Closed);
+    }
+
+    /// <summary>A dataset of the format written under d (4 partitions), its glob.</summary>
+    private string DatasetOf(string format)
+    {
+        string path = At("d");
+        switch (format)
+        {
+            case "parquet":
+                ParquetDatasetWriter.WriteRows(path, Make(Rows), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.parquet";
+            case "csv":
+                CsvDatasetWriter.WriteRows(path, Make(Rows), new CsvDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.csv";
+            case "json":
+                JsonDatasetWriter.WriteRows(path, Make(Rows), new JsonDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.json*";
+            case "ipc":
+                IpcDatasetWriter.WriteRows(path, Make(Rows), new IpcDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.arrow";
+            default:
+                AvroDatasetWriter.WriteRows(path, Make(Rows), new AvroDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.avro";
+        }
+    }
+
+    /// <summary>
+    /// A local store whose sources are only <see cref="IAsyncDisposable"/>, their disposal finishing on the pool (as an
+    /// outside store's might); read as local files are (local limits, mapped, small reads cheap: a remote store's blocking
+    /// reads wait for the pool anyway).
+    /// </summary>
+    private sealed class ClosedAsynchronously(Kaminari.Seseragi.Files.IO.LocalFileStore inner)
+        : Kaminari.Seseragi.Files.IO.IFileStore, Kaminari.Seseragi.Files.IO.IDirectoryAware, Kaminari.Seseragi.Files.IO.ILocalFileStore
+    {
+        public bool IsDirectory(string path) => ((Kaminari.Seseragi.Files.IO.IDirectoryAware)inner).IsDirectory(path);
+
+        private int _opened, _closed;
+
+        public int Opened => Volatile.Read(ref _opened);
+
+        public int Closed => Volatile.Read(ref _closed);
+
+        public bool CanList => inner.CanList;
+
+        public IAsyncEnumerable<Kaminari.Seseragi.Files.IO.StoredFile> ListAsync(string prefix, bool recursive, CancellationToken cancellationToken = default) =>
+            inner.ListAsync(prefix, recursive, cancellationToken);
+
+        public ValueTask<Kaminari.Seseragi.Files.IO.StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) => inner.StatAsync(path, cancellationToken);
+
+        public async ValueTask<Kaminari.Seseragi.Files.IO.IRandomAccess> OpenAsync(Kaminari.Seseragi.Files.IO.StoredFile file, CancellationToken cancellationToken = default) =>
+            Wrap(await inner.OpenAsync(file, cancellationToken).ConfigureAwait(false));
+
+        public async ValueTask<Kaminari.Seseragi.Files.IO.IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default) =>
+            await inner.OpenAsync(path, cancellationToken).ConfigureAwait(false) is { } source ? Wrap(source) : null;
+
+        private Source Wrap(Kaminari.Seseragi.Files.IO.IRandomAccess source)
+        {
+            Interlocked.Increment(ref _opened);
+            return new Source(source, this);
+        }
+
+        private sealed class Source(Kaminari.Seseragi.Files.IO.IRandomAccess inner, ClosedAsynchronously owner)
+            : Kaminari.Seseragi.Files.IO.IRandomAccess, Kaminari.Seseragi.Files.IO.ILocalSource, IAsyncDisposable
+        {
+            private int _disposed;
+
+            public long Length => inner.Length;
+
+            public int ReadAt(long offset, Span<byte> destination) => inner.ReadAt(offset, destination);
+
+            public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+                inner.ReadAtAsync(offset, destination, cancellationToken);
+
+            public bool TryGetMemory(out ReadOnlyMemory<byte> memory) => ((Kaminari.Seseragi.Files.IO.ILocalSource)inner).TryGetMemory(out memory);
+
+            public bool SmallReadsAreCheap => ((Kaminari.Seseragi.Files.IO.ILocalSource)inner).SmallReadsAreCheap;
+
+            public Kaminari.Sazanami.Buffers.MappedFile? Map(out long start) => ((Kaminari.Seseragi.Files.IO.ILocalSource)inner).Map(out start);
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                await Task.Yield(); // on the pool from here
+                (inner as IDisposable)?.Dispose();
+                Interlocked.Increment(ref owner._closed);
+            }
+        }
+    }
+
+    // Rows of increasing ids and a few strings.
+    private static RecordBatch SortedIds(int rows)
+    {
+        var ids = new Int64Array.Builder();
+        var names = new StringArray.Builder();
+        for (int i = 0; i < rows; i++)
+        {
+            ids.Append(i);
+            names.Append($"name {i % 100}");
+        }
+        Int64Array id = ids.Build();
+        StringArray name = names.Build();
+        return new RecordBatch(new Schema([new Apache.Arrow.Field("id", id.Data.DataType, false), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [id, name], rows);
+    }
+
+    /// <summary>
+    /// An asynchronous read of an IPC stream that reads ahead (a task reading the stream asynchronously, the decodes as
+    /// work items), waited for with one worker of the pool free, finishes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AllPlaces))]
+    public void An_async_ipc_stream_read_finishes_with_one_worker_to_spare(string place)
+    {
+        Directory.CreateDirectory(_dir);
+        Written("w.arrows", path => { using var writer = IpcWriter<Row>.Create(File.Create(path), new IpcWriteOptions { Format = IpcFormat.Stream }); writer.WriteRows(Make(Rows)); writer.Flush(); writer.WriteRows(Make(Rows)); writer.Complete(); });
+        long rows = 0;
+        TimeSpan took = Measure(() =>
+        {
+            rows = Read().GetAwaiter().GetResult();
+
+            async Task<long> Read()
+            {
+                await using IpcStreamReader reader = await IpcStreamReader.OpenAsync(File.OpenRead(At("w.arrows")), new IpcReadOptions { MaxDegreeOfParallelism = 4 });
+                long n = 0;
+                await foreach (RecordBatch batch in reader.ReadBatchesAsync()) using (batch) n += batch.Length;
+                return n;
+            }
+        }, place, spare: 1);
+        output.WriteLine($"ipc stream read async {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.Equal(2 * Rows, rows);
+        Assert.True(took < Limit, $"ipc stream read async {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+    }
+
+    // Runs the call on a full pool (see OnAFullPool) from the place given: a worker of the pool or a thread of its own.
+    private static TimeSpan Measure(Action blocking, string place, int spare)
+    {
+        bool pool = place == Places[0];
+        TimeSpan took = default;
+        Exception? failure = null;
+        void Run()
+        {
+            try
+            {
+                Assert.Equal(pool, Thread.CurrentThread.IsThreadPoolThread);
+                took = OnAFullPool(blocking, spare);
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+        }
+        if (pool)
+        {
+            using var ran = new ManualResetEventSlim();
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                Run();
+                ran.Set();
+            }, null);
+            ran.Wait();
+        }
+        else
+        {
+            var own = new Thread(Run);
+            own.Start();
+            own.Join();
+        }
+        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        return took;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="call"/> on this thread while every other worker of the thread pool is held and the pool may
+    /// not grow (checked: a work item queued then does not run). After <see cref="Limit"/> a watchdog thread (not the
+    /// pool's) lets the held workers go and the pool grow again, so a call that waits for the pool still ends — even one
+    /// whose own workers wait for one another. Returns how long the call took.
+    /// </summary>
+    /// <param name="call">The call.</param>
+    /// <param name="spare">Workers let go before the call starts (free for it: an asynchronous call's continuations).</param>
+    internal static TimeSpan OnAFullPool(Action call, int spare = 0)
+    {
+        ThreadPool.GetMaxThreads(out int workers, out int ports);
+        ThreadPool.GetMinThreads(out int minWorkers, out _);
+        // As many as there are (the earlier tests' may be more than the processors), each held or busy already: the
+        // pool may not grow past them.
+        int threads = Math.Max(Math.Max(Environment.ProcessorCount, minWorkers), ThreadPool.ThreadCount);
+        Assert.True(ThreadPool.SetMaxThreads(threads, ports), $"the pool's workers could not be limited to {threads}");
+        // Not disposed: a held worker or the watchdog may still be leaving its wait.
+        var release = new ManualResetEventSlim();
+        var spared = new SemaphoreSlim(0);
+        var calling = new ManualResetEventSlim();
+        var finished = new ManualResetEventSlim();
+        var watch = new Stopwatch();
+        var watchdog = new Thread(() =>
+        {
+            calling.Wait();
+            if (finished.Wait(Limit)) return;
+            ThreadPool.SetMaxThreads(workers, ports);
+            release.Set();
+        }) { IsBackground = true, Name = "starved pool watchdog" };
+        try
+        {
+            // Some workers are busy already (the test runner's own): a holder for every worker, those that find none
+            // free wait in the queue, ahead of anything the call queues, and take a worker as soon as one is free.
+            int holding = 0;
+            for (int i = 0; i < threads; i++)
+                ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                {
+                    Interlocked.Increment(ref holding);
+                    while (!release.IsSet && !spared.Wait(50)) { }
+                    Interlocked.Decrement(ref holding);
+                }, null);
+            var started = Stopwatch.StartNew();
+            // Every free worker takes a holder at once; settled once no more start for a while (a worker busy already —
+            // a server's loop an earlier test left — is as good as held: it runs nothing the call queues either).
+            for (int seen = -1; seen != Volatile.Read(ref holding) && started.Elapsed < TimeSpan.FromSeconds(5);)
+            {
+                seen = Volatile.Read(ref holding);
+                Thread.Sleep(300);
+            }
+            int ran = 0;
+            ThreadPool.UnsafeQueueUserWorkItem(_ => Volatile.Write(ref ran, 1), null);
+            Thread.Sleep(200);
+            Assert.True(Volatile.Read(ref ran) == 0, "a worker of the pool was still free");
+            if (spare > 0)
+            {
+                // The holders still queued (no worker free for them) leave as soon as they start, then `spare` of those
+                // holding go: that many workers free.
+                int held = Volatile.Read(ref holding);
+                spared.Release(threads - held + spare);
+                var letting = Stopwatch.StartNew();
+                while (Volatile.Read(ref holding) > held - spare && letting.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(10);
+                Assert.True(Volatile.Read(ref holding) <= held - spare, $"{spare} held workers were not let go");
+            }
+            watchdog.Start();
+            watch.Start();
+            calling.Set();
+            call();
+            watch.Stop();
+        }
+        finally
+        {
+            finished.Set();
+            calling.Set();
+            release.Set();
+            ThreadPool.SetMaxThreads(workers, ports);
+        }
+        return watch.Elapsed;
+    }
+
+    private string At(string name) => Path.Combine(_dir, name);
+
+    private static string ExcelFixture(string name) => Path.Combine(AppContext.BaseDirectory, "TestData", "excel", name);
+
+    /// <summary>An ORC file of 25 stripes (ORC Java's, kept in the Files tests' data).</summary>
+    private static string OrcFixture => Path.Combine(AppContext.BaseDirectory, "TestData", "orc", "TestOrcFile.testMemoryManagementV11.orc");
+
+    /// <summary>Three copies of <see cref="OrcFixture"/> (75 stripes, 7500 rows) in directory <paramref name="name"/>; its glob.</summary>
+    private string OrcCopies(string name)
+    {
+        Directory.CreateDirectory(At(name));
+        for (int i = 0; i < 3; i++) File.Copy(OrcFixture, Path.Combine(At(name), $"{i}.orc"));
+        return At(name) + "/*.orc";
+    }
+
+    /// <summary>An ORC file of one stripe of 1.3 million random doubles, uncompressed (about 10 MB).</summary>
+    private static void BigOrc(string path)
+    {
+        var random = new Random(1);
+        var x = new DoubleArray.Builder().AppendRange(Enumerable.Range(0, 1_300_000).Select(_ => random.NextDouble()))
+            .Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var schema = new Apache.Arrow.Schema([new Apache.Arrow.Field("x", x.Data.DataType, false)], null);
+        using var writer = OrcWriter.Create(File.Create(path), schema, new OrcWriteOptions { Compression = OrcCompression.None });
+        writer.Write(new RecordBatch(schema, [x], x.Length));
+        writer.Complete();
+    }
+
+    /// <summary>A file read as a store's object is (not a local source).</summary>
+    private sealed class NotLocal(string path) : Kaminari.Seseragi.Files.IO.IRandomAccess, IDisposable
+    {
+        private readonly Microsoft.Win32.SafeHandles.SafeFileHandle _handle = File.OpenHandle(path);
+
+        public long Length => RandomAccess.GetLength(_handle);
+
+        public int ReadAt(long offset, Span<byte> destination)
+        {
+            int total = 0;
+            for (int n; total < destination.Length && (n = RandomAccess.Read(_handle, destination[total..], offset + total)) > 0;) total += n;
+            return total;
+        }
+
+        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(ReadAt(offset, destination.Span));
+
+        public void Dispose() => _handle.Dispose();
+    }
+
+    /// <summary>A stream that cannot seek (a socket, a pipe).</summary>
+    private sealed class ForwardOnly(Stream inner) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    // Rows of an integer and a string column, for Excel (written with shared strings).
+    private static RecordBatch ExcelBatch()
+    {
+        var ids = new Int64Array.Builder();
+        var names = new StringArray.Builder();
+        for (int i = 0; i < Rows; i++)
+        {
+            ids.Append(i);
+            names.Append($"name {i % 100}");
+        }
+        Int64Array id = ids.Build();
+        StringArray name = names.Build();
+        return new RecordBatch(new Schema([new Apache.Arrow.Field("id", id.Data.DataType, true), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [id, name], Rows);
+    }
+
+    private static Row[] Make(int count, int from = 0) =>
+        [.. Enumerable.Range(from, count).Select(i => new Row(i, $"p{i % 4}", i * 0.5, $"row {i}"))];
+
+    private static DataFrame Frame(int count, int from = 0) => DataFrame.From(Make(count, from));
+
+    private static long Count(IEnumerable<RecordBatch> batches)
+    {
+        long rows = 0;
+        foreach (RecordBatch batch in batches)
+        {
+            rows += batch.Length;
+            batch.Dispose();
+        }
+        return rows;
+    }
+
+    /// <summary>Makes what the call needs (on a pool free to grow) and returns the call.</summary>
+    /// <summary>A file system that does not read tails (its sizes come from listings).</summary>
+    private sealed class Listed(Kaminari.Seseragi.Lakehouse.Engine.IFileSystem inner) : Kaminari.Seseragi.Lakehouse.Engine.IFileSystem
+    {
+        public ValueTask<IReadOnlyList<Kaminari.Seseragi.Lakehouse.Engine.FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
+            inner.ListAsync(directory, startFrom, async, cancellationToken);
+
+        public ValueTask<bool> TryReadAllAsync(string path, System.Buffers.IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
+            inner.TryReadAllAsync(path, into, async, cancellationToken);
+
+        public ValueTask<Kaminari.Seseragi.Lakehouse.Engine.FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken) =>
+            inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
+    }
+
+    private Action Arrange(string call)
+    {
+        string table = At("t");
+        switch (call)
+        {
+            case "nothing queued (control)":
+                return () => File.WriteAllText(At("control.txt"), "a file written on this thread");
+            case "iceberg append":
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>());
+                return () => { using DataFrame rows = Frame(Rows); rows.WriteIceberg(table); };
+            case "iceberg append orc":
+                // One ORC file: its columns written side by side, their chunks compressed by helpers.
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), properties: new Dictionary<string, string> { ["write.format.default"] = "orc" });
+                return () => { using DataFrame rows = Frame(Rows); rows.WriteIceberg(table); };
+            case "iceberg append partitioned":
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                return () => { using DataFrame rows = Frame(Rows); rows.WriteIceberg(table); };
+            case "iceberg delete merge-on-read" or "iceberg delete copy-on-write":
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")],
+                    properties: new Dictionary<string, string> { ["write.delete.mode"] = call.EndsWith("merge-on-read") ? "merge-on-read" : "copy-on-write" });
+                using (DataFrame rows = Frame(Rows)) rows.WriteIceberg(table);
+                return () => Iceberg.Delete(table, Col("Id") % 3L == 0L);
+            case "iceberg merge":
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                using (DataFrame rows = Frame(Rows)) rows.WriteIceberg(table);
+                return () => { using DataFrame source = Frame(Rows / 2, Rows / 4 * 3); source.MergeIceberg(table, ["Id"]).Execute(); };
+            case "iceberg publish (a copy)":
+                // A staged write published after main moved: the staged files read, a new snapshot committed.
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                using (DataFrame rows = Frame(Rows)) rows.WriteIceberg(table, wapId: "staged");
+                using (DataFrame rows = Frame(Rows, Rows)) rows.WriteIceberg(table);
+                return () => Iceberg.PublishChanges(table, "staged");
+            case "iceberg read":
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                for (int i = 0; i < 3; i++)
+                    using (DataFrame rows = Frame(Rows, i * Rows)) rows.WriteIceberg(table);
+                return () => { using DataFrame read = DataFrame.ReadIceberg(table); Assert.Equal(3 * Rows, read.Height); };
+            case "iceberg compaction, groups side by side":
+                // Six files in each of four partitions: four groups.
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                for (int i = 0; i < 6; i++)
+                {
+                    using DataFrame rows = Frame(Rows / 10, i * Rows);
+                    rows.WriteIceberg(table);
+                }
+                return () => Iceberg.RewriteDataFiles(table);
+            case "delta optimize, bins side by side":
+                for (int i = 0; i < 3; i++)
+                {
+                    using DataFrame rows = Frame(Rows / 10, i * Rows);
+                    rows.WriteDelta(table, partitionBy: "Part", mode: DeltaSaveMode.Append);
+                }
+                return () => Delta.Optimize(table);
+            case "delta append":
+                using (DataFrame rows = Frame(Rows)) rows.WriteDelta(table);
+                return () => { using DataFrame rows = Frame(Rows, Rows); rows.WriteDelta(table, mode: DeltaSaveMode.Append); };
+            case "delta checkpoint read side by side":
+            {
+                // A checkpoint of more actions than one batch's few: their actions made side by side.
+                var fs = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(table);
+                var create = Kaminari.Seseragi.Lakehouse.Delta.Transaction.Create(fs,
+                    new Kaminari.Seseragi.Lakehouse.Delta.Actions.ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 },
+                    new Kaminari.Seseragi.Lakehouse.Delta.Actions.MetadataAction
+                    {
+                        Id = "t", SchemaString = """{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}""",
+                    });
+                for (int n = 0; n < 40_000; n++)
+                    create.Add(new Kaminari.Seseragi.Lakehouse.Delta.Actions.AddAction { Path = $"f{n}.parquet", Size = 100 + n, ModificationTime = n });
+                create.Commit();
+                Kaminari.Seseragi.Lakehouse.Delta.Checkpoints.Write(fs, Kaminari.Seseragi.Lakehouse.Delta.Snapshot.Load(fs));
+                return () => Assert.Equal(40_000, Kaminari.Seseragi.Lakehouse.Delta.Snapshot.Load(new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(table)).Files.Count);
+            }
+            case "delta read from a checkpoint":
+                for (int i = 0; i < 12; i++)
+                    using (DataFrame rows = Frame(100, i * 100)) rows.WriteDelta(table, mode: DeltaSaveMode.Append);
+                Assert.True(Directory.GetFiles(Path.Combine(table, "_delta_log"), "*.checkpoint.parquet").Length > 0, "no checkpoint was written");
+                return () => { using DataFrame read = DataFrame.ReadDelta(table); Assert.Equal(1200, read.Height); };
+
+            case "parquet writer, caller's batches" or "parquet writer, writer's batches":
+                var ownership = call.EndsWith("caller's batches") ? BatchOwnership.Caller : BatchOwnership.Writer;
+                return () =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(At("w.parquet")), new ParquetWriteOptions { BatchOwnership = ownership, RowGroupRows = 4096 });
+                    writer.WriteRows(Make(Rows));
+                    writer.Complete();
+                };
+            case "parquet writer, Bloom filters and order checked":
+                // A chunk of many distinct values (its filter finished in parts by helpers), its order checked beside its encoding.
+                return () => ParquetWriter.Write(At("w.parquet"), SortedIds(300_000).Schema, [SortedIds(300_000)], new ParquetWriteOptions
+                {
+                    RowGroupRows = 400_000, SortingColumns = [new ParquetSortingColumn("id")], VerifySortingColumns = true,
+                    Columns = new Dictionary<string, ParquetColumnOptions> { ["id"] = new() { BloomFilter = new() } },
+                });
+            case "parquet writer, encrypted":
+                return () =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(At("w.parquet")), new ParquetWriteOptions
+                    {
+                        RowGroupRows = 4096, Encryption = new ParquetEncryptionOptions("0123456789012345"u8.ToArray()),
+                    });
+                    writer.WriteRows(Make(Rows));
+                    writer.Complete();
+                };
+            case "excel writer":
+                return () => ExcelWriter.Write(At("w.xlsx"), ExcelBatch().Schema, [ExcelBatch()]);
+            case "excel reader":
+                Written("r.xlsx", path => ExcelWriter.Write(path, ExcelBatch().Schema, [ExcelBatch()]));
+                return () => { using var reader = ExcelReader.Open(At("r.xlsx")); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "excel reader, stream that cannot seek":
+                // Copied into native memory first (NativeCopy), then read at offsets.
+                Written("r.xlsx", path => ExcelWriter.Write(path, ExcelBatch().Schema, [ExcelBatch()]));
+                return () => { using var reader = ExcelReader.Open(new ForwardOnly(File.OpenRead(At("r.xlsx")))); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "excel reader, ods":
+                return () => { using var reader = ExcelReader.Open(ExcelFixture("types_openpyxl.ods")); Assert.True(Count(reader.ReadBatches()) > 0); };
+            case "excel reader, xls":
+                return () => { using var reader = ExcelReader.Open(ExcelFixture("types_openpyxl.xls")); Assert.True(Count(reader.ReadBatches()) > 0); };
+            case "excel workbook sheets, ods":
+            case "excel workbook sheets, xls":
+                return () =>
+                {
+                    using var workbook = ExcelWorkbook.Open(ExcelFixture(call.EndsWith("ods", StringComparison.Ordinal) ? "workbook_xlsxwriter.ods" : "workbook_xlsxwriter.xls"));
+                    Assert.True(workbook.Sheets.Count > 1);
+                    using var reader = workbook.OpenSheet();
+                    Assert.True(Count(reader.ReadBatches()) > 0);
+                };
+            case "csv writer":
+                return () => { using var writer = CsvWriter<Row>.Create(At("w.csv")); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "json writer":
+                return () => { using var writer = JsonWriter<Row>.Create(At("w.json")); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "ipc writer":
+                return () => { using var writer = IpcWriter<Row>.Create(File.Create(At("w.arrow"))); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "parquet dataset writer":
+                return () => { using var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { MaxRowsPerFile = 6000 }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "parquet dataset writer partitioned":
+                return () => { using var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "csv dataset writer":
+                return () => { using var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "json dataset writer":
+                return () => { using var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "ipc dataset writer":
+                return () => { using var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+            case "avro dataset writer":
+                return () => { using var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }); writer.WriteRows(Make(Rows)); writer.Complete(); };
+
+            case "parquet reader":
+                Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using ParquetFile file = ParquetFile.Open(At("w.parquet")); using ParquetReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "parquet reader, nested pages counted":
+                // A list column without an offset index, read in slices: its pages' records counted from their levels,
+                // side by side as items of the reader's decodes, the reader counting them itself when no helper starts.
+                Written("nested.parquet", path =>
+                {
+                    var lists = new ListArray.Builder(Apache.Arrow.Types.Int32Type.Default);
+                    var items = (Int32Array.Builder)lists.ValueBuilder;
+                    for (int i = 0; i < Rows; i++)
+                    {
+                        lists.Append();
+                        for (int k = i % 4; k > 0; k--) items.Append(i + k);
+                    }
+                    ListArray l = lists.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+                    using var batch = new RecordBatch(new Schema([new Apache.Arrow.Field("l", l.Data.DataType, true)], null), [l], Rows);
+                    using FileStream stream = File.Create(path);
+                    ParquetWriter.Write(stream, batch.Schema, [batch], new ParquetWriteOptions { PageIndex = false, DataPageRows = 1000 });
+                });
+                return () =>
+                {
+                    using ParquetFile file = ParquetFile.Open(At("nested.parquet"));
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000, SliceTarget = 4000 });
+                    Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    Assert.Equal(20, reader.PagesCounted);
+                    Assert.Equal(5, reader.SlicesDecoded);
+                };
+            case "parquet typed reader":
+                // Batches turned into rows side by side, the predicate pushed into the read.
+                Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => Assert.Equal(Rows - 100, ParquetFile.ReadList<Row>(At("w.parquet"), r => r.Id >= 100, new ParquetReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000 }).Count);
+            case "parquet reader, rows filtered":
+                // The filter's columns decoded first, the others for the rows it keeps (late materialization).
+                Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () =>
+                {
+                    using ParquetFile file = ParquetFile.Open(At("w.parquet"));
+                    var filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.GtEq, Kaminari.Samidare.IR.ScalarExpr.NewColumn("Id"),
+                        Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(5000)));
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true });
+                    Assert.Equal(Rows - 5000, Count(reader.ReadBatches()));
+                };
+            case "parquet reader, source not local, rows by the page index":
+            {
+                // Rows selected from a source that is not local: only the pages holding them fetched (by the offset index).
+                Written("big.parquet", path =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 100_000, Compression = NoCompression.Instance, Dictionary = false });
+                    writer.WriteRows(Make(400_000));
+                    writer.Complete();
+                });
+                return () =>
+                {
+                    using var source = new NotLocal(At("big.parquet"));
+                    using ParquetFile file = ParquetFile.Open(source);
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Rows = Kaminari.Sazanami.Rows.RowRanges.Of([(1000, 5000), (150_000, 70_000), (390_000, 10)]) });
+                    Assert.Equal(75_010, Count(reader.ReadBatches()));
+                    Assert.True(reader.PagesSkipped > 0, "no page was skipped by the offset index");
+                };
+            }
+            case "parquet reader, a row group in slices":
+            {
+                // One row group of a local file, its columns decoded in slices (a dictionary shared by them, pages read ahead).
+                Written("one.parquet", path =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 400_000 });
+                    writer.WriteRows(Make(400_000));
+                    writer.Complete();
+                });
+                return () =>
+                {
+                    using ParquetFile file = ParquetFile.Open(At("one.parquet"));
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 10_000, SliceTarget = 50_000 });
+                    Assert.Equal(400_000, Count(reader.ReadBatches()));
+                    Assert.True(reader.SlicesDecoded > 0, "the row group was not decoded in slices");
+                };
+            }
+            case "avro reader":
+                // Read ahead by a thread of the reader's own, the runs of blocks decoded by the consumer when no helper is free.
+                Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
+                return () => { using AvroReader reader = AvroReader.Open(At("w.avro"), new AvroReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "avro typed reader":
+                Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
+                return () => Assert.Equal(Rows, AvroReader.ReadList<Row>(At("w.avro"), options: new AvroReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000 }).Count);
+            case "polars ReadAvro, a stream":
+                // DataFrame.ReadAvro decodes in parallel by default.
+                Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
+                return () => { using var stream = File.OpenRead(At("w.avro")); using DataFrame frame = DataFrame.ReadAvro(stream); Assert.Equal(Rows, (int)frame.Height); };
+            case "ipc reader":
+                Written("w.arrow", path => { using var writer = IpcWriter<Row>.Create(File.Create(path)); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using IpcFile file = IpcFile.Open(At("w.arrow")); using IpcReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "ipc stream reader":
+                // Read ahead by a thread of the reader's own, the decodes run by the consumer when no helper is free.
+                Written("w.arrows", path => { using var writer = IpcWriter<Row>.Create(File.Create(path), new IpcWriteOptions { Format = IpcFormat.Stream }); writer.WriteRows(Make(Rows)); writer.Flush(); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using IpcStreamReader reader = IpcStreamReader.Open(File.OpenRead(At("w.arrows")), new IpcReadOptions { MaxDegreeOfParallelism = 4 }); Assert.Equal(2 * Rows, Count(reader.ReadBatches())); };
+            case "orc reader":
+                return () => { using OrcFile file = OrcFile.Open(OrcFixture); using OrcReader reader = file.OpenReader(); Assert.Equal(2500, Count(reader.ReadBatches())); };
+            case "orc reader, stream that cannot seek":
+                // Copied into native memory first (NativeCopy), then read at offsets.
+                return () =>
+                {
+                    using OrcFile file = OrcFile.Open(new ForwardOnly(File.OpenRead(OrcFixture)));
+                    using OrcReader reader = file.OpenReader();
+                    Assert.Equal(2500, Count(reader.ReadBatches()));
+                };
+            case "orc reader, source not local":
+            {
+                // A stripe of about 10 MB from a source that is not local, read blocking: whole, on the calling thread.
+                Written("big.orc", BigOrc);
+                return () =>
+                {
+                    using var source = new NotLocal(At("big.orc"));
+                    using OrcFile file = OrcFile.Open(source);
+                    using OrcReader reader = file.OpenReader();
+                    Assert.Equal(1_300_000, Count(reader.ReadBatches()));
+                };
+            }
+            case "parquet reader, source not local":
+            {
+                // A row group of about 13 MB from a source that is not local, read blocking: whole, on the calling thread.
+                Written("big.parquet", path =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 400_000, Compression = NoCompression.Instance, Dictionary = false });
+                    writer.WriteRows(Make(400_000));
+                    writer.Complete();
+                });
+                return () =>
+                {
+                    using var source = new NotLocal(At("big.parquet"));
+                    using ParquetFile file = ParquetFile.Open(source);
+                    using ParquetReader reader = file.OpenReader();
+                    Assert.Equal(400_000, Count(reader.ReadBatches()));
+                };
+            }
+            case "csv reader":
+                Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv reader, UTF-16 stream":
+                // A stream that cannot seek, transcoded in blocks side by side (ParallelTextDecodingStream): the reader
+                // decodes the next block itself when no helper has started it.
+                Written("w16.csv", path =>
+                {
+                    using (var writer = CsvWriter<Row>.Create(path + ".utf8"))
+                    {
+                        writer.WriteRows(Make(Rows));
+                        writer.Complete();
+                    }
+                    File.WriteAllBytes(path, [.. System.Text.Encoding.Unicode.GetPreamble(), .. System.Text.Encoding.Unicode.GetBytes(File.ReadAllText(path + ".utf8"))]);
+                });
+                return () =>
+                {
+                    using CsvReader reader = CsvReader.Open(new ForwardOnly(File.OpenRead(At("w16.csv"))), new CsvReadOptions { UnitBytes = 64 << 10 });
+                    Assert.Equal(Rows, Count(reader.ReadBatches()));
+                };
+            case "database read (prefetched batches)":
+            {
+                var rows = new System.Data.DataTable();
+                rows.Columns.Add("Id", typeof(long));
+                for (long i = 0; i < Rows; i++) rows.Rows.Add(i);
+                return () =>
+                {
+                    using var reader = rows.CreateDataReader();
+                    using var frame = Polars.CSharp.DataFrame.ReadDatabase(reader, batchSize: 500);
+                    Assert.Equal(Rows, frame.Height);
+                };
+            }
+            case "ordered maps, stopped early":
+                // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)
+                // are run all the same: each map owns its item.
+                return () =>
+                {
+                    int taken = 0, mapped = 0;
+                    IEnumerable<int> Source()
+                    {
+                        for (int i = 0; i < 40; i++)
+                        {
+                            taken++;
+                            yield return i;
+                        }
+                    }
+                    Assert.Equal([0, 1, 2, 3, 4], OrderedParallel.Map(Source(), i => { Interlocked.Increment(ref mapped); return i; }, 8).Take(5));
+                    Assert.True(taken > 5, "no map was left when the consumer stopped");
+                    Assert.Equal(taken, mapped);
+                };
+            case "csv typed reader":
+                Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using var reader = CsvReader<Row>.Open(At("w.csv"), options: new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, reader.ReadRows().Count()); };
+            case "json typed reader":
+                Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using var reader = JsonReader<Row>.Open(At("w.json")); Assert.Equal(Rows, reader.ReadRows().Count()); };
+            case "json reader":
+                Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using JsonReader reader = JsonReader.Open(At("w.json")); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv parse, long text" or "json parse, long text":
+            {
+                // Text encoded into UTF-8 in pieces side by side (WorkGroup.For): the caller runs the pieces no helper took.
+                bool csv = call.StartsWith("csv");
+                var text = new System.Text.StringBuilder(csv ? "id,name\n" : "");
+                int lines = 0;
+                for (; text.Length < 2_500_000; lines++)
+                    text.Append(csv ? $"{lines},東京{lines % 10}\n" : $"{{\"id\":{lines},\"name\":\"東京{lines % 10}\"}}\n");
+                string parsed = text.ToString();
+                return csv
+                    ? () => { using CsvReader reader = CsvReader.Parse(parsed); Assert.Equal(lines, Count(reader.ReadBatches())); }
+                    : () => { using JsonReader reader = JsonReader.Parse(parsed); Assert.Equal(lines, Count(reader.ReadBatches())); };
+            }
+            case "parquet dataset reader":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "parquet footers, tails read":
+            case "parquet footers, sizes listed":
+            {
+                // Footers read side by side (a commit's add actions), from tails or after listings.
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 500 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                string[] files = [.. Directory.EnumerateFiles(At("d"), "*.parquet", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(At("d"), f).Replace('\\', '/'))];
+                Assert.True(files.Length > Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Parallelism);
+                var local = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(At("d"));
+                Kaminari.Seseragi.Lakehouse.Engine.IFileSystem fs = call.EndsWith("tails read", StringComparison.Ordinal) ? local : new Listed(local);
+                return () => Assert.Equal(Rows, Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Read(fs, files).Sum(f => f.Footer.RowCount));
+            }
+            case "parquet dataset rows counted":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 1000 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(new ParquetReadOptions { MaxRows = Rows - 5 }); Assert.Equal(Rows - 5, reader.CountRows()); };
+            case "parquet dataset rows counted, filtered":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet");
+                    var filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.Lt, Kaminari.Samidare.IR.ScalarExpr.NewColumn("Id"),
+                        Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(100)));
+                    using var reader = dataset.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true });
+                    Assert.Equal(100, reader.CountRows());
+                };
+            case "parquet dataset typed rows, filtered":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using var dataset = ParquetDataset.Open(At("d")); // a directory: Hive partitions
+                    using var reader = dataset.OpenReader<Row>(r => r.Id >= 100 && r.Part == "p1");
+                    Assert.Equal((Rows - 100) / 4, reader.ReadRows().Count());
+                };
+            case "parquet dataset reader, one thread": // the files opened ahead, read one after another
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet");
+                    using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 1 });
+                    Assert.Equal(Rows, Count(reader.ReadBatches()));
+                };
+            case "csv dataset reader":
+                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = CsvDataset.Open(At("d") + "/**/*.csv"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "json dataset reader":
+                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = JsonDataset.Open(At("d") + "/**/*.json*"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "ipc dataset reader":
+                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = IpcDataset.Open(At("d") + "/**/*.arrow"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "avro dataset reader":
+                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "orc dataset reader": // stripes of several files decoded side by side, their columns side by side
+            {
+                string glob = OrcCopies("o");
+                return () =>
+                {
+                    using var dataset = OrcDataset.Open(glob);
+                    using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 });
+                    Assert.Equal(7500, Count(reader.ReadBatches()));
+                    Assert.Equal(75, reader.StripesSideBySide);
+                };
+            }
+            case "orc dataset reader, a stripe in slices": // one stripe of 130 row groups, decoded in 5 slices side by side
+            {
+                Written("big.orc", BigOrc);
+                return () =>
+                {
+                    using var dataset = OrcDataset.Open(At("big.orc"));
+                    using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 });
+                    Assert.Equal(1_300_000, Count(reader.ReadBatches()));
+                    Assert.Equal((1, 5L), reader.Sliced);
+                };
+            }
+            case "orc dataset reader, one thread":
+            {
+                string glob = OrcCopies("o");
+                return () => { using var dataset = OrcDataset.Open(glob); using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 1 }); Assert.Equal(7500, Count(reader.ReadBatches())); };
+            }
+            // Every file's footer or head read to unite their columns.
+            case "parquet dataset united":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet", new ParquetDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv dataset united":
+                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = CsvDataset.Open(At("d") + "/**/*.csv", new CsvDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "json dataset united":
+                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = JsonDataset.Open(At("d") + "/**/*.json*", new JsonDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "ipc dataset united":
+                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = IpcDataset.Open(At("d") + "/**/*.arrow", new IpcDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "avro dataset united":
+                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro", new AvroDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "orc dataset united":
+            {
+                string glob = OrcCopies("o");
+                return () => { using var dataset = OrcDataset.Open(glob, new OrcDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(7500, Count(reader.ReadBatches())); };
+            }
+            case "request gate, a place freed by another thread":
+                // The gate's one place held by a thread of its own, freed while the call waits for it: woken by that
+                // thread (no continuation on the pool). The starved readers never contend: no helper ever holds a place.
+                return () =>
+                {
+                    var gate = new Kaminari.Sazanami.Network.RequestGate(1);
+                    Kaminari.Sazanami.Network.RequestGate.Lease held = gate.Enter(0);
+                    var freeing = new Thread(() =>
+                    {
+                        Thread.Sleep(100);
+                        held.Dispose();
+                    });
+                    freeing.Start();
+                    using (gate.Enter(1)) Assert.Equal(1, gate.Inside);
+                    freeing.Join();
+                };
+            case "dataset readers, one request at a time": // a gate of one place, entered by work items once they run
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("p"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = CsvDatasetWriter<Row>.Create(At("c"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = JsonDatasetWriter<Row>.Create(At("j"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = IpcDatasetWriter<Row>.Create(At("i"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = AvroDatasetWriter<Row>.Create(At("a"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                string orcGlob = OrcCopies("o");
+                return () =>
+                {
+                    using (var dataset = ParquetDataset.Open(At("p") + "/**/*.parquet", new ParquetDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = CsvDataset.Open(At("c") + "/**/*.csv", new CsvDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = JsonDataset.Open(At("j") + "/**/*.json*", new JsonDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = IpcDataset.Open(At("i") + "/**/*.arrow", new IpcDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = AvroDataset.Open(At("a") + "/**/*.avro", new AvroDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = OrcDataset.Open(orcGlob, new OrcDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 })) Assert.Equal(7500, Count(reader.ReadBatches()));
+                };
+            default:
+                throw new ArgumentException($"no call {call}", nameof(call));
+        }
+    }
+
+    private void Written(string name, Action<string> write) => write(At(name));
+
+    private sealed record Row(long Id, string Part, double X, string Text);
+}

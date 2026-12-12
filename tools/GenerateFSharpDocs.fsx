@@ -498,7 +498,7 @@ type UnifiedMethod = {
 type PageDescriptor = {
     PageId: string              // e.g., "DataFrame", "Expr.Str", "pl.cs"
     Title: string               // e.g., "DataFrame", "Expr.Str (StringOps)", "pl.cs"
-    Category: string            // "Core Types" | "Expr Sub-namespaces" | "Series Sub-namespaces" | "DataTypeExpr Sub-namespaces" | "DSL & Modules" | "Delta & Catalog" | "Auxiliary Types"
+    Category: string            // "Core Types" | "Expr Sub-namespaces" | "Series Sub-namespaces" | "DataTypeExpr Sub-namespaces" | "DSL & Modules" | "Delta & Catalog" | "Iceberg & REST Catalog" | "Auxiliary Types"
     PrimaryType: Type
     CompanionModule: Type option
     Properties: ResizeArray<UnifiedProperty>
@@ -616,6 +616,7 @@ let classifyPage (t: Type) : (string * string * string) option =
             | "DataFrame" | "LazyFrame" | "Series" | "Expr" | "PolarsSchema" | "DataType" | "DataTypeExpr" -> "Core Types"
             | "pl" | "Selector" | "Config" | "Set" | "SqlContext" | "Query" | "Display" -> "DSL & Modules"
             | "Delta" | "UnityCatalog" | "DeltaMergeBuilder" | "DeltaTableFeatures" | "DeltaTableProperties" -> "Delta & Catalog"
+            | "Iceberg" | "IcebergRestCatalog" -> "Iceberg & REST Catalog"
             | _ when FSharpType.IsModule t -> "DSL & Modules"
             | _ -> "Auxiliary Types"
         Some (t.Name, t.Name, category)
@@ -1187,6 +1188,7 @@ let categoryOrder = [
     "DataTypeExpr Sub-namespaces"
     "DSL & Modules"
     "Delta & Catalog"
+    "Iceberg & REST Catalog"
     "Auxiliary Types"
 ]
 

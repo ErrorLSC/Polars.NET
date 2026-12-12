@@ -1,0 +1,111 @@
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Encodings;
+using Kaminari.Sazanami.Kernels;
+
+namespace Kaminari.Seseragi.Files.Parquet.Encodings;
+
+/// <summary>
+/// Writes DELTA_BINARY_PACKED (the inverse of <see cref="DeltaBinaryPacked"/>): the header (block size, miniblocks,
+/// value count, first value), then blocks of 128 deltas in four miniblocks of 32, as parquet-mr and Arrow write them.
+/// Deltas wrap in the values' own width, so INT32 miniblocks are never wider than 32 bits (pyarrow refuses wider
+/// ones, which DuckDB writes); the last miniblock is padded with zeros, the unused ones of the last block absent with
+/// a bit width of 0.
+/// </summary>
+internal static class DeltaBinaryPackedEncoder
+{
+    private const int BlockSize = 128, Miniblocks = 4, MiniblockSize = BlockSize / Miniblocks;
+
+    /// <summary>Appends the encoding of <paramref name="values"/> (INT32 for 4-byte <typeparamref name="T"/>, INT64 for 8-byte).</summary>
+    public static void Encode<T>(ReadOnlySpan<T> values, IBufferWriter<byte> output) where T : unmanaged, IBinaryInteger<T>
+    {
+        ulong mask = Unsafe.SizeOf<T>() == 4 ? uint.MaxValue : ulong.MaxValue;
+        Uleb(output, BlockSize);
+        Uleb(output, Miniblocks);
+        Uleb(output, (ulong)values.Length);
+        Uleb(output, Zigzag(values.IsEmpty ? 0 : long.CreateTruncating(values[0])));
+        Span<T> deltas = stackalloc T[BlockSize];
+        Span<ulong> packed = stackalloc ulong[BlockSize];
+        Span<byte> width = stackalloc byte[Miniblocks];
+        for (int i = 1; i < values.Length; i += BlockSize)
+        {
+            int n = Math.Min(BlockSize, values.Length - i);
+            T min = values[i] - values[i - 1];
+            for (int k = 0; k < n; k++)
+            {
+                T delta = values[i + k] - values[i + k - 1]; // wraps, as the reader's sum does
+                deltas[k] = delta;
+                if (delta < min) min = delta;
+            }
+            packed.Clear();
+            for (int k = 0; k < n; k++) packed[k] = ulong.CreateTruncating(deltas[k] - min) & mask;
+            Uleb(output, Zigzag(long.CreateTruncating(min)));
+            int used = (n + MiniblockSize - 1) / MiniblockSize;
+            Span<byte> widths = output.GetSpan(Miniblocks)[..Miniblocks];
+            widths.Clear();
+            for (int m = 0; m < used; m++)
+            {
+                ulong any = 0;
+                foreach (ulong p in packed.Slice(m * MiniblockSize, MiniblockSize)) any |= p;
+                widths[m] = (byte)(64 - BitOperations.LeadingZeroCount(any));
+            }
+            widths.CopyTo(width);
+            output.Advance(Miniblocks);
+            for (int m = 0; m < used; m++)
+            {
+                int bytes = MiniblockSize * width[m] / 8;
+                Span<byte> destination = output.GetSpan(bytes)[..bytes];
+                BitPacker.Pack(packed.Slice(m * MiniblockSize, MiniblockSize), width[m], destination);
+                output.Advance(bytes);
+            }
+        }
+    }
+
+    private static ulong Zigzag(long v) => Varint.ToZigZag(v);
+
+    private static void Uleb(IBufferWriter<byte> output, ulong value) => output.Advance(Varint.Write(output.GetSpan(Varint.MaxLength), value));
+}
+
+/// <summary>
+/// Writes DELTA_LENGTH_BYTE_ARRAY (the lengths as DELTA_BINARY_PACKED, then the bytes back to back) and
+/// DELTA_BYTE_ARRAY (each value's prefix shared with the one before, as DELTA_BINARY_PACKED, then the rest as
+/// DELTA_LENGTH_BYTE_ARRAY), from values back to back in <c>bytes</c> with their <c>offsets</c> (one more than values).
+/// The caller lends the <c>scratch</c> the lengths are gathered in: a value each, two for DELTA_BYTE_ARRAY.
+/// </summary>
+internal static class DeltaByteArrayEncoder
+{
+    public static void EncodeLengths(ReadOnlySpan<byte> bytes, ReadOnlySpan<int> offsets, Span<int> scratch, IBufferWriter<byte> output)
+    {
+        int count = offsets.Length - 1;
+        Span<int> lengths = scratch[..count];
+        for (int i = 0; i < count; i++) lengths[i] = offsets[i + 1] - offsets[i];
+        DeltaBinaryPackedEncoder.Encode<int>(lengths, output);
+        output.Write(bytes[offsets[0]..offsets[count]]);
+    }
+
+    public static void EncodeIncremental(ReadOnlySpan<byte> bytes, ReadOnlySpan<int> offsets, Span<int> scratch, IBufferWriter<byte> output)
+    {
+        int count = offsets.Length - 1;
+        Span<int> prefixes = scratch[..count], suffixes = scratch.Slice(count, count);
+        // Each value's prefix shared with the one before it (16 bytes compared at a time), then the rest of it.
+        AdjacentBytes.Prefixes(bytes, offsets, prefixes);
+        long total = 0;
+        for (int i = 0; i < count; i++)
+        {
+            suffixes[i] = offsets[i + 1] - offsets[i] - prefixes[i];
+            total += suffixes[i];
+        }
+        DeltaBinaryPackedEncoder.Encode<int>(prefixes, output);
+        DeltaBinaryPackedEncoder.Encode<int>(suffixes, output);
+        // The suffixes back to back, into one span taken at once.
+        Span<byte> into = output.GetSpan(checked((int)total));
+        int at = 0;
+        for (int i = 0; i < count; i++)
+        {
+            ShortCopy.Copy(bytes.Slice(offsets[i] + prefixes[i], suffixes[i]), into[at..]);
+            at += suffixes[i];
+        }
+        output.Advance(at);
+    }
+}

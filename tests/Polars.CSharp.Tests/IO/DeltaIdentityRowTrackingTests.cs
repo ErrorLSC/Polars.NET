@@ -56,7 +56,7 @@ public class DeltaIdentityRowTrackingTests
             Assert.ThrowsAny<Exception>(() => Delta.CreateTable(path, Schema()));
             string plain = Path.Combine(path, "plain");
             Delta.CreateTable(plain, Schema());
-            Assert.Contains("row tracking", Assert.ThrowsAny<Exception>(() => LazyFrame.ScanDelta(plain, rowIdColumn: "row_id").Collect()).Message);
+            Assert.Contains("row tracking", Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() => LazyFrame.ScanDelta(plain, rowIdColumn: "row_id").Collect()).Message);
         }
         finally
         {

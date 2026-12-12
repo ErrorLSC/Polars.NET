@@ -105,6 +105,7 @@ public enum DataTypeKind : byte
     Float16 = 26,
     Enum = 27,
     Extension = 28,
+    Map = 29,
     Unknown = 0,
     SameAsInput = 0
 }
@@ -340,12 +341,6 @@ public enum ParallelStrategy : byte
     None = 3
 }
 
-public enum CsvEncoding : byte
-{
-    UTF8 = 0,
-    LossyUTF8 = 1,
-}
-
 public enum JsonFormat : byte
 {
     Json = 0,
@@ -480,6 +475,22 @@ public enum DeltaSaveMode
     Ignore = 3
 }
 
+/// <summary>What a partitioned write does with files under its path already.</summary>
+public enum ExistingData
+{
+    /// <summary>The write fails when any file is there (the default).</summary>
+    Error,
+
+    /// <summary>The files are added beside those there (named apart by the write's id).</summary>
+    Append,
+
+    /// <summary>
+    /// The files there in the partitions written are deleted once every file of the write is published (a failed write
+    /// leaves them); the other partitions are left as they are.
+    /// </summary>
+    ReplacePartitions,
+}
+
 public enum ExternalCompression : byte
 {
     Uncompressed = 0,
@@ -491,7 +502,8 @@ public enum AvroCompression : byte
 {
     Uncompressed = 0,
     Deflate = 1,
-    Snappy = 2
+    Snappy = 2,
+    Zstandard = 3,
 }
 
 /// <summary>
@@ -502,7 +514,8 @@ public enum MergeActionType : byte
     MatchedUpdate = 0,
     MatchedDelete = 1,
     NotMatchedInsert = 2,
-    NotMatchedBySourceDelete = 3
+    NotMatchedBySourceDelete = 3,
+    NotMatchedBySourceUpdate = 4,
 }
 
 /// <summary>
@@ -695,6 +708,7 @@ internal static class EnumExtensions
         DataTypeKind.String => CoreEnums.PlDataType.String,
         DataTypeKind.Enum => CoreEnums.PlDataType.Enum,
         DataTypeKind.Extension => CoreEnums.PlDataType.Extension,
+        DataTypeKind.Map => CoreEnums.PlDataType.Map,
         _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null)
     };
     internal static CoreEnums.PlTimeUnit ToNative(this TimeUnit unit) => unit switch
@@ -857,12 +871,6 @@ internal static class EnumExtensions
         ParallelStrategy.None => CoreEnums.PlParallelStrategy.None,
         _ => throw new ArgumentOutOfRangeException(nameof(strategy), strategy, null)
     };
-    internal static CoreEnums.PlCsvEncoding ToNative(this CsvEncoding encoding) => encoding switch
-    {
-        CsvEncoding.UTF8 => CoreEnums.PlCsvEncoding.UTF8,
-        CsvEncoding.LossyUTF8 => CoreEnums.PlCsvEncoding.LossyUTF8,
-        _ => throw new ArgumentOutOfRangeException(nameof(encoding), encoding, null)
-    };
     internal static CoreEnums.PlJsonFormat ToNative(this JsonFormat jsonFormat) => jsonFormat switch
     {
         JsonFormat.Json => CoreEnums.PlJsonFormat.Json,
@@ -882,6 +890,13 @@ internal static class EnumExtensions
         ExternalCompression.Gzip => CoreEnums.PlExternalCompression.Gzip,
         ExternalCompression.ZSTD => CoreEnums.PlExternalCompression.ZSTD,
         _ => throw new ArgumentOutOfRangeException(nameof(compression), compression, null)
+    };
+    internal static Kaminari.Seseragi.Files.ExistingData ToNative(this ExistingData existing) => existing switch
+    {
+        ExistingData.Error => Kaminari.Seseragi.Files.ExistingData.Error,
+        ExistingData.Append => Kaminari.Seseragi.Files.ExistingData.Append,
+        ExistingData.ReplacePartitions => Kaminari.Seseragi.Files.ExistingData.ReplacePartitions,
+        _ => throw new ArgumentOutOfRangeException(nameof(existing), existing, null)
     };
     internal static CoreEnums.PlSyncOnClose ToNative(this SyncOnClose syncOnClose) => syncOnClose switch
     {
@@ -944,15 +959,8 @@ internal static class EnumExtensions
         AvroCompression.Uncompressed => CoreEnums.PlAvroCompression.Uncompressed,
         AvroCompression.Snappy => CoreEnums.PlAvroCompression.Snappy,
         AvroCompression.Deflate => CoreEnums.PlAvroCompression.Deflate,
+        AvroCompression.Zstandard => CoreEnums.PlAvroCompression.Zstandard,
         _ => throw new ArgumentOutOfRangeException(nameof(compression), compression, null)
-    };
-    internal static CoreEnums.PlMergeActionType ToNative(this MergeActionType condition) => condition switch
-    {
-        MergeActionType.MatchedUpdate => CoreEnums.PlMergeActionType.MatchedUpdate,
-        MergeActionType.MatchedDelete => CoreEnums.PlMergeActionType.MatchedDelete,
-        MergeActionType.NotMatchedInsert => CoreEnums.PlMergeActionType.NotMatchedInsert,
-        MergeActionType.NotMatchedBySourceDelete => CoreEnums.PlMergeActionType.NotMatchedBySourceDelete,
-        _ => throw new ArgumentOutOfRangeException(nameof(condition), condition, null)
     };
     internal static CoreEnums.PlCatalogTableType ToNative(this CatalogTableType tableType) => tableType switch
     {

@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net10.0</TargetFrameworks>
+    <TargetFrameworks>net11.0</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
@@ -23,8 +23,30 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
-    <ProjectReference Include="..\..\kernel\Polars.NET.Linq\Polars.NET.Linq.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Avro files written by the reference writers, shared with the Seseragi.Files tests. -->
+    <None Include="TestData\map\*.arrow;TestData\map\*.parquet" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\avro\*.avro" Link="TestData\avro\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\json\engine\*" Link="TestData\json\engine\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\excel\sparse.*;..\Seseragi.Files.Tests\TestData\excel\chartsheet.xlsx" Link="TestData\excel\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\Seseragi.Files.Tests\XlsbBuilder.cs" Link="IO\XlsbBuilder.cs" />
+    <None Include="..\Seseragi.Files.Tests\TestData\excel\calamine\*.xlsb" Link="TestData\excel\calamine\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Parquet files for the managed-reader pipeline, shared with the Seseragi.Files tests. -->
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\matrix\*.parquet" Link="TestData\parquet\matrix\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\nested\*.parquet" Link="TestData\parquet\nested\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\writers\*.parquet" Link="TestData\parquet\writers\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\apache\data\*.parquet" Link="TestData\parquet\apache\data\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\apache\data\*.encrypted" Link="TestData\parquet\apache\data\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\apache\data\aes256\*.encrypted" Link="TestData\parquet\apache\data\aes256\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\encrypted\*.parquet" Link="TestData\parquet\encrypted\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The Iceberg read corpus (Spark, Iceberg's Java API, pyiceberg) and its helpers, shared with the Seseragi.Lakehouse tests. -->
+    <None Include="..\Seseragi.Lakehouse.Tests\TestData\iceberg\**" Exclude="..\Seseragi.Lakehouse.Tests\TestData\iceberg\*.py" Link="TestData\iceberg\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\Seseragi.Lakehouse.Tests\Iceberg\IcebergCorpus.cs" Link="Iceberg\IcebergCorpus.cs" />
+    <Compile Include="..\Seseragi.Lakehouse.Tests\Iceberg\IcebergRows.cs" Link="Iceberg\IcebergRows.cs" />
   </ItemGroup>
 
 </Project>

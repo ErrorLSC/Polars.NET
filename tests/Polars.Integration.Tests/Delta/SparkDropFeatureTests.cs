@@ -61,15 +61,15 @@ public partial class SparkDropFeatureTests
 
             // Log cleanup a month later: history before the boundary goes only all at once, once a checkpoint at or
             // after the boundary is past the retention.
-            Checkpoints.Write(fs, Snapshot.Load(fs, parquet: new EngineParquetReader(table)));
-            IReadOnlyList<string> deleted = LogCleanup.Run(fs, Snapshot.Load(fs, parquet: new EngineParquetReader(table)), DateTimeOffset.UtcNow.AddDays(31));
+            Checkpoints.Write(fs, Snapshot.Load(fs));
+            IReadOnlyList<string> deleted = LogCleanup.Run(fs, Snapshot.Load(fs), DateTimeOffset.UtcNow.AddDays(31));
             Assert.NotEmpty(deleted);
             Assert.DoesNotContain(LogNames(table), n => n.EndsWith(".json", StringComparison.Ordinal) && long.Parse(n[..20]) < boundary);
             Assert.Equal("""{"id": 1, "v": "a"} {"id": 3, "v": "c2"} {"id": 4, "v": "a"}""", SparkRows(table));
 
             // Spark goes on with the table the kernel wrote: it drops another feature.
             LocalSpark.Run("sql", table, "ALTER TABLE {table} DROP FEATURE vacuumProtocolCheck");
-            Snapshot after = Snapshot.Load(fs, parquet: new EngineParquetReader(table)); // the log now starts at a checkpoint
+            Snapshot after = Snapshot.Load(fs); // the log now starts at a checkpoint
             Assert.Null(after.Protocol.ReaderFeatures);
             Assert.Equal(["appendOnly", "checkpointProtection", "invariants"], after.Protocol.WriterFeatures!.Order(StringComparer.Ordinal));
             using DataFrame read = DataFrame.ReadDelta(table).Sort("id");
@@ -156,7 +156,7 @@ public partial class SparkDropFeatureTests
             LocalSpark.Run("sql", kernel, "INSERT INTO {table} VALUES (3, 'c')");
             Assert.Equal("""{"id": 1, "v": "a"} {"id": 2, "v": "b"} {"id": 3, "v": "c"}""", SparkRows(kernel));
             // A second drop is refused, as Spark refuses it.
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(() => Delta.DropFeature(kernel, feature));
+            Refusals.Of(() => Delta.DropFeature(kernel, feature));
         });
     }
 
@@ -174,6 +174,10 @@ public partial class SparkDropFeatureTests
         "DELETE FROM {table} WHERE id = 2",
         "DELETE FROM {table} WHERE id = 4",
         "DELETE FROM {table} WHERE id = 5")]
+    // … with map columns (rewritten as Parquet maps), at the top and inside a struct.
+    [InlineData("deletionVectors", "(id INT, m MAP<STRING, INT>, s STRUCT<n: INT, m: MAP<INT, STRING>>) USING delta", "'delta.enableDeletionVectors'='true'",
+        "INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES (1, map('a', 1), named_struct('n', 1, 'm', map(1, 'x'))), (2, map('b', 2, 'c', 3), named_struct('n', 2, 'm', map(2, 'y'))) AS x(id, m, s)",
+        "DELETE FROM {table} WHERE id = 2")]
     // … with a dropped column: the purge also rewrites the file that still holds it (with and without a vector elsewhere).
     [InlineData("deletionVectors", "(id INT, v STRING, w STRING) USING delta", "'delta.enableDeletionVectors'='true', 'delta.columnMapping.mode'='name'",
         "INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 'a', 'x'), (2, 'b', 'y') AS x(id, v, w)",
@@ -235,7 +239,7 @@ public partial class SparkDropFeatureTests
                 // The footers tell the older types apart: the first file holds a short and a decimal(5,2).
                 var fs = new LocalFileSystem(kernel);
                 AddAction first = Snapshot.Load(fs).Files.MinBy(f => f.ModificationTime)!;
-                IReadOnlyList<Kaminari.Seseragi.Lakehouse.Parquet.ParquetSchemaElement> footer =
+                IReadOnlyList<Kaminari.Seseragi.Files.Parquet.ParquetSchemaElement> footer =
                     Kaminari.Seseragi.Lakehouse.Parquet.ParquetFooters.Read(fs, [first.DecodedPath])[0].Footer.Schema;
                 Assert.Equal(16, footer.Single(e => e.Name == "s").IntBitWidth);
                 Assert.Equal(5, footer.Single(e => e.Name == "d").DecimalPrecision);
@@ -685,7 +689,7 @@ public partial class SparkDropFeatureTests
 
             // Spark leaves the domain naming the old physical column, after which its own OPTIMIZE fails; the kernel
             // names the column as the table now holds it, and both go on clustering the table.
-            Snapshot dropped = Snapshot.Load(new LocalFileSystem(table), parquet: new EngineParquetReader(table));
+            Snapshot dropped = Snapshot.Load(new LocalFileSystem(table));
             Assert.Equal([["w"]], Clustering.PhysicalColumns(dropped.DomainMetadata)!);
             LocalSpark.Run("sql", table, "INSERT INTO {table} VALUES (3, 'z')");
             LocalSpark.Run("sql", table, "OPTIMIZE {table}");
@@ -699,11 +703,6 @@ public partial class SparkDropFeatureTests
     [SparkTheory]
     // Names a data file cannot hold without column mapping (Spark refuses them too).
     [InlineData("(id INT, `a b` STRING) USING delta", "'delta.columnMapping.mode'='name'", "columnMapping", "INSERT INTO {table} VALUES (1, 'x')")]
-    // A rewrite that would write map columns (which the engine cannot write yet as Spark reads them) is refused
-    // before the first commit, not after the deletion vectors were turned off.
-    [InlineData("(id INT, m MAP<STRING, INT>) USING delta", "'delta.enableDeletionVectors'='true'", "deletionVectors",
-        "INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES (1, map('a', 1)), (2, map('b', 2)) AS x(id, m)",
-        "DELETE FROM {table} WHERE id = 2")]
     [Trait("DeltaKernel", "Spark")]
     public void DropFeature_RefusesBeforeAnyCommit(string definition, string properties, string feature, params string[] setup)
     {
@@ -713,7 +712,7 @@ public partial class SparkDropFeatureTests
             LocalSpark.Run("sql", table, $"CREATE TABLE {{table}} {definition} TBLPROPERTIES ({properties})");
             foreach (string statement in setup) LocalSpark.Run("sql", table, statement);
             string[] before = LogNames(table);
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(() => Delta.DropFeature(table, feature));
+            Refusals.Of(() => Delta.DropFeature(table, feature));
             Assert.Equal(before, LogNames(table));
         });
     }

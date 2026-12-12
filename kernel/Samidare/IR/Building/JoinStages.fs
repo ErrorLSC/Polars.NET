@@ -8,7 +8,7 @@ open Kaminari.Samidare.IR.TransparentScopes
 open Kaminari.Samidare.IR.ProjectionExtraction
 open Kaminari.Samidare.IR.GroupJoinAndZipPlanning
 open Kaminari.Samidare.IR.StageContext
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 
 /// Join stages: equi joins, group joins, cross joins and as-of joins.
 /// Each handler compiles one stage onto the query state and continues with the remaining stages.
@@ -17,6 +17,13 @@ module internal JoinStages =
     /// True when every member of a result selector is a path over its parameters (a parameter, a member chain,
     /// or a nested tuple / anonymous row of such paths). Downstream stages resolve such a row through its path
     /// scopes even when it cannot be projected as columns here (F# AnonymousObject rows, for instance).
+    /// The first of `base`, `base2`, `base3`, ... that gives none of the right's columns a name the left has.
+    let private uniqueJoinSuffix (baseSuffix: string) (leftColSet: Set<string>) (rightCols: string list) =
+        let rec find (cnt: int) =
+            let candidate = if cnt = 1 then baseSuffix else sprintf "%s%d" baseSuffix cnt
+            if rightCols |> List.exists (fun rc -> leftColSet.Contains(rc + candidate)) then find (cnt + 1) else candidate
+        find 1
+
     let private isPathOnlySelector (resSel: LambdaExpression) =
         let names = resSel.Parameters |> Seq.map (fun p -> p.Name) |> Set.ofSeq
         let rec isPath (e: Expression) =
@@ -165,12 +172,7 @@ module internal JoinStages =
             let leftColSet = Set.ofList leftCols
 
             let baseSuffix = if isRightJoin then LinqConstants.DefaultLeftSuffix else LinqConstants.DefaultRightSuffix
-            let rec findUniqueSuffix (cnt: int) =
-                let candidate = if cnt = 1 then baseSuffix else sprintf "%s%d" baseSuffix cnt
-                let hasConflict = rightCols |> List.exists (fun rc -> leftColSet.Contains (rc + candidate))
-                if not hasConflict then candidate
-                else findUniqueSuffix (cnt + 1)
-            let uniqueSuffix = findUniqueSuffix 1
+            let uniqueSuffix = uniqueJoinSuffix baseSuffix leftColSet rightCols
 
             let outerParam = outerKey.Parameters.[0]
             let innerParam = innerKey.Parameters.[0]
@@ -194,11 +196,11 @@ module internal JoinStages =
                         let rightColSet = Set.ofList rightCols
                         foldUnmatchedValueSides rightPlan state.Plan innerDefaults outerDefaults
                             (fun c -> if rightColSet.Contains c then c + uniqueSuffix else c)
-                            (fun l r -> LogicalPlan.Join(l, r, rightKeys, leftKeys, how, Some uniqueSuffix, JoinKeyCoalescing.KeepBoth, false))
+                            (fun l r -> LogicalPlan.Join(l, r, rightKeys, leftKeys, how, Some uniqueSuffix, JoinKeyCoalescing.KeepBoth, false, true))
                     else
                         foldUnmatchedValueSides state.Plan rightPlan outerDefaults innerDefaults
                             (fun c -> if leftColSet.Contains c then c + uniqueSuffix else c)
-                            (fun l r -> LogicalPlan.Join(l, r, leftKeys, rightKeys, how, Some uniqueSuffix, JoinKeyCoalescing.KeepBoth, false))
+                            (fun l r -> LogicalPlan.Join(l, r, leftKeys, rightKeys, how, Some uniqueSuffix, JoinKeyCoalescing.KeepBoth, false, true))
 
                 let leftScope = outerKey.Parameters.[0].Name
                 let rightScope =
@@ -231,24 +233,17 @@ module internal JoinStages =
                             let tupleSel, proj = splitResultSelector resSel
                             continueWith state rowShape (LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, Some tupleSel) :: LinqStage.Project proj :: tail)
 
-                    match SubqueryDecorrelator.tryDecorrelateProjection env.ResolveSequence joinPlan resSel updatedRowShape with
-                    | Some (decorPlan, rewrittenResSel) ->
-                        let postDecorCols = (SchemaInference.inferPlanSchema decorPlan).ColumnNames
-                        let pLeft2 = rewrittenResSel.Parameters.[0]
-                        let pRight2 = rewrittenResSel.Parameters.[1]
-                        let resCtx2 =
-                            if not updatedRowShape.IsEmpty then
-                                TranslationContext.ScopedEntity([ pLeft2.Name; pRight2.Name ], updatedRowShape, postDecorCols)
-                            else
-                                TranslationContext.BinaryJoin(pLeft2.Name, pRight2.Name, leftColSet, uniqueSuffix)
-
-                        match tryExtractJoinProjections resCtx2 decorPlan pLeft2 pRight2 leftCols rightCols uniqueSuffix isRightJoin rewrittenResSel.Body with
-                        | Some projs -> continueWith { state with Plan = LogicalPlan.Project(decorPlan, projs) } RowShape.Empty tail
-                        | None -> splitSelector decorPlan
+                    let irPlan =
+                        tryWithSubqueries
+                            resSel.Body
+                            (fun () -> tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin resSel.Body)
+                            (fun projs -> LogicalPlan.Project(joinPlan, projs))
+                    match irPlan with
+                    | Some plan -> continueWith { state with Plan = plan } RowShape.Empty tail
                     | None ->
-                        match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin resSel.Body with
-                        | Some projs -> continueWith { state with Plan = LogicalPlan.Project(joinPlan, projs) } RowShape.Empty tail
-                        | None -> splitSelector joinPlan
+                    match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin resSel.Body with
+                    | Some projs -> continueWith { state with Plan = LogicalPlan.Project(joinPlan, projs) } RowShape.Empty tail
+                    | None -> splitSelector joinPlan
             | _ ->
                 continueWith (fallback state) rowShape tail
         | None ->
@@ -424,8 +419,10 @@ module internal JoinStages =
             let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
             let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
             let leftColSet = Set.ofList leftCols
-            let uniqueSuffix = LinqConstants.DefaultRightSuffix
-            let joinPlan = LogicalPlan.Join(state.Plan, rightPlan, [], [], JoinKind.Cross, Some uniqueSuffix, JoinKeyCoalescing.Default, false)
+            // Three or more single-value sequences joined in a row each bring a column of the same name (`LongCount`):
+            // the suffix must make the right's names new on the left built so far (TPC-DS Q88).
+            let uniqueSuffix = uniqueJoinSuffix LinqConstants.DefaultRightSuffix leftColSet rightCols
+            let joinPlan = LogicalPlan.Join(state.Plan, rightPlan, [], [], JoinKind.Cross, Some uniqueSuffix, JoinKeyCoalescing.Default, false, true)
 
             let leftScope = "outer"
             let rightScope = "inner"

@@ -10,6 +10,14 @@ every engine in `Engines.all`, both as written and after `LogicalOptimizer.optim
 the suite by implementing `IIrEngine`. When a rule changes, change this file, the doc comments in
 `LogicalIR.fs` and the conformance tests together.
 
+## Frontends
+
+A plan means what its frontend's language means. Where languages differ, the IR has a node for each meaning and a
+frontend emits its own: LINQ sums with `Sum` (no values: 0) and `CheckedSum`, SQL with `SumOrNull` (no values:
+null). Backends and passes read the nodes alone and never ask which frontend built a plan. Spark's expressions (Delta
+constraints, generated columns, defaults) fail where Spark's ANSI mode fails: they bind integer arithmetic, narrowing
+casts and division to `CheckedNarrow`, `CheckedRescale` and `CheckedDivide`.
+
 ## Values and logic
 
 **Typed nulls.** Every type has a null. `LiteralValue.Null` carries its type.
@@ -60,8 +68,12 @@ A floating sort key sorts by `ScalarFunction.FloatOrderKey`, an Int64 whose orde
 
 This is a single key, as `Comparer<T>.Default` orders.
 
-**Aggregates.** `Min` is .NET `Min`: NaN as soon as one value is NaN. `Max` skips NaN unless every value is
-NaN. Grouping and `Distinct` treat NaN as one value (.NET `Equals`).
+**Aggregates.** `Min` and `Max` are .NET's, which orders NaN below every number: `Min` is NaN as soon as one value
+is NaN, `Max` skips NaN unless every value is NaN. `MinNanLargest` and `MaxNanLargest` (SQL's `MIN` and `MAX`) follow
+the engine's total order, NaN above every number: `MinNanLargest` skips NaN unless every value is NaN,
+`MaxNanLargest` is NaN as soon as one value is. A partial Min or Max of either order merges exactly.
+
+**Grouping.** Floating grouping keys follow .NET `Equals` (see Grouping keys).
 
 **Literals.** `LiteralValue.Float16` holds a `Half`.
 
@@ -80,7 +92,15 @@ string form carries that scale (2.500, not 2.5), while its value is the same.
 
 **Division by zero and overflow.** Integer or decimal division and remainder by zero give null (.NET
 raises). The frontend guards a decimal divisor, because the engine raises. Integer overflow wraps, as unchecked
-.NET arithmetic does.
+.NET arithmetic does: `MinValue / -1` is `MinValue` and `MinValue % -1` is 0 (.NET raises for both).
+
+**Operands of one type.** The two operands of `Add`, `Subtract`, `Multiply`, `Divide`, `TruncatedDivide` and
+`Modulo` have one type, which is the result's: the frontend makes C#'s promotions explicit casts (`short * 2` is
+`Cast(s, Int32) * 2`, `int * 1.5` is `Cast(i, Float64) * 1.5`). Float32 arithmetic is computed in Float32. Mixed
+operand types have no rule here; readers that evaluate filters themselves (Seseragi) leave such expressions to the
+engine. A comparison between integers of two widths compares their values (as the narrowest integer type holding
+both would), and Float32 against Float64 compares the Float32 value widened; other mixes (Int64 against UInt64,
+integers against floating values) are left to the engine.
 
 **Checked sums.** .NET's `Sum` of `int` / `long`, and the `long` sum behind `Average` of `long`, are checked.
 Over all the rows, the frontend emits `AggKind.CheckedSum`: the exact total in the summed type, failing with
@@ -94,7 +114,14 @@ check is on the total, not on each partial sum, so `[int.MaxValue, 1, -1]` sums 
 to Objects throws. Without assertions, a grouped sum is narrowed with a strict cast instead (the engine's error).
 A decimal sum is not checked.
 
-**Casts.** A non-strict `Cast` between numeric types wraps on overflow, as .NET's unchecked conversion does:
+**Casts.** A strict `Cast` is one its frontend knows cannot fail (a widening, a decimal result its type holds, an
+enum's name), so passes treat it as any pure expression. A conversion that may fail is `CheckedCast` (`[value;
+guard]`): on a guarded row a value that does not convert (text that is no number or date, a value beyond the target's
+range) fails the query with `QueryErrorKind.InvalidCast`, its message naming the value; elsewhere it is null (see
+Guards). Text converts to a temporal type by the ISO 8601 forms of that type, after trimming it: a timestamp is a
+date, or a date and a time after `T` or a space (seconds and their fraction optional); a date is the date of such
+text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. Other text
+does not convert (a non-strict `Cast` gives null). A non-strict `Cast` between numeric types wraps on overflow, as .NET's unchecked conversion does:
 `(byte)300` is 44, where the engine would give null. A floating value converted to an integer truncates and
 saturates to the target's range for every integer type, as .NET 11 does: NaN is 0, and values beyond the
 range give MinValue / MaxValue, so `(byte)-2.7` is 0 and `(byte)300.5` is 255. On .NET 10 and earlier,
@@ -102,7 +129,10 @@ LINQ to Objects reaches a type narrower than `int` through `int` and wraps (`(by
 deliberately follows .NET 11. Integer-to-integer narrowing still wraps. The frontend emits this saturation.
 
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
-is zero, and `Hour` and `DateTime` are the UTC hour and time.
+is zero, and `Hour` and `DateTime` are the UTC hour and time. `DtOffsetMonths` moves a date or time by calendar
+months, keeping the day unless the month is shorter (then its last day: 2000-01-31 plus one month is 2000-02-29).
+`DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
+`America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone.
 
 ## Strings and membership
 
@@ -130,11 +160,19 @@ The flag is always explicit. A backend never chooses it.
 
 - a member or method called on a null string;
 - an index out of range (`ListGet`, `SeriesGet`);
+- a key a map lacks (`MapGet`), and every map function of a null map (`MapGet`, `MapContainsKey`, `MapLen`, `MapKeys`,
+  `MapValues`);
 - a failed parse (`StrToDate`, `StrToInteger`).
+
+**Maps.** A map value holds entries in order; a key is never null and a null key is never found. `MapGet` finds a
+key's first entry (data from Arrow may hold a key twice); `MapOf` builds a map of its `[key; value; ...]` arguments,
+a key repeated keeping its first position and its last value. Maps compare, sort, group and join entry by entry, in
+entry order: `{a: 1, b: 2}` and `{b: 2, a: 1}` are two values.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
-**`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value]`) and
+**`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value]`), `RequireListed`,
+`CheckedNarrow`, `CheckedRescale`, `CheckedCast` (see Casts), `CheckedDivide` (see Checked division) and
 `AggKind.CheckedSum` (see Checked sums). `AssertCount` yields the value when the count (any 64-bit integer: a
 row count, an overflow flag) lies in range. Otherwise the query fails with the check's `QueryError`, which the
 backend surfaces as the matching .NET exception. It has an effect, so it must be evaluated wherever its
@@ -144,8 +182,53 @@ time and marks the compilation so its plan is not cached.
 
 **No short-circuit.** Expressions are evaluated whole: both sides of `And` / `Or` and both branches of a
 `Conditional`, for every row. An `AssertCount` is therefore checked once whenever its plan runs, even where
-the logic around it (`false AND ...`, an empty outer relation) would never read its value. This is stricter
-than LINQ to Objects, never laxer: whenever LINQ raises, so does the query.
+the logic around it (`false AND ...`, an empty outer relation) would never read its value. For `AssertCount` this is
+stricter than LINQ to Objects, never laxer: whenever LINQ raises, so does the query. Row by row, `CheckedNarrow`,
+`CheckedRescale`, `CheckedCast` and `CheckedDivide` restore short-circuit evaluation with a guard.
+
+**Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`) and `CheckedDivide`
+(`[dividend; divisor; guard]`) raise only on rows
+where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
+raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
+its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The
+frontend owns the guard: it conjoins every condition under which its language does not reach the node:
+
+- the test of a `Conditional` for its then-branch (`Coalesce [test; false]`), its negation for the else branch;
+- the left side of `And` for the right (`Coalesce [left; true]`), of `Or` its negation (`Not (Coalesce [left; false])`);
+- for each argument of `Coalesce` after the first, that every earlier one `IsNull`.
+
+A guard over aggregates guards a node over aggregates; a node inside an aggregation's or a window's argument is
+guarded by the conditions inside that argument only. Literal true guards nothing (a node over all the rows). The frontends run `RaisingGuards`
+right after binding (after enum resolution, which emits `RequireListed`), before the optimizer, on plans and on lone
+expressions alike.
+
+**A filter's input.** Every conjunct of a `Filter` sees the filter's whole input: one that reads other rows (a window,
+an aggregate) is not evaluated on only the rows the other conjuncts keep.
+
+**Rows a raising expression sees.** An expression that may fail the query (`ScalarExprOps.raises`: the raising
+functions, `CheckedSum`, and user functions, which may throw) is evaluated only on rows its plan position reaches,
+never on rows a filter or a join beneath it removes. Passes keep it there: predicate pushdown does not move such a
+predicate below a filter or a join (one that reads such a projected value or grouping key stops right beneath the
+projection or grouping), join reordering does not move such a
+filter between joins, and eager aggregation neither aggregates such an argument early nor moves joins below such a
+filter. A backend must not merge such a predicate into the filters beneath it either (the Polars backend computes it
+as a column first). It may skip rows that a filter above it, or another conjunct of its own filter, removes: a
+predicate that cannot fail may still move below it, and the conjuncts of a filter that cannot fail filter first.
+C#'s `&` is therefore not distinguished from `&&` here (LINQ to Objects evaluates both sides of `&`).
+
+**Checked division.** `CheckedDivide` is ANSI SQL's division (Spark's with `spark.sql.ansi.enabled`), where the
+arithmetic `Divide`, `TruncatedDivide` and `Modulo` give null (see Arithmetic). Its kind (`DivisionKind`) is the
+quotient (`Divide`: floating values, or decimals rounded half away from zero at the result's scale), the truncated
+integer quotient (`IntegerDivide`) or the truncated remainder (`Remainder`, the dividend's sign). A null operand gives
+null. On a guarded row with a non-null dividend, a zero divisor (0 or -0.0, for floating values too) fails the query
+with `QueryErrorKind.DivideByZero`, and a quotient beyond the result type (`MinValue` div -1, a decimal beyond its
+precision) with `QueryErrorKind.Overflow`; `MinValue % -1` is 0. It has an effect, as `AssertCount`: never
+constant-folded.
+
+**Checked rescale.** `CheckedRescale` is ANSI SQL's `CAST` to a decimal: a decimal as the function's
+decimal type, rounded half away from zero at its scale (`2.5` as `DECIMAL(3, 0)` is 3, `-2.5` is -3). On a guarded
+row a result beyond the type's precision (`9.995` as `DECIMAL(3, 2)`) fails the query with `QueryErrorKind.Overflow`.
+Null stays null.
 
 **Guarded UDFs.** The frontend restores C# short-circuit evaluation for managed UDFs. A UDF on the right of
 `&&` / `||` / `??`, or in a `?:` branch, receives the guard (the left side, its negation, the left's null test,
@@ -182,14 +265,21 @@ skipped.
 that computes them. A `Filter` above that node never changes their values, so predicate pushdown must not
 move a filter below it.
 
-**Order-reading aggregates.** `First`, `Last` and `List` read their input's order, so a pass must keep every order
+**Frames.** `RollingWindow(offset, length)` aggregates, for each row, the rows of its window partition whose index
+(an Int64 column ascending in the window's order) lies in `(index + offset, index + offset + length]`: rows with
+equal indexes share their frames (SQL's RANGE peers), and a frame reaching past the partition's ends holds the
+rows inside it (none: the aggregate over no values).
+
+**Order-reading aggregates.** `First`, `Last`, `FirstNonNull`, `LastNonNull` and `List` read their input's order, so a pass must keep every order
 guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free aggregates.
 
 **Aggregates skip nulls.**
 
-- `Sum` over no values is 0.
+- `Sum` and `CheckedSum` over no values are 0; `SumOrNull` (SQL's `SUM`) is null.
 - `Mean`, `Min`, `Max`, `First`, `Last` and `Median` over no values are null.
 - `Count` counts non-null values. `Len` counts rows.
+- `First` and `Last` take the first and the last row's value, null or not; `FirstNonNull` and `LastNonNull` (SQL's
+  `first_value` / `last_value` `IGNORE NULLS`) the first and the last non-null value, null when there is none.
 - `Std` / `Var` with ddof d are null with at most d values.
 - A `Project` whose projections all aggregate yields exactly one row, even over no input rows. A `GroupBy`
   over no rows yields no rows, and a `GroupingSets` level with an empty key subset still yields its one
@@ -221,6 +311,19 @@ which it is true, before anything above the GroupBy runs.
   - Keys outside the subset are null.
   - Each level's own literals set their columns.
 
+## Grouping keys
+
+`GroupBy` and `Distinct` decide which rows share a key with one equality, the one LINQ's `GroupBy`
+uses (`EqualityComparer<T>.Default`, anonymous-type keys component by component):
+
+- **Null is one key value.** Rows whose key is null form one group. A composite key matches component by component,
+  a null component matching a null component.
+- **Floating keys** follow .NET `Equals`: every NaN is one value, whatever its payload or sign, and -0.0 equals 0.0.
+- **Strings** are equal when their bytes are (ordinal); **decimals** by value; **date and time values** by the
+  instant or count they store.
+
+Joins differ: there the join's `nullsEqual` decides whether null keys match (see Joins and keys).
+
 ## Joins and keys
 
 A null join key matches a null key exactly when the join's `nullsEqual` is true.
@@ -246,6 +349,32 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   absent row instead of failing strict materialization. A type with no non-nullable value member is not probed
   (the check runs on the client). Entities are flat columns without a presence bit, so the materializer reads an
   all-null row as a null `Nullable<T>`; a present struct whose members are all null is indistinguishable.
+
+## Subqueries
+
+`ScalarExpr.Subquery(scope, plan, kind)` evaluates `plan` once for each row of the node that holds the expression:
+a `Filter`, `Project` or `WithColumns`, or another subquery's plan. Inside `plan`, `ScalarExpr.OuterColumn(scope,
+name, type)` reads the column `name` of that row; an OuterColumn of an enclosing subquery's scope reads that
+subquery's row (multi-level correlation).
+
+- **`Scalar`.** `plan` has one column. No row gives a null of its type, one row gives its value, more rows fail the
+  query (`QueryErrorKind.InvalidOperation`). A frontend that needs another rule composes it in `plan` (an
+  aggregate always yields one row; .NET `Single` asserts the count with `AssertCount`).
+- **`Exists`.** True when `plan` yields a row, otherwise false; never null.
+- **`In(target, nullsEqual)`.** `plan` has one column. True when a value equals `target`. Otherwise, with
+  `nullsEqual`, false (a null `target` matches a null value, as .NET `Contains`); without it, as SQL `IN`: null when
+  `plan` yields a row and `target` or a value is null, false otherwise.
+- **Negation** is `Unary Not` around the subquery: `NOT EXISTS` is two-valued, and `Not(In(.., false))` is SQL
+  `NOT IN` (null when the set holds a null and nothing matched).
+- **Aggregates over no rows** keep their rules (see Rows and order: `Sum`, `CheckedSum`, `Count` and `Len` 0, the
+  rest null, `SumOrNull` too); a `List`
+  aggregate over no rows is an empty list (`LiteralValue.EmptyList`), never null.
+- **Correlation** is whatever predicate `plan` states over its rows and the OuterColumns: `Eq` does not match a
+  null, `EqMissing` does, and a frontend writes its own NaN rule into the predicate as it does in a filter.
+
+No backend evaluates a subquery. `Passes/Decorrelation` replaces each one by joins (semi, anti, or a left join that
+attaches its value as a column) before the plan is optimized or lowered, and reports the shapes it cannot replace,
+which the frontend then evaluates otherwise. The optimizer passes never see a subquery.
 
 ## Aggregates over DefaultIfEmpty
 

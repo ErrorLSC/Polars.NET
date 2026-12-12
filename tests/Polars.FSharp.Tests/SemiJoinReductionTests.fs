@@ -36,10 +36,10 @@ module SemiJoinReductionTests =
     let private selective = LogicalPlan.Filter(LogicalPlan.Filter(dims, eq "d_a" 1), eq "d_b" 2)
 
     let private inner left right leftKey rightKey =
-        LogicalPlan.Join(left, right, [ col leftKey ], [ col rightKey ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(left, right, [ col leftKey ], [ col rightKey ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
 
     let private semi input key =
-        LogicalPlan.Join(input, selective, [ col key ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(input, selective, [ col key ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
 
     [<Fact>]
     let ``An expensive join is reduced on both sides through its key equality`` () =
@@ -93,7 +93,7 @@ module SemiJoinReductionTests =
 
     let private reducedBy (filter: LogicalPlan) =
         let plan = inner (inner facts returns "f_t" "r_t") filter "f_k" "d_k"
-        let semiFacts = LogicalPlan.Join(facts, filter, [ col "f_k" ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        let semiFacts = LogicalPlan.Join(facts, filter, [ col "f_k" ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
         Assert.Equal(inner (inner semiFacts returns "f_t" "r_t") filter "f_k" "d_k", SemiJoinReduction.apply sources plan)
 
     let private notReducedBy (filter: LogicalPlan) =
@@ -133,10 +133,12 @@ module SemiJoinReductionTests =
         Assert.Equal(plan, SemiJoinReduction.apply sources plan)
 
     [<Fact>]
-    let ``A shared subplan is not reduced for one consumer`` () =
+    let ``A shared subplan is reduced in a copy of its own for one consumer`` () =
+        // The other consumers keep the shared subplan as it is.
         let plan = inner (LogicalPlan.Shared(0, inner facts returns "f_k" "r_k")) selective "f_k" "d_k"
 
-        Assert.Equal(plan, SemiJoinReduction.apply sources plan)
+        let expected = inner (inner (semi facts "f_k") (semi returns "r_k") "f_k" "r_k") selective "f_k" "d_k"
+        Assert.Equal(expected, SemiJoinReduction.apply sources plan)
 
     type private MeasuredTable(name: string, schema: LogicalSchema, rows: int64, column: string, statistics: ColumnStatistics, ranges: (string * (LiteralValue * LiteralValue)) list) =
         interface ILogicalTableSource with
@@ -157,7 +159,7 @@ module SemiJoinReductionTests =
     let private measured = LogicalPlan.Filter(dims, eq "d_a" 1)
 
     let private semiByMeasured input key =
-        LogicalPlan.Join(input, measured, [ col key ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(input, measured, [ col key ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
 
     [<Fact>]
     let ``A table selective by its statistics reduces past a large join`` () =
@@ -197,7 +199,7 @@ module SemiJoinReductionTests =
         Assert.Equal(expected, SemiJoinReduction.apply [| sources.[0]; measuredReturns 10.0; measuredDims |] passingFilter)
 
     let private semiByStrong =
-        LogicalPlan.Join(facts, strongFilter, [ col "f_t" ], [ col "r_t" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(facts, strongFilter, [ col "f_t" ], [ col "r_t" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
 
     let private overExistingSemi = inner (inner semiByStrong returns "f_t" "r_t") measured "f_k" "d_k"
 
@@ -208,7 +210,7 @@ module SemiJoinReductionTests =
 
     [<Fact>]
     let ``A stronger reduction goes beneath a weaker one`` () =
-        let deeper = LogicalPlan.Join(semiByMeasured facts "f_k", strongFilter, [ col "f_t" ], [ col "r_t" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        let deeper = LogicalPlan.Join(semiByMeasured facts "f_k", strongFilter, [ col "f_t" ], [ col "r_t" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
         let expected = inner (inner deeper returns "f_t" "r_t") measured "f_k" "d_k"
         Assert.Equal(expected, SemiJoinReduction.apply [| sources.[0]; measuredReturns 10.0; measuredDims |] overExistingSemi)
 
@@ -232,7 +234,7 @@ module SemiJoinReductionTests =
 
     [<Fact>]
     let ``A left join alone is worth reducing`` () =
-        let leftJoin input = LogicalPlan.Join(input, returns, [ col "f_k" ], [ col "r_k" ], JoinKind.Left, Some "_right", JoinKeyCoalescing.Default, false)
+        let leftJoin input = LogicalPlan.Join(input, returns, [ col "f_k" ], [ col "r_k" ], JoinKind.Left, Some "_right", JoinKeyCoalescing.Default, false, true)
 
         Assert.Equal(inner (leftJoin (semi facts "f_k")) selective "f_k" "d_k", SemiJoinReduction.apply sources (inner (leftJoin facts) selective "f_k" "d_k"))
 
@@ -240,7 +242,7 @@ module SemiJoinReductionTests =
     let private joinOnKey left right = inner left right "d_k" "key"
 
     let private semiByKeys (keys: LogicalPlan) input key =
-        LogicalPlan.Join(input, keys, [ col key ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(input, keys, [ col key ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
 
     [<Fact>]
     let ``A small left input filters an expensive right input`` () =
@@ -262,6 +264,33 @@ module SemiJoinReductionTests =
         Assert.Equal(expected, SemiJoinReduction.apply sources plan)
 
     [<Fact>]
+    let ``A semi join's small left input filters an expensive right input`` () =
+        let semiOnKey left right = LogicalPlan.Join(left, right, [ col "d_k" ], [ col "key" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
+        let plan = semiOnKey selective (distinctKeys (inner facts returns "f_k" "r_k"))
+
+        let shared = LogicalPlan.Shared(0, selective)
+        let keys = LogicalPlan.Project(shared, [ "d_k", col "d_k" ])
+        let expected = semiOnKey shared (distinctKeys (inner (semiByKeys keys facts "f_k") (semiByKeys keys returns "r_k") "f_k" "r_k"))
+        Assert.Equal(expected, SemiJoinReduction.apply sources plan)
+
+    [<Fact>]
+    let ``A shared plan on the right joining on the key is copied for the consumer and reduced`` () =
+        let sharedJoin = LogicalPlan.Shared(4, inner facts returns "f_k" "r_k")
+        let plan = joinOnKey selective (distinctKeys sharedJoin)
+
+        let shared = LogicalPlan.Shared(5, selective)
+        let keys = LogicalPlan.Project(shared, [ "d_k", col "d_k" ])
+        let expected = joinOnKey shared (distinctKeys (inner (semiByKeys keys facts "f_k") (semiByKeys keys returns "r_k") "f_k" "r_k"))
+        Assert.Equal(expected, SemiJoinReduction.apply sources plan)
+
+    [<Fact>]
+    let ``A shared plan whose copy would filter a table near the key set's size is left alone`` () =
+        // About 5,000 return keys against 26,000 dimension rows: the copy would compute most of the shared plan again.
+        let returnKeys = LogicalPlan.Filter(LogicalPlan.Filter(returns, eq "r_t" 1), eq "r_t" 2)
+        let plan = inner returnKeys (distinctKeys (LogicalPlan.Shared(4, inner facts dims "f_k" "d_k"))) "r_k" "key"
+        Assert.Equal(plan, SemiJoinReduction.apply sources plan)
+
+    [<Fact>]
     let ``A right input with nothing expensive is left alone`` () =
         let plan = joinOnKey selective (distinctKeys facts)
         Assert.Equal(plan, SemiJoinReduction.apply sources plan)
@@ -278,12 +307,12 @@ module SemiJoinReductionTests =
 
     [<Fact>]
     let ``A left join reduces its left side only`` () =
-        let leftJoin = LogicalPlan.Join(inner facts returns "f_t" "r_t", returns, [ col "f_k" ], [ col "r_k" ], JoinKind.Left, Some "_right", JoinKeyCoalescing.Default, false)
+        let leftJoin = LogicalPlan.Join(inner facts returns "f_t" "r_t", returns, [ col "f_k" ], [ col "r_k" ], JoinKind.Left, Some "_right", JoinKeyCoalescing.Default, false, true)
         let plan = inner leftJoin selective "f_k" "d_k"
 
         let reducedLeft = inner (semi facts "f_k") returns "f_t" "r_t"
         let expected =
-            inner (LogicalPlan.Join(reducedLeft, returns, [ col "f_k" ], [ col "r_k" ], JoinKind.Left, Some "_right", JoinKeyCoalescing.Default, false)) selective "f_k" "d_k"
+            inner (LogicalPlan.Join(reducedLeft, returns, [ col "f_k" ], [ col "r_k" ], JoinKind.Left, Some "_right", JoinKeyCoalescing.Default, false, true)) selective "f_k" "d_k"
         Assert.Equal(expected, SemiJoinReduction.apply sources plan)
 
     // A join on two columns, against a large table.
@@ -308,10 +337,10 @@ module SemiJoinReductionTests =
     let private oneYear = LogicalPlan.Filter(years, eq "y_y" 1999)
 
     let private composite left right leftKeys rightKeys =
-        LogicalPlan.Join(left, right, leftKeys |> List.map col, rightKeys |> List.map col, JoinKind.Inner, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(left, right, leftKeys |> List.map col, rightKeys |> List.map col, JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
 
     let private semiOn table key relation column =
-        LogicalPlan.Join(table, relation, [ col key ], [ col column ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false)
+        LogicalPlan.Join(table, relation, [ col key ], [ col column ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
 
     let private applyComposite = SemiJoinReduction.apply compositeSources
 
@@ -368,7 +397,7 @@ module SemiJoinReductionTests =
 
     [<Fact>]
     let ``A key on the outer side of a left join does not reduce`` () =
-        let outer = LogicalPlan.Join(sales, oneYear, [ col "s_d" ], [ col "y_k" ], JoinKind.Left, None, JoinKeyCoalescing.Default, false)
+        let outer = LogicalPlan.Join(sales, oneYear, [ col "s_d" ], [ col "y_k" ], JoinKind.Left, None, JoinKeyCoalescing.Default, false, true)
         let plan = composite outer stock [ "s_i"; "y_y" ] [ "t_i"; "t_d" ]
 
         Assert.Equal(plan, applyComposite plan)
@@ -379,3 +408,24 @@ module SemiJoinReductionTests =
         let plan = composite (inner sales oneYear "s_d" "y_k") grouped [ "s_i"; "y_k" ] [ "t_i"; "t_d" ]
 
         Assert.Equal(plan, applyComposite plan)
+
+    /// A range of the dimension's column, which counts as selective whatever its fixed selectivities say.
+    let private dimRange =
+        let bound op (value: int) = ScalarExpr.Binary(op, col "d_a", ScalarExpr.Literal(LiteralValue.Int32 value))
+        LogicalPlan.Filter(LogicalPlan.Filter(dims, bound BinaryOp.GtEq 1), bound BinaryOp.LtEq 3)
+
+    let private totalsByKey input = LogicalPlan.GroupBy(input, [ col "f_k" ], [ "t", ScalarExpr.Aggregation(AggKind.Sum, Some(col "f_v"), false) ], None, true)
+
+    [<Fact>]
+    let ``A shared plan reached by a selective table's keys is copied for the consumer and reduced`` () =
+        let plan = inner (LogicalPlan.Shared(4, totalsByKey facts)) dimRange "f_k" "d_k"
+
+        let reduced = LogicalPlan.Join(facts, dimRange, [ col "f_k" ], [ col "d_k" ], JoinKind.Semi, None, JoinKeyCoalescing.Default, false, true)
+        let expected = inner (totalsByKey reduced) dimRange "f_k" "d_k"
+        Assert.Equal(expected, SemiJoinReduction.apply [| factsWithKeyRange 1000.0; sources.[1]; dimsWithKeyRange |] plan)
+
+    [<Fact>]
+    let ``A shared plan is not copied for a table that keeps most of its facts`` () =
+        // The facts use a hundredth of the dimension's keys: the range may keep all of them.
+        let plan = inner (LogicalPlan.Shared(4, totalsByKey facts)) dimRange "f_k" "d_k"
+        Assert.Equal(plan, SemiJoinReduction.apply [| factsWithKeyRange 10.0; sources.[1]; dimsWithKeyRange |] plan)

@@ -1,0 +1,439 @@
+using System.Buffers.Text;
+using System.Numerics;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Text;
+using Kaminari.Seseragi.Files.IO.Writing;
+
+namespace Kaminari.Seseragi.Files.Json.Writing;
+
+/// <summary>
+/// Writes the values of one Arrow array as JSON, row by row (a row is the array's own index, before its offset). A
+/// value JSON cannot hold as it is (a map key that is null) is a
+/// <see cref="JsonValueException"/>.
+/// </summary>
+internal abstract class JsonCell(ArrayData data, Pins pins, string path) : ArrayCell(data, pins, path)
+{
+    public void WriteOrNull(ref TextOut o, long row)
+    {
+        if (IsNull(row)) o.Bytes("null"u8);
+        else Write(ref o, row);
+    }
+
+    /// <summary>
+    /// Fails with <see cref="NotSupportedException"/> when <paramref name="field"/>'s type cannot be written as JSON (or
+    /// its time zone is not known).
+    /// </summary>
+    public static void Check(Field field, string path)
+    {
+        switch (field.DataType)
+        {
+            case TimestampType { Timezone: { Length: > 0 } zone } when TimeZoneOffsets.For(zone) is null:
+                throw new NotSupportedException($"Column '{path}': the time zone '{zone}' is not known.");
+            case Decimal256Type:
+                throw new NotSupportedException($"Column '{path}': {ArrowTypes.Describe(field.DataType)} cannot be written as JSON.");
+            case MapType m when IsEntries(field):
+                Check(m.KeyField, path + "[].Key");
+                Check(m.ValueField, path + "[].Value");
+                break;
+            case MapType m:
+                if (m.KeyField.DataType is not (StringType or LargeStringType or StringViewType))
+                    throw new NotSupportedException(
+                        $"Column '{path}': the keys of a map written as JSON are strings, not {ArrowTypes.Describe(m.KeyField.DataType)}. Cast the keys to text "
+                        + "(through the map's entries: MapOps.Entries(), cast, List.ToMap()), or write the entries themselves (MapOps.Entries()).");
+                Check(m.ValueField, path + "{}");
+                break;
+            case DictionaryType d:
+                Check(new Field(field.Name, d.ValueType, true), path);
+                break;
+            case NestedType n and (StructType or ListType or LargeListType or FixedSizeListType or ListViewType or LargeListViewType):
+                foreach (Field child in n.Fields) Check(child, n is StructType ? Child(path, child.Name) : path + "[]");
+                break;
+            case NullType or BooleanType or Int8Type or Int16Type or Int32Type or Int64Type or UInt8Type or UInt16Type or UInt32Type or UInt64Type
+                or HalfFloatType or FloatType or DoubleType or Decimal32Type or Decimal64Type or Decimal128Type or StringType or LargeStringType or StringViewType
+                or BinaryType or LargeBinaryType or BinaryViewType or FixedSizeBinaryType or Date32Type or Date64Type
+                or TimestampType or Time32Type or Time64Type or DurationType:
+                break;
+            default:
+                throw new NotSupportedException($"Column '{path}': {ArrowTypes.Describe(field.DataType)} cannot be written as JSON.");
+        }
+    }
+
+    public static string Child(string path, string name) => path.Length == 0 ? name : path + "." + name;
+
+    /// <summary>The cell of <paramref name="data"/> (of <paramref name="field"/>'s type, checked) over <paramref name="pins"/>.</summary>
+    public static JsonCell For(ArrayData data, Field field, Pins pins, string path) => field.DataType switch
+    {
+        NullType => new NullCell(data, pins, path),
+        BooleanType => new BooleanCell(data, pins, path),
+        Int8Type => new IntegerCell<sbyte>(data, pins, path),
+        Int16Type => new IntegerCell<short>(data, pins, path),
+        Int32Type => new IntegerCell<int>(data, pins, path),
+        Int64Type => new IntegerCell<long>(data, pins, path),
+        UInt8Type => new IntegerCell<byte>(data, pins, path),
+        UInt16Type => new IntegerCell<ushort>(data, pins, path),
+        UInt32Type => new IntegerCell<uint>(data, pins, path),
+        UInt64Type => new IntegerCell<ulong>(data, pins, path),
+        HalfFloatType => new FloatCell<Half>(data, pins, path),
+        FloatType => new FloatCell<float>(data, pins, path),
+        DoubleType => new FloatCell<double>(data, pins, path),
+        Decimal32Type d => new DecimalCell(data, pins, path, d.Scale, null, width: 4),
+        Decimal64Type d => new DecimalCell(data, pins, path, d.Scale, null, width: 8),
+        Decimal128Type d => new DecimalCell(data, pins, path, d.Scale, WideIntegers.KindOf(field), width: 16),
+        BinaryType or LargeBinaryType when IsGuid(field) => new BytesCell(data, pins, path, large: field.DataType is LargeBinaryType, binary: true, guid: true),
+        BinaryViewType when IsGuid(field) => new ViewCell(data, pins, path, binary: true, guid: true),
+        StringType or BinaryType => new BytesCell(data, pins, path, large: false, binary: field.DataType is BinaryType),
+        LargeStringType or LargeBinaryType => new BytesCell(data, pins, path, large: true, binary: field.DataType is LargeBinaryType),
+        StringViewType or BinaryViewType => new ViewCell(data, pins, path, binary: field.DataType is BinaryViewType),
+        FixedSizeBinaryType f => new FixedBinaryCell(data, pins, path, f.ByteWidth),
+        Date32Type => new DateCell(data, pins, path, millis: false),
+        Date64Type => new DateCell(data, pins, path, millis: true),
+        TimestampType t => new TimestampCell(data, pins, path, t.Unit, t.Timezone is { Length: > 0 } zone ? TimeZoneOffsets.For(zone) : null),
+        Time32Type t => new TimeCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), wide: false),
+        Time64Type t => new TimeCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), wide: true),
+        DurationType t => new DurationCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit)),
+        ListType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Offsets32),
+        LargeListType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Offsets64),
+        ListViewType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Views32),
+        LargeListViewType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Views64),
+        FixedSizeListType l => new FixedListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), l.ListSize),
+        StructType s => new StructCell(data, pins, path, [.. s.Fields.Select((f, i) => (JsonText.Name(f.Name), For(data.Children[i], f, pins, Child(path, f.Name))))]),
+        MapType m when IsEntries(field) => new ListCell(data, pins, path,
+            For(data.Children[0], new Field("entries", new StructType([new Field("Key", m.KeyField.DataType, false, m.KeyField.Metadata), new Field("Value", m.ValueField.DataType, true, m.ValueField.Metadata)]), false), pins, path + "[]"),
+            ListLayout.Offsets32),
+        MapType m => new MapCell(data, pins, path, For(data.Children[0].Children[0], m.KeyField, pins, path + "{}"),
+            For(data.Children[0].Children[1], m.ValueField, pins, path + "{}")),
+        DictionaryType d => new DictionaryCell(data, pins, path, d.IndexType, For(data.Dictionary, new Field(field.Name, d.ValueType, true), pins, path)),
+        _ => throw new NotSupportedException($"Column '{path}': {ArrowTypes.Describe(field.DataType)} cannot be written as JSON."),
+    };
+
+    private static bool IsGuid(Field field) => field.Metadata?.ContainsKey(Reading.JsonColumn.GuidKey) == true;
+
+    private static bool IsEntries(Field field) => field.Metadata?.ContainsKey(Reading.JsonColumn.EntriesKey) == true;
+
+}
+
+internal sealed class NullCell(ArrayData data, Pins pins, string path) : JsonCell(data, pins, path)
+{
+    public override void Write(ref TextOut o, long row) => o.Bytes("null"u8);
+}
+
+internal sealed unsafe class BooleanCell(ArrayData data, Pins pins, string path) : JsonCell(data, pins, path)
+{
+    private readonly byte* _values = pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long bit = row + Offset;
+        o.Bytes((_values[bit >> 3] & (1 << (int)(bit & 7))) != 0 ? "true"u8 : "false"u8);
+    }
+}
+
+internal sealed unsafe class IntegerCell<T>(ArrayData data, Pins pins, string path) : JsonCell(data, pins, path)
+    where T : unmanaged, IBinaryInteger<T>, IUtf8SpanFormattable
+{
+    private readonly T* _values = (T*)pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row) => o.Format(_values[row + Offset]);
+}
+
+/// <summary>Floats: NaN and infinities are null (as the reference engine writes them).</summary>
+internal sealed unsafe class FloatCell<T>(ArrayData data, Pins pins, string path) : JsonCell(data, pins, path)
+    where T : unmanaged, IFloatingPointIeee754<T>, IUtf8SpanFormattable
+{
+    private readonly T* _values = (T*)pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        T value = _values[row + Offset];
+        if (T.IsFinite(value)) JsonText.Float(ref o, value);
+        else o.Bytes("null"u8);
+    }
+}
+
+/// <summary>
+/// Decimals (32, 64 or 128 bits) as strings with every digit of their scale; 128-bit integers (decimal(38, 0) so
+/// marked) as numbers.
+/// </summary>
+internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string path, int scale, string? integer, int width) : JsonCell(data, pins, path)
+{
+    private readonly byte* _values = pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        Int128 value = Decimal(_values, row + Offset, width);
+        if (integer is not null)
+        {
+            if (integer == WideIntegers.Unsigned) o.Format((UInt128)value);
+            else o.Format(value);
+            return;
+        }
+        Span<byte> room = o.Room(DecimalText.MaxFormatBytes + Math.Abs(scale) + 2);
+        room[0] = (byte)'"';
+        int at = 1 + DecimalText.Format(value, scale, strip: false, room[1..]);
+        room[at++] = (byte)'"';
+        o.Advance(at);
+    }
+}
+
+/// <summary>Strings (their bytes as they are: Arrow strings are UTF-8), binaries (as base64 strings) and GUIDs.</summary>
+internal abstract class TextCell(ArrayData data, Pins pins, string path, bool binary, bool guid = false) : JsonCell(data, pins, path)
+{
+    protected void WriteValue(ref TextOut o, scoped ReadOnlySpan<byte> bytes)
+    {
+        if (guid)
+        {
+            if (bytes.Length != 16) throw new JsonValueException($"Column '{Name}': {bytes.Length} bytes are not a GUID.");
+            Span<byte> text = o.Room(38);
+            text[0] = (byte)'"';
+            new Guid(bytes).TryFormat(text[1..], out int length, "D");
+            text[length + 1] = (byte)'"';
+            o.Advance(length + 2);
+            return;
+        }
+        if (binary)
+        {
+            Span<byte> room = o.Room(Base64.GetMaxEncodedToUtf8Length(bytes.Length) + 2);
+            room[0] = (byte)'"';
+            Base64.EncodeToUtf8(bytes, room[1..], out _, out int written);
+            room[written + 1] = (byte)'"';
+            o.Advance(written + 2);
+            return;
+        }
+        JsonText.String(ref o, bytes);
+    }
+}
+
+internal sealed unsafe class BytesCell(ArrayData data, Pins pins, string path, bool large, bool binary, bool guid = false) : TextCell(data, pins, path, binary, guid)
+{
+    private readonly byte* _offsets = pins.Pin(data.Buffers[1]);
+    private readonly byte* _data = pins.Pin(data.Buffers[2]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long i = row + Offset, start, end;
+        if (large)
+        {
+            start = ((long*)_offsets)[i];
+            end = ((long*)_offsets)[i + 1];
+        }
+        else
+        {
+            start = ((int*)_offsets)[i];
+            end = ((int*)_offsets)[i + 1];
+        }
+        WriteValue(ref o, new ReadOnlySpan<byte>(_data + start, checked((int)(end - start))));
+    }
+}
+
+/// <summary>String and binary views: inline up to 12 bytes, else in one of the data buffers.</summary>
+internal sealed unsafe class ViewCell : TextCell
+{
+    private readonly byte* _views;
+    private readonly nint[] _buffers;
+
+    public ViewCell(ArrayData data, Pins pins, string path, bool binary, bool guid = false) : base(data, pins, path, binary, guid)
+    {
+        _views = pins.Pin(data.Buffers[1]);
+        _buffers = pins.ViewData(data);
+    }
+
+    public override void Write(ref TextOut o, long row)
+    {
+        byte* view = _views + (row + Offset) * 16;
+        WriteValue(ref o, ArrowBytes.OfView(view, _buffers));
+    }
+}
+
+internal sealed unsafe class FixedBinaryCell(ArrayData data, Pins pins, string path, int width) : TextCell(data, pins, path, binary: true)
+{
+    private readonly byte* _values = pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row) => WriteValue(ref o, new ReadOnlySpan<byte>(_values + (row + Offset) * width, width));
+}
+
+internal sealed unsafe class DateCell(ArrayData data, Pins pins, string path, bool millis) : JsonCell(data, pins, path)
+{
+    private readonly byte* _values = pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long days = millis ? IsoTemporal.DaysOfMillis(((long*)_values)[row + Offset]) : ((int*)_values)[row + Offset];
+        Span<byte> room = o.Room(IsoTemporal.MaxDateBytes + 2);
+        room[0] = (byte)'"';
+        int at = 1 + IsoTemporal.FormatDate(days, room[1..]);
+        room[at++] = (byte)'"';
+        o.Advance(at);
+    }
+}
+
+/// <summary>
+/// Timestamps: without a zone the wall clock (<c>yyyy-MM-dd HH:mm:ss.f</c>), with one the zone's local time and
+/// offset (<c>yyyy-MM-ddTHH:mm:ss.f±HH:MM</c>).
+/// </summary>
+internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string path, TimeUnit unit, TimeZoneOffsets? zone) : JsonCell(data, pins, path)
+{
+    private readonly long* _values = (long*)pins.Pin(data.Buffers[1]);
+    private readonly long _perSecond = ArrowTypes.UnitsPerSecond(unit);
+    private readonly long _unitNanos = ArrowTypes.NanosPerUnit(unit);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long seconds = IsoTemporal.FloorSeconds(_values[row + Offset], _perSecond, out long rest);
+        int nanos = (int)(rest * _unitNanos);
+        int offset = zone?.OffsetAt(seconds) ?? 0;
+        long days = IsoTemporal.FloorDays(seconds + offset, out int secondOfDay);
+        Span<byte> room = o.Room(IsoTemporal.MaxDateBytes + 32);
+        room[0] = (byte)'"';
+        int at = 1 + IsoTemporal.FormatDate(days, room[1..]);
+        room[at++] = zone is null ? (byte)' ' : (byte)'T';
+        at += IsoTemporal.FormatTime(secondOfDay, nanos, room[at..]);
+        if (zone is not null) at += IsoTemporal.FormatOffset(offset, room[at..]);
+        room[at++] = (byte)'"';
+        o.Advance(at);
+    }
+}
+
+internal sealed unsafe class TimeCell(ArrayData data, Pins pins, string path, long unitNanos, bool wide) : JsonCell(data, pins, path)
+{
+    private readonly byte* _values = pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long value = wide ? ((long*)_values)[row + Offset] : ((int*)_values)[row + Offset];
+        long nanos = value * unitNanos;
+        if (nanos is < 0 or >= 86_400_000_000_000L) throw new JsonValueException($"Column '{Name}': {value} is not a time of day.");
+        Span<byte> room = o.Room(24);
+        room[0] = (byte)'"';
+        int at = 1 + IsoTemporal.FormatTime((int)(nanos / 1_000_000_000), (int)(nanos % 1_000_000_000), room[1..]);
+        room[at++] = (byte)'"';
+        o.Advance(at);
+    }
+}
+
+/// <summary>Durations in ISO 8601 seconds (<c>PT1.5S</c>, <c>-PT90S</c>; zero <c>P0D</c>), as the reference engine writes them.</summary>
+internal sealed unsafe class DurationCell(ArrayData data, Pins pins, string path, long unitNanos) : JsonCell(data, pins, path)
+{
+    private readonly long* _values = (long*)pins.Pin(data.Buffers[1]);
+
+    public override void Write(ref TextOut o, long row)
+    {
+        Span<byte> room = o.Room(IsoTemporal.MaxDurationBytes + 2);
+        room[0] = (byte)'"';
+        int at = 1 + IsoTemporal.FormatDuration(_values[row + Offset], unitNanos, room[1..]);
+        room[at++] = (byte)'"';
+        o.Advance(at);
+    }
+}
+
+internal enum ListLayout { Offsets32, Offsets64, Views32, Views64 }
+
+/// <summary>Lists, large lists and list views: arrays of their items.</summary>
+internal sealed unsafe class ListCell(ArrayData data, Pins pins, string path, JsonCell items, ListLayout layout) : JsonCell(data, pins, path)
+{
+    private readonly byte* _offsets = pins.Pin(data.Buffers[1]);
+    private readonly byte* _sizes = layout is ListLayout.Views32 or ListLayout.Views64 ? pins.Pin(data.Buffers[2]) : null;
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long i = row + Offset, start, end;
+        switch (layout)
+        {
+            case ListLayout.Offsets32: start = ((int*)_offsets)[i]; end = ((int*)_offsets)[i + 1]; break;
+            case ListLayout.Offsets64: start = ((long*)_offsets)[i]; end = ((long*)_offsets)[i + 1]; break;
+            case ListLayout.Views32: start = ((int*)_offsets)[i]; end = start + ((int*)_sizes)[i]; break;
+            default: start = ((long*)_offsets)[i]; end = start + ((long*)_sizes)[i]; break;
+        }
+        o.Byte((byte)'[');
+        for (long item = start; item < end; item++)
+        {
+            if (item > start) o.Byte((byte)',');
+            items.WriteOrNull(ref o, item);
+        }
+        o.Byte((byte)']');
+    }
+}
+
+internal sealed class FixedListCell(ArrayData data, Pins pins, string path, JsonCell items, int size) : JsonCell(data, pins, path)
+{
+    public override void Write(ref TextOut o, long row)
+    {
+        long start = (row + Offset) * size;
+        o.Byte((byte)'[');
+        for (int k = 0; k < size; k++)
+        {
+            if (k > 0) o.Byte((byte)',');
+            items.WriteOrNull(ref o, start + k);
+        }
+        o.Byte((byte)']');
+    }
+}
+
+/// <summary>Structs: objects of every field, null ones included.</summary>
+internal sealed class StructCell(ArrayData data, Pins pins, string path, (byte[] Name, JsonCell Cell)[] fields) : JsonCell(data, pins, path)
+{
+    public override void Write(ref TextOut o, long row) => WriteObject(ref o, row + Offset);
+
+    /// <summary>The object of the children's row <paramref name="row"/> (the records themselves have no offset).</summary>
+    public void WriteObject(ref TextOut o, long row)
+    {
+        o.Byte((byte)'{');
+        for (int k = 0; k < fields.Length; k++)
+        {
+            if (k > 0) o.Byte((byte)',');
+            o.Bytes(fields[k].Name);
+            fields[k].Cell.WriteOrNull(ref o, row);
+        }
+        o.Byte((byte)'}');
+    }
+}
+
+/// <summary>Maps: objects, their (string) keys the names.</summary>
+internal sealed unsafe class MapCell(ArrayData data, Pins pins, string path, JsonCell keys, JsonCell values) : JsonCell(data, pins, path)
+{
+    private readonly byte* _offsets = pins.Pin(data.Buffers[1]);
+    private readonly int _entriesOffset = data.Children[0].Offset;
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long start = ((int*)_offsets)[row + Offset];
+        long end = ((int*)_offsets)[row + Offset + 1];
+        o.Byte((byte)'{');
+        for (long entry = start + _entriesOffset; entry < end + _entriesOffset; entry++)
+        {
+            if (entry > start + _entriesOffset) o.Byte((byte)',');
+            if (keys.IsNull(entry)) throw new JsonValueException($"Column '{Name}': a map key is null.");
+            keys.Write(ref o, entry);
+            o.Byte((byte)':');
+            values.WriteOrNull(ref o, entry);
+        }
+        o.Byte((byte)'}');
+    }
+}
+
+/// <summary>Dictionary-encoded values: the dictionary's value at each index.</summary>
+internal sealed unsafe class DictionaryCell(ArrayData data, Pins pins, string path, IArrowType indexType, JsonCell values) : JsonCell(data, pins, path)
+{
+    private readonly byte* _indices = pins.Pin(data.Buffers[1]);
+    private readonly ArrowTypeId _index = indexType.TypeId;
+
+    public override void Write(ref TextOut o, long row)
+    {
+        long i = row + Offset;
+        long index = _index switch
+        {
+            ArrowTypeId.Int8 => ((sbyte*)_indices)[i],
+            ArrowTypeId.UInt8 => _indices[i],
+            ArrowTypeId.Int16 => ((short*)_indices)[i],
+            ArrowTypeId.UInt16 => ((ushort*)_indices)[i],
+            ArrowTypeId.Int32 => ((int*)_indices)[i],
+            ArrowTypeId.UInt32 => ((uint*)_indices)[i],
+            ArrowTypeId.Int64 => ((long*)_indices)[i],
+            _ => (long)((ulong*)_indices)[i],
+        };
+        values.WriteOrNull(ref o, index);
+    }
+}

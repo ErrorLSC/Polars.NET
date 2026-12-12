@@ -9,10 +9,10 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Schema;
 public static class ColumnNames
 {
     /// <summary>The parts of a dotted column name, backticks taken off.</summary>
-    public static IReadOnlyList<string> Split(string name)
+    public static List<string> Split(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
-        var parts = new List<string>();
+        List<string> parts = [];
         var current = new StringBuilder();
         bool quoted = false;
         for (int i = 0; i < name.Length; i++)

@@ -3,7 +3,7 @@ namespace Kaminari.Samidare
 open System
 open System.Linq.Expressions
 open Kaminari.Samidare.IR
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Marshalling
 
 [<AutoOpen>]
 module internal ListTranslator =
@@ -145,10 +145,12 @@ module internal ListTranslator =
             let target = unwrapSpanOrArray spanExpr
             if isListContainer target.Type then Some(ListContains(target, itemExpr)) else None
 
+        // A list column joined; items written inline (`string.Join(sep, new object[] { a, b })`) join as values.
         | MethodCall(m, null, [ sepExpr; target ]) when
             m.DeclaringType = typeof<string>
             && m.Name = "Join"
             && isListContainer target.Type
+            && target.NodeType <> ExpressionType.NewArrayInit
             ->
             Some(ListJoin(target, sepExpr))
 

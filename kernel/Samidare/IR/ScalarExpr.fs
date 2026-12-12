@@ -2,8 +2,8 @@ namespace Kaminari.Samidare.IR
 
 open System
 open System.ComponentModel
-open Kaminari.Sazanami.Arrow
-open Kaminari.Sazanami.Helpers
+open Kaminari.Sazanami.Arrow.TypeSystem
+open Kaminari.Sazanami.Marshalling
 
 
 /// SRTP carrier mechanism for statically resolved scalar literal construction
@@ -42,6 +42,58 @@ module ScalarExprOps =
     /// Column reference helper
     let col (name: string) : ScalarExpr = ScalarExpr.Column name
 
+    /// The guard of a raising node evaluated on every row it sees (SEMANTICS.md, Guards).
+    let unguarded: ScalarExpr = ScalarExpr.Literal(LiteralValue.Bool true)
+
+    /// ScalarFunction.CheckedNarrow of `value` to the integer type `target`, raising only where `guard` is true.
+    let checkedNarrow (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Function(ScalarFunction.CheckedNarrow, [ value; guard ], target)
+
+    /// ScalarFunction.CheckedDivide of `kind` with result type `resultType`, raising only where `guard` is true.
+    let checkedDivide (kind: DivisionKind) (resultType: LogicalType) (guard: ScalarExpr) (dividend: ScalarExpr) (divisor: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Function(ScalarFunction.CheckedDivide kind, [ dividend; divisor; guard ], resultType)
+
+    /// ScalarFunction.CheckedRescale of `value` to the decimal type `target`, raising only where `guard` is true.
+    let checkedRescale (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Function(ScalarFunction.CheckedRescale, [ value; guard ], target)
+
+    /// ScalarFunction.CheckedCast of `value` to `target`, raising only where `guard` is true.
+    let checkedCast (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Function(ScalarFunction.CheckedCast, [ value; guard ], target)
+
+    /// ISO 8601 date-times as .NET formats: a date, then a time after `T` or a space, seconds and their fraction optional.
+    let isoDateTimeFormats =
+        [ "yyyy-MM-ddTHH:mm:ss.FFFFFFF"; "yyyy-MM-dd HH:mm:ss.FFFFFFF"; "yyyy-MM-ddTHH:mm"; "yyyy-MM-dd HH:mm"; "yyyy-MM-dd" ]
+
+    /// ISO 8601 dates as .NET formats.
+    let isoDateFormats = [ "yyyy-MM-dd" ]
+
+    /// ISO 8601 times of day as .NET formats, seconds and their fraction optional.
+    let isoTimeFormats = [ "HH:mm:ss.FFFFFFF"; "HH:mm" ]
+
+    /// The text as `target` (a date, a timestamp or a time of day), read by the ISO 8601 forms of that type row by row
+    /// after trimming it, null where none matches: a non-strict Cast of text to a temporal type (SEMANTICS.md, Casts).
+    /// A timestamp is read as a naive one, then cast to the target's unit and time zone; a date is the date of a
+    /// timestamp's text (a date alone, or with a time). None for any other target.
+    let isoTextAs (target: LogicalType) (text: ScalarExpr) : ScalarExpr option =
+        let trimmed = ScalarExpr.Function(ScalarFunction.Strip, [ text; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String) ], LogicalTypes.String)
+        let parses (parse: ScalarFunction) (resultType: LogicalType) (formats: string list) =
+            let exact (format: string) =
+                ScalarExpr.Function(parse, [ trimmed; ScalarExpr.Literal(LiteralValue.String format); ScalarExpr.Literal(LiteralValue.Bool true) ], resultType)
+            match formats with
+            | [ format ] -> exact format
+            | _ -> ScalarExpr.Coalesce(List.map exact formats)
+        match target with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Date32Type) ->
+            Some(ScalarExpr.Cast(parses ScalarFunction.StrToDatetime LogicalTypes.Datetime isoDateTimeFormats, LogicalTypes.Date, false))
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Time64Type) ->
+            let time = parses ScalarFunction.StrToTime LogicalTypes.Time isoTimeFormats
+            Some(if target = LogicalTypes.Time then time else ScalarExpr.Cast(time, target, false))
+        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType) ->
+            let naive = parses ScalarFunction.StrToDatetime LogicalTypes.Datetime isoDateTimeFormats
+            Some(if target = LogicalTypes.Datetime then naive else ScalarExpr.Cast(naive, target, false))
+        | _ -> None
+
     /// Strongly-typed, zero-boxing overloaded literal constructor via SRTP
     let inline lit (v: ^T) : ScalarExpr =
         ((^T or ScalarLitMechanism): (static member ($): ScalarLitMechanism * ^T -> ScalarExpr) (ScalarLitMechanism, v))
@@ -57,10 +109,16 @@ module ScalarExprOps =
                 let underlyingType = Enum.GetUnderlyingType coreType
                 LogicalTypes.tryOfClrType underlyingType
                 |> Option.map (fun underlying ->
+                    let categories = EnumCategories.GetCategories coreType
                     {
                         Name = coreType.FullName
-                        Categories = List.ofArray (EnumCategories.GetCategories coreType)
+                        Categories = List.ofArray categories
                         Values = EnumCategories.GetUnderlyingValues coreType |> Array.map LiteralValue.OfObject |> List.ofArray
+                        Aliases =
+                            EnumCategories.GetMembers coreType
+                            |> Array.filter (fun struct (name, _) -> not (Array.contains name categories))
+                            |> Array.map (fun struct (name, value) -> name, LiteralValue.OfObject value)
+                            |> List.ofArray
                         Underlying = underlying
                     })
             else
@@ -142,6 +200,17 @@ module ScalarExprOps =
         | "Variance" -> Some(ScalarExpr.Aggregation(AggKind.Var 1uy, Some targetColExpr, false))
         | _ -> None
 
+    /// The operand of the reduction `m`: an enum's, for Min / Max, ordered as its underlying values.
+    let reductionOperand (m: System.Reflection.MethodInfo) (operand: ScalarExpr) : ScalarExpr =
+        match m.Name, tryEnumMapping m.ReturnType with
+        | ("Min" | "Max"), Some mapping -> ScalarExpr.EnumConvert(EnumConversion.Ordered, operand, mapping)
+        | _ -> operand
+
+    /// The reduction `m` (Min, Max, Sum, ...) of `targetColExpr`: an enum's Min / Max ordered as its underlying values
+    /// (EnumConversion.Ordered).
+    let translateReduction (m: System.Reflection.MethodInfo) (targetColExpr: ScalarExpr) : ScalarExpr option =
+        translateReductionOp m.Name (reductionOperand m targetColExpr)
+
     /// Pure symbolic translation of statistical dispersion reduction operations.
     let translateDispersionOp
         (methodName: string)
@@ -184,10 +253,14 @@ module ScalarExprOps =
         | ScalarExpr.Coalesce exprs -> exprs |> List.map collectColumns |> Set.unionMany
         | ScalarExpr.ItemAccess(target, idx) -> Set.union (collectColumns target) (collectColumns idx)
         | ScalarExpr.Slice(target, _, _) -> collectColumns target
-        | ScalarExpr.Subquery(_, kind) ->
+        // The columns of the holding row a subquery's plan reads are OuterColumns inside the plan
+        // (LogicalPlanOps.outerColumns), not collected here; an OuterColumn is not a column of this row.
+        | ScalarExpr.Subquery(_, _, kind) ->
             match kind with
-            | SubqueryKind.InSubquery(target, _) -> collectColumns target
-            | _ -> Set.empty
+            | SubqueryKind.In(target, _) -> collectColumns target
+            | SubqueryKind.Scalar
+            | SubqueryKind.Exists -> Set.empty
+        | ScalarExpr.OuterColumn _ -> Set.empty
         | ScalarExpr.Alias(inner, _) -> collectColumns inner
         | ScalarExpr.Udf(_, args, _, _) -> args |> List.map collectColumns |> Set.unionMany
         | ScalarExpr.InList(target, _, _, _) -> collectColumns target
@@ -246,6 +319,92 @@ module ScalarExprOps =
         | ScalarExpr.InList(target, _, _, _) -> containsSubquery target
         | _ -> false
 
+    /// The immediate sub-expressions of an expression (a subquery's In target; never a subquery's plan).
+    let children (expr: ScalarExpr) : ScalarExpr list =
+        match expr with
+        | ScalarExpr.Column _
+        | ScalarExpr.Literal _
+        | ScalarExpr.OuterColumn _ -> []
+        | ScalarExpr.Binary(_, left, right) -> [ left; right ]
+        | ScalarExpr.Unary(_, inner)
+        | ScalarExpr.Cast(inner, _, _)
+        | ScalarExpr.EnumConvert(_, inner, _)
+        | ScalarExpr.Alias(inner, _)
+        | ScalarExpr.Slice(inner, _, _)
+        | ScalarExpr.InList(inner, _, _, _) -> [ inner ]
+        | ScalarExpr.Function(_, args, _)
+        | ScalarExpr.Udf(_, args, _, _)
+        | ScalarExpr.Coalesce args -> args
+        | ScalarExpr.Aggregation(_, innerOpt, _) -> Option.toList innerOpt
+        | ScalarExpr.Window(inner, partitionBy, orderBy) -> inner :: partitionBy @ (orderBy |> List.map (fun o -> o.Expr))
+        | ScalarExpr.SortBy(inner, orderBy) -> inner :: (orderBy |> List.map (fun o -> o.Expr))
+        | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> [ test; ifTrue; ifFalse ]
+        | ScalarExpr.ItemAccess(target, idx) -> [ target; idx ]
+        | ScalarExpr.Subquery(_, _, kind) ->
+            match kind with
+            | SubqueryKind.In(target, _) -> [ target ]
+            | SubqueryKind.Scalar
+            | SubqueryKind.Exists -> []
+
+    /// Rebuilds an expression with each immediate sub-expression (those `children` lists) mapped; a subquery's plan is
+    /// kept.
+    let mapChildren (f: ScalarExpr -> ScalarExpr) (expr: ScalarExpr) : ScalarExpr =
+        let orders (os: SortOrder list) = os |> List.map (fun o -> { o with Expr = f o.Expr })
+        match expr with
+        | ScalarExpr.Column _
+        | ScalarExpr.Literal _
+        | ScalarExpr.OuterColumn _ -> expr
+        | ScalarExpr.Binary(op, l, r) -> ScalarExpr.Binary(op, f l, f r)
+        | ScalarExpr.Unary(op, e) -> ScalarExpr.Unary(op, f e)
+        | ScalarExpr.Cast(e, t, strict) -> ScalarExpr.Cast(f e, t, strict)
+        | ScalarExpr.Function(fn, args, t) -> ScalarExpr.Function(fn, List.map f args, t)
+        | ScalarExpr.Aggregation(kind, e, distinct) -> ScalarExpr.Aggregation(kind, Option.map f e, distinct)
+        | ScalarExpr.Window(e, partitionBy, orderBy) -> ScalarExpr.Window(f e, List.map f partitionBy, orders orderBy)
+        | ScalarExpr.SortBy(e, by) -> ScalarExpr.SortBy(f e, orders by)
+        | ScalarExpr.Conditional(t, a, b) -> ScalarExpr.Conditional(f t, f a, f b)
+        | ScalarExpr.Coalesce es -> ScalarExpr.Coalesce(List.map f es)
+        | ScalarExpr.ItemAccess(t, i) -> ScalarExpr.ItemAccess(f t, f i)
+        | ScalarExpr.Slice(t, offset, length) -> ScalarExpr.Slice(f t, offset, length)
+        | ScalarExpr.Subquery(scope, plan, kind) ->
+            match kind with
+            | SubqueryKind.In(target, nullsEqual) -> ScalarExpr.Subquery(scope, plan, SubqueryKind.In(f target, nullsEqual))
+            | SubqueryKind.Scalar
+            | SubqueryKind.Exists -> expr
+        | ScalarExpr.Alias(e, name) -> ScalarExpr.Alias(f e, name)
+        | ScalarExpr.Udf(name, args, t, invoker) -> ScalarExpr.Udf(name, List.map f args, t, invoker)
+        | ScalarExpr.InList(e, source, negated, nullsEqual) -> ScalarExpr.InList(f e, source, negated, nullsEqual)
+        | ScalarExpr.EnumConvert(conversion, e, mapping) -> ScalarExpr.EnumConvert(conversion, f e, mapping)
+
+    /// Whether evaluating the expression may fail the query (SEMANTICS.md, Exceptional cases): a raising function
+    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, AssertCount), a checked sum, or a user function, which
+    /// may throw. Passes never move such an expression to rows its plan position does not reach (below a filter or a join).
+    let rec raises (expr: ScalarExpr) : bool =
+        match expr with
+        | ScalarExpr.Function((ScalarFunction.CheckedNarrow
+                              | ScalarFunction.CheckedRescale
+                              | ScalarFunction.CheckedCast
+                              | ScalarFunction.CheckedDivide _
+                              | ScalarFunction.RequireListed _
+                              | ScalarFunction.AssertCount _),
+                              _,
+                              _)
+        | ScalarExpr.Aggregation(AggKind.CheckedSum, _, _)
+        | ScalarExpr.Udf _ -> true
+        | _ -> children expr |> List.exists raises
+
+    /// Checks whether an expression reads an OuterColumn outside any subquery plan it embeds (the plans are not
+    /// searched; see LogicalPlanOps.outerColumns).
+    let rec containsOuterColumn (expr: ScalarExpr) : bool =
+        match expr with
+        | ScalarExpr.OuterColumn _ -> true
+        | _ -> children expr |> List.exists containsOuterColumn
+
+    /// The subqueries an expression embeds, outermost first (not those inside their plans), as (scope, plan, kind).
+    let rec subqueries (expr: ScalarExpr) : (int * LogicalPlan * SubqueryKind) list =
+        match expr with
+        | ScalarExpr.Subquery(scope, plan, kind) -> (scope, plan, kind) :: (children expr |> List.collect subqueries)
+        | _ -> children expr |> List.collect subqueries
+
     /// Checks whether an expression embeds a window expression.
     let rec containsWindow (expr: ScalarExpr) : bool =
         match expr with
@@ -276,12 +435,14 @@ module ScalarExprOps =
         | ScalarFunction.Shift
         | ScalarFunction.Diff _
         | ScalarFunction.Rank _
+        | ScalarFunction.RollingWindow _
         | ScalarFunction.PctChange
         | ScalarFunction.Interpolate _
         | ScalarFunction.InterpolateBy
         | ScalarFunction.CumSum
         | ScalarFunction.CumMin
         | ScalarFunction.CumMax
+        | ScalarFunction.ForwardFill
         | ScalarFunction.CumProd
         | ScalarFunction.CumCount
         | ScalarFunction.Implode
@@ -365,12 +526,13 @@ module ScalarExprOps =
         | ScalarExpr.ItemAccess(target, idx) ->
             ScalarExpr.ItemAccess(substitute subst target, substitute subst idx)
         | ScalarExpr.Slice(target, off, len) -> ScalarExpr.Slice(substitute subst target, off, len)
-        | ScalarExpr.Subquery(plan, kind) ->
+        | ScalarExpr.Subquery(scope, plan, kind) ->
             let newKind =
                 match kind with
-                | SubqueryKind.InSubquery(target, neg) -> SubqueryKind.InSubquery(substitute subst target, neg)
+                | SubqueryKind.In(target, nullsEqual) -> SubqueryKind.In(substitute subst target, nullsEqual)
                 | other -> other
-            ScalarExpr.Subquery(plan, newKind)
+            ScalarExpr.Subquery(scope, plan, newKind)
+        | ScalarExpr.OuterColumn _ -> expr
         | ScalarExpr.Alias(inner, name) -> ScalarExpr.Alias(substitute subst inner, name)
         | ScalarExpr.Udf(name, args, ret, inv) ->
             ScalarExpr.Udf(name, args |> List.map (substitute subst), ret, inv)

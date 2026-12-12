@@ -12,6 +12,7 @@ and MergeAction =
     | MatchedDelete of condition: (MergeContext -> Expr)
     | NotMatchedInsert of condition: (MergeContext -> Expr) * setters: SetterSpec option
     | NotMatchedBySourceDelete of condition: (MergeContext -> Expr)
+    | NotMatchedBySourceUpdate of condition: (MergeContext -> Expr) * setters: SetterSpec
 
 and MergeContext =
     {
@@ -162,6 +163,21 @@ module Merge =
         }
 
     /// <summary>
+    /// Adds a "WHEN NOT MATCHED BY SOURCE UPDATE" action to the merge plan: target rows with no matching source row
+    /// (that meet the condition) get the columns the setters name, from the target's columns.
+    /// </summary>
+    /// <param name="condition">Optional condition expression builder using the MergeContext.</param>
+    /// <param name="setters">The columns to set and their values over the target's columns.</param>
+    /// <param name="plan">The current MergePlan being constructed.</param>
+    /// <returns>A new MergePlan with the UPDATE (by source) action appended.</returns>
+    let whenNotMatchedBySourceUpdate (condition: (MergeContext -> Expr) option) (setters: SetterSpec) (plan: MergePlan) =
+        let cond = defaultArg condition defaultCond
+
+        { plan with
+            Actions = MergeAction.NotMatchedBySourceUpdate(cond, setters) :: plan.Actions
+        }
+
+    /// <summary>
     /// Convenience shorthand for <c>whenMatchedUpdate None None</c> – updates all matched rows
     /// using all source columns (with <see cref="includeNulls"/> controlling null overwrites).
     /// </summary>
@@ -296,6 +312,7 @@ module Merge =
                         | MergeAction.MatchedUpdate(f, _)
                         | MergeAction.MatchedDelete f
                         | MergeAction.NotMatchedInsert(f, _)
+                        | MergeAction.NotMatchedBySourceUpdate(f, _)
                         | MergeAction.NotMatchedBySourceDelete f -> f
 
                     let condExpr = condFunc plan.Context
@@ -305,7 +322,8 @@ module Merge =
                         | MergeAction.MatchedUpdate _
                         | MergeAction.MatchedDelete _ -> isMatched .&& condExpr
                         | MergeAction.NotMatchedInsert _ -> isSourceOnly .&& condExpr
-                        | MergeAction.NotMatchedBySourceDelete _ -> isTargetOnly .&& condExpr
+                        | MergeAction.NotMatchedBySourceDelete _
+                        | MergeAction.NotMatchedBySourceUpdate _ -> isTargetOnly .&& condExpr
 
                     pl.ifElse finalCond (pl.lit pid) accExpr)
                 baseActionExpr
@@ -365,6 +383,15 @@ module Merge =
                                                 current
                                     else
                                         current
+                            | MergeAction.NotMatchedBySourceUpdate(_, spec) ->
+                                let settersMap =
+                                    match spec with
+                                    | SetterSpec.Explicit m -> m
+                                    | SetterSpec.Dynamic f -> f plan.Context
+
+                                match Map.tryFind colName settersMap with
+                                | Some userExpr -> whenCondHelper id userExpr current
+                                | None -> current
                             | MergeAction.MatchedDelete _
                             | MergeAction.NotMatchedBySourceDelete _ -> current)
                         initial
@@ -378,7 +405,8 @@ module Merge =
                 | MergeAction.MatchedDelete _
                 | MergeAction.NotMatchedBySourceDelete _ -> Some pid
                 | MergeAction.MatchedUpdate _
-                | MergeAction.NotMatchedInsert _ -> None)
+                | MergeAction.NotMatchedInsert _
+                | MergeAction.NotMatchedBySourceUpdate _ -> None)
 
         let keepCond =
             deleteIds
@@ -462,13 +490,15 @@ module Merge =
                 | MergeAction.MatchedUpdate(c, s) -> Some("UPDATE", c, s)
                 | MergeAction.MatchedDelete c -> Some("DELETE", c, None)
                 | MergeAction.NotMatchedInsert _
-                | MergeAction.NotMatchedBySourceDelete _ -> None)
+                | MergeAction.NotMatchedBySourceDelete _
+                | MergeAction.NotMatchedBySourceUpdate _ -> None)
 
         let notMatchedActions =
             actionsToPrint
             |> List.choose (function
                 | MergeAction.NotMatchedInsert(c, s) -> Some("INSERT", c, s)
                 | MergeAction.NotMatchedBySourceDelete c -> Some("DELETE (By Source)", c, None)
+                | MergeAction.NotMatchedBySourceUpdate(c, s) -> Some("UPDATE (By Source)", c, Some s)
                 | MergeAction.MatchedUpdate _
                 | MergeAction.MatchedDelete _ -> None)
 

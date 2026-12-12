@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net10.0</TargetFrameworks>
+    <TargetFrameworks>net11.0</TargetFrameworks>
     <AssemblyName>Seseragi.Lakehouse.Tests</AssemblyName>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -19,13 +19,20 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="Polars.TestSupport" />
   </ItemGroup>
 
   <ItemGroup>
     <None Include="TestData\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- Checkpoint fixtures written by a Parquet writer independent of the one under test. -->
   <ItemGroup>
+    <Compile Include="..\Seseragi.Files.Tests\Parquet\MinimalParquetWriter.cs" Link="Fixtures\MinimalParquetWriter.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Lakehouse\Seseragi.Lakehouse.csproj" />
   </ItemGroup>
 

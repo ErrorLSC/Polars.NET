@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
@@ -15,17 +16,56 @@ public static class ActionWriter
     /// <summary>The commit file content: one JSON object per action, each on its own line.</summary>
     public static byte[] WriteCommit(IEnumerable<DeltaAction> actions)
     {
+        using NativeBufferWriter buffer = WriteCommitBuffer(actions);
+        return buffer.WrittenSpan.ToArray();
+    }
+
+    /// <summary>The commit file content (as <see cref="WriteCommit(IEnumerable{DeltaAction})"/>) in native memory: the caller disposes it.</summary>
+    internal static NativeBufferWriter WriteCommitBuffer(IEnumerable<DeltaAction> actions)
+    {
         ArgumentNullException.ThrowIfNull(actions);
-        var buffer = new ArrayBufferWriter<byte>();
-        bool first = true;
+        var buffer = new NativeBufferWriter(1024);
+        try
+        {
+            using var json = new Utf8JsonWriter(buffer, JsonOptions);
+            bool first = true;
+            foreach (DeltaAction action in actions)
+            {
+                if (!first) buffer.Write("\n"u8);
+                first = false;
+                json.Reset(buffer);
+                Write(json, action);
+                json.Flush();
+            }
+            return buffer;
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Writes the lines of a commit file (as <see cref="WriteCommit(IEnumerable{DeltaAction})"/>) to a stream, through a
+    /// small native buffer; returns how many actions were written.
+    /// </summary>
+    public static int WriteCommit(IEnumerable<DeltaAction> actions, Stream stream)
+    {
+        ArgumentNullException.ThrowIfNull(actions);
+        ArgumentNullException.ThrowIfNull(stream);
+        using var buffer = new NativeStreamWriter(stream);
+        using var json = new Utf8JsonWriter(buffer, JsonOptions);
+        int count = 0;
         foreach (DeltaAction action in actions)
         {
-            if (!first) buffer.Write("\n"u8);
-            first = false;
-            using var json = new Utf8JsonWriter(buffer, JsonOptions);
+            if (count++ > 0) buffer.Write("\n"u8);
+            json.Reset(buffer);
             Write(json, action);
+            json.Flush();
         }
-        return buffer.WrittenSpan.ToArray();
+        buffer.Flush();
+        return count;
     }
 
     /// <summary>Writes one action as a JSON object, such as <c>{"add":{...}}</c>.</summary>
@@ -78,7 +118,10 @@ public static class ActionWriter
                 json.WriteNumber("size", a.Size);
                 json.WriteNumber("modificationTime", a.ModificationTime);
                 json.WriteBoolean("dataChange", a.DataChange);
-                if (a.Stats is not null) json.WriteString("stats", a.Stats);
+                // Statistics read from the log are written from their UTF-8 (no string made of them; bytes that are not
+                // UTF-8, which a checkpoint column may hold, are written as replacement characters, as the string had them).
+                if (a.StatsText is { } statsText) json.WriteString("stats", statsText.Span);
+                else if (a.Stats is not null) json.WriteString("stats", a.Stats);
                 if (a.Tags is not null) WriteNullableMap(json, "tags", a.Tags);
                 if (a.DeletionVector is not null) WriteDeletionVector(json, a.DeletionVector);
                 if (a.BaseRowId is long baseRowId) json.WriteNumber("baseRowId", baseRowId);

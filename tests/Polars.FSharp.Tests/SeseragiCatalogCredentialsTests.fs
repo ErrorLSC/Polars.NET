@@ -10,6 +10,7 @@ open Polars.NET.Core
 open Polars.NET.Core.Delta
 open Polars.NET.Core.Wrappers
 open Kaminari.Seseragi.Lakehouse.Catalog.Unity
+open Polars.NET.Core.Storage
 
 /// Answers staging requests with a staged table whose credentials expire, and credential requests with fresh ones.
 type private StagingCredentialsHandler() =

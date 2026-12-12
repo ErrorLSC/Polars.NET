@@ -3,7 +3,9 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Storage;
 
 namespace Polars.Integration.Tests;
 
@@ -111,7 +113,8 @@ public sealed class GceVmFactAttribute : FactAttribute
 /// process die first. Fedora 44, since the native library needs glibc 2.43.
 /// </remarks>
 [Trait("RealCloud", "GceVm")]
-public sealed class RealCloudGceMachineTests : IClassFixture<RealGcsCleanup>
+[Collection(RealGcs.Collection)]
+public sealed class RealCloudGceMachineTests
 {
     private const string Label = "seseragi-test";
     private const string MachineType = "e2-small";

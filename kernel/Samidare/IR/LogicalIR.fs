@@ -27,6 +27,8 @@ type LiteralValue =
     | DateTimeOffset of DateTimeOffset
     | TimeSpan of TimeSpan
     | TimeOnly of TimeOnly
+    /// An empty list whose elements have the given type (the value of a list aggregate over no rows).
+    | EmptyList of element: LogicalType
     with
         /// Returns the exact engine data type for this literal value.
         member this.DataType: LogicalType =
@@ -51,6 +53,7 @@ type LiteralValue =
             | DateTimeOffset _ -> LogicalTypes.DatetimeUtc
             | TimeSpan _ -> LogicalTypes.Duration
             | TimeOnly _ -> LogicalTypes.Time
+            | EmptyList element -> LogicalType.ListOf element
 
         /// Extracts the boxed object representation on demand for FFI boundaries.
         member this.BoxedValue: obj =
@@ -75,6 +78,7 @@ type LiteralValue =
             | DateTimeOffset dto -> box dto
             | TimeSpan ts -> box ts
             | TimeOnly to' -> box to'
+            | EmptyList _ -> box ([||]: obj array)
 
         /// Converts a dynamic runtime object into a strongly-typed LiteralValue.
         static member OfObject(raw: obj) : LiteralValue =
@@ -126,7 +130,8 @@ type BinaryOp =
     | And
     | Or
     | Xor
-    // Arithmetic
+    // Arithmetic: both operands of one type, the result's (the frontend casts; SEMANTICS.md, Arithmetic). Integers
+    // wrap; an integer division or remainder by zero is null; MinValue / -1 is MinValue and MinValue % -1 is 0.
     | Add
     | Subtract
     | Multiply
@@ -166,13 +171,24 @@ type AggKind =
     /// none) in the summed type (`Int32`, otherwise `Int64`); the query fails with `QueryErrorKind.Overflow` when the
     /// total leaves that type's range. It has an effect, as AssertCount.
     | CheckedSum
+    /// SQL's SUM: the total of the non-null values, null when there are none (where Sum gives 0). The IR holds each
+    /// frontend's meaning (SEMANTICS.md, "Frontends"): SQL sums with it, LINQ with Sum and CheckedSum.
+    | SumOrNull
     | Mean
     /// .NET Min: over floating values, NaN as soon as one value is NaN (Max skips NaN unless every value is NaN).
     | Min
     | Max
+    /// SQL's MIN: the engine's total order, NaN above every number, so NaN only when every value is NaN.
+    | MinNanLargest
+    /// SQL's MAX: the engine's total order, NaN above every number, so NaN as soon as one value is NaN.
+    | MaxNanLargest
     | Count
     | First
     | Last
+    /// The first non-null value in the input's order, null when there is none (SQL's first_value IGNORE NULLS).
+    | FirstNonNull
+    /// The last non-null value in the input's order, null when there is none (SQL's last_value IGNORE NULLS).
+    | LastNonNull
     | Median
     | Std of ddof: byte
     | Var of ddof: byte
@@ -254,6 +270,10 @@ type QueryErrorKind =
     | ArgumentOutOfRange
     /// .NET's OverflowException (checked arithmetic, as Enumerable.Sum).
     | Overflow
+    /// .NET's DivideByZeroException (ScalarFunction.CheckedDivide by zero).
+    | DivideByZero
+    /// .NET's InvalidCastException (ScalarFunction.CheckedCast of a value that does not convert).
+    | InvalidCast
 
 /// An error a query raises when a check fails while it runs. An empty message stands for the error kind's
 /// default message.
@@ -267,6 +287,17 @@ type CountCheck =
         Max: int64 option
         TooFew: QueryError
         TooMany: QueryError
+    }
+
+/// The culture symbols a number's text is written with (System.Globalization.NumberFormatInfo).
+type NumberTextSymbols =
+    {
+        NegativeSign: string
+        PositiveSign: string
+        DecimalSeparator: string
+        NaN: string
+        PositiveInfinity: string
+        NegativeInfinity: string
     }
 
 /// Strongly-typed built-in scalar functions for intermediate representation
@@ -297,6 +328,9 @@ type ScalarFunction =
     | Clamp
 
     // --- String ---
+    // A pattern argument of Replace, ReplaceAll, StrContains, StrSplit, StrExtract, StrExtractGroups, StrExtractAll and
+    // StrCountMatches that is not literal is a .NET regular expression, its RegexOptions written inline as `(?imsx:...)`:
+    // a backend runs it natively only where its own engine reads it alike (IBackendCapabilities.IsRegexPatternSupported).
     | ToUpper
     | ToLower
     | ToTitlecase
@@ -329,6 +363,7 @@ type ScalarFunction =
     | StrExtractGroups
     | StrExtractAll
     | StrCountMatches
+    /// `[text]`: Regex.Escape of it.
     | RegexEscape
     | Head
     | Tail
@@ -369,8 +404,21 @@ type ScalarFunction =
     | DtIsLeapYear
     /// The format argument is a .NET date and time format string.
     | DtToString
+    /// `[value]` over dates, times and date-times: its text by the .NET custom format `format` under the culture named
+    /// `culture` (`""` the invariant one), as `value.ToString(format, CultureInfo.GetCultureInfo(culture))`. Emitted
+    /// where the backend writes it natively (IBackendCapabilities.IsDateTextSupported).
+    | DtToText of format: string * culture: string
+    /// `[value]` over floating values (Float32 or Float64): .NET's ToString() of it, the shortest digits that round-trip
+    /// laid out as .NET does (`1E+17`, `1E-05`, `-0`), with these symbols.
+    | FloatToText of symbols: NumberTextSymbols
     /// The offset argument is a TimeSpan literal.
     | DtOffsetBy
+    /// A date or time moved by whole calendar months (the second argument, an Int32 literal), its day kept unless the
+    /// month is shorter, then the month's last day (January 31 plus one month is February 28 or 29).
+    | DtOffsetMonths
+    /// `[value]` over date-times with a time zone (instants): the wall-clock date-time of the instant in the time zone
+    /// `zone` (an IANA name, or `UTC`), as a date-time without a zone. Null stays null.
+    | DtInZone of zone: string
 
     // --- Null & Conditional ---
     | FillNull
@@ -381,6 +429,19 @@ type ScalarFunction =
     | StructFieldByName
     | AsStruct
     | ListGet
+    /// The value of a key in a map: null when the map lacks it (or is null); a key repeated: its first entry.
+    | MapGet
+    /// Whether a map holds a key (null for a null map; a null key is never held).
+    | MapContainsKey
+    /// The number of entries of a map (UInt32).
+    | MapLen
+    /// The keys of a map as a list, in entry order.
+    | MapKeys
+    /// The values of a map as a list, in entry order.
+    | MapValues
+    /// A map of the entries given as arguments (key, value, key, value, ...): a key repeated keeps its first position
+    /// and its last value; a null key fails.
+    | MapOf
     /// Whether a list holds an item; `nullsEqual` decides whether a null item matches a null element.
     | ListContains of nullsEqual: bool
     | ListLen
@@ -414,6 +475,11 @@ type ScalarFunction =
     | Shift
     | Diff of nullBehavior: NullBehavior
     | Rank of method: RankMethod * seed: uint64 option
+    /// An aggregate (the first argument) over a frame of rows by an index (the second, an Int64 column ascending in
+    /// the window's order): for each row, the aggregate over the rows of its partition whose index lies in
+    /// (index + offset, index + offset + length]. SQL's bounded window frames (ROWS: the row number; RANGE: the
+    /// order key).
+    | RollingWindow of offset: int64 * length: int64
     | PctChange
     | Interpolate of method: InterpolationMethod
     | InterpolateBy
@@ -422,6 +488,10 @@ type ScalarFunction =
     | CumMax
     | CumProd
     | CumCount
+    /// The last non-null value at or before each row, in the input's order (in a window, its partition in the
+    /// window's order); null before the first. With a cumulative function under it, a running aggregate that skips
+    /// nulls, as SQL's (the engine's cumulative functions are null where their input is).
+    | ForwardFill
 
     // --- Bitwise ---
     | BitLeftShift
@@ -445,13 +515,54 @@ type ScalarFunction =
     /// `[value]` over floating values: an integer whose order is .NET's order of them (Comparer<T>.Default): NaN
     /// before every number, -0.0 equal to 0.0; null for null. A sort by it is a .NET sort by the value.
     | FloatOrderKey
-    /// `[value]`: the value when it is null or one of `values`; otherwise the query fails with `message`, its
-    /// first "{}" replaced by the value. It has an effect, as AssertCount.
+    /// `[value; guard]`: the value when it is null or one of `values`; otherwise the query fails with `message`, its
+    /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
+    /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
     | RequireListed of values: LiteralValue list * message: string
     /// `[count; value]`: the value when the count lies in the check's range; otherwise the query fails with
     /// the check's error. It has an effect, so it must be evaluated wherever its value is used, never folded
     /// or reordered past the computation of its count.
     | AssertCount of check: CountCheck
+    /// `[value; guard]` over integers, decimals or floating values (both truncated toward zero): the value as the
+    /// function's integer type, its result type; the query fails with `QueryErrorKind.Overflow` when a value leaves that
+    /// type's range on a row where the guard is true (.NET's checked conversion; over an exact wide sum, a checked sum
+    /// per group). Null stays null, and so does every row whose guard is not true (false or null), which never fails.
+    /// The guard is a Boolean in the value's context (literal true over aggregates); see SEMANTICS.md, Guards. It has
+    /// an effect, as AssertCount.
+    | CheckedNarrow
+    /// `[dividend; divisor; guard]`, ANSI SQL's division: the operands have one numeric type (Divide: floating values or
+    /// decimals; IntegerDivide: integers; Remainder: any), the result has the function's type (the operands' type,
+    /// except a decimal Divide, whose result type the frontend chooses). Null when an operand is null, and on every
+    /// row whose guard is not true (false or null). On a guarded row with a non-null dividend, a zero divisor (0, -0.0)
+    /// fails the query with `QueryErrorKind.DivideByZero`, and a quotient beyond the result type (MinValue div -1, a
+    /// decimal beyond its precision) with `QueryErrorKind.Overflow`; MinValue % -1 is 0. The guard is a Boolean in
+    /// the operands' context; see SEMANTICS.md, Guards. It has an effect, as AssertCount.
+    | CheckedDivide of kind: DivisionKind
+    /// `[value; guard]` over decimals: the value as the function's decimal type, rounded half away from
+    /// zero at its scale (ANSI SQL's CAST to DECIMAL); the query fails with `QueryErrorKind.Overflow` where the result
+    /// leaves the type's precision on a row where the guard is true. Null stays null, and so does every row whose guard
+    /// is not true (false or null), which never fails. See SEMANTICS.md, Guards. It has an effect, as AssertCount.
+    | CheckedRescale
+    /// `[value; guard]`: the value as the function's type, as a strict Cast converts it, failing the query with
+    /// `QueryErrorKind.InvalidCast` on a guarded row whose value does not convert (text that is no number or date, a
+    /// value beyond the target's range). Null stays null, and so does every row whose guard is not true. A frontend
+    /// emits it for a conversion that may fail, and a strict Cast only where it cannot. See SEMANTICS.md, Casts and
+    /// Guards. It has an effect, as AssertCount.
+    | CheckedCast
+    /// `[value]` over integers, decimals or floating values (both truncated toward zero): the value as the function's
+    /// integer type, its result type, or null when it leaves that type's range (or is NaN). A row conversion that
+    /// .NET checks (checked((int)x), (int)decimal, Convert.ToInt32): an engine evaluates both sides of `&&` and `?:`
+    /// and merges filters, so a conversion that failed would fail rows a guard excludes; a null in a non-nullable
+    /// result still fails materialization. Pure.
+    | NarrowOrNull
+    /// `[value]` over decimals: the value as the function's floating type (Float32 or Float64), correctly rounded
+    /// once to it, as .NET 11's (float)decimal and (double)decimal. Null stays null.
+    | DecimalToFloating
+    /// `[value]` over floating values: .NET 11's (decimal)value (the exact binary value, rounded half to even where
+    /// System.Decimal's 28-29 significant digits end) as the function's decimal type, rounded half to even at its
+    /// scale; null on NaN, an infinity or a value beyond its precision, where .NET throws (see NarrowOrNull). Null
+    /// stays null. Pure.
+    | FloatingToDecimal
 
     // --- Custom / Extension Function ---
     | Custom of name: string
@@ -542,13 +653,23 @@ type ScalarFunction =
         | ScalarFunction.StrToTime -> "str_to_time"
         | ScalarFunction.DtIsLeapYear -> "dt_is_leap_year"
         | ScalarFunction.DtToString -> "dt_to_string"
+        | ScalarFunction.DtToText _ -> "dt_to_text"
+        | ScalarFunction.FloatToText _ -> "float_to_text"
         | ScalarFunction.DtOffsetBy -> "dt_offset_by"
+        | ScalarFunction.DtOffsetMonths -> "dt_offset_months"
+        | ScalarFunction.DtInZone _ -> "dt_in_zone"
         | ScalarFunction.FillNull -> "fill_null"
         | ScalarFunction.Coalesce -> "coalesce"
         | ScalarFunction.StructFieldByIndex -> "struct_field_by_index"
         | ScalarFunction.StructFieldByName -> "struct_field_by_name"
         | ScalarFunction.AsStruct -> "as_struct"
         | ScalarFunction.ListGet -> "list_get"
+        | ScalarFunction.MapGet -> "map_get"
+        | ScalarFunction.MapContainsKey -> "map_contains_key"
+        | ScalarFunction.MapLen -> "map_len"
+        | ScalarFunction.MapKeys -> "map_keys"
+        | ScalarFunction.MapValues -> "map_values"
+        | ScalarFunction.MapOf -> "map_of"
         | ScalarFunction.ListContains _ -> "list_contains"
         | ScalarFunction.ListLen -> "list_len"
         | ScalarFunction.IsIn _ -> "is_in"
@@ -575,12 +696,14 @@ type ScalarFunction =
         | ScalarFunction.Shift -> "shift"
         | ScalarFunction.Diff _ -> "diff"
         | ScalarFunction.Rank _ -> "rank"
+        | ScalarFunction.RollingWindow _ -> "rolling_window"
         | ScalarFunction.PctChange -> "pct_change"
         | ScalarFunction.Interpolate _ -> "interpolate"
         | ScalarFunction.InterpolateBy -> "interpolate_by"
         | ScalarFunction.CumSum -> "cum_sum"
         | ScalarFunction.CumMin -> "cum_min"
         | ScalarFunction.CumMax -> "cum_max"
+        | ScalarFunction.ForwardFill -> "forward_fill"
         | ScalarFunction.CumProd -> "cum_prod"
         | ScalarFunction.CumCount -> "cum_count"
         | ScalarFunction.BitLeftShift -> "bit_left_shift"
@@ -598,6 +721,13 @@ type ScalarFunction =
         | ScalarFunction.SeriesGet -> "series_get"
         | ScalarFunction.ReplaceStrict _ -> "replace_strict"
         | ScalarFunction.AssertCount _ -> "assert_count"
+        | ScalarFunction.CheckedNarrow -> "checked_narrow"
+        | ScalarFunction.CheckedDivide _ -> "checked_divide"
+        | ScalarFunction.CheckedRescale -> "checked_rescale"
+        | ScalarFunction.CheckedCast -> "checked_cast"
+        | ScalarFunction.NarrowOrNull -> "narrow_or_null"
+        | ScalarFunction.DecimalToFloating -> "decimal_to_floating"
+        | ScalarFunction.FloatingToDecimal -> "floating_to_decimal"
         | ScalarFunction.RequireListed _ -> "require_listed"
         | ScalarFunction.FloatOrderKey -> "float_order_key"
         | ScalarFunction.Custom name -> name
@@ -691,10 +821,17 @@ type ScalarFunction =
         | "dt_is_leap_year" -> ScalarFunction.DtIsLeapYear
         | "dt_to_string" -> ScalarFunction.DtToString
         | "dt_offset_by" -> ScalarFunction.DtOffsetBy
+        | "dt_offset_months" -> ScalarFunction.DtOffsetMonths
         | "struct_field_by_index" -> ScalarFunction.StructFieldByIndex
         | "struct_field_by_name" -> ScalarFunction.StructFieldByName
         | "as_struct" -> ScalarFunction.AsStruct
         | "list_get" -> ScalarFunction.ListGet
+        | "map_get" -> ScalarFunction.MapGet
+        | "map_contains_key" -> ScalarFunction.MapContainsKey
+        | "map_len" -> ScalarFunction.MapLen
+        | "map_keys" -> ScalarFunction.MapKeys
+        | "map_values" -> ScalarFunction.MapValues
+        | "map_of" -> ScalarFunction.MapOf
         | "list_contains" -> ScalarFunction.ListContains true
         | "list_len" -> ScalarFunction.ListLen
         | "is_in" -> ScalarFunction.IsIn false
@@ -727,6 +864,7 @@ type ScalarFunction =
         | "cum_sum" -> ScalarFunction.CumSum
         | "cum_min" -> ScalarFunction.CumMin
         | "cum_max" -> ScalarFunction.CumMax
+        | "forward_fill" -> ScalarFunction.ForwardFill
         | "cum_prod" -> ScalarFunction.CumProd
         | "cum_count" -> ScalarFunction.CumCount
         | "bit_left_shift" -> ScalarFunction.BitLeftShift
@@ -769,11 +907,14 @@ type EnumMapping =
         Name: string
         Categories: string list
         Values: LiteralValue list
+        /// The members that name the value of another (aliases, which Categories leave out), with their values.
+        Aliases: (string * LiteralValue) list
         Underlying: LogicalType
     }
 
 /// A conversion involving a .NET enum whose column representation is not known when it is translated: an Enum
-/// column (categories) or an integer column (underlying values). EnumResolution picks the form from the schema.
+/// column (categories), a column of member names (strings, a dictionary of strings) or an integer column (underlying
+/// values). EnumResolution picks the form from the schema.
 [<RequireQualifiedAccess>]
 type EnumConversion =
     /// The underlying value of an enum (`(int)e`, and enum comparisons, which C# performs on underlying values).
@@ -782,6 +923,11 @@ type EnumConversion =
     | FromValue
     /// The member name of an enum (`e.ToString()`); an undefined value gives its number, as in .NET.
     | ToName
+    /// An enum where its order counts (a sort key, the operand of Min / Max): the enum itself, ordered as its
+    /// underlying values, which a column of names is not.
+    | Ordered
+    /// Whether an enum is one of its members (`Enum.IsDefined`): a boolean.
+    | IsDefined
 
 /// Pure symbolic scalar and column expression tree
 type [<RequireQualifiedAccess>] ScalarExpr =
@@ -798,7 +944,14 @@ type [<RequireQualifiedAccess>] ScalarExpr =
     | Coalesce of exprs: ScalarExpr list
     | ItemAccess of target: ScalarExpr * index: ScalarExpr
     | Slice of target: ScalarExpr * offset: int64 * length: uint32
-    | Subquery of plan: LogicalPlan * kind: SubqueryKind
+    /// A subquery: `plan` evaluated once for each row of the node holding the expression (a Filter, Project or
+    /// WithColumns, or another subquery's plan), with every `OuterColumn(scope, ..)` inside it reading that row.
+    /// `kind` says what the rows give (SEMANTICS.md, Subqueries). No backend evaluates it: the Decorrelation pass
+    /// replaces it by joins before a plan is optimized or lowered.
+    | Subquery of scope: int * plan: LogicalPlan * kind: SubqueryKind
+    /// Inside a subquery's plan: the column `name` (of type `dataType`) of the row the subquery with this `scope`
+    /// is evaluated for.
+    | OuterColumn of scope: int * name: string * dataType: LogicalType
     | Alias of expr: ScalarExpr * alias: string
     | Udf of name: string * args: ScalarExpr list * returnType: LogicalType * invoker: UdfInvoker
     /// Whether a value is in an in-memory collection. With `nullsEqual` a null value is in a collection holding
@@ -807,11 +960,16 @@ type [<RequireQualifiedAccess>] ScalarExpr =
     /// An enum conversion awaiting EnumResolution, which replaces it before the plan is lowered.
     | EnumConvert of conversion: EnumConversion * expr: ScalarExpr * mapping: EnumMapping
 
-/// Subquery semantics when a scalar expression embeds a logical plan
+/// What a subquery's rows give. Negation is `Unary Not` around the subquery.
 and [<RequireQualifiedAccess>] SubqueryKind =
-    | ScalarScalar
-    | Exists of negated: bool
-    | InSubquery of target: ScalarExpr * negated: bool
+    /// The value of the plan's single column: null for no row, the row's value for one row; more rows fail the query.
+    | Scalar
+    /// Whether the plan yields a row; never null.
+    | Exists
+    /// Whether `target` equals a value of the plan's single column. With `nullsEqual` a null matches a null and the
+    /// result is never null (.NET Contains); without, as SQL IN: true on a match, otherwise null when `target` is
+    /// null or the column holds a null (and the plan yields a row), otherwise false.
+    | In of target: ScalarExpr * nullsEqual: bool
 
 /// Ordering specification for sorting and window operations
 and SortOrder =
@@ -882,8 +1040,9 @@ and [<RequireQualifiedAccess>] LogicalPlan =
     | Project of input: LogicalPlan * projections: (string * ScalarExpr) list
     /// The input columns plus (or replaced by) the listed ones, evaluated as in Project.
     | WithColumns of input: LogicalPlan * columns: (string * ScalarExpr) list
-    /// Inner / Left: left order, then right order among a row's matches. Semi / Anti: left order. Cross: no
-    /// order. A null key matches a null key exactly when `nullsEqual`.
+    /// With `maintainOrder`, Inner / Left / Full: left order, then right order among a row's matches; Semi / Anti:
+    /// left order; Cross: left order, then right order. Without it the rows come in no order (nothing observes it:
+    /// GroupOrderRelaxation clears it). A null key matches a null key exactly when `nullsEqual`.
     | Join of
         left: LogicalPlan *
         right: LogicalPlan *
@@ -892,11 +1051,13 @@ and [<RequireQualifiedAccess>] LogicalPlan =
         how: JoinKind *
         suffix: string option *
         coalesce: JoinKeyCoalescing *
-        nullsEqual: bool
+        nullsEqual: bool *
+        maintainOrder: bool
     | JoinAsOf of left: LogicalPlan * right: LogicalPlan * spec: LogicalAsOfJoinSpec
     /// One row per distinct key; `having` (an aggregate predicate over a group's rows) keeps the groups for
     /// which it is true. With `maintainOrder` groups appear in the order their keys first appear, otherwise
-    /// in no order.
+    /// in no order. Keys are equal as LINQ's GroupBy takes them: null equals null (component by component),
+    /// every NaN is one value and -0.0 equals 0.0 (SEMANTICS.md, Grouping keys).
     | GroupBy of
         input: LogicalPlan *
         keys: ScalarExpr list *
@@ -910,7 +1071,7 @@ and [<RequireQualifiedAccess>] LogicalPlan =
     /// `count` rows after skipping `offset`.
     | Limit of input: LogicalPlan * offset: int64 * count: uint32
     /// One row per distinct value of `subset` (all columns when None), the one `keep` names; in input order
-    /// with `maintainOrder`, otherwise in no order.
+    /// with `maintainOrder`, otherwise in no order. Values are equal as GroupBy's keys are.
     | Distinct of input: LogicalPlan * subset: string list option * keep: DistinctKeep * maintainOrder: bool
     | Explode of input: LogicalPlan * columns: string list * emptyAsNull: bool * keepNulls: bool
     | Unpivot of
@@ -1155,7 +1316,7 @@ type QueryStatistics private () =
             | _ -> None)
 
 /// Internal interface implemented by queryables to expose IR compilation for testing, inspection, and subtree grafting.
-type internal IInternalQueryExplainable =
+type IInternalQueryExplainable =
     abstract member CompileLogicalQuery: unit -> CompiledLogicalQuery
     abstract member TryGetPureLogicalPlan: unit -> (LogicalPlan * SourceBinding array) option
     /// Whether the query's rows can be produced by a native plan, without full LINQ-to-Objects fallback.
