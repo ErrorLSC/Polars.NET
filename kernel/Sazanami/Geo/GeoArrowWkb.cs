@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Sazanami.Geo;
 
@@ -92,43 +93,46 @@ public static class GeoArrowWkb
     public static (GeoCrs? Crs, string? Edges) Parse(string? metadata)
     {
         if (string.IsNullOrWhiteSpace(metadata)) return (null, null);
-        JsonDocument document;
         try
         {
-            document = JsonDocument.Parse(metadata);
+            return JsonFields.ReadText(metadata, static json =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[3];
+                if (!JsonFields.TryObject(json, MetadataFields, f, MaxJsonDepth)) throw new FormatException("The geoarrow.wkb metadata is not a JSON object.");
+                string? type = !f[0].IsPresent ? null
+                    : f[0].Type == JsonTokenType.String ? JsonFields.String(json, f[0], "crs_type") : throw new FormatException("The geoarrow.wkb crs_type is not a string.");
+                GeoCrs? crs = f[1].Type switch
+                {
+                    JsonTokenType.None or JsonTokenType.Null => null,
+                    JsonTokenType.String => new GeoCrs(JsonFields.String(json, f[1], "crs")!, type),
+                    JsonTokenType.StartObject => new GeoCrs(Encoding.UTF8.GetString(JsonFields.Text(json, f[1])), type, IsJson: true),
+                    _ => throw new FormatException("The geoarrow.wkb crs is neither a string nor an object."),
+                };
+                string? edges = !f[2].HasValue ? null
+                    : f[2].Type == JsonTokenType.String ? JsonFields.String(json, f[2], "edges") : throw new FormatException("The geoarrow.wkb edges is not a string.");
+                return (crs, edges is "planar" ? null : edges);
+            });
         }
-        catch (JsonException e)
+        catch (JsonSyntaxException e)
         {
             throw new FormatException($"The geoarrow.wkb metadata is not JSON: {e.Message}", e);
         }
-        using (document)
-        {
-            if (document.RootElement.ValueKind != JsonValueKind.Object) throw new FormatException("The geoarrow.wkb metadata is not a JSON object.");
-            string? type = document.RootElement.TryGetProperty("crs_type"u8, out JsonElement t)
-                ? t.ValueKind == JsonValueKind.String ? t.GetString() : throw new FormatException("The geoarrow.wkb crs_type is not a string.")
-                : null;
-            GeoCrs? crs = !document.RootElement.TryGetProperty("crs"u8, out JsonElement c) ? null : c.ValueKind switch
-            {
-                JsonValueKind.Null => null,
-                JsonValueKind.String => new GeoCrs(c.GetString()!, type),
-                JsonValueKind.Object => new GeoCrs(c.GetRawText(), type, IsJson: true),
-                _ => throw new FormatException("The geoarrow.wkb crs is neither a string nor an object."),
-            };
-            string? edges = !document.RootElement.TryGetProperty("edges"u8, out JsonElement e) || e.ValueKind == JsonValueKind.Null ? null
-                : e.ValueKind == JsonValueKind.String ? e.GetString() : throw new FormatException("The geoarrow.wkb edges is not a string.");
-            return (crs, edges is "planar" ? null : edges);
-        }
     }
 
-    /// <summary>Whether <paramref name="text"/> is one complete JSON value.</summary>
+    private static readonly byte[][] MetadataFields = JsonFields.Names("crs_type", "crs", "edges");
+
+    /// <summary>The deepest JSON read (a JSON document reader's limit, as other readers of the metadata take it).</summary>
+    private const int MaxJsonDepth = 64;
+
+    /// <summary>Whether <paramref name="text"/> is one complete JSON value (nested at most 64 levels).</summary>
     public static bool IsJson(string text)
     {
         try
         {
-            using var document = JsonDocument.Parse(text);
+            JsonFields.ReadText(text, static json => JsonFields.Root(json, MaxJsonDepth));
             return true;
         }
-        catch (JsonException)
+        catch (JsonSyntaxException)
         {
             return false;
         }

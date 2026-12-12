@@ -171,7 +171,7 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
         (string? Id, string? Secret, string? Refresh) user;
         try
         {
-            user = StoreJson.ReadText(json, static utf8 =>
+            user = JsonFields.ReadText(json, static utf8 =>
             {
                 Span<JsonSlot> f = stackalloc JsonSlot[3];
                 StoreJson.Root(utf8, UserFields, f);
@@ -199,7 +199,7 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
     {
         try
         {
-            return StoreJson.ReadText(json, static utf8 =>
+            return JsonFields.ReadText(json, static utf8 =>
             {
                 Span<JsonSlot> f = stackalloc JsonSlot[1];
                 StoreJson.Root(utf8, TypeField, f);

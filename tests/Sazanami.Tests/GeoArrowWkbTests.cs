@@ -34,6 +34,10 @@ public class GeoArrowWkbTests
         Assert.Throws<FormatException>(() => GeoArrowWkb.Parse("""{"crs":5}"""));
         Assert.Throws<FormatException>(() => GeoArrowWkb.Parse("""{"crs_type":1}"""));
         Assert.Throws<FormatException>(() => GeoArrowWkb.Parse("""{"edges":true}"""));
+        Assert.Throws<FormatException>(() => GeoArrowWkb.Parse("""{"crs":"a"} x"""));          // text after the object
+        Assert.Throws<FormatException>(() => GeoArrowWkb.Parse("""{"crs":"\uD800"}"""));       // a lone surrogate (was an InvalidOperationException)
+        Assert.Throws<FormatException>(() => GeoArrowWkb.Parse("""{"crs_type":null}"""));
+        Assert.Equal((new GeoCrs("b"), null), GeoArrowWkb.Parse("""{"crs":"a","crs":"b","edges":null}""")); // the last of a member given twice
     }
 
     [Fact]
@@ -44,6 +48,8 @@ public class GeoArrowWkbTests
         AssertJson("""{"crs":"{not json"}""", GeoArrowWkb.Metadata(new GeoCrs("{not json", IsJson: true), null));
         Assert.True(GeoArrowWkb.IsJson("""{"a":[1,2]}"""));
         Assert.False(GeoArrowWkb.IsJson("""{"a":1} trailing"""));
+        Assert.True(GeoArrowWkb.IsJson(new string('[', 64) + new string(']', 64)));
+        Assert.False(GeoArrowWkb.IsJson(new string('[', 65) + new string(']', 65))); // deeper than a JSON document reader reads
         Assert.False(GeoArrowWkb.IsJson(""));
     }
 }

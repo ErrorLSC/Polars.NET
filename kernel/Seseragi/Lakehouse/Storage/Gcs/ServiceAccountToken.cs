@@ -22,7 +22,7 @@ internal sealed record ServiceAccountKey(string PrivateKeyPem, string PrivateKey
         ServiceAccountKey? key;
         try
         {
-            key = StoreJson.ReadText(json, static utf8 =>
+            key = JsonFields.ReadText(json, static utf8 =>
             {
                 Span<JsonSlot> f = stackalloc JsonSlot[5];
                 StoreJson.Root(utf8, Fields, f);

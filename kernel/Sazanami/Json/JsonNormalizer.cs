@@ -102,64 +102,67 @@ internal static class JsonNormalizeHelper
         return data;
     }
     /// <summary>
-    /// Recursively convert a <see cref="JsonElement"/> into a corresponding CLR object.
+    /// JSON text as CLR objects, read in one pass: null; <c>bool</c>; <c>string</c>; a number as a <c>long</c> when it
+    /// is an integer a long holds, else a <c>double</c>; a <see cref="Dictionary{TKey, TValue}"/> for an object (a
+    /// name given twice keeps its last value, in the place of its first); a <see cref="List{T}"/> for an array.
     /// </summary>
-    /// <param name="element">The JSON element to convert.</param>
-    /// <returns>
-    /// A boxed primitive (string, long, double, bool), null,
-    /// a <see cref="Dictionary{TKey, TValue}"/> for JSON objects,
-    /// or an <see cref="List{T}"/> for JSON arrays.
-    /// </returns>
-    public static object? ConvertJsonElement(JsonElement element)
+    /// <exception cref="JsonException">The text is not one JSON value.</exception>
+    public static object? Parse(string json)
     {
-        return element.ValueKind switch
+        ArgumentNullException.ThrowIfNull(json);
+        try
         {
-            JsonValueKind.Null => null,
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.String => element.GetString(),
-            JsonValueKind.Number => ParseJsonNumber(element),
-            JsonValueKind.Object => ConvertJsonObject(element),
-            JsonValueKind.Array => ConvertJsonArray(element),
-            _ => element.GetRawText()
-        };
-    }
-
-    private static object ParseJsonNumber(JsonElement element)
-    {
-        if (element.TryGetInt64(out long i))
-            return i;
-        if (element.TryGetDouble(out double d))
-            return d;
-        return element.GetRawText();
-    }
-
-    private static Dictionary<string, object?> ConvertJsonObject(JsonElement element)
-    {
-        var dict = new Dictionary<string, object?>();
-        foreach (var property in element.EnumerateObject())
-        {
-            dict[property.Name] = ConvertJsonElement(property.Value);
+            return JsonFields.ReadText(json, static utf8 =>
+            {
+                var reader = JsonTokenReader.Value(utf8);
+                if (!reader.Read()) throw new JsonSyntaxException("The text holds no JSON value.", 0);
+                object? value = Value(ref reader);
+                int after = reader.BytesConsumed;
+                if (utf8[after..].IndexOfAnyExcept(" \t\r\n"u8) is >= 0 and int extra)
+                    throw new JsonSyntaxException("Only whitespace may follow the JSON value.", after + extra);
+                return value;
+            });
         }
-        return dict;
+        catch (JsonSyntaxException e)
+        {
+            throw new JsonException(e.Message, null, null, e.Position, e); // the exception the public entry points have always thrown
+        }
     }
 
-    private static List<object?> ConvertJsonArray(JsonElement element)
+    // The value the reader stands on (left on its last token).
+    private static object? Value(ref JsonTokenReader reader)
     {
-        var list = new List<object?>();
-        foreach (var item in element.EnumerateArray())
+        switch (reader.TokenType)
         {
-            list.Add(ConvertJsonElement(item));
+            case JsonTokenType.StartObject:
+            {
+                var dict = new Dictionary<string, object?>();
+                while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+                {
+                    string name = reader.GetString()!;
+                    reader.Read();
+                    dict[name] = Value(ref reader);
+                }
+                return dict;
+            }
+            case JsonTokenType.StartArray:
+            {
+                var list = new List<object?>();
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray) list.Add(Value(ref reader));
+                return list;
+            }
+            case JsonTokenType.String:
+                return reader.GetString();
+            case JsonTokenType.Number:
+                if (reader.TryGetInt64(out long i)) return i;
+                if (reader.TryGetDouble(out double d)) return d;
+                return System.Text.Encoding.UTF8.GetString(reader.ValueSpan);
+            case JsonTokenType.True:
+                return true;
+            case JsonTokenType.False:
+                return false;
+            default:
+                return null;
         }
-        return list;
-    }
-    /// <summary>
-    /// Converts a JSON object element into an <see cref="IDictionary{TKey, TValue}"/>.
-    /// </summary>
-    public static IDictionary<string, object?> ConvertJsonElementToDict(JsonElement element)
-    {
-        if (element.ValueKind != JsonValueKind.Object)
-            throw new ArgumentException("Element must be a JSON object.", nameof(element));
-        return (IDictionary<string, object?>)ConvertJsonElement(element)!;
     }
 }

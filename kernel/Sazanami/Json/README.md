@@ -11,12 +11,13 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | You need | Use |
 |---|---|
 | The tokens of UTF-8 JSON in one span, as `Utf8JsonReader` gives them (newline-delimited records, or one value) | `JsonTokenReader` (`Lines`, `Value`, `NextRecord`, `Read`, `Skip`, `TryGetInt64` / `TryGetDouble`, `CopyString`, `GetString`) |
-| A document's fields read by name (table metadata, catalog responses), nothing copied | `JsonFields` (`Names`, `Root`, `Collect`, `IndexOfName`, `Items`, `Members`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Boolean`, `Text`) over `JsonSlot`s |
+| A document's fields read by name (table metadata, catalog responses, statistics), nothing copied | `JsonFields` (`Names`, `Object` / `TryObject`, `Root`, `Collect`, `Member`, `IndexOfName`, `Items`, `Members`, `Values`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Single`, `Boolean`, `Text`, `WriteRaw`) over `JsonSlot`s |
+| JSON text held in a string, read as UTF-8 (on the stack when short, else in native memory) | `JsonFields.ReadText` |
 | Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
 | Where a run of plain string bytes stops; a string's content unescaped into UTF-8; a byte escaped for writing (`\u00xx` in either case) | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`, `Escape`) |
 | A read failure at a byte offset | `JsonSyntaxException` (`Position`) |
 | A .NET value (scalars, dates, `Guid`, `byte[]`, `JsonElement`, dictionaries, sequences) as JSON text | `JsonValueEncoder.Encode` |
-| A `JsonElement` as .NET objects (`Dictionary<string, object?>`, `List<object?>`, `long`, `double`, `string`, `bool`) | `JsonNormalizeHelper.ConvertJsonElement` / `ConvertJsonElementToDict` |
+| JSON text as .NET objects (`Dictionary<string, object?>`, `List<object?>`, `long`, `double`, `string`, `bool`), in one pass | `JsonNormalizeHelper.Parse` |
 | Nested dictionaries flattened into one level of joined keys, to a maximum depth | `JsonNormalizeHelper.SimpleJsonNormalize` |
 
 `JsonValueEncoder` writes JSON-shaped values with `Utf8JsonWriter`, matching `JsonSerializer.Serialize(object)` with
@@ -44,6 +45,8 @@ For documents read field by field. `JsonFields.Names("a", "b")` makes the UTF-8 
 the fields asked for in one pass into `JsonSlot`s (type, start, length, escaped) of the source text, nothing copied;
 the typed readers then read a slot.
 
+* `Object` / `TryObject` read a document's root object in one pass (the whole text checked, nothing but whitespace
+  after it): the fast way in. `Root` then `Collect` reads the text twice.
 * A field named twice keeps its last value, as a JSON document reader does.
 * A slot of a field not there is `default` (`IsPresent` false); `HasValue` is also false for JSON `null`. The typed
   readers return null (`Utf8`: empty) for both.
@@ -52,6 +55,9 @@ the typed readers then read a slot.
   same way.
 * `Collect` and `Skip` refuse nesting deeper than `maxDepth` (by default the tokenizer's limit), so a reader that
   holds a format to a shallower depth says so.
+* `Member` finds one member by a name known only at run time (a column path), without making a name set.
+* `Single` reads a float from the number's text, as `Utf8JsonReader.GetSingle` does (not through a double).
+* `WriteRaw` copies a value into a `Utf8JsonWriter` as it is written in the source (escapes and spacing kept).
 * `IndexOfName` matches the property name a `JsonTokenReader` stands on against a set of names (escaped names
   unescaped first), for readers that walk the tokens themselves.
 

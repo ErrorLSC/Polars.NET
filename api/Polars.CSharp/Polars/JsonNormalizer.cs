@@ -90,34 +90,20 @@ public readonly partial struct Polars
         uint? inferSchemaLength = 100,
         Func<object?, string>? encoder = null)
     {
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
-
-        object data;
-        if (root.ValueKind == JsonValueKind.Object)
+        object data = JsonNormalizeHelper.Parse(json) switch
         {
-            data = JsonNormalizeHelper.ConvertJsonElementToDict(root);
-        }
-        else if (root.ValueKind == JsonValueKind.Array)
-        {
-            var list = new List<IDictionary<string, object?>>();
-            foreach (var element in root.EnumerateArray())
-            {
-                list.Add(JsonNormalizeHelper.ConvertJsonElementToDict(element));
-            }
-            data = list;
-        }
-        else
-        {
-            throw new ArgumentException("JSON string must be an object or an array of objects.");
-        }
+            Dictionary<string, object?> one => one,
+            List<object?> items => items.ConvertAll(static item =>
+                item as IDictionary<string, object?> ?? throw new ArgumentException("Element must be a JSON object.", "element")),
+            _ => throw new ArgumentException("JSON string must be an object or an array of objects."),
+        };
 
         return JsonNormalizeCore(data, separator, maxLevel, schema, strict, inferSchemaLength, encoder ?? EncodeParsedJson);
     }
 
     /// <summary>Default encoder for data parsed from a JSON string.</summary>
     [UnconditionalSuppressMessage("Trimming", "IL2026",
-        Justification = "Values come from JsonDocument (dictionaries, lists, strings, numbers, booleans, null), which " +
+        Justification = "Values come from parsed JSON (dictionaries, lists, strings, numbers, booleans, null), which " +
                         "JsonValueEncoder writes directly; its reflection-based fallback is never reached.")]
     [UnconditionalSuppressMessage("AOT", "IL3050",
         Justification = "See IL2026: parsed-JSON values never reach the reflection-based fallback.")]

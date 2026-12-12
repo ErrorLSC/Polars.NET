@@ -11,7 +11,7 @@ module DataFrameJsonNormalizeOps =
 
     /// Default encoder for data parsed from a JSON string.
     [<UnconditionalSuppressMessage("Trimming", "IL2026",
-        Justification = "Values come from JsonDocument (dictionaries, lists, strings, numbers, booleans, null), which JsonValueEncoder writes directly; its reflection-based fallback is never reached.")>]
+        Justification = "Values come from parsed JSON (dictionaries, lists, strings, numbers, booleans, null), which JsonValueEncoder writes directly; its reflection-based fallback is never reached.")>]
     [<UnconditionalSuppressMessage("AOT", "IL3050",
         Justification = "See IL2026: parsed-JSON values never reach the reflection-based fallback.")>]
     let private encodeParsedJson (value: obj) : string = JsonValueEncoder.Encode value
@@ -153,13 +153,8 @@ module DataFrameJsonNormalizeOps =
                 ?inferSchemaLength: uint,
                 ?encoder: obj -> string
             ) : DataFrame =
-            // JsonDocument.Parse needs no serializer metadata (Native AOT safe); Clone detaches the
-            // element from the pooled document buffer so the document can be disposed here.
-            let parsed =
-                use doc = System.Text.Json.JsonDocument.Parse jsonString
-                doc.RootElement.Clone()
-
-            let objResult = JsonNormalizeHelper.ConvertJsonElement parsed
+            // Read in one pass into dictionaries, lists and values (no serializer metadata: Native AOT safe).
+            let objResult = JsonNormalizeHelper.Parse jsonString
 
             let dataList: seq<Map<string, obj>> =
                 match objResult with

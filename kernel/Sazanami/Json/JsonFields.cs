@@ -1,8 +1,16 @@
+using System.Buffers.Text;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Json;
+
+/// <summary>Reads JSON text held in a span (<see cref="JsonFields.ReadText{T}(string, JsonUtf8Reader{T})"/>).</summary>
+internal delegate T JsonUtf8Reader<out T>(ReadOnlySpan<byte> json);
+
+/// <summary>Reads JSON text held in a span with a state (<see cref="JsonFields.ReadText{TState, T}(string, TState, JsonUtf8Reader{TState, T})"/>).</summary>
+internal delegate T JsonUtf8Reader<in TState, out T>(ReadOnlySpan<byte> json, TState state);
 
 /// <summary>
 /// Where a value lies in a JSON text: a string's content (as written, escaped or not), a number's or literal's text,
@@ -32,20 +40,81 @@ internal static class JsonFields
     /// <summary>The longest field name looked up (longer names match none, escaped or not).</summary>
     private const int NameBytes = 256;
 
+    /// <summary>The longest text (in chars) <see cref="ReadText{T}(string, JsonUtf8Reader{T})"/> encodes on the stack (at most 3 bytes a char).</summary>
+    private const int ShortText = 256;
+
     /// <summary>Field names as UTF-8, to look up with <see cref="Collect(ref JsonTokenReader, byte[][], Span{JsonSlot}, int)"/>.</summary>
     public static byte[][] Names(params string[] names) => [.. names.Select(Encoding.UTF8.GetBytes)];
 
-    /// <summary>The value at the start of <paramref name="text"/> (nothing may follow it), as a slot of the text.</summary>
-    /// <exception cref="JsonSyntaxException">The text is not one JSON value.</exception>
-    public static JsonSlot Root(ReadOnlySpan<byte> text)
+    /// <summary>
+    /// The value at the start of <paramref name="text"/> (nothing may follow it), as a slot of the text; values nested
+    /// <paramref name="maxDepth"/> levels deep or more are refused (64 is a JSON document reader's limit).
+    /// </summary>
+    /// <exception cref="JsonSyntaxException">The text is not one JSON value, or nests deeper than <paramref name="maxDepth"/> levels.</exception>
+    public static JsonSlot Root(ReadOnlySpan<byte> text, int maxDepth = JsonTokenReader.MaxDepth)
     {
         var reader = JsonTokenReader.Value(text);
         if (!reader.Read()) throw new JsonSyntaxException("The text holds no JSON value.", 0);
-        JsonSlot slot = Here(ref reader);
-        int after = reader.BytesConsumed;
-        int extra = text[after..].IndexOfAnyExcept(" \t\r\n"u8);
-        if (extra >= 0) throw new JsonSyntaxException("Only whitespace may follow the JSON value.", after + extra);
+        JsonSlot slot = Here(ref reader, maxDepth);
+        RequireEnd(text, reader.BytesConsumed);
         return slot;
+    }
+
+    /// <summary>
+    /// The fields of the object a text holds at its root, read in one pass (the whole text checked, nothing but
+    /// whitespace after the root): the last value of each name of <paramref name="names"/> into the slot of the same
+    /// index, the others <c>default</c>. False, every slot <c>default</c>, when the root is another value.
+    /// </summary>
+    /// <exception cref="JsonSyntaxException">The text is not one JSON value, or nests deeper than <paramref name="maxDepth"/> levels.</exception>
+    public static bool TryObject(ReadOnlySpan<byte> text, byte[][] names, scoped Span<JsonSlot> slots, int maxDepth = JsonTokenReader.MaxDepth)
+    {
+        slots.Clear();
+        var reader = JsonTokenReader.Value(text);
+        if (!reader.Read()) throw new JsonSyntaxException("The text holds no JSON value.", 0);
+        bool isObject = reader.TokenType == JsonTokenType.StartObject;
+        if (isObject) Collect(ref reader, names, slots, maxDepth);
+        else Skip(ref reader, maxDepth);
+        RequireEnd(text, reader.BytesConsumed);
+        return isObject;
+    }
+
+    /// <summary>The fields of the object a text holds at its root, read in one pass (<see cref="TryObject"/>).</summary>
+    /// <exception cref="JsonSyntaxException">The text is not one JSON value.</exception>
+    /// <exception cref="FormatException">The value is not an object.</exception>
+    public static void Object(ReadOnlySpan<byte> text, byte[][] names, scoped Span<JsonSlot> slots, string what)
+    {
+        if (!TryObject(text, names, slots)) throw new FormatException($"{what} is not a JSON object.");
+    }
+
+    /// <summary>
+    /// Reads JSON text held in a string: its UTF-8 on the stack when short, else in native memory, while
+    /// <paramref name="read"/> reads it.
+    /// </summary>
+    [SkipLocalsInit] // the bytes are written before they are read
+    public static T ReadText<T>(string text, JsonUtf8Reader<T> read)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (text.Length <= ShortText)
+        {
+            Span<byte> utf8 = stackalloc byte[ShortText * 3];
+            return read(utf8[..Encoding.UTF8.GetBytes(text, utf8)]);
+        }
+        using var buffer = new NativeByteBuffer(Encoding.UTF8.GetMaxByteCount(text.Length));
+        return read(buffer.Span[..Encoding.UTF8.GetBytes(text, buffer.Span)]);
+    }
+
+    /// <summary>Reads JSON text held in a string with a state (<see cref="ReadText{T}(string, JsonUtf8Reader{T})"/>).</summary>
+    [SkipLocalsInit] // the bytes are written before they are read
+    public static T ReadText<TState, T>(string text, TState state, JsonUtf8Reader<TState, T> read)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (text.Length <= ShortText)
+        {
+            Span<byte> utf8 = stackalloc byte[ShortText * 3];
+            return read(utf8[..Encoding.UTF8.GetBytes(text, utf8)], state);
+        }
+        using var buffer = new NativeByteBuffer(Encoding.UTF8.GetMaxByteCount(text.Length));
+        return read(buffer.Span[..Encoding.UTF8.GetBytes(text, buffer.Span)], state);
     }
 
     /// <summary>
@@ -128,6 +197,24 @@ internal static class JsonFields
         return [.. members];
     }
 
+    /// <summary>The values of the members of the object in <paramref name="obj"/>, in order (names not read), as slots of the source.</summary>
+    /// <exception cref="FormatException">The value is not an object.</exception>
+    public static JsonSlot[] Values(ReadOnlySpan<byte> source, JsonSlot obj, string what)
+    {
+        if (obj.Type != JsonTokenType.StartObject) throw new FormatException($"{what} is not a JSON object.");
+        var reader = Within(source, obj);
+        reader.Read();
+        List<JsonSlot> values = [];
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            reader.Read();
+            values.Add(Here(ref reader));
+        }
+        JsonSlot[] slots = [.. values];
+        Shift(slots, obj.Start);
+        return slots;
+    }
+
     /// <summary>A string field: null when not there or <c>null</c>.</summary>
     /// <exception cref="FormatException">The value is not a string.</exception>
     public static string? String(ReadOnlySpan<byte> source, JsonSlot slot, string what)
@@ -166,6 +253,25 @@ internal static class JsonFields
         throw new FormatException($"{what} is not an integer (a JSON number without a fraction or exponent, of 64 bits).");
     }
 
+    /// <summary>Whether the value is a number that is an integer a long holds (no fraction or exponent), and which; never throws.</summary>
+    public static bool TryInt64(ReadOnlySpan<byte> source, JsonSlot slot, out long value)
+    {
+        value = 0;
+        if (slot.Type != JsonTokenType.Number) return false;
+        var reader = JsonTokenReader.Value(source.Slice(slot.Start, slot.Length));
+        reader.Read();
+        return reader.TryGetInt64(out value);
+    }
+
+    /// <summary>Whether the value is a number that is an integer an int holds (no fraction or exponent), and which; never throws.</summary>
+    public static bool TryInt32(ReadOnlySpan<byte> source, JsonSlot slot, out int value)
+    {
+        value = 0;
+        if (!TryInt64(source, slot, out long wide) || wide is < int.MinValue or > int.MaxValue) return false;
+        value = (int)wide;
+        return true;
+    }
+
     /// <summary>An integer field of 32 bits: null when not there or <c>null</c>.</summary>
     /// <exception cref="FormatException">The value is not an integer an int holds.</exception>
     public static int? Int32(ReadOnlySpan<byte> source, JsonSlot slot, string what) => Int64(source, slot, what) switch
@@ -198,6 +304,61 @@ internal static class JsonFields
         JsonTokenType.False => false,
         _ => throw new FormatException($"{what} is not true or false."),
     };
+
+    /// <summary>
+    /// The value of the member <paramref name="name"/> (UTF-8) of the object in <paramref name="obj"/>, as a slot of
+    /// the source: its last value when named twice; <c>default</c> when not there or when <paramref name="obj"/> is no object.
+    /// </summary>
+    [SkipLocalsInit] // the name scratch is written before it is read
+    public static JsonSlot Member(ReadOnlySpan<byte> source, JsonSlot obj, ReadOnlySpan<byte> name)
+    {
+        if (obj.Type != JsonTokenType.StartObject) return default;
+        var reader = Within(source, obj);
+        reader.Read();
+        Span<byte> scratch = stackalloc byte[NameBytes];
+        JsonSlot found = default;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            bool match = reader.ValueIsEscaped ? EscapedEquals(in reader, name, scratch) : reader.ValueSpan.SequenceEqual(name);
+            reader.Read();
+            JsonSlot value = Here(ref reader);
+            if (match) found = value with { Start = value.Start + obj.Start };
+        }
+        return found;
+    }
+
+    /// <summary>The value of the member <paramref name="name"/> of the object in <paramref name="obj"/> (<see cref="Member(ReadOnlySpan{byte}, JsonSlot, ReadOnlySpan{byte})"/>).</summary>
+    [SkipLocalsInit] // the name is written before it is read
+    public static JsonSlot Member(ReadOnlySpan<byte> source, JsonSlot obj, string name)
+    {
+        if (obj.Type != JsonTokenType.StartObject) return default;
+        if (name.Length > NameBytes / 3) return Member(source, obj, Encoding.UTF8.GetBytes(name));
+        Span<byte> utf8 = stackalloc byte[NameBytes];
+        return Member(source, obj, utf8[..Encoding.UTF8.GetBytes(name, utf8)]);
+    }
+
+    /// <summary>
+    /// A number field as the nearest float (an infinity beyond the floats' range), as <see cref="Utf8JsonReader"/> reads
+    /// one: from its text, not through a double. Null when not there or <c>null</c>.
+    /// </summary>
+    /// <exception cref="FormatException">The value is not a number.</exception>
+    public static float? Single(ReadOnlySpan<byte> source, JsonSlot slot, string what)
+    {
+        if (!slot.HasValue) return null;
+        if (slot.Type == JsonTokenType.Number)
+        {
+            ReadOnlySpan<byte> text = source.Slice(slot.Start, slot.Length);
+            if (Utf8Parser.TryParse(text, out float value, out int consumed) && consumed == text.Length) return value;
+        }
+        throw new FormatException($"{what} is not a JSON number.");
+    }
+
+    /// <summary>
+    /// Writes the value in <paramref name="slot"/> to <paramref name="writer"/> as it is written in the source (its
+    /// escapes and spacing kept), where the writer expects a value. The source was checked when the slot was read.
+    /// </summary>
+    public static void WriteRaw(Utf8JsonWriter writer, ReadOnlySpan<byte> source, JsonSlot slot) =>
+        writer.WriteRawValue(Text(source, slot), skipInputValidation: true);
 
     /// <summary>The value's JSON text as written (a string with its quotes).</summary>
     public static ReadOnlySpan<byte> Text(ReadOnlySpan<byte> source, JsonSlot slot) =>
@@ -255,6 +416,20 @@ internal static class JsonFields
     {
         if (!reader.ValueIsEscaped) return reader.ValueSpan;
         return reader.ValueSpan.Length > scratch.Length ? [] : scratch[..reader.CopyString(scratch)];
+    }
+
+    private static void RequireEnd(ReadOnlySpan<byte> text, int after)
+    {
+        int extra = text[after..].IndexOfAnyExcept(" \t\r\n"u8);
+        if (extra >= 0) throw new JsonSyntaxException("Only whitespace may follow the JSON value.", after + extra);
+    }
+
+    // Whether the escaped name the reader stands on is `name` (unescaped in scratch, or on the heap when longer).
+    private static bool EscapedEquals(in JsonTokenReader reader, ReadOnlySpan<byte> name, Span<byte> scratch)
+    {
+        if (reader.ValueSpan.Length < name.Length) return false; // unescaping never lengthens
+        Span<byte> into = reader.ValueSpan.Length <= scratch.Length ? scratch : new byte[reader.ValueSpan.Length];
+        return into[..reader.CopyString(into)].SequenceEqual(name);
     }
 
     private static int Find(ReadOnlySpan<byte> name, byte[][] names)
