@@ -6,6 +6,9 @@ using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Http;
 
+/// <summary>Reads one item of a JSON list: the source and the item's slot of it.</summary>
+internal delegate void JsonItemReader(ReadOnlySpan<byte> source, JsonSlot item);
+
 /// <summary>
 /// Reads catalog responses leniently, over <see cref="JsonFields"/>: a field of another kind than the one asked for
 /// reads as missing (services add, null and retype fields freely); only the response itself must be one JSON object.
@@ -39,6 +42,18 @@ internal static class CatalogJson
     {
         slots.Clear();
         if (IsObject(obj)) JsonFields.Collect(source, obj, names, slots, "The catalog response");
+    }
+
+    /// <summary>
+    /// The items of one page of a list, each given to <paramref name="read"/> in order; the next page's token (null
+    /// when none). <paramref name="names"/>: the list's member, then the token's (the catalogs name them differently).
+    /// </summary>
+    public static string? Page(ReadOnlySpan<byte> page, byte[][] names, JsonItemReader read)
+    {
+        Span<JsonSlot> f = stackalloc JsonSlot[2];
+        Fields(page, Root(page), names, f);
+        foreach (JsonSlot item in Items(page, f[0])) read(page, item);
+        return Str(page, f[1]);
     }
 
     /// <summary>The elements of the array in <paramref name="slot"/>; none when it is not an array.</summary>

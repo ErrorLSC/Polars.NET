@@ -298,7 +298,7 @@ internal sealed partial class IcebergRestClient : IDisposable
     public async ValueTask<bool> TableExistsAsync(string[] ns, string table, bool async, CancellationToken cancellationToken)
     {
         Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
-        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
+        string url = TableUrl(session, ns, table);
         return await ExistsAsync(async, cancellationToken, session, TableExistsEndpoint, LoadTableEndpoint, url, "loading tables").ConfigureAwait(false);
     }
 
@@ -313,16 +313,16 @@ internal sealed partial class IcebergRestClient : IDisposable
     public async ValueTask<IcebergRestTable> LoadTableAsync(string[] ns, string table, bool async, CancellationToken cancellationToken)
     {
         Session session = await RequireAsync(async, cancellationToken, LoadTableEndpoint, "loading tables").ConfigureAwait(false);
-        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
-        string name = $"{string.Join('.', ns)}.{table}";
+        string url = TableUrl(session, ns, table);
+        string name = TableName(ns, table);
         HttpAnswer answer;
         try
         {
             answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url, headers: VendedCredentials).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}", e);
+            throw NoTable(name, e);
         }
         using (answer)
         {
@@ -348,15 +348,15 @@ internal sealed partial class IcebergRestClient : IDisposable
             IcebergRestTable loaded = await LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
             return (loaded.Config, loaded.StorageCredentials);
         }
-        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}/credentials";
+        string url = $"{TableUrl(session, ns, table)}/credentials";
         HttpAnswer answer;
         try
         {
             answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}", e);
+            throw NoTable(TableName(ns, table), e);
         }
         using (answer)
         {
@@ -380,14 +380,14 @@ internal sealed partial class IcebergRestClient : IDisposable
     public async ValueTask DropTableAsync(string[] ns, string table, bool purge, bool async, CancellationToken cancellationToken)
     {
         Session session = await RequireAsync(async, cancellationToken, DropTableEndpoint, "dropping tables").ConfigureAwait(false);
-        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}{(purge ? "?purgeRequested=true" : "")}";
+        string url = $"{TableUrl(session, ns, table)}{(purge ? "?purgeRequested=true" : "")}";
         try
         {
             using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Delete, url, null).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}", e);
+            throw NoTable(TableName(ns, table), e);
         }
     }
 
@@ -413,9 +413,9 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/tables/rename", body.WrittenMemory).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table} (or no namespace {string.Join('.', toNamespace)}): {e.Message}", e);
+            throw new IcebergTableNotFoundException($"The catalog has no table {TableName(ns, table)} (or no namespace {string.Join('.', toNamespace)}): {e.Message}", e);
         }
 
         static void Identifier(Utf8JsonWriter w, string name, string[] levels, string table)
@@ -486,7 +486,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         });
         using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/tables", body.WrittenMemory,
             headers: VendedCredentials).ConfigureAwait(false);
-        return ReadTable(answer.Body, $"{string.Join('.', ns)}.{table}");
+        return ReadTable(answer.Body, TableName(ns, table));
     }
 
     /// <summary>
@@ -505,8 +505,8 @@ internal sealed partial class IcebergRestClient : IDisposable
     public async ValueTask<IcebergRestTable?> CommitTableAsync(string[] ns, string table, Action<Utf8JsonWriter> requirements, Action<Utf8JsonWriter> updates, bool async, CancellationToken cancellationToken)
     {
         Session session = await RequireAsync(async, cancellationToken, UpdateTableEndpoint, "committing to tables").ConfigureAwait(false);
-        string name = $"{string.Join('.', ns)}.{table}";
-        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
+        string name = TableName(ns, table);
+        string url = TableUrl(session, ns, table);
         using NativeBufferWriter body = CatalogJson.Write(w =>
         {
             w.WriteStartArray("requirements");
@@ -525,9 +525,9 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             return null;
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}", e);
+            throw NoTable(name, e);
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode is null or >= HttpStatusCode.InternalServerError)
         {
@@ -549,7 +549,6 @@ internal sealed partial class IcebergRestClient : IDisposable
 
     private static readonly FrozenDictionary<string, string> EmptyProperties = FrozenDictionary<string, string>.Empty;
 
-    private delegate void ItemReader(ReadOnlySpan<byte> source, JsonSlot item);
 
     private async ValueTask<HttpAnswer> SendAsync(bool async, CancellationToken cancellationToken, HttpMethod method, string url,
         ReadOnlyMemory<byte>? body = null, bool idempotent = false, IReadOnlyList<KeyValuePair<string, string>>? headers = null)
@@ -573,12 +572,24 @@ internal sealed partial class IcebergRestClient : IDisposable
             ? SendAsync(async, cancellationToken, method, url, body, idempotent: true, headers: [new("Idempotency-Key", Uuid7.New().ToString()), .. headers ?? []])
             : SendAsync(async, cancellationToken, method, url, body, headers: headers);
 
+    /// <summary>A table's URL in the catalog.</summary>
+    private static string TableUrl(Session session, string[] ns, string table) =>
+        $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
+
+    /// <summary>A table as messages name it: its namespace's levels and its name, dotted.</summary>
+    internal static string TableName(string[] ns, string table) => $"{string.Join('.', ns)}.{table}";
+
+    /// <summary>Whether the catalog answered 404 (not a token endpoint's refusal, which is no answer about the table).</summary>
+    private static bool NotFound(CatalogException e) => e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound;
+
+    private static IcebergTableNotFoundException NoTable(string name, CatalogException e) => new($"The catalog has no table {name}: {e.Message}", e);
+
     /// <summary>
     /// Reads every page of a list: the first asked for with an empty <c>pageToken</c>, the next ones with the
     /// <c>next-page-token</c> of the one before, each with the session's page size; <paramref name="names"/>: the
     /// list's name, then the token's.
     /// </summary>
-    private async ValueTask PagesAsync(bool async, CancellationToken cancellationToken, Session session, string url, byte[][] names, ItemReader read)
+    private async ValueTask PagesAsync(bool async, CancellationToken cancellationToken, Session session, string url, byte[][] names, JsonItemReader read)
     {
         string token = "";
         string query = $"{url}{(url.Contains('?') ? '&' : '?')}pageSize={session.PageSize}&pageToken=";
@@ -586,17 +597,9 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             string page = query + Uri.EscapeDataString(token);
             using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Get, page).ConfigureAwait(false);
-            token = ReadPage(answer.Body, names, read);
+            token = CatalogJson.Page(answer.Body, names, read) ?? "";
         }
         while (token.Length > 0);
-
-        static string ReadPage(ReadOnlySpan<byte> s, byte[][] names, ItemReader read)
-        {
-            Span<JsonSlot> f = stackalloc JsonSlot[2];
-            CatalogJson.Fields(s, CatalogJson.Root(s), names, f);
-            foreach (JsonSlot item in CatalogJson.Items(s, f[0])) read(s, item);
-            return CatalogJson.Str(s, f[1]) ?? "";
-        }
     }
 
     private async ValueTask<bool> ExistsAsync(bool async, CancellationToken cancellationToken, Session session, string headEndpoint, string getEndpoint,
@@ -609,7 +612,7 @@ internal sealed partial class IcebergRestClient : IDisposable
             using HttpAnswer answer = await SendAsync(async, cancellationToken, head ? HttpMethod.Head : HttpMethod.Get, url).ConfigureAwait(false);
             return true;
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
             return false;
         }
@@ -693,7 +696,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound && e is not CatalogAuthorizationException)
+        catch (CatalogException e) when (NotFound(e))
         {
             // An Iceberg error answer is a catalog's: with a warehouse asked for, that is what it does not know.
             throw e.Explained(_warehouse is not null && e.Said is not null
@@ -776,10 +779,16 @@ internal sealed partial class IcebergRestClient : IDisposable
         }
         Span<JsonSlot> f = stackalloc JsonSlot[1];
         CatalogJson.Fields(body, root, ErrorNames, f);
-        if (!CatalogJson.IsObject(f[0])) return null;
+        return ErrorText(body, f[0]);
+    }
+
+    /// <summary>An error model (<c>{"message", "type", "code"}</c>) as messages tell it: <c>type: message</c>, either alone; null when it tells neither (or is no object).</summary>
+    private static string? ErrorText(ReadOnlySpan<byte> s, JsonSlot error)
+    {
+        if (!CatalogJson.IsObject(error)) return null;
         Span<JsonSlot> e = stackalloc JsonSlot[ErrorModelNames.Length];
-        CatalogJson.Fields(body, f[0], ErrorModelNames, e);
-        return (CatalogJson.Str(body, e[1]), CatalogJson.Str(body, e[0])) switch
+        CatalogJson.Fields(s, error, ErrorModelNames, e);
+        return (CatalogJson.Str(s, e[1]), CatalogJson.Str(s, e[0])) switch
         {
             ({ } type, { } message) => $"{type}: {message}",
             (null, { } message) => message,

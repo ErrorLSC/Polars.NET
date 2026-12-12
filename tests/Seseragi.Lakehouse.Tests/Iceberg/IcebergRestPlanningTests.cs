@@ -223,6 +223,10 @@ public class IcebergRestPlanningTests
 
     [Theory]
     [InlineData("""{"status": "failed", "error": {"message": "no such snapshot", "type": "NotFoundException", "code": 404}}""", "NotFoundException: no such snapshot")]
+    [InlineData("""{"status": "failed", "error": {"message": "no such snapshot", "code": 404}}""", "c.t: no such snapshot.")]
+    [InlineData("""{"status": "failed", "error": {"type": "NotFoundException"}}""", "c.t: NotFoundException.")]
+    [InlineData("""{"status": "failed", "error": {}}""", "c.t: (no message).")]
+    [InlineData("""{"status": "failed"}""", "c.t: no reason given.")]
     [InlineData("""{"status": "cancelled"}""", "is cancelled")]
     public void A_plan_that_failed_or_was_cancelled_is_an_error_and_not_cancelled_again(string answer, string message)
     {

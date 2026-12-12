@@ -40,7 +40,7 @@ internal sealed partial class IcebergRestClient
         Session session = await RequireAsync(async, cancellationToken, PlanTableScanEndpoint, "scan planning (the table asks for it: scan-planning-mode=server)").ConfigureAwait(false);
         using var body = CatalogJson.Write(request);
         using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Post, $"{TableUrl(session, ns, table)}/plan", body.WrittenMemory).ConfigureAwait(false);
-        return ReadPlan(answer.Body, metadata, "completed");
+        return ReadPlan(answer.Body, metadata);
     }
 
     /// <summary>The result of an asynchronous plan.</summary>
@@ -53,7 +53,7 @@ internal sealed partial class IcebergRestClient
     {
         Session session = await RequireAsync(async, cancellationToken, FetchPlanningResultEndpoint, "the results of asynchronous scan planning").ConfigureAwait(false);
         using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Get, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}").ConfigureAwait(false);
-        return ReadPlan(answer.Body, metadata, "completed");
+        return ReadPlan(answer.Body, metadata);
     }
 
     /// <summary>The tasks of a plan task.</summary>
@@ -67,7 +67,7 @@ internal sealed partial class IcebergRestClient
         Session session = await RequireAsync(async, cancellationToken, FetchScanTasksEndpoint, "the scan tasks of a plan").ConfigureAwait(false);
         using var body = CatalogJson.Write(w => w.WriteString("plan-task", planTask));
         using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Post, $"{TableUrl(session, ns, table)}/tasks", body.WrittenMemory).ConfigureAwait(false);
-        return ReadPlan(answer.Body, metadata, "completed");
+        return ReadPlan(answer.Body, metadata);
     }
 
     /// <summary>Cancels a plan (its state released on the server); a plan the server no longer knows is no error.</summary>
@@ -84,27 +84,18 @@ internal sealed partial class IcebergRestClient
         {
             using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Delete, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}").ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (NotFound(e))
         {
         }
     }
 
-    private static string TableUrl(Session session, string[] ns, string table) =>
-        $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
-
-    private static IcebergPlanAnswer ReadPlan(ReadOnlySpan<byte> s, TableMetadata metadata, string defaultStatus)
+    private static IcebergPlanAnswer ReadPlan(ReadOnlySpan<byte> s, TableMetadata metadata)
     {
         JsonSlot root = CatalogJson.Root(s);
         Span<JsonSlot> f = stackalloc JsonSlot[PlanNames.Length];
         CatalogJson.Fields(s, root, PlanNames, f);
-        string status = CatalogJson.Str(s, f[0]) ?? defaultStatus;
-        string? error = null;
-        if (CatalogJson.IsObject(f[3]))
-        {
-            Span<JsonSlot> e = stackalloc JsonSlot[ErrorModelNames.Length];
-            CatalogJson.Fields(s, f[3], ErrorModelNames, e);
-            error = $"{CatalogJson.Str(s, e[1]) ?? "error"}: {CatalogJson.Str(s, e[0]) ?? "(no message)"}";
-        }
+        string status = CatalogJson.Str(s, f[0]) ?? "completed";
+        string? error = CatalogJson.IsObject(f[3]) ? ErrorText(s, f[3]) ?? "(no message)" : null;
         (List<ScanTask> tasks, string[] planTasks) = status == "completed" ? PlannedTasks.Read(s, root, metadata) : ([], []);
         return new IcebergPlanAnswer(status, CatalogJson.Str(s, f[1]), tasks, planTasks, StorageCredentials(s, f[2]), error);
     }
@@ -155,7 +146,7 @@ internal sealed class IcebergRestPlanner(IcebergRestClient client, string[] ns, 
                 expression(w);
             }
         }, async, cancellationToken).ConfigureAwait(false);
-        string name = $"{string.Join('.', ns)}.{table}";
+        string name = IcebergRestClient.TableName(ns, table);
         string? planId = answer.PlanId;
         bool settled = false;
         try

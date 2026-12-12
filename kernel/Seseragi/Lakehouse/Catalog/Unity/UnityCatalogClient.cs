@@ -237,21 +237,11 @@ public sealed partial class UnityCatalogClient : IDisposable
                 : $"{pathAndQuery}{(pathAndQuery.Contains('?') ? '&' : '?')}page_token={Escape(pageToken)}";
 
             using HttpAnswer answer = await SendCore(HttpMethod.Get, url, null, async, ct).ConfigureAwait(false);
-            pageToken = ReadPage(answer, names, read, result);
+            pageToken = CatalogJson.Page(answer.Body, names, (s, item) => result.Add(read(s, item)));
         }
         while (!string.IsNullOrEmpty(pageToken));
 
         return result;
-
-        // The page's items into the result; the token of the next page.
-        static string? ReadPage(HttpAnswer answer, byte[][] names, SlotReader<T> read, List<T> result)
-        {
-            ReadOnlySpan<byte> s = answer.Body;
-            Span<JsonSlot> f = stackalloc JsonSlot[2];
-            CatalogJson.Fields(s, CatalogJson.Root(s), names, f);
-            foreach (JsonSlot item in CatalogJson.Items(s, f[0])) result.Add(read(s, item));
-            return CatalogJson.Str(s, f[1]);
-        }
     }
 
     private async ValueTask<CatalogInfo> CreateCatalogCore(string catalogName, string? comment, string? storageRoot, bool async, CancellationToken ct)
