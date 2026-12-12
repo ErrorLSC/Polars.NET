@@ -159,7 +159,7 @@ public class IcebergMaintenanceTests
         using var dir = new TempDirectory("iceberg-maintenance-");
         string table = Table(dir, new() { ["gc.enabled"] = "false" });
         var e = Assert.Throws<IcebergException>(() => Iceberg.ExpireSnapshots(table, TimeSpan.Zero));
-        Assert.Contains($"Snapshots of the table at {table} are not deleted: its property gc.enabled is false", e.Message);
+        Assert.Contains($"Snapshots of the table at {table} are not deleted: its property gc.enabled is 'false', which is not true", e.Message);
         Assert.Contains("Set gc.enabled to true", e.Message);
         Assert.Throws<IcebergTableNotFoundException>(() => Iceberg.ExpireSnapshots(Path.Combine(dir.Path, "none")));
         Assert.Throws<ArgumentOutOfRangeException>(() => Iceberg.RemoveOrphanFiles(table, TimeSpan.FromHours(1)));

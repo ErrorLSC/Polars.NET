@@ -463,7 +463,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// as <see cref="IcebergMaintenance.ExpireSnapshots"/> does at a path (the commit through the catalog).
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, the commit failed, or files could not be deleted.</exception>
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, the commit failed, or files could not be deleted.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     internal async ValueTask ExpireSnapshotsAsync(string[] ns, string table, TimeSpan? olderThan, int? retainLast, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken) =>
@@ -617,7 +617,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, its files are not where its metadata says,
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, its files are not where its metadata says,
     /// the storage refused to list or delete them, or orphan files could not be deleted.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     internal ValueTask<List<string>> OrphanFilesAsync(string[] ns, string table, TimeSpan? olderThan, bool remove, CloudArgs? cloud, bool async,

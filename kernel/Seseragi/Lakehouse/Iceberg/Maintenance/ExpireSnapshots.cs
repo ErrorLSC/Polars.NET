@@ -30,7 +30,7 @@ internal sealed record ExpiredSnapshots(IReadOnlyList<long> Snapshots, IReadOnly
 /// (<c>history.expire.max-snapshot-age-ms</c>, five days; <c>history.expire.min-snapshots-to-keep</c>, one); every tag
 /// keeps its snapshot; a ref other than <c>main</c> older than its <c>max-ref-age-ms</c> (else the table's
 /// <c>history.expire.max-ref-age-ms</c>, else never) is removed; a snapshot no ref reaches stays while younger than the
-/// cutoff. Nothing to remove commits nothing. A table whose <c>gc.enabled</c> is false is refused, as Java refuses it.
+/// cutoff. Nothing to remove commits nothing. A table whose <c>gc.enabled</c> is not true is refused, as Java refuses it.
 /// </remarks>
 internal static class ExpireSnapshots
 {
@@ -108,7 +108,7 @@ internal static class ExpireSnapshots
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the expiry until its commit is sent; the files are then deleted whatever it says.</param>
     /// <returns>What was removed; nothing when nothing expired.</returns>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, the commit failed, or files of the
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, the commit failed, or files of the
     /// removed snapshots could not be deleted (the snapshots are removed: those files are orphan files now).</exception>
     public static async ValueTask<ExpiredSnapshots> RunAsync(ICommitTarget target, IFileSystem reader, Func<string, (IWritableFileSystem FileSystem, string Path)?> place,
         long nowMs, TimeSpan? olderThan, int? retainLast, bool async, CancellationToken cancellationToken)
@@ -229,13 +229,16 @@ internal static class ExpireSnapshots
             + $"of the table {table} now: check that its storage lets these files be deleted, then remove its orphan files."));
     }
 
-    /// <summary>Refuses a table whose <c>gc.enabled</c> is false, as Java's library does.</summary>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false.</exception>
+    /// <summary>
+    /// Refuses a table whose <c>gc.enabled</c> is set to anything but <c>true</c> (any case), as Java's library reads
+    /// it (<c>Boolean.parseBoolean</c>: "0", "no" or " true" disable it too).
+    /// </summary>
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true.</exception>
     internal static void RefuseWithoutGc(TableMetadata m, string table, string what)
     {
-        if (m.Properties.TryGetValue("gc.enabled", out string? gc) && gc.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"{what} the table {table} are not deleted: its property gc.enabled is false (its files may be other tables' too, "
-                                       + "and deleting them could break those). Set gc.enabled to true if no other table uses its files.");
+        if (m.Properties.TryGetValue("gc.enabled", out string? gc) && !gc.Equals("true", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"{what} the table {table} are not deleted: its property gc.enabled is '{gc}', which is not true (its files may be "
+                                       + "other tables' too, and deleting them could break those). Set gc.enabled to true if no other table uses its files.");
     }
 
     private static long? Number(TableMetadata m, string key) =>

@@ -183,8 +183,8 @@ public class IcebergMaintenanceTests
         Assert.Equal(before, State(wh.Table("t")));
 
         var refused = Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.ExpireSnapshots(wh.Table("nogc"), TimeSpan.Zero));
-        Assert.Contains("gc.enabled is false", refused.Message);
-        Assert.Contains("gc.enabled is false", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.FindOrphanFiles(wh.Table("nogc"))).Message);
+        Assert.Contains("gc.enabled is 'false'", refused.Message);
+        Assert.Contains("gc.enabled is 'false'", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.FindOrphanFiles(wh.Table("nogc"))).Message);
         Assert.Equal(2, IcebergTwins.Metadata(wh.Table("nogc")).Snapshots.Count);
         Assert.Throws<ArgumentOutOfRangeException>(() => Polars.CSharp.Iceberg.ExpireSnapshots(wh.Table("t"), retainLast: 0));
     }

@@ -802,7 +802,7 @@ Every commit adds a snapshot, and the files of old snapshots stay for time trave
 * Each tag keeps its snapshot. A branch or tag older than its `max-ref-age-ms` (else the table's `history.expire.max-ref-age-ms`) is removed; `main` never is.
 * A snapshot no branch or tag reaches (a rolled-back one, a dropped branch's) goes once it is older than `olderThan`.
 
-When nothing expires, nothing is committed. Time travel to an expired snapshot is no longer possible. A table whose `gc.enabled` is `false` is refused (its files may be other tables' too), as Spark refuses it.
+When nothing expires, nothing is committed. Time travel to an expired snapshot is no longer possible. A table whose `gc.enabled` is anything but `true` is refused (its files may be other tables' too), as Spark refuses it.
 
 `Iceberg.FindOrphanFiles` lists the files under the table's location that no metadata of the table reaches (left by failed writes or other tools), older than `olderThan`: three days unless given, 24 hours at least, since a younger file may belong to a write that is still running. `Iceberg.RemoveOrphanFiles` deletes them, as Spark's `remove_orphan_files` does. Only the table's location is searched (a `write.data.path` elsewhere may hold other tables' files), and hidden files and directories (names starting with `_` or `.`) are passed over.
 

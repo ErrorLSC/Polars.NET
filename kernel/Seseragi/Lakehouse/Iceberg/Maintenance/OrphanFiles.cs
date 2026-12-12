@@ -17,7 +17,7 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 /// tables); hidden files and directories (a name starting with <c>_</c> or <c>.</c>, but a partition directory of a
 /// partition field so named) are passed over. Locations are compared without their scheme where Java's library deems
 /// schemes equal (<c>s3</c>, <c>s3a</c>, <c>s3n</c>); a file reached under another bucket or account than the one
-/// listed, at the same path, is refused (Java's default prefix-mismatch mode). A table whose <c>gc.enabled</c> is false is refused.
+/// listed, at the same path, is refused (Java's default prefix-mismatch mode). A table whose <c>gc.enabled</c> is not true is refused.
 /// </remarks>
 internal static class OrphanFiles
 {
@@ -44,7 +44,7 @@ internal static class OrphanFiles
     /// <param name="cutoffMs">Files modified at or after it are not orphans (milliseconds since the epoch).</param>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the search.</param>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, or a file is reached under another
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, or a file is reached under another
     /// bucket or account than its location's at the same path.</exception>
     public static async ValueTask<List<string>> FindAsync(TableMetadata m, string table, string metadataFile, IWritableFileSystem listing, IFileSystem reader,
         long cutoffMs, bool async, CancellationToken cancellationToken)

@@ -110,8 +110,14 @@ public sealed class IcebergMaintenanceTests
         Assert.Contains("24 hours", Assert.Throws<ArgumentOutOfRangeException>(() => OrphanFiles.Checked(TimeSpan.FromHours(23))).Message);
         Assert.Equal(TimeSpan.FromDays(3), OrphanFiles.Checked(null));
         Assert.Equal(TimeSpan.FromHours(24), OrphanFiles.Checked(TimeSpan.FromHours(24)));
-        var noGc = Table(Line, [Branch("main", 5)], new() { ["gc.enabled"] = "FALSE" });
-        Assert.Contains("gc.enabled is false", Assert.Throws<IcebergException>(() => ExpireSnapshots.RefuseWithoutGc(noGc, "at /t", "Snapshots of")).Message);
+        // Java's Boolean.parseBoolean: only "true" in any case enables it; anything else (untrimmed) disables it.
+        foreach (string off in (string[])["FALSE", "0", "no", " true", ""])
+        {
+            var noGc = Table(Line, [Branch("main", 5)], new() { ["gc.enabled"] = off });
+            Assert.Contains($"gc.enabled is '{off}', which is not true", Assert.Throws<IcebergException>(() => ExpireSnapshots.RefuseWithoutGc(noGc, "at /t", "Snapshots of")).Message);
+        }
+        ExpireSnapshots.RefuseWithoutGc(Table(Line, [Branch("main", 5)], new() { ["gc.enabled"] = "True" }), "at /t", "Snapshots of");
+        ExpireSnapshots.RefuseWithoutGc(m, "at /t", "Snapshots of"); // not set: true
     }
 
     /// <summary>A metadata file with five snapshots (main at 5, tag t at 2, branch b at 4), its logs, statistics of 2 and 5, and members this kernel does not model.</summary>

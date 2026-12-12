@@ -458,7 +458,7 @@ public static partial class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="retainLast"/> is less than 1, or <paramref name="olderThan"/> is negative.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is false (its
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is not true (its
     /// files may be other tables' too), the commit failed, or files of the expired snapshots could not be deleted (the
     /// snapshots are expired; those files are orphan files then).</exception>
     /// <example>
@@ -499,7 +499,7 @@ public static partial class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is false, or a
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is not true, or a
     /// file its metadata reaches lies in another bucket or account at the same path.</exception>
     public static List<string> FindOrphanFiles(string location, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(OrphanFilesCore(location, olderThan, remove: false, cloudOptions, async: false, default));
@@ -523,7 +523,7 @@ public static partial class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is false, a
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is not true, a
     /// file its metadata reaches lies in another bucket or account at the same path, or orphan files could not be deleted.</exception>
     public static void RemoveOrphanFiles(string location, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(OrphanFilesCore(location, olderThan, remove: true, cloudOptions, async: false, default));

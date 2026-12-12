@@ -32,7 +32,7 @@ internal static class IcebergMaintenance
     /// <param name="retainLast">The fewest snapshots each branch keeps; null for the table's (one by default).</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, the commit failed, or files of the expired
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, the commit failed, or files of the expired
     /// snapshots could not be deleted.</exception>
     public static void ExpireSnapshots(string location, TimeSpan? olderThan, int? retainLast, CloudArgs? cloud) =>
         DualMode.Sync(ExpireSnapshotsAsync(location, olderThan, retainLast, cloud, async: false, default));
@@ -65,7 +65,7 @@ internal static class IcebergMaintenance
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, or its files are not where its metadata says.</exception>
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, or its files are not where its metadata says.</exception>
     public static List<string> FindOrphanFiles(string location, TimeSpan? olderThan, CloudArgs? cloud) =>
         DualMode.Sync(FindOrphanFilesAsync(location, olderThan, cloud, async: false, default));
 
@@ -77,7 +77,7 @@ internal static class IcebergMaintenance
 
     /// <summary>Removes the orphan files of the table at a path (those <see cref="FindOrphanFiles"/> finds).</summary>
     /// <inheritdoc cref="FindOrphanFiles(string, TimeSpan?, CloudArgs?)"/>
-    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, its files are not where its metadata
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is not true, its files are not where its metadata
     /// says, or orphan files could not be deleted.</exception>
     public static void RemoveOrphanFiles(string location, TimeSpan? olderThan, CloudArgs? cloud) =>
         DualMode.Sync(RemoveOrphanFilesAsync(location, olderThan, cloud, async: false, default));
