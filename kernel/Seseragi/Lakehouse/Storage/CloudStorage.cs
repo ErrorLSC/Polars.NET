@@ -28,14 +28,37 @@ public static class CloudStorage
         string url, IReadOnlyDictionary<string, string> options, RetrySettings? retry, out string? reason,
         RenewableCredentials? renewable = null)
     {
-        RetrySettings settings = retry ?? RetrySettings.Default;
-        (CloudFileSystem? fileSystem, reason) = DualMode.Sync(TryOpenAsync(url, options, settings, ProcessEnvironment(), AwsFile("config"),
-            (bucket, http, async, ct) => BucketRegions.FindAsync(bucket, settings, http, async, ct), AwsFile("credentials"), renewable,
-            async: false, default));
+        (CloudFileSystem? fileSystem, reason) = DualMode.Sync(TryOpenAsync(url, options, retry, renewable, async: false, default));
         return fileSystem;
     }
 
-    /// <summary><see cref="TryOpenAsync"/> on the calling thread.</summary>
+    /// <summary>
+    /// <see cref="TryOpen(string, IReadOnlyDictionary{string, string}, RetrySettings?, out string?, RenewableCredentials?)"/>
+    /// in either mode: a bucket's region, when it must be looked up (S3, nothing naming it or an endpoint), is asked for
+    /// asynchronously or (false) on the calling thread, also for the other buckets the file system reads a file of.
+    /// </summary>
+    internal static ValueTask<(CloudFileSystem? FileSystem, string? Reason)> TryOpenAsync(
+        string url, IReadOnlyDictionary<string, string> options, RetrySettings? retry, RenewableCredentials? renewable, bool async,
+        CancellationToken cancellationToken)
+    {
+        RetrySettings settings = retry ?? RetrySettings.Default;
+        if (DefaultsForTests.Value is { } test)
+            return TryOpenAsync(url, options, settings, test.Environment, null, test.RegionLookup, null, renewable, async, cancellationToken);
+        return TryOpenAsync(url, options, settings, ProcessEnvironment(), AwsFile("config"),
+            (bucket, http, a, ct) => BucketRegions.FindAsync(bucket, settings, http, a, ct), AwsFile("credentials"), renewable, async, cancellationToken);
+    }
+
+    /// <summary>What an open takes from the process (its environment, no AWS files) and the region lookup, for tests.</summary>
+    internal sealed record TestDefaults(IReadOnlyDictionary<string, string> Environment, S3Settings.RegionLookup RegionLookup);
+
+    /// <summary>
+    /// Tests only: the environment and region lookup used in place of the process's (and of <see cref="BucketRegions"/>)
+    /// on the flow of execution that sets them, to see the mode a lookup is asked in without a network or the machine's
+    /// AWS settings.
+    /// </summary>
+    internal static readonly AsyncLocal<TestDefaults?> DefaultsForTests = new();
+
+    /// <summary>The full <c>TryOpenAsync</c> (environment, files and region lookup given) on the calling thread.</summary>
     internal static CloudFileSystem? TryOpen(
         string url, IReadOnlyDictionary<string, string> options, RetrySettings retry,
         IReadOnlyDictionary<string, string> environment, string? awsConfigFile, out string? reason,

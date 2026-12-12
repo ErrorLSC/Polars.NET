@@ -6,10 +6,20 @@ namespace Kaminari.Seseragi.Files.IO;
 /// first comes; the stores are kept until this one is disposed. A dataset whose files lie in several buckets reads them
 /// through one (its files keep their order); paths are URLs, as the stores it routes to spell them.
 /// </summary>
-/// <param name="open">Makes the store of a bucket (given as <c>scheme://authority</c>) and what to dispose with it.</param>
-public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDisposable? Owner)> open) : IWritableFileStore, IDisposable
+/// <param name="open">
+/// Makes the store of a bucket (given as <c>scheme://authority</c>) and what to dispose with it, asynchronously or
+/// (false) on the calling thread: asynchronously for the store's calls (all asynchronous), but <see cref="OpenWrite"/>.
+/// </param>
+public sealed class RoutingFileStore(Func<string, bool, CancellationToken, ValueTask<(IWritableFileStore Store, IDisposable? Owner)>> open)
+    : IWritableFileStore, IDisposable
 {
     private readonly OpenedOnce<(IWritableFileStore Store, IDisposable? Owner)> _stores = new(open, static made => made.Owner?.Dispose());
+
+    /// <param name="open">Makes the store of a bucket (given as <c>scheme://authority</c>) on the calling thread, and what to dispose with it.</param>
+    public RoutingFileStore(Func<string, (IWritableFileStore Store, IDisposable? Owner)> open)
+        : this((bucket, _, _) => ValueTask.FromResult(open(bucket)))
+    {
+    }
 
     /// <summary>The scheme and authority of a URL (<c>s3://bucket</c> of <c>s3://bucket/dir/x.parquet</c>).</summary>
     /// <exception cref="ArgumentException">The path is not a URL.</exception>
@@ -21,30 +31,42 @@ public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDi
         return url.Path.IsEmpty ? path : url.Root.ToString();
     }
 
-    /// <summary>The store of <paramref name="path"/>'s bucket, made when first asked for.</summary>
+    /// <summary>The store of <paramref name="path"/>'s bucket, made (on the calling thread) when first asked for.</summary>
     private IWritableFileStore StoreOf(string path) => _stores.Get(BucketOf(path)).Store;
+
+    /// <summary>The store of <paramref name="path"/>'s bucket, made (asynchronously) when first asked for.</summary>
+    private async ValueTask<IWritableFileStore> StoreOfAsync(string path, CancellationToken cancellationToken) =>
+        (await _stores.GetAsync(BucketOf(path), async: true, cancellationToken).ConfigureAwait(false)).Store;
 
     /// <inheritdoc/>
     public bool CanList => true;
 
     /// <inheritdoc/>
-    public IAsyncEnumerable<StoredFile> ListAsync(string prefix, bool recursive, CancellationToken cancellationToken = default) =>
-        StoreOf(prefix).ListAsync(prefix, recursive, cancellationToken);
+    public async IAsyncEnumerable<StoredFile> ListAsync(string prefix, bool recursive,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        IWritableFileStore store = await StoreOfAsync(prefix, cancellationToken).ConfigureAwait(false);
+        await foreach (StoredFile file in store.ListAsync(prefix, recursive, cancellationToken).ConfigureAwait(false)) yield return file;
+    }
 
     /// <inheritdoc/>
-    public ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) => StoreOf(path).StatAsync(path, cancellationToken);
+    public async ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) =>
+        await (await StoreOfAsync(path, cancellationToken).ConfigureAwait(false)).StatAsync(path, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc/>
-    public ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default) => StoreOf(file.Path).OpenAsync(file, cancellationToken);
+    public async ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default) =>
+        await (await StoreOfAsync(file.Path, cancellationToken).ConfigureAwait(false)).OpenAsync(file, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc/>
-    public ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default) => StoreOf(path).OpenAsync(path, cancellationToken);
+    public async ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default) =>
+        await (await StoreOfAsync(path, cancellationToken).ConfigureAwait(false)).OpenAsync(path, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc/>
     public FileWriteStream OpenWrite(string path, bool createOnly) => StoreOf(path).OpenWrite(path, createOnly);
 
     /// <inheritdoc/>
-    public ValueTask<bool> DeleteAsync(string path, CancellationToken cancellationToken = default) => StoreOf(path).DeleteAsync(path, cancellationToken);
+    public async ValueTask<bool> DeleteAsync(string path, CancellationToken cancellationToken = default) =>
+        await (await StoreOfAsync(path, cancellationToken).ConfigureAwait(false)).DeleteAsync(path, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Disposes what the stores opened came with.</summary>
     public void Dispose() => _stores.Dispose();
