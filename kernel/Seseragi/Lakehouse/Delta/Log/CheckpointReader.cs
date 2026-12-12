@@ -200,17 +200,17 @@ internal static class CheckpointReader
 
     private static async ValueTask<ParquetFile> OpenAsync(IFileSystem fileSystem, string path, long size, bool async, CancellationToken cancellationToken)
     {
+        FileSystemRandomAccess? source = null;
         if (size <= 0 && fileSystem is ITailReadable { CanReadTails: true } tails)
         {
-            using FileTail end = await tails.ReadTailAsync(path, 8, async, cancellationToken).ConfigureAwait(false)
-                                 ?? throw new FileNotFoundException($"{path} does not exist.", path);
-            size = end.Size; // the size only
+            // The end read once: the size, and the footer the file opens with (served from the tail it holds).
+            FileTail end = await tails.ReadTailAsync(path, ParquetMetadata.TailGuess, async, cancellationToken).ConfigureAwait(false)
+                           ?? throw new FileNotFoundException($"{path} does not exist.", path);
+            source = new FileSystemRandomAccess(fileSystem, path, end.Size, end.Version, end);
         }
-        if (size > 0)
-        {
-            var source = new FileSystemRandomAccess(fileSystem, path, size);
-            return async ? await ParquetFile.OpenAsync(source, cancellationToken: cancellationToken).ConfigureAwait(false) : ParquetFile.Open(source);
-        }
+        else if (size > 0) source = new FileSystemRandomAccess(fileSystem, path, size);
+        // The file owns the source (and the tail it holds): disposed with it, or when opening fails.
+        if (source is not null) return await ParquetFile.OpenOwnedAsync(source, null, null, async, cancellationToken).ConfigureAwait(false);
 
         // No size to go by (a sidecar the log gives none for, on a store that cannot read tails): the whole file.
         FileBytes bytes = await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false)

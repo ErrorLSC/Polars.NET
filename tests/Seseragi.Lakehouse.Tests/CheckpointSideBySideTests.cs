@@ -97,8 +97,13 @@ public class CheckpointSideBySideTests
         {
             var local = new LocalFileSystem(dir);
             local.Overwrite(Checkpoint, file);
-            Assert.Equal(5, Adds(local, file.Length));
-            Assert.Equal(5, Adds(local, 0)); // the size from a read of its end
+            // A small checkpoint is read once either way: a range of known size, or its end (the size and the footer).
+            var known = new CountingReads(local);
+            Assert.Equal(5, Adds(known, file.Length));
+            Assert.Equal((0, 1), (known.Tails, known.Ranges));
+            var unknown = new CountingReads(local);
+            Assert.Equal(5, Adds(unknown, 0));
+            Assert.Equal((1, 0), (unknown.Tails, unknown.Ranges));
             Assert.Equal(5, Adds(new MemoryFileSystem().PutBytes(Checkpoint, file), 0)); // no tail reads: the whole file
         }
         finally
@@ -108,6 +113,25 @@ public class CheckpointSideBySideTests
 
         static int Adds(IFileSystem fs, long size) =>
             CheckpointReader.Read(fs, Checkpoint, size, CheckpointContent.All).OfType<AddAction>().Count();
+    }
+
+    /// <summary>Counts the tail and ranged reads made through it.</summary>
+    private sealed class CountingReads(IWritableFileSystem inner) : ForwardingFileSystem(inner)
+    {
+        public int Tails, Ranges;
+
+        public override ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Tails);
+            return base.ReadTailAsync(path, length, async, cancellationToken);
+        }
+
+        public override ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Ranges);
+            return base.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
+        }
     }
 
     // The checkpoint's batches read in order on this thread, with one set of shared values.
