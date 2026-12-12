@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -153,10 +154,11 @@ internal static class IcebergWriteColumns
                                                + $"values; the table's column is {t}: give its CRS and edges (geoarrow.wkb metadata), or the well-known binaries alone.");
                 return;
             case (IcebergPrimitive d, IcebergPrimitive t):
-                // Microseconds go into a nanosecond column (a value out of its range, before 1677 or after 2262, fails as cast).
-                bool fits = d.Kind == t.Kind && (d.Kind != PrimitiveKind.Decimal || (d.Scale == t.Scale && d.Precision <= t.Precision))
-                            || (d.Kind, t.Kind) is (PrimitiveKind.Int, PrimitiveKind.Long) or (PrimitiveKind.Float, PrimitiveKind.Double)
-                                or (PrimitiveKind.Timestamp, PrimitiveKind.TimestampNs) or (PrimitiveKind.TimestampTz, PrimitiveKind.TimestampTzNs);
+                // The type itself, a widening Iceberg allows (as a column's type is widened), or microseconds into a nanosecond
+                // column (a value out of its range, before 1677 or after 2262, fails as cast).
+                bool fits = d.Kind == t.Kind && (d.Kind != PrimitiveKind.Decimal || (d.Scale == t.Scale && d.Precision == t.Precision))
+                            || WriteEvolution.Widens(d, t)
+                            || (d.Kind, t.Kind) is (PrimitiveKind.Timestamp, PrimitiveKind.TimestampNs) or (PrimitiveKind.TimestampTz, PrimitiveKind.TimestampTzNs);
                 if (!fits)
                     throw new IcebergException(t.Kind is PrimitiveKind.Fixed or PrimitiveKind.Uuid
                         ? $"The column '{column}' holds {d} values; the table's column is {t}, which takes {(t.Kind == PrimitiveKind.Uuid ? "binaries of 16 bytes or text (8-4-4-4-12 hexadecimal digits)" : $"binaries of {t.Length} bytes")}."
