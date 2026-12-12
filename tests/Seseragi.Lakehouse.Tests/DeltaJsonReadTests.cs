@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -238,6 +239,45 @@ public class DeltaJsonReadTests
             RowTracking.HighWaterMark(new DomainMetadataAction { Domain = RowTracking.Domain, Configuration = configuration, Removed = false }));
 
     // ------------------------------------------------------------------
+    // Checkpoint typed statistics
+    // ------------------------------------------------------------------
+
+    // A checkpoint's stats_parsed of one file of a table, as CheckpointRead shows it.
+    private static string? TypedStatistics(string schema, string stats)
+    {
+        var metadata = new MetadataAction { Id = "t", SchemaString = schema };
+        List<DeltaAction> actions = [new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, metadata, new AddAction { Path = "f.parquet", Size = 1, Stats = stats }];
+        var fs = new MemoryFileSystem();
+        Assert.True(fs.TryCreate("_delta_log/00000000000000000000.json", ActionWriter.WriteCommit(actions)));
+        var written = new MemoryFileSystem();
+        string path = Checkpoints.Write(written, Kaminari.Seseragi.Lakehouse.Delta.Snapshot.Load(fs), DateTimeOffset.UnixEpoch);
+        return CheckpointRead.Column(written.ReadAll(path)!, "add", "stats_parsed").Skip(2).Single();
+    }
+
+    [Fact]
+    public void A_float_statistic_is_read_from_its_text_not_through_a_double()
+    {
+        // Just above the halfway point between 1 and the next float: the float above (through a double: the halfway point, then 1).
+        string? stats = TypedStatistics("""{"type":"struct","fields":[{"name":"f","type":"float","nullable":true,"metadata":{}}]}""",
+            """{"numRecords":1,"minValues":{"f":1.0000000596046447753906251},"maxValues":{"f":1.0000000596046447753906251}}""");
+        Assert.Contains("minValues:{f:1.0000001192092896}", stats); // the float 1 + 2^-23 (printed as a double)
+    }
+
+    [Theory]
+    [InlineData(62, true)]  // the statistics nest 64 levels: read
+    [InlineData(63, false)] // 65: no statistics, as a JSON document reader refuses them
+    public void Statistics_of_structs_nested_deeper_than_a_JSON_document_reader_reads_are_none(int structs, bool read)
+    {
+        string type = """ "long" """;
+        for (int i = 0; i < structs; i++) type = $$$"""{"type":"struct","fields":[{"name":"s","type":{{{type}}},"nullable":true,"metadata":{}}]}""";
+        string schema = $$$"""{"type":"struct","fields":[{"name":"s","type":{{{type}}},"nullable":true,"metadata":{}}]}""";
+        string value = "1";
+        for (int i = 0; i < structs; i++) value = $$"""{"s":{{value}}}""";
+        string? stats = TypedStatistics(schema, $$$"""{"numRecords":1,"minValues":{"s":{{{value}}}}}""");
+        Assert.Equal(read, stats is not null);
+    }
+
+    // ------------------------------------------------------------------
     // UniForm metrics: against the JSON document reading they had before
     // ------------------------------------------------------------------
 
@@ -263,6 +303,7 @@ public class DeltaJsonReadTests
          "nullCount":{"col-1":0,"col-2":1,"col-3":0,"col-4":0,"col-5":0,"col-6":2,"col-7":0,"col-8":0,"col-9":1,"col-99":4}}
         """)]
     [InlineData("""{"nullCount":{"col-1":1,"col-1":"x","col-2":2},"minValues":{"col-1":1},"minValues":{"col-2":5}}""")] // names given twice: the last
+    [InlineData("""{"nullCount":{"col-1":1,"col-3":4},"nullCount":{"col-2":2},"maxValues":{"col-1":1},"maxValues":{"col-2":5}}""")] // a section given twice: the last only
     [InlineData("""{"nullCount":{"col-11":{"col-12":1,"col-14":{"col-15":2}},"col-11":{"col-13":3}},"maxValues":{"col-11":{"col-12":9,"col-13":"z"},"col-11":{"col-12":8}}}""")]
     [InlineData("""{"nullCount":{"col-11":5,"col-14":1},"minValues":{"col-11":5,"col-12":1},"maxValues":{"col-11":null}}""")] // a struct's own count; nested names at the top
     [InlineData("""{"nullCount":{"col-1":null,"col-2":1.5,"col-3":9223372036854775808,"col-4":-1},"minValues":[1],"maxValues":"x"}""")]

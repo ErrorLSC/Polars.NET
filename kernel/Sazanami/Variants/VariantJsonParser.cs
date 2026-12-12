@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Sazanami.Variants;
 
@@ -23,8 +24,6 @@ public sealed class VariantJsonParser : IDisposable
 {
     /// <summary>The deepest nesting of arrays and objects taken.</summary>
     public const int MaxDepth = 500;
-
-    private static readonly JsonReaderOptions Options = new() { MaxDepth = MaxDepth, CommentHandling = JsonCommentHandling.Disallow, AllowTrailingCommas = false };
 
     private readonly VariantBuilder _value = new();
     private readonly NativeBufferWriter _metadata = new(64);
@@ -56,32 +55,39 @@ public sealed class VariantJsonParser : IDisposable
         _value.Clear();
         try
         {
-            // The keys first (the metadata the objects are closed against), then the value.
-            var keys = new Utf8JsonReader(json, Options);
-            while (keys.Read())
+            // The keys first (the metadata the objects are closed against), the whole text checked; then the value.
+            var keys = JsonTokenReader.Value(json);
+            if (!keys.Read()) throw new JsonSyntaxException("The text holds no JSON value.", 0);
+            do
             {
-                if (keys.TokenType != JsonTokenType.PropertyName) continue;
-                string name = keys.GetString()!;
-                if (_ids.TryAdd(name, _names.Count)) _names.Add(name);
-            }
+                switch (keys.TokenType)
+                {
+                    case JsonTokenType.PropertyName:
+                        string name = keys.GetString()!;
+                        if (_ids.TryAdd(name, _names.Count)) _names.Add(name);
+                        break;
+                    case JsonTokenType.StartObject or JsonTokenType.StartArray when keys.CurrentDepth >= MaxDepth:
+                        throw new JsonSyntaxException($"Nesting deeper than {MaxDepth} levels.", keys.TokenStartIndex);
+                }
+            } while (keys.Read());
+            if (json[keys.BytesConsumed..].IndexOfAnyExcept(" \t\r\n"u8) is >= 0 and int extra)
+                throw new JsonSyntaxException("Only whitespace may follow the JSON value.", keys.BytesConsumed + extra);
             VariantMetadataWriter.Write(_names, _metadata, declareSorted: false);
-            var reader = new Utf8JsonReader(json, Options);
-            if (!reader.Read()) throw new FormatException("The text holds no JSON value.");
+            var reader = JsonTokenReader.Value(json);
+            reader.Read();
             Write(ref reader, new VariantMetadata(_metadata.WrittenSpan));
         }
-        catch (JsonException e)
+        catch (JsonSyntaxException e)
         {
-            throw new FormatException(e.LineNumber is 0 && e.BytePositionInLine is long at
-                ? $"The text is not JSON (at byte {at.ToString(CultureInfo.InvariantCulture)}): {Reason(e.Message)}"
-                : $"The text is not JSON: {Reason(e.Message)}", e);
+            throw new FormatException($"The text is not JSON (at byte {e.Position.ToString(CultureInfo.InvariantCulture)}): {Reason(e.Message)}", e);
         }
         catch (InvalidOperationException e) when (e.Message.Contains("twice", StringComparison.Ordinal))
         {
             throw new FormatException($"The text is not a variant: {e.Message} (Spark's parse_json refuses a key twice).", e);
         }
 
-        // The reader's message without its position suffix (given above).
-        static string Reason(string message) => message.Split(" LineNumber:", 2)[0].TrimEnd('.', ' ') + ".";
+        // The reader's message, ending in one full stop.
+        static string Reason(string message) => message.TrimEnd('.', ' ') + ".";
     }
 
     /// <summary>
@@ -129,7 +135,7 @@ public sealed class VariantJsonParser : IDisposable
     }
 
     /// <summary>The value at the reader (on its first token), and all inside it.</summary>
-    private void Write(ref Utf8JsonReader reader, in VariantMetadata metadata)
+    private void Write(ref JsonTokenReader reader, in VariantMetadata metadata)
     {
         switch (reader.TokenType)
         {
@@ -170,7 +176,7 @@ public sealed class VariantJsonParser : IDisposable
     }
 
     /// <summary>A string's bytes with its escapes undone (in native scratch memory when it has escapes).</summary>
-    private ReadOnlySpan<byte> Unescaped(ref Utf8JsonReader reader)
+    private ReadOnlySpan<byte> Unescaped(ref JsonTokenReader reader)
     {
         if (!reader.ValueIsEscaped) return reader.ValueSpan;
         _scratch.EnsureCapacity(reader.ValueSpan.Length); // unescaped text is never longer

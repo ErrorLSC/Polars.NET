@@ -1,3 +1,4 @@
+using System.Buffers.Text;
 using System.Runtime.CompilerServices;
 using System.Globalization;
 using System.Text;
@@ -20,7 +21,7 @@ internal sealed partial class CheckpointStatistics
     /// Appends the typed columns of add actions straight into native Arrow builders (the <c>partitionValues_parsed</c>
     /// and <c>stats_parsed</c> builders of a checkpoint batch): partition values typed, and each file's JSON statistics
     /// read into the struct as Spark's <c>from_json</c> reads them (a value missing, or not readable as the column's
-    /// type, is null; a struct the JSON lacks is null as a whole). The statistics are read with a <see cref="Utf8JsonReader"/>, text is parsed as
+    /// type, is null; a struct the JSON lacks is null as a whole). The statistics are read with a <see cref="JsonTokenReader"/>, text is parsed as
     /// spans, nothing is boxed.
     /// </summary>
     /// <param name="statistics">The table's typed columns.</param>
@@ -37,14 +38,15 @@ internal sealed partial class CheckpointStatistics
             public bool NullCount { get; } = nullCount;
             public DecimalType? Decimal { get; } = decimalType;
             public bool[] Seen { get; } = new bool[children.Length]; // per struct, reused row after row
+            public byte[][] Names { get; } = [.. children.Select(static c => c.Name)];
             public bool IsLeaf => Children.Length == 0;
         }
 
-        private static ReadOnlySpan<byte> NumRecords => "numRecords"u8;
-        private static ReadOnlySpan<byte> MinValues => "minValues"u8;
-        private static ReadOnlySpan<byte> MaxValues => "maxValues"u8;
-        private static ReadOnlySpan<byte> NullCountName => "nullCount"u8;
-        private static ReadOnlySpan<byte> TightBounds => "tightBounds"u8;
+        // The root's members read, at these indices.
+        private static readonly byte[][] RootNames = JsonFields.Names("numRecords", "minValues", "maxValues", "nullCount", "tightBounds");
+
+        /// <summary>The deepest nesting of statistics text read (a JSON document reader's, as every reader of statistics takes it).</summary>
+        private const int MaxDepth = FileStats.MaxDepth;
 
         // The positions of the sections among stats_parsed's children (-1: absent), as StatsNode orders them.
         private readonly int _min = statistics._bounds.Length > 0 ? 1 : -1;
@@ -240,30 +242,27 @@ internal sealed partial class CheckpointStatistics
         {
             try
             {
-                var reader = new Utf8JsonReader(json);
+                var reader = JsonTokenReader.Value(json);
                 if (!reader.Read()) return Shape.Invalid;
                 bool isObject = reader.TokenType == JsonTokenType.StartObject;
                 bool repeats = isObject ? RootRepeats(ref reader) : SkipAll(ref reader);
-                while (reader.Read())
-                {
-                    // Anything after the root makes the reader throw.
-                }
+                if (json[reader.BytesConsumed..].IndexOfAnyExcept(" \t\r\n"u8) >= 0) return Shape.Invalid; // text after the root
                 return !isObject ? Shape.Invalid : repeats ? Shape.Repeats : Shape.Clean;
             }
-            catch (JsonException)
+            catch (JsonSyntaxException)
             {
                 return Shape.Invalid;
             }
 
-            static bool SkipAll(ref Utf8JsonReader reader)
+            static bool SkipAll(ref JsonTokenReader reader)
             {
-                reader.Skip();
+                JsonFields.Skip(ref reader, MaxDepth);
                 return false;
             }
         }
 
         /// <summary>The root's properties: whether a column read is named twice, at any depth (every value read through).</summary>
-        private bool RootRepeats(ref Utf8JsonReader reader)
+        private bool RootRepeats(ref JsonTokenReader reader)
         {
             bool repeats = false;
             Array.Clear(_rootSeen);
@@ -275,13 +274,14 @@ internal sealed partial class CheckpointStatistics
                 if (child >= 0) _rootSeen[child] = true;
                 if (child >= 0 && child != 0 && child != _tight && reader.TokenType == JsonTokenType.StartObject)
                     repeats |= SectionRepeats(ref reader, child == _nullCount ? _nullCounts! : _bounds!);
-                else reader.Skip();
+                else JsonFields.Skip(ref reader, MaxDepth);
             }
             return repeats;
         }
 
-        private bool SectionRepeats(ref Utf8JsonReader reader, Node node)
+        private bool SectionRepeats(ref JsonTokenReader reader, Node node)
         {
+            if (reader.CurrentDepth >= MaxDepth) throw new JsonSyntaxException($"Nesting deeper than {MaxDepth} levels.", reader.TokenStartIndex);
             bool repeats = false;
             bool[] seen = node.Seen;
             Array.Clear(seen);
@@ -293,34 +293,29 @@ internal sealed partial class CheckpointStatistics
                 if (child >= 0) seen[child] = true;
                 if (child >= 0 && !node.Children[child].IsLeaf && reader.TokenType == JsonTokenType.StartObject)
                     repeats |= SectionRepeats(ref reader, node.Children[child]);
-                else reader.Skip();
+                else JsonFields.Skip(ref reader, MaxDepth);
             }
             return repeats;
         }
 
         /// <summary>The stats_parsed child a root property names (-1: none read).</summary>
-        private int RootChild(ref Utf8JsonReader reader) =>
-            reader.ValueTextEquals(NumRecords) ? 0
-            : _min >= 0 && reader.ValueTextEquals(MinValues) ? _min
-            : _max >= 0 && reader.ValueTextEquals(MaxValues) ? _max
-            : _nullCount >= 0 && reader.ValueTextEquals(NullCountName) ? _nullCount
-            : _tight >= 0 && reader.ValueTextEquals(TightBounds) ? _tight
-            : -1;
+        private int RootChild(ref JsonTokenReader reader) => JsonFields.IndexOfName(in reader, RootNames) switch
+        {
+            0 => 0,
+            1 => _min,
+            2 => _max,
+            3 => _nullCount,
+            4 => _tight,
+            _ => -1,
+        };
 
         /// <summary>The child of a struct node a property names (-1: none read).</summary>
-        private static int ChildOf(ref Utf8JsonReader reader, Node node)
-        {
-            for (int i = 0; i < node.Children.Length; i++)
-            {
-                if (reader.ValueTextEquals(node.Children[i].Name)) return i;
-            }
-            return -1;
-        }
+        private static int ChildOf(ref JsonTokenReader reader, Node node) => JsonFields.IndexOfName(in reader, node.Names);
 
         /// <summary>Appends checked statistics text (an object, each column read named once at most).</summary>
         private void AppendParsed(ReadOnlySpan<byte> json)
         {
-            var reader = new Utf8JsonReader(json);
+            var reader = JsonTokenReader.Value(json);
             reader.Read(); // {
             Array.Clear(_rootSeen);
             while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
@@ -345,7 +340,7 @@ internal sealed partial class CheckpointStatistics
                 }
                 else if (child == _tight)
                 {
-                    if (reader.TokenType is JsonTokenType.True or JsonTokenType.False) ((NativeBooleanBuilder)builder).Append(reader.GetBoolean());
+                    if (reader.TokenType is JsonTokenType.True or JsonTokenType.False) ((NativeBooleanBuilder)builder).Append(reader.TokenType == JsonTokenType.True);
                     else
                     {
                         builder.AppendNull();
@@ -403,7 +398,7 @@ internal sealed partial class CheckpointStatistics
         }
 
         /// <summary>A section (or nested struct) of the statistics: the struct slot when the JSON holds an object, else null.</summary>
-        private void AppendSection(ref Utf8JsonReader reader, NativeStructBuilder builder, Node node)
+        private void AppendSection(ref JsonTokenReader reader, NativeStructBuilder builder, Node node)
         {
             if (reader.TokenType != JsonTokenType.StartObject)
             {
@@ -449,7 +444,7 @@ internal sealed partial class CheckpointStatistics
 
         /// <summary>A statistic as the column's value (a number, or text for decimals, dates, timestamps, strings); false (nothing appended) when it is not one.</summary>
         [SkipLocalsInit] // the text's characters are written before they are read
-        private bool AppendStat(ref Utf8JsonReader reader, NativeColumnBuilder builder, Node leaf)
+        private bool AppendStat(ref JsonTokenReader reader, NativeColumnBuilder builder, Node leaf)
         {
             if (leaf.NullCount)
             {
@@ -466,14 +461,14 @@ internal sealed partial class CheckpointStatistics
                         ((NativeFixedWidthBuilder<Int128>)builder).Append(unscaled);
                         return true;
                     case ValueKind.Int8 or ValueKind.Int16 or ValueKind.Int32:
-                        return reader.TryGetInt32(out int i32) && AppendInt(builder, leaf.Kind, i32);
+                        return reader.TryGetInt64(out long i32) && i32 is >= int.MinValue and <= int.MaxValue && AppendInt(builder, leaf.Kind, (int)i32);
                     case ValueKind.Int64:
                         if (!reader.TryGetInt64(out long i64)) return false;
                         ((NativeFixedWidthBuilder<long>)builder).Append(i64);
                         return true;
                     // Negative zero becomes zero, as Spark's typed statistics hold it (the two compare equal).
                     case ValueKind.Float:
-                        if (!reader.TryGetSingle(out float f)) return false;
+                        if (!Utf8Parser.TryParse(reader.ValueSpan, out float f, out int used) || used != reader.ValueSpan.Length) return false; // as Utf8JsonReader reads a float
                         ((NativeFixedWidthBuilder<float>)builder).Append(f + 0f);
                         return true;
                     case ValueKind.Double:
@@ -497,7 +492,7 @@ internal sealed partial class CheckpointStatistics
                 {
                     written = reader.CopyString(_unescaped.Span);
                 }
-                catch (InvalidOperationException)
+                catch (JsonSyntaxException)
                 {
                     return false; // an escaped lone surrogate: not text
                 }

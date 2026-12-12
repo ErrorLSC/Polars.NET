@@ -182,7 +182,8 @@ public class JsonFieldsTests
     [InlineData("0.1")]
     [InlineData("-0")]
     [InlineData("16777217")]
-    [InlineData("1.00000005960464477539")]  // a halfway case: through a double first it rounds the other way
+    [InlineData("1.00000005960464477539")]
+    [InlineData("1.0000000596046447753906251")] // just above a halfway point of floats: through a double it is the halfway point, and rounds down
     [InlineData("3.4028235e38")]
     [InlineData("3.5e38")]                  // beyond the floats: an infinity
     [InlineData("1e-46")]
