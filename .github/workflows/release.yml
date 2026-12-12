@@ -26,6 +26,9 @@ env:
 jobs:
   # ===================================================
   # The Matrix Build
+  # Every target links with fat LTO (Cargo's release profile). Measured 2026-12-13 (local x86-64 build): the LTO rustc
+  # peaks at 8.3 GB, under the 16 GB of the Linux and Windows runners; the macOS arm64 runner has 7 GB and pages.
+  # lto_type stays a matrix field to drop one target to "thin" should a runner run out of memory or time.
   # ===================================================
   build-rust:
     name: Build Rust (${{ matrix.os }})
@@ -63,7 +66,7 @@ jobs:
             artifact_name: libnative_shim.so
             use_cross: false
             container: quay.io/pypa/manylinux_2_28_aarch64
-            lto_type: "thin"
+            lto_type: "fat"
             
           # --- Linux ARM64 Musl ---
           - os: ubuntu-24.04-arm             
@@ -73,7 +76,7 @@ jobs:
             use_cross: false                  
             rustflags: "-C target-feature=-crt-static"
             container: null
-            lto_type: "thin"
+            lto_type: "fat"
           
           # Windows x64
           - os: windows-latest
@@ -94,12 +97,12 @@ jobs:
             artifact_name: libnative_shim.dylib
             use_cross: false
             container: null
-            lto_type: "thin"
+            lto_type: "fat"
 
     container: ${{ matrix.container }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # Windows: build on a ReFS Dev Drive for faster small-file IO
       - name: Setup Dev Drive (Windows)
@@ -124,7 +127,7 @@ jobs:
       # rust-cache only covers dependencies, so LTO would otherwise rerun on every attempt.
       - name: Restore Native Binary Cache
         id: native-bin
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.NATIVE_DIR }}/target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
           # Keyed by what the binary is built from (sources, toolchain, target, flags, LTO), not by this whole file:
@@ -233,7 +236,7 @@ jobs:
 
       # Upload Artifact to Git Actions
       - name: Upload Artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: native-lib-${{ matrix.rid }}
           path: ${{ env.NATIVE_DIR }}/${{ matrix.artifact_name }}
@@ -248,11 +251,11 @@ jobs:
     name: Pack NuGet Packages
     
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # The libraries target net8.0 but are written in C# 14 (Directory.Build.props): pack with the SDK they are
       # developed with, not whichever newer SDK the runner image happens to carry.
       - name: Setup .NET
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 11.0.x
 
@@ -265,17 +268,17 @@ jobs:
           mkdir -p libs/win-x64
           mkdir -p libs/osx-arm64
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: native-lib-linux-x64, path: libs/linux-x64 }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: native-lib-linux-musl-x64, path: libs/linux-musl-x64 }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: native-lib-linux-arm64, path: libs/linux-arm64 }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: native-lib-linux-musl-arm64, path: libs/linux-musl-arm64 }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: native-lib-win-x64, path: libs/win-x64 }
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with: { name: native-lib-osx-arm64, path: libs/osx-arm64 }
 
       - name: Inspect Directory Structure
@@ -302,7 +305,7 @@ jobs:
           dotnet pack extension/Polars.NET.ML/Polars.NET.ML.csproj -c Release -p:BuildRustNative=false -o nupkgs
 
       - name: Upload NuGet Packages
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: polars-net-nugets
           path: nupkgs
@@ -331,12 +334,12 @@ jobs:
     container: ${{ matrix.container }}
 
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: polars-net-nugets
           path: local_feed
@@ -416,12 +419,12 @@ jobs:
     
     steps:
       - name: Setup .NET
-        uses: actions/setup-dotnet@v5
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
 
       - name: Download NuGet Packages
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: polars-net-nugets
           path: nupkgs
