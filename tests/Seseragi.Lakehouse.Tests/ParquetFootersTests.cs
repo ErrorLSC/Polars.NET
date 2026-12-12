@@ -170,6 +170,11 @@ public sealed class ParquetFootersTests : IDisposable
         Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, null, 100, 100));
         // A body longer than the size the answer gives is not believed (the end is read by the object's properties).
         Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 0-99/50", 100, 100));
+        // An empty object in any form; a range that is not the object's end, or not the body's length, is not a tail.
+        Assert.Equal((Range.All, 0L), Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 0--1/0", 0, 100));
+        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes */5", 0, 100));
+        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 0-99/1000", 100, 100));
+        Assert.Null(Kaminari.Seseragi.Lakehouse.Storage.ObjectStoreClient.SuffixAnswer(System.Net.HttpStatusCode.PartialContent, "bytes 900-999/1000", 50, 100));
     }
 
     [Fact]

@@ -196,7 +196,7 @@ internal sealed class AzureClient : ObjectStoreClient
             return ValueTask.FromResult(response.Headers.ETag?.ToString());
         }, async, cancellationToken).ConfigureAwait(false);
         if (info is not { } blob) return null;
-        return await RangeTailAsync(key, blob.Size, length, etag, requireAll: true, async, cancellationToken).ConfigureAwait(false);
+        return await RangeTailAsync(key, blob.Size, length, etag, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

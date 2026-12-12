@@ -90,20 +90,20 @@ internal abstract class ObjectStoreClient
     protected async ValueTask<FileTail?> PropertiesTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
         if (await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is not { } info) return null;
-        return await RangeTailAsync(key, info.Size, length, null, requireAll: false, async, cancellationToken).ConfigureAwait(false);
+        return await RangeTailAsync(key, info.Size, length, null, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// The last <paramref name="length"/> bytes of an object of <paramref name="size"/> bytes by a ranged read (of
-    /// <paramref name="version"/> when given), into native memory the tail owns; null when there is no object. With
-    /// <paramref name="requireAll"/>, a read that ends early fails (412: the object changed); else the tail is cut to it.
+    /// <paramref name="version"/> when given), into native memory the tail owns; null when there is no object. A read
+    /// that ends early fails (412: the object changed; a tail cut short would lie at the wrong offsets).
     /// </summary>
-    protected async ValueTask<FileTail?> RangeTailAsync(string key, long size, int length, string? version, bool requireAll, bool async,
+    protected async ValueTask<FileTail?> RangeTailAsync(string key, long size, int length, string? version, bool async,
         CancellationToken cancellationToken)
     {
         int count = (int)Math.Min(length, size);
         if (count == 0) return new FileTail(default, size, version);
-        // Read into before it is looked at (the tail is cut to what was read): taken as it is.
+        // Read into before it is looked at (all of it, or refused): taken as it is.
         var tail = new NativeByteBuffer(count, pooled: true);
         try
         {
@@ -112,9 +112,9 @@ internal abstract class ObjectStoreClient
                 tail.Release();
                 return null;
             }
-            if (requireAll && read.Count != count)
+            if (read.Count != count)
                 throw new StorageException($"Failed to read the end of '{key}': the object changed while it was read.", HttpStatusCode.PreconditionFailed);
-            return new FileTail(tail.Memory[..read.Count], size, read.Version ?? version, owner: tail);
+            return new FileTail(tail.Memory[..count], size, read.Version ?? version, owner: tail);
         }
         catch
         {
@@ -155,8 +155,8 @@ internal abstract class ObjectStoreClient
     /// <summary>
     /// Where the tail lies in the body of an answer to a suffix range request (<c>bytes=-N</c>), of
     /// <paramref name="body"/> bytes, and the object's size: 206 with <c>Content-Range: bytes first-last/size</c> (the
-    /// whole body), or 200 with the whole object (its last <paramref name="length"/> bytes); null when the answer is
-    /// neither.
+    /// whole body, which must end the object), or 200 with the whole object (its last <paramref name="length"/> bytes);
+    /// null when the answer is neither.
     /// </summary>
     internal static (Range Tail, long Size)? SuffixAnswer(System.Net.HttpStatusCode status, string? contentRange, int body, int length)
     {
@@ -166,7 +166,17 @@ internal abstract class ObjectStoreClient
         if (slash < 0 || !long.TryParse(contentRange.AsSpan(slash + 1), System.Globalization.NumberStyles.None,
                 System.Globalization.CultureInfo.InvariantCulture, out long size) || size < body)
             return null;
-        return (Range.All, size);
+        // An empty object's range is written in several forms ("bytes */0", "bytes 0--1/0"): its size says it all. Else
+        // the body must be the object's end, as the range says: a tail placed at the wrong offsets would be read as such.
+        if (body == 0) return size == 0 ? (Range.All, 0) : null;
+        ReadOnlySpan<char> range = contentRange.AsSpan(0, slash);
+        int space = range.LastIndexOf(' '), dash = range.IndexOf('-');
+        return dash > space
+               && long.TryParse(range[(space + 1)..dash], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long first)
+               && long.TryParse(range[(dash + 1)..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long last)
+               && last == size - 1 && last - first + 1 == body
+            ? (Range.All, size)
+            : null;
     }
 
     /// <summary>

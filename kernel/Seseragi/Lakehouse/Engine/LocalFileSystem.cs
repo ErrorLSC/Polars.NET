@@ -138,13 +138,15 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
             long size = RandomAccess.GetLength(file);
             int count = (int)Math.Min(length, size);
             if (count == 0) return new FileTail(default, size);
-            // Read into before it is looked at (the tail is cut to what was read): taken as it is.
+            // Read into before it is looked at (all of it, or refused): taken as it is.
             var tail = new NativeByteBuffer(count, pooled: true);
             try
             {
                 int total = 0;
                 while (total < count && RandomAccess.Read(file, tail.Span[total..count], size - count + total) is var read and > 0) total += read;
-                return new FileTail(tail.Memory[..total], size, owner: tail);
+                // A tail is the file's last bytes: one cut short (the file shrank while read) would lie at the wrong offsets.
+                if (total != count) throw new IOException($"{path} changed while its end was read ({total} of its last {count} bytes).");
+                return new FileTail(tail.Memory[..count], size, owner: tail);
             }
             catch
             {
