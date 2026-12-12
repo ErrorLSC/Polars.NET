@@ -297,7 +297,7 @@ public static class DeltaKernelScan
     private static LazyFrameHandle ProjectChange(
         LazyFrameHandle lf, Snapshot snapshot, ChangeFile change, HashSet<string> partitionColumns, string? changeType,
         IReadOnlyDictionary<string, DeltaType> oldTypes) =>
-        Project(lf, snapshot, change.PartitionValues, partitionColumns, oldTypes, exprs =>
+        Project(lf, snapshot, change.Path, change.PartitionValues, partitionColumns, oldTypes, exprs =>
         {
             exprs.Add(changeType is null
                 ? PolarsWrapper.Col(ChangeTypeColumn)
@@ -429,7 +429,7 @@ public static class DeltaKernelScan
                 using SchemaHandle fileSchema = PhysicalFileSchema(schema, partitionColumns, oldTypes: oldTypes);
                 string[] paths = [.. group.Select(f => StoragePaths.Combine(tableRoot, f.DecodedPath))];
                 LazyFrameHandle lf = ScanFiles(paths, cloud, fileSchema, null, options, variants);
-                frames.Add(Project(lf, snapshot, group[0].PartitionValues, partitionColumns, oldTypes, keepPath));
+                frames.Add(Project(lf, snapshot, group[0].Path, group[0].PartitionValues, partitionColumns, oldTypes, keepPath));
             }
 
             foreach (AddAction file in withVectors)
@@ -517,7 +517,7 @@ public static class DeltaKernelScan
         if (onlyRows is not null) lf = FilterRows(lf, onlyRows, keep: true);
         string? pathColumn = options?.IncludePathColumn;
 
-        return Project(lf, snapshot, file.PartitionValues, partitionColumns, oldTypes, exprs =>
+        return Project(lf, snapshot, file.Path, file.PartitionValues, partitionColumns, oldTypes, exprs =>
         {
             static ExprHandle Index() => EngineExprs.Int64(PolarsWrapper.Col(RowIndexColumn));
             if (withRowIndex) exprs.Add(PolarsWrapper.Alias(Index(), RowIndexColumn));
@@ -843,7 +843,7 @@ public static class DeltaKernelScan
             partitionSchema = new Apache.Arrow.Schema(fields, null);
         }
         ParquetDatasetFile[] datasetFiles = [.. files.Select(f => new ParquetDatasetFile(
-            StoragePaths.Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f))))];
+            StoragePaths.Combine(tableRoot, f.DecodedPath), f.Size, partitionSchema is null ? null : PartitionValues(snapshot.PartitionValuesOf(f), f.Path)))];
         bool mapped = snapshot.ColumnMappingMode != ColumnMappingMode.None;
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns);
         LazyFrameHandle lf = ScanManaged([.. datasetFiles.Select(f => f.Path)], cloud, fileSchema, null, options,
@@ -874,32 +874,35 @@ public static class DeltaKernelScan
             or Apache.Arrow.Types.Date32Type or Apache.Arrow.Types.TimestampType
             or Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType;
 
-        // A file's partition values by physical name, as the log writes them (see PartitionLiteral): text the dataset
-        // reads as numbers and strings, dates, times and flags parsed here; empty for null.
-        Dictionary<string, object?> PartitionValues(Dictionary<string, string?> byLogicalName)
+        // A file's partition values by physical name, as the log writes them, read by PartitionText as the dataset
+        // takes them: decimals as text at their scale, other values typed; null for null.
+        Dictionary<string, object?> PartitionValues(Dictionary<string, string?> byLogicalName, string file)
         {
             var values = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (StructField field in partitions)
             {
-                string? value = byLogicalName[field.Name];
-                values[field.PhysicalName] = string.IsNullOrEmpty(value) ? null : (field.Type as PrimitiveType)?.Name switch
+                string? text = byLogicalName[field.Name];
+                PartitionValue value = PartitionText.Parse(text, field.Type, field.Name, file, DeltaSession.Zone, historicOffsets: true);
+                values[field.PhysicalName] = value.Kind switch
                 {
-                    PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(((PrimitiveType)field.Type).Name, value, out long units) =>
-                        Temporal(field, value, units),
-                    PrimitiveType.Boolean when bool.TryParse(value, out bool flag) => flag,
-                    PrimitiveType.Float or PrimitiveType.Double when double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double real) => real,
-                    PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean or PrimitiveType.Float or PrimitiveType.Double =>
-                        throw new DeltaException($"The partition value '{value}' of column '{field.Name}' is not a valid {((PrimitiveType)field.Type).Name}."),
-                    _ => value,
+                    PartitionKind.Null => null,
+                    PartitionKind.Boolean => value.Boolean,
+                    PartitionKind.Integer => value.Integer,
+                    PartitionKind.Float => (float)value.Real,
+                    PartitionKind.Double => value.Real,
+                    PartitionKind.Decimal => value.ToText(),
+                    PartitionKind.Date or PartitionKind.Timestamp or PartitionKind.TimestampNtz => Temporal(field, text!, value),
+                    _ => value.Text,
                 };
             }
             return values;
         }
 
         // The managed reader takes dates and timestamps as .NET values: within .NET's years.
-        static object Temporal(StructField field, string value, long units)
+        static object Temporal(StructField field, string value, PartitionValue parsed)
         {
-            bool date = ((PrimitiveType)field.Type).Name == PrimitiveType.Date;
+            long units = parsed.Integer;
+            bool date = parsed.Kind == PartitionKind.Date;
             (long min, long max) = date ? (-EpochDay, 3_652_058L - EpochDay) : (MinMicros, MaxMicros); // DateOnly's, DateTime's range
             if (units < min || units > max)
                 throw new DeltaException(
@@ -913,7 +916,7 @@ public static class DeltaKernelScan
     /// column as a constant of the file's partition value. <paramref name="extra"/> adds columns after them.
     /// </summary>
     private static LazyFrameHandle Project(
-        LazyFrameHandle lf, Snapshot snapshot, IReadOnlyDictionary<string, string?>? loggedPartitionValues,
+        LazyFrameHandle lf, Snapshot snapshot, string file, IReadOnlyDictionary<string, string?>? loggedPartitionValues,
         HashSet<string> partitionColumns, IReadOnlyDictionary<string, DeltaType>? oldTypes = null, Action<List<ExprHandle>>? extra = null)
     {
         Dictionary<string, string?>? partitionValues =
@@ -938,7 +941,7 @@ public static class DeltaKernelScan
                 }
 
                 using DataTypeHandle type = ToEngineType(field.Type, physicalNames: false);
-                ExprHandle literal = PartitionLiteral(field, partitionValues![field.Name]);
+                ExprHandle literal = PartitionLiteral(field, partitionValues![field.Name], file);
                 ExprHandle cast = PolarsWrapper.ExprCast(literal, PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false);
                 exprs.Add(PolarsWrapper.Alias(cast, field.Name));
             }
@@ -996,36 +999,25 @@ public static class DeltaKernelScan
             Row(), PolarsWrapper.Implode(PolarsWrapper.Lit(PolarsWrapper.SeriesNew("rows", span)), maintainOrder: false), nullsEqual: false);
     }
 
-    /// <summary>A partition value as a literal; the log keeps it as text. The caller casts it to the column type.</summary>
-    private static ExprHandle PartitionLiteral(StructField field, string? value) =>
-        // An empty string stands for null except in a string column, where writers differ; follow the protocol: null.
-        string.IsNullOrEmpty(value) ? PolarsWrapper.LitNull() : (field.Type as PrimitiveType)?.Name switch
-        {
-            // Days or microseconds: the caller's cast makes them a date or a timestamp, in any year.
-            PrimitiveType.Date when TryTemporalPartition(PrimitiveType.Date, value, out long days) => PolarsWrapper.Lit((int)days),
-            PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(((PrimitiveType)field.Type).Name, value, out long micros) =>
-                PolarsWrapper.Lit(micros),
-            PrimitiveType.Boolean when bool.TryParse(value, out bool flag) => PolarsWrapper.Lit(flag),
-            PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean =>
-                throw new DeltaException($"The partition value '{value}' of column '{field.Name}' is not a valid {((PrimitiveType)field.Type).Name}."),
-            _ => PolarsWrapper.Lit(value),
-        };
-
     /// <summary>
-    /// A date or timestamp partition value as Spark's cast reads it (an instant without a zone in the session time zone,
-    /// <see cref="DeltaSession.Zone"/>; a wall time's zone left out), as file skipping reads it: days or microseconds
-    /// since 1970-01-01 (UTC); false when Spark reads none. A region zone's offsets before 1973 are .NET's (skipping,
-    /// which cannot be sure of them, keeps such files).
+    /// A partition value as a literal, read from the log's text by <see cref="PartitionText"/> (in the session time
+    /// zone, <see cref="DeltaSession.Zone"/>): a decimal as its text at the column's scale, dates as days, timestamps as
+    /// microseconds, other values typed. The caller casts it to the column type.
     /// </summary>
-    private static bool TryTemporalPartition(string type, string value, out long units)
+    private static ExprHandle PartitionLiteral(StructField field, string? text, string file)
     {
-        if (type != PrimitiveType.Date)
-            return type == PrimitiveType.Timestamp
-                ? SparkDates.TryParseTimestamp(value, DeltaSession.Zone, historicOffsets: true, out units)
-                : SparkDates.TryParseTimestampNtz(value, allowZone: true, out units);
-        bool read = SparkDates.TryParseDate(value, out int days);
-        units = days;
-        return read;
+        PartitionValue value = PartitionText.Parse(text, field.Type, field.Name, file, DeltaSession.Zone, historicOffsets: true);
+        return value.Kind switch
+        {
+            PartitionKind.Null => PolarsWrapper.LitNull(),
+            PartitionKind.Boolean => PolarsWrapper.Lit(value.Boolean),
+            PartitionKind.Integer or PartitionKind.Timestamp or PartitionKind.TimestampNtz => PolarsWrapper.Lit(value.Integer),
+            PartitionKind.Date => PolarsWrapper.Lit((int)value.Integer),
+            PartitionKind.Float => PolarsWrapper.Lit((float)value.Real),
+            PartitionKind.Double => PolarsWrapper.Lit(value.Real),
+            PartitionKind.Decimal => PolarsWrapper.Lit(value.ToText()!),
+            _ => PolarsWrapper.Lit(value.Text!),
+        };
     }
 
     private static readonly int EpochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;

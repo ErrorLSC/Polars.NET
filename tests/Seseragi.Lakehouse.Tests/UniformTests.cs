@@ -150,9 +150,10 @@ public class UniformTests
         var spec = new PartitionSpec(0, [new PartitionField([1], 1000, "price", new Transform(TransformKind.Identity, 0, "identity"))]);
         var files = new UniformFiles("file:///tmp/t", metadata, spec);
         Assert.Equal([new IcebergDecimal(1250, 2)], files.Partition(new Dictionary<string, string?> { ["col-1"] = "12.5" }));
-        Assert.Equal([new IcebergDecimal(-1250, 2)], files.Partition(new Dictionary<string, string?> { ["col-1"] = " -12.500 " }));
+        Assert.Equal([new IcebergDecimal(-1250, 2)], files.Partition(new Dictionary<string, string?> { ["col-1"] = "-12.500" }));
         Assert.Equal([null], files.Partition(new Dictionary<string, string?> { ["col-1"] = "__HIVE_DEFAULT_PARTITION__" }));
-        Assert.Contains("'12.345' is not a decimal(10,2)",
+        Assert.Throws<DeltaException>(() => files.Partition(new Dictionary<string, string?> { ["col-1"] = " -12.500 " })); // no spaces
+        Assert.Contains("'12.345' of column 'price' is not a value of decimal(10,2)",
             Assert.Throws<DeltaException>(() => files.Partition(new Dictionary<string, string?> { ["col-1"] = "12.345" })).Message);
         Assert.Throws<DeltaException>(() => files.Partition(new Dictionary<string, string?> { ["col-1"] = "123456789.5" }));
 

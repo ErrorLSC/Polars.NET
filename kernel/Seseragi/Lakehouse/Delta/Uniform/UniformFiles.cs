@@ -70,8 +70,9 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
     }
 
     /// <summary>
-    /// A file's partition values by the spec's fields, parsed from the log's text as Delta's converter parses them
-    /// (<c>stringToIcebergPartitionValue</c>): null and Hive's default partition are null.
+    /// A file's partition values by the spec's fields, read from the log's text by <see cref="PartitionText"/>: null, an
+    /// empty value and Hive's default partition are null (as Delta's converter, <c>stringToIcebergPartitionValue</c>,
+    /// takes the last).
     /// </summary>
     public object?[] Partition(IReadOnlyDictionary<string, string?> values)
     {
@@ -85,39 +86,22 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         return partition;
     }
 
-    private static object PartitionValue(string text, StructField column, TimeZoneInfo zone)
+    private static object? PartitionValue(string text, StructField column, TimeZoneInfo zone)
     {
-        try
+        PartitionValue value = PartitionText.Parse(text, column.Type, column.Name, file: null, zone, historicOffsets: false);
+        return value.Kind switch
         {
-            return column.Type switch
-            {
-                DecimalType d => Decimal(text.AsSpan().Trim(), d),
-                DeltaPrimitive p => p.Name switch
-                {
-                    DeltaPrimitive.String => text,
-                    DeltaPrimitive.Date => Days(DateOnly.ParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture)),
-                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte => int.Parse(text, CultureInfo.InvariantCulture),
-                    DeltaPrimitive.Long => long.Parse(text, CultureInfo.InvariantCulture),
-                    DeltaPrimitive.Boolean => bool.Parse(text),
-                    DeltaPrimitive.Float => float.Parse(text, CultureInfo.InvariantCulture),
-                    DeltaPrimitive.Double => double.Parse(text, CultureInfo.InvariantCulture),
-                    DeltaPrimitive.Binary => Encoding.UTF8.GetBytes(text),
-                    // As Spark's cast reads them (a wall time's zone left out, an instant without one in the session time zone).
-                    DeltaPrimitive.TimestampNtz => SparkDates.TryParseTimestampNtz(text, allowZone: true, out long wall)
-                        ? wall : throw new FormatException("not a timestamp without time zone"),
-                    DeltaPrimitive.Timestamp => SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out long micros) ? micros
-                        : throw new FormatException(SparkDates.TryParseTimestamp(text, zone, historicOffsets: true, out _)
-                            ? $"a time before {SparkDates.FirstRegionYear} in a region time zone (its own or the session time zone {zone.Id}), whose offset then this machine cannot give to the second"
-                            : "not a timestamp"),
-                    _ => throw new FormatException($"no Iceberg partition value of type {p.Name}"),
-                },
-                _ => throw new FormatException("no Iceberg partition value of a nested type"),
-            };
-        }
-        catch (Exception e) when (e is FormatException or OverflowException)
-        {
-            throw new DeltaException($"The partition value '{text}' of the column '{column.Name}' cannot be read as its type: {e.Message}", e);
-        }
+            PartitionKind.Null => null,
+            PartitionKind.Boolean => value.Boolean,
+            PartitionKind.Integer => column.Type is DeltaPrimitive { Name: DeltaPrimitive.Long } ? value.Integer : (object)(int)value.Integer,
+            PartitionKind.Float => (float)value.Real,
+            PartitionKind.Double => value.Real,
+            PartitionKind.Decimal => new IcebergDecimal(value.Unscaled, value.Scale),
+            PartitionKind.Date => (int)value.Integer,
+            PartitionKind.Timestamp or PartitionKind.TimestampNtz => value.Integer,
+            PartitionKind.Binary => Encoding.UTF8.GetBytes(value.Text!),
+            _ => value.Text,
+        };
     }
 
     /// <summary>
@@ -205,6 +189,4 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled)
             ? new IcebergDecimal(unscaled, type.Scale)
             : throw new FormatException($"'{text}' is not a {type}: it has more digits after the point than the scale, or more in all than the precision");
-
-    private static int Days(DateOnly date) => date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
 }

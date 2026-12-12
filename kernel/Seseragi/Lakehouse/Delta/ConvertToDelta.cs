@@ -249,10 +249,10 @@ public static class ConvertToDelta
             string? value = raw.Length == 0 || raw == HivePaths.NullValue ? null : Unescaped(raw, directories[i], path);
             if (value is not null)
             {
-                value = Normalized(value, column.Type, zone) ?? throw new DeltaException(
-                    column.Type is PrimitiveType { Name: PrimitiveType.Timestamp } && SparkDates.TryParseTimestamp(value, zone, historicOffsets: true, out _)
-                        ? $"The partition value '{value}' of {path} (the partition column {column.Name}) is a time before {SparkDates.FirstRegionYear} in a region time zone (its own or the session time zone {zone.Id}), whose offset then this machine cannot give to the second. Rename the directory to give the value with an offset (such as +08:00), or convert with a session time zone of a fixed offset."
-                        : $"The partition value '{value}' of {path} is not a valid {column.Type} (the partition column {column.Name}).");
+                value = PartitionText.TryParse(value, column.Type, zone, historicOffsets: false, out PartitionValue parsed)
+                    ? parsed.ToText()
+                    : throw new DeltaException(
+                        $"The partition value '{value}' of {path} (the partition column {column.Name}) is not {PartitionText.Refusal(value, column.Type, zone)}. Rename the directory to give one.");
             }
             values[column.Name] = value;
         }
@@ -262,35 +262,6 @@ public static class ConvertToDelta
     /// <summary>A directory's key or value unescaped as Hive directories are (<see cref="HivePaths.Unescape"/>).</summary>
     private static string Unescaped(string text, string directory, string path) => HivePaths.Unescape(text) ?? throw new DeltaException(
         $"The directory '{directory}' of {path} escapes bytes that are not UTF-8 text (a '%' and two hex digits per byte). Rename the directory to give its key and value as UTF-8.");
-
-    /// <summary>
-    /// Partition text as the log keeps it: a date or timestamp read as Spark's cast reads it (an instant without a zone
-    /// in <paramref name="zone"/>) and written as Spark's CONVERT writes a date and a wall time, an instant as a UTC
-    /// instant (as Delta writes partition values since 3.3; Spark's CONVERT writes it in its session time zone, without
-    /// the zone), other values as given; null when the text is not a value of the type.
-    /// </summary>
-    private static string? Normalized(string value, DeltaType type, TimeZoneInfo zone) => type switch
-    {
-        PrimitiveType { Name: PrimitiveType.Date } => SparkDates.TryParseDate(value, out int days) ? SparkDates.FormatDate(days) : null,
-        PrimitiveType { Name: PrimitiveType.Timestamp } =>
-            SparkDates.TryParseTimestamp(value, zone, historicOffsets: false, out long micros) ? SparkDates.FormatUtcPartition(micros) : null,
-        PrimitiveType { Name: PrimitiveType.TimestampNtz } => SparkDates.TryParseTimestampNtz(value, allowZone: true, out long wall) ? SparkDates.FormatTimestamp(wall) : null,
-        _ => Fits(value, type) ? value : null,
-    };
-
-    /// <summary>Whether partition text is a value of the type (as the log's partition values are written).</summary>
-    private static bool Fits(string value, DeltaType type) => type switch
-    {
-        PrimitiveType { Name: PrimitiveType.Boolean } => bool.TryParse(value, out _),
-        PrimitiveType { Name: PrimitiveType.Byte } => sbyte.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _),
-        PrimitiveType { Name: PrimitiveType.Short } => short.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _),
-        PrimitiveType { Name: PrimitiveType.Integer } => int.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _),
-        PrimitiveType { Name: PrimitiveType.Long } => long.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _),
-        PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double } => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _),
-        DecimalType => decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out _),
-        PrimitiveType { Name: PrimitiveType.String or PrimitiveType.Binary } => true,
-        _ => false,
-    };
 
     /// <summary>A directory-relative path as the log writes it: percent-encoded segments (the <c>=</c> of a Hive key kept).</summary>
     private static string EncodedPath(string relative) =>

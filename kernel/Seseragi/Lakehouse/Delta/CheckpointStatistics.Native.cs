@@ -99,42 +99,52 @@ internal sealed partial class CheckpointStatistics
             partitions.EndStruct();
         }
 
-        /// <summary>A partition value typed (as the log's partition text writes it); false when it does not read as the column's type.</summary>
+        /// <summary>
+        /// A partition value typed (the log's text, read by <see cref="PartitionText"/>); false when it does not read
+        /// (Spark's checkpoint then holds what its cast reads, often null) or is binary (readers take the
+        /// <c>partitionValues</c> map for it).
+        /// </summary>
         private static bool AppendPartitionText(NativeColumnBuilder builder, string text, Leaf leaf, TimeZoneInfo zone)
         {
-            ValueKind kind = leaf.Kind;
-            switch (kind)
+            if (!PartitionText.TryParse(text, leaf.Type, zone, historicOffsets: false, out PartitionValue value)) return false;
+            switch (value.Kind)
             {
-                case ValueKind.Boolean:
-                    if (!bool.TryParse(text, out bool b)) return false;
-                    ((NativeBooleanBuilder)builder).Append(b);
+                case PartitionKind.Boolean:
+                    ((NativeBooleanBuilder)builder).Append(value.Boolean);
                     return true;
-                case ValueKind.Int8 or ValueKind.Int16 or ValueKind.Int32:
-                    return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i) && AppendInt(builder, kind, i);
-                case ValueKind.Int64:
-                    if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l)) return false;
-                    ((NativeFixedWidthBuilder<long>)builder).Append(l);
+                case PartitionKind.Integer when leaf.Kind == ValueKind.Int64:
+                    ((NativeFixedWidthBuilder<long>)builder).Append(value.Integer);
                     return true;
-                case ValueKind.Float:
-                    if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float f)) return false;
-                    ((NativeFixedWidthBuilder<float>)builder).Append(f);
+                case PartitionKind.Integer:
+                    return AppendInt(builder, leaf.Kind, (int)value.Integer);
+                case PartitionKind.Float:
+                    ((NativeFixedWidthBuilder<float>)builder).Append((float)value.Real);
                     return true;
-                case ValueKind.Double:
-                    if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)) return false;
-                    ((NativeFixedWidthBuilder<double>)builder).Append(d);
+                case PartitionKind.Double:
+                    ((NativeFixedWidthBuilder<double>)builder).Append(value.Real);
                     return true;
-                case ValueKind.Binary:
-                    return false; // the protocol's escaped byte text; readers take the partitionValues map
+                case PartitionKind.Decimal:
+                    ((NativeFixedWidthBuilder<Int128>)builder).Append(value.Unscaled);
+                    return true;
+                case PartitionKind.String:
+                    ((NativeBinaryBuilder)builder).AppendUtf8(value.Text);
+                    return true;
+                case PartitionKind.Date:
+                    ((NativeFixedWidthBuilder<int>)builder).Append((int)value.Integer);
+                    return true;
+                case PartitionKind.Timestamp or PartitionKind.TimestampNtz:
+                    ((NativeFixedWidthBuilder<long>)builder).Append(value.Integer);
+                    return true;
                 default:
-                    return AppendText(builder, text, kind, leaf.Type as DecimalType, partition: true, zone);
+                    return false;
             }
         }
 
         /// <summary>
-        /// Text as the column's value (as the log and partition paths write it): strings, decimals, dates, timestamps (an
-        /// instant without a zone read in <paramref name="zone"/>); false when it does not read.
+        /// A statistic's text as the column's value: strings, decimals, dates, timestamps (an instant without a zone read
+        /// in <paramref name="zone"/>), doubles; false when it does not read.
         /// </summary>
-        private static bool AppendText(NativeColumnBuilder builder, ReadOnlySpan<char> text, ValueKind kind, DecimalType? decimalType, bool partition, TimeZoneInfo zone)
+        private static bool AppendText(NativeColumnBuilder builder, ReadOnlySpan<char> text, ValueKind kind, DecimalType? decimalType, TimeZoneInfo zone)
         {
             switch (kind)
             {
@@ -145,8 +155,7 @@ internal sealed partial class CheckpointStatistics
                 case ValueKind.String:
                     ((NativeBinaryBuilder)builder).AppendUtf8(text);
                     return true;
-                // Dates and timestamps as Spark types them: its cast for a partition value, its JSON reader for statistics
-                // (a wall time's zone left out of a partition value, refused in statistics).
+                // Dates and timestamps as Spark's JSON reader types statistics (a wall time's zone refused).
                 case ValueKind.Date:
                     if (!SparkDates.TryParseDate(text, out int days)) return false;
                     ((NativeFixedWidthBuilder<int>)builder).Append(days);
@@ -155,11 +164,11 @@ internal sealed partial class CheckpointStatistics
                     long micros;
                     if (!(kind == ValueKind.Timestamp
                             ? SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out micros)
-                            : SparkDates.TryParseTimestampNtz(text, allowZone: partition, out micros)))
+                            : SparkDates.TryParseTimestampNtz(text, allowZone: false, out micros)))
                         return false;
                     ((NativeFixedWidthBuilder<long>)builder).Append(micros);
                     return true;
-                case ValueKind.Double when !partition:
+                case ValueKind.Double:
                     // A float column widened to double keeps its old statistics as text in some writers.
                     if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)) return false;
                     ((NativeFixedWidthBuilder<double>)builder).Append(d);
@@ -497,7 +506,7 @@ internal sealed partial class CheckpointStatistics
             if (utf8.Length > 256) return false; // longer than any date, timestamp or 38-digit decimal
             Span<char> text = stackalloc char[256];
             int length = Encoding.UTF8.GetChars(utf8, text);
-            return AppendText(builder, text[..length], leaf.Kind, leaf.Decimal, partition: false, statistics._zone);
+            return AppendText(builder, text[..length], leaf.Kind, leaf.Decimal, statistics._zone);
         }
 
         /// <summary>

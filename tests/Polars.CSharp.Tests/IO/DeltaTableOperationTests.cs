@@ -1,5 +1,6 @@
 #nullable enable
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -643,6 +644,77 @@ public class DeltaTableOperationTests
         Delta.ConvertToDelta(path, partitionBy: PolarsSchema.From([("S", DataType.String)]), collectStatistics: false);
 
         Assert.Equal([new Row(1, "é"), new Row(2, "A+b")], Rows<Row>(path).OrderBy(r => r.Id));
+    });
+
+    [Fact]
+    public void Convert_writes_partition_values_as_Spark_writes_them() => InDirectory("converttext", root =>
+    {
+        // A directory's value of the column's type goes into the log as Spark writes that value; other text is refused.
+        var partitions = PolarsSchema.From([("I", DataType.Int32), ("D", DataType.Float64), ("M", DataType.Decimal(10, 2)), ("B", DataType.Boolean)]);
+        string path = Path.Combine(root, "good");
+        Parquet(Path.Combine(path, "I=01", "D=1e2", "M=1.5", "B=TRUE", "f.parquet"), [new IdOnly(1)]);
+        Delta.ConvertToDelta(path, partitionBy: partitions, collectStatistics: false);
+        Assert.Equal(new Dictionary<string, string?> { ["I"] = "1", ["D"] = "100.0", ["M"] = "1.50", ["B"] = "true" },
+            Assert.Single(Latest(path).Files).PartitionValues);
+
+        string bad = Path.Combine(root, "bad");
+        Parquet(Path.Combine(bad, "I=1.0", "D=1", "M=1.239", "B=true", "f.parquet"), [new IdOnly(1)]);
+        var refused = Assert.Throws<DeltaException>(() => Delta.ConvertToDelta(bad, partitionBy: partitions, collectStatistics: false));
+        Assert.Contains("The partition value '1.0' of I=1.0/D=1/M=1.239/B=true/f.parquet (the partition column I) is not a value of integer", refused.Message);
+    });
+
+    private sealed record Part(int Id, int P);
+
+    [Fact]
+    public void Partition_text_that_is_no_value_of_its_type_is_refused() => InDirectory("partitiontext", path =>
+    {
+        using (DataFrame df = DataFrame.From([new Part(1, 7)])) df.WriteDelta(path, partitionBy: "P", mkdir: true);
+        Assert.Equal([new Part(1, 7)], Rows<Part>(path));
+        // The log as a foreign writer may give it: a fraction in an integer column.
+        string log = Path.Combine(path, "_delta_log", $"{0:D20}.json");
+        File.WriteAllText(log, File.ReadAllText(log).Replace("\"P\":\"7\"", "\"P\":\"7.0\"", StringComparison.Ordinal));
+        var refused = Assert.Throws<DeltaException>(() => Rows<Part>(path));
+        Assert.StartsWith("The partition value '7.0' of column 'P' of the file P=7/", refused.Message);
+        Assert.Contains("is not a value of integer: digits with an optional sign", refused.Message);
+    });
+
+    private sealed record Typed(int Id, decimal M, float F, double D, bool B, long L);
+
+    [Fact]
+    public void A_table_with_variant_columns_reads_partition_values_as_any_table() => InDirectory("variantparts", path =>
+    {
+        // A table with a variant column is read by the managed scan, its partition values handed to it as values.
+        Typed[] rows = [new(1, 1.5m, 0.1f, 1e10, true, 7), new(2, -0.25m, -2.5e-5f, double.NegativeInfinity, false, -9_000_000_000)];
+        using (DataFrame df = DataFrame.From(rows)) df.WriteDelta(path, partitionBy: Selectors.ByName("M", "F", "D", "B", "L"), mkdir: true);
+        Assert.Equal(rows, Rows<Typed>(path));
+
+        // The same table with a variant column (no file holds it) and the variantType feature.
+        string log = Path.Combine(path, "_delta_log", $"{0:D20}.json");
+        IEnumerable<string> lines = File.ReadAllLines(log).Select(line =>
+        {
+            JsonNode action = JsonNode.Parse(line)!;
+            if (action["protocol"] is JsonObject protocol)
+            {
+                protocol["minReaderVersion"] = 3;
+                protocol["minWriterVersion"] = 7;
+                foreach (string features in (string[])["readerFeatures", "writerFeatures"])
+                {
+                    if (protocol[features] is not JsonArray list) protocol[features] = list = [];
+                    list.Add("variantType");
+                }
+            }
+            if (action["metaData"] is JsonObject metadata)
+            {
+                JsonNode schema = JsonNode.Parse(metadata["schemaString"]!.GetValue<string>())!;
+                schema["fields"]!.AsArray().Add(JsonNode.Parse("""{"name":"V","type":"variant","nullable":true,"metadata":{}}"""));
+                metadata["schemaString"] = schema.ToJsonString();
+            }
+            return action.ToJsonString();
+        });
+        File.WriteAllLines(log, [.. lines]);
+        using DataFrame read = DataFrame.ReadDelta(path);
+        using DataFrame typed = read.Drop("V").Sort("Id");
+        Assert.Equal(rows, typed.AsEnumerable<Typed>());
     });
 
     [Fact]

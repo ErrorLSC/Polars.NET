@@ -116,8 +116,9 @@ internal sealed class FileSkipping
     /// <param name="Float32Stats">A double column widened from float: older files' statistics are float values.</param>
     /// <param name="Scale">The scale of a decimal.</param>
     /// <param name="Storage">The stored width of an integer or decimal: 4, 8, or the bytes of a fixed-length decimal.</param>
+    /// <param name="Type">The column's type (what its partition values are read as).</param>
     /// <param name="Wall">A timestamp without a time zone (a zone is left out of its partition values, refused in its statistics).</param>
-    private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage, bool Wall = false);
+    private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage, DeltaType Type, bool Wall = false);
 
     /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those with no testable leaf left out.</summary>
     private static void Add(PruneTree tree, PruneColumn? parent, StructField field, string[] parentPath, bool partition, List<Leaf> leaves)
@@ -140,7 +141,7 @@ internal sealed class FileSkipping
     /// </summary>
     private static (LeafColumn?, Leaf)? Compared(StructField field, string[] physical, bool partition)
     {
-        Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false, bool wall = false) => new(physical, kind, partition, float32, scale, storage, wall);
+        Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false, bool wall = false) => new(physical, kind, partition, float32, scale, storage, field.Type, wall);
 
         switch (field.Type)
         {
@@ -499,18 +500,26 @@ internal sealed class FileSkipping
         }
     }
 
-    /// <summary>A value as the log writes partition values (text) as stored bytes; null when unusable.</summary>
-    private static byte[]? FromText(string text, Leaf column, TimeZoneInfo zone) => column.Kind switch
+    /// <summary>
+    /// A partition value (the log's text, read by <see cref="PartitionText"/>) as stored bytes; null when it does not
+    /// read (the file is then kept) or is NaN or an infinity.
+    /// </summary>
+    private static byte[]? FromText(string text, Leaf column, TimeZoneInfo zone)
     {
-        Kind.Integer when long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l) => IntegerBytes(l, column.Storage),
-        Kind.Float when float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f) => LittleEndianBytes.Single(f),
-        Kind.Double when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
-        Kind.Decimal => DecimalBytes(text, column),
-        Kind.String => Encoding.UTF8.GetBytes(text),
-        Kind.Boolean when bool.TryParse(text, out bool b) => [b ? (byte)1 : (byte)0],
-        Kind.Date or Kind.Timestamp => Temporal(text, column, zone),
-        _ => null,
-    };
+        if (!PartitionText.TryParse(text, column.Type, zone, historicOffsets: false, out PartitionValue value)) return null;
+        return value.Kind switch
+        {
+            PartitionKind.Integer => IntegerBytes(value.Integer, column.Storage),
+            PartitionKind.Float when double.IsFinite(value.Real) => LittleEndianBytes.Single((float)value.Real),
+            PartitionKind.Double when double.IsFinite(value.Real) => LittleEndianBytes.Double(value.Real),
+            PartitionKind.Decimal => DecimalBytes(value.Unscaled, column),
+            PartitionKind.String => Encoding.UTF8.GetBytes(value.Text!),
+            PartitionKind.Boolean => [value.Boolean ? (byte)1 : (byte)0],
+            PartitionKind.Date => LittleEndianBytes.Int32((int)value.Integer),
+            PartitionKind.Timestamp or PartitionKind.TimestampNtz => LittleEndianBytes.Int64(value.Integer),
+            _ => null,
+        };
+    }
 
     /// <summary>
     /// A date or timestamp as Spark reads it (its cast for a partition value, its JSON reader for statistics: a wall
@@ -546,26 +555,16 @@ internal sealed class FileSkipping
         return LittleEndianBytes.Int64(value);
     }
 
-    /// <summary>A decimal's text (a partition value) as <see cref="DecimalBytes(ReadOnlySpan{byte}, Leaf)"/> reads it.</summary>
-    [SkipLocalsInit] // the text's bytes are written before they are read
-    private static byte[]? DecimalBytes(string text, Leaf column)
-    {
-        if (text.Length > MaxDecimalText || !Ascii.IsValid(text)) return null;
-        Span<byte> utf8 = stackalloc byte[MaxDecimalText];
-        Ascii.FromUtf16(text, utf8, out int written);
-        return DecimalBytes(utf8[..written], column);
-    }
-
-    /// <summary>The longest decimal text read: 38 digits with a sign, a point and an exponent, and room to spare.</summary>
-    private const int MaxDecimalText = 128;
-
     /// <summary>
     /// A decimal's text (digits with an optional fraction and exponent, as the log writes it) as its unscaled value in the
     /// column's storage; null when it does not fit exactly.
     /// </summary>
-    private static byte[]? DecimalBytes(ReadOnlySpan<byte> text, Leaf column)
+    private static byte[]? DecimalBytes(ReadOnlySpan<byte> text, Leaf column) =>
+        DecimalText.TryParse(text, 38, column.Scale, out Int128 unscaled) ? DecimalBytes(unscaled, column) : null;
+
+    /// <summary>A decimal's unscaled value in the column's storage; null when the storage does not hold it.</summary>
+    private static byte[]? DecimalBytes(Int128 unscaled, Leaf column)
     {
-        if (!DecimalText.TryParse(text, 38, column.Scale, out Int128 unscaled)) return null;
         switch (column.Storage)
         {
             case 4 or 8:

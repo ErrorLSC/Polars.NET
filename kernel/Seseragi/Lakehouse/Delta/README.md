@@ -51,6 +51,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `Snapshot.cs` | `Snapshot`: a table at one version (protocol, metadata, files, app transactions, domains, tombstones), by version or time; file skipping by predicate or IR filter; logical partition values. `TableHead` (internal): protocol and metadata only. |
 | `Checkpoints.cs` | Writes checkpoints (classic Parquet, or V2 under the v2 policy) and `_last_checkpoint`; when one is due; tombstone retention; the classic checkpoint schema. |
 | `CheckpointBatches.cs` | A classic checkpoint's rows appended action by action into native Arrow builders. |
+| `PartitionText.cs` | `PartitionText`: a file's partition value read from the log's text as its column's type, the one reading every reader shares (scans, file skipping, checkpoints, UniForm, CONVERT); text with one meaning reads, text that would need a guess is refused; `PartitionValue`, and the value as Spark writes it. |
 | `CheckpointStatistics.cs`, `CheckpointStatistics.Native.cs` | The typed `stats_parsed` and `partitionValues_parsed` columns: their schema, and the writer that reads each file's statistics and partition text into native builders. |
 | `LogCleanup.cs` | Expired log files deleted (metadata cleanup), TRUNCATE HISTORY's cleanup; checkpoint protection; unreferenced V2 sidecars. |
 | `History.cs` | `History`, `HistoryEntry`: the commits newest first, with timestamp and `commitInfo`. |
@@ -70,7 +71,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `Clustering.cs` | Liquid clustering: the `delta.clustering` domain read and written, clustering columns resolved and checked, cube tags. |
 | `ChangeFeed.cs` | `ChangeFeed`, `ChangeRange`, `ChangeFile`: the files of row-level changes between versions or times (CDC files, or added and removed files and changed deletion vectors), the snapshot whose schema reads them. |
 | `IcebergCompat.cs` | The writer side of UniForm (IcebergCompat V2 and V3): the checks every commit passes, a new table's properties, nested element/key/value ids, row-tracking field ids. The conversion itself is in `Uniform/`. |
-| `ConvertToDelta.cs` | `CONVERT TO DELTA` in place: Parquet files listed, schema from their footers, partition values from Hive directories, version 0 with footer statistics. |
+| `ConvertToDelta.cs` | `CONVERT TO DELTA` in place: Parquet files listed, schema from their footers, partition values from Hive directories (written as Spark writes them), version 0 with footer statistics. |
 | `Vacuum.cs` | `Vacuum`, `VacuumMode`, `VacuumResult`: unreferenced data and deletion-vector files past the retention deleted (Lite from the commits made before the retention since the last vacuum, Full from a listing that passes over hidden names and UniForm's Iceberg metadata), VACUUM START / END commits, `_last_vacuum_info`. |
 | `Restore.cs` | `Restore`, `RestoreResult`: `RESTORE` as a new commit (files added back and removed, metadata brought back, identity high-water marks and checkpoint protection kept). |
 | `FilePrefixes.cs` | `delta.randomizeFilePrefixes` / `delta.randomPrefixLength`: random prefixes for data and deletion-vector files. |
