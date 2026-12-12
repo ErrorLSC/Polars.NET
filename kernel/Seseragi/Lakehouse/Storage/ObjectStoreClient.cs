@@ -35,6 +35,9 @@ internal abstract class ObjectStoreClient
         return text.Length == 0 ? null : text;
     }
 
+    /// <summary>The error of a refused request: the store, its status and what it said, <paramref name="what"/> was asked.</summary>
+    protected abstract StorageException Failure(StoreResponse response, string what);
+
     /// <summary>What <paramref name="read"/> reads of a store's answer; an answer not of the form it reads is a <see cref="StorageException"/> naming it.</summary>
     protected static T Parsed<T>(Func<T> read, string what)
     {
@@ -83,7 +86,11 @@ internal abstract class ObjectStoreClient
     /// store tells it), or null when there is none. By default its properties, then a ranged read; stores with suffix
     /// ranges do it in one request.
     /// </summary>
-    public virtual async ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
+    public virtual ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken) =>
+        PropertiesTailAsync(key, length, async, cancellationToken);
+
+    /// <summary>The end of an object by its properties, then a ranged read.</summary>
+    protected async ValueTask<ObjectTail?> PropertiesTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
         if (await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is not { } info) return null;
         int count = (int)Math.Min(length, info.Size);
@@ -98,6 +105,28 @@ internal abstract class ObjectStoreClient
     {
         using var stored = new NativeBufferWriter(content.Length + 1);
         return await GetAsync(key, stored, async, cancellationToken).ConfigureAwait(false) && content.Span.SequenceEqual(stored.WrittenSpan);
+    }
+
+    /// <summary>
+    /// The end of an object from the answer to a suffix range request (<c>bytes=-N</c>), which this disposes: null for
+    /// 404, its properties and a ranged read when the answer does not give the size (an empty object's 416, a
+    /// <c>Content-Range</c> the store writes in another form).
+    /// </summary>
+    protected async ValueTask<ObjectTail?> SuffixTailAsync(
+        StoreResponse answer, string? version, string key, int length, bool async, CancellationToken cancellationToken)
+    {
+        using (StoreResponse response = answer)
+        {
+            if (response.Status == System.Net.HttpStatusCode.NotFound) return null;
+            if (response.Status != System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                if (!response.IsSuccess) throw Failure(response, $"read the end of '{key}'");
+                // Read raw: stores write an empty object's range in forms the header parser refuses ("bytes 0--1/0").
+                string? contentRange = response.ContentHeaders.NonValidated.TryGetValues("Content-Range", out var values) ? values.ToString() : null;
+                if (SuffixAnswer(response.Status, contentRange, response.Body, length) is var (tail, size)) return new ObjectTail(tail, size, version);
+            }
+        }
+        return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -200,7 +229,7 @@ internal abstract class ObjectStoreClient
     /// <summary>
     /// Objects whose key starts with <paramref name="prefix"/>, in the store's order. <paramref name="delimited"/>
     /// keeps only those without a further <c>/</c> after the prefix; <paramref name="startAfter"/> keeps only keys
-    /// greater than it.
+    /// greater than it (stores that start at it, or ignore it, list keys up to it too: they are dropped here).
     /// </summary>
     public async ValueTask<List<ObjectInfo>> ListAsync(string prefix, bool delimited, string? startAfter, bool async, CancellationToken cancellationToken)
     {
@@ -209,6 +238,9 @@ internal abstract class ObjectStoreClient
         do
         {
             (List<ObjectInfo> objects, token) = await ListPageAsync(prefix, delimited, startAfter, token, async, cancellationToken).ConfigureAwait(false);
+            // Pages come in key order: only a page that starts at or before the key holds keys to drop.
+            if (startAfter is not null && objects.Count > 0 && string.CompareOrdinal(objects[0].Key, startAfter) <= 0)
+                objects.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
             all.AddRange(objects);
         }
         while (token is not null);

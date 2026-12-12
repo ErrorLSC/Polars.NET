@@ -127,7 +127,7 @@ internal sealed class AzureClient : ObjectStoreClient
         _ => "",
     };
 
-    private StorageException Failure(StoreResponse response, string what)
+    protected override StorageException Failure(StoreResponse response, string what)
     {
         var (inBody, message) = StoreXml.Error(response.Body);
         string? code = ErrorCode(response) ?? inBody;
@@ -326,19 +326,13 @@ internal sealed class AzureClient : ObjectStoreClient
         if (prefix.Length > 0) query.Add(new("prefix", prefix));
         if (delimited) query.Add(new("delimiter", "/"));
         if (token is not null) query.Add(new("marker", token));
-        // startFrom is inclusive, and a service that does not know it lists from the start: keys up to the offset
-        // are dropped below either way.
+        // startFrom is inclusive, and a service that does not know it lists from the start: the base drops keys up to
+        // the offset either way.
         else if (startAfter is not null) query.Add(new("startFrom", startAfter));
 
-        List<ObjectInfo> blobs;
-        string? next;
-        using (StoreResponse response = await SendAsync(HttpMethod.Get, _containerPath, query, null, null, async, cancellationToken).ConfigureAwait(false))
-        {
-            if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-            (blobs, next) = Parsed(() => ParseListing(response.Body), $"listing '{prefix}' in {_origin}{_containerPath}");
-        }
-        if (startAfter is not null) blobs.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
-        return (blobs, next);
+        using StoreResponse response = await SendAsync(HttpMethod.Get, _containerPath, query, null, null, async, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
+        return Parsed(() => ParseListing(response.Body), $"listing '{prefix}' in {_origin}{_containerPath}");
     }
 
     /// <summary>The files of a List Blobs page (directories left out) and the marker of the next page, if any.</summary>

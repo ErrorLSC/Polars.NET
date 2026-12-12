@@ -113,7 +113,7 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <summary>What the requests' credentials come from, for messages.</summary>
     private string CredentialOrigin => _token is null ? "none: the requests go unsigned (skip_signature)" : _token.Origin;
 
-    private StorageException Failure(StoreResponse response, string what)
+    protected override StorageException Failure(StoreResponse response, string what)
     {
         string? reason = null, message = null;
         if (response.Body.Length > 0)
@@ -182,22 +182,13 @@ internal sealed class GcsClient : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
-        if (length == 0) return await base.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
+        if (length == 0) return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
         // A suffix range: the end of the object and, in Content-Range, its size, in one request.
         var range = new Dictionary<string, string> { ["Range"] = $"bytes=-{length}" };
         var (answer, generation) = await SendAsync(ObjectPath(_bucket, key) + "?alt=media", range,
             static async (r, a, ct) => (await HttpTransport.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), Generation(r)),
             async, cancellationToken).ConfigureAwait(false);
-        using StoreResponse response = answer;
-        if (response.Status == HttpStatusCode.NotFound) return null;
-        if (response.Status == HttpStatusCode.RequestedRangeNotSatisfiable) // an empty object
-            return await base.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccess) throw Failure(response, $"read the end of '{key}'");
-        // Read raw: stores write an empty object's range in forms the header parser refuses ("bytes 0--1/0").
-        string? contentRange = response.ContentHeaders.NonValidated.TryGetValues("Content-Range", out var values) ? values.ToString() : null;
-        return SuffixAnswer(response.Status, contentRange, response.Body, length) is var (tail, size)
-            ? new ObjectTail(tail, size, generation)
-            : await base.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
+        return await SuffixTailAsync(answer, generation, key, length, async, cancellationToken).ConfigureAwait(false);
     }
 
     private string UploadPath(string key, bool ifAbsent)
@@ -425,20 +416,14 @@ internal sealed class GcsClient : ObjectStoreClient
         List<KeyValuePair<string, string>> query = [new("maxResults", PageSize.ToString(CultureInfo.InvariantCulture))];
         if (prefix.Length > 0) query.Add(new("prefix", prefix));
         if (delimited) query.Add(new("delimiter", "/"));
-        // startOffset is inclusive: keys up to the offset are dropped below.
+        // startOffset is inclusive: the base drops the offset's own key.
         if (startAfter is not null) query.Add(new("startOffset", startAfter));
         if (token is not null) query.Add(new("pageToken", token));
 
-        List<ObjectInfo> objects;
-        string? next;
-        using (StoreResponse response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null, async, cancellationToken)
-                   .ConfigureAwait(false))
-        {
-            if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-            (objects, next) = Parsed(() => ParseListing(response.BodyMemory), $"listing '{prefix}' in gs://{_bucket}");
-        }
-        if (startAfter is not null) objects.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
-        return (objects, next);
+        using StoreResponse response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null,
+            async, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
+        return Parsed(() => ParseListing(response.BodyMemory), $"listing '{prefix}' in gs://{_bucket}");
     }
 
     /// <summary>The objects of a listing page (prefixes left out) and the token of the next page, if any.</summary>

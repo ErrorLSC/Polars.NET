@@ -146,7 +146,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <summary>What the requests' credentials come from, for messages.</summary>
     private string CredentialOrigin => _credential is null ? "none: the requests go unsigned (skip_signature)" : _credential.Origin;
 
-    private StorageException Failure(StoreResponse response, string what)
+    protected override StorageException Failure(StoreResponse response, string what)
     {
         var (code, message) = StoreXml.Error(response.Body);
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message})");
@@ -190,21 +190,12 @@ internal sealed class S3Client : ObjectStoreClient
     /// <inheritdoc/>
     public override async ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
     {
-        if (length == 0) return await base.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
+        if (length == 0) return await PropertiesTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
         // A suffix range: the end of the object and, in Content-Range, its size, in one request.
         var (answer, etag) = await SendAsync(HttpMethod.Get, ObjectPath(key), With(_headers.Read, ("range", $"bytes=-{length}")),
             static async (r, a, ct) => (await HttpTransport.BufferAsync(r, retried: false, a, ct).ConfigureAwait(false), r.Headers.ETag?.ToString()),
             async, cancellationToken).ConfigureAwait(false);
-        using StoreResponse response = answer;
-        if (response.Status == HttpStatusCode.NotFound) return null;
-        if (response.Status == HttpStatusCode.RequestedRangeNotSatisfiable) // an empty object
-            return await base.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccess) throw Failure(response, $"read the end of '{key}'");
-        // Read raw: stores write an empty object's range in forms the header parser refuses ("bytes 0--1/0").
-        string? contentRange = response.ContentHeaders.NonValidated.TryGetValues("Content-Range", out var values) ? values.ToString() : null;
-        return SuffixAnswer(response.Status, contentRange, response.Body, length) is var (tail, size)
-            ? new ObjectTail(tail, size, etag)
-            : await base.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false);
+        return await SuffixTailAsync(answer, etag, key, length, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>

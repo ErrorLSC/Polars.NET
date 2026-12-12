@@ -156,6 +156,20 @@ public class S3ClientTests
     }
 
     [Fact]
+    public void Keys_up_to_start_after_are_dropped_when_a_store_ignores_it()
+    {
+        using var server = new FakeHttpServer(_ => (200, """
+            <ListBucketResult><IsTruncated>false</IsTruncated>
+              <Contents><Key>t/a</Key></Contents><Contents><Key>t/b</Key></Contents><Contents><Key>t/c</Key></Contents>
+            </ListBucketResult>
+            """));
+        var client = new S3Client(server.Url + "/bucket", "us-east-1", null, new RetrySettings(0, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(10)));
+        Assert.Equal(["t/c"], client.List("t/", delimited: false, startAfter: "t/b").Select(o => o.Key));
+        Assert.Equal(["t/a", "t/b", "t/c"], client.List("t/", delimited: false, startAfter: "t/").Select(o => o.Key));
+        Assert.Contains("start-after=t%2Fb", Assert.Single(server.Requests, r => r.PathAndQuery.Contains("start-after=t%2Fb", StringComparison.Ordinal)).PathAndQuery);
+    }
+
+    [Fact]
     public void A_truncated_listing_without_a_continuation_token_is_refused()
     {
         // A store that serves only ListObjectsV1 answers list-type=2 with a V1 page: truncated, a NextMarker, no token.
