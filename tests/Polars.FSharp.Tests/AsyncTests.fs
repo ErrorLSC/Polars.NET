@@ -362,3 +362,28 @@ type AsyncTests() =
         })
         Assert.NotNull(ex)
     }
+    [<Fact>]
+    [<Trait("Async", "Database")>]
+    member _.``A database batch stream disposed twice lets its source go once`` () =
+        task {
+            let mutable disposed = 0
+
+            let source =
+                { new System.Collections.Generic.IAsyncEnumerable<Apache.Arrow.RecordBatch> with
+                    member _.GetAsyncEnumerator(_: CancellationToken) =
+                        { new System.Collections.Generic.IAsyncEnumerator<Apache.Arrow.RecordBatch> with
+                            member _.Current = null
+                            member _.MoveNextAsync() = ValueTask<bool> false
+
+                            member _.DisposeAsync() =
+                                disposed <- disposed + 1
+                                ValueTask() } }
+
+            let batches =
+                new DbBatchAsyncEnumerator(source, CancellationToken.None, None)
+                :> System.Collections.Generic.IAsyncEnumerator<DataFrame>
+
+            do! batches.DisposeAsync()
+            do! batches.DisposeAsync()
+            Assert.Equal(1, disposed)
+        }

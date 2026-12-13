@@ -51,7 +51,7 @@ type internal DbBatchAsyncEnumerator
 
         member _.DisposeAsync() : ValueTask =
             if not isDisposed then
-                isDisposed = true |> ignore
+                isDisposed <- true
                 linkedCtsOpt |> Option.iter (fun cts -> cts.Dispose())
                 batchEnumerator.DisposeAsync()
             else
