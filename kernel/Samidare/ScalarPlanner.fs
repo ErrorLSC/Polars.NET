@@ -408,8 +408,15 @@ module internal ScalarPlanner =
             | _ -> None
 
         let evaluatedExpr = PartialEvaluator.eval expression
+        let evaluatedExpr = SubqueryPatterns.tryReduceGroups evaluatedExpr |> Option.defaultValue evaluatedExpr
 
         match evaluatedExpr with
+        // All over groups is !Any(!p) over them.
+        | MethodCall(m, null, source :: [ CleanLambda p ]) when m.Name = "All" && isGroupingType (getSequenceElementType source.Type) ->
+            let failing = Expression.Quote(Expression.Lambda(Expression.Not p.Body, p.Parameters))
+            let any = Expression.Call(typeof<Queryable>, "Any", [| getSequenceElementType source.Type |], source, failing)
+            { Terminal = ScalarTerminal.Deferred(fun () -> box (not (provider.Execute<bool> any))); Finish = castFinish<'TResult> }
+
         // =========================================================================
         // 0. Sources requiring client evaluation: LINQ-to-Objects over the enumerated rows
         // =========================================================================

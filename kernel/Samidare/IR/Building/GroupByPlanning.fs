@@ -617,6 +617,11 @@ module internal GroupByPlanning =
                                 | None -> None
 
                     let rec translateHaving (expr: Expression) : ScalarExpr option =
+                        // Inside a subquery: a part reading only an enclosing query's row, whose members are no columns of
+                        // the groups.
+                        match SubqueryTranslator.tryTranslateOuterReference ExprTranslator.tryTranslateToScalar TranslationContext.Empty expr with
+                        | Some s -> Some s
+                        | None ->
                         // A subquery of the having predicate (uncorrelated: it reads no group) is an IR subquery, replaced
                         // by the Decorrelation pass on the having filter below.
                         let irSubquery =

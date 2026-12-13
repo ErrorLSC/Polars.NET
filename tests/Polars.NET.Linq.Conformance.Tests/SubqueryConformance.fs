@@ -344,7 +344,7 @@ let ``A check inside a subquery fails only for the rows its correlation reaches`
         ScalarFunction.AssertCount { Min = 0L; Max = Some 1L; TooFew = error; TooMany = error }
     let customer (id: int64) =
         let t = Tables()
-        let one = scalarAt 2 (project (filter (t.Scan orders) (bin BinaryOp.Eq (col "Cust") (of' 2 "Cust"))) [ "a", fn check [ len; agg AggKind.First (col "Amount") ] ])
+        let one = scalarAt 2 (project (filter (t.Scan orders) (bin BinaryOp.Eq (col "Cust") (of' 2 "Cust"))) [ "a", fn check [ len; agg AggKind.First (col "Amount"); ScalarExprOps.unguarded ] ])
         let reached = existsAt 1 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Cust") (of' 1 "Id")) (bin BinaryOp.Gt one (f64 1.0))))
         t, customersWhere t (both (bin BinaryOp.Eq (col "Id") (i64 id)) reached)
     let t, plan = customer 4L
@@ -352,13 +352,123 @@ let ``A check inside a subquery fails only for the rows its correlation reaches`
     let t, plan = customer 1L
     Conformance.raises<InvalidOperationException> t plan "more than one"
 
+/// The customer's orders, and the orders of days up to the customer's number: a correlation by a key, and by a range.
+let private chosen (t: Tables) scope byKey =
+    let orders = t.Scan orders
+    if byKey then filter orders (bin BinaryOp.Eq (col "Cust") (of' scope "Id"))
+    else filter orders (bin BinaryOp.LtEq (col "Day") (of' scope "Id"))
+
+/// The sum of a column of the rows each customer gets, the rows made by `rows` from the chosen orders.
+let private sums byKey (name: string) (rows: LogicalPlan -> LogicalPlan) (expected: int64 list) =
+    let t = Tables()
+    let value = scalarAt 1 (project (rows (chosen t 1 byKey)) [ "s", agg AggKind.Sum (col name) ])
+    Conformance.rowsInOrder t (project (t.Scan custs) [ "Id", col "Id"; "s", value ]) (List.mapi (fun i (s: int64) -> [ box (int64 i + 1L); box s ]) expected)
+
+[<Fact>]
+let ``Operators over several rows run for each outer row's rows apart`` () =
+    let byDay plan = LogicalPlan.Sort(plan, [ { asc (col "Day") with Descending = true }; asc (col "OrderId") ])
+    // By a key: customer 1 has orders 1 and 2, customer 2 orders 3 and 4, customer 4 order 6.
+    sums true "OrderId" (fun p -> LogicalPlan.Limit(byDay p, 0L, 1u)) [ 2L; 4L; 0L; 6L; 0L ]
+    sums true "OrderId" (fun p -> LogicalPlan.Limit(byDay p, 1L, 5u)) [ 1L; 3L; 0L; 0L; 0L ]
+    sums true "OrderId" (fun p -> LogicalPlan.Limit(p, -1L, 1u)) [ 2L; 4L; 0L; 6L; 0L ]
+    sums true "OrderId" (fun p -> LogicalPlan.Limit(p, -2L, 1u)) [ 1L; 3L; 0L; 0L; 0L ]
+    sums false "OrderId" (fun p -> LogicalPlan.Limit(p, -4L, 3u)) [ 4L; 10L; 12L; 12L; 12L ]
+    sums true "OrderId" (fun p -> LogicalPlan.SkipLast(p, 1u)) [ 1L; 3L; 0L; 0L; 0L ]
+    sums true "OrderId" (fun p -> LogicalPlan.Limit(LogicalPlan.Reverse p, 0L, 1u)) [ 2L; 4L; 0L; 6L; 0L ]
+    sums true "i" (fun p -> LogicalPlan.WithRowIndex(p, "i", Some 5u)) [ 11L; 11L; 0L; 5L; 0L ]
+    // By a range: orders 1, 3, 5 for customer 1, then 2 and 6, then all.
+    sums false "OrderId" (fun p -> LogicalPlan.Limit(byDay p, 0L, 2u)) [ 4L; 8L; 6L; 6L; 6L ]
+    sums false "OrderId" (fun p -> LogicalPlan.SkipLast(byDay p, 2u)) [ 1L; 9L; 13L; 13L; 13L ]
+    sums false "i" (fun p -> LogicalPlan.WithRowIndex(p, "i", None)) [ 3L; 10L; 15L; 15L; 15L ]
+    for keep in [ true; false ] do
+        let distinct p =
+            if keep then LogicalPlan.Distinct(p, Some [ "Day" ], DistinctKeep.First, true)
+            else LogicalPlan.Distinct(project p [ "Day", col "Day" ], None, DistinctKeep.Any, false)
+        sums true "Day" distinct [ 3L; 4L; 0L; 2L; 0L ]
+        sums false "Day" distinct [ 1L; 3L; 6L; 6L; 6L ]
+    let perDay p = LogicalPlan.GroupBy(p, [ col "Day" ], [ "n", bin BinaryOp.Multiply (ScalarExpr.Cast(len, LogicalTypes.Int64, false)) (agg AggKind.Max (col "Day")) ], Some(bin BinaryOp.Gt (agg AggKind.Min (col "Day")) (i64 1L)), true)
+    sums true "n" perDay [ 2L; 3L; 0L; 2L; 0L ]
+    sums false "n" perDay [ 0L; 4L; 7L; 7L; 7L ]
+
+[<Fact>]
+let ``Windows and frame functions read each outer row's rows apart`` () =
+    let running p = LogicalPlan.WithColumns(p, [ "r", fn ScalarFunction.CumSum [ col "Day"; bool false ] ])
+    sums true "r" running [ 4L; 5L; 0L; 2L; 0L ]
+    sums false "r" running [ 6L; 20L; 33L; 33L; 33L ]
+    let total p = LogicalPlan.WithColumns(p, [ "w", ScalarExpr.Window(agg AggKind.Sum (col "OrderId"), [ col "Day" ], []) ])
+    sums true "w" total [ 3L; 7L; 0L; 6L; 0L ]
+    sums false "w" total [ 27L; 43L; 47L; 47L; 47L ]
+    // A filter over other rows: the rows of more than a third of their own count.
+    let share p = filter (LogicalPlan.WithColumns(p, [ "n", fn ScalarFunction.CumCount [ col "OrderId"; bool false ] ])) (bin BinaryOp.Gt (bin BinaryOp.Multiply (ScalarExpr.Cast(col "n", LogicalTypes.Int64, false)) (i64 3L)) (ScalarExpr.Cast(len, LogicalTypes.Int64, false)))
+    sums true "OrderId" share [ 3L; 7L; 0L; 6L; 0L ]
+    sums false "OrderId" share [ 8L; 16L; 18L; 18L; 18L ]
+
+[<Fact>]
+let ``Joins and unions of rows that the outer row chooses`` () =
+    let count (t: Tables) plan (expected: int64 list) =
+        Conformance.rowsInOrder t
+            (project (t.Scan custs) [ "Id", col "Id"; "n", scalarAt 1 (project plan [ "n", len ]) ])
+            (List.mapi (fun i (n: int64) -> [ box (int64 i + 1L); box n ]) expected)
+    let join how left right on = LogicalPlan.Join(left, right, [ col on ], [ col on ], how, None, JoinKeyCoalescing.KeepBoth, false, true)
+    // The customer's orders with the orders of the same day up to the customer's number.
+    let sides (t: Tables) = chosen t 1 true, filter (t.Scan orders) (both (bin BinaryOp.LtEq (col "Day") (of' 1 "Id")) (bin BinaryOp.NotEq (col "OrderId") (of' 1 "Id")))
+    for how, expected in [ JoinKind.Inner, [ 2L; 3L; 0L; 2L; 0L ]; JoinKind.Left, [ 3L; 4L; 0L; 2L; 0L ]; JoinKind.Semi, [ 1L; 1L; 0L; 1L; 0L ]; JoinKind.Anti, [ 1L; 1L; 0L; 0L; 0L ] ] do
+        let t = Tables()
+        let l, r = sides t
+        count t (join how l r "Day") expected
+    // A null key matches nothing, though the outer values, joined beside it, match theirs; here all read the number.
+    let t = Tables()
+    count t (join JoinKind.Left (chosen t 1 false) (chosen t 1 false) "Cust") [ 3L; 7L; 10L; 10L; 10L ]
+    let t = Tables()
+    count t (join JoinKind.Anti (chosen t 1 false) (chosen t 1 false) "Cust") [ 1L; 1L; 1L; 1L; 1L ]
+    // Only the right side of an anti join reads the outer row: every order is tested for every customer.
+    let t = Tables()
+    count t (join JoinKind.Anti (t.Scan orders) (chosen t 1 true) "Day") [ 1L; 2L; 6L; 4L; 6L ]
+    let t = Tables()
+    let l, r = sides t
+    count t (LogicalPlan.Join(l, r, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true)) [ 4L; 8L; 0L; 5L; 0L ]
+    for isAll, expected in [ true, [ 5L; 7L; 6L; 7L; 6L ]; false, [ 2L; 3L; 3L; 3L; 3L ] ] do
+        let t = Tables()
+        count t (LogicalPlan.Union(project (chosen t 1 true) [ "d", col "Day" ], project (chosen t 1 false) [ "e", col "Day" ], isAll)) expected
+
+[<Fact>]
+let ``What a limit or a having keeps decides whether a row is there, and what a check counts`` () =
+    let t = Tables()
+    Conformance.rowsInOrder t (customersWhere t (existsAt 1 (LogicalPlan.Limit(chosen t 1 true, 1L, 1u)))) (ids [ 1L; 2L ])
+    let t = Tables()
+    Conformance.rowsInOrder t (customersWhere t (existsAt 1 (LogicalPlan.Limit(chosen t 1 true, 0L, 1u)))) (ids [ 1L; 2L; 4L ])
+    for byKey, expected in [ true, []; false, [ 1L; 2L; 3L; 4L; 5L ] ] do
+        let t = Tables()
+        let busyDays = LogicalPlan.GroupBy(chosen t 1 byKey, [ col "Day" ], [ "n", len ], Some(bin BinaryOp.Gt len (ScalarExpr.Literal(LiteralValue.UInt32 1u))), true)
+        Conformance.rowsInOrder t (customersWhere t (existsAt 1 busyDays)) (ids expected)
+    // The check sees the one row the limit leaves, not the customer's two.
+    let t = Tables()
+    let tooMany = { Kind = QueryErrorKind.InvalidOperation; Message = "two" }
+    let check = fn (ScalarFunction.AssertCount { Min = 0L; Max = Some 1L; TooFew = tooMany; TooMany = tooMany }) [ len; agg AggKind.First (col "OrderId"); ScalarExprOps.unguarded ]
+    Conformance.rowsInOrder t
+        (project (t.Scan custs) [ "Id", col "Id"; "v", scalarAt 1 (project (LogicalPlan.Limit(chosen t 1 true, 0L, 1u)) [ "v", check ]) ])
+        [ [ 1L; 1L ]; [ 2L; 3L ]; [ 3L; null ]; [ 4L; 6L ]; [ 5L; null ] ]
+
+[<Fact>]
+let ``A value of one row, and a value beside its aggregates, read the outer row`` () =
+    let t = Tables()
+    let last = LogicalPlan.Limit(LogicalPlan.Sort(chosen t 1 true, [ { asc (col "Day") with Descending = true } ]), 0L, 1u)
+    Conformance.rowsInOrder t (project (t.Scan custs) [ "Id", col "Id"; "v", scalarAt 1 (project last [ "OrderId", col "OrderId" ]) ]) [ [ 1L; 2L ]; [ 2L; 4L ]; [ 3L; null ]; [ 4L; 6L ]; [ 5L; null ] ]
+    let t = Tables()
+    Conformance.raises<InvalidOperationException> t (project (t.Scan custs) [ "v", scalarAt 1 (project (chosen t 1 true) [ "OrderId", col "OrderId" ]) ]) "A scalar subquery yielded more than one row."
+    for byKey, expected in [ true, [ 3L; 14L; 0L; 24L; 0L ]; false, [ 9L; 34L; 63L; 84L; 105L ] ] do
+        let t = Tables()
+        let value = bin BinaryOp.Multiply (agg AggKind.Sum (col "OrderId")) (of' 1 "Id")
+        Conformance.rowsInOrder t (project (t.Scan custs) [ "v", scalarAt 1 (project (chosen t 1 byKey) [ "v", value ]) ]) (expected |> List.map (fun v -> [ box v ]))
+    let t = Tables()
+    let value = bin BinaryOp.Multiply (agg AggKind.Sum (col "OrderId")) (of' 1 "Id")
+    Conformance.rowsInOrder t (project (t.Scan custs) [ "v", scalarAt 1 (project (t.Scan orders) [ "v", value ]) ]) [ for i in 1L .. 5L -> [ box (21L * i) ] ]
+
 [<Fact>]
 let ``Shapes the pass does not replace are reported`` () =
     let t = Tables()
-    // Correlation under a limit (a correlated top-N).
-    Conformance.unsupported (customersWhere t (exists (LogicalPlan.Limit(ordersOf t, 0L, 1u))))
+    // Correlation on a side of a full join.
+    let full = LogicalPlan.Join(ordersOf t, t.Scan orders, [ col "Day" ], [ col "Day" ], JoinKind.Full, None, JoinKeyCoalescing.KeepBoth, false, true)
+    Conformance.unsupported (customersWhere t (exists full))
     // The same one subquery further in.
-    let byDay = LogicalPlan.Limit(filter (t.Scan orders) (bin BinaryOp.Eq (col "Day") (of' 2 "Day")), 0L, 1u)
-    Conformance.unsupported (customersWhere t (exists (filter (ordersOf t) (existsAt 2 byDay))))
-    // A correlated scalar that is not an aggregate.
-    Conformance.unsupported (project (t.Scan custs) [ "v", scalar (project (ordersOf t) [ "Amount", col "Amount" ]) ])
+    Conformance.unsupported (customersWhere t (exists (filter (ordersOf t) (existsAt 2 (LogicalPlan.HorizontalConcat [ filter (t.Scan orders) (bin BinaryOp.Eq (col "Day") (of' 2 "Day")) ])))))

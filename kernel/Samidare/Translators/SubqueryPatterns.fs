@@ -162,6 +162,86 @@ module internal SubqueryPatterns =
             ExtraWhereLambdaOpt: LambdaExpression option
         }
 
+    let private elementTypeOf (seq: Expression) : Type = ClrTypeHelper.TryGetEnumerableElementType seq.Type
+
+    /// Whether the sequence's elements are the groups of a `GroupBy(key)` without a result selector. Those of RollUp, Cube
+    /// and GroupingSets are not: these operators need a Select of their own, and say so.
+    let private isGroups (seq: Expression) : bool =
+        let rec isGroupBy (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | MethodCall(m, null, source :: _) ->
+                (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>) && (m.Name = "GroupBy" || isGroupBy source)
+            | :? MethodCallExpression -> false
+            | _ -> true
+        match elementTypeOf seq with
+        | null -> false
+        | element -> ScopeNavigation.isGroupingType element && isGroupBy seq
+
+    let private overSequence (name: string) (typeArguments: Type array) (seq: Expression) (arguments: Expression list) : Expression =
+        let operators = if typeof<IQueryable>.IsAssignableFrom seq.Type then typeof<Queryable> else typeof<Enumerable>
+        Expression.Call(operators, name, typeArguments, Array.ofList (seq :: arguments))
+
+    /// Count, Any, or an aggregate of a value, over the groups of a GroupBy, over one value per group instead: the plan of
+    /// groups themselves holds the rows to group, not a row per group. None for another expression.
+    let tryReduceGroups (expr: Expression) : Expression option =
+        let select (groups: Expression) (selector: LambdaExpression) =
+            overSequence "Select" [| elementTypeOf groups; selector.ReturnType |] groups [ selector ]
+        let counted (groups: Expression) =
+            let group = elementTypeOf groups
+            let g = Expression.Parameter(group, "group")
+            select groups (Expression.Lambda(Expression.Call(typeof<Enumerable>, "Count", [| ClrTypeHelper.TryGetEnumerableElementType group |], g), g))
+        match ExpressionPatterns.unwrap expr with
+        | MethodCall(m, null, groups :: rest) when (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>) && isGroups groups ->
+            match m.Name, rest with
+            | ("Count" | "LongCount" | "Any"), [] -> Some(overSequence m.Name [| typeof<int> |] (counted groups) [])
+            | ("Count" | "LongCount" | "Any"), [ CleanLambda predicate ] ->
+                let kept = overSequence "Where" [| elementTypeOf groups |] groups [ predicate ]
+                Some(overSequence m.Name [| typeof<int> |] (counted kept) [])
+            | ("Min" | "Max"), [ CleanLambda selector ] when ClrTypeHelper.IsScalarType selector.ReturnType ->
+                Some(overSequence m.Name [| selector.ReturnType |] (select groups selector) [])
+            | ("Sum" | "Average"), [ CleanLambda selector ] -> Some(overSequence m.Name [||] (select groups selector) [])
+            | _ -> None
+        | _ -> None
+
+    let private isNull' (e: Expression) =
+        match ExpressionPatterns.unwrap e with
+        | :? ConstantExpression as c -> isNull c.Value
+        | _ -> false
+
+    /// An element asked for in another way than the translators read, or None:
+    /// - `seq.FirstOrDefault() == null` over rows is `!seq.Any()`;
+    /// - a member of `seq.MaxBy(key)` is that of the first row ordered by the key (a key that cannot be null: MinBy and
+    ///   MaxBy pass over null keys).
+    let tryRewriteElement (expr: Expression) : Expression option =
+        let isRow (t: Type) = not t.IsValueType && not (ClrTypeHelper.IsScalarType t)
+        let any (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | MethodCall(m, null, seq :: rest) when
+                (m.Name = "FirstOrDefault" || m.Name = "LastOrDefault")
+                && (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>)
+                && isRow m.ReturnType && not (isGroups seq) ->
+                match rest with
+                | [] -> Some(overSequence "Any" [| elementTypeOf seq |] seq [])
+                | [ CleanLambda predicate ] -> Some(overSequence "Any" [| elementTypeOf seq |] seq [ predicate ])
+                | _ -> None
+            | _ -> None
+        match expr with
+        | :? BinaryExpression as b when b.NodeType = ExpressionType.Equal || b.NodeType = ExpressionType.NotEqual ->
+            let found = if isNull' b.Right then any b.Left elif isNull' b.Left then any b.Right else None
+            found |> Option.map (fun a -> if b.NodeType = ExpressionType.Equal then Expression.Not a :> Expression else a)
+        | :? MemberExpression as me when not (isNull me.Expression) ->
+            match ExpressionPatterns.unwrap me.Expression with
+            | MethodCall(m, null, [ seq; CleanLambda key ]) when
+                (m.Name = "MaxBy" || m.Name = "MinBy")
+                && (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>)
+                && isRow m.ReturnType && not (isGroups seq)
+                && key.ReturnType.IsValueType && isNull (Nullable.GetUnderlyingType key.ReturnType) ->
+                let element = elementTypeOf seq
+                let sorted = overSequence (if m.Name = "MaxBy" then "OrderByDescending" else "OrderBy") [| element; key.ReturnType |] seq [ key ]
+                Some(Expression.MakeMemberAccess(overSequence "FirstOrDefault" [| element |] sorted [], me.Member))
+            | _ -> None
+        | _ -> None
+
     let private isAggReductionMethod (name: string) : bool =
         match name with
         | "Average"
@@ -247,8 +327,9 @@ module internal SubqueryPatterns =
 
             let extractSeqAndSelector seqExpr =
                 match ExpressionPatterns.unwrap seqExpr with
-                | MethodCall(mSel, null, [ src; CleanLambda selLam ]) when mSel.Name = "Select" -> src, Some selLam
-                | MethodCall(mSel, src, [ CleanLambda selLam ]) when mSel.Name = "Select" -> src, Some selLam
+                // A selector over groups makes one sequence with its grouping: the groups have no plan of their own.
+                | MethodCall(mSel, null, [ src; CleanLambda selLam ]) when mSel.Name = "Select" && not (isGroups src) -> src, Some selLam
+                | MethodCall(mSel, src, [ CleanLambda selLam ]) when mSel.Name = "Select" && not (isGroups src) -> src, Some selLam
                 | other -> other, None
 
             match mc.Object, mc.Arguments |> Seq.toList with

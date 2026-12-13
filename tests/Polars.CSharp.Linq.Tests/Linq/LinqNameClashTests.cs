@@ -227,10 +227,73 @@ public class LinqNameClashTests
                     ParameterExpression x = Parameter(q.ElementType);
                     // Inside, the row's own name may be taken; the parameters are still two.
                     LambdaExpression matches = Lambda(other, y => Matches(y, [x], 2));
+                    if (_random.Next(2) == 0) return OverChosenRows(q, other, x, kind == 14);
                     if (kind == 14) return Call("Where", q, Expression.Lambda(OverSequence("Any", other.Expression, other.ElementType, matches), x));
                     Expression sum = OverSequence("Sum", OverSequence("Where", other.Expression, other.ElementType, matches), other.ElementType, Lambda(other, Path));
                     return Call("Select", q, Expression.Lambda(New(_pairs[_random.Next(2)], x, sum), x));
                 }
+            }
+        }
+
+        /// <summary>
+        /// Any, a sum or the first value of rows the row around chooses, by a key or a range, then sorted and cut, made distinct,
+        /// grouped, joined or added to.
+        /// </summary>
+        private IQueryable OverChosenRows(IQueryable q, IQueryable other, ParameterExpression x, bool isFilter)
+        {
+            Expression rows = Chosen(other);
+            switch (_random.Next(6))
+            {
+                case 0:
+                    rows = Over("Take", Sorted(rows), [Element(rows)], Expression.Constant(1 + _random.Next(3)));
+                    break;
+                case 1:
+                    rows = Over("Distinct", Mapped(rows, Of(Element(rows), y => New(_values[0], Path(y), Path(y)))), [null]);
+                    break;
+                case 2:
+                {
+                    LambdaExpression key = Of(Element(rows), Path);
+                    Type group = typeof(IGrouping<,>).MakeGenericType(typeof(int), Element(rows));
+                    LambdaExpression summed = Of(Element(rows), Path);
+                    Expression groups = Over("GroupBy", rows, [Element(rows), typeof(int)], key);
+                    rows = Mapped(groups, Of(group, g => New(_values[0], Expression.Property(g, "Key"), OverSequence("Sum", g, Element(g), summed))));
+                    break;
+                }
+                case 3:
+                {
+                    Expression right = _random.Next(2) == 0 ? Chosen(Other(1)) : Other(1).Expression;
+                    LambdaExpression l = Of(Element(rows), Path), r = Of(Element(right), Path);
+                    LambdaExpression pair = PairOf(Element(rows), Element(right), _pairs[3]);
+                    rows = Over("Join", rows, [Element(rows), Element(right), typeof(int), pair.ReturnType], right, l, r, pair);
+                    break;
+                }
+                case 4:
+                {
+                    Expression Values(Expression of) => Mapped(of, Of(Element(of), y => New(_values[0], Path(y), Path(y))));
+                    rows = Over(_random.Next(2) == 0 ? "Concat" : "Union", Values(rows), [null], Values(_random.Next(2) == 0 ? Chosen(Other(1)) : Other(1).Expression));
+                    break;
+                }
+            }
+            if (isFilter) return Call("Where", q, Expression.Lambda(OverSequence("Any", rows, Element(rows), Of(Element(rows), y => Expression.GreaterThan(Path(y), Path(x)))), x));
+            Expression value = _random.Next(3) == 0
+                ? Over("FirstOrDefault", Mapped(Sorted(rows), Of(Element(rows), Path)), [null])
+                : OverSequence("Sum", rows, Element(rows), Of(Element(rows), Path));
+            return Call("Select", q, Expression.Lambda(New(_pairs[_random.Next(2)], x, value), x));
+
+            static Type Element(Expression of) => of.Type.GetInterfaces().Prepend(of.Type).First(t => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(IEnumerable<>)).GetGenericArguments()[0];
+            LambdaExpression Of(Type element, Func<ParameterExpression, Expression> body) { ParameterExpression p = Parameter(element); return Expression.Lambda(body(p), p); }
+            // A type argument left out is the sequence's element.
+            static Expression Over(string method, Expression of, Type[] types, params Expression[] rest) =>
+                Expression.Call(typeof(IQueryable).IsAssignableFrom(of.Type) ? typeof(Queryable) : typeof(Enumerable), method, [.. types.Select(t => t ?? Element(of))], [of, .. rest]);
+            Expression Mapped(Expression of, LambdaExpression selector) => Over("Select", of, [Element(of), selector.ReturnType], [selector]);
+            Expression Chosen(IQueryable from) => OverSequence("Where", from.Expression, from.ElementType, Of(from.ElementType, y => _random.Next(2) == 0 ? Expression.Equal(Path(y), Path(x)) : Expression.GreaterThanOrEqual(Path(y), Path(x))));
+            // By every value, so that rows left in any order among themselves are alike.
+            Expression Sorted(Expression of)
+            {
+                ParameterExpression p = Parameter(Element(of));
+                Expression[] keys = [.. Paths(p, values: true)];
+                Expression sorted = Over("OrderBy", of, [p.Type, typeof(int)], [Expression.Lambda(keys[0], p)]);
+                return keys.Skip(1).Aggregate(sorted, (o, k) => Over("ThenBy", o, [p.Type, typeof(int)], [Expression.Lambda(k, p)]));
             }
         }
 

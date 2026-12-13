@@ -70,7 +70,7 @@ let private exactlyOne =
     }
 
 let private single (t: Tables) (pred: ScalarExpr) (check: CountCheck) =
-    project (filter (t.Scan rows) pred) [ "v", fn (ScalarFunction.AssertCount check) [ len; agg AggKind.First (col "V") ] ]
+    project (filter (t.Scan rows) pred) [ "v", fn (ScalarFunction.AssertCount check) [ len; agg AggKind.First (col "V"); ScalarExprOps.unguarded ] ]
 
 [<Fact>]
 let ``AssertCount yields its value when the count is in range`` () =
@@ -87,9 +87,19 @@ let ``AssertCount fails the query with the check's error`` () =
         (single t (bin BinaryOp.Gt (col "Id") (i64 9L)) { exactlyOne with Max = None; TooFew = outOfRange })
         "Specified argument was out of the range of valid values. (Parameter 'index')"
 
-/// Expressions are evaluated whole, without short-circuit: an AssertCount is checked once whenever its plan runs,
-/// even where the logic around it (`false AND ...`, an empty outer relation) would never read its value. This is
-/// stricter than LINQ to Objects, never laxer.
+/// A row whose guard is not true is not checked.
+[<Fact>]
+let ``AssertCount checks the rows its guard lets through`` () =
+    let t = Tables()
+    let checkedWhere guard = project (t.Scan rows) [ "v", fn (ScalarFunction.AssertCount { exactlyOne with Min = 2L; Max = None }) [ col "Id"; col "Id"; guard ] ]
+    let guarded = checkedWhere (bin BinaryOp.Gt (col "Id") (i64 1L))
+    Conformance.rowsInAnyOrder t (project (filter guarded (bin BinaryOp.Gt (col "v") (i64 1L))) [ "n", len ]) [ [ int64 (rows.Length - 1) ] ]
+    let t = Tables()
+    let checkedWhere guard = project (t.Scan rows) [ "v", fn (ScalarFunction.AssertCount { exactlyOne with Min = 2L; Max = None }) [ col "Id"; col "Id"; guard ] ]
+    Conformance.raises<InvalidOperationException> t (checkedWhere (bool true)) "Sequence contains no elements"
+
+/// Without a guard an AssertCount is checked once whenever its plan runs, even where the logic around it (`false AND
+/// ...`, an empty outer relation) would never read its value.
 [<Fact>]
 let ``AssertCount is checked without short-circuit`` () =
     let t = Tables()

@@ -575,7 +575,7 @@ module internal EnumResolution =
                 let value = ScalarExpr.Aggregation(kind, Some inner', distinct)
                 ScalarExpr.Function(
                     ScalarFunction.AssertCount { Min = 0L; Max = Some 0L; TooFew = overflow; TooMany = overflow },
-                    [ overflowed; value ],
+                    [ overflowed; value; ScalarExprOps.unguarded ],
                     typeOf value)
         // The least / greatest of names is the name of the least / greatest value (an engine's min_by / max_by: a
         // function over the rows that gives one value, which an aggregation context keeps as one).

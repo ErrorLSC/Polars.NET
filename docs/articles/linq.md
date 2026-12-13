@@ -783,8 +783,10 @@ var rows = df.AsQueryable<Row>()
 A condition over captured values alone is decided before the query runs, and the part it leaves out is never evaluated:
 `Where(x => range == null || x.N > range.Min)` runs in the engine whether `range` is null or not.
 
-The checks behind `First` / `Single` subqueries are the exception. They run once for the whole query, even when
-`&&` or an empty outer table means LINQ to Objects would never reach them.
+The checks behind `First` / `Last` / `Single` subqueries follow the same rule when the subquery reads the outer row:
+`lines.Any(l => l.Id == o.Id) ? lines.First(l => l.Id == o.Id).Item : "none"` does not fail for an order without lines.
+A subquery that reads no outer row runs, and is checked, once for the whole query, even when `&&` or an empty outer table
+means LINQ to Objects would never reach it.
 
 ### Dates and times
 
@@ -905,7 +907,7 @@ Config.withConfig [ Config.disallowUdfPushdown true ] (fun () ->
 
 The provider compiles a query into a backend-neutral logical plan (IR), optimizes that plan, and only then lowers it to a Polars `LazyFrame`. All 22 TPC-H and 99 TPC-DS queries are written as LINQ in the test suite and run without client-side fallback. `query.ExplainLogicalPlan()` prints the IR plan, and `query.Explain()` prints the native plan Polars runs.
 
-Before the passes run, correlated subqueries (`Any`, `All`, `Count`, aggregates over another queryable) are decorrelated into joins. They may hold subqueries of their own, to any depth, and each may read the row of any query around it. A subquery that reads an outer row beneath its own `OrderBy`, `Take`, `GroupBy` or `Join` is not translated. The compiled plan is kept in a query plan cache, so repeating a query shape skips compilation.
+Before the passes run, correlated subqueries (`Any`, `All`, `Count`, aggregates over another queryable) are decorrelated into joins. They may hold subqueries of their own, to any depth, and each may read the row of any query around it. They may sort, limit, group, join and combine the rows they choose (`OrderBy(..).First()`, `Take(3)`, `Distinct()`, `GroupBy(..)`, `Union(..)`): each runs once, for all the outer rows together. Where the choice is by equality (`l.OrderId == o.Id`) the rows are grouped by that key; a choice by a range alone (`l.Day <= o.Day`) pairs the rows with each distinct outer value first, which costs accordingly. A subquery under `Zip`, a full or an as-of join, and a whole element in the result (`q.First()` without a member) are not translated. The compiled plan is kept in a query plan cache, so repeating a query shape skips compilation.
 
 | Pass | Effect |
 | :--- | :--- |

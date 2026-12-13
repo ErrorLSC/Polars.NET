@@ -173,7 +173,7 @@ entry order: `{a: 1, b: 2}` and `{b: 2, a: 1}` are two values.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
-**`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value]`), `RequireListed`,
+**`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
 `CheckedNarrow`, `CheckedRescale`, `CheckedCast` (see Casts), `CheckedDivide` (see Checked division) and
 `AggKind.CheckedSum` (see Checked sums). `AssertCount` yields the value when the count (any 64-bit integer: a
 row count, an overflow flag) lies in range. Otherwise the query fails with the check's `QueryError`, which the
@@ -183,13 +183,14 @@ value is used, and never constant-folded. A backend that cannot raise answers
 time and marks the compilation so its plan is not cached.
 
 **No short-circuit.** Expressions are evaluated whole: both sides of `And` / `Or` and both branches of a
-`Conditional`, for every row. An `AssertCount` is therefore checked once whenever its plan runs, even where
-the logic around it (`false AND ...`, an empty outer relation) would never read its value. For `AssertCount` this is
-stricter than LINQ to Objects, never laxer: whenever LINQ raises, so does the query. Row by row, `CheckedNarrow`,
-`CheckedRescale`, `CheckedCast` and `CheckedDivide` restore short-circuit evaluation with a guard.
+`Conditional`, for every row. The raising functions restore short-circuit evaluation row by row with a guard. The count
+check of a subquery that reads no outer row is no such row: its one value is computed, and checked, once whenever the
+plan runs, even where the logic around it (`false AND ...`, an empty outer relation) would never read it. The check of a
+correlated one is made for each outer row under its guard; a row that another condition of the same filter drops
+may not be checked, whichever of the two is written first.
 
-**Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`) and `CheckedDivide`
-(`[dividend; divisor; guard]`) raise only on rows
+**Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`), `CheckedDivide`
+(`[dividend; divisor; guard]`) and `AssertCount` raise only on rows
 where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
 raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
 its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The
@@ -398,7 +399,9 @@ subquery's row (multi-level correlation).
 No backend evaluates a subquery. `Passes/Decorrelation` replaces each one by joins (semi, anti, or a left join that
 attaches its value as a column) before the plan is optimized or lowered, and reports the shapes it cannot replace,
 which the frontend then evaluates otherwise. The optimizer passes never see a subquery. Nested subqueries are replaced
-from the outermost in. One whose rows read its outer row other than in a filter's plain conditions (in a projection, or
+from the outermost in. An operator over several rows of a correlated subquery (a limit, a distinct, a grouping, a
+window) runs for all the outer rows at once: over the rows of each value of the correlation's inner sides, or of each
+combination of outer values. One whose rows read its outer row other than in a filter's plain conditions (in a projection, or
 in a subquery inside) is evaluated once per distinct combination of the outer values it reads, and joined back on them
 with nulls equal; NaN and -0.0 match as grouping keys do, so where outer rows differ in the sign of a zero alone, the
 subquery reads one of the two zeros for both (an expression telling them apart, `1 / x`, sees that one's sign).

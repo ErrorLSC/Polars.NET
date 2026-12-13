@@ -248,7 +248,7 @@ module internal SubqueryTranslator =
                         let guarded =
                             match check with
                             | Some c ->
-                                ScalarExpr.Function(ScalarFunction.AssertCount c, [ ScalarExpr.Aggregation(AggKind.Len, None, false); element ], LogicalType.Unknown)
+                                ScalarExpr.Function(ScalarFunction.AssertCount c, [ ScalarExpr.Aggregation(AggKind.Len, None, false); element; ScalarExprOps.unguarded ], LogicalType.Unknown)
                             | None -> element
                         ScalarExpr.Subquery(scopeId, LogicalPlan.Project(rows, [ (column, guarded) ]), SubqueryKind.Scalar)))
             | _ -> None
@@ -274,7 +274,7 @@ module internal SubqueryTranslator =
     /// compile natively.
     let rec tryTranslateSubquery (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         if not (CompilationScope.TryCurrent |> Option.exists (fun s -> s.AllowSubqueries))
-           || not (looksLikeSubquery expr)
+           || not (looksLikeSubquery expr || (SubqueryPatterns.tryRewriteElement expr).IsSome)
            || not (SubqueryPatterns.containsSubquery expr)
            || SubqueryPatterns.isInMemoryScalarContains expr
         then
@@ -283,6 +283,7 @@ module internal SubqueryTranslator =
             let expr = renameApart ctx expr
             // All and DefaultIfEmpty aggregates are first rewritten to the shapes below.
             let rewritten = SubqueryPatterns.rewriteAllAsNotAny (SubqueryPatterns.rewriteDefaultIfEmptyAggs expr)
+            let rewritten = SubqueryPatterns.tryReduceGroups rewritten |> Option.orElseWith (fun () -> SubqueryPatterns.tryRewriteElement rewritten) |> Option.defaultValue rewritten
             if not (obj.ReferenceEquals(rewritten, expr)) then
                 eval ctx rewritten
             else

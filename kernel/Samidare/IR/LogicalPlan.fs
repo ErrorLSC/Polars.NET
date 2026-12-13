@@ -255,10 +255,13 @@ module internal LogicalPlanOps =
             match expr with
             | ScalarExpr.OuterColumn(s, _, _) -> Set.singleton s
             | ScalarExpr.Subquery(s, inner, _) ->
-                let rec ofPlan (p: LogicalPlan) = Set.unionMany ((expressionsOf p |> List.map scopesOf) @ (getInputs p |> List.map ofPlan))
-                Set.add s (ofPlan inner)
+                Set.add s (planScopes inner)
             | _ -> Set.empty
         Set.unionMany (own :: (ScalarExprOps.children expr |> List.map scopesOf))
+
+    /// The scope numbers a plan's expressions mention.
+    and planScopes (plan: LogicalPlan) : Set<int> =
+        Set.unionMany ((expressionsOf plan |> List.map scopesOf) @ (getInputs plan |> List.map planScopes))
 
     let rec private readsRowBeyond (held: Set<int>) (e: ScalarExpr) : bool =
         match e with

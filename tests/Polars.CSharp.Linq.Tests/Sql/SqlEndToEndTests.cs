@@ -242,6 +242,20 @@ public class SqlEndToEndTests
     [InlineData("SELECT g, o FROM t WHERE EXISTS (WITH c AS (SELECT * FROM t a WHERE a.g = t.g) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM u WHERE u.k = c.k AND u.k <> t.o)) ORDER BY g, o")]
     [InlineData("SELECT g, o FROM t WHERE EXISTS (SELECT 1 FROM t a WHERE a.g = t.g AND EXISTS (SELECT 1 FROM u WHERE u.k = a.k AND NOT EXISTS (SELECT 1 FROM t b WHERE b.o = u.k AND b.g = a.g AND b.k = t.k))) ORDER BY g, o")]
     [InlineData("SELECT g, sum(o) AS s FROM t GROUP BY g HAVING EXISTS (SELECT 1 FROM u WHERE u.k = t.g AND EXISTS (SELECT 1 FROM t a WHERE a.g = t.g AND a.o = u.k)) ORDER BY g")]
+    // A limit, a DISTINCT, a grouping, a set operation, a window or an outer join over rows the outer row chooses.
+    [InlineData("SELECT g, o, (SELECT a.d FROM t a WHERE a.g = t.g ORDER BY a.o DESC LIMIT 1) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT a.o FROM t a WHERE a.g <= t.g ORDER BY a.g DESC, a.o LIMIT 1 OFFSET 2) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT sum(b.o) FROM (SELECT a.o FROM t a WHERE a.g >= t.g ORDER BY a.g, a.o LIMIT 3) b) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o FROM t WHERE o IN (SELECT a.o FROM t a WHERE a.g = t.g ORDER BY a.o DESC LIMIT 2) ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT count(*) FROM (SELECT DISTINCT a.o, a.k FROM t a WHERE a.g <> t.g) b) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o FROM t WHERE EXISTS (SELECT a.g FROM t a WHERE a.o >= t.o GROUP BY a.g HAVING count(*) > t.g) ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT max(n) FROM (SELECT count(*) AS n FROM t a WHERE a.g = t.g GROUP BY a.k) b) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o FROM t WHERE EXISTS (SELECT 1 FROM (SELECT count(*) AS n FROM t a WHERE a.k = t.k) b WHERE b.n = 0) ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT count(*) FROM (SELECT a.k FROM t a WHERE a.g = t.g UNION SELECT u.k FROM u WHERE u.k <> t.o) b) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY a.o, a.g) AS r, a.k FROM t a WHERE a.g <= t.g) b WHERE b.k IS NOT NULL) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT u.label FROM u WHERE u.k = t.g AND u.label <> 'deux') AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT sum(a.o) * t.o + t.g FROM t a WHERE a.g = t.g) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT count(u.k) FROM t a LEFT JOIN u ON a.k = u.k WHERE a.g = t.g) AS v FROM t ORDER BY g, o")]
     public void Gives_DuckDBs_rows(string sql)
     {
         var (dir, catalog) = Data.Value;
@@ -266,6 +280,23 @@ public class SqlEndToEndTests
         Assert.Equal("5", Assert.Single(Assert.Single(joined)));
         var filtered = TpcdsSqlResultTests.Run(catalog, "SELECT v FROM (SELECT v FROM (VALUES ('5'), ('x')) w(v) WHERE v <> 'x') f WHERE CAST(v AS INTEGER) > 0");
         Assert.Equal("5", Assert.Single(Assert.Single(filtered)));
+    }
+
+    /// Rows of the outer row's own choosing on the side an outer join may leave out: DuckDB does not plan this one, so the
+    /// expected counts are worked out by hand (t's rows of the same g, each with u's rows of its k, if below o, or alone).
+    [Fact]
+    public void An_outer_join_inside_reads_the_outer_row_on_its_other_side()
+    {
+        var rows = TpcdsSqlResultTests.Run(Data.Value.Catalog, "SELECT g, o, (SELECT count(*) FROM t a LEFT JOIN (SELECT * FROM u WHERE u.k < t.o) v ON a.k = v.k WHERE a.g = t.g) AS n, (SELECT count(v.k) FROM t a LEFT JOIN (SELECT * FROM u WHERE u.k < t.o) v ON a.k = v.k WHERE a.g = t.g) AS m FROM t ORDER BY g, o");
+        Assert.Equal([(1, 1, 3, 0), (1, 2, 3, 1), (1, 3, 4, 3), (2, 1, 2, 0), (2, 2, 2, 0), (3, 1, 1, 0)], rows.Select(r => (Convert.ToInt32(r[0]), Convert.ToInt32(r[1]), Convert.ToInt32(r[2]), Convert.ToInt32(r[3]))));
+    }
+
+    /// A subquery in place of a value gives one row for each outer row, or the query fails.
+    [Fact]
+    public void A_scalar_subquery_of_several_rows_for_one_outer_row_fails()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => TpcdsSqlResultTests.Run(Data.Value.Catalog, "SELECT g, (SELECT u.label FROM u WHERE u.k = t.g) AS v FROM t"));
+        Assert.Contains("more than one row", error.Message);
     }
 
     /// IGNORE NULLS after the parentheses (ISO, Oracle, SQL Server, Spark) means what it means inside them; DuckDB reads

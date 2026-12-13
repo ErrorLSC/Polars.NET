@@ -521,8 +521,9 @@ type ScalarFunction =
     /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
     /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
     | RequireListed of values: LiteralValue list * message: string
-    /// `[count; value]`: the value when the count lies in the check's range; otherwise the query fails with
-    /// the check's error. It has an effect, so it must be evaluated wherever its value is used, never folded
+    /// `[count; value; guard]`: the value when the count lies in the check's range; otherwise the query fails with
+    /// the check's error. A row whose guard is not true (false or null) is not checked: the language around never reads
+    /// the value there; see SEMANTICS.md, Guards. It has an effect, so it must be evaluated wherever its value is used, never folded
     /// or reordered past the computation of its count.
     | AssertCount of check: CountCheck
     /// `[value; guard]` over integers, decimals or floating values (both truncated toward zero): the value as the

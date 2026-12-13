@@ -1,5 +1,4 @@
 using Polars.CSharp.Linq;
-using Polars.NET.Core.Exceptions;
 
 namespace Polars.CSharp.Tests;
 
@@ -116,16 +115,6 @@ public class LinqNestedSubqueryTests
             Assert.Contains("100% Native Pushdown]", overFrames.Explain());
             Assert.Equal(query(Rows.AsQueryable()).ToArray(), overFrames.ToArray());
         }
-    }
-
-    /// <summary>A correlated Take is not planned: it is refused, and not met as a subquery no engine knows.</summary>
-    [Fact]
-    public void What_is_not_planned_is_refused()
-    {
-        using var df = DataFrame.From<ClashRow>(Rows);
-        var q = df.AsQueryable<ClashRow>();
-
-        Assert.Throws<PolarsPushdownException>(() => q.Where(x => q.Where(y => y.B == x.A).OrderBy(y => y.C).Take(1).Any(y => y.A == x.B && q.Any(z => z.A == x.A))).ToArray());
     }
 
     private static void Same<T, R>(T[] rows, Func<IQueryable<T>, IQueryable<R>> query)

@@ -932,9 +932,13 @@ internal static class PolarsScalarLowerer
                     ? PolarsWrapper.RequireListedInts(Guarded(L(value), guard), [.. asInt64], listed.message)
                     : L(value);
             }
-            case (ScalarFunction.AssertCount assert, [var count, var value]):
+            case (ScalarFunction.AssertCount assert, [var count, var value, var guard]):
             {
-                var ok = PolarsWrapper.Map(L(count), CountChecker(assert.check), NativeDataTypeResolver.GetDataTypeHandle(typeof(bool)));
+                // A row the guard leaves out counts as the least the check allows.
+                var counted = guard.Equals(ScalarExprOps.unguarded)
+                    ? count
+                    : ScalarExpr.NewConditional(guard, ScalarExpr.NewCast(count, LogicalTypes.Int64, false), ScalarExpr.NewLiteral(LiteralValue.NewInt64(assert.check.Min)));
+                var ok = PolarsWrapper.Map(L(counted), CountChecker(assert.check), NativeDataTypeResolver.GetDataTypeHandle(typeof(bool)));
                 return PolarsWrapper.IfElse(ok, L(value), PolarsWrapper.LitNull());
             }
 

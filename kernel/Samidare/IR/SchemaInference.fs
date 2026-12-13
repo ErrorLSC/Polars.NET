@@ -115,7 +115,7 @@ module internal SchemaInference =
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
                 | ScalarFunction.AssertCount _ ->
                     match args with
-                    | [ _; value ] -> inferScalarType schema value
+                    | _ :: value :: _ -> inferScalarType schema value
                     | _ -> LogicalType.Unknown
                 // A struct field and a list element take their declared type (an Enum nested in a column).
                 | ScalarFunction.StructFieldByName ->

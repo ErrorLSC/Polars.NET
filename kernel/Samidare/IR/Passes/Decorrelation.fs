@@ -29,8 +29,10 @@ open Kaminari.Samidare.IR
 ///   as a value is that match, then whether the subquery has rows and whether it gives a null (true, false or null).
 /// - Subqueries of one node over the same rows and correlation share one grouping and one join.
 /// - Subqueries in aggregates' arguments or grouping keys are evaluated per input row, below the grouping.
-/// Anything else (correlation under a limit, sort, grouping, join or window; a row-valued correlated scalar) is
-/// reported as unsupported, never guessed: the frontend then evaluates that part otherwise.
+/// An operator over several rows above the correlation (a limit, a distinct, a grouping, a window) runs for each value of
+/// the inner sides of its equalities apart, or for each combination of outer values (`perPartition`).
+/// Anything else (correlation under a full or as-of join, grouping sets, an unpivot) is reported as unsupported, never
+/// guessed: the frontend then evaluates that part otherwise.
 module internal Decorrelation =
 
     type Options =
@@ -175,8 +177,118 @@ module internal Decorrelation =
             let exprs = exprs |> List.map toColumns
             LogicalPlan.WithColumns(plan, List.ofSeq columns), exprs
 
+    let private isAggregating (projections: (string * ScalarExpr) list) =
+        not projections.IsEmpty && projections |> List.forall (snd >> ScalarExprOps.containsAggregation)
+
+    // =========================================================================
+    // One operator, for many outer rows at once
+    // =========================================================================
+
+    /// An expression over rows that hold the rows of many evaluations, told apart by `keys`: what reads other rows reads
+    /// those of its own evaluation. None for what has no window form.
+    let rec private overPartition (keys: ScalarExpr list) (expr: ScalarExpr) : ScalarExpr option =
+        if not (readsOtherRows expr) then
+            Some expr
+        else
+            let literal = ScalarExpr.Literal(LiteralValue.Bool true)
+            match expr with
+            | ScalarExpr.Window(inner, partitionBy, orderBy) -> Some(ScalarExpr.Window(inner, keys @ partitionBy, orderBy))
+            // Reads other rows itself, not through an operand.
+            | _ when readsOtherRows (mapChildren (fun _ -> literal) expr) ->
+                match expr with
+                | _ when ScalarExprOps.containsWindow expr || ScalarExprOps.containsSubquery expr -> None
+                | ScalarExpr.Aggregation _
+                | ScalarExpr.Function((ScalarFunction.Shift
+                                      | ScalarFunction.Diff _
+                                      | ScalarFunction.Rank _
+                                      | ScalarFunction.PctChange
+                                      | ScalarFunction.CumSum
+                                      | ScalarFunction.CumMin
+                                      | ScalarFunction.CumMax
+                                      | ScalarFunction.CumProd
+                                      | ScalarFunction.CumCount
+                                      | ScalarFunction.ForwardFill),
+                                      _,
+                                      _) -> Some(ScalarExpr.Window(expr, keys, []))
+                | _ -> None
+            | _ ->
+                let mutable whole = true
+                let mapped =
+                    mapChildren
+                        (fun e ->
+                            match overPartition keys e with
+                            | Some e -> e
+                            | None ->
+                                whole <- false
+                                e)
+                        expr
+                if whole then Some mapped else None
+
+    /// `node` over `rows` in place of its input: the input's rows (`columns`) for many evaluations at once, told apart by
+    /// `keys`, each evaluation's in the input's order. The result holds the node's columns and `keys`, again with each
+    /// evaluation's rows in order. None for an operator without such a form.
+    let private perPartition (opts: Options) (keys: string list) (columns: string list) (rows: LogicalPlan) (node: LogicalPlan) : LogicalPlan option =
+        let partition = keys |> List.map ScalarExpr.Column
+        let kept = keys |> List.map (fun k -> k, ScalarExpr.Column k)
+        let int64 (v: int64) = ScalarExpr.Literal(LiteralValue.Int64 v)
+        let binary op a b = ScalarExpr.Binary(op, a, b)
+        let asLong e = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+        let over (e: ScalarExpr) = if keys.IsEmpty then e else ScalarExpr.Window(e, partition, [])
+        /// The rows with their numbers from 1 in their evaluation's order, in a fresh column.
+        let numbered () =
+            let one, number = opts.Fresh "one", opts.Fresh "row"
+            let counted = ScalarExpr.Function(ScalarFunction.CumCount, [ ScalarExpr.Column one; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32)
+            LogicalPlan.WithColumns(LogicalPlan.WithColumns(rows, [ one, ScalarExpr.Literal(LiteralValue.Bool true) ]), [ number, asLong (over counted) ]),
+            ScalarExpr.Column number
+        /// The numbered rows with the count of their evaluation's, in a fresh column.
+        let counted () =
+            let rows, number = numbered ()
+            let total = opts.Fresh "rows"
+            LogicalPlan.WithColumns(rows, [ total, asLong (over (ScalarExpr.Aggregation(AggKind.Len, None, false))) ]), number, ScalarExpr.Column total
+        let only (wanted: string list) (plan: LogicalPlan) =
+            LogicalPlan.Project(plan, wanted |> List.map (fun c -> c, ScalarExpr.Column c))
+        let mapAll (exprs: (string * ScalarExpr) list) =
+            let mapped = exprs |> List.map (fun (n, e) -> overPartition partition e |> Option.map (fun e -> n, e))
+            if mapped |> List.forall Option.isSome then Some(mapped |> List.map Option.get) else None
+        match node with
+        | LogicalPlan.Filter(_, predicate) -> overPartition partition predicate |> Option.map (fun p -> LogicalPlan.Filter(rows, p))
+        | LogicalPlan.Project(_, projections) when not (isAggregating projections) ->
+            mapAll projections |> Option.map (fun ps -> LogicalPlan.Project(rows, ps @ kept))
+        | LogicalPlan.WithColumns(_, added) -> mapAll added |> Option.map (fun cs -> LogicalPlan.WithColumns(rows, cs))
+        | LogicalPlan.Sort(_, orderings) when not (orderings |> List.exists (fun o -> readsOtherRows o.Expr)) -> Some(LogicalPlan.Sort(rows, orderings))
+        | LogicalPlan.Reverse _ -> Some(LogicalPlan.Reverse rows)
+        // From the end: the last `-offset` rows, the first `count` of them.
+        | LogicalPlan.Limit(_, offset, count) when offset < 0L ->
+            let rows, number, total = counted ()
+            let after = binary BinaryOp.Gt number (binary BinaryOp.Add total (int64 offset))
+            let until = binary BinaryOp.LtEq number (binary BinaryOp.Add total (int64 (offset + Operators.int64 count)))
+            Some(only (columns @ keys) (LogicalPlan.Filter(rows, binary BinaryOp.And after until)))
+        | LogicalPlan.Limit(_, offset, count) ->
+            let rows, number = numbered ()
+            let bounds =
+                [ if offset > 0L then binary BinaryOp.Gt number (int64 offset)
+                  if count < UInt32.MaxValue then binary BinaryOp.LtEq number (int64 (offset + Operators.int64 count)) ]
+            let filtered =
+                match conjoin bounds with
+                | Some b -> LogicalPlan.Filter(rows, b)
+                | None -> rows
+            Some(only (columns @ keys) filtered)
+        | LogicalPlan.SkipLast(_, count) ->
+            let rows, number, total = counted ()
+            Some(only (columns @ keys) (LogicalPlan.Filter(rows, binary BinaryOp.LtEq number (binary BinaryOp.Subtract total (int64 (Operators.int64 count))))))
+        | LogicalPlan.WithRowIndex(_, name, offset) ->
+            let rows, number = numbered ()
+            let index = binary BinaryOp.Add number (int64 (Operators.int64 (defaultArg offset 0u) - 1L))
+            Some(LogicalPlan.Project(rows, (name, ScalarExpr.Cast(index, LogicalTypes.UInt32, false)) :: ((columns @ keys) |> List.map (fun c -> c, ScalarExpr.Column c))))
+        | LogicalPlan.Distinct(_, None, keep, ordered) -> Some(LogicalPlan.Distinct(only (columns @ keys) rows, None, keep, ordered))
+        | LogicalPlan.Distinct(_, Some subset, keep, ordered) -> Some(LogicalPlan.Distinct(rows, Some(subset @ keys), keep, ordered))
+        | LogicalPlan.GroupBy(_, groupKeys, aggregates, having, ordered) -> Some(LogicalPlan.GroupBy(rows, partition @ groupKeys, aggregates, having, ordered))
+        | _ -> None
+
     /// The plan without the conjuncts that read `scope`, and those conjuncts (over the returned plan's columns, holding
-    /// no subquery). Filters commute with them; a row-local projection keeps the columns they read under fresh names.
+    /// no subquery). Filters commute with them; a row-local projection keeps the columns they read under fresh names, and
+    /// a join those of its sides whose rows it keeps as they are. An operator over several rows (a limit, a grouping, a
+    /// window, ...) commutes with equalities `inner = outer` when it runs for each value of the inner sides apart.
     /// None when something else reads `scope`.
     let rec private pull (opts: Options) (scope: int) (plan: LogicalPlan) : (LogicalPlan * ScalarExpr list) option =
         if (LogicalPlanOps.outerColumns scope plan).IsEmpty then
@@ -199,8 +311,13 @@ module internal Decorrelation =
                 if nestedReads
                    || correlated |> List.exists subqueryRaises
                    || own |> List.exists subqueryRaises
-                   || inputReads && (own |> List.exists readsOtherRows || correlated |> List.exists readsOtherRows) then
+                   || inputReads && correlated |> List.exists readsOtherRows then
                     None
+                elif inputReads && own |> List.exists readsOtherRows then
+                    pullApart opts scope input (LogicalPlan.Filter(input, (conjoin own).Value))
+                    |> Option.map (fun (filtered, pulled) ->
+                        let rows, correlated = hoist opts filtered correlated
+                        rows, pulled @ correlated)
                 else
                     pull opts scope input
                     |> Option.map (fun (input, pulled) ->
@@ -222,7 +339,70 @@ module internal Decorrelation =
                     LogicalPlan.WithColumns(input, columns @ kept), pulled)
             // A common subplan that reads the outer row is computed per outer row: not shared.
             | LogicalPlan.Shared(_, input) -> pull opts scope input
-            | _ -> None
+            | _ when LogicalPlanOps.expressionsOf plan |> List.exists (fun e -> reads scope e || subqueryRaises e) -> None
+            | LogicalPlan.Sort(input, orderings) when not (orderings |> List.exists (fun o -> readsOtherRows o.Expr)) ->
+                pull opts scope input |> Option.map (fun (input, pulled) -> LogicalPlan.Sort(input, orderings), pulled)
+            | LogicalPlan.Reverse input -> pull opts scope input |> Option.map (fun (input, pulled) -> LogicalPlan.Reverse input, pulled)
+            | LogicalPlan.Explode(input, _, _, _)
+            | LogicalPlan.Rename(input, _, _) ->
+                pullKept opts scope input |> Option.map (fun (input, pulled) -> LogicalPlanOps.mapInputs (fun _ -> input) plan, pulled)
+            | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalesce, nullsEqual, ordered) ->
+                let rightReads = not (LogicalPlanOps.outerColumns scope right).IsEmpty
+                let rejoin l r = LogicalPlan.Join(l, r, leftOn, rightOn, how, suffix, coalesce, nullsEqual, ordered)
+                match how with
+                | JoinKind.Inner
+                | JoinKind.Cross ->
+                    match pullKept opts scope left, pullKept opts scope right with
+                    | Some(l, fromLeft), Some(r, fromRight) -> Some(rejoin l r, fromLeft @ fromRight)
+                    | _ -> None
+                | JoinKind.Left when not rightReads -> pullKept opts scope left |> Option.map (fun (l, pulled) -> rejoin l right, pulled)
+                | JoinKind.Semi
+                | JoinKind.Anti when not rightReads -> pull opts scope left |> Option.map (fun (l, pulled) -> rejoin l right, pulled)
+                | _ -> None
+            | LogicalPlan.Project(_, projections) when isAggregating projections -> None
+            | _ ->
+                match LogicalPlanOps.getInputs plan with
+                | [ input ] -> pullApart opts scope input plan
+                | _ -> None
+
+    /// `pull`, with the columns the conjuncts read copied under fresh names, for an operator that may change them.
+    and private pullKept (opts: Options) (scope: int) (plan: LogicalPlan) : (LogicalPlan * ScalarExpr list) option =
+        pull opts scope plan
+        |> Option.map (fun (rows, pulled) ->
+            match pulled |> List.map ScalarExprOps.collectColumns |> Set.unionMany |> Set.toList with
+            | [] -> rows, pulled
+            | read ->
+                let copies = read |> List.map (fun c -> c, opts.Fresh "corr")
+                LogicalPlan.WithColumns(rows, copies |> List.map (fun (c, copy) -> copy, ScalarExpr.Column c)),
+                pulled |> List.map (ScalarExprOps.renameColumns (Map copies)))
+
+    /// `pull` through `node`, an operator over several rows of `input`: every conjunct pulled out of the input is an
+    /// equality of an inner and an outer side, or reads the outer row alone, and the node runs for each value of the
+    /// inner sides apart.
+    and private pullApart (opts: Options) (scope: int) (input: LogicalPlan) (node: LogicalPlan) : (LogicalPlan * ScalarExpr list) option =
+        let columnsOf (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames
+        pull opts scope input
+        |> Option.bind (fun (rows, pulled) ->
+            let inner (e: ScalarExpr) = not (ScalarExprOps.collectColumns e).IsEmpty
+            let apart =
+                pulled
+                |> List.map (fun p ->
+                    match p with
+                    | ScalarExpr.Binary((BinaryOp.Eq | BinaryOp.EqMissing) as op, a, b) when inner a && not (reads scope a) && not (inner b) ->
+                        Some(Some(opts.Fresh "apart", a), fun key -> ScalarExpr.Binary(op, key, b))
+                    | ScalarExpr.Binary((BinaryOp.Eq | BinaryOp.EqMissing) as op, a, b) when inner b && not (reads scope b) && not (inner a) ->
+                        Some(Some(opts.Fresh "apart", b), fun key -> ScalarExpr.Binary(op, key, a))
+                    | _ when not (inner p) -> Some(None, fun _ -> p)
+                    | _ -> None)
+            if apart |> List.exists Option.isNone then
+                None
+            else
+                let apart = apart |> List.map Option.get
+                let keys = apart |> List.choose fst
+                let keyed = if keys.IsEmpty then rows else LogicalPlan.WithColumns(rows, keys)
+                perPartition opts (List.map fst keys) (columnsOf input) keyed node
+                |> Option.map (fun plan ->
+                    plan, apart |> List.map (fun (key, conjunct) -> conjunct (match key with Some(name, _) -> ScalarExpr.Column name | None -> ScalarExpr.Column ""))))
 
     // =========================================================================
     // Joining the outer values in
@@ -336,17 +516,23 @@ module internal Decorrelation =
         let kept = names |> List.map (fun n -> n, ScalarExpr.Column n)
         let readsOuterRow (p: LogicalPlan) = not (LogicalPlanOps.outerColumns scope p).IsEmpty
         let unnestable () =
-            unsupported "the subquery correlates with its outer row under an operator other than a filter or a row-local projection"
+            unsupported "the subquery reads its outer row beneath an operator that has no form for many outer rows at once"
         let seesOneRow (exprs: ScalarExpr list) = not (exprs |> List.exists readsOtherRows)
+        let readsHere (exprs: ScalarExpr list) = exprs |> List.exists (reads scope)
+        // Over a group's rows: one outer value for all of them.
+        let rec onGroup (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Aggregation _ -> onRow e
+            | ScalarExpr.OuterColumn(s, _, _) when s = scope -> ScalarExpr.Aggregation(AggKind.First, Some(onRow e), false)
+            | ScalarExpr.Subquery _ -> unnestable ()
+            | _ -> mapChildren onGroup e
         let rec go (p: LogicalPlan) : LogicalPlan =
             match p with
             | _ when not (readsOuterRow p) ->
                 LogicalPlan.Join(combinations, p, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true)
             | LogicalPlan.Filter(LogicalPlan.Filter(input, below), above) when seesOneRow [ above ] && readsOuterRow input |> not ->
                 go (LogicalPlan.Filter(input, ScalarExpr.Binary(BinaryOp.And, below, above)))
-            | LogicalPlan.Filter(input, predicate) when readsOuterRow input |> not ->
-                // The frame of an expression that reads other rows is the input's rows, which the join would repeat.
-                if not (seesOneRow [ predicate ]) then unnestable ()
+            | LogicalPlan.Filter(input, predicate) when seesOneRow [ predicate ] && readsOuterRow input |> not ->
                 joinPairs opts combinations (Set.ofList names) input (onRow predicate)
             | LogicalPlan.Filter(input, predicate) when seesOneRow [ predicate ] -> LogicalPlan.Filter(go input, onRow predicate)
             | LogicalPlan.Project(input, projections) when seesOneRow (List.map snd projections) ->
@@ -354,7 +540,60 @@ module internal Decorrelation =
             | LogicalPlan.WithColumns(input, columns) when seesOneRow (List.map snd columns) ->
                 LogicalPlan.WithColumns(go input, columns |> List.map (fun (n, e) -> n, onRow e))
             | LogicalPlan.Shared(_, input) -> go input
-            | _ -> unnestable ()
+            | LogicalPlan.Explode(input, _, _, _)
+            | LogicalPlan.Rename(input, _, _) -> LogicalPlanOps.mapInputs (fun _ -> go input) p
+            // One row for each combination, over no rows too: subqueries of the combinations.
+            | LogicalPlan.Project(input, projections) when isAggregating projections ->
+                let mutable next = (LogicalPlanOps.planScopes p |> Seq.fold max 0) + 1
+                let values =
+                    projections
+                    |> List.map (fun (name, value) ->
+                        let inner = next
+                        next <- next + 1
+                        let toCombination c _ = ScalarExpr.OuterColumn(inner, fst nameOf.[c], snd nameOf.[c])
+                        name, ScalarExpr.Subquery(inner, LogicalPlanOps.mapOuterColumns scope toCombination (LogicalPlan.Project(input, [ name, value ])), SubqueryKind.Scalar))
+                LogicalPlan.Project(combinations, values @ kept)
+            | LogicalPlan.Union(left, right, isAll) ->
+                let columns = columnsOf left
+                let rightColumns = columnsOf right
+                // A single column matches by position.
+                let renamed =
+                    if columns.Length = 1 && rightColumns.Length = 1 then [ columns.Head, ScalarExpr.Column rightColumns.Head ]
+                    else columns |> List.map (fun c -> c, ScalarExpr.Column c)
+                LogicalPlan.Union(keepOnly (go left) (columns @ names), LogicalPlan.Project(go right, renamed @ kept), isAll)
+            | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalesce, nullsEqual, ordered) ->
+                let leftReads = readsOuterRow left || readsHere leftOn
+                let rightReads = readsOuterRow right || readsHere rightOn
+                let join l r lOn rOn how coalesce nulls = LogicalPlan.Join(l, r, List.map onRow lOn, rOn, how, suffix, coalesce, nulls, ordered)
+                match how with
+                | JoinKind.Full -> unnestable ()
+                | JoinKind.Inner
+                | JoinKind.Cross when not leftReads -> join left (go right) leftOn (List.map onRow rightOn) how coalesce nullsEqual
+                | _ when not rightReads -> join (go left) right leftOn rightOn how coalesce nullsEqual
+                | _ ->
+                    // Both sides hold the combinations: they match on them as well, nulls with nulls.
+                    let copies = names |> List.map (fun n -> n, opts.Fresh "outer")
+                    let right' = LogicalPlan.Project(go right, (columnsOf right |> List.map (fun c -> c, ScalarExpr.Column c)) @ (copies |> List.map (fun (n, copy) -> copy, ScalarExpr.Column n)))
+                    let rightOn = rightOn |> List.map (onRow >> ScalarExprOps.renameColumns (Map copies))
+                    let right' =
+                        match (if nullsEqual then None else conjoin (rightOn |> List.map (fun k -> ScalarExpr.Unary(UnaryOp.IsNotNull, k)))) with
+                        | Some guard -> LogicalPlan.Filter(right', guard)
+                        | None -> right'
+                    let how, coalesce = match how with JoinKind.Cross -> JoinKind.Inner, JoinKeyCoalescing.KeepBoth | _ -> how, coalesce
+                    let joined = join (go left) right' (leftOn @ List.map ScalarExpr.Column names) (rightOn @ (copies |> List.map (snd >> ScalarExpr.Column))) how coalesce true
+                    keepOnly joined (columnsOf p @ names)
+            | _ ->
+                match LogicalPlanOps.getInputs p with
+                | [ input ] ->
+                    let node =
+                        match p with
+                        | LogicalPlan.GroupBy(input, keys, aggregates, having, ordered) ->
+                            LogicalPlan.GroupBy(input, List.map onRow keys, aggregates |> List.map (fun (n, e) -> n, onGroup e), Option.map onGroup having, ordered)
+                        | _ -> LogicalPlanOps.mapExpressions onRow p
+                    match perPartition opts names (columnsOf input) (go input) node with
+                    | Some plan -> plan
+                    | None -> unnestable ()
+                | _ -> unnestable ()
         go plan, values |> List.map (fun (c, (name, t)) -> ScalarExpr.Binary(BinaryOp.EqMissing, ScalarExpr.Column name, ScalarExpr.OuterColumn(scope, c, t)))
 
     /// What takes the correlation out of a subquery's rows: its scope and plan to the rows without it, and the
@@ -422,9 +661,6 @@ module internal Decorrelation =
         | [ name ] -> name
         | names -> unsupported (sprintf "a subquery whose value is read has %d columns" names.Length)
 
-    let private isAggregating (projections: (string * ScalarExpr) list) =
-        not projections.IsEmpty && projections |> List.forall (snd >> ScalarExprOps.containsAggregation)
-
     /// The subqueries in the arguments of the value's aggregates as columns of the rows, one per argument.
     let private hoistArguments (opts: Options) (rows: LogicalPlan) (value: ScalarExpr) : LogicalPlan * ScalarExpr =
         let arguments =
@@ -445,53 +681,105 @@ module internal Decorrelation =
                     ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column columns.[argument]), distinct)
                 | _ -> a)
 
+    /// The single row's value of a subquery that must give one row at most.
+    let private onlyRow (column: string) : ScalarExpr =
+        let tooMany = { Kind = QueryErrorKind.InvalidOperation; Message = "A scalar subquery yielded more than one row." }
+        let check = { Min = 0L; Max = Some 1L; TooFew = tooMany; TooMany = tooMany }
+        ScalarExpr.Function(
+            ScalarFunction.AssertCount check,
+            [ ScalarExpr.Aggregation(AggKind.Len, None, false); ScalarExpr.Aggregation(AggKind.First, Some(ScalarExpr.Column column), false); ScalarExprOps.unguarded ],
+            LogicalType.Unknown
+        )
+
+    /// The rows without a limit to the first ones that the value cannot tell: it takes the first, and checks no more
+    /// than that there are enough, or too many, of them.
+    let rec private withoutLimit (value: ScalarExpr) (rows: LogicalPlan) : LogicalPlan =
+        let rec blindBeyond (count: uint32) (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Function(ScalarFunction.AssertCount check, [ ScalarExpr.Aggregation(AggKind.Len, None, false); value; guard ], _) ->
+                int64 count >= check.Min
+                && (match check.Max with Some most -> int64 count > most | None -> true)
+                && blindBeyond count value && blindBeyond count guard
+            | ScalarExpr.Aggregation(AggKind.First, _, _) -> true
+            | ScalarExpr.Aggregation _ -> false
+            | _ -> ScalarExprOps.children e |> List.forall (blindBeyond count)
+        match rows with
+        | LogicalPlan.Limit(input, 0L, count) when count > 0u && blindBeyond count value -> input
+        | LogicalPlan.Project(input, projections) when not (projections |> List.exists (snd >> readsOtherRows)) ->
+            LogicalPlan.Project(withoutLimit value input, projections)
+        | _ -> rows
+
     /// Reduces the subquery with this scope.
     let private analyze (opts: Options) (uncorrelate: Uncorrelate) (scope: int) (plan: LogicalPlan) (kind: SubqueryKind) : Reduced =
         let count = ScalarExpr.Aggregation(AggKind.Len, None, false)
         let positiveCount = ScalarExpr.Binary(BinaryOp.Gt, count, ScalarExpr.Literal(LiteralValue.UInt32 0u))
         let correlated = not (LogicalPlanOps.outerColumns scope plan).IsEmpty
+        /// A value over aggregates of the rows of `input`.
+        let aggregated (input: LogicalPlan) (value: ScalarExpr) =
+            let input = if correlated then withoutLimit value input else input
+            // Arguments reading the outer row (`Sum(y => y.B * x.A)`) become columns of the rows, computed there.
+            let input, value =
+                let arguments =
+                    collectAggregations value
+                    |> List.choose (function ScalarExpr.Aggregation(_, argument, _) -> argument | _ -> None)
+                    |> List.filter (reads scope)
+                    |> List.distinct
+                if arguments.IsEmpty then
+                    input, value
+                else
+                    let columns = arguments |> List.map (fun argument -> argument, opts.Fresh "arg")
+                    LogicalPlan.WithColumns(input, columns |> List.map (fun (argument, name) -> name, argument)),
+                    value
+                    |> replaceAggregations (fun a ->
+                        match a with
+                        | ScalarExpr.Aggregation(kind, Some argument, distinct) ->
+                            match columns |> List.tryFind (fun (c, _) -> c = argument) with
+                            | Some(_, name) -> ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column name), distinct)
+                            | None -> a
+                        | _ -> a)
+            let rows, pulled = uncorrelate scope input
+            let rows, value = hoistArguments opts rows value
+            if ScalarExprOps.containsSubquery value then
+                unsupported "a subquery over the result of aggregates"
+            Reduced.Aggregated
+                {
+                    Scope = scope
+                    Rows = rows
+                    Correlation = pulled
+                    Aggregates = collectAggregations value
+                    Value = value
+                }
         match kind with
         | SubqueryKind.Scalar ->
             match plan with
-            | LogicalPlan.Project(input, [ (_, value) ]) when isAggregating [ ("", value) ] ->
-                // Arguments reading the outer row (`Sum(y => y.B * x.A)`) become columns of the rows, computed there.
-                let input, value =
-                    if not (reads scope value) then
-                        input, value
-                    else
-                        let arguments = collectAggregations value |> List.choose (function ScalarExpr.Aggregation(_, argument, _) -> argument | _ -> None) |> List.filter (reads scope) |> List.distinct
-                        let columns = arguments |> List.map (fun argument -> argument, opts.Fresh "arg")
-                        let value =
-                            value
-                            |> replaceAggregations (fun a ->
-                                match a with
-                                | ScalarExpr.Aggregation(kind, Some argument, distinct) ->
-                                    match columns |> List.tryFind (fun (c, _) -> c = argument) with
-                                    | Some(_, name) -> ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column name), distinct)
-                                    | None -> a
-                                | _ -> a)
-                        if reads scope value then
-                            unsupported "a scalar subquery whose value reads its outer row beside its aggregates"
-                        LogicalPlan.WithColumns(input, columns |> List.map (fun (argument, name) -> name, argument)), value
-                let rows, pulled = uncorrelate scope input
-                let rows, value = hoistArguments opts rows value
-                if ScalarExprOps.containsSubquery value then
-                    unsupported "a subquery over the result of aggregates"
-                Reduced.Aggregated
-                    {
-                        Scope = scope
-                        Rows = rows
-                        Correlation = pulled
-                        Aggregates = collectAggregations value
-                        Value = value
-                    }
+            | LogicalPlan.Project(input, [ (_, value) ]) when isAggregating [ ("", value) ] -> aggregated input value
             | _ when not correlated -> Reduced.RowScalar { Scope = scope; Plan = plan }
-            | _ -> unsupported "a correlated scalar subquery that is not an aggregate"
+            | _ ->
+                // The value of the one row, checked to be one for each outer row unless the plan gives no more.
+                let first (column: string) = ScalarExpr.Aggregation(AggKind.First, Some(ScalarExpr.Column column), false)
+                let rec atMostOne (p: LogicalPlan) =
+                    match p with
+                    | LogicalPlan.Limit(_, _, count) when count <= 1u -> true
+                    | LogicalPlan.Filter(input, _)
+                    | LogicalPlan.Sort(input, _)
+                    | LogicalPlan.Project(input, _) -> atMostOne input
+                    | _ -> false
+                let column = singleColumn plan
+                if atMostOne plan then
+                    aggregated plan (first column)
+                elif not opts.SupportsAssertions then
+                    unsupported "a scalar subquery that is not an aggregate needs a backend that can raise"
+                else
+                    aggregated plan (onlyRow column)
         | SubqueryKind.Exists ->
             let rec rowsOf (p: LogicalPlan) =
                 match p with
                 | LogicalPlan.Distinct(input, _, _, _) -> rowsOf input
                 | LogicalPlan.Project(input, projections) when not (isAggregating projections) -> rowsOf input
+                // Whether a row is there does not depend on their order, nor on how many there are beyond the first.
+                | LogicalPlan.Sort(input, _) when correlated -> rowsOf input
+                | LogicalPlan.Limit(input, 0L, count) when correlated && count > 0u -> rowsOf input
+                | LogicalPlan.GroupBy(input, _ :: _, _, None, _) when correlated -> rowsOf input
                 | other -> other
             let rows, pulled = uncorrelate scope (rowsOf plan)
             Reduced.Aggregated
@@ -633,12 +921,19 @@ module internal Decorrelation =
             let aggregateType =
                 SchemaInference.inferScalarType (SchemaInference.inferPlanSchema head.Rows) aggregate
             emptyValue aggregate aggregateType |> Option.defaultValue (ScalarExpr.Literal(LiteralValue.Null aggregateType))
+        // Beside its aggregates a value may read the outer row (`Sum(..) * x.A`): above the join it is there.
         let selectByOuterOnly (a: Analysis) (value: ScalarExpr) =
+            let value = outerAsColumns scope (outerAsColumns a.Scope value)
             match conjoin correlation.OuterOnly with
-            | Some condition -> ScalarExpr.Conditional(condition, value, replaceAggregations overNoRows a.Value)
+            | Some condition -> ScalarExpr.Conditional(condition, value, outerAsColumns a.Scope (replaceAggregations overNoRows a.Value))
             | None -> value
 
-        if keys.IsEmpty && theta.IsEmpty then
+        if keys.IsEmpty && theta.IsEmpty && group |> List.exists (fun a -> reads a.Scope a.Value) then
+            let oneRow = LogicalPlan.Project(rows, namedAggregates)
+            let named (aggregate: ScalarExpr) = aggregateColumns |> List.find (fun (a, _) -> a = aggregate) |> snd |> ScalarExpr.Column
+            keepOnly (constantKey opts outer oneRow) (outerColumns @ (aggregateColumns |> List.map snd)),
+            group |> List.map (fun a -> a.Scope, selectByOuterOnly a (replaceAggregations named a.Value))
+        elif keys.IsEmpty && theta.IsEmpty then
             // Uncorrelated (or correlated through outer-only conditions alone): one row holds every value, computed
             // there whole (an aggregate over no rows already has its value over no rows).
             let values = group |> List.map (fun a -> a, opts.Fresh "value")
@@ -683,15 +978,7 @@ module internal Decorrelation =
             unsupported "a scalar subquery that is not an aggregate needs a backend that can raise"
         let column = singleColumn s.Plan
         let name = opts.Fresh "scalar"
-        let tooMany = { Kind = QueryErrorKind.InvalidOperation; Message = "A scalar subquery yielded more than one row." }
-        let check = { Min = 0L; Max = Some 1L; TooFew = tooMany; TooMany = tooMany }
-        let value =
-            ScalarExpr.Function(
-                ScalarFunction.AssertCount check,
-                [ ScalarExpr.Aggregation(AggKind.Len, None, false); ScalarExpr.Aggregation(AggKind.First, Some(ScalarExpr.Column column), false) ],
-                LogicalType.Unknown
-            )
-        let oneRow = LogicalPlan.Project(nested s.Plan, [ (name, value) ])
+        let oneRow = LogicalPlan.Project(nested s.Plan, [ (name, onlyRow column) ])
         keepOnly (constantKey opts outer oneRow) (columnsOf outer @ [ name ]), (s.Scope, ScalarExpr.Column name)
 
     /// SQL's IN as a value (nullsEqual = false anywhere but a positive filter conjunct): true on a match; else false
