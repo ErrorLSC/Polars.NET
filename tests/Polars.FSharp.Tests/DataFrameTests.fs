@@ -732,6 +732,35 @@ type DataFrameTests() =
 
     [<Fact>]
     [<Trait("DataFrame", "ToRecords")>]
+    member _.``DataFrame: ToRecords<'T> leaves a field without a column empty, never another column's value`` () =
+        // "Nickname" has no column; the column at its position, "City", is text too.
+        use df =
+            DataFrame.ofMaps [
+                Map [ "Id", box 1; "City", box "Tokyo"; "Bonus", box 1.5 ]
+                Map [ "Id", box 2; "City", box "Osaka"; "Bonus", box 2.5 ]
+            ]
+            |> DataFrame.select [ pl.cols [ "Id"; "City"; "Bonus" ] ]
+
+        let people = df.ToRecords<NullablePerson>() |> Seq.toList
+
+        Assert.Equal<NullablePerson list>(
+            [ { Id = 1; Nickname = None; Bonus = ValueSome 1.5 }
+              { Id = 2; Nickname = None; Bonus = ValueSome 2.5 } ],
+            people)
+
+    [<Fact>]
+    [<Trait("DataFrame", "ToRecords")>]
+    member _.``DataFrame: ToRecords<'T> reads by position when no field names a column`` () =
+        use df =
+            DataFrame.ofMaps [ Map [ "a", box 1; "b", box "Al"; "c", box 1.5 ] ]
+            |> DataFrame.select [ pl.cols [ "a"; "b"; "c" ] ]
+
+        let people = df.ToRecords<NullablePerson>() |> Seq.toList
+
+        Assert.Equal<NullablePerson list>([ { Id = 1; Nickname = Some "Al"; Bonus = ValueSome 1.5 } ], people)
+
+    [<Fact>]
+    [<Trait("DataFrame", "ToRecords")>]
     member _.``DataFrame: ToRecords<'T> rejects non-Record types`` () =
         use df = DataFrame.ofMaps [ Map [("Id", box 1)] ]
 

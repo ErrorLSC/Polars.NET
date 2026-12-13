@@ -445,6 +445,10 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * A row (or a nested record) whose mapped columns are all null is an object of nulls in `DataFrame.Rows<T>()` (and what is built on it) and every reader of typed rows (Parquet, Arrow IPC, JSON); it was `null`, which a `List<T>` of records then held as a null element. Query results keep folding such an object to `null`, as an outer join leaves a missing side (`from c in g.DefaultIfEmpty()`).
 * A null a member cannot hold names its row counted from the first row read (it named the row within the batch being mapped).
 
+### Fixed
+
+* F# records (`ToRecords<'T>`, `Rows<'T>` and what is built on them): a field without a column of its name is left empty (`None`, the type's default) when other fields find theirs; it silently took the value of the column at its position. Records none of whose fields names a column are still read by position.
+
 ## Schemas given as variables
 
 ### Fixed

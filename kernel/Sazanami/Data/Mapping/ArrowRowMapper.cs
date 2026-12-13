@@ -624,6 +624,17 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 var ctors = actualType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 var recordCtor = ctors.FirstOrDefault(c => c.GetParameters().Length == fields.Length) ?? ctors[0];
 
+                // Fields read by position only when none of them names a column: a field without a column among named ones
+                // is left empty, never given the value of the column that happens to be at its position.
+                var resolvedFieldCols = new int[fields.Length];
+                bool anyNamedMatch = false;
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    bool found = TryFindCol(fields[i].Name, ClrTypeHelper.GetSerializedName(fields[i]), tupleIndex, out int colIdx);
+                    resolvedFieldCols[i] = found ? colIdx : -1;
+                    anyNamedMatch |= found;
+                }
+
                 var ctorArgs = new Expression[fields.Length];
                 for (int i = 0; i < fields.Length; i++)
                 {
@@ -638,17 +649,17 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                     // An anonymous record ({| … |}) is a query's result shape, as a tuple: its fields take the nulls the
                     // query gives them (a left join's missing side), as LINQ to Objects builds it.
                     bool strictNullCheck = !acceptsNull && !actualType.Name.Contains("AnonymousType", StringComparison.Ordinal);
-                    string serializedName = ClrTypeHelper.GetSerializedName(f);
 
-                    if (TryFindCol(f.Name, serializedName, tupleIndex, out int colIdx))
+                    int colIdx = resolvedFieldCols[i];
+                    if (colIdx == -1 && !anyNamedMatch && tupleIndex == 0 && i < fieldCount)
+                    {
+                        colIdx = i;
+                    }
+
+                    if (colIdx != -1)
                     {
                         usedColIndices.Add(colIdx);
                         ctorArgs[i] = CreateReadExpr(colIdx, fType, f.Name, strictNullCheck);
-                    }
-                    else if (tupleIndex == 0 && i < fieldCount)
-                    {
-                        usedColIndices.Add(i);
-                        ctorArgs[i] = CreateReadExpr(i, fType, f.Name, strictNullCheck);
                     }
                     else
                     {
