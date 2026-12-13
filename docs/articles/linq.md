@@ -662,6 +662,8 @@ For `double`, `float` and `Half`:
 * `Sum` over `int` / `long` and `Average` over `long` are checked, as in .NET: a total outside the type's range
   throws `OverflowException`. The check is on the total, so a sum whose partial sums overflow but whose total
   fits (`[int.MaxValue, 1, -1]`) returns the total. `decimal` sums are not checked.
+* F#'s `pown` of an integer (a constant exponent up to 32) is checked, as in F#: `OverflowException` where the type
+  does not hold the power, on the rows a `where` or a condition lets through.
 * Other integer overflow wraps around, as in unchecked C#, and so does a narrowing cast (`(byte)300 == 44`). A
   floating value cast to an integer saturates to the target's range for every integer type, following
   .NET 11: `(int)double.NaN == 0`, `(int)double.PositiveInfinity == int.MaxValue`, `(byte)-2.7 == 0` and

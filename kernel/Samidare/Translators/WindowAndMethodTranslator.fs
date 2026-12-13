@@ -708,6 +708,16 @@ module internal WindowAndMethodTranslator =
                     eval ctx (Expression.Condition(Expression.Equal(v, Expression.Constant(null, v.Type)), fallback, c)))
         | _ -> None
 
+    /// F#'s pown of an integer (`PowInteger x n`; the compiler passes the type's one, division and product before them).
+    let private isIntegerPower (m: MethodInfo) =
+        (m.Name = "PowInteger$W" || m.Name = "PowInteger")
+        && not (isNull m.DeclaringType)
+        && m.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
+        && (match Type.GetTypeCode m.ReturnType with
+            | TypeCode.SByte | TypeCode.Byte | TypeCode.Int16 | TypeCode.UInt16 | TypeCode.Int32 | TypeCode.UInt32 | TypeCode.Int64 | TypeCode.UInt64 ->
+                not m.ReturnType.IsEnum
+            | _ -> false)
+
     let private isOptionType (t: Type) = let struct (_, kind) = ClrTypeHelper.GetOptionalInfo t in kind <> OptionalKind.None
 
     /// F#'s Option.defaultValue and ValueOption.defaultValue of a scalar: the option's column is null for None.
@@ -756,6 +766,10 @@ module internal WindowAndMethodTranslator =
         // Some x: the option's column holds x itself.
         elif args.Length = 1 && m.Name = "Some" && isOptionType m.DeclaringType then
             eval ctx args.Head
+        elif isIntegerPower m then
+            match args[args.Length - 2], PartialEvaluator.tryEvaluate args[args.Length - 1] with
+            | x, Some(:? int as n) when n >= 1 && n <= maxExpandedExponent -> eval ctx x |> Option.bind (fun s -> translateIntegerPower s x.Type n)
+            | _ -> None
         elif isOptionDefaultValue m && args.Length = 2 then
             match eval ctx args.[1], eval ctx args.[0] with
             | Some value, Some ifNone -> Some(ScalarExpr.Coalesce [ value; ifNone ])

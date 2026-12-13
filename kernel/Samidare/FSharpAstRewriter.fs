@@ -317,8 +317,8 @@ module internal FSharpAst =
         | _ -> false
 
     /// `pown x n` of a floating x as the products FSharp.Core computes it by (repeated squaring), not as a power: Math.Pow
-    /// can differ in the last bit. For a small constant exponent; None for another, and for an integer x (its products are
-    /// checked, which the engine's are not), which stay calls.
+    /// can differ in the last bit. For a small constant exponent; None for another, and for an integer x, whose products
+    /// are checked (see NumericTranslator.translateIntegerPower).
     let private tryExpandPower (x: Expression) (exponent: Expression) : Expression option =
         let rec power n : Expression =
             match n with
@@ -331,7 +331,7 @@ module internal FSharpAst =
             None
         else
             match PartialEvaluator.tryEvaluate exponent with
-            | Some(:? int as n) when n >= 1 && n <= 16 -> Some(power n)
+            | Some(:? int as n) when n >= 1 && n <= NumericTranslator.maxExpandedExponent -> Some(power n)
             | _ -> None
 
     /// <summary>

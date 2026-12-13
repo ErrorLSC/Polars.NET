@@ -229,6 +229,51 @@ module internal NumericTranslator =
                 else Expression.ConvertChecked(value, target))
         | _ -> None
 
+    /// The least and the greatest x of an integer type whose power x^n (n > 0) the type holds.
+    let private powerDomain (t: Type) (n: int) : struct (bigint * bigint) =
+        let bound name = Numerics.BigInteger.Parse((t.GetField name).GetValue(null).ToString())
+        // The greatest root whose n-th power is at most `limit`.
+        let root (limit: bigint) =
+            let rec search low high = // low^n <= limit < high^n
+                if high - low = Numerics.BigInteger.One then low
+                else
+                    let middle = (low + high) / Numerics.BigInteger 2
+                    if Numerics.BigInteger.Pow(middle, n) <= limit then search middle high else search low middle
+            search Numerics.BigInteger.Zero (limit + Numerics.BigInteger.One)
+        let least, greatest = bound "MinValue", bound "MaxValue"
+        if least.IsZero then struct (least, root greatest)
+        elif n % 2 = 0 then struct (-(root greatest), root greatest)
+        else struct (-(root (-least)), root greatest)
+
+    /// The greatest constant exponent whose power is written out as products.
+    let internal maxExpandedExponent = 32
+
+    /// <summary>
+    /// F#'s <c>pown x n</c> of an integer x and a constant n > 0: products (repeated squaring), an OverflowException where
+    /// the type does not hold the power, as F#'s checked products raise it. The engine's products wrap; none does within
+    /// powerDomain, so one test of x stands for theirs.
+    /// </summary>
+    let internal translateIntegerPower (x: ScalarExpr) (clrType: Type) (n: int) : ScalarExpr option =
+        LogicalTypes.tryOfClrType clrType
+        |> Option.map (fun target ->
+            let rec power n =
+                if n = 1 then x
+                else
+                    let half = power (n / 2)
+                    let square = ScalarExpr.Binary(BinaryOp.Multiply, half, half)
+                    if n % 2 = 0 then square else ScalarExpr.Binary(BinaryOp.Multiply, square, x)
+            if n = 1 then
+                x
+            else
+                let struct (least, greatest) = powerDomain clrType n
+                let literal (v: bigint) = ScalarExprOps.toLiteral (Convert.ChangeType(v.ToString(), clrType)) clrType
+                let isSigned = least.Sign < 0
+                let above = ScalarExpr.Binary(BinaryOp.Gt, x, literal greatest)
+                let outside = if isSigned then ScalarExpr.Binary(BinaryOp.Or, above, ScalarExpr.Binary(BinaryOp.Lt, x, literal least)) else above
+                // A value no type of this sign holds, converted only on the rows outside.
+                let beyond = ScalarExpr.Literal(if isSigned then LiteralValue.UInt64 UInt64.MaxValue else LiteralValue.Int64 -1L)
+                ScalarExpr.Conditional(outside, ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded beyond, power n))
+
     let internal translateNumericMethod
         (translateExpr: Expression -> ScalarExpr option)
         (m: MethodInfo)

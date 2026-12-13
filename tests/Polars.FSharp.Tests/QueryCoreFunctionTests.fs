@@ -119,3 +119,61 @@ module QueryCoreFunctionTests =
                 groupBy (r.I > 0) into g
                 select (g.Key, max (g.Sum(fun r -> r.I)) 5, abs (g.Min(fun r -> r.I)), g.Sum(fun r -> max r.I 1)) })
         Assert.Equal<(bool * int * int * int) list>(expected, actual)
+
+type PowerRow = { Int: int; Long: int64; Short: int16; Byte: byte; UInt: uint32; ULong: uint64 }
+
+/// <summary>
+/// F#'s <c>pown</c> of integers: products in the engine, with the OverflowException F#'s checked products raise, and only
+/// on the rows the query reaches.
+/// </summary>
+module QueryIntegerPowerTests =
+
+    let private row i l = { Int = i; Long = l; Short = 0s; Byte = 0uy; UInt = 0u; ULong = 0UL }
+
+    let private rows =
+        [ { Int = -3; Long = 7L; Short = -5s; Byte = 2uy; UInt = 3u; ULong = 5UL }
+          { Int = 0; Long = -9L; Short = 4s; Byte = 0uy; UInt = 0u; ULong = 0UL }
+          { Int = 12; Long = 1L; Short = 1s; Byte = 3uy; UInt = 7u; ULong = 9UL } ]
+
+    let private native (rows: PowerRow list) (query: IQueryable<PowerRow> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords rows
+        let native = query (frame.AsQueryable<PowerRow>())
+        let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        native |> List.ofSeq
+
+    [<Fact>]
+    let ``Every integer type`` () =
+        Assert.Equal<int list>([ for r in rows -> pown r.Int 3 ], native rows (fun s -> query { for r in s do select (pown r.Int 3) }))
+        Assert.Equal<int64 list>([ for r in rows -> pown r.Long 5 ], native rows (fun s -> query { for r in s do select (pown r.Long 5) }))
+        Assert.Equal<int16 list>([ for r in rows -> pown r.Short 4 ], native rows (fun s -> query { for r in s do select (pown r.Short 4) }))
+        Assert.Equal<byte list>([ for r in rows -> pown r.Byte 5 ], native rows (fun s -> query { for r in s do select (pown r.Byte 5) }))
+        Assert.Equal<uint32 list>([ for r in rows -> pown r.UInt 6 ], native rows (fun s -> query { for r in s do select (pown r.UInt 6) }))
+        Assert.Equal<uint64 list>([ for r in rows -> pown r.ULong 20 ], native rows (fun s -> query { for r in s do select (pown r.ULong 20) }))
+
+    /// The greatest root whose n-th power is at most `limit`.
+    let private root (limit: bigint) n =
+        Seq.initInfinite (fun i -> bigint (Math.Pow(float limit, 1.0 / float n)) + 2I - bigint i) |> Seq.find (fun r -> bigint.Pow(r, n) <= limit)
+
+    [<Fact>]
+    let ``At the edges of the range, for every exponent`` () =
+        for n in 2 .. 32 do
+            for negative in [ false; true ] do
+                // MinValue itself is an odd power's: (-2097152)^3 = Int64.MinValue.
+                let limit (greatest: bigint) = if negative && n % 2 = 1 then greatest + 1I else greatest
+                let sign = if negative then -1I else 1I
+                let int, long = root (limit (bigint Int32.MaxValue)) n, root (limit (bigint Int64.MaxValue)) n
+                let within, beyond = row (int32 (sign * int)) (int64 (sign * long)), row (int32 (sign * (int + 1I))) (int64 (sign * (long + 1I)))
+                Assert.Equal<int list>([ pown within.Int n ], native [ within ] (fun s -> query { for r in s do select (pown r.Int n) }))
+                Assert.Equal<int64 list>([ pown within.Long n ], native [ within ] (fun s -> query { for r in s do select (pown r.Long n) }))
+                Assert.Throws<OverflowException>(fun () -> native [ beyond ] (fun s -> query { for r in s do select (pown r.Int n) }) |> ignore) |> ignore
+                Assert.Throws<OverflowException>(fun () -> native [ beyond ] (fun s -> query { for r in s do select (pown r.Long n) }) |> ignore) |> ignore
+
+    [<Fact>]
+    let ``Only rows the query reaches raise`` () =
+        let withBig = rows @ [ row Int32.MaxValue Int64.MaxValue ]
+        Assert.Equal<int list>([ -27; 0; 1728; -7 ], native withBig (fun s -> query { for r in s do select (if r.Int < 100 then pown r.Int 3 else -7) }))
+        Assert.Equal<int list>([ -27; 0; 1728 ], native withBig (fun s -> query { for r in s do where (r.Int < 100); select (pown r.Int 3) }))
+        Assert.Equal<int list>([ 12 ], native withBig (fun s -> query { for r in s do where (r.Int < 100 && pown r.Int 3 > 0); select r.Int }))
+        Assert.Equal<int list>([ 12 ], native withBig (fun s -> query { for r in s do where (r.Int < 100); where (pown r.Int 3 > 0); select r.Int }))
+        Assert.Throws<OverflowException>(fun () -> native withBig (fun s -> query { for r in s do where (pown r.Long 2 > 0L); select r.Int }) |> ignore) |> ignore
