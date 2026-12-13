@@ -83,15 +83,7 @@ module DatabaseAsyncExtensions =
 
             { new IAsyncEnumerable<DataFrame> with
                 member _.GetAsyncEnumerator(enumeratorCt: CancellationToken) =
-                    let linkedCts =
-                        if enumeratorCt = CancellationToken.None || enumeratorCt = ct then None
-                        else Some (CancellationTokenSource.CreateLinkedTokenSource(ct, enumeratorCt))
-
-                    let effectiveCt =
-                        match linkedCts with
-                        | Some cts -> cts.Token
-                        | None -> if enumeratorCt <> CancellationToken.None then enumeratorCt else ct
-
+                    let struct (effectiveCt, linkedCts) = EnumerationToken.combine ct enumeratorCt
                     effectiveCt.ThrowIfCancellationRequested()
 
                     let arrowBatchesStream = DbToArrowStream.ToArrowBatchesAsync(this, batch, effectiveCt)

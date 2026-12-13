@@ -387,3 +387,57 @@ type AsyncTests() =
             do! batches.DisposeAsync()
             Assert.Equal(1, disposed)
         }
+
+    /// The streams of a frame of 10 rows, one at a time, made with a token of their own.
+    static member Streams() : obj array seq =
+        [ "LazyFrame batches"; "LazyFrame rows"; "DataFrame rows"; "database batches" ] |> Seq.map (fun name -> [| box name |])
+
+    static member private Steps(name: string, own: CancellationToken, enumeration: CancellationToken) : (unit -> Task<bool>) * (unit -> ValueTask) =
+        let df = pl.dataframe [| pl.series "SensorId" [| 1..10 |]; pl.series "Temperature" [| 1.0..10.0 |]; pl.series "Location" [| for i in 1..10 -> string i |] |]
+
+        let steps (stream: System.Collections.Generic.IAsyncEnumerable<'T>) =
+            let items = stream.GetAsyncEnumerator enumeration
+
+            let next () =
+                task {
+                    let! moved = items.MoveNextAsync()
+
+                    if moved then
+                        match box items.Current with
+                        | :? DataFrame as batch -> batch.Dispose()
+                        | _ -> ()
+
+                    return moved
+                }
+
+            next, items.DisposeAsync
+
+        match name with
+        | "LazyFrame batches" -> steps (df.Lazy().CollectBatchesAsync(chunkSize = 1L, cancellationToken = own))
+        | "LazyFrame rows" -> steps (df.Lazy().RowsAsync<AsyncSensorRecord>(chunkSize = 1L, cancellationToken = own))
+        | "DataFrame rows" -> steps (df.RowsAsync<AsyncSensorRecord>(chunkSize = 1, cancellationToken = own))
+        | _ ->
+            let table = new System.Data.DataTable()
+            table.Columns.Add("Id", typeof<int>) |> ignore
+            for i in 1..10 do table.Rows.Add i |> ignore
+            steps (table.CreateDataReader().ReadDatabaseBatchesAsync(batchSize = 1, cancellationToken = own))
+
+    /// Cancelling either token, the stream's or the enumeration's, stops the stream; both at once or the other left out.
+    [<Theory>]
+    [<Trait("Async", "Cancellation")>]
+    [<MemberData("Streams")>]
+    member _.``Either token cancelled stops a stream`` (name: string) =
+        task {
+            for otherGiven in [ true; false ] do
+                for cancelOwn in [ true; false ] do
+                    use cancelled = new CancellationTokenSource()
+                    use other = new CancellationTokenSource()
+                    let otherToken = if otherGiven then other.Token else CancellationToken.None
+                    let own, enumeration = if cancelOwn then cancelled.Token, otherToken else otherToken, cancelled.Token
+                    let next, dispose = AsyncTests.Steps(name, own, enumeration)
+                    let! moved = next ()
+                    Assert.True moved
+                    cancelled.Cancel()
+                    let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> next () :> Task)
+                    do! dispose ()
+        }

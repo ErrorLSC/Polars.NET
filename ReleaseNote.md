@@ -69,6 +69,7 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 ### Fixed
 
 * F#: blocking on an asynchronous member (`CollectAsync`, `RowsAsync`, `ToDataFrameAsync`, the Delta, Iceberg and catalog `...Async` members, `SinkParquetAsync`) from a thread with a single-threaded `SynchronizationContext` (the UI thread of WPF or WinForms) deadlocked: no member needs the caller's context any more. In C# the same held for LINQ queries enumerated asynchronously, `ReadParquetAsync` and the rows of a `DataFrame` past the first chunk (`ToAsyncEnumerable<T>`).
+* F#: the token given to `GetAsyncEnumerator` cancels the streams of a `LazyFrame` (`CollectBatchesAsync`, `RowsAsync`, `ToAsyncEnumerable`); only the `cancellationToken` argument did.
 * F#'s `ReadDatabaseBatchesAsync`: a stream disposed twice disposed its source twice.
 
 ## Delta Lake: managed kernel

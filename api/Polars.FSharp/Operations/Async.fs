@@ -7,6 +7,18 @@ open System.Threading.Tasks
 open Polars.NET.Core.Wrappers
 open Polars.NET.Core
 
+/// The token an enumeration obeys: the one its stream was made with and the one given to GetAsyncEnumerator.
+module internal EnumerationToken =
+    /// Either token cancels the result; the source linking two is the enumerator's to dispose.
+    let combine (stream: CancellationToken) (enumeration: CancellationToken) : struct (CancellationToken * CancellationTokenSource option) =
+        if not enumeration.CanBeCanceled || enumeration = stream then
+            struct (stream, None)
+        elif not stream.CanBeCanceled then
+            struct (enumeration, None)
+        else
+            let linked = CancellationTokenSource.CreateLinkedTokenSource(stream, enumeration)
+            struct (linked.Token, Some linked)
+
 /// <summary>
 /// Streams native DataFrame batches directly from Polars streaming engine.
 /// </summary>
@@ -202,17 +214,7 @@ module AsyncExtensions =
 
             { new IAsyncEnumerable<DataFrame> with
                 member _.GetAsyncEnumerator(enumeratorCt: CancellationToken) =
-                    let linkedCts =
-                        if enumeratorCt = enumeratorCt || enumeratorCt = ct then
-                            None
-                        else
-                            Some(CancellationTokenSource.CreateLinkedTokenSource(ct, enumeratorCt))
-
-                    let effectiveCt =
-                        match linkedCts with
-                        | Some cts -> cts.Token
-                        | None -> if enumeratorCt <> enumeratorCt then enumeratorCt else ct
-
+                    let struct (effectiveCt, linkedCts) = EnumerationToken.combine ct enumeratorCt
                     effectiveCt.ThrowIfCancellationRequested()
 
                     let clonedHandle = PolarsWrapper.LazyClone this.Handle
@@ -257,17 +259,7 @@ module AsyncExtensions =
 
             { new IAsyncEnumerable<'T> with
                 member _.GetAsyncEnumerator(enumeratorCt: CancellationToken) =
-                    let linkedCts =
-                        if enumeratorCt = enumeratorCt || enumeratorCt = ct then
-                            None
-                        else
-                            Some(CancellationTokenSource.CreateLinkedTokenSource(ct, enumeratorCt))
-
-                    let effectiveCt =
-                        match linkedCts with
-                        | Some cts -> cts.Token
-                        | None -> if enumeratorCt <> enumeratorCt then enumeratorCt else ct
-
+                    let struct (effectiveCt, linkedCts) = EnumerationToken.combine ct enumeratorCt
                     effectiveCt.ThrowIfCancellationRequested()
                     new RowAsyncEnumerator<'T>(batchesStream, effectiveCt, linkedCts) :> IAsyncEnumerator<'T>
             }
@@ -305,21 +297,7 @@ module AsyncExtensions =
 
             { new IAsyncEnumerable<'T> with
                 member _.GetAsyncEnumerator(enumeratorCt: CancellationToken) =
-                    let linkedCts =
-                        if enumeratorCt = CancellationToken.None || enumeratorCt = ct then
-                            None
-                        else
-                            Some(CancellationTokenSource.CreateLinkedTokenSource(ct, enumeratorCt))
-
-                    let effectiveCt =
-                        match linkedCts with
-                        | Some cts -> cts.Token
-                        | None ->
-                            if enumeratorCt <> CancellationToken.None then
-                                enumeratorCt
-                            else
-                                ct
-
+                    let struct (effectiveCt, linkedCts) = EnumerationToken.combine ct enumeratorCt
                     effectiveCt.ThrowIfCancellationRequested()
                     new DataFrameRowAsyncEnumerator<'T>(this, chunk, effectiveCt, linkedCts) :> IAsyncEnumerator<'T>
             }
