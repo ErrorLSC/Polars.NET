@@ -401,6 +401,8 @@ type ScalarFunction =
     | StrToDate
     /// The format argument is a .NET date and time format string.
     | StrToTime
+    /// `[year; month; day]` (integers): the date, null where a part is null or .NET's constructor would throw.
+    | DtFromParts
     | DtIsLeapYear
     /// The format argument is a .NET date and time format string.
     | DtToString
@@ -651,6 +653,7 @@ type ScalarFunction =
         | ScalarFunction.StrToDatetime -> "str_to_datetime"
         | ScalarFunction.StrToDate -> "str_to_date"
         | ScalarFunction.StrToTime -> "str_to_time"
+        | ScalarFunction.DtFromParts -> "dt_from_parts"
         | ScalarFunction.DtIsLeapYear -> "dt_is_leap_year"
         | ScalarFunction.DtToString -> "dt_to_string"
         | ScalarFunction.DtToText _ -> "dt_to_text"
@@ -818,6 +821,7 @@ type ScalarFunction =
         | "str_to_datetime" -> ScalarFunction.StrToDatetime
         | "str_to_date" -> ScalarFunction.StrToDate
         | "str_to_time" -> ScalarFunction.StrToTime
+        | "dt_from_parts" -> ScalarFunction.DtFromParts
         | "dt_is_leap_year" -> ScalarFunction.DtIsLeapYear
         | "dt_to_string" -> ScalarFunction.DtToString
         | "dt_offset_by" -> ScalarFunction.DtOffsetBy

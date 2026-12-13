@@ -77,6 +77,10 @@ module internal ExprTranslator =
                 | Some s -> Some s
                 | None -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
 
+            // 5a. A date from its parts
+            | :? NewExpression as construction when StringTemporalTranslator.isDateFromParts construction ->
+                StringTemporalTranslator.translateDateFromParts eval ctx construction
+
             // 5b. Delegate Invocations (e.g. myFunc(x.A, x.B))
             | :? InvocationExpression -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
 

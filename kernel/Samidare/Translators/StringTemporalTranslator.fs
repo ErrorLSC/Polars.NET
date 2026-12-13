@@ -520,6 +520,20 @@ module internal StringTemporalTranslator =
             ScalarExpr.Function(parse, [ trimmed; ScalarExpr.Literal(LiteralValue.String format); ScalarExpr.Literal(LiteralValue.Bool true) ], resultType)
         ScalarExpr.Coalesce [ yield! List.map exact formats; inferred ]
 
+    /// `new DateOnly(year, month, day)` and `new DateTime(year, month, day)`: a value, not a row with three members.
+    let internal isDateFromParts (construction: NewExpression) : bool =
+        (construction.Type = typeof<DateOnly> || construction.Type = typeof<DateTime>)
+        && construction.Arguments.Count = 3
+        && construction.Arguments |> Seq.forall (fun part -> part.Type = typeof<int>)
+
+    let internal translateDateFromParts (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =
+        let parts = construction.Arguments |> Seq.choose (eval ctx) |> Seq.toList
+        if parts.Length = 3 then
+            let date = ScalarExpr.Function(ScalarFunction.DtFromParts, parts, LogicalTypes.Date)
+            Some(if construction.Type = typeof<DateOnly> then date else ScalarExpr.Cast(date, LogicalTypes.Datetime, true))
+        else
+            None
+
     let internal translateTemporalMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)

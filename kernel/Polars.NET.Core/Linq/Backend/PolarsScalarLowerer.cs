@@ -783,6 +783,7 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.StrToTime(L(e), DateTimeFormatHelper.ToChronoFormat(format.Item), strict: false, exact: exact.Item, cache: true);
             case ({ IsStrToTime: true }, [var e, ScalarExpr.Literal { value: LiteralValue.Null }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
                 return PolarsWrapper.StrToTime(L(e), format: null!, strict: false, exact: exact.Item, cache: true);
+            case ({ IsDtFromParts: true }, [var year, var month, var day]): return LowerDateFromParts(L(year), L(month), L(day));
             case ({ IsDtIsLeapYear: true }, [var e]): return PolarsWrapper.DtIsLeapYear(L(e));
             case ({ IsDtToString: true }, [var e, ScalarExpr.Literal { value: LiteralValue.String format }]):
                 return PolarsWrapper.DtToString(L(e), DateTimeFormatHelper.ToChronoFormat(format.Item)!);
@@ -940,6 +941,44 @@ internal static class PolarsScalarLowerer
             default:
                 throw new InvalidOperationException($"Unsupported function in PolarsScalarLowerer: {fn.Name}");
         }
+    }
+
+    /// <summary>
+    /// The date of a year, month and day in the proleptic Gregorian calendar, null where there is none or .NET has none.
+    /// The engine's own constructor fails the whole query on such a row. Years are counted from March 1, so that a leap
+    /// day is the last of its year; parts out of range give another date, which its own parts tell.
+    /// </summary>
+    private static ExprHandle LowerDateFromParts(ExprHandle yearPart, ExprHandle monthPart, ExprHandle dayPart)
+    {
+        using var year = Cast(yearPart, PlDataType.Int64);
+        using var month = Cast(monthPart, PlDataType.Int64);
+        using var day = Cast(dayPart, PlDataType.Int64);
+
+        using var monthFromMarch = PolarsWrapper.Rem(Plus(month, 9), PolarsWrapper.Lit(12L));
+        using var yearFromMarch = PolarsWrapper.Sub(PolarsWrapper.CloneExpr(year), Over(monthFromMarch, 10));
+        var leapDays = PolarsWrapper.Add(PolarsWrapper.Sub(Over(yearFromMarch, 4), Over(yearFromMarch, 100)), Over(yearFromMarch, 400));
+        var daysBeforeYear = PolarsWrapper.Add(Times(yearFromMarch, 365), leapDays);
+        using var monthDays = PolarsWrapper.Add(Times(monthFromMarch, 153), PolarsWrapper.Lit(2L));
+        var dayOfYear = PolarsWrapper.Add(Over(monthDays, 5), Plus(day, -1));
+        const long unixEpoch = 719468; // days from 0000-03-01
+        var days = PolarsWrapper.Sub(PolarsWrapper.Add(daysBeforeYear, dayOfYear), PolarsWrapper.Lit(unixEpoch));
+
+        using var date = Cast(Cast(days, PlDataType.Int32), PlDataType.Date);
+        var isDate = PolarsWrapper.And(
+            PolarsWrapper.IsBetween(PolarsWrapper.CloneExpr(year), PolarsWrapper.Lit(1L), PolarsWrapper.Lit(9999L), PlClosedInterval.Both),
+            PolarsWrapper.And(
+                Same(PolarsWrapper.DtYear(PolarsWrapper.CloneExpr(date)), year),
+                PolarsWrapper.And(
+                    Same(PolarsWrapper.DtMonth(PolarsWrapper.CloneExpr(date)), month),
+                    Same(PolarsWrapper.DtDay(PolarsWrapper.CloneExpr(date)), day))));
+        return PolarsWrapper.IfElse(isDate, PolarsWrapper.CloneExpr(date), PolarsWrapper.LitNull());
+
+        static ExprHandle Cast(ExprHandle e, PlDataType type) =>
+            PolarsWrapper.ExprCast(e, PolarsWrapper.DataTypeExprFromDataType(PolarsWrapper.NewPrimitiveType((int)type)), strict: false, wrapNumerical: false);
+        static ExprHandle Plus(ExprHandle e, long n) => PolarsWrapper.Add(PolarsWrapper.CloneExpr(e), PolarsWrapper.Lit(n));
+        static ExprHandle Times(ExprHandle e, long n) => PolarsWrapper.Mul(PolarsWrapper.CloneExpr(e), PolarsWrapper.Lit(n));
+        static ExprHandle Over(ExprHandle e, long n) => PolarsWrapper.FloorDiv(PolarsWrapper.CloneExpr(e), PolarsWrapper.Lit(n));
+        static ExprHandle Same(ExprHandle part, ExprHandle given) => PolarsWrapper.Eq(Cast(part, PlDataType.Int64), PolarsWrapper.CloneExpr(given));
     }
 
     /// <summary>

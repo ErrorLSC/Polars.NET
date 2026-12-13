@@ -305,13 +305,54 @@ module internal PipelineStageParser =
                         Char.ToUpperInvariant(p.Name.[0]).ToString() + p.Name.Substring 1)
             |> Seq.toList
 
-    /// Extracts column names from a DistinctBy keySelector lambda
+    /// Whether a conversion in `e` may give two values of its operand the same result (`(int)x` of a floating `x`).
+    let rec private mergesValues (e: Expression) : bool =
+        // The bits of an integer type, and of those a floating or decimal type holds exactly.
+        let integerBits (t: Type) =
+            match Type.GetTypeCode t with
+            | TypeCode.SByte | TypeCode.Byte -> Some 8
+            | TypeCode.Int16 | TypeCode.UInt16 | TypeCode.Char -> Some 16
+            | TypeCode.Int32 | TypeCode.UInt32 -> Some 32
+            | TypeCode.Int64 | TypeCode.UInt64 -> Some 64
+            | _ -> None
+        let exactBits (t: Type) =
+            match Type.GetTypeCode t with
+            | TypeCode.Single -> Some 24
+            | TypeCode.Double -> Some 53
+            | TypeCode.Decimal -> Some 96
+            | _ -> None
+        match e with
+        | Unary((ExpressionType.Convert | ExpressionType.ConvertChecked), inner) ->
+            let core (t: Type) = match Nullable.GetUnderlyingType t with null -> t | u -> u
+            let source, target = core inner.Type, core e.Type
+            let merges =
+                match integerBits source, exactBits source, integerBits target, exactBits target with
+                | Some from, _, Some into, _
+                | Some from, _, _, Some into -> into < from
+                | _, Some _, Some _, _ -> true
+                | _, Some _, _, Some _ -> source <> target && not (source = typeof<float32> && target = typeof<float>)
+                | _ -> false
+            merges || mergesValues inner
+        | _ -> false
+
+    /// The columns a DistinctBy key reads: one column, or a key built of columns only. None for a key with a computed part.
+    /// The columns are those the parts read, not the members they are assigned to (`new { Year = r.Year / 10 }`).
     let extractDistinctColumns (keyLambda: LambdaExpression) : string array option =
+        let columnsOf (parts: Expression seq) =
+            let columns = parts |> Seq.map (fun part -> if mergesValues part then None else (|ExtractColumnName|_|) part) |> Seq.toArray
+            if columns.Length > 0 && columns |> Array.forall Option.isSome then
+                Some(columns |> Array.map Option.get |> Array.distinct)
+            else
+                None
+
         match keyLambda.Body with
-        | ExtractColumnName colName -> Some [| colName |]
-        | :? NewExpression as newExpr -> Some(extractPascalCaseMemberNames newExpr |> List.toArray)
-        | :? MemberInitExpression as initExpr ->
-            Some(initExpr.Bindings |> Seq.map (fun b -> b.Member.Name) |> Seq.toArray)
+        | ExtractColumnName _ as column -> columnsOf [ column ]
+        | :? NewExpression as newExpr when not (StringTemporalTranslator.isDateFromParts newExpr) -> columnsOf newExpr.Arguments
+        | :? MemberInitExpression as initExpr when initExpr.NewExpression.Arguments.Count = 0 ->
+            if initExpr.Bindings |> Seq.forall (fun b -> b :? MemberAssignment) then
+                initExpr.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> columnsOf
+            else
+                None
         | _ -> None
 
     /// Extracts target column name for SelectMany/Explode
@@ -323,6 +364,7 @@ module internal PipelineStageParser =
     /// Uniformly extracts member name and expression pairs from NewExpression or MemberInitExpression
     let tryExtractMemberBindings (expr: Expression) : (string * Expression) list option =
         match expr with
+        | :? NewExpression as newExpr when StringTemporalTranslator.isDateFromParts newExpr -> None
         | :? NewExpression as newExpr ->
             let names = extractPascalCaseMemberNames newExpr
             Some(List.zip names (newExpr.Arguments |> Seq.toList))

@@ -436,6 +436,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 * Checked sums per group (`g.Sum(x => x.L)` of int / long, distinct values too) take one exact sum per group in the engine, checked by a native kernel: about twice as fast (10M rows, 1000 groups: long 4.6× → 2.1× the plain sum, int 3.2× → 1.5×).
 * `Average` of long values is the exact checked sum over the count, as .NET computes it, taken per group as one exact sum and a count: about 1.5× faster (10M rows, 1000 groups: 3.1× → 2.2× the plain mean), and exact where large values cancel (the engine's floating sum lost them: 2^62, 1, -2^62 averaged to 0, not 1/3).
+* `new DateOnly(year, month, day)` and `new DateTime(year, month, day)` over columns run in the engine, in every clause (`GroupBy`, `Distinct`, join keys, ...): any step after one kept the query out of it. Parts that make no date give null, where .NET throws.
 
 ### Changed
 
@@ -463,6 +464,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * `DateTime.Parse` (and `DateOnly.Parse`, `TimeOnly.Parse`) applied the format of the column's first value to every row: after a date-only first row (`"2024-01-02"`), `"2023-12-31 10:00:00"` lost its time. ISO 8601 text (`T` or a space before the time, seconds and fraction optional, surrounding white space ignored) is read row by row; other text is parsed as before.
 * `bool.Parse(s)` and `Convert.ToBoolean(s)` failed the query (the engine casts no string to a boolean); they read `true` / `false` ignoring case and white space, as .NET does, and give null for other text.
 * A value's text in a string concatenation, interpolation, `string.Format`, `string.Concat` or `string.Join` was the engine's (`"v=" + 2.0` gave `v=2.0`, `1e16` gave `1e+16`, `true` gave `true`, a date `2023-12-31 10:05:00.000000`); it is .NET's under the current culture (`v=2`, `10000000000000000`, `True`, `12/31/2023 10:05:00 AM` in en-US), and `x.ToString()`, `x.ToString(culture)` and `Convert.ToString(x)` of numbers, booleans, dates and times run natively with the same text (they were row-by-row .NET callbacks). Doubles and floats take .NET's shortest round-trip form (`1E+17`, `1E-05`, `-0`, `∞`, ties to the even digit); the current culture is part of the compiled query's cache key. A `decimal` keeps its column's scale.
+* `DistinctBy` and `UnionBy` with a key that computes something silently compared columns named like the key's members, or the column beneath a conversion: `DistinctBy(r => new { Year = r.Year / 10 })` told years apart, not decades, and `DistinctBy(r => (int)r.Price)` prices. Such a key is refused as not translated (compute it in a `Select` first). A key of plain columns runs in the engine, now under other names too (`new { Y = r.Year }`).
 
 ## Rows as objects
 
