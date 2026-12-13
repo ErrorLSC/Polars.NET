@@ -26,3 +26,7 @@ csharp_style_expression_bodied_lambdas = true
 dotnet_diagnostic.IDE0053.severity = warning
 dotnet_diagnostic.IDE0200.severity = warning
 dotnet_diagnostic.IDE0350.severity = warning
+
+# The libraries never need the caller's SynchronizationContext: a WPF or WinForms caller may block on an async member.
+[{kernel,api}/**.cs]
+dotnet_diagnostic.CA2007.severity = warning

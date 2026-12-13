@@ -168,7 +168,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, JsonWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using JsonWriter writer = Create(stream, schema, options);
+        JsonWriter writer = Create(stream, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -176,7 +177,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static async Task WriteAsync(string path, Schema schema, IAsyncEnumerable<RecordBatch> batches, JsonWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using JsonWriter writer = Create(path, schema, options);
+        JsonWriter writer = Create(path, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -184,7 +186,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static async Task WriteAsync(IBufferWriter<byte> output, Schema schema, IAsyncEnumerable<RecordBatch> batches, JsonWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using JsonWriter writer = Create(output, schema, options);
+        JsonWriter writer = Create(output, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -192,7 +195,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static async Task WriteAsync(TextWriter output, Schema schema, IAsyncEnumerable<RecordBatch> batches, JsonWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using JsonWriter writer = Create(output, schema, options);
+        JsonWriter writer = Create(output, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -287,7 +291,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = JsonWriter<T>.Create(stream, options);
+        var writer = JsonWriter<T>.Create(stream, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
             await writer.WriteRowsAsync(rows, cancellationToken).ConfigureAwait(false);
@@ -305,7 +310,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = JsonWriter<T>.Create(output, options);
+        var writer = JsonWriter<T>.Create(output, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
             await writer.WriteRowsAsync(rows, cancellationToken).ConfigureAwait(false);
@@ -323,7 +329,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = JsonWriter<T>.Create(output, options);
+        var writer = JsonWriter<T>.Create(output, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
             await writer.WriteRowsAsync(rows, cancellationToken).ConfigureAwait(false);

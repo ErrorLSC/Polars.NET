@@ -139,7 +139,8 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches,
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
-        await using var writer = Create(stream, schema, options);
+        var writer = Create(stream, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await writer.WriteAllAsync(batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -282,7 +283,8 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = AvroWriter<T>.Create(stream, options);
+        var writer = AvroWriter<T>.Create(stream, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
             await writer.WriteRowsAsync(rows, cancellationToken).ConfigureAwait(false);

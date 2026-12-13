@@ -302,7 +302,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using CsvWriter writer = Create(stream, schema, options);
+        CsvWriter writer = Create(stream, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -310,7 +311,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static async Task WriteAsync(string path, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using CsvWriter writer = Create(path, schema, options);
+        CsvWriter writer = Create(path, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -318,7 +320,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static async Task WriteAsync(IBufferWriter<byte> output, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using CsvWriter writer = Create(output, schema, options);
+        CsvWriter writer = Create(output, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -326,7 +329,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static async Task WriteAsync(TextWriter output, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using CsvWriter writer = Create(output, schema, options);
+        CsvWriter writer = Create(output, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
@@ -426,7 +430,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = CsvWriter<T>.Create(stream, options);
+        var writer = CsvWriter<T>.Create(stream, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
     }
 
@@ -435,7 +440,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = CsvWriter<T>.Create(output, options);
+        var writer = CsvWriter<T>.Create(output, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
     }
 
@@ -444,7 +450,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = CsvWriter<T>.Create(output, options);
+        var writer = CsvWriter<T>.Create(output, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
     }
 

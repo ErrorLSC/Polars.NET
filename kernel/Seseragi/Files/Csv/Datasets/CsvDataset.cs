@@ -137,8 +137,10 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         Expression<Func<T, bool>>? where = null, CsvDatasetOptions? datasetOptions = null, CsvReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {
-        await using CsvDataset dataset = await OpenAsync(pathOrGlob, Typing(datasetOptions), cancellationToken).ConfigureAwait(false);
-        await using var reader = new CsvDatasetReader<T>(dataset, where, readOptions, datasetOptions?.AllowMissingColumns ?? false);
+        CsvDataset dataset = await OpenAsync(pathOrGlob, Typing(datasetOptions), cancellationToken).ConfigureAwait(false);
+        await using var datasetDisposal = dataset.ConfigureAwait(false);
+        var reader = new CsvDatasetReader<T>(dataset, where, readOptions, datasetOptions?.AllowMissingColumns ?? false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 

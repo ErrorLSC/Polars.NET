@@ -205,7 +205,8 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches,
         ExcelWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
-        await using var writer = Create(stream, schema, options);
+        var writer = Create(stream, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await foreach (var b in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteAsync(b, cancellationToken).ConfigureAwait(false);
         await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
@@ -217,7 +218,8 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     {
         try
         {
-            await using var writer = Create(path, schema, options);
+            var writer = Create(path, schema, options);
+            await using var writerDisposal = writer.ConfigureAwait(false);
             await foreach (var b in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
                 await writer.WriteAsync(b, cancellationToken).ConfigureAwait(false);
             await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);

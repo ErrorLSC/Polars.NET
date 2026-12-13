@@ -109,8 +109,10 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
         Expression<Func<T, bool>>? where = null, ParquetReadOptions? options = null, ParquetDecryptionOptions? decryption = null,
         CancellationToken cancellationToken = default)
     {
-        await using ParquetFile file = await OpenAsync(path, decryption, cancellationToken).ConfigureAwait(false);
-        await using ParquetReader<T> reader = file.OpenReader(where, options);
+        ParquetFile file = await OpenAsync(path, decryption, cancellationToken).ConfigureAwait(false);
+        await using var fileDisposal = file.ConfigureAwait(false);
+        ParquetReader<T> reader = file.OpenReader(where, options);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 

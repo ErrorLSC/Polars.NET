@@ -282,7 +282,8 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, AvroReadOptions? options = null, CancellationToken cancellationToken = default)
     {
-        await using AvroReader<T> reader = await AvroReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);
+        AvroReader<T> reader = await AvroReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 

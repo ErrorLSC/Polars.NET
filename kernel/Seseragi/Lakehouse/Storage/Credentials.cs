@@ -102,7 +102,7 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
         async Task<Temporary<T>> FetchAsync()
         {
             // Off the caller's lock before any work: the task is in _fetching before it can end and clear it.
-            await Task.Yield();
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             try
             {
                 Temporary<T> fresh = await _fetch(true, CancellationToken.None).ConfigureAwait(false);

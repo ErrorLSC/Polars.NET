@@ -135,8 +135,10 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
         Expression<Func<T, bool>>? where = null, AvroDatasetOptions? datasetOptions = null, AvroReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {
-        await using AvroDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
-        await using AvroDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        AvroDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
+        await using var datasetDisposal = dataset.ConfigureAwait(false);
+        AvroDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 

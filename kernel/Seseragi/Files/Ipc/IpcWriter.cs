@@ -210,7 +210,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
         IpcWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
-        await using var writer = IpcWriter<T>.Create(stream, options);
+        var writer = IpcWriter<T>.Create(stream, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         try
         {
             await writer.WriteRowsAsync(rows, cancellationToken).ConfigureAwait(false);
@@ -249,7 +250,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, IpcWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using IpcWriter writer = Create(stream, schema, options);
+        IpcWriter writer = Create(stream, schema, options);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 

@@ -244,8 +244,10 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         Expression<Func<T, bool>>? where = null, ParquetDatasetOptions? datasetOptions = null, ParquetReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {
-        await using ParquetDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
-        await using ParquetDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        ParquetDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
+        await using var datasetDisposal = dataset.ConfigureAwait(false);
+        ParquetDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -292,7 +294,8 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         else
         {
             // Kept as the other files' footers are (with its version, when worth it): reading it opens it without a request.
-            await using ParquetFile first = await OpenFileAsync(store, files[0], files[0].Metadata, options.Decryption, useAsync, ct, kept, 0, interner, options.FooterCache).ConfigureAwait(false);
+            ParquetFile first = await OpenFileAsync(store, files[0], files[0].Metadata, options.Decryption, useAsync, ct, kept, 0, interner, options.FooterCache).ConfigureAwait(false);
+            await using var firstDisposal = first.ConfigureAwait(false);
             firstFooter = first.Metadata;
             schema = SchemaOf(files[0].Path, first.Metadata, new ParquetReadOptions());
         }
@@ -319,7 +322,8 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                     footers[i] = known;
                     return;
                 }
-                await using ParquetFile file = await OpenFileAsync(store, files[i], null, decryption, useAsync, token, kept, i, interner, cache).ConfigureAwait(false);
+                ParquetFile file = await OpenFileAsync(store, files[i], null, decryption, useAsync, token, kept, i, interner, cache).ConfigureAwait(false);
+                await using var fileDisposal = file.ConfigureAwait(false);
                 footers[i] = file.Metadata;
             }, useAsync, ct).ConfigureAwait(false);
     }

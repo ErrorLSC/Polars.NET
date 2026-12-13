@@ -108,7 +108,8 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, JsonReadOptions? options = null, CancellationToken cancellationToken = default)
     {
-        await using JsonReader<T> reader = await JsonReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);
+        JsonReader<T> reader = await JsonReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -367,7 +368,8 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
-        await using OrderedWindow<JsonUnit> window = Window(useAsync, ct); // asynchronously: the units ahead awaited, not waited for
+        OrderedWindow<JsonUnit> window = Window(useAsync, ct); // asynchronously: the units ahead awaited, not waited for
+        await using var windowDisposal = window.ConfigureAwait(false);
         for (int i = 0; rows < max && Has(window, i); i++)
         {
             JsonUnit unit = useAsync ? await window.TakeAsync(i).ConfigureAwait(false) : window.Take(i);

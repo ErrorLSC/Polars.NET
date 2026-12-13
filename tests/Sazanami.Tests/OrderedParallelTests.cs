@@ -136,4 +136,44 @@ public class OrderedParallelTests
         Assert.Throws<ArgumentOutOfRangeException>(() => OrderedParallel.Map([1], static (int i) => i, 0));
         Assert.Throws<ArgumentOutOfRangeException>(() => OrderedParallel.MapAsync(Async([1]), static (int i) => i, 0));
     }
+
+    /// <summary>
+    /// A source let go asynchronously does not bring the enumeration back to the caller's SynchronizationContext, where
+    /// a blocked UI thread would never run it.
+    /// </summary>
+    [Fact]
+    public void A_source_s_disposal_finishes_under_a_blocked_context()
+    {
+        var posted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<bool>? ended = null;
+        var thread = new Thread(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(new BlockedContext(posted));
+            ended = OrderedParallel.MapAsync(new EmptySource(), item => item, window: 2).GetAsyncEnumerator().MoveNextAsync().AsTask();
+            Task.WaitAny([ended, posted.Task], TimeSpan.FromSeconds(30));
+        });
+        thread.Start();
+        thread.Join();
+        Assert.False(posted.Task.IsCompleted, "A continuation was posted to the caller's context: blocking on the call deadlocks.");
+        Assert.True(ended!.IsCompletedSuccessfully);
+        Assert.False(ended.Result);
+    }
+
+    /// <summary>The context of a blocked UI thread: what is posted to it never runs.</summary>
+    private sealed class BlockedContext(TaskCompletionSource posted) : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) => posted.TrySetResult();
+    }
+
+    /// <summary>No items, without waiting; its disposal really suspends.</summary>
+    private sealed class EmptySource : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        public int Current => 0;
+
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default) => this;
+
+        public ValueTask<bool> MoveNextAsync() => new(false);
+
+        public ValueTask DisposeAsync() => new(Task.Delay(50));
+    }
 }

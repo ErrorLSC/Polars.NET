@@ -105,7 +105,8 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, IpcReadOptions? options = null, CancellationToken cancellationToken = default)
     {
-        await using IpcFile file = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        IpcFile file = await OpenAsync(path, cancellationToken).ConfigureAwait(false);
+        await using var fileDisposal = file.ConfigureAwait(false);
         using IpcReader<T> reader = file.OpenReader(where, options);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }

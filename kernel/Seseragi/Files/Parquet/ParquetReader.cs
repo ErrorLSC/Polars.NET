@@ -678,9 +678,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private async IAsyncEnumerable<RecordBatch> ReadParallelAsync(ReadUnit[] units, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        await using var window = new OrderedWindow<DecodedGroup>(units.Length,
+        var window = new OrderedWindow<DecodedGroup>(units.Length,
             async (i, token) => new DecodedGroup(await DecodeRowGroupAsync(units[i], useAsync: true, parallel: true, token).ConfigureAwait(false)),
             _options.MaxDegreeOfParallelism, i => GroupBytes(units[i]), _options.InFlightBytes, async: true, cancellationToken, opened: true);
+        await using var windowDisposal = window.ConfigureAwait(false);
         for (int i = 0; i < units.Length; i++)
         {
             using DecodedGroup group = await window.TakeAsync(i).ConfigureAwait(false);

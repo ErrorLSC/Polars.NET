@@ -227,8 +227,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                 {
                     using FilePlan plan = Plan(file, i, before, remaining);
                     ParquetReader reader = plan.Reader;
-                    await using IAsyncEnumerator<RecordBatch> batches = DualMode.Enumerate(useAsync, reader.ReadBatches, () => reader.ReadBatchesAsync(ct))
+                    IAsyncEnumerator<RecordBatch> batches = DualMode.Enumerate(useAsync, reader.ReadBatches, () => reader.ReadBatchesAsync(ct))
                         .GetAsyncEnumerator(ct);
+                    await using var batchesDisposal = batches.ConfigureAwait(false);
                     while (remaining != 0 && await NextAsync(batches, i).ConfigureAwait(false) is { } batch)
                     {
                         if (Delivered(batch, plan, i) is { } done) yield return _shape.Cut(done, ref remaining, unifier);

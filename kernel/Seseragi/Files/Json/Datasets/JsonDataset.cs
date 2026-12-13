@@ -136,8 +136,10 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         Expression<Func<T, bool>>? where = null, JsonDatasetOptions? datasetOptions = null, JsonReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {
-        await using JsonDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
-        await using JsonDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        JsonDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
+        await using var datasetDisposal = dataset.ConfigureAwait(false);
+        JsonDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 

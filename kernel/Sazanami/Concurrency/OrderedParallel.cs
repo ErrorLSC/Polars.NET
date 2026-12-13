@@ -88,7 +88,8 @@ internal static class OrderedParallel
         {
             Queue<Task<TResult>> running = new(window);
             ExceptionDispatchInfo? failed = null;
-            await using IAsyncEnumerator<TSource> items = source.GetAsyncEnumerator(cancellationToken);
+            IAsyncEnumerator<TSource> items = source.GetAsyncEnumerator(cancellationToken);
+            await using var itemsDisposal = items.ConfigureAwait(false);
             bool more = true;
             int open = 1;
             try

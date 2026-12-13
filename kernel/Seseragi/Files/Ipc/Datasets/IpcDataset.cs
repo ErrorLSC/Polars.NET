@@ -135,8 +135,10 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
         Expression<Func<T, bool>>? where = null, IpcDatasetOptions? datasetOptions = null, IpcReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {
-        await using IpcDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
-        await using IpcDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        IpcDataset dataset = await OpenAsync(pathOrGlob, datasetOptions, cancellationToken).ConfigureAwait(false);
+        await using var datasetDisposal = dataset.ConfigureAwait(false);
+        IpcDatasetReader<T> reader = dataset.OpenReader(where, readOptions);
+        await using var readerDisposal = reader.ConfigureAwait(false);
         return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -193,14 +195,16 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
             await WorkGroup.ForAsync(files.Length, FootersAtOnce,
                 async (i, token) =>
                 {
-                    await using IpcFile file = await OpenFileAsync(store, files[i], kept, i, map: true, fanOutAsync, token, options.FooterCache).ConfigureAwait(false);
+                    IpcFile file = await OpenFileAsync(store, files[i], kept, i, map: true, fanOutAsync, token, options.FooterCache).ConfigureAwait(false);
+                    await using var fileDisposal = file.ConfigureAwait(false);
                     schemas[i] = file.Schema;
                 }, async: fanOutAsync, ct).ConfigureAwait(false);
             schema = DatasetFiles.Union([.. files.Select((f, i) => (f.Path, schemas[i]))], options, message => new IpcFormatException(message), IpcDatasetTypes.Common);
         }
         else
         {
-            await using IpcFile first = await OpenFileAsync(store, files[0], kept, 0, map: true, useAsync, ct, options.FooterCache).ConfigureAwait(false);
+            IpcFile first = await OpenFileAsync(store, files[0], kept, 0, map: true, useAsync, ct, options.FooterCache).ConfigureAwait(false);
+            await using var firstDisposal = first.ConfigureAwait(false);
             schema = DatasetFiles.Nullable(first.Schema);
         }
         DatasetFiles.CheckUnique(schema, files[0].Path, message => new IpcFormatException(message), "read the file with IpcFile instead");

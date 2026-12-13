@@ -69,7 +69,8 @@ public abstract class DatasetWriter<TFile> : IDisposable, IAsyncDisposable where
     internal static async Task<DatasetWriteResult<TFile>> WriteAllAsync<TWriter>(Task<TWriter> creating, IAsyncEnumerable<RecordBatch> batches,
         CancellationToken ct) where TWriter : DatasetWriter<TFile>
     {
-        await using TWriter writer = await creating.ConfigureAwait(false);
+        TWriter writer = await creating.ConfigureAwait(false);
+        await using var writerDisposal = writer.ConfigureAwait(false);
         await foreach (RecordBatch batch in batches.WithCancellation(ct).ConfigureAwait(false)) await writer.WriteAsync(batch, ct).ConfigureAwait(false);
         return await writer.CompleteAsync(ct).ConfigureAwait(false);
     }
