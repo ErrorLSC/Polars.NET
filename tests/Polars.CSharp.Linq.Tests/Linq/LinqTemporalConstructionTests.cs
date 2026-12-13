@@ -119,6 +119,81 @@ public class LinqTemporalConstructionTests
         SameMoments(m => new TimeSpan(m.Ticks));
     }
 
+    private record Step(int Id, DateTime From, double Amount, int Whole, long Long, DateTimeOffset Instant);
+
+    private static Step[] Steps()
+    {
+        var random = new Random(20250718);
+        double[] edges =
+        [
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity, double.MaxValue, 0, -0.0, 0.1, -0.1, 1e-9, -1e-9, 0.5, 1.5,
+            3_652_058, 3_652_058.5, 3_652_059, -3_652_058.5, 87_649_415, 5_258_964_959, 315_537_897_599, 315_537_897_599_999,
+        ];
+        DateTime[] froms = [DateTime.MinValue, new(9999, 12, 31, 23, 59, 59, 999, 999), new(1969, 12, 31, 23, 59, 59, 999, 999), new(2024, 2, 29, 13, 5, 7, 123, 456)];
+        return
+        [
+            .. from f in froms from a in edges select Of(f, a, int.MaxValue, long.MaxValue),
+            .. froms.Select(f => Of(f, 1, int.MinValue, long.MinValue)),
+            .. Enumerable.Range(0, 20_000).Select(i => Of(
+                DateTime.MinValue.AddTicks(random.NextInt64(DateTime.MaxValue.Ticks) / 10 * 10),
+                (random.NextDouble() - 0.5) * Math.Pow(10, random.Next(16)),
+                random.Next(-4_000_000, 4_000_000),
+                (long)((random.NextDouble() - 0.5) * Math.Pow(10, random.Next(16))))),
+        ];
+
+        static Step Of(DateTime from, double amount, int whole, long large) => new(0, from, amount, whole, large, new(from, TimeSpan.Zero));
+    }
+
+    /// <summary>The engine keeps microseconds: .NET's result, floored to them.</summary>
+    private static DateTime Micros(DateTime t) => new(t.Ticks / 10 * 10);
+
+    [Fact]
+    public void Amounts_of_a_column_are_added_as_DotNet_adds_them()
+    {
+        SameSteps(s => s.From.AddDays(s.Amount));
+        SameSteps(s => s.From.AddHours(s.Amount));
+        SameSteps(s => s.From.AddMinutes(s.Amount));
+        SameSteps(s => s.From.AddSeconds(s.Amount));
+        SameSteps(s => s.From.AddMilliseconds(s.Amount));
+        SameSteps(s => s.From.AddDays(s.Whole));
+        SameSteps(s => s.From.AddHours(s.Whole));
+        SameSteps(s => s.From.AddSeconds(s.Whole));
+        SameSteps(s => s.From.AddDays(s.Long));
+        SameSteps(s => s.From.AddMilliseconds(s.Long));
+        SameSteps(s => s.From.AddMilliseconds(1.5));
+        SameSteps(s => s.From.AddDays(-s.Whole / 2.0).AddHours(s.Whole % 24));
+
+        static void SameSteps(Expression<Func<Step, DateTime>> value) => SameMoved(value, Micros);
+    }
+
+    [Fact]
+    public void Amounts_of_a_column_are_added_to_instants()
+    {
+        SameSteps(s => s.Instant.AddDays(s.Amount));
+        SameSteps(s => s.Instant.AddMinutes(s.Whole));
+        SameSteps(s => s.Instant.AddMilliseconds(s.Amount));
+
+        static void SameSteps(Expression<Func<Step, DateTimeOffset>> value) => SameMoved(value, t => new(Micros(t.DateTime), TimeSpan.Zero));
+    }
+
+    private static void SameMoved<T>(Expression<Func<Step, T>> value, Func<T, T> stored) where T : struct
+    {
+        Step[] steps = Steps();
+        using var df = DataFrame.From<Step>(steps);
+        Func<Step, T> compiled = value.Compile();
+        var query = df.AsQueryable<Step>().Select(Expression.Lambda<Func<Step, T?>>(Expression.Convert(value.Body, typeof(T?)), value.Parameters[0]));
+        Assert.Contains("100% Native Pushdown]", query.Explain());
+
+        T?[] actual = [.. query];
+        for (int i = 0; i < steps.Length; i++)
+        {
+            T? expected;
+            try { expected = stored(compiled(steps[i])); }
+            catch (ArgumentException) { expected = null; }
+            if (!Nullable.Equals(expected, actual[i])) Assert.Fail($"{value.Body} of {steps[i]}: {expected:O}, not {actual[i]:O}");
+        }
+    }
+
     [Fact]
     public void Day_numbers()
     {

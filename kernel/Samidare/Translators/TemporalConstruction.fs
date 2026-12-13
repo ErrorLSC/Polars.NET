@@ -64,6 +64,55 @@ module internal TemporalConstruction =
     let internal dateTimeOf (date: ScalarExpr) (time: ScalarExpr) : ScalarExpr =
         dateTimeAt date (ScalarExpr.Binary(BinaryOp.FloorDivide, asInt64 time, number 1000L))
 
+    /// The ticks of the unit `AddDays`, `AddHours`, ... count in.
+    let internal ticksOfUnit (addMethod: string) : int64 option =
+        match addMethod with
+        | "AddDays" -> Some TimeSpan.TicksPerDay
+        | "AddHours" -> Some TimeSpan.TicksPerHour
+        | "AddMinutes" -> Some TimeSpan.TicksPerMinute
+        | "AddSeconds" -> Some TimeSpan.TicksPerSecond
+        | "AddMilliseconds" -> Some TimeSpan.TicksPerMillisecond
+        | _ -> None
+
+    /// `dateTime.AddDays(amount)` and its kin, `amount` a double, as .NET computes it: whole units and the fraction are
+    /// each truncated to ticks, NaN adds nothing, and an amount or a result out of range is null. `resultType` is a
+    /// date-time of microseconds, whose values the sum is floored to.
+    let internal addUnits (eval: ScalarExprEvaluator) (ctx: TranslationContext) (resultType: LogicalType) (ticksPerUnit: int64) (dateTime: ScalarExpr) (amount: Expression) : ScalarExpr option =
+        let real (x: float) = ScalarExpr.Literal(LiteralValue.Float64 x)
+        let greatestAmount = DateTime.MaxValue.Ticks / ticksPerUnit
+        let epoch = unixEpochDays * microsPerDay
+        let since = asInt64 (ScalarExpr.Cast(dateTime, resultType, false))
+        let moved (micros: ScalarExpr) =
+            let sum = plus since micros
+            nullUnless [ sum, -epoch, DateTime.MaxValue.Ticks / 10L - epoch ] resultType (ScalarExpr.Cast(sum, resultType, false))
+
+        // An integer amount, which C# converts to a double, needs no rounding.
+        let integer =
+            match amount with
+            | Unary(ExpressionType.Convert, inner) when inner.Type = typeof<int> || inner.Type = typeof<int16> || inner.Type = typeof<byte> || inner.Type = typeof<int64> -> Some inner
+            | _ -> None
+        match integer with
+        | Some whole ->
+            eval ctx whole
+            |> Option.map (fun n ->
+                let n = asInt64 n
+                nullUnless [ n, -greatestAmount, greatestAmount ] resultType (moved (times (ticksPerUnit / 10L) n)))
+        | None ->
+            eval ctx amount
+            |> Option.map (fun given ->
+                let amount = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNan, given), real 0.0, given)
+                let whole = ScalarExpr.Cast(amount, LogicalTypes.Int64, false)
+                let fraction = ScalarExpr.Binary(BinaryOp.Subtract, amount, ScalarExpr.Cast(whole, LogicalTypes.Float64, false))
+                let fractionTicks = ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, fraction, real (float ticksPerUnit)), LogicalTypes.Int64, false)
+                let ticks = plus (times ticksPerUnit whole) fractionTicks
+                let inRange =
+                    ScalarExpr.Binary(
+                        BinaryOp.And,
+                        ScalarExpr.Binary(BinaryOp.GtEq, amount, real (float -greatestAmount)),
+                        ScalarExpr.Binary(BinaryOp.LtEq, amount, real (float greatestAmount)))
+                let result = moved (ScalarExpr.Binary(BinaryOp.FloorDivide, ticks, number 10L))
+                ScalarExpr.Conditional(inRange, result, ScalarExpr.Literal(LiteralValue.Null resultType)))
+
     /// `new DateOnly(...)`, `new DateTime(...)`, `new TimeOnly(...)`, `new TimeSpan(...)` and `new DateTimeOffset(...)` of
     /// numbers, or of a date and a time. None for a constructor with another argument (a Calendar, a DateTimeKind).
     let rec internal translateConstruction (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =
