@@ -76,6 +76,7 @@ var query = from r in df.AsQueryable<Employee>()
 > [!NOTE] Column References vs. Literals (`IntoExprColumn` vs `IntoExpr`)
 > * When passing strings into selection methods like `df.Select("a", "b")`, `"a"` represents `Col("a")`.
 > * In conditional values like `expr.FillNull("unknown")`, `"unknown"` represents literal `Lit("unknown")`.
+> * A null literal is `LitNull()` (F# `pl.litNull ()`), not `Lit(null)`, which does not compile in C#.
 > * In binary comparison `Col("a") == "foo"`, `"foo"` is treated as a scalar literal value. To compare two columns, write `Col("a") == Col("b")`.
 
 ---

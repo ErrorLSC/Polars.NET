@@ -194,6 +194,7 @@ F# developers have three complementary styles that interoperate seamlessly:
    > In `df.Select("a", "b")`, `"a"` is an `IntoExprColumn` so it means `Pl.Col("a")`.
    > In `expr.FillNull("unknown")`, the parameter is `IntoExpr` so `"unknown"` means `Pl.Lit("unknown")`!
    > In `Pl.When(...).Then("yes").Otherwise("no")`, the parameters are `IntoExprColumn`, so `"yes"` means `Pl.Col("yes")`. Write `.Then(Pl.Lit("yes"))` for a text value.
+   > A null literal is `Pl.LitNull()` (F# `pl.litNull ()`), e.g. `.Then(Pl.LitNull())`; it takes the type of the other branch. `Pl.Lit(null)` does not compile: the call is ambiguous.
    > In binary operators like `Pl.Col("a") == "foo"`, `"foo"` is compared as a literal value; to compare two columns, write `Pl.Col("a") == Pl.Col("b")`.
 4. **First-Class .NET Collection Protocols**:
    - **`DataFrame` implements `IEnumerable<Series>` (`seq<Series>`)**:
