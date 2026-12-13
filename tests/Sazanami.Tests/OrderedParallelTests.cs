@@ -150,13 +150,17 @@ public class OrderedParallelTests
         {
             SynchronizationContext.SetSynchronizationContext(new BlockedContext(posted));
             ended = OrderedParallel.MapAsync(new EmptySource(), item => item, window: 2).GetAsyncEnumerator().MoveNextAsync().AsTask();
+#pragma warning disable xUnit1031 // Blocking is what is tested, on a thread of its own.
             Task.WaitAny([ended, posted.Task], TimeSpan.FromSeconds(30));
+#pragma warning restore xUnit1031
         });
         thread.Start();
         thread.Join();
         Assert.False(posted.Task.IsCompleted, "A continuation was posted to the caller's context: blocking on the call deadlocks.");
         Assert.True(ended!.IsCompletedSuccessfully);
+#pragma warning disable xUnit1031 // Completed: asserted above.
         Assert.False(ended.Result);
+#pragma warning restore xUnit1031
     }
 
     /// <summary>The context of a blocked UI thread: what is posted to it never runs.</summary>
