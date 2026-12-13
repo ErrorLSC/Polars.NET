@@ -362,8 +362,9 @@ Each member below compiles to a native expression. Verified against LINQ to Obje
 | Numeric casts `(int)x`, `(double)x`, ... | Follow `Query Semantics` (wrap or saturate) |
 | `DateTime`, `DateOnly`, `TimeOnly`, `DateTimeOffset`: `Year`, `Month`, `Day`, `DayOfYear`, `DayOfWeek`, `Hour`, `Minute`, `Second`, `Millisecond`, `Microsecond`, `Nanosecond`, `Date`, `TimeOfDay` | |
 | `AddDays`, `AddHours`, `AddMinutes`, `AddSeconds` | The amount must be a constant |
-| `new DateOnly(year, month, day)`, `new DateTime(year, month, day)` | Parts that make no date (February 30) give null (see *Where .NET would throw*). Other constructors of dates and times are not translated, but for the next: in a final `Select` they run on the client |
-| `new DateTimeOffset(dateTime)`, `new DateTimeOffset(dateTime, offset)` | The offset must be a constant. Without one the time is taken as UTC, not local, as by `(DateTimeOffset)dateTime` |
+| `new DateOnly(y, m, d)`; `new DateTime(y, m, d[, h, min, s[, ms[, us]]])`, `new DateTime(date, time)`, `new DateTime(ticks)`; `new TimeOnly(h, min[, s[, ms[, us]]])`, `new TimeOnly(ticks)`; `new TimeSpan(h, min, s)`, `new TimeSpan(d, h, min, s[, ms[, us]])`, `new TimeSpan(ticks)` | Numbers that make no date or time (February 30) give null (see *Where .NET would throw*). A constructor with a `DateTimeKind` or a `Calendar` is not translated |
+| `new DateTimeOffset(dateTime)`, `new DateTimeOffset(dateTime, offset)`, `new DateTimeOffset(y, m, d, h, min, s, offset)` | The offset must be a constant. Without one the time is taken as UTC, not local, as by `(DateTimeOffset)dateTime` |
+| `DateOnly`: `DayNumber`, `FromDayNumber`, `FromDateTime`, `ToDateTime(time)`, `AddDays(days)` (a column too); `TimeOnly.FromDateTime` | |
 | `TimeSpan`: `TotalDays`, `TotalHours`, `TotalMinutes`, `TotalSeconds`, `TotalMilliseconds`, `TotalMicroseconds`, `TotalNanoseconds`, `Days`, `Hours`, `Minutes`, `Seconds`, `Milliseconds`, `Microseconds`, `Nanoseconds`, also on a date subtraction | |
 | `ToString(constantFormat)`, `DateTime.Parse`, `DateTime.ParseExact`, `DateOnly.Parse`, `DateOnly.ParseExact`, `TimeOnly.Parse`, `TimeOnly.ParseExact`, `DateTime.IsLeapYear` | |
 | `Regex.IsMatch`, `Regex.Count`, `Regex.Split`, `Regex.Replace`, `Regex.Match(...).Success`, `.Value`, `.Groups[i].Value`, `.Groups["name"].Value`, `Regex.Matches(...).Count`, `Regex.Matches(...).Select(m => m.Value)`, `Regex.Escape` | Static or instance form, with a constant pattern. Any other `Matches` selector runs as a managed UDF. `RegexOptions.IgnoreCase`, `Multiline`, `Singleline` and `IgnorePatternWhitespace` are honored. A pattern the Rust engine rejects, such as one with lookaround, runs as a managed UDF |
@@ -380,7 +381,7 @@ Each member below compiles to a native expression. Verified against LINQ to Obje
 
 These members are not translated. Those that take row values run as managed UDFs by default, and the others follow the client evaluation policy:
 
-* **Managed UDF**: `AddMonths`, `AddYears`, `AddMilliseconds`, `AddDays(columnValue)`, `int.ToString()`, `double.ToString(format)`, `double.IsNaN`, `float.Parse`, `Guid.Parse`, `char.IsDigit` and the other `char.IsXxx`, `Count(predicate)` and `Sum(selector)` over a list column.
+* **Managed UDF**: `AddMonths`, `AddYears`, `AddMilliseconds`, `DateTime.AddDays(columnValue)`, `int.ToString()`, `double.ToString(format)`, `double.IsNaN`, `float.Parse`, `Guid.Parse`, `char.IsDigit` and the other `char.IsXxx`, `Count(predicate)` and `Sum(selector)` over a list column.
 * **Client evaluation**: a method that takes the whole row object, and any other expression with no translation and no column inputs. Under the Strict policy it throws `PolarsPushdownException` in `Where`, and runs on the client in a final `Select`.
 
 ---

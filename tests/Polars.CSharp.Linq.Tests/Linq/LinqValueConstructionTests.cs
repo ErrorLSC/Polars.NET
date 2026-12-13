@@ -43,8 +43,9 @@ public class LinqValueConstructionTests
     {
         using var df = DataFrame.From<Moment>(Rows);
         var rows = df.AsQueryable<Moment>();
+        var calendar = new System.Globalization.JulianCalendar();
 
-        Assert.Throws<PolarsPushdownException>(() => rows.Select(r => new DateTime(r.Date, r.Time)).Distinct().ToArray());
+        Assert.Throws<PolarsPushdownException>(() => rows.Select(r => new DateTime(r.Year, r.Month, r.Day, calendar)).Distinct().ToArray());
         Assert.Throws<PolarsPushdownException>(() => rows.DistinctBy(r => new TimeSpan(r.Hour, r.Day, 0)).ToArray());
         Assert.Throws<PolarsPushdownException>(() => rows.Select(r => new DateTimeOffset(r.Stamp, r.Span)).Distinct().ToArray());
     }

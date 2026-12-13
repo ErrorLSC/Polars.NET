@@ -520,34 +520,6 @@ module internal StringTemporalTranslator =
             ScalarExpr.Function(parse, [ trimmed; ScalarExpr.Literal(LiteralValue.String format); ScalarExpr.Literal(LiteralValue.Bool true) ], resultType)
         ScalarExpr.Coalesce [ yield! List.map exact formats; inferred ]
 
-    /// `new DateOnly(year, month, day)` and `new DateTime(year, month, day)`: a value, not a row with three members.
-    let internal isDateFromParts (construction: NewExpression) : bool =
-        (construction.Type = typeof<DateOnly> || construction.Type = typeof<DateTime>)
-        && construction.Arguments.Count = 3
-        && construction.Arguments |> Seq.forall (fun part -> part.Type = typeof<int>)
-
-    let internal translateDateFromParts (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =
-        let parts = construction.Arguments |> Seq.choose (eval ctx) |> Seq.toList
-        if parts.Length = 3 then
-            let date = ScalarExpr.Function(ScalarFunction.DtFromParts, parts, LogicalTypes.Date)
-            Some(if construction.Type = typeof<DateOnly> then date else ScalarExpr.Cast(date, LogicalTypes.Datetime, true))
-        else
-            None
-
-    /// `new DateTimeOffset(dateTime)`, the date-time taken as UTC as by a cast to DateTimeOffset, and
-    /// `new DateTimeOffset(dateTime, offset)` with a constant offset that .NET accepts: the instant.
-    let internal translateInstant (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =
-        let utc (wallClock: Expression) =
-            eval ctx wallClock |> Option.map (fun t -> ScalarExpr.Cast(t, LogicalTypes.DatetimeUtc, true))
-        match Seq.toList construction.Arguments with
-        | [ dateTime ] when dateTime.Type = typeof<DateTime> -> utc dateTime
-        | [ dateTime; offset ] when dateTime.Type = typeof<DateTime> ->
-            match PartialEvaluator.tryEvaluate offset with
-            | Some(:? TimeSpan as o) when o.Ticks % TimeSpan.TicksPerMinute = 0L && o.Duration() <= TimeSpan.FromHours 14.0 ->
-                utc (Expression.Subtract(dateTime, Expression.Constant o))
-            | _ -> None
-        | _ -> None
-
     let internal translateTemporalMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -612,6 +584,19 @@ module internal StringTemporalTranslator =
                 else
                     None
             | _ -> None
+
+        | "FromDayNumber", [ days ] when m.DeclaringType = typeof<DateOnly> -> eval ctx days |> Option.map (TemporalConstruction.asInt64 >> TemporalConstruction.dateOfDayNumber)
+
+        | "FromDateTime", [ dateTime ] when m.DeclaringType = typeof<DateOnly> ->
+            eval ctx dateTime |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.DtDate, [ t ], LogicalTypes.Date))
+
+        | "FromDateTime", [ dateTime ] when m.DeclaringType = typeof<TimeOnly> ->
+            eval ctx dateTime |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.DtTime, [ t ], LogicalTypes.Time))
+
+        | "ToDateTime", [ time ] when m.DeclaringType = typeof<DateOnly> -> Option.map2 TemporalConstruction.dateTimeOf (targetS ()) (eval ctx time)
+
+        | "AddDays", [ days ] when m.DeclaringType = typeof<DateOnly> && (PartialEvaluator.tryEvaluate days).IsNone ->
+            Option.map2 (fun date n -> TemporalConstruction.dateOfDayNumber (TemporalConstruction.plus (TemporalConstruction.asInt64 (TemporalConstruction.dayNumberOf date)) (TemporalConstruction.asInt64 n))) (targetS ()) (eval ctx days)
 
         | "AddDays" | "AddHours" | "AddMinutes" | "AddSeconds" as addOp, [ offsetExpr ] ->
             let offsetOf (amount: float) =

@@ -38,6 +38,7 @@ module internal MemberAccessTranslator =
                 | "Month" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMonth, [ x ], LogicalTypes.Int32))
                 | "Day" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtDay, [ x ], LogicalTypes.Int32))
                 | "DayOfYear" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtOrdinalDay, [ x ], LogicalTypes.Int32))
+                | "DayNumber" -> t () |> Option.map TemporalConstruction.dayNumberOf
                 | "DayOfWeek" ->
                     t ()
                     |> Option.bind (fun dtH ->
