@@ -274,6 +274,10 @@ rows inside it (none: the aggregate over no values).
 **Order-reading aggregates.** `First`, `Last`, `FirstNonNull`, `LastNonNull` and `List` read their input's order, so a pass must keep every order
 guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free aggregates.
 
+**Aggregates read a value per row.** The argument of an aggregate, or of a function over a sequence (`Filter`,
+`Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
+reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
+
 **Aggregates skip nulls.**
 
 - `Sum` and `CheckedSum` over no values are 0; `SumOrNull` (SQL's `SUM`) is null.

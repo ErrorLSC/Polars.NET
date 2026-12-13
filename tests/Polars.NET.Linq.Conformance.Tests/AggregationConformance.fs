@@ -301,3 +301,28 @@ let ``A projection over aggregates reads their one row`` () =
     Conformance.rowsInOrder t (project totals [ "rows", len; "first", agg AggKind.First (col "s") ]) [ [ 1L; 5L ] ]
     Conformance.rowsInOrder t (project totals [ "one", i64 1L ]) [ [ 1L ] ]
     Conformance.rowsInOrder t (project totals [ "twice", bin BinaryOp.Multiply (col "s") (i64 2L) ]) [ [ 10L ] ]
+
+/// The argument of an aggregate has a value per row of its group, partition or input, also when it reads no column.
+[<Fact>]
+let ``Aggregates of a literal read it once per row`` () =
+    let t = Tables()
+    let source = t.Scan [| { K = 1L; V = n 1L }; { K = 2L; V = n 2L }; { K = 1L; V = nul } |]
+    let four = i64 4L
+    let aggs =
+        [ "sum", agg AggKind.Sum four
+          "sumOrNull", agg AggKind.SumOrNull four
+          "count", agg AggKind.Count four
+          "nulls", agg AggKind.Count (ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64))
+          "mean", agg AggKind.Mean four
+          "first", agg AggKind.First four
+          "kept", agg AggKind.Sum (fn ScalarFunction.Filter [ four; bin BinaryOp.Gt (col "V") (i64 1L) ])
+          "sliced", agg AggKind.Sum (ScalarExpr.Slice(four, 1L, 5u)) ]
+    Conformance.rowsInOrder t (project source aggs) [ [ 12L; 12L; 3L; 0L; 4.0; 4L; 4L; 8L ] ]
+    let none = filter source (bin BinaryOp.Gt (col "K") (i64 5L))
+    Conformance.rowsInOrder t (project none aggs) [ [ 0L; null; 0L; 0L; null; null; 0L; 0L ] ]
+    let grouped having = LogicalPlan.GroupBy(source, [ col "K" ], aggs, having, true)
+    let first, second = [ 1L :> obj; 8L; 8L; 2L; 0L; 4.0; 4L; 0L; 4L ], [ 2L :> obj; 4L; 4L; 1L; 0L; 4.0; 4L; 4L; 0L ]
+    Conformance.rowsInOrder t (grouped None) [ first; second ]
+    Conformance.rowsInOrder t (grouped (Some(bin BinaryOp.Gt (agg AggKind.Sum four) (i64 4L)))) [ first ]
+    let windowed = project source [ "k", col "K"; "s", ScalarExpr.Window(agg AggKind.Sum four, [ col "K" ], []) ]
+    Conformance.rowsInOrder t windowed [ [ 1L; 8L ]; [ 2L; 4L ]; [ 1L; 8L ] ]

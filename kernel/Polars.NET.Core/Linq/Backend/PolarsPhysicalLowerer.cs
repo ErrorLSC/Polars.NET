@@ -286,8 +286,9 @@ internal static class PolarsPhysicalLowerer
             }
         }
         var combined = aggs.Select(a => (Name: a.Item1, Expr: Combine(a.Item2))).ToList();
-        // A SumOrNull under an expression this cannot rebuild (a function, a window) stays as it was.
-        if (combined.Any(c => HoldsSumOrNull(c.Expr))) return null;
+        // An aggregate under an expression this cannot rebuild (a function, as the checked sum of an integer, or a window)
+        // stays in the grouping: in the projection it would aggregate the groups.
+        if (combined.Any(c => ScalarExprOps.dependsOnOtherRows(c.Expr))) return null;
         var grouping = LogicalPlan.NewGroupBy(input, keys, ListModule.OfSeq(plain), null, maintainOrder);
         var aggNames = aggs.Select(a => a.Item1).ToHashSet();
         var columns = IrOps.InferSchema(LogicalPlan.NewGroupBy(input, keys, aggs, null, maintainOrder)).ColumnNames

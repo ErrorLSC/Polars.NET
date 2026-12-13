@@ -67,7 +67,14 @@ module internal GroupByPlanning =
                 let selCtx = PipelineStageParser.createContextWithScopeAndCols rowShape selParam.Type cols selParam.Name
                 match ColumnResolver.tryResolveColumnNameWithContext selCtx selLambda.Body with
                 | Some cName -> Some(ScalarExpr.Column cName)
-                | None -> ExprTranslator.tryTranslateToScalar selCtx selLambda.Body
+                | None ->
+                    ExprTranslator.tryTranslateToScalar selCtx selLambda.Body
+                    |> Option.map (fun value ->
+                        // The engine lists a group's rows by itself, but not a constant, which reads none.
+                        if (ScalarExprOps.collectColumns value).IsEmpty then
+                            ScalarExpr.Function(ScalarFunction.Implode, [ value; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown)
+                        else
+                            value)
             | None ->
                 AggTranslator.tryTranslateAggWithScalarColAndScope
                     groupParamName

@@ -222,6 +222,22 @@ internal static class PolarsScalarLowerer
 
     private static ExprHandle[] LowerAll(IEnumerable<ScalarExpr> exprs) => [.. exprs.Select(Lower)];
 
+    /// <summary>
+    /// The argument of an aggregate or a sequence function (a filter, a slice, a list, …), which the IR reads as a value
+    /// per row (SEMANTICS.md, Aggregates read a value per row). The engine keeps an expression that reads no column one
+    /// value long, so such a one is repeated to the length of its context: the group, the window's partition, the frame.
+    /// </summary>
+    private static ExprHandle LowerPerRow(ScalarExpr expr)
+    {
+        return ScalarExprOps.collectColumns(expr).IsEmpty && !ScalarExprOps.dependsOnOtherRows(expr) && !HoldsSequence(expr)
+            ? PolarsWrapper.ExprRepeat(Lower(expr), PolarsWrapper.Len())
+            : Lower(expr);
+
+        // A slice or a sort has its own length; its own argument was repeated.
+        static bool HoldsSequence(ScalarExpr expr) =>
+            expr is ScalarExpr.Slice or ScalarExpr.SortBy || ScalarExprOps.children(expr).Any(HoldsSequence);
+    }
+
     /// <summary>Lowers a ScalarExpr recursively to an ExprHandle.</summary>
     public static ExprHandle Lower(ScalarExpr expr)
     {
@@ -288,7 +304,7 @@ internal static class PolarsScalarLowerer
 
             case ScalarExpr.Slice s:
             {
-                var target = Lower(s.target);
+                var target = LowerPerRow(s.target);
                 if (s.offset == 0L && s.length < uint.MaxValue) return PolarsWrapper.Head(target, (int)s.length);
                 if (s.length == uint.MaxValue) return PolarsWrapper.ExprSlice(target, PolarsWrapper.Lit(s.offset), PolarsWrapper.Lit(long.MaxValue));
                 return PolarsWrapper.ExprSlice(target, PolarsWrapper.Lit(s.offset), PolarsWrapper.Lit((long)s.length));
@@ -296,8 +312,8 @@ internal static class PolarsScalarLowerer
 
             case ScalarExpr.SortBy s:
                 return PolarsWrapper.SortBy(
-                    Lower(s.expr),
-                    [.. s.by.Select(o => Lower(o.Expr))],
+                    LowerPerRow(s.expr),
+                    [.. s.by.Select(o => LowerPerRow(o.Expr))],
                     [.. s.by.Select(o => o.Descending)],
                     [.. s.by.Select(o => o.NullsLast)],
                     multithreaded: true,
@@ -385,7 +401,10 @@ internal static class PolarsScalarLowerer
                 return LowerFunction(f.func, f.args);
 
             case ScalarExpr.Udf udf:
-                return LowerUdf(LowerAll(udf.args), udf.invoker);
+                // A callback over a group takes its rows' values; one over rows broadcasts by itself.
+                return LowerUdf(
+                    udf.invoker is UdfInvoker.GroupSingleBatch or UdfInvoker.GroupMultiBatch ? [.. udf.args.Select(LowerPerRow)] : LowerAll(udf.args),
+                    udf.invoker);
 
             // Literals of another kind (a null among them, decimals): one equality per value, which gives IN's result
             // (true on a match; without nullsEqual null when a side is null and nothing matched).
@@ -455,10 +474,12 @@ internal static class PolarsScalarLowerer
 
     private static ExprHandle LowerAggregation(AggKind kind, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>? argument, bool isDistinct)
     {
+        // The count of a constant that is not null is the engine's own row count, which its grouping computes on its fast path.
+        if (kind.IsCount && !isDistinct && argument.OrNull() is ScalarExpr.Literal { value: not LiteralValue.Null }) return PolarsWrapper.Len();
         ExprHandle input;
         if (argument.OrNull() is { } e)
         {
-            var h = Lower(e);
+            var h = LowerPerRow(e);
             input = isDistinct && !kind.IsCount ? PolarsWrapper.ExprUnique(h) : h;
         }
         else input = PolarsWrapper.Col("*");
@@ -564,7 +585,7 @@ internal static class PolarsScalarLowerer
             } sum)
         {
             using var int128 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int128);
-            var cast = PolarsWrapper.ExprCast(Lower(integers), PolarsWrapper.DataTypeExprFromDataType(int128), strict: false, wrapNumerical: false);
+            var cast = PolarsWrapper.ExprCast(LowerPerRow(integers), PolarsWrapper.DataTypeExprFromDataType(int128), strict: false, wrapNumerical: false);
             valueH = PolarsWrapper.Sum(sum.isDistinct ? PolarsWrapper.ExprUnique(cast) : cast);
         }
         else valueH = Lower(value);
@@ -862,20 +883,20 @@ internal static class PolarsScalarLowerer
             case ({ IsBitwiseTrailingZeros: true }, [var a]): return PolarsWrapper.BitwiseTrailingZeros(L(a));
 
             // Series & Group-Level Operations
-            case ({ IsImplode: true }, [var a]): return PolarsWrapper.Implode(L(a), maintainOrder: true);
-            case ({ IsImplode: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool maintainOrder }]): return PolarsWrapper.Implode(L(a), maintainOrder: maintainOrder.Item);
-            case ({ IsNUnique: true }, [var a]): return PolarsWrapper.NUnique(L(a));
-            case ({ IsUnique: true }, [var a]): return PolarsWrapper.ExprUnique(L(a));
+            case ({ IsImplode: true }, [var a]): return PolarsWrapper.Implode(LowerPerRow(a), maintainOrder: true);
+            case ({ IsImplode: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool maintainOrder }]): return PolarsWrapper.Implode(LowerPerRow(a), maintainOrder: maintainOrder.Item);
+            case ({ IsNUnique: true }, [var a]): return PolarsWrapper.NUnique(LowerPerRow(a));
+            case ({ IsUnique: true }, [var a]): return PolarsWrapper.ExprUnique(LowerPerRow(a));
             // The first of the values whose key is the least (greatest), as LINQ's MinBy / MaxBy: the engine's min_by /
             // max_by leave ties undefined (the streaming engine picks any). Null and NaN keys are passed over, as there.
             case ({ IsMinBy: true }, [var a, var by]):
-                return PolarsWrapper.First(PolarsWrapper.Filter(L(a), PolarsWrapper.Eq(L(by), PolarsWrapper.Min(L(by)))), ignoreNulls: false);
+                return PolarsWrapper.First(PolarsWrapper.Filter(LowerPerRow(a), PolarsWrapper.Eq(LowerPerRow(by), PolarsWrapper.Min(LowerPerRow(by)))), ignoreNulls: false);
             case ({ IsMaxBy: true }, [var a, var by]):
-                return PolarsWrapper.First(PolarsWrapper.Filter(L(a), PolarsWrapper.Eq(L(by), PolarsWrapper.Max(L(by)))), ignoreNulls: false);
-            case ({ IsFilter: true }, [var a, var predicate]): return PolarsWrapper.Filter(L(a), L(predicate));
+                return PolarsWrapper.First(PolarsWrapper.Filter(LowerPerRow(a), PolarsWrapper.Eq(LowerPerRow(by), PolarsWrapper.Max(LowerPerRow(by)))), ignoreNulls: false);
+            case ({ IsFilter: true }, [var a, var predicate]): return PolarsWrapper.Filter(LowerPerRow(a), L(predicate));
             case (ScalarFunction.Quantile quantile, [var a, ScalarExpr.Literal { value: LiteralValue.Float64 q }]):
-                return PolarsWrapper.Quantile(L(a), q.Item, PolarsVocabulary.QuantileMethod(quantile.method));
-            case ({ IsSeriesGet: true }, [var a, var index]): return PolarsWrapper.Get(L(a), L(index), nullOnOob: true);
+                return PolarsWrapper.Quantile(LowerPerRow(a), q.Item, PolarsVocabulary.QuantileMethod(quantile.method));
+            case ({ IsSeriesGet: true }, [var a, var index]): return PolarsWrapper.Get(LowerPerRow(a), L(index), nullOnOob: true);
             case ({ IsFloatOrderKey: true }, [var value]): return PolarsWrapper.DotNetFloatOrderKey(L(value));
             // Off the guard's rows the value is null, which is always listed (SEMANTICS.md, Guards).
             case (ScalarFunction.RequireListed listed, [var value, var guard]):
