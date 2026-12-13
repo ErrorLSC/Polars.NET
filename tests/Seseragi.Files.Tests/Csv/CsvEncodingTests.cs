@@ -133,7 +133,7 @@ public class CsvEncodingTests
         byte[] head = encoding.GetBytes("a,b\n1,\"x\ny\"\n2,ok\n3,");
         byte[] tail = encoding.GetBytes("\n4,z\n");
         byte[] bytes = [.. head, .. invalid, .. tail];
-        string expected = $"Row 3 (line 5): the text is not valid {name} (check the encoding, or read with InvalidText = Replace)";
+        string expected = $"Row 3 (line 5): the text is not valid {name} (check the encoding, or read it lossily: InvalidText = Replace, in Polars.NET the encoding with .Lossy())";
         foreach (int path in (int[])[0, 1, 2])
             foreach (int unit in (int[])[1 << 20, 3])
             {
@@ -279,7 +279,7 @@ public class CsvEncodingTests
         byte[] Bytes(string before, byte[] invalid, string after) => [.. cp932.GetBytes(head + before[4..]), .. invalid, .. cp932.GetBytes(after)];
         var schema = new Schema([new Field("a", Int64Type.Default, true), new Field("b", StringType.Default, true)], null);
         var options = new CsvReadOptions { Encoding = TextEncodings.Resolve(932), Schema = schema };
-        const string Invalid = "the text is not valid shift_jis (check the encoding, or read with InvalidText = Replace)";
+        const string Invalid = "the text is not valid shift_jis (check the encoding, or read it lossily: InvalidText = Replace, in Polars.NET the encoding with .Lossy())";
         foreach (int unit in (int[])[1 << 20, 5])
         {
             var o = options with { UnitBytes = unit };
