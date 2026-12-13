@@ -298,6 +298,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `collection.Contains(x.Id)` over an in-memory collection | Compiles to an `IN` predicate |
 | `SelectMany(x => x.Tags)` | Compiles to `Explode` |
 | Group aggregates: `Sum`, `Average`, `Min`, `Max`, `Count`, `LongCount`, `First`, `FirstOrDefault`, `Last`, `LastOrDefault`, `ElementAt`, `MinBy(...).Member`, `MaxBy(...).Member`, `ToList`, `ToArray`, `string.Join(sep, g.Select(...))`, composed with `Where`, `Select`, `OrderBy`, `ThenBy`, `Take`, `Skip`, `Distinct`, `DistinctBy` | |
+| Conditions on a group: `Any()`, `Any(predicate)`, `All(predicate)`; F#'s `Seq` functions over a group: `filter`, `map`, `exists`, `forall`, `length`, `isEmpty`, `distinct`, `sum`, `sumBy`, `average`, `averageBy` | `Seq.distinct` of floating values is evaluated by F#, which tells every `NaN` from another |
 | `enum.ToString()`, `enum.ToString("G")`, `enum.ToString("D")`, `enum.Equals(other)`, `enum.HasFlag(flag)`, `enum.CompareTo(other)`, `(int)e`, `(Enum)i`, `Enum.GetName`, `Enum.IsDefined`, `Enum.Parse` (with or without `ignoreCase`), `Convert.ToString(e)`, `Convert.ToInt32(e)` and the other `Convert.ToXxx` | See `Enums` under `Query Semantics`. `ToString("X")` and `ToString("F")` run as managed UDFs |
 | `Nullable<T>.Value`, `.HasValue`, `x == null`, `x != null`, `a ?? b`, `x ? a : b` | |
 | Operators `+ - * / % && \|\| ! & \| ^`, `<<` and `>>` with a constant count, comparisons | Follow `Query Semantics` |

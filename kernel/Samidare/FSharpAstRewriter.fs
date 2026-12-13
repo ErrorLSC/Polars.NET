@@ -302,6 +302,74 @@ module internal FSharpAst =
         bound.[f.Parameters.[0]] <- value
         ParameterReplacer(bound).Visit f.Body
 
+    /// LINQ's methods that F#'s Seq functions are rewritten to, by name.
+    let private linqMethods =
+        let names = set [ "Where"; "Select"; "Any"; "All"; "Sum"; "Average"; "Count"; "Distinct" ]
+        typeof<Enumerable>.GetMethods() |> Array.filter (fun m -> names.Contains m.Name) |> Array.groupBy _.Name |> dict
+
+    /// <summary>
+    /// F#'s <c>Seq</c> functions over a sequence (a group: <c>g |> Seq.filter f |> Seq.averageBy h</c>) as the LINQ
+    /// methods of the same meaning, which the translators know. Only over functions the query writes out: another function
+    /// value stays the call it is. Sums and averages of single values add up in double precision, as LINQ's.
+    /// </summary>
+    let private tryAsLinqMethod (mc: MethodCallExpression) : Expression option =
+        if isNull mc.Method.DeclaringType || mc.Method.DeclaringType.FullName <> "Microsoft.FSharp.Collections.SeqModule" then
+            None
+        else
+            // The inlined ones pass the operations of their type first.
+            let name, args =
+                match mc.Method.Name, List.ofSeq mc.Arguments with
+                | ("Sum$W" | "Average$W"), args -> mc.Method.Name.Replace("$W", ""), [ List.last args ]
+                | ("SumBy$W" | "AverageBy$W"), args -> mc.Method.Name.Replace("$W", ""), args |> List.skip (args.Length - 2)
+                | other -> other
+            let elementOf (source: Expression) =
+                let sequence (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<seq<_>>
+                if sequence source.Type then Some source.Type
+                else source.Type.GetInterfaces() |> Array.tryFind sequence
+                |> Option.map (fun t -> t.GetGenericArguments().[0])
+            let find name (typeArguments: Type list) (parameters: Type list) =
+                linqMethods.[name]
+                |> Array.tryPick (fun m ->
+                    if m.GetParameters().Length <> parameters.Length || (if m.IsGenericMethod then m.GetGenericArguments().Length else 0) <> typeArguments.Length then
+                        None
+                    else
+                        let m = if typeArguments.IsEmpty then m else m.MakeGenericMethod(Array.ofList typeArguments)
+                        if [ for p in m.GetParameters() -> p.ParameterType ] = parameters then Some m else None)
+            let call name typeArguments (arguments: Expression list) =
+                find name typeArguments [ for a in arguments -> a.Type ] |> Option.map (fun m -> Expression.Call(m, arguments) :> Expression)
+            match args with
+            | [] -> None
+            | _ ->
+                let source = List.last args
+                elementOf source
+                |> Option.bind (fun element ->
+                    let sequence = typedefof<seq<_>>.MakeGenericType element
+                    let source = if source.Type = sequence then source else Expression.Convert(source, sequence) :> Expression
+                    let lambda (f: LambdaExpression) =
+                        Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(element, f.ReturnType), f.Body, f.Parameters) :> Expression
+                    let (|RowFunction|_|) (e: Expression) =
+                        match e with
+                        | FunctionLambda f when f.Parameters.[0].Type = element -> Some f
+                        | _ -> None
+                    let isFloating (t: Type) =
+                        let t = t |> Nullable.GetUnderlyingType |> Option.ofObj |> Option.defaultValue t
+                        t = typeof<float> || t = typeof<float32> || t = typeof<Half>
+                    match name, args with
+                    | "Filter", [ RowFunction f; _ ] -> call "Where" [ element ] [ source; lambda f ]
+                    | "Map", [ RowFunction f; _ ] -> call "Select" [ element; f.ReturnType ] [ source; lambda f ]
+                    | "Exists", [ RowFunction f; _ ] -> call "Any" [ element ] [ source; lambda f ]
+                    | "ForAll", [ RowFunction f; _ ] -> call "All" [ element ] [ source; lambda f ]
+                    | "SumBy", [ RowFunction f; _ ] -> call "Sum" [ element ] [ source; lambda f ]
+                    | "AverageBy", [ RowFunction f; _ ] -> call "Average" [ element ] [ source; lambda f ]
+                    | "Length", [ _ ] -> call "Count" [ element ] [ source ]
+                    | "IsEmpty", [ _ ] -> call "Any" [ element ] [ source ] |> Option.map (fun any -> Expression.Not any :> Expression)
+                    // F# tells every NaN from another and compares arrays by their items: LINQ does neither.
+                    | "Distinct", [ _ ] when Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType element && not (isFloating element) -> call "Distinct" [ element ] [ source ]
+                    | "Sum", [ _ ] -> call "Sum" [] [ source ]
+                    | "Average", [ _ ] -> call "Average" [] [ source ]
+                    | _ -> None)
+                |> Option.filter (fun e -> mc.Type.IsAssignableFrom e.Type)
+
     /// The method of Math or MathF of exactly these parameter types that gives a `result`.
     let private tryMathMethod (name: string) (parameters: Type list) (result: Type) : MethodInfo option =
         [ typeof<Math>; typeof<MathF> ]
@@ -415,7 +483,7 @@ module internal FSharpAst =
                     Some(condition (Expression.Equal(option, Expression.Constant(null, option.Type))) none some)
                 | _ -> None
             else
-                None
+                tryAsLinqMethod mc
         rewritten |> Option.defaultValue (mc :> Expression)
 
     /// The lambda and the value of F#'s `value |> function`, when the function is one the query writes out (a lambda, or a
@@ -1536,6 +1604,7 @@ module internal FSharpAst =
                || isNestedSelectMany mc
                || mc.Method.Name = "Invoke"
                || isFSharpContains mc.Method
+               || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.SeqModule"
                || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
                || mc.Method.Name = "GroupBy" && mc.Method.GetGenericArguments().Length = 3 then
                 true

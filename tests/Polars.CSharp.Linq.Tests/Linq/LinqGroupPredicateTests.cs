@@ -42,6 +42,17 @@ public class LinqGroupPredicateTests
     }
 
     [Fact]
+    public void All_Is_An_Aggregate()
+    {
+        AssertNative(q => q.GroupBy(r => r.Key).Where(g => g.All(r => r.Day >= 2)).Select(g => new { g.Key, N = g.Count() }));
+        AssertNative(q => q.GroupBy(r => r.Key).Where(g => !g.All(r => r.Day >= 2)).Select(g => new { g.Key, N = g.Count() }));
+        // No rows pass the filter: true. A null value passes no comparison.
+        AssertNative(q => q.GroupBy(r => r.Key).Select(g => new { g.Key, Late = g.Where(r => r.Day > 2).All(r => r.Day > 4), Big = g.All(r => r.Value > 3), Missing = g.All(r => r.Value == null) }));
+        AssertNative(q => q.GroupBy(r => r.Key).Select(g => new { g.Key, Not = g.All(r => !(r.Value > 3)), Of = g.Where(r => r.Value > 3).All(r => r.Day > 0) }));
+        AssertNative(q => q.GroupBy(r => r.Key, r => r.Day).Select(g => new { g.Key, Late = g.All(d => d > 1), Distinct = g.Distinct().All(d => d > 0) }));
+    }
+
+    [Fact]
     public void Steps_May_Name_The_Group_Differently()
     {
         AssertNative(q => q.GroupBy(r => r.Key).Where(g => g.Count(r => r.Day >= 1) > 0).Select(x => new { x.Key, M = x.Max(r => r.Day) }));

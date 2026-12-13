@@ -98,7 +98,8 @@ module AggTranslator =
             Some(Take(s, countExpr))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Skip" ->
             Some(Skip(s, countExpr))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Distinct" ->
+        // Not F#'s Seq.distinct, which is rewritten to LINQ's where the two agree (FSharpAst.tryAsLinqMethod).
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Distinct" && m.DeclaringType.Name <> "SeqModule" ->
             Some(Distinct s)
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda keySelector ]) when m.Name = "DistinctBy" ->
             Some(DistinctBy(s, keySelector))
@@ -446,6 +447,21 @@ module AggTranslator =
                     | Some filter -> ScalarExpr.Aggregation(AggKind.Sum, Some(castCountExpr true filter), false)
                     | None -> ScalarExpr.Aggregation(AggKind.Len, None, false)
                 Some(ScalarExpr.Binary(BinaryOp.Gt, matching, ScalarExpr.Literal(LiteralValue.Int64 0L)))
+            | _ -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
+
+        // ---------------------------------------------------------------------
+        // All over Sequence Chain: the rows that pass the filters and the predicate are as many as those that pass the filters.
+        // ---------------------------------------------------------------------
+        | MethodCall(m, null, [ GroupSeqChain groupParamName source; CleanLambda predicate ]) when m.Name = "All" ->
+            let eval = evalGroupSeq groupParamName scalarColOpt wholeRowStructOpt rowShape
+            match eval source, eval (Where(source, predicate)) with
+            | Some rows, Some { Filter = Some passing } when rows.Slice.IsNone ->
+                let count filter = ScalarExpr.Aggregation(AggKind.Sum, Some(castCountExpr true filter), false)
+                let all =
+                    match rows.Filter with
+                    | Some filter -> count filter
+                    | None -> ScalarExpr.Aggregation(AggKind.Len, None, false) |> castCountExpr true
+                Some(ScalarExpr.Binary(BinaryOp.Eq, count passing, all))
             | _ -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
 
         // ---------------------------------------------------------------------

@@ -12,7 +12,7 @@ type LimitPolicy =
     | Constant of price: float
     | Unlimited
 
-type FunctionRow = { Day: DateOnly; Key: int; N: int; X: float }
+type FunctionRow = { Day: DateOnly; Key: int; N: int; L: int64; X: float; S: float32; M: decimal }
 
 module LimitRules =
 
@@ -32,13 +32,14 @@ module LimitRules =
         | _ -> 0.3
 
 /// <summary>
-/// Functions marked <c>[&lt;ReflectedDefinition&gt;]</c> in queries: in the engine, with the values LINQ to Objects gives.
+/// Functions marked <c>[&lt;ReflectedDefinition&gt;]</c>, and F#'s <c>Seq</c> functions over groups: in the engine, with
+/// the values LINQ to Objects gives.
 /// </summary>
 module QueryFunctionTests =
 
     let private cutoff = DateOnly(2026, 9, 1)
 
-    let private rows = [| for i in 0..39 -> { Day = cutoff.AddDays(i - 20); Key = i % 3; N = i; X = float i * 0.5 } |]
+    let private rows = [| for i in 0..39 -> { Day = cutoff.AddDays(i - 20); Key = i % 3; N = i; L = int64 i * 3L; X = float i * 0.5; S = float32 i * 0.25f; M = decimal i } |]
 
     let private inEngine (query: IQueryable<FunctionRow> -> IQueryable<'T>) =
         use frame = DataFrame.ofRecords rows
@@ -62,3 +63,63 @@ module QueryFunctionTests =
             inEngine (fun s -> query { for r in s do where (match limit with Some most -> r.N < most | None -> true); select r.N })
             inEngine (fun s -> query { for r in s do where (limit.IsNone || r.N < limit.Value); select r.N })
             inEngine (fun s -> query { for r in s do select (match limit with Some most -> min r.N most | None -> r.N) })
+
+    [<Fact>]
+    let ``Seq functions over a group`` () =
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.averageBy (fun r -> r.X)) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.averageBy _.M) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.filter (fun r -> r.N > 9) |> Seq.averageBy _.X) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.sumBy (fun r -> r.N)) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.sumBy (fun r -> r.L * 2L)) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (Seq.sumBy (fun r -> r.S) g) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.map (fun r -> r.X) |> Seq.sum) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.map (fun r -> r.X) |> Seq.average) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (Seq.length g) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.map (fun r -> r.N % 2) |> Seq.distinct |> Seq.length) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.forall (fun r -> r.N > 0)) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; where (g |> Seq.exists (fun r -> r.N = 4)); select g.Key })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; where (not (g |> Seq.filter (fun r -> r.N = 4) |> Seq.isEmpty)); select g.Key })
+        inEngine (fun s -> query {
+            for r in s do
+            groupBy r.Key into g
+            let late = g |> Seq.filter (fun r -> r.N > 10)
+            where (not (Seq.isEmpty late))
+            sortBy g.Key
+            select (late |> Seq.sumBy _.N) })
+
+    [<Fact>]
+    let ``Seq.forall over a group, filtered or not`` () =
+        for least in [ -1; 0; 3; 100 ] do
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.forall (fun r -> r.N > least)) })
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.filter (fun r -> r.N > 5) |> Seq.forall (fun r -> r.N > least)) })
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.filter (fun r -> r.N > 50) |> Seq.forall (fun r -> r.N > least)) })
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; where (g |> Seq.forall (fun r -> r.N > least)); sortBy g.Key; select g.Key })
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g.All(fun r -> least > 0)) })
+
+    [<Fact>]
+    let ``A sum of integers over a group overflows as F#'s does`` () =
+        use frame = DataFrame.ofRecords rows
+        let sums = query { for r in frame.AsQueryable<FunctionRow>() do groupBy r.Key into g; select (g |> Seq.sumBy (fun r -> r.N + 1_000_000_000)) }
+        Assert.Throws<OverflowException>(fun () -> List.ofSeq sums |> ignore) |> ignore
+        Assert.Throws<OverflowException>(fun () -> rows |> Seq.sumBy (fun r -> r.N + 1_000_000_000) |> ignore) |> ignore
+
+    [<Fact>]
+    let ``Seq functions over a collection of the caller's give the same rows`` () =
+        use frame = DataFrame.ofRecords rows
+        let days = [ cutoff; cutoff.AddDays 3 ]
+        let check (query: IQueryable<FunctionRow> -> IQueryable<'T>) =
+            Assert.Equal<'T list>(List.ofSeq (query (rows.AsQueryable())), List.ofSeq (query (frame.AsQueryable<FunctionRow>())))
+        check (fun s -> query { for r in s do where (days |> Seq.exists (fun d -> d = r.Day)); select r.N })
+        check (fun s -> query { for r in s do where (days |> Seq.forall (fun d -> d <= r.Day)); select r.N })
+        check (fun s -> query { for r in s do select (r.N + Seq.length days) })
+        check (fun s -> query { for r in s do select (days |> Seq.filter (fun d -> d <= r.Day) |> Seq.length) })
+
+    [<Fact>]
+    let ``Seq.distinct tells the values F# tells apart`` () =
+        let rows = [| for i in 0..5 -> { rows.[0] with Key = i % 2; N = i; X = (if i < 4 then nan else 1.0) } |]
+        use frame = DataFrame.ofRecords rows
+        let counts (s: IQueryable<FunctionRow>) =
+            query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.map (fun r -> r.X) |> Seq.distinct |> Seq.length) } |> List.ofSeq
+        Assert.Equal<int list>([ 3; 3 ], counts (rows.AsQueryable())) // every NaN is another value
+        let engine = try Some(counts (frame.AsQueryable<FunctionRow>())) with :? Polars.NET.Core.Exceptions.PolarsPushdownException -> None
+        Assert.True((engine = None || engine = Some [ 3; 3 ]), sprintf "%A" engine)
