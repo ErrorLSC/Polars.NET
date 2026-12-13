@@ -180,9 +180,9 @@ type WideRow = { A: int; B: int; C: int; D: int; E: int; F: int; G: int; H: floa
 type KeyedValue = { K: string; V: float }
 
 /// <summary>
-/// Queries written the F# way that did not run natively whole: a condition on the group before a <c>let</c> (which names
-/// the group itself), a part of the group bound by <c>let</c> and filtered by, results of more than seven fields (nested
-/// in <c>Item8</c>) and a query over a query. Each runs in the engine, without callbacks, and agrees with LINQ to Objects.
+/// Conditions on groups written the F# way: before a <c>let</c> (which names the group itself), on a part of the group
+/// bound by <c>let</c>, between two <c>let</c>s that read the group; and results of more than seven fields (nested in
+/// <c>Item8</c>) and a query over a query. Each runs in the engine, without callbacks, and agrees with LINQ to Objects.
 /// </summary>
 module GroupConditionShapeTests =
 
@@ -233,6 +233,30 @@ module GroupConditionShapeTests =
             let total = early.Sum(fun r -> r.Value)
             sortByDescending total
             select (g.Key, total, late.Count()) })
+
+    [<Fact>]
+    let ``The group read again after let and where`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            let n = g.Count()
+            where (n > 1)
+            let top = g.Max(fun r -> r.Value)
+            select {| K = g.Key; N = n; Top = top |} })
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            let n = g.Count()
+            where (n > 1)
+            let late = g.Where(fun r -> r.Day >= 2)
+            sortByDescending g.Key
+            select {| K = g.Key; N = n; S = late.Sum(fun r -> r.Value) |} })
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            let n = g.Count()
+            where (n > 1)
+            select {| K = g.Key; N = n; S = g.Sum(fun r -> r.Value) |} })
 
     [<Fact>]
     let ``A part of the group among more than seven values`` () =

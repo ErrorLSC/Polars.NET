@@ -73,6 +73,38 @@ module internal GroupStages =
         && (let definition = e.Type.GetGenericTypeDefinition()
             definition = typedefof<IEnumerable<_>> || definition = typedefof<System.Linq.IOrderedEnumerable<_>>)
 
+    /// Whether a stage reads the group a row carries (`row.Item1`) for more than its key or to pass it on in its own row.
+    let private readsGroupOfRow (groupType: Type) (stages: LinqStage list) =
+        let mutable found = false
+        let isRowsGroup (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | MemberAccess(_, m) as member' -> member'.Type = groupType && isTupleOrAnonType m.DeclaringType
+            | _ -> false
+        let visitor =
+            { new ExpressionVisitor() with
+                override this.VisitMember(node) =
+                    if isRowsGroup node then
+                        found <- true
+                        node :> Expression
+                    elif node.Member.Name = "Key" && isRowsGroup node.Expression then
+                        node :> Expression
+                    else
+                        base.VisitMember node
+                override this.VisitNew(node) =
+                    if isTupleOrAnonType node.Type then
+                        for argument in node.Arguments do
+                            if not (isRowsGroup argument) then this.Visit argument |> ignore
+                        node :> Expression
+                    else
+                        base.VisitNew node }
+        for stage in stages do
+            match stage with
+            | LinqStage.Filter l
+            | LinqStage.Sort(l, _, _)
+            | LinqStage.Project l -> visitor.Visit l |> ignore
+            | _ -> ()
+        found
+
     /// The values a `let` row holds, those of nested rows (F# nests the members after the seventh) included.
     let rec private rowValues (e: Expression) : Expression list =
         match e with
@@ -132,12 +164,12 @@ module internal GroupStages =
         | LinqStage.Project projLambda :: next ->
             let param = projLambda.Parameters.[0]
             let isTransparentGroupLet =
-                // The row of an F# `let` becomes columns (the group's place holds its key) that the next stages read,
-                // unless it holds a part of the group.
+                // The row of an F# selection becomes columns, where a group it carries (a `let`) leaves its key. A part of
+                // the group has no column, and a group the next stages aggregate again is needed whole.
                 let isFSharpRowOfColumns =
                     not (isNull projLambda.Body.Type.FullName)
                     && projLambda.Body.Type.FullName.StartsWith "Microsoft.FSharp."
-                    && not (rowValues projLambda.Body |> List.exists isGroupPart)
+                    && not (rowValues projLambda.Body |> List.exists (fun value -> isGroupPart value || (isGroupingType value.Type && readsGroupOfRow value.Type next)))
                 if isFSharpRowOfColumns then
                     None
                 else
