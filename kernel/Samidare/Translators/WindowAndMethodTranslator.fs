@@ -708,12 +708,27 @@ module internal WindowAndMethodTranslator =
                     eval ctx (Expression.Condition(Expression.Equal(v, Expression.Constant(null, v.Type)), fallback, c)))
         | _ -> None
 
+    let private isOptionType (t: Type) = let struct (_, kind) = ClrTypeHelper.GetOptionalInfo t in kind <> OptionalKind.None
+
     /// F#'s Option.defaultValue and ValueOption.defaultValue of a scalar: the option's column is null for None.
     let private isOptionDefaultValue (m: MethodInfo) =
         m.Name = "DefaultValue"
         && not (isNull m.DeclaringType)
         && (m.DeclaringType.FullName = "Microsoft.FSharp.Core.OptionModule" || m.DeclaringType.FullName = "Microsoft.FSharp.Core.ValueOption")
         && ClrTypeHelper.IsScalarType m.ReturnType
+
+    /// Whether an option holds a value, as a method of F#'s Option or ValueOption module or of the option type itself
+    /// (a static getter): Some true for isSome, Some false for isNone.
+    let private optionTest (m: MethodInfo) : bool option =
+        let isOption =
+            not (isNull m.DeclaringType)
+            && (m.DeclaringType.FullName = "Microsoft.FSharp.Core.OptionModule"
+                || m.DeclaringType.FullName = "Microsoft.FSharp.Core.ValueOption"
+                || isOptionType m.DeclaringType)
+        match m.Name with
+        | "IsSome" | "get_IsSome" when isOption -> Some true
+        | "IsNone" | "get_IsNone" when isOption -> Some false
+        | _ -> None
 
     let internal translateMethodCall
         (eval: ScalarExprEvaluator)
@@ -735,6 +750,12 @@ module internal WindowAndMethodTranslator =
             eval ctx args.Head
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
             |> Option.map (fun s -> ScalarExpr.Unary(UnaryOp.IsNull, s))
+        elif args.Length = 1 && (optionTest m).IsSome then
+            eval ctx args.Head
+            |> Option.map (fun s -> ScalarExpr.Unary((if (optionTest m).Value then UnaryOp.IsNotNull else UnaryOp.IsNull), s))
+        // Some x: the option's column holds x itself.
+        elif args.Length = 1 && m.Name = "Some" && isOptionType m.DeclaringType then
+            eval ctx args.Head
         elif isOptionDefaultValue m && args.Length = 2 then
             match eval ctx args.[1], eval ctx args.[0] with
             | Some value, Some ifNone -> Some(ScalarExpr.Coalesce [ value; ifNone ])

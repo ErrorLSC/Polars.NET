@@ -285,19 +285,131 @@ module internal FSharpAst =
             | _ -> false)
         && assigned.Count = block.Variables.Count
 
+    let private isCoreMethod (declaringType: string) (m: MethodInfo) =
+        not (isNull m.DeclaringType) && m.DeclaringType.FullName = "Microsoft.FSharp.Core." + declaringType
+
+    /// The lambda of a function value the query writes out (`FuncConvert.ToFSharpFunc(x => ..)`).
+    let private (|FunctionLambda|_|) (e: Expression) =
+        match e with
+        | :? MethodCallExpression as convert when convert.Method.Name = "ToFSharpFunc" && convert.Arguments.Count = 1 ->
+            match unwrapQuote convert.Arguments.[0] with
+            | :? LambdaExpression as f when f.Parameters.Count = 1 -> Some f
+            | _ -> None
+        | _ -> None
+
+    let private applyLambda (f: LambdaExpression) (value: Expression) =
+        let bound = Dictionary<ParameterExpression, Expression>(HashIdentity.Reference)
+        bound.[f.Parameters.[0]] <- value
+        ParameterReplacer(bound).Visit f.Body
+
+    /// The method of Math or MathF of exactly these parameter types that gives a `result`.
+    let private tryMathMethod (name: string) (parameters: Type list) (result: Type) : MethodInfo option =
+        [ typeof<Math>; typeof<MathF> ]
+        |> List.tryPick (fun t ->
+            // GetMethod also takes an overload the arguments widen to (Round of a float as a double's).
+            t.GetMethod(name, [| yield! parameters |])
+            |> Option.ofObj
+            |> Option.filter (fun m -> m.ReturnType = result && [ for p in m.GetParameters() -> p.ParameterType ] = parameters))
+
+    let private isInteger (t: Type) =
+        match Type.GetTypeCode t with
+        | TypeCode.SByte | TypeCode.Byte | TypeCode.Int16 | TypeCode.UInt16 | TypeCode.Int32 | TypeCode.UInt32 | TypeCode.Int64 | TypeCode.UInt64 -> not t.IsEnum
+        | _ -> false
+
+    /// `pown x n` of a floating x as the products FSharp.Core computes it by (repeated squaring), not as a power: Math.Pow
+    /// can differ in the last bit. For a small constant exponent; None for another, and for an integer x (its products are
+    /// checked, which the engine's are not), which stay calls.
+    let private tryExpandPower (x: Expression) (exponent: Expression) : Expression option =
+        let rec power n : Expression =
+            match n with
+            | 1 -> x
+            | _ ->
+                let half = power (n / 2)
+                let square = Expression.Multiply(half, half)
+                if n % 2 = 0 then square else Expression.Multiply(square, x)
+        if x.Type <> typeof<float> && x.Type <> typeof<float32> then
+            None
+        else
+            match PartialEvaluator.tryEvaluate exponent with
+            | Some(:? int as n) when n >= 1 && n <= 16 -> Some(power n)
+            | _ -> None
+
+    /// <summary>
+    /// A call of an F# core function (<c>abs</c>, <c>max</c>, <c>**</c>, <c>string</c>, <c>defaultArg</c>,
+    /// <c>Option.map</c>, ...) over reduced arguments, as the .NET expression of the same value that the translators
+    /// know; any other call as it is. The compiler calls most numeric ones through the implementation for their type
+    /// (<c>Abs$W(x => Abs(x), value)</c>).
+    /// </summary>
+    let rec private asDotNetCall (mc: MethodCallExpression) : Expression =
+        let args = List.ofSeq mc.Arguments
+        let types = args |> List.map (fun a -> a.Type)
+        let math name = tryMathMethod name types mc.Type |> Option.map (fun m -> Expression.Call(m, args) :> Expression)
+        let condition test a b = Expression.Condition(test, a, b) :> Expression
+        let rewritten =
+            if not (isNull mc.Object) then
+                None
+            elif isCoreMethod "Operators" mc.Method then
+                match mc.Method.Name, args with
+                | "PowInteger$W", [ _; _; _; x; n ]
+                | "PowInteger", [ x; n ] -> tryExpandPower x n
+                | name, implementation :: values when name.EndsWith "$W" ->
+                    let rec apply (f: Expression) values =
+                        match f, values with
+                        | body, [] -> Some body
+                        | FunctionLambda f, value :: rest -> apply (applyLambda f value) rest
+                        | _ -> None
+                    match apply implementation values with
+                    | Some(:? MethodCallExpression as call) when call.Type = mc.Type -> Some(asDotNetCall call)
+                    | _ -> None
+                // Of floats, NaN when either is, as compiled F# gives (its generic form, which an expression compiled in
+                // memory calls, compares instead).
+                | ("Max" | "Min" as name), [ a; b ] ->
+                    math name
+                    |> Option.orElseWith (fun () ->
+                        // Dates and times: F#'s own definition.
+                        if a.Type.IsValueType && not (isNull (a.Type.GetMethod("op_LessThan", [| a.Type; a.Type |]))) then
+                            let less = Expression.LessThan(a, b)
+                            Some(if name = "Max" then condition less b a else condition less a b)
+                        else
+                            None)
+                | "op_Exponentiation", _ -> math "Pow"
+                | ("Abs" | "Sign" | "Round" | "Floor" | "Ceiling" | "Truncate" | "Sqrt" | "Exp" | "Log" | "Log10" | "Sin" | "Cos"
+                  | "Tan" | "Asin" | "Acos" | "Atan" | "Atan2" | "Sinh" | "Cosh" | "Tanh" as name),
+                  _ -> math name
+                | "Compare", [ a; b ] when isInteger a.Type ->
+                    Some(condition (Expression.LessThan(a, b)) (Expression.Constant -1) (condition (Expression.GreaterThan(a, b)) (Expression.Constant 1) (Expression.Constant 0)))
+                | "Identity", [ x ] -> Some x
+                | "ToString", [ x ] when x.Type = typeof<bool> -> Some(condition x (Expression.Constant "True") (Expression.Constant "False"))
+                | "ToString", [ x ] when x.Type = typeof<string> -> Some(Expression.Coalesce(x, Expression.Constant ""))
+                | "ToString", [ x ] when x.Type.IsValueType && not x.Type.IsEnum && typeof<IFormattable>.IsAssignableFrom x.Type ->
+                    x.Type.GetMethod("ToString", [| typeof<IFormatProvider> |])
+                    |> Option.ofObj
+                    |> Option.map (fun m -> Expression.Call(x, m, Expression.Constant(Globalization.CultureInfo.InvariantCulture, typeof<IFormatProvider>)))
+                | "DefaultArg", [ option; value ] ->
+                    let defaultValue = typeof<int option>.Assembly.GetType("Microsoft.FSharp.Core.OptionModule").GetMethod "DefaultValue"
+                    Some(Expression.Call(defaultValue.MakeGenericMethod value.Type, value, option))
+                | _ -> None
+            elif (mc.Method.DeclaringType = typeof<float> || mc.Method.DeclaringType = typeof<float32>) && mc.Method.Name = "Pow" then
+                math "Pow"
+            elif isCoreMethod "OptionModule" mc.Method then
+                match mc.Method.Name, args with
+                // None is null.
+                | ("Map" | "Bind" as name), [ FunctionLambda f; option ] ->
+                    let body = applyLambda f (Expression.Property(option, "Value"))
+                    let some = if name = "Map" then Expression.Call(mc.Type.GetMethod "Some", body) :> Expression else body
+                    let none = Expression.Constant(null, mc.Type)
+                    Some(condition (Expression.Equal(option, Expression.Constant(null, option.Type))) none some)
+                | _ -> None
+            else
+                None
+        rewritten |> Option.defaultValue (mc :> Expression)
+
     /// The lambda and the value of F#'s `value |> function`, when the function is one the query writes out (a lambda, or a
     /// function applied to all but its last argument).
     let private (|PipedInto|_|) (mc: MethodCallExpression) =
-        if
-            mc.Method.Name = "op_PipeRight"
-            && not (isNull mc.Method.DeclaringType)
-            && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
-        then
+        if mc.Method.Name = "op_PipeRight" && isCoreMethod "Operators" mc.Method then
             match mc.Arguments.[1] with
-            | :? MethodCallExpression as convert when convert.Method.Name = "ToFSharpFunc" && convert.Arguments.Count = 1 ->
-                match unwrapQuote convert.Arguments.[0] with
-                | :? LambdaExpression as f when f.Parameters.Count = 1 -> Some(f, mc.Arguments.[0])
-                | _ -> None
+            | FunctionLambda f -> Some(f, mc.Arguments.[0])
             | _ -> None
         else
             None
@@ -360,7 +472,7 @@ module internal FSharpAst =
 
         | :? MethodCallExpression as PipedInto(f, value) ->
             let bound = Dictionary<ParameterExpression, Expression>(HashIdentity.Reference)
-            bound.[f.Parameters.[0]] <- betaReduce value
+            bound.[f.Parameters.[0]] <- value
             betaReduce (ParameterReplacer(bound).Visit f.Body)
 
         // Normalization of Operators.Fst and Operators.Snd
@@ -379,10 +491,7 @@ module internal FSharpAst =
             let newObj = if isNull mc.Object then null else betaReduce mc.Object
             let newArgs = mc.Arguments |> Seq.map betaReduce |> Seq.toArray
 
-            if isNull newObj then
-                Expression.Call(mc.Method, newArgs) :> Expression
-            else
-                Expression.Call(newObj, mc.Method, newArgs) :> Expression
+            asDotNetCall (if isNull newObj then Expression.Call(mc.Method, newArgs) else Expression.Call(newObj, mc.Method, newArgs))
 
         | :? LambdaExpression as l ->
             let newBody = betaReduce l.Body
