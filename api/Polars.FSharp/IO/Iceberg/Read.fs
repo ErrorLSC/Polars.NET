@@ -73,7 +73,7 @@ module IcebergRead =
                                 Option.toNullable asOf,
                                 Option.toObj includePathColumn,
                                 cloud, async = async, cancellationToken = cancellationToken,
-                                includeRowLineage = defaultArg includeRowLineage false)
+                                includeRowLineage = defaultArg includeRowLineage false).ConfigureAwait(false)
                 let h =
                     __r1
                 return new LazyFrame(h)

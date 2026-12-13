@@ -2,6 +2,21 @@ namespace Polars.FSharp
 
 open Polars.NET.Core.Wrappers
 
+/// The requested columns of a read, plus the row index and path columns it adds.
+module internal ParquetColumns =
+    let select (columns: seq<string> option) (rowIndexName: string option) (includePathColumn: string option) (lf: LazyFrame) =
+        match columns |> Option.map List.ofSeq with
+        | None
+        | Some [] -> lf
+        | Some names ->
+            let added =
+                [ rowIndexName; includePathColumn ]
+                |> List.choose id
+                |> List.filter (fun name -> not (List.contains name names))
+
+            use sel = new Selector(PolarsWrapper.SelectorCols(List.toArray (names @ added)))
+            lf.Select [ sel :> IColumnExpr ]
+
 [<AutoOpen>]
 module ParquetRead =
     open System.IO
@@ -301,45 +316,31 @@ module ParquetRead =
             ?decryption: ParquetDecryption
         ) : DataFrame =
             
-            let mutable (lf: LazyFrame) = LazyFrame.ScanParquet(
-                path,
-                ?nRows = nRows,
-                ?parallelStrategy = parallelStrategy,
-                ?lowMemory = lowMemory,
-                ?useStatistics = useStatistics,
-                ?glob = glob,
-                ?allowMissingColumns = allowMissingColumns,
-                ?rechunk = rechunk,
-                ?cache = cache,
-                ?rowIndexName = rowIndexName,
-                ?rowIndexOffset = rowIndexOffset,
-                ?includePathColumn = includePathColumn,
-                ?schema = schema,
-                ?hivePartitioning = hivePartitioning,
-                ?hivePartitionSchema = hivePartitionSchema,
-                ?tryParseHiveDates = tryParseHiveDates,
-                ?cloudOptions = cloudOptions,
-                ?ignoreExtraColumns = ignoreExtraColumns,
-                ?castOptions = castOptions,
-                ?hiddenFilePrefixes = hiddenFilePrefixes,
-                ?decryption = decryption
-            )
-
-            match columns with
-            | Some cols -> 
-                let mutable colList = cols |> Seq.toList
-                if not (List.isEmpty colList) then
-                    match rowIndexName with
-                    | Some rName when not (List.contains rName colList) -> colList <- colList @ [rName]
-                    | _ -> ()
-
-                    match includePathColumn with
-                    | Some pName when not (List.contains pName colList) -> colList <- colList @ [pName]
-                    | _ -> ()
-
-                    use sel = new Selector(PolarsWrapper.SelectorCols (colList |> List.toArray))
-                    lf <- lf.Select [sel :> IColumnExpr]
-            | None -> ()
+            use lf =
+                LazyFrame.ScanParquet(
+                    path,
+                    ?nRows = nRows,
+                    ?parallelStrategy = parallelStrategy,
+                    ?lowMemory = lowMemory,
+                    ?useStatistics = useStatistics,
+                    ?glob = glob,
+                    ?allowMissingColumns = allowMissingColumns,
+                    ?rechunk = rechunk,
+                    ?cache = cache,
+                    ?rowIndexName = rowIndexName,
+                    ?rowIndexOffset = rowIndexOffset,
+                    ?includePathColumn = includePathColumn,
+                    ?schema = schema,
+                    ?hivePartitioning = hivePartitioning,
+                    ?hivePartitionSchema = hivePartitionSchema,
+                    ?tryParseHiveDates = tryParseHiveDates,
+                    ?cloudOptions = cloudOptions,
+                    ?ignoreExtraColumns = ignoreExtraColumns,
+                    ?castOptions = castOptions,
+                    ?hiddenFilePrefixes = hiddenFilePrefixes,
+                    ?decryption = decryption
+                )
+                |> ParquetColumns.select columns rowIndexName includePathColumn
 
             lf.CollectEagerRead()
 
@@ -491,28 +492,31 @@ module ParquetRead =
                 ?hiddenFilePrefixes: seq<string>,
                 ?decryption: ParquetDecryption) = 
             task {
-                return DataFrame.ReadParquet(
-                    path,
-                    ?columns = columns,
-                    ?nRows = nRows,
-                    ?parallelStrategy = parallelStrategy,
-                    ?lowMemory = lowMemory,
-                    ?useStatistics = useStatistics,
-                    ?glob = glob,
-                    ?allowMissingColumns = allowMissingColumns,
-                    ?rechunk = rechunk,
-                    ?cache = cache,
-                    ?rowIndexName = rowIndexName,
-                    ?rowIndexOffset = rowIndexOffset,
-                    ?includePathColumn = includePathColumn,
-                    ?schema = schema,
-                    ?hivePartitioning = hivePartitioning,
-                    ?hivePartitionSchema = hivePartitionSchema,
-                    ?tryParseHiveDates = tryParseHiveDates,
-                    ?cloudOptions = cloudOptions,
-                    ?ignoreExtraColumns = ignoreExtraColumns,
-                    ?castOptions = castOptions,
-                    ?hiddenFilePrefixes = hiddenFilePrefixes,
-                    ?decryption = decryption
-                )
+                use lf =
+                    LazyFrame.ScanParquet(
+                        path,
+                        ?nRows = nRows,
+                        ?parallelStrategy = parallelStrategy,
+                        ?lowMemory = lowMemory,
+                        ?useStatistics = useStatistics,
+                        ?glob = glob,
+                        ?allowMissingColumns = allowMissingColumns,
+                        ?rechunk = rechunk,
+                        ?cache = cache,
+                        ?rowIndexName = rowIndexName,
+                        ?rowIndexOffset = rowIndexOffset,
+                        ?includePathColumn = includePathColumn,
+                        ?schema = schema,
+                        ?hivePartitioning = hivePartitioning,
+                        ?hivePartitionSchema = hivePartitionSchema,
+                        ?tryParseHiveDates = tryParseHiveDates,
+                        ?cloudOptions = cloudOptions,
+                        ?ignoreExtraColumns = ignoreExtraColumns,
+                        ?castOptions = castOptions,
+                        ?hiddenFilePrefixes = hiddenFilePrefixes,
+                        ?decryption = decryption
+                    )
+                    |> ParquetColumns.select columns rowIndexName includePathColumn
+
+                return! lf.CollectAsync().ConfigureAwait(false)
             }

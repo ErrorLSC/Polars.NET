@@ -35,7 +35,7 @@ type internal DbBatchAsyncEnumerator
                 let mutable isEof = false
 
                 while not advanced && not isEof do
-                    let! hasNext = batchEnumerator.MoveNextAsync()
+                    let! hasNext = batchEnumerator.MoveNextAsync().ConfigureAwait(false)
                     if hasNext then
                         use batch = batchEnumerator.Current
                         if not (isNull batch) && batch.Length > 0 then

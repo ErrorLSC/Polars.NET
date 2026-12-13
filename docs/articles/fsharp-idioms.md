@@ -313,3 +313,6 @@ task {
 }
 ```
 
+The functions given to `RowsAsync.iter`, `iteri` and `fold` run on the thread pool, never on the caller's
+`SynchronizationContext`: in a WPF or WinForms application, update controls through their dispatcher, or after the `let!`.
+

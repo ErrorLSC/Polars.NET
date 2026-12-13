@@ -311,7 +311,7 @@ module ParquetWrite =
                     PolarsWrapper.SinkParquetCallback(handle, target, comp, compLevel, stats, rgs, dps, compat, mo, extras)), ct)
             // The background write borrows the options: release them once it is over.
             task {
-                try do! write
+                try do! write.ConfigureAwait(false)
                 finally if not (isNull extras) then extras.Dispose()
             } :> Task
 
@@ -348,7 +348,7 @@ module ParquetWrite =
                     PolarsWrapper.SinkParquetCallback(handle, target, comp, compLevel, stats, rgs, dps, compat, mo, extras)), ct)
             // The background write borrows the options: release them once it is over.
             task {
-                try do! write
+                try do! write.ConfigureAwait(false)
                 finally if not (isNull extras) then extras.Dispose()
             } :> Task
 

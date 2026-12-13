@@ -29,7 +29,7 @@ type internal DataFrameBatchAsyncEnumerator
             ValueTask<bool>(
                 task {
                     ct.ThrowIfCancellationRequested()
-                    let! hasNext = nativeEnumerator.MoveNextAsync()
+                    let! hasNext = nativeEnumerator.MoveNextAsync().ConfigureAwait(false)
 
                     return
                         if hasNext then
@@ -92,7 +92,7 @@ type internal RowAsyncEnumerator<'T>
                                     currentBatchDf <- DataFrame.create ()
                                     hasActiveBatch <- false
 
-                                let! hasNextBatch = batchEnumerator.MoveNextAsync()
+                                let! hasNextBatch = batchEnumerator.MoveNextAsync().ConfigureAwait(false)
 
                                 if hasNextBatch then
                                     currentBatchDf <- batchEnumerator.Current
@@ -142,12 +142,12 @@ type internal DataFrameRowAsyncEnumerator<'T>
             if totalRows = 0L then
                 ValueTask<bool> false
             elif processedInSlice >= chunkSize then
-                // Cooperative yield to avoid thread-pool starvation
+                // Cooperative yield to avoid thread-pool starvation; unlike Task.Yield, never back to the caller's context
                 processedInSlice <- 0
 
                 ValueTask<bool>(
                     task {
-                        do! Task.Yield()
+                        do! Task.CompletedTask.ConfigureAwait ConfigureAwaitOptions.ForceYielding
                         ct.ThrowIfCancellationRequested()
 
                         return
@@ -341,11 +341,15 @@ module AsyncExtensions =
 module RowsAsync =
     open Polars.NET.Core.Helpers
 
+    // The operations that consume a stream are background tasks: under a caller's SynchronizationContext they run on the
+    // thread pool from the start, the functions given to them too, whatever the stream's own awaits capture. No blocking
+    // member may wait for one.
+
     /// <summary>
     /// Internal consumption helper ensuring exception safety and non-allocating asynchronous disposal.
     /// </summary>
     let private consumeStream (stream: IAsyncEnumerable<'T>) (onNext: 'T -> unit) : Task<unit> =
-        task {
+        backgroundTask {
             let enumerator = stream.GetAsyncEnumerator()
             let mutable ediOpt = None
 
@@ -353,7 +357,7 @@ module RowsAsync =
                 let mutable hasNext = true
 
                 while hasNext do
-                    let! moved = enumerator.MoveNextAsync()
+                    let! moved = enumerator.MoveNextAsync().ConfigureAwait(false)
 
                     if moved then
                         onNext enumerator.Current
@@ -366,7 +370,7 @@ module RowsAsync =
             let vt = enumerator.DisposeAsync()
 
             if not vt.IsCompletedSuccessfully then
-                do! vt.AsTask()
+                do! vt.AsTask().ConfigureAwait(false)
 
             match ediOpt with
             | Some edi -> edi.Throw()
@@ -377,9 +381,9 @@ module RowsAsync =
     /// Materializes all items of the async stream into an F# immutable list.
     /// </summary>
     let toList (stream: IAsyncEnumerable<'T>) : Task<'T list> =
-        task {
+        backgroundTask {
             let results = ResizeArray<'T>()
-            do! consumeStream stream results.Add
+            do! (consumeStream stream results.Add).ConfigureAwait(false)
             return results |> Seq.toList
         }
 
@@ -387,9 +391,9 @@ module RowsAsync =
     /// Materializes all items of the async stream into a strongly-typed array.
     /// </summary>
     let toArray (stream: IAsyncEnumerable<'T>) : Task<'T array> =
-        task {
+        backgroundTask {
             let results = ResizeArray<'T>()
-            do! consumeStream stream results.Add
+            do! (consumeStream stream results.Add).ConfigureAwait(false)
             return results.ToArray()
         }
 
@@ -397,9 +401,9 @@ module RowsAsync =
     /// Materializes all items of the async stream into a ResizeArray.
     /// </summary>
     let toResizeArray (stream: IAsyncEnumerable<'T>) : Task<ResizeArray<'T>> =
-        task {
+        backgroundTask {
             let results = ResizeArray<'T>()
-            do! consumeStream stream results.Add
+            do! (consumeStream stream results.Add).ConfigureAwait(false)
             return results
         }
 
@@ -408,14 +412,14 @@ module RowsAsync =
     /// Raises InvalidOperationException if the stream contains no elements.
     /// </summary>
     let head (stream: IAsyncEnumerable<'T>) : Task<'T> =
-        task {
+        backgroundTask {
             let enumerator = stream.GetAsyncEnumerator()
             let mutable ediOpt = None
             let mutable result = Unchecked.defaultof<'T>
             let mutable found = false
 
             try
-                let! moved = enumerator.MoveNextAsync()
+                let! moved = enumerator.MoveNextAsync().ConfigureAwait(false)
 
                 if moved then
                     result <- enumerator.Current
@@ -428,7 +432,7 @@ module RowsAsync =
             let vt = enumerator.DisposeAsync()
 
             if not vt.IsCompletedSuccessfully then
-                do! vt.AsTask()
+                do! vt.AsTask().ConfigureAwait(false)
 
             match ediOpt with
             | Some edi ->
@@ -441,13 +445,13 @@ module RowsAsync =
     /// Returns the first element of the stream as an option and halts engine computation immediately.
     /// </summary>
     let tryHead (stream: IAsyncEnumerable<'T>) : Task<'T option> =
-        task {
+        backgroundTask {
             let enumerator = stream.GetAsyncEnumerator()
             let mutable ediOpt = None
             let mutable result = None
 
             try
-                let! moved = enumerator.MoveNextAsync()
+                let! moved = enumerator.MoveNextAsync().ConfigureAwait(false)
 
                 if moved then
                     result <- Some enumerator.Current
@@ -457,7 +461,7 @@ module RowsAsync =
             let vt = enumerator.DisposeAsync()
 
             if not vt.IsCompletedSuccessfully then
-                do! vt.AsTask()
+                do! vt.AsTask().ConfigureAwait(false)
 
             match ediOpt with
             | Some edi ->
@@ -470,13 +474,13 @@ module RowsAsync =
     /// Returns the first element of the stream as a ValueOption without heap allocation.
     /// </summary>
     let tryHeadValue (stream: IAsyncEnumerable<'T>) : Task<'T voption> =
-        task {
+        backgroundTask {
             let enumerator = stream.GetAsyncEnumerator()
             let mutable ediOpt = None
             let mutable result = ValueNone
 
             try
-                let! moved = enumerator.MoveNextAsync()
+                let! moved = enumerator.MoveNextAsync().ConfigureAwait(false)
 
                 if moved then
                     result <- ValueSome enumerator.Current
@@ -486,7 +490,7 @@ module RowsAsync =
             let vt = enumerator.DisposeAsync()
 
             if not vt.IsCompletedSuccessfully then
-                do! vt.AsTask()
+                do! vt.AsTask().ConfigureAwait(false)
 
             return
                 match ediOpt with
@@ -500,9 +504,9 @@ module RowsAsync =
     /// Counts total number of rows in the async stream.
     /// </summary>
     let length (stream: IAsyncEnumerable<'T>) : Task<int64> =
-        task {
+        backgroundTask {
             let mutable count = 0L
-            do! consumeStream stream (fun _ -> count <- count + 1L)
+            do! (consumeStream stream (fun _ -> count <- count + 1L)).ConfigureAwait(false)
             return count
         }
 
@@ -515,22 +519,23 @@ module RowsAsync =
     /// Iterates over the async stream with zero-based 64-bit row index, executing an action on each item.
     /// </summary>
     let iteri (action: int64 -> 'T -> unit) (stream: IAsyncEnumerable<'T>) : Task<unit> =
-        task {
+        backgroundTask {
             let mutable idx = 0L
 
             do!
-                consumeStream stream (fun item ->
+                (consumeStream stream (fun item ->
                     action idx item
-                    idx <- idx + 1L)
+                    idx <- idx + 1L))
+                    .ConfigureAwait(false)
         }
 
     /// <summary>
     /// Folds over the async stream, accumulating state on each element.
     /// </summary>
     let fold (folder: 'State -> 'T -> 'State) (initial: 'State) (stream: IAsyncEnumerable<'T>) : Task<'State> =
-        task {
+        backgroundTask {
             let mutable state = initial
-            do! consumeStream stream (fun item -> state <- folder state item)
+            do! (consumeStream stream (fun item -> state <- folder state item)).ConfigureAwait(false)
             return state
         }
 
@@ -554,7 +559,7 @@ module RowsAsync =
                                 let mutable hasNext = true
 
                                 while not found && hasNext do
-                                    let! moved = inner.MoveNextAsync()
+                                    let! moved = inner.MoveNextAsync().ConfigureAwait(false)
 
                                     if moved then
                                         if predicate inner.Current then
@@ -587,7 +592,7 @@ module RowsAsync =
                         ValueTask<bool>(
                             task {
                                 ct.ThrowIfCancellationRequested()
-                                let! moved = inner.MoveNextAsync()
+                                let! moved = inner.MoveNextAsync().ConfigureAwait(false)
 
                                 return
                                     if moved then
@@ -606,9 +611,9 @@ module RowsAsync =
     /// Materializes all items of the async stream directly into a native Polars DataFrame.
     /// </summary>
     let toDataFrame (stream: IAsyncEnumerable<'T>) : Task<DataFrame> =
-        task {
+        backgroundTask {
             let results = ResizeArray<'T>()
-            do! consumeStream stream results.Add
+            do! (consumeStream stream results.Add).ConfigureAwait(false)
             let dfHandle = DataFrameBuilder.FromRows<'T> results
             return new DataFrame(dfHandle)
         }

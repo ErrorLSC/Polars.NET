@@ -85,7 +85,7 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
             |> Seq.map (fun (kind, condition, set) -> new MergeClause(kind, (condition ctx).CloneHandle(), assignments set))
             |> ResizeArray
 
-        do! merge source keys made async cancellationToken
+        do! (merge source keys made async cancellationToken).ConfigureAwait(false)
       }
 
 [<AutoOpen>]

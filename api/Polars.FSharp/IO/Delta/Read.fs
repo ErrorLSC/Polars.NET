@@ -86,8 +86,7 @@ module DeltaRead =
                         cVals,
                         Option.toObj rowIdColumn,
                         Option.toObj rowCommitVersionColumn,
-                        defaultArg variantAsJson false, rowFilter = Unchecked.defaultof<_>, scannedFiles = null, async = async, cancellationToken = cancellationToken
-                    )
+                        defaultArg variantAsJson false, rowFilter = Unchecked.defaultof<_>, scannedFiles = null, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
                 let h = __r1
 
                 return new LazyFrame(h)

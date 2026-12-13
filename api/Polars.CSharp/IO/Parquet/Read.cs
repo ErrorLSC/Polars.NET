@@ -224,7 +224,7 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
             LazyFrame.ScanParquet(path, nRows, parallel, lowMemory, useStatistics, glob, allowMissingColumns, rechunk, cache,
                 rowIndexName, rowIndexOffset, includePathColumn, schema, hivePartitioning, hivePartitionSchema, tryParseHiveDates,
                 cloudOptions, ignoreExtraColumns, castOptions, hiddenFilePrefixes, decryption),
-            columns, rowIndexName, includePathColumn).CollectAsync();
+            columns, rowIndexName, includePathColumn).CollectAsync().ConfigureAwait(false);
 
     /// <summary>The requested columns, plus the row index and path columns the read adds.</summary>
     private static LazyFrame SelectColumns(LazyFrame lf, string[]? columns, string? rowIndexName, string? includePathColumn)

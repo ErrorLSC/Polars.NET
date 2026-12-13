@@ -59,6 +59,17 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 * `CollectBatchesAsync` / `RowsAsync` (and LINQ async enumeration) no longer end silently when the engine fails mid-stream: the error is thrown. `CollectBatchesAsync` starts the query off the caller's thread.
 * The engine releases a source's reader when it stops reading (a query needing only the first rows stops it, also mid-read), and a source failing mid-read fails the query with its error.
 
+## Asynchronous members under a UI context
+
+### Changed
+
+* **The functions given to F#'s `RowsAsync.iter`, `iteri` and `fold` run on the thread pool, never on the caller's `SynchronizationContext`.** In a WPF or WinForms application they came back to the UI thread; code in them that touches a control must now go through its dispatcher, or collect the rows first (`RowsAsync.toList`) and update the control after. The operations that consume a stream (all of `RowsAsync` but `filter` and `map`, and `ToDataFrameAsync` of a stream) run there from the start. A function given to `filter` or `map` runs wherever the stream is when it gives the row: do not rely on a thread.
+* F#'s `DataFrame.ReadParquetAsync` scans and collects asynchronously on the default engine, as C#'s does; it read the whole file on the calling thread.
+
+### Fixed
+
+* F#: blocking on an asynchronous member (`CollectAsync`, `RowsAsync`, `ToDataFrameAsync`, the Delta, Iceberg and catalog `...Async` members, `SinkParquetAsync`) from a thread with a single-threaded `SynchronizationContext` (the UI thread of WPF or WinForms) deadlocked: no member needs the caller's context any more. In C# the same held for LINQ queries enumerated asynchronously, `ReadParquetAsync` and the rows of a `DataFrame` past the first chunk (`ToAsyncEnumerable<T>`).
+
 ## Delta Lake: managed kernel
 
 Delta Lake now runs on Seseragi.Lakehouse, a managed implementation of the Delta protocol, instead of the native `delta-rs` bindings. The log, checkpoints, deletion vectors, column mapping, type widening, in-commit timestamps and the change data feed are handled in .NET; the Polars engine reads the Parquet data files and computes the rows, which Polars.NET's own Parquet writer writes (see Delta Lake: managed Parquet writer). Behaviour is checked against Apache Spark 4.2 with delta-spark 4.4, in both directions. The native library drops `delta-rs` and its dependencies.

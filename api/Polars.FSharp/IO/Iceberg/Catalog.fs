@@ -485,7 +485,7 @@ type Iceberg =
         ?cloudOptions: CloudOptions) : Task<IcebergTableDetail> =
         task {
             let! __r1 = IcebergKernelDetail.DetailAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return IcebergTableDetail.Of(__r1)
         }
 
@@ -545,7 +545,7 @@ type Iceberg =
             let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
             let! __r1 = IcebergKernelWrite.CreateTableAsync(
                             location, schema.Handle, columns, transforms, names, IcebergSortField.Kernels sortOrder, IcebergWriteArgs.dictionary properties,
-                            CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -589,7 +589,7 @@ type Iceberg =
         task {
             if isNull (box predicate) then nullArg (nameof predicate)
             let! __r1 = IcebergKernelWrite.DeleteAsync(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions, async = async,
-                cancellationToken = cancellationToken, branch = Option.toObj branch, wapId = Option.toObj wapId)
+                cancellationToken = cancellationToken, branch = Option.toObj branch, wapId = Option.toObj wapId).ConfigureAwait(false)
             return __r1
         }
 
@@ -628,7 +628,7 @@ type Iceberg =
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             do! IcebergMaintenance.ExpireSnapshotsAsync(location, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
-                    async = async, cancellationToken = cancellationToken)
+                    async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>
@@ -657,7 +657,7 @@ type Iceberg =
         task {
             if isNull (box changes) then nullArg (nameof changes)
             let alterations = changes |> Seq.map (fun c -> if isNull (box c) then invalidArg (nameof changes) "A change is null." else c.Alteration) |> Seq.toArray
-            do! IcebergAlter.AlterTableAsync(location, alterations, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+            do! IcebergAlter.AlterTableAsync(location, alterations, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; see AlterTable.</summary>
@@ -825,9 +825,10 @@ type Iceberg =
         ?cloudOptions: CloudOptions) : Task<string list> =
         task {
             let args = CloudOptions.ToCloudArgs cloudOptions
-            let! files =
+            let search =
                 if remove then IcebergMaintenance.RemoveOrphanFilesAsync(location, Option.toNullable olderThan, args, async = async, cancellationToken = cancellationToken)
                 else IcebergMaintenance.FindOrphanFilesAsync(location, Option.toNullable olderThan, args, async = async, cancellationToken = cancellationToken)
+            let! files = search.ConfigureAwait(false)
             return List.ofSeq files
         }
 
@@ -870,7 +871,7 @@ type Iceberg =
             let predicate = match where with Some w -> w.CloneHandle() | None -> null
             let columns = match zOrderColumns with Some c -> Array.ofSeq c :> System.Collections.Generic.IReadOnlyList<string> | None -> null
             do! IcebergMaintenance.RewriteDataFilesAsync(location, predicate, columns, CloudOptions.ToCloudArgs cloudOptions, async = async,
-                    cancellationToken = cancellationToken)
+                    cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>
@@ -893,7 +894,7 @@ type Iceberg =
 
     static member internal RewriteManifestsCore(async: bool, cancellationToken: CancellationToken, location: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
-            do! IcebergMaintenance.RewriteManifestsAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+            do! IcebergMaintenance.RewriteManifestsAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>
@@ -940,7 +941,7 @@ type Iceberg =
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             do! IcebergMaintenance.CherryPickAsync(location, Option.toNullable snapshotId, Option.toObj wapId, CloudOptions.ToCloudArgs cloudOptions,
-                    async = async, cancellationToken = cancellationToken)
+                    async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>
@@ -970,7 +971,7 @@ type Iceberg =
         ?cloudOptions: CloudOptions) : Task<DataFrame> =
         task {
             let! __r1 = IcebergKernelDetail.SnapshotsAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return new DataFrame(__r1)
         }
 
@@ -991,7 +992,7 @@ type Iceberg =
     static member RefsAsync(location: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) : Task<DataFrame> =
         task {
             let! frame = IcebergKernelDetail.RefsAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = true,
-                cancellationToken = defaultArg cancellationToken CancellationToken.None)
+                cancellationToken = defaultArg cancellationToken CancellationToken.None).ConfigureAwait(false)
             return new DataFrame(frame)
         }
 
@@ -1012,7 +1013,7 @@ type Iceberg =
     static member HistoryAsync(location: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) : Task<DataFrame> =
         task {
             let! frame = IcebergKernelDetail.HistoryAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = true,
-                cancellationToken = defaultArg cancellationToken CancellationToken.None)
+                cancellationToken = defaultArg cancellationToken CancellationToken.None).ConfigureAwait(false)
             return new DataFrame(frame)
         }
 
@@ -1165,7 +1166,7 @@ type Iceberg =
             let! __r1 = IcebergKernelWrite.UpdateAsync(
                             location, (match predicate with Some p -> p.CloneHandle() | None -> null), set |> Map.keys |> Seq.toArray,
                             set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
-                            branch = Option.toObj branch, wapId = Option.toObj wapId)
+                            branch = Option.toObj branch, wapId = Option.toObj wapId).ConfigureAwait(false)
             return __r1
         }
 
@@ -1229,7 +1230,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     member internal this.ListNamespacesCore(async: bool, cancellationToken: CancellationToken, ?parent: string array) : Task<(string array list)> =
         task {
-            let! __r1 = handle.ListNamespacesAsync(Option.toObj parent, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.ListNamespacesAsync(Option.toObj parent, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1 |> List.ofSeq
         }
 
@@ -1244,7 +1245,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     member internal this.CreateNamespaceCore(async: bool, cancellationToken: CancellationToken, ns: string array, ?properties: Map<string,
         string>) : Task<unit> =
         task {
-            let! __r1 = handle.CreateNamespaceAsync(ns, dictionary properties, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.CreateNamespaceAsync(ns, dictionary properties, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1287,7 +1288,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         string>, ?removals: string seq) : Task<unit> =
         task {
             let! __r1 = handle.UpdateNamespacePropertiesAsync(ns, dictionary updates, Option.toObj removals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1327,7 +1328,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     member internal this.TableExistsCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string) : Task<bool> =
         task {
-            let! __r1 = handle.TableExistsAsync(ns, table, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.TableExistsAsync(ns, table, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1356,7 +1357,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         task {
             let! __r1 = handle.ScanAsync(
                             ns, table, Option.toNullable snapshotId, Option.toObj reference, Option.toNullable asOf, Option.toObj includePathColumn,
-                            defaultArg includeRowLineage false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            defaultArg includeRowLineage false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let h =
                 __r1
             return new LazyFrame(h)
@@ -1389,7 +1390,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     member internal this.DetailCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string) : Task<IcebergTableDetail> =
         task {
-            let! __r1 = handle.DetailAsync(ns, table, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.DetailAsync(ns, table, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return IcebergTableDetail.Of(__r1)
         }
 
@@ -1404,7 +1405,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     member internal this.DropTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string,
         ?purge: bool) : Task<unit> =
         task {
-            let! __r1 = handle.DropTableAsync(ns, table, defaultArg purge false, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.DropTableAsync(ns, table, defaultArg purge false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1419,7 +1420,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     member internal this.RenameTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string,
         toNamespace: string array, toTable: string) : Task<unit> =
         task {
-            let! __r1 = handle.RenameTableAsync(ns, table, toNamespace, toTable, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.RenameTableAsync(ns, table, toNamespace, toTable, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1434,7 +1435,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     member internal this.RegisterTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string,
         metadataLocation: string) : Task<unit> =
         task {
-            let! __r1 = handle.RegisterTableAsync(ns, table, metadataLocation, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.RegisterTableAsync(ns, table, metadataLocation, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1478,7 +1479,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
             let! __r1 = handle.CreateTableAsync(ns, table, schema.Handle, columns, transforms, names, IcebergSortField.Kernels sortOrder,
                 dictionary properties, Option.toObj location,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1535,7 +1536,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             let! __r1 = handle.WriteAsync(
                             ns, table, rows.CloneHandle(), IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
                             dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
-                            branch = Option.toObj branch, wapId = Option.toObj wapId)
+                            branch = Option.toObj branch, wapId = Option.toObj wapId).ConfigureAwait(false)
             return __r1
         }
 
@@ -1560,7 +1561,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             use lf = rows.Lazy()
             let! __r1 = this.SinkTableCore(
                             async, cancellationToken, ns, table, lf, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve,
-                            ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions)
+                            ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions).ConfigureAwait(false)
             return __r1
         }
 
@@ -1584,7 +1585,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         task {
             if isNull (box predicate) then nullArg (nameof predicate)
             let! __r1 = handle.DeleteAsync(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions, async = async,
-                cancellationToken = cancellationToken, branch = Option.toObj branch, wapId = Option.toObj wapId)
+                cancellationToken = cancellationToken, branch = Option.toObj branch, wapId = Option.toObj wapId).ConfigureAwait(false)
             return __r1
         }
 
@@ -1609,7 +1610,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         ?retainLast: int, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             do! handle.ExpireSnapshotsAsync(ns, table, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
-                    async = async, cancellationToken = cancellationToken)
+                    async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>
@@ -1627,7 +1628,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         task {
             if isNull (box changes) then nullArg (nameof changes)
             let alterations = changes |> Seq.map (fun c -> if isNull (box c) then invalidArg (nameof changes) "A change is null." else c.Alteration) |> Seq.toArray
-            do! handle.AlterTableAsync(ns, table, alterations, async = async, cancellationToken = cancellationToken)
+            do! handle.AlterTableAsync(ns, table, alterations, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
@@ -1772,7 +1773,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         task {
             let predicate = match where with Some w -> w.CloneHandle() | None -> null
             let columns = match zOrderColumns with Some c -> Array.ofSeq c :> System.Collections.Generic.IReadOnlyList<string> | None -> null
-            do! handle.RewriteDataFilesAsync(ns, table, predicate, columns, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+            do! handle.RewriteDataFilesAsync(ns, table, predicate, columns, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>Rewrites the manifests of a table of the catalog, as Iceberg.RewriteManifests does at a path (the commit made through the catalog).</summary>
@@ -1786,7 +1787,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     member internal this.RewriteManifestsCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string,
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
-            do! handle.RewriteManifestsAsync(ns, table, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+            do! handle.RewriteManifestsAsync(ns, table, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>Publishes the snapshot staged under a write-audit-publish id onto main of a table of the catalog, as Iceberg.PublishChanges does at a path.</summary>
@@ -1809,7 +1810,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         wapId: string option, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             do! handle.CherryPickAsync(ns, table, Option.toNullable snapshotId, Option.toObj wapId, CloudOptions.ToCloudArgs cloudOptions,
-                    async = async, cancellationToken = cancellationToken)
+                    async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
         }
 
     /// <summary>The orphan files of a table of the catalog, as Iceberg.FindOrphanFiles finds them at a path (listed with the credentials the catalog vends).</summary>
@@ -1833,7 +1834,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         ?olderThan: TimeSpan, ?cloudOptions: CloudOptions) : Task<string list> =
         task {
             let! files = handle.OrphanFilesAsync(ns, table, Option.toNullable olderThan, remove, CloudOptions.ToCloudArgs cloudOptions, async = async,
-                            cancellationToken = cancellationToken)
+                            cancellationToken = cancellationToken).ConfigureAwait(false)
             return List.ofSeq files
         }
 
@@ -1847,7 +1848,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     member internal this.SnapshotsCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string) : Task<DataFrame> =
         task {
-            let! __r1 = handle.SnapshotsAsync(ns, table, async = async, cancellationToken = cancellationToken)
+            let! __r1 = handle.SnapshotsAsync(ns, table, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return new DataFrame(__r1)
         }
 
@@ -1858,7 +1859,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <summary>The branches and tags of a table of the catalog, as Iceberg.Refs lists them.</summary>
     member this.RefsAsync(ns: string array, table: string, ?cancellationToken: CancellationToken) : Task<DataFrame> =
         task {
-            let! frame = handle.RefsAsync(ns, table, true, defaultArg cancellationToken CancellationToken.None)
+            let! frame = handle.RefsAsync(ns, table, true, defaultArg cancellationToken CancellationToken.None).ConfigureAwait(false)
             return new DataFrame(frame)
         }
 
@@ -1869,7 +1870,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <summary>The snapshot log of a table of the catalog, as Iceberg.History lists it.</summary>
     member this.HistoryAsync(ns: string array, table: string, ?cancellationToken: CancellationToken) : Task<DataFrame> =
         task {
-            let! frame = handle.HistoryAsync(ns, table, true, defaultArg cancellationToken CancellationToken.None)
+            let! frame = handle.HistoryAsync(ns, table, true, defaultArg cancellationToken CancellationToken.None).ConfigureAwait(false)
             return new DataFrame(frame)
         }
 
@@ -1994,7 +1995,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             let! __r1 = handle.UpdateAsync(
                             ns, table, (match predicate with Some p -> p.CloneHandle() | None -> null), set |> Map.keys |> Seq.toArray,
                             set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
-                            branch = Option.toObj branch, wapId = Option.toObj wapId)
+                            branch = Option.toObj branch, wapId = Option.toObj wapId).ConfigureAwait(false)
             return __r1
         }
 

@@ -85,7 +85,7 @@ internal static class AsyncQueryEnumerator
             {
                 if (_currentRows is { } rows && rows.MoveNext()) return true;
                 ReleaseBatch();
-                if (!await _batches.MoveNextAsync()) return false;
+                if (!await _batches.MoveNextAsync().ConfigureAwait(false)) return false;
                 var batch = _batches.Current;
                 if (PolarsWrapper.DataFrameHeight(batch) > 0L)
                 {
@@ -101,7 +101,7 @@ internal static class AsyncQueryEnumerator
             if (_disposed) return;
             _disposed = true;
             ReleaseBatch();
-            await _batches.DisposeAsync();
+            await _batches.DisposeAsync().ConfigureAwait(false);
         }
     }
 }

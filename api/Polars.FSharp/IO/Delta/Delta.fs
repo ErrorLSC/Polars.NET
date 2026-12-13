@@ -335,8 +335,7 @@ type Delta =
                             (generated |> Array.map (fun c -> c.Expression)),
                             (defaults |> Array.map (fun c -> c.Column)),
                             (defaults |> Array.map (fun c -> c.Expression)), replace = false, orCreate = false, async = async,
-                            cancellationToken = cancellationToken
-                        )
+                            cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -373,7 +372,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaAddConstraintAsync(path, name, expression, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -408,7 +407,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaDropConstraintAsync(path, name, defaultArg ifExists false, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -443,7 +442,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaSetColumnDefaultAsync(path, column, expression, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -472,7 +471,7 @@ type Delta =
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-            let! __r1 = PolarsWrapper.DeltaDropColumnDefaultAsync(path, column, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            let! __r1 = PolarsWrapper.DeltaDropColumnDefaultAsync(path, column, cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -559,8 +558,7 @@ type Delta =
                             (defaults |> Array.map (fun c -> c.Column)),
                             (defaults |> Array.map (fun c -> c.Expression)),
                             true,
-                            defaultArg orCreate false, async = async, cancellationToken = cancellationToken
-                        )
+                            defaultArg orCreate false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -599,7 +597,7 @@ type Delta =
                 let! __r1 = PolarsWrapper.DeltaAddColumnsAsync(
                                 path, (added |> Array.map (fun c -> c.Column)), handles, (added |> Array.map (fun c -> c.Comment)),
                                 (added |> Array.map (fun c -> c.After)), (added |> Array.map (fun c -> c.First)), cKeys, cVals, async = async,
-                                cancellationToken = cancellationToken)
+                                cancellationToken = cancellationToken).ConfigureAwait(false)
                 return __r1
             finally
                 for h in handles do h.Dispose()
@@ -640,7 +638,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaUnsetTablePropertiesAsync(path, Seq.toArray keys, defaultArg ifExists false, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -667,7 +665,7 @@ type Delta =
         ?cloudOptions: CloudOptions) : Task<DeltaTableDetail> =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-            let! __r1 = PolarsWrapper.DeltaDetailAsync(path, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            let! __r1 = PolarsWrapper.DeltaDetailAsync(path, cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return DeltaTableDetail.Of(__r1)
         }
 
@@ -711,7 +709,7 @@ type Delta =
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaCloneAsync(
                             sourcePath, targetPath, Option.toNullable version, Option.toNullable asOf,
-                            (props |> Array.map fst), (props |> Array.map snd), cKeys, cVals, async = async, cancellationToken = cancellationToken)
+                            (props |> Array.map fst), (props |> Array.map snd), cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -748,7 +746,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaConvertToDeltaAsync(
-                            path, (match partitionBy with Some p -> p.Handle | None -> null), defaultArg collectStatistics true, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+                            path, (match partitionBy with Some p -> p.Handle | None -> null), defaultArg collectStatistics true, cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -780,7 +778,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaClusterByAsync(path, Seq.toArray columns, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -815,7 +813,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaRenameColumnAsync(path, column, newName, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -854,7 +852,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaDropColumnsAsync(path, Seq.toArray columns, defaultArg ifExists false, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -894,7 +892,7 @@ type Delta =
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             use handle = dataType.CreateHandle()
             let! __r1 = PolarsWrapper.DeltaChangeColumnTypeAsync(path, column, handle, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -925,7 +923,7 @@ type Delta =
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-            let! __r1 = PolarsWrapper.DeltaDropColumnNotNullAsync(path, column, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            let! __r1 = PolarsWrapper.DeltaDropColumnNotNullAsync(path, column, cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -960,7 +958,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaSetColumnCommentAsync(path, column, comment, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -994,7 +992,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DeltaMoveColumnAsync(path, column, Option.toObj after, cKeys, cVals, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1066,8 +1064,7 @@ type Delta =
                             cMaxMs,
                             cCache,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1139,8 +1136,7 @@ type Delta =
                             cMaxMs,
                             cCache,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1221,8 +1217,7 @@ type Delta =
                             pDryRun,
                             pFull,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1278,8 +1273,7 @@ type Delta =
                             defaultArg ignoreMissingFiles false,
                             defaultArg protocolDowngradeAllowed false,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1311,7 +1305,7 @@ type Delta =
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
         
             // Fetch JSON string from Rust core
-            let! __r1 = PolarsWrapper.HistoryAsync(path, pLimit, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+            let! __r1 = PolarsWrapper.HistoryAsync(path, pLimit, cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let json = __r1
             let buffer = System.Text.Encoding.UTF8.GetBytes json
         
@@ -1452,8 +1446,7 @@ type Delta =
                     cCache,
                     cKeys,
                     cVals,
-                    defaultArg full false, async = async, cancellationToken = cancellationToken
-                )
+                    defaultArg full false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let result = __r1
 
             return int64 result
@@ -1518,7 +1511,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.DropFeatureAsync(path, featureName, cKeys, cVals, defaultArg truncateHistory false, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1562,7 +1555,7 @@ type Delta =
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let filters = partitionFilters |> Option.map Array.ofSeq
             let! __r1 = PolarsWrapper.DeltaPurgeAsync(path, cKeys, cVals, filters |> Option.map (Array.map fst) |> Option.toObj,
-                filters |> Option.map (Array.map snd) |> Option.toObj, async = async, cancellationToken = cancellationToken)
+                filters |> Option.map (Array.map snd) |> Option.toObj, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return int64 (__r1)
         }
 
@@ -1601,7 +1594,7 @@ type Delta =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! rewritten = PolarsWrapper.DeltaUpgradeUniformAsync(path, icebergCompatVersion, cKeys, cVals, async = async,
-                                                                    cancellationToken = cancellationToken)
+                                                                    cancellationToken = cancellationToken).ConfigureAwait(false)
             return int64 rewritten
         }
 
@@ -1656,8 +1649,7 @@ type Delta =
                             featureName,
                             pAllow,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1710,8 +1702,7 @@ type Delta =
                             propValues,
                             pRaise,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -1767,8 +1758,7 @@ type Delta =
                             cacheTtl,
                             keys,
                             values,
-                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
-                        )
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let handle =
                 __r1
 
@@ -1832,8 +1822,7 @@ type Delta =
                             cacheTtl,
                             keys,
                             values,
-                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
-                        )
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let handle =
                 __r1
 
@@ -1954,8 +1943,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                     values,
                     Option.toObj rowIdColumn,
                     Option.toObj rowCommitVersionColumn,
-                    defaultArg variantAsJson false, rowFilter = Unchecked.defaultof<_>, scannedFiles = null, async = async, cancellationToken = cancellationToken
-                )
+                    defaultArg variantAsJson false, rowFilter = Unchecked.defaultof<_>, scannedFiles = null, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let h = __r1
 
             return new LazyFrame(h)
@@ -2056,8 +2044,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             cacheTtl,
                             keys,
                             values,
-                            (match clusterBy with Some c -> Seq.toArray c | None -> null), async = async, cancellationToken = cancellationToken
-                        )
+                            (match clusterBy with Some c -> Seq.toArray c | None -> null), async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2092,7 +2079,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogClusterByAsync(this.Handle, catalogName, schemaName, tableName, Seq.toArray columns, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2126,7 +2113,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogRenameColumnAsync(this.Handle, catalogName, schemaName, tableName, column, newName, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2160,7 +2147,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogDropColumnsAsync(this.Handle, catalogName, schemaName, tableName, Seq.toArray columns,
-                defaultArg ifExists false, keys, values, async = async, cancellationToken = cancellationToken)
+                defaultArg ifExists false, keys, values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2195,7 +2182,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             use handle = dataType.CreateHandle()
             let! __r1 = PolarsWrapper.CatalogChangeColumnTypeAsync(this.Handle, catalogName, schemaName, tableName, column, handle, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2226,7 +2213,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogDropColumnNotNullAsync(this.Handle, catalogName, schemaName, tableName, column, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2260,7 +2247,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogSetColumnCommentAsync(this.Handle, catalogName, schemaName, tableName, column, comment, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2294,7 +2281,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogAddConstraintAsync(this.Handle, catalogName, schemaName, tableName, name, expression, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2328,7 +2315,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogDropConstraintAsync(this.Handle, catalogName, schemaName, tableName, name, defaultArg ifExists false,
-                keys, values, async = async, cancellationToken = cancellationToken)
+                keys, values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2362,7 +2349,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogSetColumnDefaultAsync(this.Handle, catalogName, schemaName, tableName, column, expression, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2393,7 +2380,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogDropColumnDefaultAsync(this.Handle, catalogName, schemaName, tableName, column, keys, values,
-                async = async, cancellationToken = cancellationToken)
+                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2430,7 +2417,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                 let! __r1 = PolarsWrapper.CatalogAddColumnsAsync(
                                 this.Handle, catalogName, schemaName, tableName, (added |> Array.map (fun c -> c.Column)), handles,
                                 (added |> Array.map (fun c -> c.Comment)), (added |> Array.map (fun c -> c.After)),
-                                (added |> Array.map (fun c -> c.First)), keys, values, async = async, cancellationToken = cancellationToken)
+                                (added |> Array.map (fun c -> c.First)), keys, values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
                 return __r1
             finally
                 for h in handles do h.Dispose()
@@ -2466,7 +2453,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogUnsetTablePropertiesAsync(this.Handle, catalogName, schemaName, tableName, Seq.toArray keys,
-                defaultArg ifExists false, cKeys, cVals, async = async, cancellationToken = cancellationToken)
+                defaultArg ifExists false, cKeys, cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2495,7 +2482,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogTableDetailAsync(this.Handle, catalogName, schemaName, tableName, keys, values, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             return DeltaTableDetail.Of(__r1)
         }
 
@@ -2529,7 +2516,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogMoveColumnAsync(this.Handle, catalogName, schemaName, tableName, column, Option.toObj after, keys,
-                values, async = async, cancellationToken = cancellationToken)
+                values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2682,8 +2669,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             (generated |> Array.map (fun c -> c.Column)),
                             (generated |> Array.map (fun c -> c.Expression)),
                             (defaults |> Array.map (fun c -> c.Column)),
-                            (defaults |> Array.map (fun c -> c.Expression)), async = async, cancellationToken = cancellationToken
-                        )
+                            (defaults |> Array.map (fun c -> c.Expression)), async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2779,8 +2765,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             (defaults |> Array.map (fun c -> c.Expression)),
                             defaultArg orCreate false,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2815,8 +2800,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             this.Handle,
                             catalogName,
                             schemaName,
-                            tableName, async = async, cancellationToken = cancellationToken
-                        )
+                            tableName, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2878,8 +2862,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             retryMaxBackoffMs,
                             cacheTtl,
                             keys,
-                            values, async = async, cancellationToken = cancellationToken
-                        )
+                            values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -2937,8 +2920,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             retryMaxBackoffMs,
                             cacheTtl,
                             keys,
-                            values, async = async, cancellationToken = cancellationToken
-                        )
+                            values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -3034,8 +3016,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                     cacheTtl,
                     keys,
                     values,
-                    defaultArg full false, async = async, cancellationToken = cancellationToken
-                )
+                    defaultArg full false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let result = __r1
 
             return int64 result
@@ -3147,8 +3128,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             dry,
                             fullMode,
                             keys,
-                            values, async = async, cancellationToken = cancellationToken
-                        )
+                            values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -3259,8 +3239,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             defaultArg ignoreMissingFiles false,
                             defaultArg protocolDowngradeAllowed false,
                             keys,
-                            values, async = async, cancellationToken = cancellationToken
-                        )
+                            values, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -3331,7 +3310,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
 
             // Fetch JSON string from Rust core via Unity Catalog
             let! __r1 = PolarsWrapper.CatalogHistoryAsync(this.Handle, catalogName, schemaName, tableName, pLimit, keys, values, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken).ConfigureAwait(false)
             let json = __r1
             let buffer = System.Text.Encoding.UTF8.GetBytes json
         
@@ -3408,7 +3387,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         task {
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let! __r1 = PolarsWrapper.CatalogDropFeatureAsync(this.Handle, catalogName, schemaName, tableName, featureName, keys, values,
-                defaultArg truncateHistory false, async = async, cancellationToken = cancellationToken)
+                defaultArg truncateHistory false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -3443,7 +3422,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
             let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
             let filters = partitionFilters |> Option.map Array.ofSeq
             let! __r1 = PolarsWrapper.CatalogPurgeAsync(this.Handle, catalogName, schemaName, tableName, keys, values,
-                                                   filters |> Option.map (Array.map fst) |> Option.toObj, filters |> Option.map (Array.map snd) |> Option.toObj, async = async, cancellationToken = cancellationToken)
+                                                   filters |> Option.map (Array.map fst) |> Option.toObj, filters |> Option.map (Array.map snd) |> Option.toObj, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return int64 (__r1)
         }
 
@@ -3494,8 +3473,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             featureName,
                             pAllow,
                             cKeys,
-                            cVals, async = async, cancellationToken = cancellationToken
-                        )
+                            cVals, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             return __r1
         }
 
@@ -3558,8 +3536,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             cacheTtl,
                             keys,
                             values,
-                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
-                        )
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let handle =
                 __r1
 
@@ -3630,8 +3607,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             cacheTtl,
                             keys,
                             values,
-                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken
-                        )
+                            defaultArg allowSchemaChanges false, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
             let handle =
                 __r1
 
@@ -3795,8 +3771,7 @@ and DeltaMergeBuilder private (
                 mergeKeys,
                 made,
                 canEvolve,
-                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken
-            )
+                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken).ConfigureAwait(false)
         | None ->
             do! PolarsWrapper.DeltaMergeOrderedAsync(
                 sourceLf.CloneHandle(),
@@ -3804,6 +3779,5 @@ and DeltaMergeBuilder private (
                 mergeKeys,
                 made,
                 canEvolve,
-                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken
-            )
+                cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken).ConfigureAwait(false)
       }

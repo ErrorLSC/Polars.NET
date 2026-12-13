@@ -1704,7 +1704,7 @@ and LazyFrame(handle: LazyFrameHandle) =
         task {
             cct.ThrowIfCancellationRequested()
 
-            let! dfHandle = PolarsWrapper.LazyCollectAsync(this.CloneHandle(), eng.ToNative(), cct)
+            let! dfHandle = PolarsWrapper.LazyCollectAsync(this.CloneHandle(), eng.ToNative(), cct).ConfigureAwait(false)
 
             return new DataFrame(dfHandle)
         }

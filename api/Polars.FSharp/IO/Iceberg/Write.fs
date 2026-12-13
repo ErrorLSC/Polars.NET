@@ -96,7 +96,7 @@ module IcebergWrite =
                 let! __r1 = IcebergKernelWrite.WriteAsync(
                                 this.CloneHandle(), location, IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
                                 IcebergWriteArgs.dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
-                                branch = Option.toObj branch, wapId = Option.toObj wapId)
+                                branch = Option.toObj branch, wapId = Option.toObj wapId).ConfigureAwait(false)
                 return __r1
             }
 
@@ -120,6 +120,6 @@ module IcebergWrite =
                 use lf = this.Lazy()
                 let! __r1 = lf.SinkIcebergCore(
                                 async, cancellationToken, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve,
-                                ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions)
+                                ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions).ConfigureAwait(false)
                 return __r1
             }

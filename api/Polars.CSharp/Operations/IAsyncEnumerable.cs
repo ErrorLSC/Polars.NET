@@ -60,10 +60,11 @@ public static class AsyncExtensions
 
             offset = currentChunkLimit;
 
-            // Yield execution slot to prevent starving thread pool during massive iterations
+            // Yield execution slot to prevent starving thread pool during massive iterations; unlike Task.Yield, never
+            // back to the caller's context
             if (offset < length)
             {
-                await Task.Yield();
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             }
         }
     }

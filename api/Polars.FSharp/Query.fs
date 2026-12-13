@@ -164,7 +164,8 @@ module LinqExtension =
             let ct = defaultArg cancellationToken CancellationToken.None
             ct.ThrowIfCancellationRequested()
 
-            task {
+            // As the consuming operations of RowsAsync: on the thread pool, whatever the stream's own awaits capture.
+            backgroundTask {
                 ct.ThrowIfCancellationRequested()
                 let results = ResizeArray<'T>()
                 let enumerator = this.GetAsyncEnumerator ct
@@ -174,7 +175,7 @@ module LinqExtension =
                     let mutable hasNext = true
 
                     while hasNext do
-                        let! moved = enumerator.MoveNextAsync()
+                        let! moved = enumerator.MoveNextAsync().ConfigureAwait(false)
 
                         if moved then
                             results.Add enumerator.Current
@@ -186,7 +187,7 @@ module LinqExtension =
                 let vt = enumerator.DisposeAsync()
 
                 if not vt.IsCompletedSuccessfully then
-                    do! vt.AsTask()
+                    do! vt.AsTask().ConfigureAwait(false)
 
                 match ediOpt with
                 | Some edi ->
@@ -231,7 +232,7 @@ module LinqExtension =
                 task {
                     ct.ThrowIfCancellationRequested()
                     use lazyDf = new LazyFrame(lfHandle)
-                    return! lazyDf.CollectAsync(engine = eng, cancellationToken = ct)
+                    return! lazyDf.CollectAsync(engine = eng, cancellationToken = ct).ConfigureAwait(false)
                 }
 
             // 2. Fallback path A: Stream asynchronously if the source supports IAsyncEnumerable

@@ -175,8 +175,7 @@ module DeltaWrite =
                                 cKeys,
                                 cVals,
                                 (match clusterBy with Some c -> Seq.toArray c | None -> null), configuration = null, catalogFeatures = null,
-                                async = async, cancellationToken = cancellationToken
-                            )
+                                async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
                 return __r1
             }
     type DataFrame with
@@ -302,8 +301,7 @@ module DeltaWrite =
                             
                                 // --- Cloud Params ---
                                 ?cloudOptions=cloudOptions,
-                                ?clusterBy=clusterBy
-                            )
+                                ?clusterBy=clusterBy).ConfigureAwait(false)
                 return __r1
             }
 
