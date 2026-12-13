@@ -34,6 +34,8 @@ jobs:
   build-rust:
     name: Build Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Cold builds (no dependency cache) took up to 35 minutes (osx-arm64 thin, linux-arm64 fat); a stuck runner fails.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -266,6 +268,7 @@ jobs:
     needs: build-rust
     runs-on: ubuntu-latest
     name: Pack NuGet Packages
+    timeout-minutes: 20
     
     steps:
       - uses: actions/checkout@v7
@@ -333,6 +336,8 @@ jobs:
     needs: package-dotnet 
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    # A smoke test takes about a minute; a runner stuck in checkout (seen on macos-15) fails instead of waiting 6 hours.
+    timeout-minutes: 15
     strategy:
       fail-fast: false 
       matrix:
