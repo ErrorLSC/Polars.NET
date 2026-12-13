@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.FSharp.Core;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Data.Database;
 using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Sazanami.Arrow.TypeSystem;
@@ -17,6 +18,7 @@ public static class ArrowTypeResolver
     public static Schema GetSchemaFromDataReader(IDataReader reader)
     {
         var fields = new List<Field>();
+        Decimal128Type?[]? declared = null;
 
         for (int i = 0; i < reader.FieldCount; i++)
         {
@@ -25,6 +27,7 @@ public static class ArrowTypeResolver
 
             // 1. Resolve Arrow Type
             var arrowType = GetArrowTypeFromNetType(netType);
+            if (netType == typeof(decimal)) arrowType = (declared ??= DeclaredDecimals.Of(reader))[i] ?? arrowType;
 
             // 2. Create Field
             var field = new Field(name, arrowType, nullable: true, WideIntegerMarker(netType));

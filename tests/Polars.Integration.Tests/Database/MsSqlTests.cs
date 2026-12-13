@@ -17,6 +17,22 @@ public class MsSqlTests : IClassFixture<MsSqlFixture>
     }
 
     [Fact]
+    [Trait("MSSQL", "Decimals")]
+    public async Task Decimals_KeepTheDeclaredType()
+    {
+        using var conn = new SqlConnection(_fixture.ConnectionString);
+        await conn.OpenAsync();
+        using var cmd = new SqlCommand("SELECT CAST(1.25 AS DECIMAL(10,2)) AS a, CAST(99999999999999999999999999.99 AS DECIMAL(38,2)) AS wide, CAST(3.5 AS MONEY) AS cash", conn);
+        using var reader = await cmd.ExecuteReaderAsync();
+        using var df = DataFrame.ReadDatabase(reader);
+        Assert.Equal("decimal[10,2]", df.Schema["a"].ToString());
+        Assert.Equal("decimal[38,2]", df.Schema["wide"].ToString());
+        Assert.Equal("decimal[38,18]", df.Schema["cash"].ToString()); // money declares no scale
+        Assert.Equal(99999999999999999999999999.99m, df["wide"].GetValue<decimal>(0));
+        Assert.Equal(3.5m, df["cash"].GetValue<decimal>(0));
+    }
+
+    [Fact]
     [Trait("MSSQL", "E2E")]
     public async Task Test_RealSqlServer_ETL_EndToEnd_WithNulls()
     {

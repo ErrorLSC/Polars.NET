@@ -17,7 +17,8 @@ a `DbDataReader` over Arrow of your own.
 ## Reader into batches
 
 * **Schema**: one nullable field per column, its name from `GetName` and its Arrow type from the column's .NET type
-  (`GetFieldType`, through `ArrowTypeResolver`).
+  (`GetFieldType`, through `ArrowTypeResolver`). A decimal column has the precision and scale the reader declares
+  (`DeclaredDecimals`: in the type name or the schema table), decimal(38, 18) without one.
 * Each column gets a builder of its Arrow type that reads the reader's typed getters (`GetInt32`, `GetString`, ...)
   without boxing where the type allows; a column of nested or other object values goes through `ArrowColumnBuilder<T>`
   of the values' runtime type, and a type without a builder is written as text (`ToString()`).

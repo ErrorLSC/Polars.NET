@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Data;
 using System.Data.Common;
+using System.Globalization;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -67,7 +68,7 @@ internal static class ColumnBuilderFactory
 
         // 128-bit integers and BigIntegers, then decimals
         if (WideIntegers.KindOf(field) is { } kind) return new WideIntegerColumnBuilder(field.Name, kind == WideIntegers.Unsigned, capacity);
-        if (typeId == ArrowTypeId.Decimal128) return new DecimalColumnBuilder((Decimal128Type)field.DataType, capacity);
+        if (typeId == ArrowTypeId.Decimal128) return new DecimalColumnBuilder(field.Name, (Decimal128Type)field.DataType, capacity);
 
         if (typeId == ArrowTypeId.List || typeId == ArrowTypeId.LargeList ||
             typeId == ArrowTypeId.Struct || typeId == ArrowTypeId.FixedSizeList ||
@@ -594,26 +595,35 @@ internal sealed class BooleanColumnBuilder : ColumnBuilder
 
 internal sealed class DecimalColumnBuilder : ColumnBuilder
 {
-    public DecimalColumnBuilder(Decimal128Type type, int capacity)
+    private readonly string _name;
+    private readonly Decimal128Type _type;
+    private readonly UInt128 _limit;
+    private readonly Decimal128Array.Builder _builder;
+
+    public DecimalColumnBuilder(string name, Decimal128Type type, int capacity)
     {
+        _name = name;
+        _type = type;
+        _limit = DecimalScaling.Limit(type.Precision);
         _builder = new Decimal128Array.Builder(type);
         _builder.Reserve(capacity);
     }
-    public override void AddObject(object? v) { if (v == null) _builder.AppendNull(); else _builder.Append((decimal)v); }
-    private readonly Decimal128Array.Builder _builder;
 
-    // Accept Decimal128Type to ensure Builder Scale matches Schema Scale
-    public DecimalColumnBuilder(Decimal128Type type)
-    {
-        _builder = new Decimal128Array.Builder(type);
-    }
+    public override void AddObject(object? v) { if (v == null) _builder.AppendNull(); else Append((decimal)v); }
 
     public override void Add(IDataReader reader, int ordinal)
     {
-        if (reader.IsDBNull(ordinal))
-            _builder.AppendNull();
-        else
-            _builder.Append(reader.GetDecimal(ordinal)); // Builder handles rescaling
+        if (reader.IsDBNull(ordinal)) _builder.AppendNull();
+        else Append(reader.GetDecimal(ordinal));
+    }
+
+    private void Append(decimal value)
+    {
+        if (!DecimalScaling.TryScale(value, _type.Scale, _limit, out Int128 scaled))
+            throw new OverflowException($"Column '{_name}': the decimal {value.ToString(CultureInfo.InvariantCulture)} does not fit decimal({_type.Precision}, {_type.Scale}) exactly.");
+        Span<byte> bytes = stackalloc byte[16];
+        BinaryPrimitives.WriteInt128LittleEndian(bytes, scaled);
+        _builder.Append(bytes);
     }
 
     public override IArrowArray Build() { var arr = _builder.Build(PooledArrowAllocator.Instance); _builder.Clear(); return arr; }

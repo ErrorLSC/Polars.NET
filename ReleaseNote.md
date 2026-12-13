@@ -481,7 +481,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 * An optional schema parameter (`IntoSchema?`: `schema`, `dtypeOverride`, `schemaOverrides`, …) given a variable that is null (a `PolarsSchema`, `DataFrame`, `LazyFrame`, dictionary, array, list, Arrow schema or `Type` holding null) means no schema, as passing `null` itself does. It threw `ArgumentNullException`.
 
-## Databases: 128-bit integers
+## Databases: 128-bit integers and decimals
 
 ### New
 
@@ -490,6 +490,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 ### Changed
 
 * An `Int128` or `UInt128` column of an ADO.NET reader is a column of that type; it was text.
+* **Breaking:** a decimal column of an ADO.NET reader has the precision and scale the provider declares (`DECIMAL(10,2)` is `decimal[10,2]`), as over ADBC; every one was `decimal[38,18]`, so values of more than 20 integer digits failed. A column without a declared scale (a bare `numeric` of PostgreSQL, SQL Server's `money`) is still `decimal[38,18]`. A value that does not fit its column is refused, naming it.
 
 ### Fixed
 

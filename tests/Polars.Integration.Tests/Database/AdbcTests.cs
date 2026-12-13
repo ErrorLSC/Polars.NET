@@ -136,6 +136,23 @@ public class AdbcLocalTests
         Assert.Equal(3, verifyDf.Height);
         Assert.Equal(3, verifyDf.Width);
     }
+    [Fact]
+    [Trait("ADBC", "Decimals")]
+    public void Decimals_HaveTheSameType_ByBothPaths()
+    {
+        const string query = "SELECT 1.25::DECIMAL(18,2) AS a, 99999999999999999999999999.99::DECIMAL(38,2) AS wide, sum(x) AS total FROM (VALUES (1.5::DECIMAL(5,1))) t(x)";
+        using var adbc = DataFrame.ReadAdbc(_connection, query);
+        using var connection = new DuckDBConnection("Data Source=:memory:");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = query;
+        using var reader = command.ExecuteReader();
+        using var ado = DataFrame.ReadDatabase(reader);
+        Assert.Equal("decimal[18,2]", ado.Schema["a"].ToString());
+        Assert.Equal("decimal[38,2]", ado.Schema["wide"].ToString());
+        Assert.True(ado.Equals(adbc));
+    }
+
     public sealed record Wide(int Id, Int128? Signed, UInt128 Unsigned, List<Int128> Many, Inner Nested);
 
     public sealed record Inner(UInt128 Value);

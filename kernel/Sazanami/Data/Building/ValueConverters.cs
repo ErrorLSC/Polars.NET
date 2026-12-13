@@ -67,31 +67,41 @@ internal readonly struct DateOnlyToDays : IArrowValueConverter<DateOnly, int>
 internal readonly struct DecimalToScaled : IArrowValueConverter<decimal, Int128>
 {
     private const int Scale = 18;
-    private static readonly UInt128 Limit = UInt128.Parse("100000000000000000000000000000000000000"); // 10^38
+    private static readonly UInt128 Limit = DecimalScaling.Limit(38);
 
-    public static Int128 Convert(decimal value)
+    public static Int128 Convert(decimal value) =>
+        DecimalScaling.TryScale(value, Scale, Limit, out Int128 scaled) ? scaled : throw Unfit(value);
+
+    private static OverflowException Unfit(decimal value) =>
+        new($"The decimal {value} does not fit decimal(38, 18) exactly: at most 20 integer and 18 fractional digits (round it, e.g. Math.Round(value, 18)).");
+}
+
+/// <summary>.NET decimals as the unscaled integers of a decimal(p, s) column.</summary>
+internal static class DecimalScaling
+{
+    /// <summary>10^<paramref name="precision"/>, which the unscaled values of that precision stay below.</summary>
+    public static UInt128 Limit(int precision) => (UInt128)Kernels.PowersOfTen.Int128s[precision];
+
+    /// <summary><paramref name="value"/> times 10^<paramref name="scale"/>; false when that is not a whole number below <paramref name="limit"/>.</summary>
+    public static bool TryScale(decimal value, int scale, UInt128 limit, out Int128 scaled)
     {
+        scaled = default;
         Span<int> bits = stackalloc int[4];
         decimal.GetBits(value, bits);
         UInt128 mantissa = ((UInt128)(uint)bits[2] << 64) | ((ulong)(uint)bits[1] << 32) | (uint)bits[0];
-        int scale = (bits[3] >> 16) & 0xFF;
-        if (scale <= Scale)
+        int own = (bits[3] >> 16) & 0xFF;
+        if (own <= scale)
         {
-            UInt128 factor = (UInt128)Kernels.PowersOfTen.Int128s[Scale - scale];
-            if (mantissa > (Limit - 1) / factor) throw Unfit(value);
+            UInt128 factor = (UInt128)Kernels.PowersOfTen.Int128s[scale - own];
+            if (mantissa > (limit - 1) / factor) return false;
             mantissa *= factor;
         }
         else
         {
-            UInt128 divisor = (UInt128)Kernels.PowersOfTen.Int128s[scale - Scale];
-            if (mantissa % divisor != 0) throw Unfit(value);
-            mantissa /= divisor;
+            (mantissa, UInt128 rest) = UInt128.DivRem(mantissa, (UInt128)Kernels.PowersOfTen.Int128s[own - scale]);
+            if (rest != 0 || mantissa >= limit) return false;
         }
-        Int128 scaled = (Int128)mantissa;
-        return bits[3] < 0 ? -scaled : scaled;
+        scaled = bits[3] < 0 ? -(Int128)mantissa : (Int128)mantissa;
+        return true;
     }
-
-
-    private static OverflowException Unfit(decimal value) =>
-        new($"The decimal {value} does not fit decimal(38, 18) exactly: at most 20 integer and 18 fractional digits (round it, e.g. Math.Round(value, 18)).");
 }
