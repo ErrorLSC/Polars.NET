@@ -708,6 +708,13 @@ module internal WindowAndMethodTranslator =
                     eval ctx (Expression.Condition(Expression.Equal(v, Expression.Constant(null, v.Type)), fallback, c)))
         | _ -> None
 
+    /// F#'s Option.defaultValue and ValueOption.defaultValue of a scalar: the option's column is null for None.
+    let private isOptionDefaultValue (m: MethodInfo) =
+        m.Name = "DefaultValue"
+        && not (isNull m.DeclaringType)
+        && (m.DeclaringType.FullName = "Microsoft.FSharp.Core.OptionModule" || m.DeclaringType.FullName = "Microsoft.FSharp.Core.ValueOption")
+        && ClrTypeHelper.IsScalarType m.ReturnType
+
     let internal translateMethodCall
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -728,6 +735,10 @@ module internal WindowAndMethodTranslator =
             eval ctx args.Head
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
             |> Option.map (fun s -> ScalarExpr.Unary(UnaryOp.IsNull, s))
+        elif isOptionDefaultValue m && args.Length = 2 then
+            match eval ctx args.[1], eval ctx args.[0] with
+            | Some value, Some ifNone -> Some(ScalarExpr.Coalesce [ value; ifNone ])
+            | _ -> None
         // x.ToString() and x.ToString(culture) of a number, bool, date or time: .NET's text under the current culture
         // (or the one given). A Nullable's null is "".
         elif

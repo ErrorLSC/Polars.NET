@@ -28,3 +28,20 @@ type QueryOptionSemanticsTests() =
         compare (fun src -> query { for x in src do where (x.Name = Some "a"); select x.Id } |> Seq.toList)
         let wanted = Some -1
         compare (fun src -> query { for x in src do where (x.O = wanted); select x.Id } |> Seq.toList)
+
+    [<Fact>]
+    member _.``Option.defaultValue and pipes are native``() =
+        let compareNative (shape: IQueryable<OptRow> -> IQueryable<'T>) =
+            use df = DataFrame.ofRecords rows
+            let native = shape (df.AsQueryable<OptRow>())
+            let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+            Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+            Assert.Equal<'T list>(shape (Queryable.AsQueryable rows) |> Seq.toList, native |> Seq.toList)
+        compareNative (fun src -> query { for x in src do select (Option.defaultValue 7 x.O) })
+        compareNative (fun src -> query { for x in src do select (x.O |> Option.defaultValue (int x.Id)) })
+        compareNative (fun src -> query { for x in src do select (x.Id |> fun id -> id * 2L |> fun n -> n + 1L) })
+        compareNative (fun src -> query { for x in src do where (Option.defaultValue "a" x.Name = "a"); select x.Id })
+        compareNative (fun src -> query {
+            for x in src do
+            let o = Option.defaultValue 0 x.O
+            select {| Id = x.Id; Twice = o * 2; Name = Option.defaultValue "none" x.Name |} })

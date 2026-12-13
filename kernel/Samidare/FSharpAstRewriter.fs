@@ -285,6 +285,23 @@ module internal FSharpAst =
             | _ -> false)
         && assigned.Count = block.Variables.Count
 
+    /// The lambda and the value of F#'s `value |> function`, when the function is one the query writes out (a lambda, or a
+    /// function applied to all but its last argument).
+    let private (|PipedInto|_|) (mc: MethodCallExpression) =
+        if
+            mc.Method.Name = "op_PipeRight"
+            && not (isNull mc.Method.DeclaringType)
+            && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
+        then
+            match mc.Arguments.[1] with
+            | :? MethodCallExpression as convert when convert.Method.Name = "ToFSharpFunc" && convert.Arguments.Count = 1 ->
+                match unwrapQuote convert.Arguments.[0] with
+                | :? LambdaExpression as f when f.Parameters.Count = 1 -> Some(f, mc.Arguments.[0])
+                | _ -> None
+            | _ -> None
+        else
+            None
+
     /// 1. Beta-reduction: reduce curried F# closure .Invoke(...), tuple operators, and structural expressions
     let rec betaReduce (expr: Expression) : Expression =
         match expr with
@@ -340,6 +357,11 @@ module internal FSharpAst =
                 let substituted = ParameterReplacer(dict).Visit lambda.Body
                 betaReduce substituted
             | _ -> Expression.Invoke(reducedTarget, reducedArgs |> List.toArray) :> Expression
+
+        | :? MethodCallExpression as PipedInto(f, value) ->
+            let bound = Dictionary<ParameterExpression, Expression>(HashIdentity.Reference)
+            bound.[f.Parameters.[0]] <- betaReduce value
+            betaReduce (ParameterReplacer(bound).Visit f.Body)
 
         // Normalization of Operators.Fst and Operators.Snd
         | :? MethodCallExpression as mc when
