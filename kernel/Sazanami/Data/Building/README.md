@@ -37,7 +37,7 @@ type known only at run time (UDF results, database cells) into a column. The lay
 |---|---|
 | `sbyte` … `ulong`, `Half`, `float`, `double` | the integer or float type of the same width |
 | `decimal` | decimal(38, 18) |
-| `Int128`, `UInt128` | decimal(38, 0), marked by the field metadata `WideIntegers.MetadataKey` (`i128` / `u128`) |
+| `Int128`, `UInt128`, `BigInteger` | decimal(38, 0), marked by the field metadata `WideIntegers.MetadataKey` (`i128` / `u128`); a `BigInteger` is `i128`, refused beyond its range |
 | `bool` | boolean |
 | `string`, `char` | string view |
 | `byte[]`, `Guid` | binary view (a `Guid` as the 16 bytes `Guid.TryWriteBytes` writes) |

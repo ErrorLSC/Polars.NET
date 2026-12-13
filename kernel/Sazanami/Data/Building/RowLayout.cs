@@ -3,6 +3,7 @@ using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
 using System.Linq.Expressions;
+using System.Numerics;
 using System.Reflection;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -272,6 +273,7 @@ internal static class RowLayout
         [typeof(Guid)] = new(BinaryViewType.Default, Writer: typeof(GuidWriter)),
         [typeof(Int128)] = new(WideIntegers.Type, typeof(Int128), typeof(Same<Int128>)),
         [typeof(UInt128)] = new(WideIntegers.Type, typeof(Int128), typeof(UInt128Bits)),
+        [typeof(BigInteger)] = new(WideIntegers.Type, typeof(Int128), typeof(BigIntegerToInt128)),
         [typeof(Variant)] = new(new StructType([new Field("metadata", BinaryViewType.Default, false), new Field("value", BinaryViewType.Default, false)]),
             Writer: typeof(VariantWriter)),
         [typeof(Wkb)] = new(BinaryViewType.Default, Writer: typeof(WkbWriter)),
@@ -280,8 +282,7 @@ internal static class RowLayout
     private const string VariantExtension = "arrow.parquet.variant";
 
     private static Dictionary<string, string>? Metadata(Type core) =>
-        core == typeof(Int128) ? new() { [WideIntegers.MetadataKey] = WideIntegers.Signed }
-        : core == typeof(UInt128) ? new() { [WideIntegers.MetadataKey] = WideIntegers.Unsigned }
+        WideIntegers.KindOf(core) is { } kind ? new() { [WideIntegers.MetadataKey] = kind }
         : core == typeof(Variant) ? new() { [GeoArrowWkb.NameKey] = VariantExtension }
         : core == typeof(Wkb) ? Geometry(GeoCrs.Crs84, null)
         : EnumCategories.TryGetArrowFieldMetadata(core);

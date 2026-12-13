@@ -1,5 +1,8 @@
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.C;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using DuckDB.NET.Data;
 using Polars.CSharp;
 
 
@@ -17,8 +20,9 @@ public class AdbcLocalTests
     /// <exception cref="FileNotFoundException"></exception>
     public AdbcLocalTests()
     {
-        string soPath = Path.GetFullPath("libduckdb.so");
-
+        // DuckDB.NET's library: beside the tests, or under runtimes/<rid>/native.
+        string soPath = Path.Combine(AppContext.BaseDirectory, "libduckdb.so");
+        if (!File.Exists(soPath)) soPath = Path.Combine(AppContext.BaseDirectory, "runtimes", RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? "linux-arm64" : "linux-x64", "native", "libduckdb.so");
         if (!File.Exists(soPath))
         {
             throw new FileNotFoundException($"Cannot find driver file: {soPath} Please download DuckDB driver");
@@ -132,6 +136,93 @@ public class AdbcLocalTests
         Assert.Equal(3, verifyDf.Height);
         Assert.Equal(3, verifyDf.Width);
     }
+    public sealed record Wide(int Id, Int128? Signed, UInt128 Unsigned, List<Int128> Many, Inner Nested);
+
+    public sealed record Inner(UInt128 Value);
+
+    [Fact]
+    [Trait("ADBC", "WideIntegers")]
+    public void HugeInts_AreRead_ByBothPaths()
+    {
+        const string query = "SELECT sum(i) AS total, [1::HUGEINT, -2::HUGEINT] AS many FROM (VALUES (1), (2)) t(i)";
+
+        // DuckDB's ADBC driver declares a HUGEINT a decimal(38, 0).
+        using var adbc = DataFrame.ReadAdbc(_connection, query);
+        Assert.Equal("decimal[38,0]", adbc.Schema["total"].ToString());
+        Assert.Equal(3m, adbc["total"].GetValue<decimal>(0));
+
+        using var connection = new DuckDBConnection("Data Source=:memory:");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = query;
+        using var reader = command.ExecuteReader();
+        using var ado = DataFrame.ReadDatabase(reader);
+        Assert.Equal("i128", ado.Schema["total"].ToString());
+        Assert.Equal("list[i128]", ado.Schema["many"].ToString());
+        Assert.Equal((Int128)3, ado["total"].GetValue<Int128>(0));
+    }
+
+    [Fact]
+    [Trait("ADBC", "WideIntegers")]
+    public void WideIntegers_AreIngested_AsDecimals()
+    {
+        Int128 widest = Int128.Parse("99999999999999999999999999999999999999"); // 38 digits
+        using var df = DataFrame.From<Wide>([new(1, widest, 5, [1, -2], new(7)), new(2, null, (UInt128)widest, [], new(8))]);
+        df.WriteToAdbc(_connection, "wide_integers");
+
+        using var types = DataFrame.ReadAdbc(_connection, "SELECT data_type FROM information_schema.columns WHERE table_name = 'wide_integers' ORDER BY ordinal_position");
+        Assert.Equal("INTEGER|DECIMAL(38,0)|DECIMAL(38,0)|DECIMAL(38,0)[]|STRUCT(\"Value\" DECIMAL(38,0))", string.Join('|', Enumerable.Range(0, (int)types.Height).Select(i => types["data_type"][i])));
+        using var read = DataFrame.ReadAdbc(_connection, "SELECT Signed::VARCHAR AS s, Unsigned::VARCHAR AS u, Many::VARCHAR AS m, Nested.Value::VARCHAR AS n FROM wide_integers ORDER BY Id");
+        Assert.Equal(widest.ToString(), read["s"][0]);
+        Assert.Null(read["s"][1]);
+        Assert.Equal(widest.ToString(), read["u"][1]);
+        Assert.Equal("[1, -2]", read["m"][0]);
+        Assert.Equal("7", read["n"][0]);
+        Assert.Equal("i128", df.Schema["Signed"].ToString()); // the frame written keeps its types
+    }
+
+    [Fact]
+    [Trait("ADBC", "WideIntegers")]
+    public void WideIntegers_AreAppended_ToHugeInts()
+    {
+        using (var create = _connection.CreateStatement())
+        {
+            create.SqlQuery = "CREATE TABLE huge (v HUGEINT)";
+            create.ExecuteUpdate();
+        }
+        using var df = DataFrame.From<One>([new(Int128.Parse("-12345678901234567890123456789"))]);
+        df.WriteToAdbc(_connection, "huge", AdbcIngestMode.Append);
+        using var read = DataFrame.ReadAdbc(_connection, "SELECT v::VARCHAR AS v FROM huge");
+        Assert.Equal("-12345678901234567890123456789", read["v"][0]);
+    }
+
+    public sealed record One(Int128 V);
+
+    [Fact]
+    [Trait("ADBC", "WideIntegers")]
+    public void WideIntegers_Of39Digits_AreRefused_NotCut()
+    {
+        using var df = DataFrame.From<One>([new(Int128.MaxValue)]);
+        var refusal = Assert.ThrowsAny<Exception>(() => df.WriteToAdbc(_connection, "too_wide"));
+        Assert.Contains("'V'", refusal.Message);
+
+        // The ADO.NET path holds them all: DuckDB.NET takes and gives a HUGEINT as a BigInteger.
+        using var connection = new DuckDBConnection("Data Source=:memory:");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "CREATE TABLE huge (v HUGEINT)";
+        command.ExecuteNonQuery();
+        using (var rows = df.AsDataReader(typeOverrides: new() { ["V"] = typeof(BigInteger) }))
+        using (var appender = connection.CreateAppender("huge"))
+        {
+            while (rows.Read()) appender.CreateRow().AppendValue(rows.GetFieldValue<BigInteger>(0)).EndRow();
+        }
+        command.CommandText = "SELECT v FROM huge";
+        using var reader = command.ExecuteReader();
+        using var read = DataFrame.ReadDatabase(reader);
+        Assert.Equal(Int128.MaxValue, read["v"].GetValue<Int128>(0));
+    }
+
     [Fact]
     [Trait("ADBC", "IsolateRustStream")]
     public async Task Test_Manual_Read_Rust_Stream()

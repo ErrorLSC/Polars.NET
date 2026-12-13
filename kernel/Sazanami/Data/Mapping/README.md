@@ -51,7 +51,7 @@ without boxing. Look here before writing a row hydrator, a column reader or an A
 * Strings and string views as `string`; a dictionary (categorical) column as `string`; binary, binary views and
   fixed-size binary as `byte[]` or `Guid`; a null-typed column as all nulls.
 * An enum from a dictionary or a column of member names (`EnumCategories`), or from its underlying integers.
-* Decimal(38, 0) as `Int128` / `UInt128` (`WideIntegers`).
+* Decimal(38, 0) as `Int128` / `UInt128` / `BigInteger` (`WideIntegers`).
 * Lists as arrays, `List<T>`, the collection interfaces or F# lists; structs as records or classes, or as arrays and
   lists of their fields; maps (or lists of two-field structs) as `Dictionary<,>`, `IDictionary<,>`,
   `IReadOnlyDictionary<,>` or F# `Map` (a null key, or a nested one, is refused).

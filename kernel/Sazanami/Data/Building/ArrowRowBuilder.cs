@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -188,6 +189,13 @@ public static class WideIntegers
     /// <summary>The kind (<see cref="Signed"/>, <see cref="Unsigned"/>) of a 128-bit integer field, or null.</summary>
     public static string? KindOf(Field field) =>
         field.DataType is Decimal128Type { Scale: 0 } ? field.Metadata?.GetValueOrDefault(MetadataKey) : null;
+
+    /// <summary>
+    /// The kind of the column values of the .NET type <paramref name="type"/> are stored in (<see cref="BigInteger"/>:
+    /// signed, values that fit), or null for a type that is no wide integer.
+    /// </summary>
+    internal static string? KindOf(Type type) =>
+        type == typeof(Int128) || type == typeof(BigInteger) ? Signed : type == typeof(UInt128) ? Unsigned : null;
 
     /// <summary>The field metadata key marking a 128-bit integer column; its value is <see cref="Signed"/> or <see cref="Unsigned"/>.</summary>
     public const string MetadataKey = "kaminari:int128";

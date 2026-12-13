@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Diagnostics.CodeAnalysis;
@@ -196,6 +197,9 @@ public static class ColumnAccessorFactory
                 ? new WideIntegerAccessor<Int128>(WideIntegers.KindOf(field) == WideIntegers.Unsigned)
                 : new WideIntegerAccessor<UInt128>(WideIntegers.KindOf(field) == WideIntegers.Unsigned);
         }
+
+        if (field.DataType is Decimal128Type { Scale: 0 } && effectiveType == typeof(BigInteger))
+            return new BigIntegerAccessor(WideIntegers.KindOf(field) == WideIntegers.Unsigned);
 
         // Values of their own: a Variant (also as JSON text) and a geometry.
         if (effectiveType == typeof(Kaminari.Sazanami.Variants.Variant)) return new VariantAccessor(field);

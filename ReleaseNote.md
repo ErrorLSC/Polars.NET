@@ -481,6 +481,22 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 * An optional schema parameter (`IntoSchema?`: `schema`, `dtypeOverride`, `schemaOverrides`, …) given a variable that is null (a `PolarsSchema`, `DataFrame`, `LazyFrame`, dictionary, array, list, Arrow schema or `Type` holding null) means no schema, as passing `null` itself does. It threw `ArgumentNullException`.
 
+## Databases: 128-bit integers
+
+### New
+
+* `AsDataReader(typeOverrides: ...)` and `Rows<T>()` give 128-bit integer columns, and decimals without a fraction, as `BigInteger`, the type ADO.NET providers use for them (DuckDB.NET's HUGEINT).
+
+### Changed
+
+* An `Int128` or `UInt128` column of an ADO.NET reader is a column of that type; it was text.
+
+### Fixed
+
+* `ReadDatabase` / `ReadDb`, `ScanDatabase` / `ScanDb` and `ReadDatabaseBatchesAsync` read a `BigInteger` column (DuckDB's HUGEINT, which its `SUM` of integers returns) as a struct of BigInteger's properties (`IsZero`, `Sign`, ...): the value was silently lost. It is an `Int128` column, in lists too, and a value beyond its range fails the read with an error naming the column. So are `BigInteger` members of records (`DataFrame.From`).
+* `WriteToAdbc` of a frame with `Int128` or `UInt128` columns (nested ones too) failed (`Unsupported Internal Arrow Type _pli128`). They are written as decimal(38, 0), which appends to a HUGEINT column as well; a value of 39 digits is refused.
+* A read of an ADO.NET reader that fails says why; the error was only `Prefetch Pipeline Crashed`.
+
 ## Arrow interop
 
 ### Changed

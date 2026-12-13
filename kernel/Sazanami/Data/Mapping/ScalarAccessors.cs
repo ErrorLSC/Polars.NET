@@ -466,6 +466,24 @@ internal sealed unsafe class EnumAccessor<[DynamicallyAccessedMembers(Dynamicall
     }
 }
 
+/// <summary>A decimal(p, 0) column, or one of 128-bit integers (<see cref="WideIntegers"/>), as <see cref="BigInteger"/>s: every value exactly.</summary>
+internal sealed class BigIntegerAccessor(bool unsignedBits) : TypedColumnAccessor<BigInteger>, ITypedAccessor<BigInteger>, ITypedAccessor<BigInteger?>
+{
+    private Decimal128Array? _array;
+
+    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
+    public override Type TargetType => typeof(BigInteger);
+
+    public override void SetBatch(IArrowArray array) => _array = (Decimal128Array)array;
+
+    public override bool IsNull(int index) => _array!.IsNull(index);
+
+    public override BigInteger GetTypedValue(int index) =>
+        new(_array!.ValueBuffer.Span.Slice((_array.Offset + index) * 16, 16), isUnsigned: unsignedBits);
+
+    BigInteger? ITypedAccessor<BigInteger?>.GetTypedValue(int index) => IsNull(index) ? null : GetTypedValue(index);
+}
+
 /// <summary>
 /// A decimal(p, 0) column as 128-bit integers (<see cref="WideIntegers"/>): its 16 bytes as they are. Into an unsigned
 /// integer, a column marked unsigned gives its bits; any other one its values, a negative one refused.

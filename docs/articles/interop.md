@@ -154,6 +154,8 @@ var updateResult = df.WriteToAdbc(adbcConnection, "target_table", AdbcIngestMode
 Console.WriteLine($"Inserted {updateResult.AffectedRows} rows");
 ```
 
+Arrow has no 128-bit integer type: `Int128` and `UInt128` columns are ingested as `decimal(38, 0)` (a value of 39 digits is refused), and a driver gives such columns back as the decimals it declares (DuckDB's HUGEINT as `decimal(38, 0)`).
+
 ---
 
 ## 5. ADO.NET (`System.Data`)
@@ -205,6 +207,7 @@ use df = DataFrame.ReadDb(reader, batchSize = 50_000)
 > [!NOTE] Automatic Data Type Mappings
 > `ReadDatabase` automatically maps standard ADO.NET types to their native Polars equivalents:
 > * `decimal` -> Polars `Decimal128` (arbitrary precision without rounding loss)
+> * `BigInteger` (DuckDB's HUGEINT, the type of its integer sums) and `Int128` -> Polars `Int128`, `UInt128` -> `UInt128`; a `BigInteger` out of range is an error. To write them back as `BigInteger`: `df.AsDataReader(typeOverrides: new() { ["total"] = typeof(BigInteger) })`
 > * `DateTime` / `DateOnly` / `TimeOnly` -> Polars `Datetime` / `Date` / `Time`
 > * `Guid` / `string` -> Polars `String`
 > * `DBNull.Value` -> Polars nulls

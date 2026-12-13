@@ -1,6 +1,8 @@
+using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using System.Data;
 using System.Data.Common;
+using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
@@ -63,7 +65,8 @@ internal static class ColumnBuilderFactory
         if (typeId == ArrowTypeId.Time64) return new Time64ColumnBuilder(capacity);
         if (typeId == ArrowTypeId.Duration) return new DurationColumnBuilder(capacity);
 
-        // Decimal 
+        // 128-bit integers and BigIntegers, then decimals
+        if (WideIntegers.KindOf(field) is { } kind) return new WideIntegerColumnBuilder(field.Name, kind == WideIntegers.Unsigned, capacity);
         if (typeId == ArrowTypeId.Decimal128) return new DecimalColumnBuilder((Decimal128Type)field.DataType, capacity);
 
         if (typeId == ArrowTypeId.List || typeId == ArrowTypeId.LargeList ||
@@ -611,6 +614,53 @@ internal sealed class DecimalColumnBuilder : ColumnBuilder
             _builder.AppendNull();
         else
             _builder.Append(reader.GetDecimal(ordinal)); // Builder handles rescaling
+    }
+
+    public override IArrowArray Build() { var arr = _builder.Build(PooledArrowAllocator.Instance); _builder.Clear(); return arr; }
+}
+
+/// <summary>
+/// <see cref="BigInteger"/>, <see cref="Int128"/> and <see cref="UInt128"/> values (DuckDB's HUGEINT, the type of its
+/// integer sums, is read as a BigInteger) as a 128-bit integer column (<see cref="WideIntegers"/>).
+/// </summary>
+internal sealed class WideIntegerColumnBuilder : ColumnBuilder
+{
+    private readonly string _name;
+    private readonly bool _unsigned;
+    private readonly Decimal128Array.Builder _builder = new(WideIntegers.Type);
+
+    public WideIntegerColumnBuilder(string name, bool unsigned, int capacity)
+    {
+        _name = name;
+        _unsigned = unsigned;
+        _builder.Reserve(capacity);
+    }
+
+    public override void Add(IDataReader reader, int ordinal) => AddObject(reader.IsDBNull(ordinal) ? null : reader.GetValue(ordinal));
+
+    public override void AddObject(object? v)
+    {
+        if (v is null)
+        {
+            _builder.AppendNull();
+            return;
+        }
+        Int128 value = v switch
+        {
+            BigInteger big => Fit(big),
+            Int128 signed => signed,
+            UInt128 bits => _unsigned ? UInt128Bits.Convert(bits) : Fit(bits),
+            _ => throw new InvalidCastException($"Column '{_name}' holds 128-bit integers; a {v.GetType().Name} was given."),
+        };
+        Span<byte> bytes = stackalloc byte[16];
+        BinaryPrimitives.WriteInt128LittleEndian(bytes, value);
+        _builder.Append(bytes);
+    }
+
+    private Int128 Fit(BigInteger value)
+    {
+        try { return BigIntegerToInt128.Convert(value); }
+        catch (OverflowException e) { throw new OverflowException($"Column '{_name}': {e.Message}", e); }
     }
 
     public override IArrowArray Build() { var arr = _builder.Build(PooledArrowAllocator.Instance); _builder.Clear(); return arr; }

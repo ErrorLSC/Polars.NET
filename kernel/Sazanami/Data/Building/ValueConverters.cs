@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using Kaminari.Sazanami.Text;
 
@@ -17,6 +18,16 @@ internal readonly struct Same<T> : IArrowValueConverter<T, T>
 internal readonly struct UInt128Bits : IArrowValueConverter<UInt128, Int128>
 {
     public static Int128 Convert(UInt128 value) => (Int128)value; // the same bits (unchecked)
+}
+
+/// <summary>A <see cref="BigInteger"/> as a signed 128-bit integer, refused when it does not fit.</summary>
+internal readonly struct BigIntegerToInt128 : IArrowValueConverter<BigInteger, Int128>
+{
+    private static readonly BigInteger Min = Int128.MinValue, Max = Int128.MaxValue;
+
+    public static Int128 Convert(BigInteger value) => value >= Min && value <= Max
+        ? (Int128)value
+        : throw new OverflowException($"The integer {value} does not fit a signed 128-bit integer, which BigInteger values are stored as (read it as text, e.g. CAST(... AS VARCHAR) in the query).");
 }
 
 internal readonly struct EnumToUnderlying<TEnum, TUnderlying> : IArrowValueConverter<TEnum, TUnderlying>

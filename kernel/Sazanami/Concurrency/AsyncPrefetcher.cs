@@ -104,7 +104,7 @@ public static class PrefetchExtensions
                 return true;
             }
             if (Volatile.Read(ref _backgroundException) is { } failure)
-                throw new InvalidOperationException("Prefetch Pipeline Crashed.", failure);
+                throw new InvalidOperationException($"Prefetch Pipeline Crashed: {failure.Message}", failure);
             return false;
         }
 

@@ -59,7 +59,8 @@ Names matched ignoring case, as readers that resolve columns case-insensitively 
 Maps .NET types to Arrow types by reflection:
 
 * `Nullable<T>` and F# `option` map as their value type.
-* Integers, `Half`, `float`, `double` and `bool` map to their Arrow types; `decimal` to Decimal128(38, 18).
+* Integers, `Half`, `float`, `double` and `bool` map to their Arrow types; `decimal` to Decimal128(38, 18); `Int128`,
+  `UInt128` and `BigInteger` to Decimal128(38, 0), their fields marked (`WideIntegers`), and to none when strict.
 * `string` and `char` map to string views; `Guid` and `byte[]` to binary views.
 * `DateOnly` maps to Date32, `TimeOnly` to Time64 in nanoseconds, `TimeSpan` to a duration in microseconds,
   `DateTime` to a timestamp in microseconds without a zone, `DateTimeOffset` to one in UTC.

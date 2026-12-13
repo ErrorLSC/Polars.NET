@@ -18,9 +18,11 @@ public static unsafe class AdbcInterop
     public static UpdateResult ExecuteIngest(AdbcStatement statement, DataFrameHandle dfHandle)
     {
         IntPtr rawStreamPtr = IntPtr.Zero;
+        // Drivers know standard Arrow types only: 128-bit integers go as decimals.
+        using DataFrameHandle? standard = WideIntegerCasts.ToDecimals(dfHandle);
         try
         {
-            rawStreamPtr = ArrowStreamInterop.ExportToNativeCStream(dfHandle);
+            rawStreamPtr = ArrowStreamInterop.ExportToNativeCStream(standard ?? dfHandle);
             Inject(statement, rawStreamPtr);
             return statement.ExecuteUpdate();
         }

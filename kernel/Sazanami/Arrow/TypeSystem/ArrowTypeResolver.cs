@@ -4,6 +4,7 @@ using System.Reflection;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.FSharp.Core;
+using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Sazanami.Arrow.TypeSystem;
@@ -26,7 +27,7 @@ public static class ArrowTypeResolver
             var arrowType = GetArrowTypeFromNetType(netType);
 
             // 2. Create Field
-            var field = new Field(name, arrowType, nullable: true);
+            var field = new Field(name, arrowType, nullable: true, WideIntegerMarker(netType));
 
             // 3. Add
             fields.Add(field);
@@ -91,6 +92,8 @@ public static class ArrowTypeResolver
         if (coreType == typeof(double)) return DoubleType.Default;
         if (coreType == typeof(bool)) return BooleanType.Default;
         if (coreType == typeof(decimal)) return new Decimal128Type(38, 18);
+        // The marker of the field tells them from decimals (WideIntegerMarker); a bare type cannot, hence none when strict.
+        if (WideIntegers.KindOf(coreType) is not null) return strict ? null : WideIntegers.Type;
 
         // 2. String & Binary
         if (coreType == typeof(string) || coreType == typeof(char)) return StringViewType.Default;
@@ -163,8 +166,12 @@ public static class ArrowTypeResolver
         bool isNullable = ClrTypeHelper.AcceptsNull(type);
         IArrowType? arrowType = ResolveArrowType(type, strict);
 
-        return arrowType == null ? null : new Field(name, arrowType, isNullable);
+        return arrowType == null ? null : new Field(name, arrowType, isNullable, WideIntegerMarker(type));
     }
+
+    /// <summary>The field metadata of a column of 128-bit integers or BigIntegers (<see cref="WideIntegers"/>); null for any other type.</summary>
+    private static Dictionary<string, string>? WideIntegerMarker(Type type) =>
+        WideIntegers.KindOf(ClrTypeHelper.UnwrapCoreType(type)) is { } kind ? new() { [WideIntegers.MetadataKey] = kind } : null;
 
     public static MemberInfo[] GetReadableMembers(
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
