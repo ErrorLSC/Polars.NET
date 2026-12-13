@@ -73,7 +73,12 @@ internal static class PolarsScalarLowerer
     public static DataTypeHandle? InferPolarsJsonDataType(Type t) =>
         IrOps.TryInferJsonType(t) is { } json ? LowerJsonDataType(json) : null;
 
-    /// <summary>Strongly-typed zero-boxing conversion from LiteralValue to Polars ExprHandle.</summary>
+    /// <summary>
+    /// Strongly-typed zero-boxing conversion from LiteralValue to Polars ExprHandle. The engine's number literals have no
+    /// type of their own: they take that of the column beside them, and where there is none (both branches of a
+    /// conditional, a constant column) become Int32 or Float64. One of another type is given it by a cast, which the
+    /// optimizer folds into a typed literal.
+    /// </summary>
     public static ExprHandle LowerLiteral(LiteralValue value)
     {
         switch (value)
@@ -85,16 +90,16 @@ internal static class PolarsScalarLowerer
             case LiteralValue.Null:
                 return PolarsWrapper.LitNull();
             case LiteralValue.Bool v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.Int8 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.Int16 v: return PolarsWrapper.Lit(v.Item);
+            case LiteralValue.Int8 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.Int8);
+            case LiteralValue.Int16 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.Int16);
             case LiteralValue.Int32 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.Int64 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.UInt8 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.UInt16 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.UInt32 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.UInt64 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.Float16 v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.Float32 v: return PolarsWrapper.Lit(v.Item);
+            case LiteralValue.Int64 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.Int64);
+            case LiteralValue.UInt8 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.UInt8);
+            case LiteralValue.UInt16 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.UInt16);
+            case LiteralValue.UInt32 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.UInt32);
+            case LiteralValue.UInt64 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.UInt64);
+            case LiteralValue.Float16 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.Float16);
+            case LiteralValue.Float32 v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.Float32);
             case LiteralValue.Float64 v: return PolarsWrapper.Lit(v.Item);
             case LiteralValue.Decimal v: return PolarsWrapper.Lit(v.Item);
             case LiteralValue.String v: return PolarsWrapper.Lit(v.Item);
@@ -109,6 +114,12 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.Implode(PolarsWrapper.Filter(none, PolarsWrapper.Lit(false)), maintainOrder: true);
             default:
                 throw new ArgumentOutOfRangeException(nameof(value));
+        }
+
+        static ExprHandle Typed(ExprHandle literal, LogicalType type)
+        {
+            using var dt = PolarsVocabulary.ToDataTypeHandle(type);
+            return PolarsWrapper.ExprCast(literal, PolarsWrapper.DataTypeExprFromDataType(dt), strict: true, wrapNumerical: false);
         }
     }
 

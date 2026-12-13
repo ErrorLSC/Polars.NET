@@ -431,6 +431,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 ### Fixed
 
+* Number literals keep their .NET type where no column gives them one (both branches of `x ? 1L : 0L`, a constant column): the engine took them as `Int32` or `Float64`, so a sum or product of such `long` values wrapped silently (`Sum(r => r.Big ? 2_000_000_000L : 1L)` could be negative), and `float`, `short`, `byte`, ... columns came out as `Float64` or `Int32`. `Pl.Lit` / `pl.lit` are unchanged: untyped, as in Python Polars.
 * A sum over a group's distinct values (`g.Select(x => x.L).Distinct().Sum()`) wrapped on overflow instead of throwing `OverflowException`.
 * A `decimal` cast to an integer (`(int)m`, `checked((int)m)`, `decimal.ToInt32(m)`) rounded (`(int)2.9m` was 3, `(int)-2.9m` was -3); it truncates, as in .NET (out of range it still gives null, where .NET throws).
 * `Convert.ToXxx` between numbers and `bool` (also of boxed values, and `Convert.ToString(bool)`), `double.IsNaN` and its kin (`IsInfinity`, `IsFinite`, `IsNormal`, `IsInteger`, ... on `double`, `float` and `Half`) and `char.IsDigit` and its kin (`IsLetter`, `IsUpper`, `IsWhiteSpace`, `IsAsciiXxx`, ...) ran as row-by-row .NET callbacks; they are native expressions now, with .NET's results (`Convert.ToInt32(2.5)` is 2; out of range or `NaN`, where .NET throws, null). `Convert.ToInt32((string)null)` is 0, as in .NET (it was null); `Convert.ToDateTime(string)` is `DateTime.Parse`.
