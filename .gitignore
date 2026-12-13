@@ -85,3 +85,6 @@ __pycache__/
 **/TestResults/
 # Golden files of the tests are part of the source.
 !tests/Polars.Config.Tests/Golden/**/*.txt
+
+# Spark makes one wherever it is started
+spark-warehouse/
