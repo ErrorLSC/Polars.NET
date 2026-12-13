@@ -290,6 +290,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | Numeric casts `(int)x`, `(double)x`, ... | Follow `Query Semantics` (wrap or saturate). A `decimal` cast to an integer truncates, as in .NET; out of range (where .NET throws, checked or not) it gives null |
 | `DateTime`, `DateOnly`, `TimeOnly`, `DateTimeOffset`: `Year`, `Month`, `Day`, `DayOfYear`, `DayOfWeek`, `Hour`, `Minute`, `Second`, `Millisecond`, `Microsecond`, `Nanosecond`, `Date`, `TimeOfDay` | |
 | `AddDays`, `AddHours`, `AddMinutes`, `AddSeconds`, `AddMilliseconds` of a `DateTime` or `DateTimeOffset` | The amount may be a column, whole or fractional. An amount or a result out of range gives null |
+| `AddMonths`, `AddYears` of a `DateTime`, `DateTimeOffset` or `DateOnly` | The amount may be a column. A day the month lacks becomes its last, as in .NET; a result out of range gives null |
 | `new DateOnly(y, m, d)`; `new DateTime(y, m, d[, h, min, s[, ms[, us]]])`, `new DateTime(date, time)`, `new DateTime(ticks)`; `new TimeOnly(h, min[, s[, ms[, us]]])`, `new TimeOnly(ticks)`; `new TimeSpan(h, min, s)`, `new TimeSpan(d, h, min, s[, ms[, us]])`, `new TimeSpan(ticks)` | Numbers that make no date or time (February 30) give null (see *Where .NET would throw*). A constructor with a `DateTimeKind` or a `Calendar` is not translated |
 | `new DateTimeOffset(dateTime)`, `new DateTimeOffset(dateTime, offset)`, `new DateTimeOffset(y, m, d, h, min, s, offset)` | The offset must be a constant. Without one the time is taken as UTC, not local, as by `(DateTimeOffset)dateTime` |
 | `DateOnly`: `DayNumber`, `FromDayNumber`, `FromDateTime`, `ToDateTime(time)`, `AddDays(days)` (a column too); `TimeOnly.FromDateTime` | |
@@ -310,7 +311,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 
 These members are not translated. Those that take row values run as managed UDFs by default, and the others follow the client evaluation policy:
 
-* **Managed UDF**: `AddMonths`, `AddYears`, `double.ToString(format)`, `float.Parse`, `Guid.Parse`, `Count(predicate)` and `Sum(selector)` over a list column.
+* **Managed UDF**: `double.ToString(format)`, `float.Parse`, `Guid.Parse`, `Count(predicate)` and `Sum(selector)` over a list column.
 * **Client evaluation**: a method that takes the whole row object, and any other expression with no translation and no column inputs. Under the Strict policy it throws `PolarsPushdownException` in `Where`, and runs on the client in a final `Select`.
 
 In F#, a function or a member marked `[<ReflectedDefinition>]` is read by the query and runs in the engine as if its body were written there: a function of a module, an instance member (`policy.PriceOn r.Date`) or a member of the row (`r.Doubled`). One that is recursive, raises (`failwith`) or may be overridden stays a managed UDF.

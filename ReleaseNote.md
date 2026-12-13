@@ -437,7 +437,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * Checked sums per group (`g.Sum(x => x.L)` of int / long, distinct values too) take one exact sum per group in the engine, checked by a native kernel: about twice as fast (10M rows, 1000 groups: long 4.6× → 2.1× the plain sum, int 3.2× → 1.5×).
 * `Average` of long values is the exact checked sum over the count, as .NET computes it, taken per group as one exact sum and a count: about 1.5× faster (10M rows, 1000 groups: 3.1× → 2.2× the plain mean), and exact where large values cancel (the engine's floating sum lost them: 2^62, 1, -2^62 averaged to 0, not 1/3).
 * Dates and times built from columns run in the engine, in every clause (`GroupBy`, `Distinct`, join keys, ...): `new DateOnly`, `new DateTime`, `new TimeOnly` and `new TimeSpan` of numbers (also of ticks), `new DateTime(date, time)`, `new DateTimeOffset` with a constant offset (without one the time is taken as UTC, as the cast does), and `DayNumber` / `FromDayNumber`. Any step after one kept the query out of the engine. Numbers that make no date or time give null, where .NET throws.
-* `DateOnly.FromDateTime`, `TimeOnly.FromDateTime`, `DateOnly.ToDateTime(time)`, `DateOnly.AddDays` of a column, and `AddDays`, `AddHours`, `AddMinutes`, `AddSeconds` of a column and `AddMilliseconds` on a `DateTime` or `DateTimeOffset` run in the engine; they were a managed callback per row.
+* `DateOnly.FromDateTime`, `TimeOnly.FromDateTime`, `DateOnly.ToDateTime(time)`, `DateOnly.AddDays` of a column, and `AddDays`, `AddHours`, `AddMinutes`, `AddSeconds` of a column and `AddMilliseconds` on a `DateTime` or `DateTimeOffset`, and `AddMonths` and `AddYears`, run in the engine; they were a managed callback per row.
 
 ### Changed
 

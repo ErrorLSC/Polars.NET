@@ -47,7 +47,7 @@ public class LinqTemporalConstructionTests
         T?[] actual = [.. query];
         Assert.Equal(expected.Length, actual.Length);
         for (int i = 0; i < expected.Length; i++)
-            Assert.True(Nullable.Equals(expected[i], actual[i]), $"{value.Body} of {rows[i]}: {Show(expected[i])}, not {Show(actual[i])}");
+            if (!Nullable.Equals(expected[i], actual[i])) Assert.Fail($"{value.Body} of {rows[i]}: {Show(expected[i])}, not {Show(actual[i])}");
 
         var distinct = df.AsQueryable<TRow>().Select(nullable).Distinct();
         Assert.Contains("100% Native Pushdown]", distinct.Explain());
@@ -192,6 +192,53 @@ public class LinqTemporalConstructionTests
             catch (ArgumentException) { expected = null; }
             if (!Nullable.Equals(expected, actual[i])) Assert.Fail($"{value.Body} of {steps[i]}: {expected:O}, not {actual[i]:O}");
         }
+    }
+
+    private record Due(int Id, DateTime From, DateOnly Day, DateTimeOffset Instant, int Months);
+
+    /// <summary>Every day of years around the leap rules, moved by few months and by many, and the ends of the calendar.</summary>
+    private static Due[] Dues()
+    {
+        var random = new Random(20250718);
+        int[] edges = [0, 1, -1, 12, -12, 120_000, -120_000, 120_001, int.MaxValue, int.MinValue];
+        DateTime[] ends = [DateTime.MinValue, new(1, 1, 31), new(1, 2, 28), new(9999, 12, 31, 23, 59, 59, 999, 999), new(9999, 11, 30), new(2024, 2, 29, 1, 2, 3), new(1969, 12, 31, 23, 59, 59, 999, 999)];
+        return
+        [
+            .. from e in ends from n in edges select Of(e, n),
+            .. from year in (int[])[1600, 1899, 1900, 1969, 2000, 2023, 2024, 2100]
+               from d in Enumerable.Range(0, DateTime.IsLeapYear(year) ? 366 : 365)
+               from n in (int[])[random.Next(-30, 31), random.Next(-30, 31), random.Next(-130_000, 130_000)]
+               select Of(new DateTime(year, 1, 1).AddDays(d).AddTicks(random.NextInt64(TimeSpan.TicksPerDay) / 10 * 10), n),
+        ];
+
+        static Due Of(DateTime from, int months) => new(0, from, DateOnly.FromDateTime(from), new(from, TimeSpan.Zero), months);
+    }
+
+    [Fact]
+    public void Months_and_years_of_a_column()
+    {
+        Due[] dues = Dues();
+        Same(dues, d => d.From.AddMonths(d.Months));
+        Same(dues, d => d.Day.AddMonths(d.Months));
+        Same(dues, d => d.Instant.AddMonths(d.Months));
+        Same(dues, d => d.From.AddYears(d.Months / 12));
+        Same(dues, d => d.Day.AddYears(d.Months));
+        Same(dues, d => d.From.AddMonths(d.Months % 12).AddDays(d.Months % 3));
+    }
+
+    [Fact]
+    public void Constant_months_and_years()
+    {
+        Due[] dues = Dues();
+        foreach (int n in (int[])[0, 1, -1, 11, 13, -25, 1200, 120_000, -120_001, int.MaxValue])
+        {
+            Same(dues, d => d.From.AddMonths(n));
+            Same(dues, d => d.Day.AddMonths(n));
+            Same(dues, d => d.Instant.AddMonths(n));
+            Same(dues, d => d.From.AddYears(n));
+            Same(dues, d => d.Day.AddYears(n));
+        }
+        Same(dues, d => new DateOnly(d.Day.Year, d.Day.Month, 1).AddMonths(1).AddDays(-1));
     }
 
     [Fact]

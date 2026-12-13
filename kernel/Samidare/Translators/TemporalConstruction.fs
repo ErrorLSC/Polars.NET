@@ -113,6 +113,49 @@ module internal TemporalConstruction =
                 let result = moved (ScalarExpr.Binary(BinaryOp.FloorDivide, ticks, number 10L))
                 ScalarExpr.Conditional(inRange, result, ScalarExpr.Literal(LiteralValue.Null resultType)))
 
+    /// `value.AddMonths(amount)`, and `AddYears` as 12 months each, over dates and date-times of type `resultType`: the day
+    /// is kept, or is the month's last where that is shorter. Null where .NET throws (a result outside the years 1 to 9999).
+    let internal addMonths (eval: ScalarExprEvaluator) (ctx: TranslationContext) (resultType: LogicalType) (monthsPerUnit: int) (value: ScalarExpr) (amount: Expression) : ScalarExpr option =
+        let part fn e = asInt64 (ScalarExpr.Function(fn, [ e ], LogicalTypes.Int32))
+        // .NET refuses more, and every result of more is out of range.
+        let greatestAmount = 120_000 / monthsPerUnit
+        match PartialEvaluator.tryEvaluate amount with
+        | Some(:? int as n) when abs (int64 n) <= int64 greatestAmount ->
+            let moved = ScalarExpr.Function(ScalarFunction.DtOffsetMonths, [ value; ScalarExpr.Literal(LiteralValue.Int32(n * monthsPerUnit)) ], resultType)
+            Some(nullUnless [ part ScalarFunction.DtYear moved, 1L, 9999L ] resultType moved)
+        | Some _ -> Some(ScalarExpr.Literal(LiteralValue.Null resultType))
+        | None ->
+            eval ctx amount
+            |> Option.map (fun n ->
+                let binary op a (n: int64) = ScalarExpr.Binary(op, a, number n)
+                let equals a n = binary BinaryOp.Eq a n
+                let choose test a b = ScalarExpr.Conditional(test, a, b)
+
+                // The months since January of year 0 (a year out of range makes no date).
+                let months = plus (plus (times 12L (part ScalarFunction.DtYear value)) (part ScalarFunction.DtMonth value)) (plus (times (int64 monthsPerUnit) (asInt64 n)) (number -1L))
+                let year = binary BinaryOp.FloorDivide months 12L
+                let month = plus (ScalarExpr.Binary(BinaryOp.Subtract, months, times 12L year)) (number 1L)
+
+                let isLeap =
+                    ScalarExpr.Binary(
+                        BinaryOp.And,
+                        equals (binary BinaryOp.Modulo year 4L) 0L,
+                        ScalarExpr.Binary(BinaryOp.Or, binary BinaryOp.NotEq (binary BinaryOp.Modulo year 100L) 0L, equals (binary BinaryOp.Modulo year 400L) 0L))
+                // 31 days in the odd months to July and the even ones from August.
+                let longMonth = binary BinaryOp.Modulo (plus month (binary BinaryOp.FloorDivide month 8L)) 2L
+                let daysInMonth = choose (equals month 2L) (choose isLeap (number 29L) (number 28L)) (plus (number 30L) longMonth)
+                let day = part ScalarFunction.DtDay value
+                let kept = choose (ScalarExpr.Binary(BinaryOp.Gt, day, daysInMonth)) daysInMonth day
+                let date = ScalarExpr.Function(ScalarFunction.DtFromParts, [ year; month; kept ], LogicalTypes.Date)
+
+                if resultType = LogicalTypes.Date then
+                    date
+                else
+                    let daysOf (d: ScalarExpr) = asInt64 (ScalarExpr.Cast(d, LogicalTypes.Int32, false))
+                    let before = daysOf (ScalarExpr.Function(ScalarFunction.DtDate, [ value ], LogicalTypes.Date))
+                    let moved = times microsPerDay (ScalarExpr.Binary(BinaryOp.Subtract, daysOf date, before))
+                    ScalarExpr.Cast(plus (asInt64 (ScalarExpr.Cast(value, resultType, false))) moved, resultType, false))
+
     /// `new DateOnly(...)`, `new DateTime(...)`, `new TimeOnly(...)`, `new TimeSpan(...)` and `new DateTimeOffset(...)` of
     /// numbers, or of a date and a time. None for a constructor with another argument (a Calendar, a DateTimeKind).
     let rec internal translateConstruction (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =

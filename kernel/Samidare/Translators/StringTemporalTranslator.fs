@@ -598,6 +598,15 @@ module internal StringTemporalTranslator =
         | "AddDays", [ days ] when m.DeclaringType = typeof<DateOnly> && (PartialEvaluator.tryEvaluate days).IsNone ->
             Option.map2 (fun date n -> TemporalConstruction.dateOfDayNumber (TemporalConstruction.plus (TemporalConstruction.asInt64 (TemporalConstruction.dayNumberOf date)) (TemporalConstruction.asInt64 n))) (targetS ()) (eval ctx days)
 
+        | "AddMonths" | "AddYears" as addMethod, [ amount ] when amount.Type = typeof<int> ->
+            let monthsPerUnit = if addMethod = "AddYears" then 12 else 1
+            let moved resultType value = TemporalConstruction.addMonths eval ctx resultType monthsPerUnit value amount
+            if m.DeclaringType = typeof<DateOnly> then targetS () |> Option.bind (moved LogicalTypes.Date)
+            elif m.DeclaringType = typeof<DateTime> then targetS () |> Option.bind (moved LogicalTypes.Datetime)
+            elif m.DeclaringType = typeof<DateTimeOffset> then
+                targetS () |> Option.bind (fun t -> moved LogicalTypes.DatetimeUtc (ScalarExpr.Cast(t, LogicalTypes.DatetimeUtc, false)))
+            else None
+
         // An amount the row gives; AddMilliseconds of a constant too.
         | addMethod, [ amount ] when
             (m.DeclaringType = typeof<DateTime> || m.DeclaringType = typeof<DateTimeOffset>)
