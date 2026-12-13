@@ -97,3 +97,81 @@ module FSharp11ExpressionShapeTests =
             let after = Expression.Parameter(item, "after")
             let make = Expression.New(typeof<{| dept: int; name: string |}>.GetConstructors().[0], field after "Item2", field after "Item1")
             select (select source.Expression first) (Expression.Lambda(make, after)))
+
+type GroupRow = { Key: string; Day: int; Value: float }
+type GroupElement = { D: int; V: float }
+
+/// <summary>
+/// Groups whose elements are converted (<c>groupValBy</c> of a record or an anonymous record), which F# builds as
+/// AnonymousObjects and converts in each group's wrapper, the wrapper at times inside the row a <c>let</c> makes. Each
+/// runs natively and agrees with LINQ to Objects.
+/// </summary>
+module GroupValByShapeTests =
+
+    let private rows =
+        [| { Key = "a"; Day = 1; Value = 1.0 }; { Key = "a"; Day = 2; Value = 3.0 }
+           { Key = "b"; Day = 2; Value = 5.0 }; { Key = "b"; Day = 3; Value = 7.0 } |]
+
+    let private assertNative (query: IQueryable<GroupRow> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords rows
+        let native = query (frame.AsQueryable<GroupRow>())
+        Assert.Contains("100% Native Pushdown", native.Explain())
+        let shown (q: IQueryable<'T>) = q |> Seq.map (sprintf "%A") |> Seq.sort |> List.ofSeq
+        Assert.Equal<string list>(shown (query (rows.AsQueryable())), shown native)
+
+    [<Fact>]
+    let ``Elements that are an anonymous record or a record`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy {| D = r.Day; V = r.Value * 2.0 |} r.Key into g
+            select {| K = g.Key; Sum = g.Sum(fun x -> x.V); Count = g.Count() |} })
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy { D = r.Day; V = r.Value } r.Key into g
+            select {| K = g.Key; Sum = g.Where(fun x -> x.D >= 2).Sum(fun x -> x.V) |} })
+
+    [<Fact>]
+    let ``A composite key`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy {| D = r.Day; V = r.Value |} {| K = r.Key; Even = r.Day % 2 = 0 |} into g
+            select {| K = g.Key.K; Even = g.Key.Even; Sum = g.Sum(fun x -> x.V) |} })
+
+    [<Fact>]
+    let ``Aggregates bound by let and filtered`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy {| D = r.Day; V = r.Value |} r.Key into g
+            let sum = g.Sum(fun x -> x.V)
+            let latest = g.Max(fun x -> x.D)
+            where (sum > 4.0)
+            select {| K = g.Key; Sum = sum; Latest = latest |} })
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy { D = r.Day; V = r.Value } r.Key into g
+            where (g.Sum(fun x -> x.V) > 4.0)
+            select {| K = g.Key; Sum = g.Sum(fun x -> x.V) |} })
+
+    [<Fact>]
+    let ``A part of the group bound by let`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy {| D = r.Day; V = r.Value |} r.Key into g
+            let late = g.Where(fun x -> x.D >= 2)
+            select {| K = g.Key; Sum = late.Sum(fun x -> x.V); Count = late.Count() |} })
+
+    [<Fact>]
+    let ``A value bound by let before the grouping`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            let doubled = r.Value * 2.0
+            groupValBy {| D = r.Day; V = doubled |} r.Key into g
+            select {| K = g.Key; Sum = g.Sum(fun x -> x.V) |} })
+
+    [<Fact>]
+    let ``Scalar elements`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupValBy (r.Value + 1.0) r.Key into g
+            let sum = g.Sum()
+            select {| K = g.Key; Sum = sum |} })

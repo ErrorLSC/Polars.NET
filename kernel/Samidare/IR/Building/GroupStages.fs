@@ -206,28 +206,23 @@ module internal GroupStages =
                 | None ->
                     continueWith (fallback state) rowShape tail
 
-    /// GroupBy(key, elementSelector, resultSelector).
+    /// GroupBy(key, elementSelector, resultSelector): always planned whole, since the result selector alone
+    /// (tryExtractGroupByResult) would read the source's columns for the element's members.
     let groupByWithElementAndResult (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLam: LambdaExpression) (elemLam: LambdaExpression) (resLam: LambdaExpression) : CompiledLogicalQuery =
-        let makeCtx = StageContext.makeCtx rowShape
         let keyP = keyLam.Parameters.[0]
-        let keyCtx = makeCtx keyP.Type keyP.Name state.Plan
-        let keyExprs = tryExtractKeyScalars keyCtx keyLam |> Option.defaultValue [ ScalarExpr.Column "Key" ]
-        match tryExtractGroupByResult state.Plan keyExprs resLam with
-        | Some plan -> continueWith { state with Plan = plan } RowShape.Empty tail
+        let resKeyParamName = if resLam.Parameters.Count >= 1 then resLam.Parameters.[0].Name else keyP.Name
+        let isKeyArg (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? ParameterExpression as p when p.Name = resKeyParamName || p.Name = keyP.Name -> true
+            | MemberAccess(:? ParameterExpression as p, _) when p.Name = resKeyParamName || p.Name = keyP.Name -> true
+            | _ -> false
+        let ctx: GroupFoldContext = { KeyLambda = keyLam; ElemLambdaOpt = Some elemLam; HavingPreds = []; SortStages = []; PreFilterLets = [] }
+        let groupParamName = if resLam.Parameters.Count >= 2 then resLam.Parameters.[1].Name else resLam.Parameters.[0].Name
+        match buildUnifiedGroupByPlan state.Plan ctx resLam.Body groupParamName isKeyArg rowShape with
+        | Some nextPlan ->
+            continueWith { state with Plan = nextPlan } RowShape.Empty tail
         | None ->
-            let resKeyParamName = if resLam.Parameters.Count >= 1 then resLam.Parameters.[0].Name else keyP.Name
-            let isKeyArg (e: Expression) =
-                match ExpressionPatterns.unwrap e with
-                | :? ParameterExpression as p when p.Name = resKeyParamName || p.Name = keyP.Name -> true
-                | MemberAccess(:? ParameterExpression as p, _) when p.Name = resKeyParamName || p.Name = keyP.Name -> true
-                | _ -> false
-            let ctx: GroupFoldContext = { KeyLambda = keyLam; ElemLambdaOpt = Some elemLam; HavingPreds = []; SortStages = []; PreFilterLets = [] }
-            let groupParamName = if resLam.Parameters.Count >= 2 then resLam.Parameters.[1].Name else resLam.Parameters.[0].Name
-            match buildUnifiedGroupByPlan state.Plan ctx resLam.Body groupParamName isKeyArg rowShape with
-            | Some nextPlan ->
-                continueWith { state with Plan = nextPlan } RowShape.Empty tail
-            | None ->
-                continueWith (fallback state) rowShape tail
+            continueWith (fallback state) rowShape tail
 
     /// GroupBy ... Rollup.
     let rollup (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLambda: LambdaExpression) (resLambda: LambdaExpression) : CompiledLogicalQuery =

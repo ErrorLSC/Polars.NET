@@ -981,6 +981,161 @@ module internal FSharpAst =
             | _ -> None
         | _ -> None
 
+    /// Replaces F#'s wrappers of one group parameter (<c>new Grouping(g.Key, g.Select(v => f v))</c>, or over <c>g</c>
+    /// itself), wherever they stand, by a group whose elements are the converted ones already, and notes the conversion
+    /// they share. The replacement does not stand when two wrappers convert differently, or the group is used otherwise
+    /// than by its key.
+    type private GroupingUnwrapper(group: ParameterExpression) =
+        inherit ExpressionVisitor()
+
+        let isGroup (e: Expression) =
+            match unwrapQuote e with
+            | :? ParameterExpression as p -> p = group
+            | _ -> false
+
+        let isKey (e: Expression) =
+            match unwrapQuote e with
+            | :? MemberExpression as m -> m.Member.Name = "Key" && isGroup m.Expression
+            | _ -> false
+
+        /// The wrapper's conversion of the elements (None: none); ValueNone when it is no wrapper of this group.
+        let tryWrapper (ne: NewExpression) =
+            if
+                isNull ne.Type.FullName
+                || not (ne.Type.FullName.Contains "Grouping")
+                || ne.Arguments.Count <> 2
+                || not (isKey ne.Arguments.[0])
+            then
+                ValueNone
+            else
+                match unwrapQuote ne.Arguments.[1] with
+                | e when isGroup e -> ValueSome None
+                | :? MethodCallExpression as select when
+                    select.Method.Name = "Select" && select.Arguments.Count = 2 && isGroup select.Arguments.[0]
+                    ->
+                    match unwrapQuote select.Arguments.[1] with
+                    | :? LambdaExpression as conversion when conversion.Parameters.Count = 1 -> ValueSome(Some conversion)
+                    | _ -> ValueNone
+                | _ -> ValueNone
+
+        let same (a: LambdaExpression option) (b: LambdaExpression option) =
+            match a, b with
+            | None, None -> true
+            | Some a, Some b -> ExpressionEqualityComparer.Instance.Equals(a, b)
+            | _ -> false
+
+        /// The group of converted elements, once a wrapper was found.
+        member val Unwrapped: ParameterExpression = null with get, set
+        member val Conversion: LambdaExpression option = None with get, set
+        member val Stands = true with get, set
+
+        override this.VisitNew(node: NewExpression) =
+            match tryWrapper node with
+            | ValueNone -> base.VisitNew node
+            | ValueSome conversion ->
+                if isNull this.Unwrapped then
+                    let key = group.Type.GetGenericArguments().[0]
+                    let element =
+                        match conversion with
+                        | Some c -> c.ReturnType
+                        | None -> group.Type.GetGenericArguments().[1]
+                    this.Unwrapped <- Expression.Parameter(typedefof<IGrouping<_, _>>.MakeGenericType(key, element), group.Name)
+                    this.Conversion <- conversion
+                elif not (same this.Conversion conversion) then
+                    this.Stands <- false
+                this.Unwrapped :> Expression
+
+        override this.VisitMember(node: MemberExpression) =
+            if isKey node && not (isNull this.Unwrapped) then
+                Expression.Property(this.Unwrapped, "Key") :> Expression
+            else
+                base.VisitMember node
+
+        override this.VisitParameter(node: ParameterExpression) =
+            if node = group then this.Stands <- false
+            base.VisitParameter node
+
+    /// <summary>
+    /// F#'s groups of converted elements (<c>groupValBy {| … |} key into g</c>): the elements are grouped as
+    /// AnonymousObjects, and each group wrapped to give the result's elements, at once or inside the row a later
+    /// <c>let</c> builds. The conversion joins the element selector of the group-by, and the wrappers go:
+    /// <c>GroupBy(s, k, x => e).Select(g => …Grouping(g.Key, g.Select(v => f v))…)</c> is
+    /// <c>GroupBy(s, k, x => f e).Select(g => …g…)</c>.
+    /// </summary>
+    let private tryUnwrapGroupings (source: Expression) (selector: LambdaExpression) : Expression option =
+        let isGroupBy (m: MethodInfo) =
+            (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>) && m.Name = "GroupBy"
+        match unwrapQuote source with
+        | :? MethodCallExpression as groupBy when
+            selector.Parameters.Count = 1
+            && isGroupBy groupBy.Method
+            && groupBy.Method.IsGenericMethod
+            // GroupBy(source, key) and GroupBy(source, key, element): not the ones with a result selector or a comparer.
+            && ScopeNavigation.isGroupingType selector.Parameters.[0].Type
+            && (groupBy.Arguments.Count = 2 || (groupBy.Arguments.Count = 3 && groupBy.Method.GetGenericArguments().Length = 3))
+            ->
+            // Twice: the first pass finds the conversion, and with it the new parameter that every use of the key takes.
+            let unwrapper = GroupingUnwrapper selector.Parameters.[0]
+            unwrapper.Visit selector.Body |> ignore
+            if isNull unwrapper.Unwrapped then
+                None
+            else
+                unwrapper.Stands <- true
+                let body = unwrapper.Visit selector.Body
+                if not unwrapper.Stands then
+                    None
+                else
+                    let grouped =
+                        match unwrapper.Conversion with
+                        | None -> Some(groupBy :> Expression)
+                        | Some conversion ->
+                            let element =
+                                if groupBy.Arguments.Count = 2 then
+                                    Some conversion
+                                else
+                                    match unwrapQuote groupBy.Arguments.[2] with
+                                    | :? LambdaExpression as first when first.Parameters.Count = 1 ->
+                                        // f over the items of the AnonymousObject first builds, or over its value whole.
+                                        let items =
+                                            match unwrapQuote first.Body with
+                                            | :? NewExpression as ne when ne.Type.Name.StartsWith "AnonymousObject" -> extractMemberMap ne
+                                            | _ -> Map.empty
+                                        let byItems = ItemReplacer(conversion.Parameters.[0], items)
+                                        let converted = byItems.Visit conversion.Body
+                                        let converted =
+                                            if not byItems.OtherUse then
+                                                converted
+                                            else
+                                                let whole = Dictionary<ParameterExpression, Expression>(HashIdentity.Reference)
+                                                whole.[conversion.Parameters.[0]] <- first.Body
+                                                ParameterReplacer(whole).Visit conversion.Body
+                                        Some(Expression.Lambda(betaReduce converted, first.Parameters))
+                                    | _ -> None
+                            element
+                            |> Option.map (fun element ->
+                                let generic = groupBy.Method.GetGenericArguments()
+                                let method = queryableGroupBy3Method.MakeGenericMethod(generic.[0], generic.[1], element.ReturnType)
+                                Expression.Call(null, method, groupBy.Arguments.[0], groupBy.Arguments.[1], Expression.Quote element) :> Expression)
+                    grouped
+                    |> Option.map (fun grouped ->
+                        if obj.ReferenceEquals(body, unwrapper.Unwrapped) then
+                            grouped
+                        else
+                            let selector = Expression.Lambda(body, unwrapper.Unwrapped)
+                            let select =
+                                typeof<Queryable>.GetMethods()
+                                |> Array.find (fun m ->
+                                    m.Name = "Select"
+                                    && m.GetParameters().[1].ParameterType.GetGenericArguments().[0].GetGenericArguments().Length = 2)
+                            Expression.Call(
+                                null,
+                                select.MakeGenericMethod(unwrapper.Unwrapped.Type, selector.ReturnType),
+                                grouped,
+                                Expression.Quote selector
+                            )
+                            :> Expression)
+        | _ -> None
+
     /// 2. PipelineNormalizer:
     /// - Strips redundant identity projections (e.g. .Select(_arg => new AnonymousObject(_arg.Item1, ...)))
     /// - Flattens F# synthetic Grouping wrappers (e.g. .GroupBy(...).Select(g => new Grouping(g.Key, g.Select(...))))
@@ -1018,97 +1173,43 @@ module internal FSharpAst =
                 | :? LambdaExpression as l when isIdentityProjection l ->
                     source
 
-                // 2. F# Grouping Wrapper Flattener
+                // 2. F# Grouping Wrapper Flattener (see tryUnwrapGroupings)
+                | :? LambdaExpression as l when (tryUnwrapGroupings source l).IsSome ->
+                    (tryUnwrapGroupings source l).Value
+
+                // 3. A selection over a GroupJoin's pairs, fused into its result selector
                 | :? LambdaExpression as l when l.Parameters.Count = 1 ->
-                    let gParam = l.Parameters.[0]
-                    let bodyUnwrapped = unwrapQuote l.Body
+                    let pTuple = l.Parameters.[0]
+                    let sourceUnwrapped = unwrapQuote source
 
-                    match bodyUnwrapped with
-                    | :? NewExpression as ne when
-                        not (isNull ne.Type.FullName) && ne.Type.FullName.Contains "Grouping"
-                        && ne.Arguments.Count = 2 ->
+                    match sourceUnwrapped with
+                    | :? MethodCallExpression as gjMc when
+                        (gjMc.Method.DeclaringType = typeof<Queryable> || gjMc.Method.DeclaringType = typeof<Enumerable>)
+                        && gjMc.Method.Name = "GroupJoin"
+                        && (gjMc.Arguments.Count = 5 || gjMc.Arguments.Count = 6) ->
 
-                        let keyArg = unwrapQuote ne.Arguments.[0]
-                        let isKeyArgMatching =
-                            match keyArg with
-                            | :? MemberExpression as me ->
-                                match unwrapQuote me.Expression with
-                                | :? ParameterExpression as p -> p = gParam && me.Member.Name = "Key"
-                                | _ -> false
-                            | _ -> false
+                        let joinResSel = unwrapQuote gjMc.Arguments.[4]
+                        match joinResSel with
+                        | :? LambdaExpression as joinResLambda when isIdentityPairing joinResLambda ->
+                            let pOuter = joinResLambda.Parameters.[0]
+                            let pInner = joinResLambda.Parameters.[1]
+                            let fusedBody = GroupJoinSelectorSubstitutor(pTuple, pOuter, pInner, joinResLambda.Body).Visit(l.Body)
+                            let fusedBodyReduced = betaReduce fusedBody
+                            let fusedLambda = Expression.Lambda(fusedBodyReduced, joinResLambda.Parameters)
 
-                        if isKeyArgMatching then
-                            let elemArg = unwrapQuote ne.Arguments.[1]
-                            let sourceUnwrapped = unwrapQuote source
+                            let tOuter = gjMc.Method.GetGenericArguments().[0]
+                            let tInner = gjMc.Method.GetGenericArguments().[1]
+                            let tKey = gjMc.Method.GetGenericArguments().[2]
+                            let tResult = fusedLambda.ReturnType
 
-                            match sourceUnwrapped with
-                            | :? MethodCallExpression as groupMc when
-                                (groupMc.Method.DeclaringType = typeof<Queryable> || groupMc.Method.DeclaringType = typeof<Enumerable>)
-                                && groupMc.Method.Name = "GroupBy"
-                                && (groupMc.Arguments.Count = 2 || groupMc.Arguments.Count = 3) ->
-
-                                let innerSource = groupMc.Arguments.[0]
-                                let keySelector = groupMc.Arguments.[1]
-
-                                match elemArg with
-                                // Case A: g.Select(v => elemProjection) -> Queryable.GroupBy(source, keySelector, elemSelector)
-                                | :? MethodCallExpression as elemMc when
-                                    elemMc.Method.Name = "Select"
-                                    && elemMc.Arguments.Count = 2
-                                    && (match unwrapQuote elemMc.Arguments.[0] with
-                                        | :? ParameterExpression as p -> p = gParam
-                                        | _ -> false) ->
-
-                                    let elemSelector = elemMc.Arguments.[1]
-                                    let tSource = groupMc.Method.GetGenericArguments().[0]
-                                    let tKey = groupMc.Method.GetGenericArguments().[1]
-                                    let tElement = elemMc.Method.GetGenericArguments().[1]
-
-                                    let gm = queryableGroupBy3Method.MakeGenericMethod(tSource, tKey, tElement)
-
-                                    Expression.Call(null, gm, innerSource, keySelector, elemSelector) :> Expression
-
-                                // Case B: second arg is just gParam (identity grouping wrapper)
-                                | :? ParameterExpression as p when p = gParam ->
-                                    sourceUnwrapped
-
-                                | _ -> visitedMc :> Expression
-                            | _ ->
-                                visitedMc :> Expression
-                        else
-                            visitedMc :> Expression
-                    | _ ->
-                        let pTuple = l.Parameters.[0]
-                        let sourceUnwrapped = unwrapQuote source
-
-                        match sourceUnwrapped with
-                        | :? MethodCallExpression as gjMc when
-                            (gjMc.Method.DeclaringType = typeof<Queryable> || gjMc.Method.DeclaringType = typeof<Enumerable>)
-                            && gjMc.Method.Name = "GroupJoin"
-                            && (gjMc.Arguments.Count = 5 || gjMc.Arguments.Count = 6) ->
-
-                            let joinResSel = unwrapQuote gjMc.Arguments.[4]
-                            match joinResSel with
-                            | :? LambdaExpression as joinResLambda when isIdentityPairing joinResLambda ->
-                                let pOuter = joinResLambda.Parameters.[0]
-                                let pInner = joinResLambda.Parameters.[1]
-                                let fusedBody = GroupJoinSelectorSubstitutor(pTuple, pOuter, pInner, joinResLambda.Body).Visit(l.Body)
-                                let fusedBodyReduced = betaReduce fusedBody
-                                let fusedLambda = Expression.Lambda(fusedBodyReduced, joinResLambda.Parameters)
-
-                                let tOuter = gjMc.Method.GetGenericArguments().[0]
-                                let tInner = gjMc.Method.GetGenericArguments().[1]
-                                let tKey = gjMc.Method.GetGenericArguments().[2]
-                                let tResult = fusedLambda.ReturnType
-
-                                if gjMc.Arguments.Count = 5 then
-                                    let gm = queryableGroupJoin5Method.MakeGenericMethod(tOuter, tInner, tKey, tResult)
-                                    Expression.Call(null, gm, gjMc.Arguments.[0], gjMc.Arguments.[1], gjMc.Arguments.[2], gjMc.Arguments.[3], fusedLambda) :> Expression
-                                else
-                                    let gm = queryableGroupJoin6Method.MakeGenericMethod(tOuter, tInner, tKey, tResult)
-                                    Expression.Call(null, gm, gjMc.Arguments.[0], gjMc.Arguments.[1], gjMc.Arguments.[2], gjMc.Arguments.[3], fusedLambda, gjMc.Arguments.[5]) :> Expression
-                            | _ -> visitedMc :> Expression
+                            if gjMc.Arguments.Count = 5 then
+                                let gm = queryableGroupJoin5Method.MakeGenericMethod(tOuter, tInner, tKey, tResult)
+                                Expression.Call(null, gm, gjMc.Arguments.[0], gjMc.Arguments.[1], gjMc.Arguments.[2], gjMc.Arguments.[3], fusedLambda) :> Expression
+                            else
+                                let gm = queryableGroupJoin6Method.MakeGenericMethod(tOuter, tInner, tKey, tResult)
+                                Expression.Call(null, gm, gjMc.Arguments.[0], gjMc.Arguments.[1], gjMc.Arguments.[2], gjMc.Arguments.[3], fusedLambda, gjMc.Arguments.[5]) :> Expression
                         | _ -> visitedMc :> Expression
+                    | _ -> visitedMc :> Expression
                 | _ -> visitedMc :> Expression
             else
                 visitedMc :> Expression

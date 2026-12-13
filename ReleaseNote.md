@@ -431,6 +431,8 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 ### Fixed
 
+* `GroupBy` with an element selector whose members are computed (`GroupBy(r => r.Key, r => new { Value = r.Value * 2 })`): aggregates looked the member up by its name, so one named as a source column silently gave that column's values (the `* 2` was lost), and any other failed with a column not found. Also with a result selector, where one part of a composite key (`(k, g) => new { k.A, ... }`) failed with a duplicate column name.
+* F#: `groupValBy` of a record or an anonymous record failed (`ArgumentException`), and was not pushed down when a `let` or `where` followed it.
 * Number literals keep their .NET type where no column gives them one (both branches of `x ? 1L : 0L`, a constant column): the engine took them as `Int32` or `Float64`, so a sum or product of such `long` values wrapped silently (`Sum(r => r.Big ? 2_000_000_000L : 1L)` could be negative), and `float`, `short`, `byte`, ... columns came out as `Float64` or `Int32`. `Pl.Lit` / `pl.lit` are unchanged: untyped, as in Python Polars.
 * A sum over a group's distinct values (`g.Select(x => x.L).Distinct().Sum()`) wrapped on overflow instead of throwing `OverflowException`.
 * A `decimal` cast to an integer (`(int)m`, `checked((int)m)`, `decimal.ToInt32(m)`) rounded (`(int)2.9m` was 3, `(int)-2.9m` was -3); it truncates, as in .NET (out of range it still gives null, where .NET throws).

@@ -87,9 +87,35 @@ module internal GroupByPlanning =
         (rowShape: RowShape)
         : LogicalPlan option =
 
-        let cols = (SchemaInference.inferPlanSchema basePlan).ColumnNames
+        let sourceCols = (SchemaInference.inferPlanSchema basePlan).ColumnNames
         let keyParam = ctx.KeyLambda.Parameters.[0]
-        let keyCtx = PipelineStageParser.createContextWithScopeAndCols rowShape keyParam.Type cols keyParam.Name
+        let keyCtx = PipelineStageParser.createContextWithScopeAndCols rowShape keyParam.Type sourceCols keyParam.Name
+
+        // The members of a row element (`x => new { V = x.A * 2 }`) that are no column of the source: each is computed
+        // before the grouping, in a column of its own, which the aggregates read. A member left out would be looked up
+        // by its name, and a source column that happens to have it taken instead.
+        let computedElements: (string * string * ScalarExpr option) list =
+            ctx.ElemLambdaOpt
+            |> Option.bind (fun el -> tryExtractMemberBindings el.Body |> Option.map (fun bindings -> el.Parameters.[0], bindings))
+            |> Option.map (fun (elParam, bindings) ->
+                let elCtx = PipelineStageParser.createContextWithScopeAndCols rowShape elParam.Type sourceCols elParam.Name
+                bindings
+                |> List.choose (fun (name, expr) ->
+                    if (ColumnResolver.tryResolveColumnNameWithContext elCtx expr).IsSome then
+                        None
+                    else
+                        match ExpressionPatterns.unwrap expr, ExprTranslator.tryTranslateToScalar elCtx expr with
+                        // A whole entity: its members are found by their scope.
+                        | :? ParameterExpression, _ -> None
+                        | MemberAccess _, None -> None
+                        | _, scalar -> Some(name, "__group_elem_" + name, scalar)))
+            |> Option.defaultValue []
+
+        let basePlan =
+            match computedElements |> List.choose (fun (_, column, scalar) -> scalar |> Option.map (fun s -> column, s)) with
+            | [] -> basePlan
+            | columns -> LogicalPlan.WithColumns(basePlan, columns)
+        let cols = sourceCols @ (computedElements |> List.map (fun (_, column, _) -> column))
 
         let elemExprOpt =
             ctx.ElemLambdaOpt
@@ -110,7 +136,9 @@ module internal GroupByPlanning =
                         |> List.choose (fun (propName, expr) ->
                             match ColumnResolver.tryResolveColumnNameWithContext elCtx expr with
                             | Some cName -> Some((propName, cName))
-                            | None -> None)
+                            | None ->
+                                computedElements
+                                |> List.tryPick (fun (name, column, _) -> if name = propName then Some(propName, column) else None))
                     let updatedFromEntities =
                         bindings
                         |> List.fold (fun (m: RowShape) (propName, expr) ->
@@ -147,7 +175,7 @@ module internal GroupByPlanning =
         let effectiveRowShape = elemScoreMapOpt |> Option.defaultValue rowShape
         let elemType = keyParam.Type
 
-        let wholeRowStructOpt = EntityPacking.tryWholeRowStruct elemType cols
+        let wholeRowStructOpt = EntityPacking.tryWholeRowStruct elemType sourceCols
 
         let translateKeyPart (e: Expression) : ScalarExpr option =
             match ExprTranslator.tryTranslateToScalar keyCtx e with
@@ -183,7 +211,8 @@ module internal GroupByPlanning =
                     Some [ (name, ctx.KeyLambda.Body) ]
 
         let keyDefinitionsOpt: (string * ScalarExpr) list option =
-            keyPairsOpt
+            // A member with no translation: no plan, rather than one that reads another column for it.
+            if computedElements |> List.exists (fun (_, _, scalar) -> scalar.IsNone) then None else keyPairsOpt
             |> Option.bind (fun pairs ->
                 let translated =
                     pairs
@@ -702,7 +731,13 @@ module internal GroupByPlanning =
                             List.zip memberNames args
                             |> List.collect (fun (memName, rawArg) ->
                                 let arg = ExpressionPatterns.unwrap rawArg
-                                if isKeyArg arg then
+                                // One part of a composite key given whole to a result selector (`(k, g) => new { k.A }`).
+                                let isKeyPart =
+                                    match arg with
+                                    | MemberAccess(key, m) when keyDefs.Length > 1 ->
+                                        not (isNull key) && not (isGroupingType key.Type) && keyDefs |> List.exists (fun (name, _) -> name = m.Name)
+                                    | _ -> false
+                                if isKeyArg arg && not isKeyPart then
                                     if keyDefs.Length = 1 then
                                         let c = keyNameToOutputAliasMap.[fst keyDefs.[0]]
                                         [ (c, ScalarExpr.Column c) ]
