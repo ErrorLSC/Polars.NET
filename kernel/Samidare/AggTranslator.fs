@@ -431,6 +431,24 @@ module AggTranslator =
             | None -> None
 
         // ---------------------------------------------------------------------
+        // Any over Sequence Chain: some row of the group passes the filters. Order and duplicates do not matter; a slice
+        // does, and is left to the callback below.
+        // ---------------------------------------------------------------------
+        | MethodCall(m, null, (GroupSeqChain groupParamName source :: rest as args)) when m.Name = "Any" && args.Length <= 2 ->
+            let seq =
+                match rest with
+                | [ CleanLambda predicate ] -> Where(source, predicate)
+                | _ -> source
+            match evalGroupSeq groupParamName scalarColOpt wholeRowStructOpt rowShape seq with
+            | Some resolved when resolved.Slice.IsNone ->
+                let matching =
+                    match resolved.Filter with
+                    | Some filter -> ScalarExpr.Aggregation(AggKind.Sum, Some(castCountExpr true filter), false)
+                    | None -> ScalarExpr.Aggregation(AggKind.Len, None, false)
+                Some(ScalarExpr.Binary(BinaryOp.Gt, matching, ScalarExpr.Literal(LiteralValue.Int64 0L)))
+            | _ -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
+
+        // ---------------------------------------------------------------------
         // MinBy / MaxBy: seq.MinBy(x => x.ByCol).TargetCol
         // ---------------------------------------------------------------------
         | MemberAccess(MethodCall(m, null, [ GroupSeqChain groupParamName seq; CleanLambda(Lambda([ p ], byBody)) ]),

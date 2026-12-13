@@ -56,7 +56,7 @@ module internal GroupByPlanning =
             Some core
 
         | MethodCall(m, target, callArgs) when
-            isGroupReductionCall target callArgs && targetColExprOpt.IsSome
+            isGroupReductionCall target callArgs && targetColExprOpt.IsSome && m.Name <> "Any"
             ->
             ScalarExprOps.translateReduction m targetColExprOpt.Value
 

@@ -1,5 +1,7 @@
 namespace Kaminari.Samidare.IR
 
+open System
+open System.Collections.Generic
 open System.Linq.Expressions
 open Kaminari.Samidare
 open Kaminari.Samidare.IR.ProjectionExtraction
@@ -10,6 +12,72 @@ open Kaminari.Samidare.IR.StageContext
 /// Grouping stages: group-bys (plain, with selectors, rollup / cube / grouping sets), per-group slices, and the fold of the stages that follow a group-by into it.
 /// Each handler compiles one stage onto the query state and continues with the remaining stages.
 module internal GroupStages =
+
+    /// Replaces the parameters of `from`'s type that no lambda inside the visited expression declares.
+    type private FreeParameterReplacer(from: Type, replacement: ParameterExpression) =
+        inherit ExpressionVisitor()
+        let declared = HashSet<ParameterExpression>(HashIdentity.Reference)
+
+        override this.VisitLambda<'D>(node: Expression<'D>) =
+            for p in node.Parameters do declared.Add p |> ignore
+            base.VisitLambda node
+
+        override this.VisitParameter(node: ParameterExpression) =
+            if node.Type = from && not (declared.Contains node) then replacement :> Expression else node
+
+    /// The stages that follow a group-by with one parameter for the group. Each `where`, ordering and selection names the
+    /// group in its own lambda (`.Where(g => ..).Select(x => ..)`; F# names the one of a `let` itself, `_arg3`), and the
+    /// planner knows it by name: where the names differ, all take one that no query can hold.
+    let private withOneGroupParameter (stages: LinqStage list) : LinqStage list =
+        let lambdaOf =
+            function
+            | LinqStage.Filter l
+            | LinqStage.Sort(l, _, _)
+            | LinqStage.Project l when l.Parameters.Count = 1 -> Some l
+            | _ -> None
+        let withLambda stage l =
+            match stage with
+            | LinqStage.Filter _ -> LinqStage.Filter l
+            | LinqStage.Sort(_, isDesc, nullsLast) -> LinqStage.Sort(l, isDesc, nullsLast)
+            | LinqStage.Project _ -> LinqStage.Project l
+            | other -> other
+        // The stages over the groups themselves: up to the first selection, which may carry the group in its row.
+        let rec overGroups acc =
+            function
+            | stage :: rest ->
+                match lambdaOf stage with
+                | Some l when isGroupingType l.Parameters.[0].Type ->
+                    match stage with
+                    | LinqStage.Project _ -> List.rev (l :: acc), rest
+                    | _ -> overGroups (l :: acc) rest
+                | _ -> List.rev acc, stage :: rest
+            | [] -> List.rev acc, []
+        match overGroups [] stages with
+        | (first :: _ as lambdas), after when lambdas |> List.exists (fun l -> l.Parameters.[0].Name <> first.Parameters.[0].Name) ->
+            let group = Expression.Parameter(first.Parameters.[0].Type, "<>group")
+            let replaceIn (e: Expression) = FreeParameterReplacer(group.Type, group).Visit e
+            let leading = List.map2 (fun stage (l: LambdaExpression) -> withLambda stage (Expression.Lambda(replaceIn l.Body, group))) (List.take lambdas.Length stages) lambdas
+            // Values bound by `let` can be inlined into the later stages, with the group they read.
+            let later =
+                after
+                |> List.map (fun stage ->
+                    match lambdaOf stage with
+                    | Some l -> withLambda stage (replaceIn l :?> LambdaExpression)
+                    | None -> stage)
+            leading @ later
+        | _ -> stages
+
+    /// A part of a group (`g.Where(..)`, not materialized): no column can hold it, so it is inlined where it is read.
+    let private isGroupPart (e: Expression) =
+        e.Type.IsGenericType
+        && (let definition = e.Type.GetGenericTypeDefinition()
+            definition = typedefof<IEnumerable<_>> || definition = typedefof<System.Linq.IOrderedEnumerable<_>>)
+
+    /// The values a `let` row holds, those of nested rows (F# nests the members after the seventh) included.
+    let rec private rowValues (e: Expression) : Expression list =
+        match e with
+        | :? NewExpression as row when isTupleOrAnonType row.Type -> row.Arguments |> Seq.toList |> List.collect rowValues
+        | value -> [ value ]
 
     /// Folds the stages that follow a group-by (having filters, orderings, transparent lets) into the grouped plan,
     /// up to the projection that reads the groups.
@@ -28,6 +96,11 @@ module internal GroupStages =
                 { new ExpressionVisitor() with
                     override self.VisitMember(node: MemberExpression) =
                         let visitedInner = self.Visit(node.Expression)
+                        let memberOfRow =
+                            match visitedInner with
+                            | :? NewExpression as row when isTupleOrAnonType row.Type ->
+                                tryExtractMemberBindings row |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
+                            | _ -> None
                         let rec isTransparentTarget (e: Expression) =
                             match ExpressionPatterns.unwrap e with
                             | :? ParameterExpression as p ->
@@ -37,7 +110,9 @@ module internal GroupStages =
                             | MemberAccess(target, _) ->
                                 isTransparentTarget target
                             | _ -> false
-                        if isTransparentTarget visitedInner then
+                        if memberOfRow.IsSome then
+                            snd memberOfRow.Value
+                        elif isTransparentTarget visitedInner then
                             match letBindings.TryFind node.Member.Name with
                             | Some boundExpr -> boundExpr
                             | None -> node.Update(visitedInner) :> Expression
@@ -57,7 +132,13 @@ module internal GroupStages =
         | LinqStage.Project projLambda :: next ->
             let param = projLambda.Parameters.[0]
             let isTransparentGroupLet =
-                if not (isNull projLambda.Body.Type) && not (isNull projLambda.Body.Type.FullName) && projLambda.Body.Type.FullName.StartsWith "Microsoft.FSharp." then
+                // The row of an F# `let` becomes columns (the group's place holds its key) that the next stages read,
+                // unless it holds a part of the group.
+                let isFSharpRowOfColumns =
+                    not (isNull projLambda.Body.Type.FullName)
+                    && projLambda.Body.Type.FullName.StartsWith "Microsoft.FSharp."
+                    && not (rowValues projLambda.Body |> List.exists isGroupPart)
+                if isFSharpRowOfColumns then
                     None
                 else
                     match tryExtractMemberBindings projLambda.Body with
@@ -112,12 +193,7 @@ module internal GroupStages =
                             Map.add name normalizedExpr m) letBindings
                 let ctx =
                     if ctx.HavingPreds.IsEmpty then
-                        let added =
-                            updatedBindings
-                            |> Map.toList
-                            |> List.filter (fun (name, _) -> not (letBindings.ContainsKey name))
-                            |> List.map snd
-                        { ctx with PreFilterLets = ctx.PreFilterLets @ added }
+                        { ctx with PreFilterLets = updatedBindings |> Map.toList |> List.collect (fun (_, value) -> value :: rowValues value) }
                     else
                         ctx
                 slurp env continueWith state next ctx updatedBindings rowShape
@@ -175,7 +251,7 @@ module internal GroupStages =
         if env.IsGrouping then
             continueWith state rowShape tail
         else
-            slurp env continueWith state tail { KeyLambda = keyLambda; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; PreFilterLets = [] } Map.empty rowShape
+            slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLambda; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; PreFilterLets = [] } Map.empty rowShape
 
     /// GroupBy(key, resultSelector).
     let groupByWithResult (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLam: LambdaExpression) (resLam: LambdaExpression) : CompiledLogicalQuery =
@@ -184,7 +260,7 @@ module internal GroupStages =
             if env.IsGrouping then
                 continueWith state rowShape tail
             else
-                slurp env continueWith state tail { KeyLambda = keyLam; ElemLambdaOpt = Some resLam; HavingPreds = []; SortStages = []; PreFilterLets = [] } Map.empty rowShape
+                slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLam; ElemLambdaOpt = Some resLam; HavingPreds = []; SortStages = []; PreFilterLets = [] } Map.empty rowShape
         else
             let keyP = keyLam.Parameters.[0]
             let keyCtx = makeCtx keyP.Type keyP.Name state.Plan

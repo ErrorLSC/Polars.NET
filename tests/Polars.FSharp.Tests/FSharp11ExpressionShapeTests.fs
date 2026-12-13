@@ -175,3 +175,95 @@ module GroupValByShapeTests =
             groupValBy (r.Value + 1.0) r.Key into g
             let sum = g.Sum()
             select {| K = g.Key; Sum = sum |} })
+
+type WideRow = { A: int; B: int; C: int; D: int; E: int; F: int; G: int; H: float; I: float }
+type KeyedValue = { K: string; V: float }
+
+/// <summary>
+/// Queries written the F# way that did not run natively whole: a condition on the group before a <c>let</c> (which names
+/// the group itself), a part of the group bound by <c>let</c> and filtered by, results of more than seven fields (nested
+/// in <c>Item8</c>) and a query over a query. Each runs in the engine, without callbacks, and agrees with LINQ to Objects.
+/// </summary>
+module GroupConditionShapeTests =
+
+    let private rows =
+        [| { Key = "a"; Day = 1; Value = 1.0 }; { Key = "b"; Day = 2; Value = 3.0 }; { Key = "a"; Day = 3; Value = 5.0 }
+           { Key = "c"; Day = 0; Value = 7.0 }; { Key = "b"; Day = 1; Value = 4.0 } |]
+
+    let private assertNative (query: IQueryable<GroupRow> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords rows
+        let native = query (frame.AsQueryable<GroupRow>())
+        let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        let shown (q: IQueryable<'T>) = q |> Seq.map (sprintf "%A") |> List.ofSeq
+        Assert.Equal<string list>(shown (query (rows.AsQueryable())), shown native)
+
+    [<Fact>]
+    let ``A condition on the group, then let`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            where (g.Count(fun r -> r.Day >= 2) > 0)
+            let a = g.Where(fun r -> r.Day >= 2).Average(fun r -> r.Value)
+            let b = a * 2.0
+            select {| K = g.Key; A = a; B = b |} })
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy {| Key = r.Key; Even = r.Day % 2 = 0 |} into g
+            where (g.Any(fun r -> r.Day >= 1) && g.Any(fun r -> r.Value < 5.0))
+            let a = g.Sum(fun r -> r.Value)
+            sortBy g.Key.Key
+            thenBy g.Key.Even
+            select { K = g.Key.Key; V = Math.Round(a / 3.0, 2) } })
+
+    [<Fact>]
+    let ``A part of the group bound by let, filtered by its Any`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            let late = g.Where(fun r -> r.Day >= 2)
+            where (late.Any())
+            select {| K = g.Key; S = late.Sum(fun r -> r.Value) |} })
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            let late = g.Where(fun r -> r.Day >= 2)
+            let early = g.Where(fun r -> r.Day < 2)
+            where (early.Any() && not (late.Any(fun r -> r.Value > 4.0)))
+            let total = early.Sum(fun r -> r.Value)
+            sortByDescending total
+            select (g.Key, total, late.Count()) })
+
+    [<Fact>]
+    let ``A part of the group among more than seven values`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            groupBy r.Key into g
+            let late = g.Where(fun r -> r.Day >= 1)
+            let a = g.Count()
+            let b = g.Sum(fun r -> r.Value)
+            let c = g.Max(fun r -> r.Day)
+            let d = g.Min(fun r -> r.Day)
+            let e = a + c
+            let f = b * 2.0
+            let big = late.Where(fun r -> r.Value > 1.0)
+            let i = late.Sum(fun r -> r.Value)
+            where (big.Any() && i > 1.0)
+            sortBy i
+            select {| K = g.Key; A = a; B = b; C = c; D = d; E = e; F = f; H = big.Count(); I = i |} })
+
+    [<Fact>]
+    let ``A record of more than seven fields`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            let doubled = r.Value * 2.0
+            select { A = r.Day; B = 1; C = 2; D = 3; E = 4; F = 5; G = r.Day + 1; H = r.Value; I = doubled } })
+
+    [<Fact>]
+    let ``A query over a query`` () =
+        assertNative (fun source ->
+            let values = query { for r in source do select { K = r.Key; V = r.Value } }
+            query {
+                for v in values do
+                groupBy v.K into g
+                select {| K = g.Key; S = g.Sum(fun v -> v.V) |} })
