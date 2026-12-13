@@ -31,4 +31,23 @@ public class LinqConstantAggregateTests
         Check(s => s.GroupBy(r => r.K).Select(g => new { g.Key, Sum = g.Sum(r => three), Count = g.Count(r => yes), Long = g.Sum(r => 4L) }));
         Check(s => s.GroupBy(r => r.K, (k, g) => new { k, Sum = g.Sum(r => 1.5) }));
     }
+
+    [Fact]
+    public void The_key_is_read_inside_a_lambda_over_the_rows()
+    {
+        Check(s => s.GroupBy(r => r.K).Select(g => new { g.Key, Sum = g.Sum(r => r.N * g.Key), Keys = g.Sum(r => g.Key + 1) }));
+        Check(s => s.GroupBy(r => r.K).Select(g => new { g.Key, Sum = g.Sum(r => r.Key + g.Key) }));
+        Check(s => s.GroupBy(r => r.N % 3).Select(g => new { g.Key, Sum = g.Sum(r => r.N * g.Key) }));
+        Check(s => s.GroupBy(r => new { r.K, Third = r.N % 3 }).Select(g => new { g.Key.K, g.Key.Third, Sum = g.Sum(r => r.N + g.Key.Third * 10 + g.Key.K) }));
+        Check(s => s.GroupBy(r => new { r.K }).Select(g => new { g.Key.K, Sum = g.Sum(r => r.N + g.Key.K) }));
+    }
+
+    [Fact]
+    public void The_key_parameter_is_read_inside_a_lambda_over_the_rows()
+    {
+        Check(s => s.GroupBy(r => r.K, (k, g) => new { k, Sum = g.Sum(r => r.N * k) }));
+        Check(s => s.GroupBy(r => r.N % 3, r => r.N, (k, g) => new { k, Sum = g.Sum(n => n + k) }));
+        // The row's parameter has the key selector's name.
+        Check(s => s.GroupBy(x => x.K, (k, g) => new { k, Sum = g.Sum(x => x.N + k) }));
+    }
 }

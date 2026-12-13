@@ -382,15 +382,71 @@ module internal GroupByPlanning =
                         }.Visit(rawArgExpr)
                     ExprTranslator.tryTranslateToScalar (TranslationContext.Entity groupParamName) rewritten
 
+                /// The group's key read inside a lambda over its rows (`g.Sum(fun r -> r.N * g.Key)`), as a placeholder
+                /// column per part of the key: each row of the group has the key's value, so withInnerKeys then puts the
+                /// expression the rows are grouped by in its place.
+                let innerKeyColumn (index: int) = sprintf "__group_key_value_%d" index
+                let rewriteInnerKeys (expr: Expression) : Expression =
+                    let isComposite = keyPairsOpt |> Option.exists (function [ (_, part) ] -> not (obj.ReferenceEquals(part, ctx.KeyLambda.Body)) | _ -> true)
+                    let placeholder (t: Type) index = Expression.Parameter(t, "__key_col_" + innerKeyColumn index) :> Expression
+                    // The parameters of the lambdas around a node: one of them may share the key parameter's name.
+                    let bound = Collections.Generic.Stack<ParameterExpression>()
+                    let isKey (e: Expression) =
+                        match ExpressionPatterns.unwrap e with
+                        | :? ParameterExpression as p -> not (bound.Contains p) && not (isGroupingType p.Type) && isKeyArg p
+                        | MemberAccess(target, m) when m.Name = "Key" ->
+                            match ExpressionPatterns.unwrap target with
+                            | :? ParameterExpression as p -> p.Name = groupParamName && isGroupingType p.Type && not (bound.Contains p)
+                            | _ -> false
+                        | _ -> false
+                    let partIndex (memberName: string) =
+                        match keyDefs |> List.tryFindIndex (fun (name, _) -> name = memberName) with
+                        | Some index -> Some index
+                        | None when memberName.StartsWith "Item" ->
+                            match Int32.TryParse(memberName.Substring 4) with
+                            | true, i when i >= 1 && i <= keyDefs.Length -> Some(i - 1)
+                            | _ -> None
+                        | None -> None
+                    { new ExpressionVisitor() with
+                        override _.VisitLambda<'D>(node: Expression<'D>) =
+                            for p in node.Parameters do bound.Push p
+                            let body = base.Visit node.Body
+                            for _ in node.Parameters do bound.Pop() |> ignore
+                            if obj.ReferenceEquals(body, node.Body) then node :> Expression
+                            else Expression.Lambda<'D>(body, node.Parameters) :> Expression
+                        override _.VisitMember(node: MemberExpression) =
+                            if bound.Count = 0 then base.VisitMember node
+                            elif isKey node then
+                                if isComposite then node :> Expression else placeholder node.Type 0
+                            elif isComposite && not (isNull node.Expression) && isKey node.Expression then
+                                match partIndex node.Member.Name with
+                                | Some index -> placeholder node.Type index
+                                | None -> node :> Expression
+                            else base.VisitMember node
+                        override _.VisitParameter(node: ParameterExpression) =
+                            if bound.Count > 0 && not isComposite && isKey node then placeholder node.Type 0 else node :> Expression
+                    }.Visit expr
+                let withInnerKeys (scalar: ScalarExpr) : ScalarExpr =
+                    let values = keyDefs |> List.mapi (fun index (_, value) -> innerKeyColumn index, value) |> Map.ofList
+                    ScalarExprOps.substitute values.TryFind scalar
+
                 let tryTranslateSingleAgg (rawArgExpr: Expression) : ScalarExpr option =
-                    tryTranslateGroupByAggScalar
-                        groupParamName
-                        targetColExprOpt
-                        scalarColOpt
-                        wholeRowStructOpt
-                        effectiveRowShape
-                        cols
-                        rawArgExpr
+                    let translate expr =
+                        tryTranslateGroupByAggScalar
+                            groupParamName
+                            targetColExprOpt
+                            scalarColOpt
+                            wholeRowStructOpt
+                            effectiveRowShape
+                            cols
+                            expr
+                    let rewritten = rewriteInnerKeys rawArgExpr
+                    if obj.ReferenceEquals(rewritten, rawArgExpr) then
+                        translate rawArgExpr
+                    else
+                        translate rewritten
+                        |> Option.map withInnerKeys
+                        |> Option.orElseWith (fun () -> translate rawArgExpr)
 
                 let windowAggs = ResizeArray<Expression * string * ScalarExpr>()
 

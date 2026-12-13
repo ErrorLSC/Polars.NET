@@ -87,3 +87,12 @@ module QueryConstantAggregateTests =
         Assert.ThrowsAny<OverflowException>(fun () -> source.Sum(fun r -> most) |> ignore) |> ignore
         Assert.ThrowsAny<OverflowException>(fun () ->
             query { for r in source do groupBy r.K into g; select (g.Sum(fun r -> most)) } |> List.ofSeq |> ignore) |> ignore
+
+    [<Fact>]
+    let ``The key of the group is read inside a lambda over its rows`` () =
+        check (fun s -> query { for r in s do groupBy r.K into g; sortBy g.Key; select (g.Sum(fun r -> g.Key + 1)) })
+        check (fun s -> query { for r in s do groupBy r.K into g; sortBy g.Key; select (g.Sum(fun r -> g.Key)) })
+        check (fun s -> query { for r in s do groupBy r.K into g; sortBy g.Key; select (g.Key, g.Sum(fun r -> r.N * g.Key), g.Count(fun r -> r.N > g.Key)) })
+        check (fun s -> query { for r in s do groupBy (r.N % 3) into g; sortBy g.Key; select (g.Where(fun r -> r.K = g.Key).Sum(fun r -> r.X)) })
+        check (fun s -> query { for r in s do groupBy (r.K, r.N % 3) into g; sortBy (g.Sum(fun r -> r.N)); select (g.Sum(fun r -> r.N + snd g.Key * 10 + fst g.Key)) })
+        check (fun s -> query { for r in s do groupBy r.K into g; where (g.Sum(fun r -> g.Key) > 0); select g.Key })
