@@ -310,6 +310,8 @@ These members are not translated. Those that take row values run as managed UDFs
 * **Managed UDF**: `AddMonths`, `AddYears`, `AddMilliseconds`, `AddDays(columnValue)`, `double.ToString(format)`, `float.Parse`, `Guid.Parse`, `Count(predicate)` and `Sum(selector)` over a list column.
 * **Client evaluation**: a method that takes the whole row object, and any other expression with no translation and no column inputs. Under the Strict policy it throws `PolarsPushdownException` in `Where`, and runs on the client in a final `Select`.
 
+In F#, a function or a member marked `[<ReflectedDefinition>]` is read by the query and runs in the engine as if its body were written there: a function of a module, an instance member (`policy.PriceOn r.Date`) or a member of the row (`r.Doubled`). One that is recursive, raises (`failwith`) or may be overridden stays a managed UDF.
+
 ---
 
 ## 4. The 3-Tier Execution Architecture

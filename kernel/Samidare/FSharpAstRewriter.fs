@@ -302,6 +302,123 @@ module internal FSharpAst =
         bound.[f.Parameters.[0]] <- value
         ParameterReplacer(bound).Visit f.Body
 
+    /// <summary>
+    /// The members and functions whose body a query can read: those marked <c>[&lt;ReflectedDefinition&gt;]</c>. The
+    /// query builder of FSharp.Core expands the functions of modules itself; instance members, properties, and what an
+    /// expanded body calls in turn come here as calls.
+    /// </summary>
+    module private ReflectedMembers =
+        let private definitions = System.Collections.Concurrent.ConcurrentDictionary<MethodInfo, (Expr * bool) option>()
+
+        /// The quotation of a method's body, and whether its arguments come as one tuple; None without one.
+        let private definition (m: MethodInfo) =
+            definitions.GetOrAdd(m, fun m ->
+                let declaring = m.DeclaringType
+                if isNull declaring || declaring.Assembly = typeof<obj>.Assembly || declaring.Assembly = typeof<int option>.Assembly then
+                    None
+                // Another type may override it: the body here is not the one the value runs.
+                elif m.IsVirtual && not m.IsFinal && not declaring.IsSealed then
+                    None
+                else
+                    match (try Expr.TryGetReflectedDefinition m with _ -> None) with
+                    | None -> None
+                    | Some body -> Some(body, m.GetParameters().Length > 1))
+
+        let rec private called (e: Expr) : MethodInfo list =
+            let here =
+                match e with
+                | Patterns.Call(_, m, _) -> [ m ]
+                | Patterns.PropertyGet(_, p, _) when p.CanRead -> [ p.GetMethod ]
+                | _ -> []
+            match e with
+            | ExprShape.ShapeVar _ -> here
+            | ExprShape.ShapeLambda(_, body) -> here @ called body
+            | ExprShape.ShapeCombination(_, parts) -> here @ List.collect called parts
+
+        let private expandable = System.Collections.Concurrent.ConcurrentDictionary<MethodInfo, bool>()
+
+        /// Whether a method raises (failwith, raise, invalidArg, ...), which no engine's expression does.
+        let private raises (m: MethodInfo) =
+            not (isNull m.DeclaringType)
+            && m.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
+            && (match m.Name with
+                | "FailWith" | "Raise" | "InvalidArg" | "InvalidOp" | "NullArg" | "Reraise" -> true
+                | _ -> false)
+
+        /// Whether a method has a body to put in its place: not one that comes back to itself, which would never end, nor
+        /// one that raises, which runs as a callback.
+        let isExpandable (m: MethodInfo) =
+            expandable.GetOrAdd(m, fun m ->
+                match definition m with
+                | None -> false
+                | Some(body, _) ->
+                    let seen = HashSet<MethodInfo>()
+                    let rec reaches (methods: MethodInfo list) =
+                        methods
+                        |> List.exists (fun other ->
+                            other = m
+                            || raises other
+                            || seen.Add other
+                               && (match definition other with
+                                   | Some(body, _) -> reaches (called body)
+                                   | None -> false))
+                    not (reaches (called body)))
+
+        /// The items of a tuple pattern over `tuple` as the variables `items` (a member of several arguments takes one
+        /// tuple in its quotation).
+        let rec private withItems (tuple: Var) (items: Var list) (e: Expr) : Expr =
+            match e with
+            | Patterns.TupleGet(Patterns.Var v, i) when v = tuple -> Expr.Var items.[i]
+            | ExprShape.ShapeVar _ -> e
+            | ExprShape.ShapeLambda(v, body) -> Expr.Lambda(v, withItems tuple items body)
+            | ExprShape.ShapeCombination(shape, parts) -> ExprShape.RebuildShapeCombination(shape, List.map (withItems tuple items) parts)
+
+        let private lambdas = System.Collections.Concurrent.ConcurrentDictionary<MethodInfo, Expression option>()
+
+        /// The body of a method as a chain of lambdas, one argument each (`this` first); None when it has none, or one
+        /// that is no expression tree (a loop, a mutable local).
+        let tryLambda (m: MethodInfo) : Expression option =
+            lambdas.GetOrAdd(m, fun m ->
+            match definition m with
+            | Some(body, several) when isExpandable m ->
+                let parameters = m.GetParameters()
+                let rec curried (e: Expr) =
+                    match e with
+                    | Patterns.Lambda(v, rest) when several && v.Type.Name.StartsWith "Tuple`" && Microsoft.FSharp.Reflection.FSharpType.IsTuple v.Type
+                                                    && Microsoft.FSharp.Reflection.FSharpType.GetTupleElements v.Type = [| for p in parameters -> p.ParameterType |] ->
+                        let items = [ for p in parameters -> Var(p.Name, p.ParameterType) ]
+                        List.foldBack (fun v e -> Expr.Lambda(v, e)) items (withItems v items rest)
+                    // A property, or a method of no arguments, takes a unit.
+                    | Patterns.Lambda(v, rest) when v.Type = typeof<unit> && parameters.Length = 0 -> rest
+                    | Patterns.Lambda(v, rest) -> Expr.Lambda(v, curried rest)
+                    | e -> e
+                try Some(Microsoft.FSharp.Linq.RuntimeHelpers.LeafExpressionConverter.QuotationToExpression(curried body)) with _ -> None
+            | _ -> None)
+
+    /// Whether an expression reads a lambda's parameter (the query's rows): one that does not is a value, computed once.
+    let private readsRows (e: Expression) =
+        let mutable found = false
+        { new ExpressionVisitor() with
+            override _.VisitParameter p =
+                found <- true
+                p :> Expression }.Visit e
+        |> ignore
+        found
+
+    /// A call of a `[<ReflectedDefinition>]` member or function over the query's rows, as its body over the arguments.
+    let private tryExpandReflected (m: MethodInfo) (args: Expression list) : Expression option =
+        if args |> List.exists readsRows && ReflectedMembers.isExpandable m then
+            let rec apply (f: Expression) (args: Expression list) =
+                match f, args with
+                | body, [] -> Some body
+                | FunctionLambda f, arg :: rest when f.Parameters.[0].Type.IsAssignableFrom arg.Type -> apply (applyLambda f arg) rest
+                | _ -> None
+            ReflectedMembers.tryLambda m
+            |> Option.bind (fun f -> apply f args)
+            |> Option.filter (fun body -> body.Type = m.ReturnType)
+        else
+            None
+
     /// LINQ's methods that F#'s Seq functions are rewritten to, by name.
     let private linqMethods =
         let names = set [ "Where"; "Select"; "Any"; "All"; "Sum"; "Average"; "Count"; "Distinct" ]
@@ -573,6 +690,10 @@ module internal FSharpAst =
             let newObj = if isNull mc.Object then null else betaReduce mc.Object
             let newArgs = mc.Arguments |> Seq.map betaReduce |> Seq.toArray
 
+            match tryExpandReflected mc.Method [ if not (isNull newObj) then newObj
+                                                 yield! newArgs ] with
+            | Some body -> betaReduce body
+            | None ->
             asDotNetCall (if isNull newObj then Expression.Call(mc.Method, newArgs) else Expression.Call(newObj, mc.Method, newArgs))
 
         | :? LambdaExpression as l ->
@@ -607,7 +728,12 @@ module internal FSharpAst =
 
         | :? MemberExpression as me ->
             let newTarget = if isNull me.Expression then null else betaReduce me.Expression
-            if newTarget = me.Expression then me :> Expression
+            let expanded =
+                match me.Member with
+                | :? PropertyInfo as p when not (isNull newTarget) && p.CanRead -> tryExpandReflected p.GetMethod [ newTarget ]
+                | _ -> None
+            if expanded.IsSome then betaReduce expanded.Value
+            elif newTarget = me.Expression then me :> Expression
             else Expression.MakeMemberAccess(newTarget, me.Member) :> Expression
 
         | :? NewExpression as ne ->
@@ -1605,6 +1731,7 @@ module internal FSharpAst =
                || mc.Method.Name = "Invoke"
                || isFSharpContains mc.Method
                || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.SeqModule"
+               || ReflectedMembers.isExpandable mc.Method
                || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
                || mc.Method.Name = "GroupBy" && mc.Method.GetGenericArguments().Length = 3 then
                 true
@@ -1613,6 +1740,10 @@ module internal FSharpAst =
                 || mc.Arguments |> Seq.exists needsRewrite
         | :? MemberExpression as me ->
             if me.Member.Name = "Item8" || me.Member.Name = "Rest" then
+                true
+            elif (match me.Member with
+                  | :? PropertyInfo as p when not (isNull me.Expression) && p.CanRead -> ReflectedMembers.isExpandable p.GetMethod
+                  | _ -> false) then
                 true
             else
                 not (isNull me.Expression) && needsRewrite me.Expression

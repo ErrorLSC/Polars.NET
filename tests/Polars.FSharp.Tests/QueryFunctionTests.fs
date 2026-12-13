@@ -12,7 +12,55 @@ type LimitPolicy =
     | Constant of price: float
     | Unlimited
 
-type FunctionRow = { Day: DateOnly; Key: int; N: int; L: int64; X: float; S: float32; M: decimal }
+    [<ReflectedDefinition>]
+    member this.On(date: DateOnly) =
+        match this with
+        | Stepwise(cutoff, before, after) -> if date < cutoff then before else after
+        | Constant price -> price
+        | Unlimited -> 1000.0
+
+    [<ReflectedDefinition>]
+    member this.Share(price: float, date: DateOnly) = price / this.On date
+
+    [<ReflectedDefinition>]
+    member this.Curried (price: float) (date: DateOnly) =
+        let limit = this.On date
+        if price > limit then limit else price
+
+    /// Part of it has no translation.
+    [<ReflectedDefinition>]
+    member this.Partly(date: DateOnly) = this.Unmarked date + 1.0
+
+    [<ReflectedDefinition>]
+    member this.Failing(n: int) = if n < 0 then failwith "negative" else float n * 2.0
+
+    member this.Unmarked(date: DateOnly) = this.On date
+
+type FunctionRow =
+    { Day: DateOnly; Key: int; N: int; L: int64; X: float; S: float32; M: decimal }
+
+    [<ReflectedDefinition>]
+    member this.Doubled = this.X * 2.0
+
+    [<ReflectedDefinition>]
+    member this.Over(limit: float) = max 0.0 (this.X - limit)
+
+type Rate(factor: float) =
+    [<ReflectedDefinition>]
+    member _.Times(x: float) = x * factor
+
+    abstract Of: float -> float
+
+    [<ReflectedDefinition>]
+    default _.Of x = x * factor
+
+type DoubleRate(factor: float) =
+    inherit Rate(factor)
+    override _.Of x = x * factor * 2.0
+
+type Recursion() =
+    [<ReflectedDefinition>]
+    member this.Factorial(n: int) : int = if n <= 1 then 1 else n * this.Factorial(n - 1)
 
 module LimitRules =
 
@@ -40,6 +88,10 @@ module QueryFunctionTests =
     let private cutoff = DateOnly(2026, 9, 1)
 
     let private rows = [| for i in 0..39 -> { Day = cutoff.AddDays(i - 20); Key = i % 3; N = i; L = int64 i * 3L; X = float i * 0.5; S = float32 i * 0.25f; M = decimal i } |]
+
+    let private sameRows (query: IQueryable<FunctionRow> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords rows
+        Assert.Equal<'T list>(List.ofSeq (query (rows.AsQueryable())), List.ofSeq (query (frame.AsQueryable<FunctionRow>())))
 
     let private inEngine (query: IQueryable<FunctionRow> -> IQueryable<'T>) =
         use frame = DataFrame.ofRecords rows
@@ -123,3 +175,39 @@ module QueryFunctionTests =
         Assert.Equal<int list>([ 3; 3 ], counts (rows.AsQueryable())) // every NaN is another value
         let engine = try Some(counts (frame.AsQueryable<FunctionRow>())) with :? Polars.NET.Core.Exceptions.PolarsPushdownException -> None
         Assert.True((engine = None || engine = Some [ 3; 3 ]), sprintf "%A" engine)
+
+    [<Fact>]
+    let ``Members marked ReflectedDefinition run in the engine`` () =
+        for policy in [ Stepwise(cutoff, 16.0, 8.0); Constant 4.0; Unlimited; Constant 2.0 ] do
+            inEngine (fun s -> query { for r in s do select (r.X * policy.On r.Day) })
+            inEngine (fun s -> query { for r in s do where (policy.On r.Day > 10.0); select r.N })
+            inEngine (fun s -> query { for r in s do select (policy.Share(r.X, r.Day)) })
+            inEngine (fun s -> query { for r in s do select (policy.Curried r.X r.Day) })
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g.Sum(fun r -> r.X * policy.On r.Day)) })
+            inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g |> Seq.filter (fun r -> r.X < policy.On r.Day) |> Seq.sumBy _.X) })
+            inEngine (fun s -> query { for r in s do where (r.Day >= cutoff); select (r.X * policy.On cutoff) }) // reads no row: a value
+
+    [<Fact>]
+    let ``Members of the row run in the engine`` () =
+        inEngine (fun s -> query { for r in s do where (r.Doubled > 20.0); select r.Doubled })
+        inEngine (fun s -> query { for r in s do sortByDescending r.Doubled; select (r.Over 3.0) })
+        inEngine (fun s -> query { for r in s do groupBy r.Key into g; sortBy g.Key; select (g.Sum(fun r -> r.Doubled + r.Over 5.0)) })
+
+    [<Fact>]
+    let ``A member of a class reads what the instance was made with`` () =
+        for factor in [ 2.0; 3.0 ] do
+            let rate = Rate factor
+            inEngine (fun s -> query { for r in s do select (rate.Times r.X) })
+
+    [<Fact>]
+    let ``A member another type overrides, a recursive one, one of unknown parts stay right`` () =
+        let rate: Rate = DoubleRate 2.0
+        sameRows (fun s -> query { for r in s do select (rate.Of r.X) })
+        let recursion = Recursion()
+        sameRows (fun s -> query { for r in s do where (r.N < 8); select (recursion.Factorial r.N) })
+        let policy = Constant 4.0
+        sameRows (fun s -> query { for r in s do select (policy.Unmarked r.Day) })
+        sameRows (fun s -> query { for r in s do select (policy.Partly r.Day) })
+        sameRows (fun s -> query { for r in s do where (policy.Partly r.Day > 1.0); select r.N })
+        sameRows (fun s -> query { for r in s do select (policy.Failing r.N) })
+        sameRows (fun s -> query { for r in s do where (policy.Failing r.N > 1.0); select r.N })
