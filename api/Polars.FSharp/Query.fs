@@ -72,6 +72,51 @@ module LinqExtension =
                                 None
                     | _ -> None
 
+    /// Whether the query wraps another one as FSharp.Core 10 and older end a `query { }` that selects records or tuples:
+    /// the rows come out of the provider as AnonymousObjects, and a compiled function, outside of it, makes the results.
+    /// FSharp.Core 11 keeps that step in the expression tree.
+    let rec private convertsOutside (q: IQueryable) : bool =
+        let valueOf (o: obj) (name: string) =
+            match getFieldAnywhere (o.GetType()) name with
+            | null -> null
+            | field -> field.GetValue o
+
+        match q with
+        | :? IQueryExplainable -> false
+        | _ ->
+            match valueOf q "_enumerable" with
+            | null ->
+                let mutable found = false
+
+                { new Expressions.ExpressionVisitor() with
+                    override _.VisitConstant node =
+                        match node.Value with
+                        | :? IQueryable as source when not (Object.ReferenceEquals(source, q)) -> found <- found || convertsOutside source
+                        | _ -> ()
+
+                        node }
+                    .Visit q.Expression
+                |> ignore
+
+                found
+            | rows ->
+                match valueOf rows "_source" with
+                | :? IQueryable as source ->
+                    let anonymous = source.ElementType.FullName.StartsWith("Microsoft.FSharp.Linq.RuntimeHelpers.AnonymousObject", StringComparison.Ordinal)
+                    (anonymous && (source :? IQueryExplainable)) || convertsOutside source
+                | _ -> false
+
+    /// What a plan does not show: the steps of the query that run in memory, outside the provider (empty: none).
+    let private outsideNote (q: IQueryable) =
+        if convertsOutside q then
+            let version = typeof<int option>.Assembly.GetName().Version.Major
+
+            $"[Polars.FSharp] FSharp.Core {version} makes the records or tuples this query selects in memory, outside the engine, and so whatever \
+              follows them. Reference FSharp.Core 11 or later to run the whole query in the engine: \
+              <PackageReference Update=\"FSharp.Core\" Version=\"11.0.100\" />\n"
+        else
+            ""
+
     /// Inspects an IQueryable and safely extracts its underlying Polars LazyFrameHandle
     let rec private tryExtractLazyFrame (q: IQueryable) : LazyFrameHandle option =
         match q with
@@ -278,16 +323,16 @@ module LinqExtension =
             let optimized = defaultArg optimized true
 
             match tryExtractExplainable (box this) with
-            | Some explainable -> explainable.Explain optimized
-            | None -> "[Polars.FSharp] Query source is not a native PolarsQueryable. In-memory execution only."
+            | Some explainable -> outsideNote this + explainable.Explain optimized
+            | None -> outsideNote this + "[Polars.FSharp] Query source is not a native PolarsQueryable. In-memory execution only."
 
         /// <summary>
         /// Explains the intermediate representation (IR) LogicalPlan of the query pipeline.
         /// </summary>
         member this.ExplainLogicalPlan() : string =
             match tryExtractExplainable (box this) with
-            | Some explainable -> explainable.ExplainLogicalPlan()
-            | None -> "[Polars.FSharp] Query source is not a native PolarsQueryable. Logical plan inspection unavailable."
+            | Some explainable -> outsideNote this + explainable.ExplainLogicalPlan()
+            | None -> outsideNote this + "[Polars.FSharp] Query source is not a native PolarsQueryable. Logical plan inspection unavailable."
 
         /// <summary>
         /// Gets or sets the default plan inspector action used when none is explicitly specified.

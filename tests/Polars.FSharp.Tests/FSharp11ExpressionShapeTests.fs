@@ -291,3 +291,35 @@ module GroupConditionShapeTests =
                 for v in values do
                 groupBy v.K into g
                 select {| K = g.Key; S = g.Sum(fun v -> v.V) |} })
+
+    let private shapeRows = [| { ShapeRow.Name = "a"; DeptId = 1 }; { ShapeRow.Name = "b"; DeptId = 2 } |]
+
+    /// `query { .. select { record } }` as FSharp.Core 10 and older give it: the provider's query ends in AnonymousObjects,
+    /// a compiled function makes the records outside of it.
+    let private asFSharpCore10 (frame: DataFrame) =
+        let inner =
+            frame.AsQueryable<ShapeRow>().Select(fun r -> AnonymousObject<string, int>(r.Name, r.DeptId))
+        Enumerable.Select(inner, fun (row: AnonymousObject<string, int>) -> { ShapeRow.Name = row.Item1; DeptId = row.Item2 }).AsQueryable()
+
+    [<Fact>]
+    let ``Explain says when FSharp.Core makes the results outside the engine`` () =
+        use frame = DataFrame.ofRecords shapeRows
+        let outside = "Reference FSharp.Core 11 or later"
+        let selected = asFSharpCore10 frame
+        Assert.Contains(outside, selected.Explain())
+        Assert.Contains("100% Native Pushdown", selected.Explain()) // the plan of what the engine runs follows
+        Assert.Contains(outside, selected.ExplainLogicalPlan())
+        Assert.Contains(outside, selected.Where(fun r -> r.DeptId > 1).Explain())
+        // A query over it, wrapped again.
+        let over = Enumerable.Select(selected.Select(fun (r: ShapeRow) -> AnonymousObject<string>(r.Name)), fun (row: AnonymousObject<string>) -> row.Item1).AsQueryable()
+        Assert.Contains(outside, over.Explain())
+
+    [<Fact>]
+    let ``Explain says nothing of FSharp.Core where another version changes nothing`` () =
+        use frame = DataFrame.ofRecords shapeRows
+        let outside = "FSharp.Core"
+        Assert.DoesNotContain(outside, frame.AsQueryable<ShapeRow>().Where(fun r -> r.DeptId > 1).Explain())
+        // The caller's own step in memory, and a query of an array.
+        Assert.DoesNotContain(outside, Enumerable.Select(frame.AsQueryable<ShapeRow>(), fun r -> r.Name).AsQueryable().Explain())
+        let array = shapeRows.AsQueryable().Select(fun (r: ShapeRow) -> AnonymousObject<string>(r.Name))
+        Assert.DoesNotContain(outside, Enumerable.Select(array, fun (row: AnonymousObject<string>) -> row.Item1).AsQueryable().Explain())

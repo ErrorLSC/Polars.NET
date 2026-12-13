@@ -5,6 +5,18 @@
 - **PascalCase Member Methods** on `DataFrame`, `LazyFrame`, `Expr`, and `Series` provide full access to optional parameters with default values and all sub-namespaces (`.Str`, `.Dt`, `.List`, `.Array`, `.Struct`, `.Cat`, `.Bin`, `.Meta`, `.Name`).
 - **Rule of Thumb**: Start with `Polars.FSharp.Query` (`query { }`) or pipeline module functions (`DataFrame.*`, `LazyFrame.*`, `pl.*`). Whenever a specialized overload, optional parameter, or sub-namespace operation is not in the module, invoke the **member method** directly.
 
+> [!TIP] F# query expressions: reference FSharp.Core 11
+> FSharp.Core 10 and older (the default of the .NET 8, 9 and 10 SDKs) make the records, anonymous records and tuples a
+> `query { }` selects in memory, after the engine's part: the results are the same, but `ToDataFrame()` goes through one
+> object per row, and a query over such a query runs in memory whole. FSharp.Core 11 keeps that step in the query, and
+> the engine runs all of it. It works with the F# compilers of the .NET 8, 9 and 10 SDKs and on their runtimes:
+>
+> ```xml
+> <PackageReference Update="FSharp.Core" Version="11.0.100" />
+> ```
+>
+> `Explain()` says when a query ends outside the engine for this reason.
+
 ---
 
 ## 1. Custom Comparison & Logical Operators on `Expr`

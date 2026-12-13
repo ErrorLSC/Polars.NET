@@ -119,6 +119,18 @@ printfn "%s" (q.Explain())
 
 :::
 
+> [!TIP] F# query expressions: reference FSharp.Core 11
+> FSharp.Core 10 and older (the default of the .NET 8, 9 and 10 SDKs) make the records, anonymous records and tuples a
+> `query { }` selects in memory, after the engine's part: the results are the same, but `ToDataFrame()` goes through one
+> object per row, and a query over such a query runs in memory whole. FSharp.Core 11 keeps that step in the query, and
+> the engine runs all of it. It works with the F# compilers of the .NET 8, 9 and 10 SDKs and on their runtimes:
+>
+> ```xml
+> <PackageReference Update="FSharp.Core" Version="11.0.100" />
+> ```
+>
+> `Explain()` says when a query ends outside the engine for this reason.
+
 ### Real Engine Plan & Output
 
 Here is the exact logical execution plan and materialized DataFrame produced by Polars for the query above:
