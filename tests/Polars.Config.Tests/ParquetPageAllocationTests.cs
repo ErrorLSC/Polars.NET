@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Writing;
@@ -24,9 +25,11 @@ public sealed class ParquetPageAllocationTests
     {
         // One column of each kind (fixed width with nulls, byte arrays, booleans), pages of 100 rows; written once to
         // fill the pool, then half the rows and all of them: the bytes allocated on this thread for the extra pages
-        // (all run here: one column; with two threads the pages are forked into the page group, which no helper may
-        // run) stay far below an object a page. Zstandard: Snappy's compressor (Snappier) makes objects of its own for
-        // every page.
+        // stay below an object a page. All run here: one column, and a budget whose threads are all taken, so no
+        // helper starts (with two threads the pages are still offered to helpers and forked into the page group).
+        // Helpers at work would cost this thread an event for every page it waits for: the count would be the
+        // machine's load, not the code's. Zstandard: Snappy's compressor (Snappier) makes objects of its own for every
+        // page.
         const int Rows = 40_000;
         var random = new Random(5);
         var longs = new Int64Array.Builder();
@@ -41,6 +44,10 @@ public sealed class ParquetPageAllocationTests
         }
         IArrowArray[] columns = [longs.Build(), strings.Build(), booleans.Build()];
         IArrowType[] types = [Int64Type.Default, StringType.Default, BooleanType.Default];
+        // One budget for every write: a reused page offered within another budget, before an earlier helper of it
+        // started, carries an object of its own (also the load's doing).
+        var taken = new WorkBudget(threads);
+        for (int i = 0; i < threads; i++) taken.Enter();
         bool tracked = NativeLeakTracking.Enabled;
         NativeLeakTracking.Enabled = false;
         try
@@ -53,17 +60,18 @@ public sealed class ParquetPageAllocationTests
                     MaxDegreeOfParallelism = threads,
                     PageTiming = group ? ParquetPageTiming.AtDrain : ParquetPageTiming.Pooled,
                     PageJobs = new PageJobPool(),
+                    SharedBudget = taken,
                     DataPageRows = 100,
                     Compression = new ZstandardCompression(),
                 };
                 Allocated(batch, options); // warm: the pool filled, the code paths compiled
                 long few = Allocated(batch.Slice(0, Rows / 2), options), many = Allocated(batch, options);
                 double perPage = (many - few) / (Rows / 2 / 100.0);
-                // About 30 bytes a page (the file's arrays of page references); under a busy pool somewhat more (a
-                // reused page's preparation helped within another writer's budget before an earlier helper of it
-                // started carries a helper of its own). An object a page costs far more: the fork of a page alone
-                // allocated some 180 bytes (item, delegate, completion source and task), a page job some 500.
-                Assert.True(perPage < 128, $"{types[c].Name}, {threads} threads: {perPage:F0} bytes allocated a page");
+                // About 60 bytes a page, whatever the load: half the file's arrays of page references, half the page
+                // group's queue (ConcurrentQueue never uses a segment's slots again once it was peeked at). An object a page
+                // costs more: the fork of a page alone allocated some 180 bytes (item, delegate, completion source and
+                // task), a page job some 500.
+                Assert.True(perPage < 96, $"{types[c].Name}, {threads} threads: {perPage:F0} bytes allocated a page");
             }
         }
         finally
