@@ -770,6 +770,9 @@ var rows = df.AsQueryable<Row>()
     .ToList();
 ```
 
+A condition over captured values alone is decided before the query runs, and the part it leaves out is never evaluated:
+`Where(x => range == null || x.N > range.Min)` runs in the engine whether `range` is null or not.
+
 The checks behind `First` / `Single` subqueries are the exception. They run once for the whole query, even when
 `&&` or an empty outer table means LINQ to Objects would never reach them.
 

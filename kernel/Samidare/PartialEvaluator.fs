@@ -213,9 +213,38 @@ module internal PartialEvaluator =
 
             node :> Expression
 
+    /// A rewriting that puts constants in: a condition that becomes one leaves only what .NET would evaluate, the branch
+    /// taken (`?:`) or the operand that decides (`&&`, `||`). The other part may have no value (a member of a null,
+    /// another case's field of a union), which no engine could translate.
+    [<AbstractClass>]
+    type private ConditionFolder() =
+        inherit ExpressionVisitor()
+
+        let (|Known|_|) (e: Expression) =
+            match e with
+            | :? ConstantExpression as c ->
+                match c.Value with
+                | :? bool as value when c.Type = typeof<bool> -> Some value
+                | _ -> None
+            | _ -> None
+
+        override this.VisitConditional(node: ConditionalExpression) =
+            match this.Visit node.Test with
+            | Known true when node.IfTrue.Type = node.Type -> this.Visit node.IfTrue
+            | Known false when node.IfFalse.Type = node.Type -> this.Visit node.IfFalse
+            | test -> node.Update(test, this.Visit node.IfTrue, this.Visit node.IfFalse) :> Expression
+
+        override this.VisitBinary(node: BinaryExpression) =
+            match node.NodeType with
+            | (ExpressionType.AndAlso | ExpressionType.OrElse) as op when node.Type = typeof<bool> && isNull node.Method ->
+                match this.Visit node.Left with
+                | Known value as left -> if value = (op = ExpressionType.AndAlso) then this.Visit node.Right else left
+                | left -> node.Update(left, node.Conversion, this.Visit node.Right) :> Expression
+            | _ -> base.VisitBinary node
+
     /// Phase 2: Rewrites maximal nominated subtrees into constant literals (for legacy eval).
     type private SubtreeReplacer(candidates: HashSet<Expression>) =
-        inherit ExpressionVisitor()
+        inherit ConditionFolder()
 
         override this.Visit(node: Expression) =
             if isNull node then
@@ -300,16 +329,18 @@ module internal PartialEvaluator =
                 Parameters = replacer.Parameters
             }
 
-    /// Substitutes extracted query parameters using an ExtractedParameter dictionary.
+    /// Substitutes extracted query parameters using an ExtractedParameter dictionary. Conditions are folded here (also
+    /// without parameters: a condition may be a constant already), not in the normalized expression, which is the cache's
+    /// key for every value of them.
     let substituteExtracted
         (expr: Expression)
         (paramMap: IReadOnlyDictionary<string, ExtractedParameter>)
         : Expression =
-        if isNull expr || isNull paramMap || paramMap.Count = 0 then
+        if isNull expr || isNull paramMap then
             expr
         else
             let visitor =
-                { new ExpressionVisitor() with
+                { new ConditionFolder() with
                     override _.VisitParameter(p: ParameterExpression) =
                         match paramMap.TryGetValue p.Name with
                         | true, param -> Expression.Constant(param.Value, param.Type) :> Expression
