@@ -47,7 +47,7 @@ internal sealed class CsvCharset
             decoder.Replace ? decoder : TextEncodings.Decoder(encoding, replace: true));
 
     private static string NotValid(Encoding encoding) =>
-        $"the text is not valid {encoding.WebName} (check the encoding, or read it lossily: InvalidText = Replace, in Polars.NET the encoding with .Lossy())";
+        $"the text is not valid {encoding.WebName} (check the encoding, or read it lossily: InvalidText = Replace, or the encoding with .Lossy())";
 
     /// <summary>Whether a unit's fields are used as they are (no field needs decoding).</summary>
     public bool Clean(ReadOnlySpan<byte> unit) => FieldDecoder is null || Ascii.IsValid(unit) || (Utf8Bytes && Utf8.IsValid(unit));
