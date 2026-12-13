@@ -120,6 +120,43 @@ module QueryCoreFunctionTests =
                 select (g.Key, max (g.Sum(fun r -> r.I)) 5, abs (g.Min(fun r -> r.I)), g.Sum(fun r -> max r.I 1)) })
         Assert.Equal<(bool * int * int * int) list>(expected, actual)
 
+type TextRow = { Id: int; A: string; B: string }
+
+/// <summary>
+/// F#'s <c>max</c> and <c>min</c> of strings: in the engine, null the least as in F#; code points above U+FFFF in the
+/// engine's order (see SEMANTICS.md, ordinal string order).
+/// </summary>
+module QueryStringMaxMinTests =
+
+    let private native (rows: TextRow list) (query: IQueryable<TextRow> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords rows
+        let native = query (frame.AsQueryable<TextRow>())
+        let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        native |> List.ofSeq
+
+    [<Fact>]
+    let ``Every pair, nulls and empty strings among them, gives what F# gives`` () =
+        let values = [ null; ""; "a"; "A"; "ab"; "b"; "é"; "e\u0301"; "中"; "\uFF21"; "Zürich" ]
+        let rows = List.allPairs values values |> List.mapi (fun i (a, b) -> { Id = i; A = a; B = b })
+        let check (compiled: TextRow -> 'T) query = Assert.Equal<'T list>(List.map compiled rows, native rows query)
+        check (fun r -> max r.A r.B) (fun s -> query { for r in s do sortBy r.Id; select (max r.A r.B) })
+        check (fun r -> min r.A r.B) (fun s -> query { for r in s do sortBy r.Id; select (min r.A r.B) })
+        check (fun r -> r.A |> max "a" |> min "b") (fun s -> query { for r in s do sortBy r.Id; select (r.A |> max "a" |> min "b") })
+        check (fun r -> max (max r.A r.B) null) (fun s -> query { for r in s do sortBy r.Id; select (max (max r.A r.B) null) })
+        Assert.Equal<int list>(
+            rows |> List.filter (fun r -> min r.A r.B = "a") |> List.map _.Id,
+            native rows (fun s -> query { for r in s do where (min r.A r.B = "a"); sortBy r.Id; select r.Id }))
+
+    [<Fact>]
+    let ``Beyond U+FFFF the order is of code points, as of the engine's comparisons and sorts`` () =
+        let emoji, fullwidth = "\U0001F600", "\uFF21"
+        let rows = [ { Id = 0; A = emoji; B = fullwidth }; { Id = 1; A = fullwidth; B = emoji } ]
+        Assert.Equal(fullwidth, max emoji fullwidth) // F#: of UTF-16 code units
+        Assert.Equal<string list>([ emoji; emoji ], native rows (fun s -> query { for r in s do sortBy r.Id; select (max r.A r.B) }))
+        Assert.Equal<string list>([ fullwidth; fullwidth ], native rows (fun s -> query { for r in s do sortBy r.Id; select (min r.A r.B) }))
+        Assert.Equal<int list>([ 0 ], native rows (fun s -> query { for r in s do where (r.A > r.B); select r.Id }))
+
 type PowerRow = { Int: int; Long: int64; Short: int16; Byte: byte; UInt: uint32; ULong: uint64 }
 
 /// <summary>

@@ -141,8 +141,9 @@ months, keeping the day unless the month is shorter (then its last day: 2000-01-
 The result is never null on account of a null operand.
 
 **Ordinal string order.** Strings compare and sort ordinally, by code point (the UTF-8 byte order), not by
-culture: `"Banana" < "apple" < "äpfel"`. This holds for `Sort`, comparisons, `Min` / `Max` and the frontend's `CompareTo`
-(-1 / 0 / 1). .NET defaults to the current culture, so results can differ from LINQ to Objects. A query that
+culture: `"Banana" < "apple" < "äpfel"`. This holds for `Sort`, comparisons, `Min` / `Max`, F#'s `max` and `min` of two strings
+(null the least, as in F#) and the frontend's `CompareTo` (-1 / 0 / 1). F#'s `compare` of strings stays a callback: it
+gives the difference `String.CompareOrdinal` gives (-2 for "a" and "c"), not a sign. .NET defaults to the current culture, so results can differ from LINQ to Objects. A query that
 passes a comparer (`StringComparer.CurrentCulture`, for instance) runs as LINQ to Objects under the client
 evaluation policy (see Untranslated operators). Code points above U+FFFF sort after U+E000-U+FFFF here, while
 .NET's ordinal comparison orders UTF-16 code units.

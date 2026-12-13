@@ -311,6 +311,10 @@ module internal FSharpAst =
             |> Option.ofObj
             |> Option.filter (fun m -> m.ReturnType = result && [ for p in m.GetParameters() -> p.ParameterType ] = parameters))
 
+    /// F#'s `<` of strings, as a query's expression tree holds it.
+    let private stringLessThan =
+        typeof<int option>.Assembly.GetType("Microsoft.FSharp.Core.Operators").GetMethod("op_LessThan").MakeGenericMethod typeof<string>
+
     let private isInteger (t: Type) =
         match Type.GetTypeCode t with
         | TypeCode.SByte | TypeCode.Byte | TypeCode.Int16 | TypeCode.UInt16 | TypeCode.Int32 | TypeCode.UInt32 | TypeCode.Int64 | TypeCode.UInt64 -> not t.IsEnum
@@ -370,6 +374,16 @@ module internal FSharpAst =
                         if a.Type.IsValueType && not (isNull (a.Type.GetMethod("op_LessThan", [| a.Type; a.Type |]))) then
                             let less = Expression.LessThan(a, b)
                             Some(if name = "Max" then condition less b a else condition less a b)
+                        // Strings, in the order of `<` on them (ordinal), null the least: a comparison with a null is null
+                        // in the engine, so the nulls are told apart first.
+                        elif a.Type = typeof<string> then
+                            let isNull x = Expression.Equal(x, Expression.Constant(null, typeof<string>))
+                            let less = Expression.LessThan(a, b, false, stringLessThan)
+                            if name = "Max" then
+                                Some(condition (isNull a) b (condition less b a))
+                            else
+                                let anyNull = Expression.OrElse(isNull a, isNull b)
+                                Some(condition anyNull (Expression.Constant(null, typeof<string>)) (condition less a b))
                         else
                             None)
                 | "op_Exponentiation", _ -> math "Pow"
