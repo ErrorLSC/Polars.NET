@@ -40,6 +40,7 @@
     <Compile Include="DataFrameTests.fs" />
     <Compile Include="EagerEngineTests.fs" />
     <Compile Include="AsyncTests.fs" />
+    <Compile Include="SqliteReaderTests.fs" />
     <Compile Include="StreamWriteTests.fs" />
     <Compile Include="StreamWriteTests.ParquetCsv.fs" />
     <Compile Include="StreamWriteTests.JsonAvro.fs" />
@@ -84,6 +85,7 @@
   <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="6.0.0" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.8.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     <PackageReference Include="MiniExcel" Version="1.42.0" />
     <!-- Test-only: verifies Display.init registers with a real .NET Interactive formatter (late-bound in the library). -->
     <PackageReference Include="Microsoft.DotNet.Interactive.Formatting" Version="1.0.0-beta.26120.1" />

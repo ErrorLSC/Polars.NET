@@ -496,6 +496,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 * `ReadDatabase` / `ReadDb`, `ScanDatabase` / `ScanDb` and `ReadDatabaseBatchesAsync` read a `BigInteger` column (DuckDB's HUGEINT, which its `SUM` of integers returns) as a struct of BigInteger's properties (`IsZero`, `Sign`, ...): the value was silently lost. It is an `Int128` column, in lists too, and a value beyond its range fails the read with an error naming the column. So are `BigInteger` members of records (`DataFrame.From`).
 * `WriteToAdbc` of a frame with `Int128` or `UInt128` columns (nested ones too) failed (`Unsupported Internal Arrow Type _pli128`). They are written as decimal(38, 0), which appends to a HUGEINT column as well; a value of 39 digits is refused.
+* SQLite (Microsoft.Data.Sqlite): `ReadDatabase` / `ReadDb`, `ScanDatabase` / `ScanDb` and `ReadDatabaseBatchesAsync` changed values silently. SQLite types values, not columns; a column had the type of its first row, and its provider converted the others to it: below a `3`, `2.75` was read as 2 and `'abc'` as 0, and an expression whose first row is null was binary. A column's type is now the one that holds its first 10 000 rows, as with SQLite's ADBC driver (integers with reals are `f64`, numbers with text `str`, text with blobs `binary`), and a later value that does not fit it exactly fails the read, naming the column, the row and the value.
 * A read of an ADO.NET reader that fails says why; the error was only `Prefetch Pipeline Crashed`.
 
 ## Arrow interop

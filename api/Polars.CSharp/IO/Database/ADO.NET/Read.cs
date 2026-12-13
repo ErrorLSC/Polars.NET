@@ -52,10 +52,10 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// </example>
     public static DataFrame ReadDatabase(IDataReader reader, int batchSize = 50_000)
     {
-        // Get Schema 
-        var schema = reader.GetArrowSchema();
+        DatabaseRows rows = DatabaseRows.Open(reader);
+        Schema schema = rows.Schema;
 
-        var batchEnumerable = reader.ToArrowBatches(batchSize).Prefetch();
+        var batchEnumerable = rows.Batches(batchSize).Prefetch();
 
         var handle = ArrowStreamInterop.ImportEager(batchEnumerable, schema);
 

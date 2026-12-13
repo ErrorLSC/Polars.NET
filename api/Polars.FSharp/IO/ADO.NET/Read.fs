@@ -88,10 +88,11 @@ module DataReaderRead =
             if buffered then
                 // Read now into a temporary Arrow IPC file the engine owns (removed with the last frame).
                 use reader = readerFactory()
-                let schema = reader.GetArrowSchema()
+                let rows = DatabaseRows.Open reader
+                let schema = rows.Schema
                 let factory = Func<IEnumerable<RecordBatch>>(fun () ->
                     seq {
-                        for batch in reader.ToArrowBatches(size).Prefetch() do
+                        for batch in rows.Batches(size).Prefetch() do
                             yield batch
                             batch.Dispose()
                     })
@@ -104,13 +105,13 @@ module DataReaderRead =
                 // Probe Schema
                 let schema = 
                     use reader = readerFactory()
-                    ArrowTypeResolver.GetSchemaFromDataReader reader
+                    (DatabaseRows.Open reader).Schema
 
                 // Stream Factory
                 let factory = Func<IEnumerable<RecordBatch>>(fun () ->
                     seq {
                         use reader = readerFactory()
-                        let batches = DbToArrowStream.ToArrowBatches(reader, size).Prefetch()
+                        let batches = DatabaseRows.Open(reader, schema).Batches(size).Prefetch()
                         
                         for batch in batches do
                             yield batch
@@ -126,9 +127,9 @@ module DataReaderRead =
         /// </summary>
         static member ScanDb(reader: IDataReader, ?batchSize: int) : LazyFrame =
             let size = defaultArg batchSize 50_000
-            let schema = reader.GetArrowSchema()
-            let factory = Func<IEnumerable<RecordBatch>>(fun () -> reader.ToArrowBatches(size).Prefetch())
-            new LazyFrame(ArrowStreamInterop.ScanStreamOnce(factory, schema))
+            let rows = DatabaseRows.Open reader
+            let factory = Func<IEnumerable<RecordBatch>>(fun () -> rows.Batches(size).Prefetch())
+            new LazyFrame(ArrowStreamInterop.ScanStreamOnce(factory, rows.Schema))
     type DataFrame with
         /// <summary>
         /// [Eager] Create a DataFrame from an IDataReader (e.g. SqlDataReader).
@@ -139,11 +140,12 @@ module DataReaderRead =
         /// <param name="reader">The open IDataReader instance.</param>
         /// <param name="batchSize">Number of rows per Arrow batch (default 50,000).</param>
         static member ReadDb(reader: IDataReader, ?batchSize: int) : DataFrame =
-            let schema = reader.GetArrowSchema()
+            let rows = DatabaseRows.Open reader
+            let schema = rows.Schema
 
             let size = defaultArg batchSize 50_000
             
-            let batchStream = reader.ToArrowBatches(size).Prefetch()
+            let batchStream = rows.Batches(size).Prefetch()
             
             let handle = ArrowStreamInterop.ImportEager(batchStream,schema)
             

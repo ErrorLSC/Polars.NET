@@ -209,6 +209,7 @@ use df = DataFrame.ReadDb(reader, batchSize = 50_000)
 > * `decimal` -> Polars `Decimal` of the precision and scale the provider declares, or `decimal(38, 18)` without one; a value that does not fit is an error, never rounded. A .NET `decimal` holds 28 digits: read wider ones through ADBC
 > * `BigInteger` (DuckDB's HUGEINT, the type of its integer sums) and `Int128` -> Polars `Int128`, `UInt128` -> `UInt128`; a `BigInteger` out of range is an error. To write them back as `BigInteger`: `df.AsDataReader(typeOverrides: new() { ["total"] = typeof(BigInteger) })`
 > * `DateTime` / `DateOnly` / `TimeOnly` -> Polars `Datetime` / `Date` / `Time`
+> * SQLite types values, not columns: a column gets the type that holds its first 10 000 rows (integers with reals: `Float64`; numbers with text: `String`; text with blobs: `Binary`), and a later value that does not fit it exactly is an error. `CAST` the column in the query to choose its type yourself
 > * `Guid` / `string` -> Polars `String`
 > * `DBNull.Value` -> Polars nulls
 

@@ -24,8 +24,8 @@ public partial class LazyFrame : IDisposable
     /// <param name="batchSize">Rows per Arrow batch.</param>
     public static LazyFrame ScanDatabase(IDataReader reader, int batchSize = 50_000)
     {
-        var schema = reader.GetArrowSchema();
-        return new LazyFrame(ArrowStreamInterop.ScanStreamOnce(() => reader.ToArrowBatches(batchSize).Prefetch(), schema));
+        DatabaseRows rows = DatabaseRows.Open(reader);
+        return new LazyFrame(ArrowStreamInterop.ScanStreamOnce(() => rows.Batches(batchSize).Prefetch(), rows.Schema));
     }
     /// <summary>
     /// Create a LazyFrame from a database query using a reader factory.
@@ -90,7 +90,7 @@ public partial class LazyFrame : IDisposable
         // Probe schema
         using (var probe = readerFactory())
         {
-            schema = probe.GetArrowSchema();
+            schema = DatabaseRows.Open(probe).Schema;
         }
 
         // Replayable stream
@@ -98,7 +98,7 @@ public partial class LazyFrame : IDisposable
         {
             using var reader = readerFactory();
             // Get stream
-            var stream = reader.ToArrowBatches(batchSize);
+            var stream = DatabaseRows.Open(reader, schema).Batches(batchSize);
 
             stream = stream.Prefetch();
 
@@ -121,9 +121,9 @@ public partial class LazyFrame : IDisposable
     public static LazyFrame ScanDatabaseBuffered(IDataReader reader, int batchSize = 50_000)
     {
         // A DataReader cannot be reset, so it is read now.
-        var schema = reader.GetArrowSchema();
+        DatabaseRows rows = DatabaseRows.Open(reader);
         var handle = ArrowStreamInterop.ScanStreamBuffered(
-            () => EnsureStreamSafety(reader.ToArrowBatches(batchSize).Prefetch()), schema);
+            () => EnsureStreamSafety(rows.Batches(batchSize).Prefetch()), rows.Schema);
         return new LazyFrame(handle);
     }
 

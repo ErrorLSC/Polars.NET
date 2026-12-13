@@ -19,6 +19,10 @@ a `DbDataReader` over Arrow of your own.
 * **Schema**: one nullable field per column, its name from `GetName` and its Arrow type from the column's .NET type
   (`GetFieldType`, through `ArrowTypeResolver`). A decimal column has the precision and scale the reader declares
   (`DeclaredDecimals`: in the type name or the schema table), decimal(38, 18) without one.
+* **SQLite** (Microsoft.Data.Sqlite) types values, not columns, and its typed getters convert without an error: the
+  column types come from the first 10 000 rows together (`SqliteValues`), and a later value is taken only when the
+  column's type holds it exactly. `GetArrowSchema` reads no row, so it gives SQLite's columns the type of their first
+  row: where the schema is needed before the batches, use `DatabaseRows` (internal), which has both.
 * Each column gets a builder of its Arrow type that reads the reader's typed getters (`GetInt32`, `GetString`, ...)
   without boxing where the type allows; a column of nested or other object values goes through `ArrowColumnBuilder<T>`
   of the values' runtime type, and a type without a builder is written as text (`ToString()`).
