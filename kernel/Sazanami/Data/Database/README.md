@@ -23,6 +23,8 @@ a `DbDataReader` over Arrow of your own.
   column types come from the first 10 000 rows together (`SqliteValues`), and a later value is taken only when the
   column's type holds it exactly. `GetArrowSchema` reads no row, so it gives SQLite's columns the type of their first
   row: where the schema is needed before the batches, use `DatabaseRows` (internal), which has both.
+* **System.Data.SQLite** goes by the declared type and refuses most other values; `SystemDataSqlite` reads its
+  integers as 64 bits, since it wraps an `INT` beyond 32. A blob in a text column comes decoded, which cannot be told.
 * Each column gets a builder of its Arrow type that reads the reader's typed getters (`GetInt32`, `GetString`, ...)
   without boxing where the type allows; a column of nested or other object values goes through `ArrowColumnBuilder<T>`
   of the values' runtime type, and a type without a builder is written as text (`ToString()`).

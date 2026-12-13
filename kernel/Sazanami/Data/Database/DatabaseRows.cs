@@ -89,7 +89,7 @@ internal sealed class DatabaseRows
 
         while (_reader.Read())
         {
-            for (int i = 0; i < builders.Length; i++) builders[i].Add(_reader, i);
+            AddRow(builders, _reader);
             if (++rows < batchSize) continue;
             yield return Batch(builders, rows);
             rows = 0;
@@ -115,7 +115,7 @@ internal sealed class DatabaseRows
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            for (int i = 0; i < builders.Length; i++) builders[i].Add(reader, i);
+            AddRow(builders, reader);
             if (++rows < batchSize) continue;
             yield return Batch(builders, rows);
             rows = 0;
@@ -142,6 +142,20 @@ internal sealed class DatabaseRows
             builders[i] = new SqliteColumnBuilder(ColumnBuilderFactory.Create(field, type, isDbReader, batchSize), field.Name, field.DataType, _settled[i]);
         }
         return builders;
+    }
+
+    /// <summary>The reader's row; a value the provider cannot give as its column's type fails with the column's name, which it leaves out.</summary>
+    private void AddRow(ColumnBuilder[] builders, IDataReader reader)
+    {
+        int i = 0;
+        try
+        {
+            for (; i < builders.Length; i++) builders[i].Add(reader, i);
+        }
+        catch (InvalidCastException e) { throw new InvalidCastException(Named(e), e); }
+        catch (FormatException e) { throw new FormatException(Named(e), e); }
+
+        string Named(Exception e) => $"Column '{Schema.FieldsList[i].Name}', read as {Schema.FieldsList[i].DataType.Name}: {e.Message}";
     }
 
     private RecordBatch Batch(ColumnBuilder[] builders, int length)

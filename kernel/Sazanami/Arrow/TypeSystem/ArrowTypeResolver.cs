@@ -19,11 +19,13 @@ public static class ArrowTypeResolver
     {
         var fields = new List<Field>();
         Decimal128Type?[]? declared = null;
+        bool widened = SystemDataSqlite.Gives(reader);
 
         for (int i = 0; i < reader.FieldCount; i++)
         {
             var name = reader.GetName(i);
             var netType = reader.GetFieldType(i);
+            if (widened) netType = SystemDataSqlite.Stored(netType);
 
             // 1. Resolve Arrow Type
             var arrowType = GetArrowTypeFromNetType(netType);
