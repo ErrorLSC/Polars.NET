@@ -7,7 +7,8 @@ open Kaminari.Sazanami.Marshalling
 /// the mean of decimals (a decimal Sum / Count, as .NET's Average of decimals), the checked sums of integers
 /// (OverflowException, as .NET's Sum of int / long and Average of long), and the conversions between decimals and
 /// floating values (DecimalToFloating, FloatingToDecimal: .NET 11's, on every runtime), and the non-strict casts of
-/// text to a temporal type (read by the ISO 8601 forms, ScalarExprOps.isoTextAs).
+/// text to a temporal type (read by the ISO 8601 forms, ScalarExprOps.isoTextAs), and the instants (DateTimeOffset
+/// constants) beside a column without a time zone, or of another than UTC.
 ///
 /// A .NET enum is stored as an engine Enum column (categories in underlying-value order), as a column of its member
 /// names (strings or a dictionary of strings: files, JSON, partition values, categoricals) or as an integer column of
@@ -264,6 +265,19 @@ module internal EnumResolution =
 
     let private overflow = { Kind = QueryErrorKind.Overflow; Message = "" }
 
+    /// An instant beside an expression of type `t`, as a value of that type: engines compare no date-time with a time
+    /// zone to one without, nor to one of another zone. A date-time without one is in UTC, as DateTimeOffset values read it.
+    let private instantBeside (t: LogicalType) (literal: ScalarExpr) : ScalarExpr =
+        match literal, t with
+        | ScalarExpr.Literal(LiteralValue.DateTimeOffset instant), LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as timestamp) ->
+            if String.IsNullOrEmpty timestamp.Timezone then
+                ScalarExpr.Literal(LiteralValue.DateTime(DateTime.SpecifyKind(instant.UtcDateTime, DateTimeKind.Unspecified)))
+            elif timestamp.Timezone = "UTC" then
+                literal
+            else
+                ScalarExpr.Cast(literal, LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, timestamp.Timezone)), true)
+        | _ -> literal
+
     /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`. With `grouped`, the expression's
     /// aggregations are computed per group (a GroupBy's aggregations, a window), otherwise over all the rows.
     let rec resolveScalarIn (grouped: bool) (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =
@@ -287,7 +301,9 @@ module internal EnumResolution =
             | other, EnumLiteral(literal, mapping) ->
                 let other' = resolve other
                 other', besides other' literal mapping
-            | _ -> resolve a, resolve b
+            | _ ->
+                let a', b' = resolve a, resolve b
+                instantBeside (typeOf b') a', instantBeside (typeOf a') b'
 
         match expr with
         | ScalarExpr.EnumConvert(EnumConversion.ToValue, ScalarExpr.EnumConvert(EnumConversion.FromValue, value, _), _) ->
@@ -399,13 +415,18 @@ module internal EnumResolution =
                     | EnumLiteral _ -> None
                     | other -> Some(resolve other))
             let layouts = resolvedOthers |> List.map (typeOf >> layoutOf)
+            let instants =
+                resolvedOthers
+                |> List.tryFind (function ScalarExpr.Literal _ -> false | _ -> true)
+                |> Option.map typeOf
+                |> Option.defaultValue LogicalType.Unknown
             exprs
             |> List.map (function
                 | EnumLiteral(literal, mapping) ->
                     if List.contains Layout.Categories layouts || resolvedOthers.IsEmpty then enumOfValue mapping literal
                     elif List.contains Layout.Names layouts then nameOfValue mapping literal
                     else literal
-                | other -> resolve other)
+                | other -> instantBeside instants (resolve other))
             |> ScalarExpr.Coalesce
 
         | ScalarExpr.InList(inner, source, negated, nullsEqual) ->

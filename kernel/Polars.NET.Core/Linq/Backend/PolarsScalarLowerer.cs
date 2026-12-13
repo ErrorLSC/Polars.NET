@@ -105,7 +105,7 @@ internal static class PolarsScalarLowerer
             case LiteralValue.String v: return PolarsWrapper.Lit(v.Item);
             case LiteralValue.Date v: return PolarsWrapper.Lit(v.Item);
             case LiteralValue.DateTime v: return PolarsWrapper.Lit(v.Item);
-            case LiteralValue.DateTimeOffset v: return PolarsWrapper.Lit(v.Item);
+            case LiteralValue.DateTimeOffset v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.DatetimeUtc);
             case LiteralValue.TimeSpan v: return PolarsWrapper.Lit(v.Item);
             case LiteralValue.TimeOnly v: return PolarsWrapper.Lit(v.Item);
             // A typed null filtered to no rows and imploded: one empty list, a scalar that broadcasts.

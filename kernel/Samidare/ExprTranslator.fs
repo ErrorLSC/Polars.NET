@@ -80,6 +80,8 @@ module internal ExprTranslator =
             // 5a. A date from its parts
             | :? NewExpression as construction when StringTemporalTranslator.isDateFromParts construction ->
                 StringTemporalTranslator.translateDateFromParts eval ctx construction
+            | :? NewExpression as construction when construction.Type = typeof<DateTimeOffset> ->
+                StringTemporalTranslator.translateInstant eval ctx construction
 
             // 5b. Delegate Invocations (e.g. myFunc(x.A, x.B))
             | :? InvocationExpression -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr

@@ -1064,7 +1064,7 @@ module internal GroupByPlanning =
                     |> Seq.toList
                 if b.Length = mie.Bindings.Count then Some b else None
 
-            | :? NewExpression as ne ->
+            | :? NewExpression as ne when not (isValueConstruction ne) ->
                 let names =
                     if not (isNull ne.Members) && ne.Members.Count = ne.Arguments.Count then
                         ne.Members |> Seq.map (fun m -> m.Name) |> Seq.toList

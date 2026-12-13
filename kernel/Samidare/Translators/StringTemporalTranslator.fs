@@ -534,6 +534,20 @@ module internal StringTemporalTranslator =
         else
             None
 
+    /// `new DateTimeOffset(dateTime)`, the date-time taken as UTC as by a cast to DateTimeOffset, and
+    /// `new DateTimeOffset(dateTime, offset)` with a constant offset that .NET accepts: the instant.
+    let internal translateInstant (eval: ScalarExprEvaluator) (ctx: TranslationContext) (construction: NewExpression) : ScalarExpr option =
+        let utc (wallClock: Expression) =
+            eval ctx wallClock |> Option.map (fun t -> ScalarExpr.Cast(t, LogicalTypes.DatetimeUtc, true))
+        match Seq.toList construction.Arguments with
+        | [ dateTime ] when dateTime.Type = typeof<DateTime> -> utc dateTime
+        | [ dateTime; offset ] when dateTime.Type = typeof<DateTime> ->
+            match PartialEvaluator.tryEvaluate offset with
+            | Some(:? TimeSpan as o) when o.Ticks % TimeSpan.TicksPerMinute = 0L && o.Duration() <= TimeSpan.FromHours 14.0 ->
+                utc (Expression.Subtract(dateTime, Expression.Constant o))
+            | _ -> None
+        | _ -> None
+
     let internal translateTemporalMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)

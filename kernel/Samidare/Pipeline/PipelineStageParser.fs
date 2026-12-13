@@ -347,7 +347,7 @@ module internal PipelineStageParser =
 
         match keyLambda.Body with
         | ExtractColumnName _ as column -> columnsOf [ column ]
-        | :? NewExpression as newExpr when not (StringTemporalTranslator.isDateFromParts newExpr) -> columnsOf newExpr.Arguments
+        | :? NewExpression as newExpr when not (isValueConstruction newExpr) -> columnsOf newExpr.Arguments
         | :? MemberInitExpression as initExpr when initExpr.NewExpression.Arguments.Count = 0 ->
             if initExpr.Bindings |> Seq.forall (fun b -> b :? MemberAssignment) then
                 initExpr.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> columnsOf
@@ -364,7 +364,7 @@ module internal PipelineStageParser =
     /// Uniformly extracts member name and expression pairs from NewExpression or MemberInitExpression
     let tryExtractMemberBindings (expr: Expression) : (string * Expression) list option =
         match expr with
-        | :? NewExpression as newExpr when StringTemporalTranslator.isDateFromParts newExpr -> None
+        | :? NewExpression as newExpr when isValueConstruction newExpr -> None
         | :? NewExpression as newExpr ->
             let names = extractPascalCaseMemberNames newExpr
             Some(List.zip names (newExpr.Arguments |> Seq.toList))
@@ -608,7 +608,7 @@ module internal PipelineStageParser =
         (explodedInfoOpt: (string * string) option)
         : (string * string) list =
         match resLambda.Body with
-        | :? NewExpression as newExpr ->
+        | :? NewExpression as newExpr when not (isValueConstruction newExpr) ->
             let args = newExpr.Arguments |> Seq.toList
             let memberNames = extractPascalCaseMemberNames newExpr
 
