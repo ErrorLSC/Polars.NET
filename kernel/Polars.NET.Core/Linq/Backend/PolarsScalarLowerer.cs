@@ -254,6 +254,11 @@ internal static class PolarsScalarLowerer
             case ScalarExpr.Binary { op.IsStringConcat: true } b:
                 return PolarsWrapper.ConcatString([LowerConcatItem(b.left), LowerConcatItem(b.right)], "", ignoreNulls: false);
 
+            // The engine divides by a constant as a product with its reciprocal, which rounds twice (49.0 / 49.0 is then
+            // below 1, its floor 0): the quotient itself, unless the reciprocal is exact.
+            case ScalarExpr.Binary { op.IsDivide: true, right: ScalarExpr.Literal { value: var divisor } } b when HasInexactReciprocal(divisor):
+                return PolarsWrapper.DotNetDiv(Lower(b.left), LowerLiteral(divisor));
+
             case ScalarExpr.Literal lit:
                 return LowerLiteral(lit.value);
 
@@ -440,6 +445,23 @@ internal static class PolarsScalarLowerer
             default:
                 throw new ArgumentOutOfRangeException(nameof(expr), $"Unsupported expression {expr}");
         }
+    }
+
+    /// <summary>
+    /// Whether a floating divisor's reciprocal is rounded: that of a power of two is not, as long as it stays a normal
+    /// number; a zero's, an infinity's and a NaN's products are the quotients.
+    /// </summary>
+    private static bool HasInexactReciprocal(LiteralValue divisor)
+    {
+        return divisor switch
+        {
+            LiteralValue.Float64 v => Inexact(v.Item, 1000),
+            LiteralValue.Float32 v => Inexact(v.Item, 100),
+            _ => false,
+        };
+
+        static bool Inexact(double value, int exponents) =>
+            value != 0 && double.IsFinite(value) && !(double.IsPow2(Math.Abs(value)) && Math.Abs(Math.ILogB(value)) < exponents);
     }
 
     private static ExprHandle LowerBinary(BinaryOp op, ExprHandle left, ExprHandle right) => op.Tag switch

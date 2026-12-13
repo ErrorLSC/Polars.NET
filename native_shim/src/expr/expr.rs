@@ -2623,8 +2623,27 @@ macro_rules! dotnet_int_div_rem {
     }};
 }
 
-/// .NET integer division / remainder over a dividend and a divisor column of one numeric family. Floats only
-/// support the remainder (C# fmod: the dividend's sign); decimals compute it on their scaled values.
+/// The IEEE quotient of floats of one width, as .NET's `/`. The engine multiplies by the reciprocal of a constant
+/// divisor, which rounds twice: 49.0 / 49.0 is then below 1.
+macro_rules! dotnet_float_div {
+    ($xs:expr, $divisor:expr, $ys:expr, $getter:ident, $native:ty, $pl:ty) => {{
+        let x = $xs.$getter()?;
+        match ($divisor, $ys) {
+            (Some(scalar), _) => match scalar.extract::<$native>() {
+                Some(r) => x.apply_values(|l| l / r).into_series(),
+                None => Series::full_null(x.name().clone(), x.len(), x.dtype()),
+            },
+            (None, Some(ys)) => {
+                let out: ChunkedArray<$pl> = polars_core::prelude::arity::binary_elementwise_values(x, ys.$getter()?, |l: $native, r: $native| l / r);
+                out.with_name(x.name().clone()).into_series()
+            }
+            (None, None) => unreachable!(),
+        }
+    }};
+}
+
+/// .NET division / remainder over a dividend and a divisor column of one numeric family: integers truncate, floats
+/// give the IEEE quotient and C#'s fmod (the dividend's sign), decimals only the remainder, on their scaled values.
 fn dotnet_div_rem(a: &Column, b: &Column, remainder: bool) -> PolarsResult<Column> {
     let dtype = polars_core::utils::try_get_supertype(a.dtype(), b.dtype())?;
     let len = a.len().max(b.len());
@@ -2655,8 +2674,9 @@ fn dotnet_div_rem(a: &Column, b: &Column, remainder: bool) -> PolarsResult<Colum
         DataType::UInt16 => dotnet_int_div_rem!(xs, divisor, ys, remainder, u16, u16, UInt16Type),
         DataType::UInt32 => dotnet_int_div_rem!(xs, divisor, ys, remainder, u32, u32, UInt32Type),
         DataType::UInt64 => dotnet_int_div_rem!(xs, divisor, ys, remainder, u64, u64, UInt64Type),
+        DataType::Float32 if !remainder => dotnet_float_div!(xs, divisor, ys, f32, f32, Float32Type),
+        DataType::Float64 if !remainder => dotnet_float_div!(xs, divisor, ys, f64, f64, Float64Type),
         DataType::Float32 | DataType::Float64 => {
-            polars_ensure!(remainder, ComputeError: "truncated division is defined for integers");
             let x = xs.cast(&DataType::Float64)?;
             let x = x.f64()?;
             let out: Float64Chunked = match (divisor, ys) {
@@ -2707,7 +2727,8 @@ fn dotnet_div_rem_expr(left_ptr: *mut ExprContext, right_ptr: *mut ExprContext, 
     })
 }
 
-/// .NET integer division (`/`): truncates toward zero; a zero divisor gives null.
+/// .NET division (`/`): truncates toward zero over integers, where a zero divisor gives null; the IEEE quotient over
+/// floats.
 #[unsafe(no_mangle)]
 pub extern "C" fn pl_expr_dotnet_div(left_ptr: *mut ExprContext, right_ptr: *mut ExprContext) -> *mut ExprContext {
     dotnet_div_rem_expr(left_ptr, right_ptr, false)
@@ -3203,6 +3224,28 @@ mod tests {
         // Beyond the target's range: the same failure.
         let wide = Series::new("a".into(), &[1i64, 300]);
         assert!(checked_cast(wide.into_column(), &DataType::Int8).unwrap_err().to_string().contains("300"));
+    }
+
+    #[test]
+    fn float_division_is_the_quotient_itself() {
+        let x: Vec<Option<f64>> = (0..2000).map(|i| if i % 7 == 3 { None } else { Some(i as f64) }).collect();
+        let values = Series::new("a".into(), &x);
+        for c in [49.0f64, 10.0, 0.1, -7.3, 0.0, f64::INFINITY] {
+            let constant = Column::new_scalar("c".into(), Scalar::from(c), x.len());
+            let column = Series::new("c".into(), vec![c; x.len()]).into_column();
+            for divisor in [constant, Series::new("c".into(), &[c]).into_column(), column] {
+                let out = dotnet_div_rem(&values.clone().into_column(), &divisor, false).unwrap();
+                assert_eq!(out.name().as_str(), "a");
+                let out = out.f64().unwrap();
+                for (i, v) in x.iter().enumerate() {
+                    assert_eq!(out.get(i).map(f64::to_bits), v.map(|v| (v / c).to_bits()), "{v:?} / {c}");
+                }
+            }
+        }
+        let single = Series::new("a".into(), &[41.0f32, 7.0]);
+        let out = dotnet_div_rem(&single.into_column(), &Series::new("c".into(), &[41.0f32]).into_column(), false).unwrap();
+        assert_eq!(out.dtype(), &DataType::Float32);
+        assert_eq!(out.f32().unwrap().get(1), Some(7.0f32 / 41.0));
     }
 
     fn narrow(values: Series, target: DataType) -> PolarsResult<Series> {

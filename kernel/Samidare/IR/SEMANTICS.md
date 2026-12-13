@@ -82,7 +82,8 @@ the engine's total order, NaN above every number: `MinNanLargest` skips NaN unle
 **Truncating division and remainder.** `Modulo` is the .NET remainder for every numeric type: it truncates, so
 the result carries the dividend's sign (-7 % 2 = -1, -7.5 % 2 = -1.5). `TruncatedDivide` is .NET integer
 division, which truncates toward zero (-7 / 2 = -3). `Divide` over integers is the engine's own division, so the
-frontend emits `TruncatedDivide` for integer `/`.
+frontend emits `TruncatedDivide` for integer `/`. Over floating values it is the IEEE quotient, rounded once, also by
+a constant: a product with the constant's reciprocal is not (49.0 * (1 / 49.0) < 1).
 
 A backend may compute both in one pass.
 

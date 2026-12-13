@@ -449,7 +449,7 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle Rem(ExprHandle l, ExprHandle r) => BinaryOp(NativeBindings.pl_expr_rem, l, r);
     public static ExprHandle Mul(ExprHandle l, ExprHandle r) => BinaryOp(NativeBindings.pl_expr_mul, l, r);
     public static ExprHandle Neg(ExprHandle e) => UnaryOp(NativeBindings.pl_expr_neg, e);
-    /// <summary>.NET integer division: truncates toward zero; a zero divisor gives null.</summary>
+    /// <summary>.NET division: over integers it truncates toward zero and a zero divisor gives null; over floats the IEEE quotient.</summary>
     public static ExprHandle DotNetDiv(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_div, left, right);
 
     /// <summary>.NET remainder (<c>%</c>): carries the dividend's sign, for integers, floats and decimals.</summary>

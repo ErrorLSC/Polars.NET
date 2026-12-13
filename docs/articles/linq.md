@@ -672,6 +672,8 @@ For `double`, `float` and `Half`:
 
 * Integer `/` and `%` truncate toward zero, as in C#: `-7 / 2 == -3` and `-7 % 2 == -1`. `%` keeps the dividend's
   sign for floating-point values too (`-7.5 % 2 == -1.5`).
+* A floating value divided by a constant is the quotient .NET gives. Polars itself multiplies by the reciprocal, which
+  differs in the last digit for many values (`49.0 / 49.0` is below 1): `Expr` and `LazyFrame` keep its result.
 * `Sum` over `int` / `long` and `Average` over `long` are checked, as in .NET: a total outside the type's range
   throws `OverflowException`. The check is on the total, so a sum whose partial sums overflow but whose total
   fits (`[int.MaxValue, 1, -1]`) returns the total. `decimal` sums are not checked.
