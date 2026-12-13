@@ -7,7 +7,7 @@ type RowScope =
     /// or the member a transparent selector or `let` binds it to.
     | Named of name: string
     /// The entity at a member path of a transparent row: ["t"; "x"] for row.t.x, ["Item1"] for row.Item1, [] for
-    /// the row itself. Paths identify an entity exactly where member names repeat (F# rows are Item1..ItemN at
+    /// the row itself, whose own members are values (`twice` of `new { x, twice }`). Paths identify an entity exactly where member names repeat (F# rows are Item1..ItemN at
     /// every nesting level).
     | Path of path: string list
     /// The row's element itself, for a member no scope qualifies (a grouping element's own members).
@@ -89,6 +89,9 @@ type RowShape =
 
     member this.Add(scope: RowScope, memberName: string, column: string) : RowShape =
         { this with Columns = this.Columns.Add(RowShapeKey(scope, memberName), column) }
+
+    /// The shape over the same rows with their columns renamed.
+    member this.MapColumns(rename: string -> string) : RowShape = { this with Columns = this.Columns |> Map.map (fun _ column -> rename column) }
 
     /// Adds the entity built at `path` of (member, column) pairs, which its member's name designates as well: a lookup that
     /// goes by the name must not end at a column that happens to be named as one of its members.

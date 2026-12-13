@@ -326,9 +326,13 @@ which it is true, before anything above the GroupBy runs.
   - Operators that look columns up by name (`DistinctBy` and the other `By` forms, `Zip`, rollups and grouping sets, as-of
     joins) do not read such a row, and neither is an object nested in another translated: the query
     is refused there, or runs in memory where the client evaluation policy allows it.
+- Names carry no meaning of their own. Two lambda parameters may share one (`g => g.Sum(g => g.Price)`, key and result
+  selectors of a join), and so may a parameter, a member and a column: renaming any of them, where the language allows
+  it, leaves the result as it is.
 - A row may hold whole entities beside values (`new { o, Week = 9 }`, a join's `new { a, b }`). A member is always that of
   its path: `x.o.Week` is the entity's, whatever else in the row has the name, also where the rows are a join's other
-  side, the second operand of a set operation or a subquery's source.
+  side, the second operand of a set operation or a subquery's source. A member whose place in the row is not known is not
+  translated; it is never taken for the column that has its name.
 
 ## Grouping keys
 

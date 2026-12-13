@@ -204,11 +204,12 @@ module internal EntityPacking =
         else
             match ctx, e with
             | TranslationContext.ScopedEntity(rowParam :: _, rowShape, _), _ when isRootedInScope ctx e ->
-                // The entity's path in the row identifies it exactly; its name only when names are unique.
+                // The entity's path in the row identifies it exactly; its name does where the row has no paths.
                 tryMemberPath rowParam e
                 |> Option.filter (fun path -> not path.IsEmpty)
                 |> Option.bind (fun path -> scopeFields rowShape (RowScope.Path path) e.Type)
                 |> Option.orElseWith (fun () ->
+                    if rowShape.HasPathScopes then None else
                     ColumnResolver.tryExtractScopeName e
                     |> Option.bind (fun scope -> scopeFields rowShape (RowScope.Named scope) e.Type))
                 |> Option.filter isWhole
@@ -222,6 +223,17 @@ module internal EntityPacking =
                 else
                     None
             | _ -> None
+
+    /// Whether a member value is an object of plain values built in place (`new { x.A, B = x.B + 1 }`).
+    let isCompositeValue (expr: Expression) =
+        match ExpressionPatterns.unwrap expr with
+        | :? NewExpression as ne when isAnonymousType ne.Type ->
+            ne.Arguments.Count > 0 && ne.Arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type)
+        // Of captured values and constants only: evaluated before the translation.
+        | :? ConstantExpression as c when not (isNull c.Value) && isAnonymousType c.Type ->
+            let members = ClrTypeHelper.GetModelProperties c.Type
+            members.Length > 0 && members |> Array.forall (fun p -> ClrTypeHelper.IsScalarType p.PropertyType)
+        | _ -> false
 
     /// Packs an entity built in place by a `let`: never null, even where all its members are.
     let private tryPackBuilt (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
@@ -249,15 +261,25 @@ module internal EntityPacking =
         // Unwrapped only to recognize an entity; an ordinary value keeps its conversions.
         let e = ExpressionPatterns.unwrap expr
 
-        match tryPackBuilt ctx e |> Option.orElseWith (fun () -> tryPackEntity ctx cols nullExtended e) with
+        // One held in a struct column first: an entity in flat columns is also found by its name alone.
+        match tryHeldEntity ctx e |> Option.orElseWith (fun () -> tryPackBuilt ctx e) |> Option.orElseWith (fun () -> tryPackEntity ctx cols nullExtended e) with
         | Some packed -> Some(packed, true)
         | None ->
             match tryPackComposite ctx cols nullExtended e with
             | Some composite -> composite
             | None ->
-                match tryHeldEntity ctx e with
-                | Some held -> Some(held, true)
-                | None -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
+                match e with
+                // An object built in the projection itself (`new { x.A, Key = new { x.B, x.C } }`).
+                | :? NewExpression as ne when isCompositeValue ne && not (isNull ne.Members) ->
+                    let fields =
+                        Seq.zip ne.Members ne.Arguments
+                        |> Seq.map (fun (m, value) -> ExprTranslator.tryTranslateToScalar ctx value |> Option.map (fun s -> ScalarExpr.Alias(s, m.Name)))
+                        |> Seq.toList
+                    if fields |> List.forall Option.isSome then
+                        Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true)
+                    else
+                        None
+                | _ -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
 
     /// A transparent identifier nested in the row (`t` in `new { t, z }` after `new { x, y }`): a struct of its
     /// members when at least one of them is a scope entity. Some None when such a member cannot be translated;
@@ -292,17 +314,6 @@ module internal EntityPacking =
     let holdsEntities (expr: Expression) =
         let t = (ExpressionPatterns.unwrap expr).Type
         isEntityType t || isTransparentRowType t
-
-    /// Whether a member value is an object of plain values built in place (`new { x.A, B = x.B + 1 }`).
-    let isCompositeValue (expr: Expression) =
-        match ExpressionPatterns.unwrap expr with
-        | :? NewExpression as ne when isAnonymousType ne.Type ->
-            ne.Arguments.Count > 0 && ne.Arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type)
-        // Of captured values and constants only: evaluated before the translation.
-        | :? ConstantExpression as c when not (isNull c.Value) && isAnonymousType c.Type ->
-            let members = ClrTypeHelper.GetModelProperties c.Type
-            members.Length > 0 && members |> Array.forall (fun p -> ClrTypeHelper.IsScalarType p.PropertyType)
-        | _ -> false
 
     let hasRowPathScopes (rowShape: RowShape) = rowShape.HasPathScopes
 
@@ -351,6 +362,27 @@ module internal EntityPacking =
                                 memberName :: List.skip path.Length p
                     | _ -> () ]
 
+        // A value of the previous row passed on is where it was (`new { t.x, t.twice }`).
+        let valueOf (expr: Expression) =
+            match ExpressionPatterns.unwrap expr with
+            // A converted one is another value.
+            | MemberAccess(target, m) as value when not (isNull target) && value.Type = expr.Type ->
+                sides
+                |> List.tryPick (fun (param, side) -> tryMemberPath param target |> Option.map (fun path -> side, path))
+                |> Option.bind (fun (side, path) ->
+                    match side with
+                    | RowSide.Entity cols when path.IsEmpty -> cols |> List.tryPick (fun (member', phys) -> if member' = m.Name then Some phys else None)
+                    | RowSide.Row -> rowShape.TryResolve(RowScope.Path path, m.Name)
+                    | _ -> None)
+            // The element of a sequence of single values, its side's one column (`new { t, count }`).
+            | :? ParameterExpression as p when p.Type = expr.Type ->
+                sides
+                |> List.tryPick (fun (param, side) ->
+                    match side with
+                    | RowSide.Entity [ (_, phys) ] when param = p.Name -> Some phys
+                    | _ -> None)
+            | _ -> None
+
         let rec collect acc remaining =
             match remaining with
             | [] -> Some acc
@@ -358,11 +390,41 @@ module internal EntityPacking =
                 match entriesFor memberName expr with
                 | Some entries -> collect (entries @ acc) rest
                 | None -> None
-            | _ :: rest -> collect acc rest
+            | (memberName, expr) :: rest ->
+                match valueOf expr with
+                | Some phys -> collect (((RowScope.Path [], memberName), phys) :: acc) rest
+                | None -> collect acc rest
 
         collect [] bindings
         |> Option.map (List.fold (fun (m: RowShape) ((scope, memberName), column) -> m.Add(scope, memberName, column)) named)
         |> Option.map (fun shape -> composites |> List.fold (fun (m: RowShape) path -> m.AddComposite(path, m.Members(RowScope.Path path))) shape)
+
+    /// The shape of the rows a group's element selector gives (`group new { x.a, x.b } by ..`, `group x.a by ..`), over the
+    /// columns of the rows it reads. `computed` are the members computed into columns of their own.
+    let elementShape (rowShape: RowShape) (rowCols: string list) (computed: (string * string) list) (selector: LambdaExpression) : RowShape option =
+        let sides = [ selector.Parameters.[0].Name, rowSideOf rowShape rowCols ]
+        let withComputed (shape: RowShape) =
+            computed |> List.fold (fun (acc: RowShape) (name, column) -> acc.Add(RowScope.Path [], name, column)) shape
+        match tryExtractMemberBindings selector.Body with
+        | Some bindings ->
+            bindings
+            |> List.filter (fun (name, _) -> not (computed |> List.exists (fun (c, _) -> c = name)))
+            |> tryReshapeRow rowShape sides
+            |> Option.map withComputed
+        | None when not computed.IsEmpty -> Some(withComputed rowShape.WithoutPathScopes)
+        | None when holdsEntities selector.Body ->
+            // The element is an entity of the row: what is under its path, from there.
+            let element = "<>element"
+            tryReshapeRow rowShape sides [ element, selector.Body ]
+            |> Option.map (fun shape ->
+                shape.PathEntries
+                |> List.fold
+                    (fun (acc: RowShape) ((path, m), column) ->
+                        match path with
+                        | first :: rest when first = element -> acc.Add(RowScope.Path rest, m, column)
+                        | _ -> acc)
+                    shape.WithoutPathScopes)
+        | None -> None
 
     /// Translates a projected member, packing whole entities (a join scope, a transparent identifier holding
     /// scopes, or the row parameter itself) into struct columns.

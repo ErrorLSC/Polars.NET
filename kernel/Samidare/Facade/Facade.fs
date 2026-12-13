@@ -86,7 +86,7 @@ type QueryCompiler =
     static member Compile
         (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
         : CompiledPipeline =
-        let effectiveExpr = QueryCompiler.InlineComposedRoot effectiveExpr
+        let effectiveExpr = QueryCompiler.InlineComposedRoot effectiveExpr |> ParameterNames.apart
         use _schemas = PlanSchemaCache.Enter()
         let isGrouping = isGroupingType targetType
         let rootBinding = SourceBinding.Table root
@@ -217,7 +217,7 @@ type QueryCompiler =
     /// A scalar LINQ terminal (Count, Any, First, Sum, ...) planned for `backend`: what to run and how its outcome
     /// becomes the result.
     static member PlanScalar<'TResult>(backend: IQueryBackend, provider: System.Linq.IQueryProvider, expr: Expression) : PlannedScalar<'TResult> =
-        ScalarPlanner.plan<'TResult> backend provider expr
+        ScalarPlanner.plan<'TResult> backend provider (ParameterNames.apart expr)
 
     /// Whether a method is a scalar LINQ terminal the scalar planner plans.
     static member IsScalarReductionMethod(m: Reflection.MethodInfo) : bool = ScalarPlanner.isScalarReductionMethod m

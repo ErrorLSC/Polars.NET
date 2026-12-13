@@ -331,6 +331,49 @@ internal static class PolarsPhysicalLowerer
     }
 
     /// <summary>
+    /// Which of one side's keys may share their name with another: a column taken again, and all that is computed, which
+    /// Polars names after a column (<c>x.A + 2</c>) or a struct's field it reads.
+    /// </summary>
+    private static bool[] SharedNames(FSharpList<ScalarExpr> keys)
+    {
+        HashSet<ScalarExpr> seen = [];
+        return [.. keys.Select(key => !key.IsColumn || !seen.Add(key))];
+    }
+
+    /// <summary>
+    /// A join on several keys, two of which may have one name in Polars (<c>new { A = x.C, B = x.C } equals new { y.A, y.B }</c>).
+    /// Polars, pushing a later filter into such a join, fails ("joining with repeated key names") or gives wrong rows: such
+    /// keys become columns with names of their own.
+    /// </summary>
+    private static LazyFrameHandle LowerJoinOnNamedKeys(LogicalPlan.Join join, Func<LogicalPlan, LazyFrameHandle> lower)
+    {
+        var (left, leftOn, leftCopies) = WithCopies(join.left, join.leftOn, "__join_left_key");
+        var (right, rightOn, rightCopies) = WithCopies(join.right, join.rightOn, "__join_right_key");
+        var joined = lower(LogicalPlan.NewJoin(
+            left, right, leftOn, rightOn, join.how, join.suffix, join.coalesce, join.nullsEqual, join.maintainOrder));
+        string[] copies = join.how.IsSemi || join.how.IsAnti ? leftCopies : [.. leftCopies, .. rightCopies];
+        return copies.Length == 0 ? joined : PolarsWrapper.LazyFrameDrop(joined, PolarsWrapper.SelectorCols(copies));
+
+        static (LogicalPlan Plan, FSharpList<ScalarExpr> Keys, string[] Copies) WithCopies(LogicalPlan plan, FSharpList<ScalarExpr> keys, string prefix)
+        {
+            List<Tuple<string, ScalarExpr>> copies = [];
+            List<ScalarExpr> on = [];
+            foreach (var (key, isShared) in keys.Zip(SharedNames(keys)))
+            {
+                if (!isShared)
+                {
+                    on.Add(key);
+                    continue;
+                }
+                string name = $"{prefix}{copies.Count}";
+                copies.Add(Tuple.Create(name, key));
+                on.Add(ScalarExpr.NewColumn(name));
+            }
+            return (copies.Count == 0 ? plan : LogicalPlan.NewWithColumns(plan, ListModule.OfSeq(copies)), ListModule.OfSeq(on), [.. copies.Select(static c => c.Item1)]);
+        }
+    }
+
+    /// <summary>
     /// An unpivot in the IR's order: one block per unpivoted column, in the order of the columns, each block in the
     /// input's order. The streaming engine unpivots morsel by morsel (every column of one morsel before the next
     /// morsel), so the rows are numbered first and sorted by their column's position, then their number.
@@ -447,6 +490,8 @@ internal static class PolarsPhysicalLowerer
             case LogicalPlan.WithColumns w:
                 return PolarsWrapper.LazyWithColumns(Lower(w.input), Aliased(w.columns));
 
+            case LogicalPlan.Join j when !j.leftOn.IsEmpty && !j.leftOn.Tail.IsEmpty && (SharedNames(j.leftOn).Contains(true) || SharedNames(j.rightOn).Contains(true)):
+                return LowerJoinOnNamedKeys(j, Lower);
             case LogicalPlan.Join j:
                 return PolarsWrapper.Join(
                     Lower(j.left),

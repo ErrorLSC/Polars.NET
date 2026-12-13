@@ -84,6 +84,8 @@ module internal ScopeNavigation =
     let rec internal tryMemberPath (rootName: string) (expr: Expression) : string list option =
         match unwrap expr with
         | :? ParameterExpression as p when p.Name = rootName -> Some []
+        // The value of an entity that may be missing (`pair.Item1.Value.Id`) is the entity.
+        | MemberAccess(target, m) when not (isNull target) && isNullableValue m -> tryMemberPath rootName target
         | MemberAccess(target, m) when not (isNull target) -> tryMemberPath rootName target |> Option.map (fun path -> path @ [ m.Name ])
         | _ -> None
 

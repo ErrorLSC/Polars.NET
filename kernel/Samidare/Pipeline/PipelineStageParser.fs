@@ -37,11 +37,12 @@ module internal PipelineStageParser =
         =
         if invertSides then
             let rightColSet = Set.ofArray rightCols
+            // The right side keeps its columns' names, and the left's, those of the rows so far included, give way.
             let baseMap =
-                if existingRowShape.IsEmpty then
-                    rightCols |> Array.fold (fun (m: RowShape) col -> m.Add(RowScope.Named rightScope, col, col)) existingRowShape
-                else
-                    existingRowShape
+                rightCols
+                |> Array.fold
+                    (fun (m: RowShape) col -> m.Add(RowScope.Named rightScope, col, col))
+                    (existingRowShape.MapColumns(fun col -> if rightColSet.Contains col then col + suffix else col))
             leftCols
             |> Array.fold (fun (m: RowShape) col ->
                 let physicalCol = if rightColSet.Contains col then col + suffix else col

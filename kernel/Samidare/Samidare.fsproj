@@ -16,6 +16,7 @@
   <ItemGroup>
     <Compile Include="SamidareConfig.fs" />
     <Compile Include="QueryContracts.fs" />
+    <Compile Include="ParameterNames.fs" />
     <Compile Include="PartialEvaluator.fs" />
     <Compile Include="IR/Vocabulary.fs" />
     <Compile Include="OpsSpecs.fs" />

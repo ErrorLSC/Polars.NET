@@ -14,9 +14,6 @@ open Kaminari.Sazanami.Marshalling
 /// Each handler compiles one stage onto the query state and continues with the remaining stages.
 module internal JoinStages =
 
-    /// True when every member of a result selector is a path over its parameters (a parameter, a member chain,
-    /// or a nested tuple / anonymous row of such paths). Downstream stages resolve such a row through its path
-    /// scopes even when it cannot be projected as columns here (F# AnonymousObject rows, for instance).
     /// The first of `base`, `base2`, `base3`, ... that gives none of the right's columns a name the left has.
     let private uniqueJoinSuffix (baseSuffix: string) (leftColSet: Set<string>) (rightCols: string list) =
         let rec find (cnt: int) =
@@ -24,6 +21,9 @@ module internal JoinStages =
             if rightCols |> List.exists (fun rc -> leftColSet.Contains(rc + candidate)) then find (cnt + 1) else candidate
         find 1
 
+    /// True when every member of a result selector is a path over its parameters (a parameter, a member chain,
+    /// or a nested tuple / anonymous row of such paths). Downstream stages resolve such a row through its path
+    /// scopes even when it cannot be projected as columns here (F# AnonymousObject rows, for instance).
     let private isPathOnlySelector (resSel: LambdaExpression) =
         let names = resSel.Parameters |> Seq.map (fun p -> p.Name) |> Set.ofSeq
         let rec isPath (e: Expression) =
@@ -36,35 +36,61 @@ module internal JoinStages =
         | Some bindings -> bindings |> List.forall (snd >> isPath)
         | None -> isPath resSel.Body
 
-    /// True when no later stage consumes the joined row into a new shape, so the result selector's own type is
-    /// what gets materialized: its members must then exist as columns or be computed by a client map.
-    let private rowIsMaterialized (tail: LinqStage list) =
-        tail
-        |> List.forall (function
-            | LinqStage.Project _
-            | LinqStage.Join _
-            | LinqStage.JoinAsOf _
-            | LinqStage.GroupJoin _
-            | LinqStage.CrossJoin _
-            | LinqStage.Explode _
-            | LinqStage.Unpivot _
-            | LinqStage.GroupByKey _
-            | LinqStage.GroupPartitionSlice _
-            | LinqStage.GroupByWithResult _
-            | LinqStage.GroupByWithElementAndResult _
-            | LinqStage.GroupByRollup _
-            | LinqStage.GroupByCube _
-            | LinqStage.GroupByGroupingSets _
-            | LinqStage.CountBy _
-            | LinqStage.AggregateBy _
-            | LinqStage.Zip _
-            | LinqStage.Zip3 _ -> false
-            | _ -> true)
-
-    /// True when the result selector can be left to the row scopes: its members are all paths, or a later
-    /// stage reshapes the row (resolving computed members through the scopes) before anything is materialized.
-    let private keepsRowScopes (resSel: LambdaExpression) (tail: LinqStage list) =
-        isPathOnlySelector resSel || not (rowIsMaterialized tail)
+    /// Whether the rows of a result selector may be left to their paths: all its members are paths, or those that are not
+    /// (F# rows carry the groups and the `let`s of the steps before) are read by no later stage, up to one that makes
+    /// other rows. A stage that takes the row whole reads them all.
+    let private keepsRowPaths (resSel: LambdaExpression) (tail: LinqStage list) =
+        isPathOnlySelector resSel
+        || (let rowType = resSel.ReturnType
+            let computed =
+                tryExtractMemberBindings resSel.Body
+                |> Option.defaultValue []
+                |> List.choose (fun (name, e) -> if isPathOnlySelector (Expression.Lambda(e, resSel.Parameters)) then None else Some name)
+                |> Set.ofList
+            let mutable isRead = false
+            let visitor =
+                { new ExpressionVisitor() with
+                    override this.Visit(node) =
+                        match node with
+                        | null -> null
+                        | MemberAccess(target, m) when not (isNull target) && target.Type = rowType ->
+                            if computed.Contains m.Name then isRead <- true
+                            match target with
+                            | :? ParameterExpression -> node
+                            | MemberAccess(inner, _) when not (isNull inner) ->
+                                this.Visit inner |> ignore
+                                node
+                            | _ ->
+                                isRead <- true
+                                node
+                        | :? ParameterExpression as p when p.Type = rowType ->
+                            isRead <- true
+                            node
+                        | _ when node.Type = rowType && not (node :? LambdaExpression) ->
+                            isRead <- true
+                            node
+                        | _ -> base.Visit node
+                    // The parameters a lambda declares are no reading of them.
+                    override this.VisitLambda<'T>(node: Expression<'T>) =
+                        this.Visit node.Body |> ignore
+                        node :> Expression }
+            let lambdasOf =
+                function
+                | LinqStage.Filter l | LinqStage.Project l | LinqStage.TakeWhile l | LinqStage.SkipWhile l | LinqStage.Sort(l, _, _)
+                | LinqStage.GroupByKey l -> Some [ l ]
+                | LinqStage.GroupByWithResult(k, r) -> Some [ k; r ]
+                | LinqStage.GroupByWithElementAndResult(k, e, r) -> Some [ k; e; r ]
+                | LinqStage.Join(_, _, outerKey, _, Some r) | LinqStage.GroupJoin(_, _, outerKey, _, Some r) -> Some [ outerKey; r ]
+                | LinqStage.CrossJoin(_, Some r) -> Some [ r ]
+                | LinqStage.Explode(c, Some r) -> Some [ c; r ]
+                | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse -> Some []
+                | _ -> None
+            let lambdas = tail |> List.map lambdasOf
+            let makesOtherRows = tail |> List.exists (function LinqStage.Project _ | LinqStage.GroupByWithElementAndResult _ -> true | _ -> false)
+            makesOtherRows
+            && lambdas |> List.forall Option.isSome
+            && (for l in lambdas |> List.collect Option.get do visitor.Visit l |> ignore
+                not isRead))
 
     /// Splits a join result selector `(o, i) => body` that cannot be projected natively into a transparent
     /// `(o, i) => (o, i)` join followed by `t => body[o := t.Item1, i := t.Item2]`. The projection stage then
@@ -152,8 +178,9 @@ module internal JoinStages =
                 |> List.map (fun c -> replacements |> Map.tryFind c |> Option.defaultValue (c, ScalarExpr.Column c))
             LogicalPlan.Project(joined, projections)
 
-    /// Join (inner, left, right, full) on key selectors.
-    let join (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (methodInfo: MethodInfo) (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+    /// Join (inner, left, right, full) on key selectors. `keyShape` is the shape of the rows the outer key selector reads,
+    /// `rowShape` that of the rows the result selector does: they differ where a group join is flattened.
+    let rec private joinOver (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (keyShape: RowShape) (rowShape: RowShape) (tail: LinqStage list) (methodInfo: MethodInfo) (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
         match env.ResolveSequence innerExpr with
         | Some rightPlan ->
             let isRightJoin = methodInfo.Name = "RightJoin"
@@ -176,11 +203,13 @@ module internal JoinStages =
 
             let outerParam = outerKey.Parameters.[0]
             let innerParam = innerKey.Parameters.[0]
-            let leftCtx = PipelineStageParser.createContextWithScopeAndCols rowShape outerParam.Type leftCols outerParam.Name
+            let leftCtx = PipelineStageParser.createContextWithScopeAndCols keyShape outerParam.Type leftCols outerParam.Name
             let rightCtx = PipelineStageParser.createContextWithScopeAndCols RowShape.Empty innerParam.Type rightCols innerParam.Name
 
             match tryExtractKeyScalars leftCtx outerKey, tryExtractKeyScalars rightCtx innerKey with
             | Some leftKeys, Some rightKeys when leftKeys.Length = rightKeys.Length ->
+                // A pair compared twice (`new { A = x.C, B = x.C }`) is one key: the engine takes no column twice.
+                let leftKeys, rightKeys = List.zip leftKeys rightKeys |> List.distinct |> List.unzip
                 // The side(s) an outer join may leave unmatched: their value-type entities fold to default(T).
                 let outerNullable, innerNullable =
                     match methodInfo.Name with
@@ -227,11 +256,11 @@ module internal JoinStages =
                         else
                             TranslationContext.BinaryJoin(pLeft.Name, pRight.Name, leftColSet, uniqueSuffix)
                     let splitSelector (plan: LogicalPlan) =
-                        if keepsRowScopes resSel tail then
+                        if keepsRowPaths resSel tail then
                             continueWith { state with Plan = plan } rowRowShape tail
                         else
                             let tupleSel, proj = splitResultSelector resSel
-                            continueWith state rowShape (LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, Some tupleSel) :: LinqStage.Project proj :: tail)
+                            joinOver env continueWith state keyShape rowShape (LinqStage.Project proj :: tail) methodInfo innerExpr outerKey innerKey (Some tupleSel)
 
                     let irPlan =
                         tryWithSubqueries
@@ -248,6 +277,10 @@ module internal JoinStages =
                 continueWith (fallback state) rowShape tail
         | None ->
             continueWith (fallback state) rowShape tail
+
+    /// Join (inner, left, right, full) on key selectors.
+    let join (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (methodInfo: MethodInfo) (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        joinOver env continueWith state rowShape rowShape tail methodInfo innerExpr outerKey innerKey resSelOpt
 
     /// The operators applied to a group join's group before DefaultIfEmpty, in
     /// `g.Where(p1)...Where(pn).Select(s).DefaultIfEmpty(d)`. All parts are optional except DefaultIfEmpty.
@@ -371,7 +404,7 @@ module internal JoinStages =
                         |> Option.bind (EntityPacking.tryReshapeRow rowShape sides)
                         |> Option.defaultValue rowShape
                     | _ -> rowShape
-                continueWith state groupRowRowShape (LinqStage.Join(m, innerExpr, outerKey, innerKey, effResSelOpt) :: nextTail)
+                joinOver env continueWith state rowShape groupRowRowShape nextTail m innerExpr outerKey innerKey effResSelOpt
         | LinqStage.Project projLambda :: nextTail when resSelOpt.IsNone ->
             let outerType, innerType = outerKey.Parameters.[0].Type, innerKey.Parameters.[0].Type
             let desugaredResSel = PipelineStageParser.desugarGroupJoinProject projLambda outerType innerType
@@ -446,7 +479,7 @@ module internal JoinStages =
                         TranslationContext.BinaryJoin(pLeft.Name, pRight.Name, leftColSet, uniqueSuffix)
                 match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix false resSel.Body with
                 | Some projs -> continueWith { state with Plan = LogicalPlan.Project(joinPlan, projs) } RowShape.Empty tail
-                | None when keepsRowScopes resSel tail -> continueWith { state with Plan = joinPlan } rowRowShape tail
+                | None when keepsRowPaths resSel tail -> continueWith { state with Plan = joinPlan } rowRowShape tail
                 | None ->
                     let tupleSel, proj = splitResultSelector resSel
                     continueWith state rowShape (LinqStage.CrossJoin(innerExpr, Some tupleSel) :: LinqStage.Project proj :: tail)
@@ -466,12 +499,16 @@ module internal JoinStages =
             | Some leftOn, Some rightOn ->
                 let leftBy =
                     match outerByOpt with
-                    | Some ob -> tryExtractKeyScalars leftCtx ob |> Option.defaultValue []
-                    | None -> []
+                    | Some ob -> tryExtractKeyScalars (PipelineStageParser.createContextWithScopeAndCols rowShape ob.Parameters.[0].Type leftCols ob.Parameters.[0].Name) ob
+                    | None -> Some []
                 let rightBy =
                     match innerByOpt with
-                    | Some ib -> tryExtractKeyScalars rightCtx ib |> Option.defaultValue []
-                    | None -> []
+                    | Some ib -> tryExtractKeyScalars (PipelineStageParser.createContextWithScopeAndCols RowShape.Empty ib.Parameters.[0].Type rightCols ib.Parameters.[0].Name) ib
+                    | None -> Some []
+                match leftBy, rightBy with
+                // A key that does not translate: no join, rather than one that does not compare it.
+                | None, _ | _, None -> continueWith (fallback state) rowShape tail
+                | Some leftBy, Some rightBy ->
                 let uniqueSuffix = LinqConstants.DefaultRightSuffix
                 let spec: LogicalAsOfJoinSpec =
                     {
@@ -513,7 +550,7 @@ module internal JoinStages =
                             TranslationContext.BinaryJoin(pLeft.Name, pRight.Name, leftColSet, uniqueSuffix)
                     match tryExtractJoinProjections resCtx asOfPlan pLeft pRight leftCols rightCols uniqueSuffix false resSel.Body with
                     | Some projs -> continueWith { state with Plan = LogicalPlan.Project(asOfPlan, projs) } RowShape.Empty tail
-                    | None when keepsRowScopes resSel tail -> continueWith { state with Plan = asOfPlan } rowRowShape tail
+                    | None when keepsRowPaths resSel tail -> continueWith { state with Plan = asOfPlan } rowRowShape tail
                     | None ->
                         let tupleSel, proj = splitResultSelector resSel
                         joinAsOf env continueWith state rowShape (LinqStage.Project proj :: tail) inner outerKey innerKey outerByOpt innerByOpt (Some tupleSel) tolerance strategy

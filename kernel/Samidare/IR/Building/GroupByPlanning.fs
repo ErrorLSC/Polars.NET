@@ -116,6 +116,16 @@ module internal GroupByPlanning =
                         | :? ParameterExpression, _ -> None
                         | MemberAccess _, None -> None
                         | _, scalar -> Some(name, "__group_elem_" + name, scalar)))
+            |> Option.orElseWith (fun () ->
+                // The element is an entity held in a struct column: its members become columns.
+                ctx.ElemLambdaOpt
+                |> Option.bind (fun el ->
+                    let elParam = el.Parameters.[0]
+                    let elCtx = PipelineStageParser.createContextWithScopeAndCols rowShape elParam.Type sourceCols elParam.Name
+                    ColumnResolver.tryHeldEntity elCtx el.Body
+                    |> Option.map (fun _ ->
+                        [ for p in Kaminari.Sazanami.Marshalling.ClrTypeHelper.GetModelProperties el.Body.Type ->
+                            p.Name, "__group_elem_" + p.Name, ExprTranslator.tryTranslateToScalar elCtx (Expression.Property(el.Body, p)) ])))
             |> Option.defaultValue []
 
         let basePlan =
@@ -179,7 +189,15 @@ module internal GroupByPlanning =
                         Some updated
                     | None -> None)
 
-        let effectiveRowShape = elemScoreMapOpt |> Option.defaultValue rowShape
+        // The shape of the group's elements: the row's, or that of the rows an element selector makes of it, whose paths are
+        // their own.
+        let effectiveRowShape =
+            let named = elemScoreMapOpt |> Option.defaultValue rowShape
+            ctx.ElemLambdaOpt
+            |> Option.bind (fun el ->
+                EntityPacking.elementShape rowShape sourceCols (computedElements |> List.map (fun (name, column, _) -> name, column)) el)
+            |> Option.map (fun element -> element.Union named.WithoutPathScopes)
+            |> Option.defaultValue named
         let elemType = keyParam.Type
 
         let wholeRowStructOpt = EntityPacking.tryWholeRowStruct elemType sourceCols

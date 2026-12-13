@@ -217,11 +217,10 @@ module internal SetStages =
             else
                 let unpivotPlan = LogicalPlan.Unpivot(state.Plan, indexCols, Some (Array.toList onCols), pattern.VariableName, pattern.ValueName)
                 let postUnpivotCols = indexCols @ [ pattern.VariableName; pattern.ValueName ]
-                let leftScope = colLam.Parameters.[0].Name
-                let innerScope =
+                let leftScope, innerScope =
                     match resLambdaOpt with
-                    | Some resSel when resSel.Parameters.Count >= 2 -> resSel.Parameters.[1].Name
-                    | _ -> "q"
+                    | Some resSel when resSel.Parameters.Count >= 2 -> resSel.Parameters.[0].Name, resSel.Parameters.[1].Name
+                    | _ -> colLam.Parameters.[0].Name, "q"
                 let updatedRowShape =
                     let outer, inner = RowScope.Named leftScope, RowScope.Named innerScope
                     let outerMappings = indexCols |> List.map (fun c -> (outer, c), c)
@@ -239,7 +238,16 @@ module internal SetStages =
 
                 match resLambdaOpt with
                 | TransparentOrNoResSelector ->
-                    continueWith { state with Plan = unpivotPlan } updatedRowShape tail
+                    // The row `new { d, q }` holds both under their members' names.
+                    let rowRowShape =
+                        resLambdaOpt
+                        |> Option.bind (fun resSel -> tryExtractMemberBindings resSel.Body)
+                        |> Option.bind (
+                            EntityPacking.tryReshapeRow updatedRowShape
+                                [ leftScope, EntityPacking.rowSideOf rowShape indexCols
+                                  innerScope, RowSide.Entity(updatedRowShape.Members(RowScope.Named innerScope)) ])
+                        |> Option.defaultValue updatedRowShape
+                    continueWith { state with Plan = unpivotPlan } rowRowShape tail
                 | ConcreteResSelector resSel ->
                     let resCtx = TranslationContext.ScopedEntity([ leftScope; innerScope ], updatedRowShape, postUnpivotCols)
                     match extractProjections resCtx unpivotPlan resSel.Body with

@@ -74,7 +74,6 @@ module internal ColumnResolver =
         (memberName: string)
         : string option =
         tryMemberPath rowParam entityExpr
-        |> Option.filter (fun path -> not path.IsEmpty)
         |> Option.bind (fun path -> rowShape.TryResolve(RowScope.Path path, memberName))
 
     let private isHeldType (t: Type) =
@@ -91,6 +90,11 @@ module internal ColumnResolver =
                 Some(ScalarExpr.Function(ScalarFunction.StructFieldByName, [ parent; ScalarExpr.Literal(LiteralValue.String m.Name) ], LogicalType.Unknown))
             | None when isTupleOrAnonType m.DeclaringType ->
                 match ctx with
+                // A row known without its columns and without a shape: its columns are its members.
+                | TranslationContext.Entity row ->
+                    match unwrap target with
+                    | :? ParameterExpression as p when p.Name = row -> Some(ScalarExpr.Column m.Name)
+                    | _ -> None
                 | TranslationContext.EntityWithCols(row, cols) ->
                     match unwrap target with
                     | :? ParameterExpression as p when p.Name = row && List.contains m.Name cols -> Some(ScalarExpr.Column m.Name)
@@ -258,22 +262,26 @@ module internal ColumnResolver =
                                     match rowShape.TryResolve(RowScope.Unqualified, m.Name) with
                                     | Some physicalCol -> Some physicalCol
                                     | None ->
-                                        if List.contains m.Name fallbackCols then
+                                        // A path the shape does not know: a column that has the name would be another's.
+                                        if rowShape.HasPathScopes then
+                                            None
+                                        elif List.contains m.Name fallbackCols then
                                             Some m.Name
                                         else
                                             fallbackCols
                                             |> List.tryFind (fun c -> String.Equals(c, m.Name, StringComparison.OrdinalIgnoreCase))
-                                            |> Option.orElse (Some m.Name)
                             | None ->
                                 match rowShape.TryResolve(RowScope.Unqualified, m.Name) with
                                 | Some physicalCol -> Some physicalCol
                                 | None ->
-                                    if List.contains m.Name fallbackCols then
+                                    // A path the shape does not know: a column that has the name would be another's.
+                                    if rowShape.HasPathScopes then
+                                        None
+                                    elif List.contains m.Name fallbackCols then
                                         Some m.Name
                                     else
                                         fallbackCols
                                         |> List.tryFind (fun c -> String.Equals(c, m.Name, StringComparison.OrdinalIgnoreCase))
-                                        |> Option.orElse (Some m.Name)
                         else
                             None
 
@@ -304,7 +312,6 @@ module internal ColumnResolver =
                                     Some cols.[itemIdx]
                                 else
                                     cols |> List.tryFind (fun c -> String.Equals(c, m.Name, StringComparison.OrdinalIgnoreCase))
-                                    |> Option.orElse (Some m.Name)
                         else
                             None
 
@@ -364,7 +371,33 @@ module internal ColumnResolver =
                 match ctx, pathScopeOpt with
                 | TranslationContext.ScopedEntity(_, rowShape, _), Some(RowScope.Path path) -> rowShape.IsComposite path
                 | _ -> false
+            // A row of entities (a join's, the missing side of the next one): there is one where any of its columns holds a
+            // value. One column alone may be null in a row that is there.
+            let rowProbe =
+                match ctx with
+                | TranslationContext.ScopedEntity(rowParam :: _, rowShape, _) when isTupleOrAnonType cleanE.Type && not isBuiltInPlace ->
+                    tryMemberPath rowParam cleanE
+                    |> Option.bind (fun path ->
+                        let columns =
+                            rowShape.PathEntries
+                            |> List.choose (fun ((p, _), column) ->
+                                if p.Length >= path.Length && List.take path.Length p = path then Some column else None)
+                            |> List.distinct
+                        if columns.IsEmpty then
+                            None
+                        else
+                            let holdsAny =
+                                columns
+                                |> List.map (fun c -> ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column c))
+                                |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b))
+                            Some(
+                                ScalarExpr.Conditional(
+                                    holdsAny,
+                                    ScalarExpr.Literal(LiteralValue.Bool true),
+                                    ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))))
+                | _ -> None
             match scopeOpt with
+            | _ when rowProbe.IsSome -> rowProbe
             // `let key = new { .. }` is never null, whatever its members hold.
             | Some _ when isBuiltInPlace -> Some(ScalarExpr.Literal(LiteralValue.Bool true))
             | Some scope ->

@@ -105,11 +105,22 @@ module internal RowStages =
                                     |> List.choose (fun (name, expr) ->
                                         ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> name, s))
                                 if translated.Length = computedBindings.Length then Some translated else None
+                            let shape =
+                                // Each value is a column under its member's name.
+                                ownBindings
+                                |> List.fold (fun (shape: RowShape) (name, _) -> shape.Add(RowScope.Path [], name, name)) (addComposites reshaped)
+                            // The columns of an entity the row no longer holds go: a Distinct would tell rows apart by them.
+                            let held = shape.PathEntries |> List.map snd |> Set.ofList
                             let append (columns: (string * ScalarExpr) list) =
-                                if columns.IsEmpty then state.Plan else LogicalPlan.WithColumns(state.Plan, columns)
+                                let plan = if columns.IsEmpty then state.Plan else LogicalPlan.WithColumns(state.Plan, columns)
+                                if rowCols |> List.forall held.Contains then
+                                    plan
+                                else
+                                    let kept = (rowCols |> List.filter held.Contains) @ (columns |> List.map fst)
+                                    LogicalPlan.Project(plan, kept |> List.map (fun c -> c, ScalarExpr.Column c))
                             tryWithSubqueries lam.Body translate append
                             |> Option.orElseWith (fun () -> translate () |> Option.map append)
-                            |> Option.map (fun plan -> plan, addComposites reshaped)
+                            |> Option.map (fun plan -> plan, shape)
                         | None -> None
                 | _ -> None
 

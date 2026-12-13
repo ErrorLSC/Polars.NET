@@ -12,7 +12,7 @@ module internal CompositeKeys =
     let isReadBy (stage: LinqStage) : bool =
         match stage with
         | LinqStage.Filter _ | LinqStage.Project _ | LinqStage.Sort _ | LinqStage.TakeWhile _ | LinqStage.SkipWhile _
-        | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse
+        | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse | LinqStage.Distinct
         | LinqStage.GroupByKey _ | LinqStage.GroupByWithElementAndResult _ | LinqStage.GroupByWithResult _
         | LinqStage.Join _ | LinqStage.GroupJoin _ | LinqStage.CrossJoin _ | LinqStage.Concat _
         | LinqStage.Union(_, None) | LinqStage.SetOp(_, _, None, _) -> true
