@@ -750,6 +750,28 @@ type DataFrameTests() =
 
     [<Fact>]
     [<Trait("DataFrame", "ToRecords")>]
+    member _.``DataFrame: ToRecords<'T> refuses a field without a column that is not an Option`` () =
+        use df =
+            DataFrame.ofMaps [ Map [ "Id", box 1; "City", box "Tokyo"; "Score", box 95.5 ] ]
+            |> DataFrame.select [ pl.cols [ "Id"; "City"; "Score" ] ]
+
+        let ex = Assert.Throws<InvalidOperationException>(fun () -> df.ToRecords<SimplePerson>() |> Seq.toArray |> ignore)
+
+        Assert.Contains("Record field 'Name' of type 'string' has no column (columns: Id, City, Score)", ex.Message)
+
+    [<Fact>]
+    [<Trait("DataFrame", "ToRecords")>]
+    member _.``DataFrame: ToRecords<'T> refuses too few columns to read by position`` () =
+        use df =
+            DataFrame.ofMaps [ Map [ "a", box 1; "b", box "Al" ] ]
+            |> DataFrame.select [ pl.cols [ "a"; "b" ] ]
+
+        let ex = Assert.Throws<InvalidOperationException>(fun () -> df.ToRecords<SimplePerson>() |> Seq.toArray |> ignore)
+
+        Assert.Contains("Record field 'Score' of type 'float' has no column (columns: a, b)", ex.Message)
+
+    [<Fact>]
+    [<Trait("DataFrame", "ToRecords")>]
     member _.``DataFrame: ToRecords<'T> reads by position when no field names a column`` () =
         use df =
             DataFrame.ofMaps [ Map [ "a", box 1; "b", box "Al"; "c", box 1.5 ] ]

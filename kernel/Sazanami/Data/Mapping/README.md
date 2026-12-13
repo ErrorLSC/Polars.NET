@@ -23,7 +23,8 @@ without boxing. Look here before writing a row hydrator, a column reader or an A
 * **Members find their columns by name**, ignoring case, or by their `[JsonPropertyName]`. The elements of a tuple
   (a join's result) look first for `name_left` / `name_first`, `name_second` / `name_right`, `name_third`.
 * Records and classes are built through their constructor (matched by parameter name) or their settable properties;
-  F# records through their record constructor. A member of an anonymous type that finds no column is refused
+  F# records through their record constructor. An F# record's field without a column is left empty if it takes nulls
+  (below) and refused if not; a record none of whose fields names a column is read by position. A member of an anonymous type that finds no column is refused
   (`InvalidOperationException`) rather than read as a default.
 * **Nulls**: `Nullable<T>`, F# options and value options read a null as null / `None`. A null in a non-nullable value
   type member, or in an F# record field that takes none (not an option, a list, an array, or declared `| null`), is

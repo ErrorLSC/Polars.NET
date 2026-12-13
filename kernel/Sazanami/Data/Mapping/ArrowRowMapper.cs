@@ -182,12 +182,21 @@ internal static class ArrowRowMapperHelpers
     public static TField ThrowNullInNonOptionField<TField>(string fieldName, string colName, int rowIndex)
     {
         string type = FSharpTypeName(typeof(TField));
-        string declare = typeof(TField).IsValueType
-            ? $"as '{type} option'"
-            : $"as '{type} option', or as '{type} | null' with nullness checking enabled,";
         throw RowNull.Create($"Record field '{fieldName}' of type '{type}' cannot hold the null in column '{colName}'", rowIndex,
-            $"Declare it {declare} to receive nulls, or fill the nulls before reading the rows.");
+            $"Declare it {NullableDeclaration(typeof(TField), type)} to receive nulls, or fill the nulls before reading the rows.");
     }
+
+    /// <summary>A record field that takes no null and finds no column: a default value would pass for data.</summary>
+    public static InvalidOperationException FieldWithoutColumn(string fieldName, Type fieldType, Schema schema)
+    {
+        string type = FSharpTypeName(fieldType);
+        return new($"Record field '{fieldName}' of type '{type}' has no column (columns: {string.Join(", ", schema.FieldsList.Select(f => f.Name))}). " +
+            $"Declare it {NullableDeclaration(fieldType, type)} to leave it empty, or give the column its name.");
+    }
+
+    private static string NullableDeclaration(Type t, string type) => t.IsValueType
+        ? $"as '{type} option'"
+        : $"as '{type} option', or as '{type} | null' with nullness checking enabled,";
 
     /// <summary>The F# name of a type, for messages: the F# abbreviation of a primitive, otherwise its name.</summary>
     private static string FSharpTypeName(Type t) => t switch
@@ -625,7 +634,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 var recordCtor = ctors.FirstOrDefault(c => c.GetParameters().Length == fields.Length) ?? ctors[0];
 
                 // Fields read by position only when none of them names a column: a field without a column among named ones
-                // is left empty, never given the value of the column that happens to be at its position.
+                // is left empty if it takes nulls and refused if not, never given the value of the column that happens to be at its position.
                 var resolvedFieldCols = new int[fields.Length];
                 bool anyNamedMatch = false;
                 for (int i = 0; i < fields.Length; i++)
@@ -660,6 +669,10 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                     {
                         usedColIndices.Add(colIdx);
                         ctorArgs[i] = CreateReadExpr(colIdx, fType, f.Name, strictNullCheck);
+                    }
+                    else if (strictNullCheck)
+                    {
+                        throw ArrowRowMapperHelpers.FieldWithoutColumn(f.Name, fType, schema);
                     }
                     else
                     {

@@ -447,7 +447,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 ### Fixed
 
-* F# records (`ToRecords<'T>`, `Rows<'T>` and what is built on them): a field without a column of its name is left empty (`None`, the type's default) when other fields find theirs; it silently took the value of the column at its position. Records none of whose fields names a column are still read by position.
+* F# records (`ToRecords<'T>`, `Rows<'T>` and what is built on them): a field without a column of its name is left empty if it takes nulls (an option, a list, an array, `| null`) and refused with an `InvalidOperationException` naming it if not; it silently took the value of the column at its position, or the type's default. Records none of whose fields names a column are still read by position.
 
 ## Schemas given as variables
 
