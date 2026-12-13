@@ -58,17 +58,42 @@ UDF: Col("A").Map(x => x + 1) -> Calls back into C#, no SIMD, strictly row-wise 
 
 Advice: Only use Map if the logic cannot be expressed using the built-in Expr functions (e.g., calling an external API or a complex .NET library).
 
-### 4. Memory Management (using)
+### 4. Memory Management (`using` / `use`)
 
-Polars.NET objects (DataFrame, Series, LazyFrame) wrap native Rust memory handles. While we implement Finalizers, relying on GC for large data objects can cause memory pressure.
-
-For critical hot paths or huge datasets, use the using statement to deterministic release native memory:
+Polars.NET objects (`DataFrame`, `Series`, `LazyFrame`) are small .NET objects that own native memory. Dispose them, and the memory is freed at once: with `using` in C#, with `use` in F#.
 
 ```csharp
 using var df = DataFrame.ReadCsv("data.csv");
 using var filtered = df.Filter(Col("id") > 100);
-// Native memory is freed immediately here
+// Both are freed when the scope ends
 ```
+
+```fsharp
+use df = DataFrame.ReadCsv "data.csv"
+use filtered = df |> DataFrame.filter (pl.col "id" .> pl.lit 100)
+// `let` instead of `use` leaves them to the garbage collector
+```
+
+An object you do not dispose is not leaked: its finalizer frees the memory once the garbage collector finds the object. But **the garbage collector does not know how much native memory there is**. Polars.NET does not report it, on purpose: with a small managed heap, every batch reported would force a full collection. So a collection runs when the *managed* heap calls for one, however large the native memory has grown, and a loop that drops large frames keeps all of them until then.
+
+For example, 20 scans of a 50 MB CSV held in memory (`ScanCsv(byte[])`, which keeps its own copy), in a process of about 310 MB:
+
+| | Process memory |
+| --- | --- |
+| Each scan disposed | 318 MB |
+| None disposed | 1,274 MB |
+| None disposed, after the next collection | 232 MB |
+
+So dispose in loops, in services and wherever frames are large. In a loop, give the body a scope of its own, so that each round frees its frames:
+
+```fsharp
+for path in Directory.GetFiles("data", "*.parquet") do
+    use lf = LazyFrame.ScanParquet path
+    use df = lf |> LazyFrame.filter (pl.col "id" .> pl.lit 100) |> LazyFrame.collect
+    df.WriteParquet(path + ".filtered") |> ignore
+```
+
+A `LazyFrame` counts too: a scan of data in memory keeps that data until the last frame built on it is released. In a notebook or a short script, leaving small frames to the garbage collector is fine.
 
 ### 5. C# vs F#
 

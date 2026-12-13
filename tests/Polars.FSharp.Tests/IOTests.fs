@@ -139,13 +139,13 @@ Charlie,35,true"""
 
         let bytes = System.Text.Encoding.UTF8.GetBytes csvString
 
-        let lf = LazyFrame.ScanCsv(
+        use lf = LazyFrame.ScanCsv(
             bytes,
             hasHeader = true,
             nRows = 2UL
         )
 
-        let df = lf.Collect()
+        use df = lf.Collect()
 
         Assert.Equal(2L, df.Height)
         Assert.Equal("Alice", df.Column("name").GetValue<string>(0))

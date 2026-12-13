@@ -12,8 +12,10 @@ namespace Polars.TestSupport;
 /// The xunit framework of the test projects (<c>[assembly: TestFramework("Polars.TestSupport.LeakCheckFramework",
 /// "Polars.TestSupport")]</c>): records every native buffer (NativeByteBuffer, NativeArray) made while the tests run, with
 /// the test that made it (and where, with <see cref="StacksVariable"/> set), and once they all ran fails the run (an
-/// assembly cleanup failure) when one was never released. Nothing frees a buffer that is not released, so such a buffer
-/// is a leak.
+/// assembly cleanup failure) when one was never released. Nothing frees a buffer that is not released, but one a frame owns
+/// (a scan of data in memory) is released with the frame, by its finalizer when a test does not dispose it. No collection
+/// is forced here, on purpose: it would hide what the library itself forgets to dispose. So a buffer reported is a leak, or
+/// a frame the test should dispose.
 /// </summary>
 public sealed class LeakCheckFramework : XunitTestFramework
 {
