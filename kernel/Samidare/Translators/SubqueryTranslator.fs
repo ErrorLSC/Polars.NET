@@ -46,13 +46,22 @@ module internal SubqueryTranslator =
                 match free |> Set.toList |> List.map scope.TryFindOuterBinding with
                 | Some binding :: rest when rest |> List.forall (function Some b -> b.Scope = binding.Scope | None -> false) ->
                     let outerCtx = binding.Context :?> TranslationContext
-                    eval outerCtx expr
-                    |> Option.map (
-                        ScalarExprOps.substitute (fun name ->
-                            let dataType =
-                                binding.Schema.TryFindField name |> Option.map (fun f -> f.DataType) |> Option.defaultValue LogicalType.Unknown
-                            Some(ScalarExpr.OuterColumn(binding.Scope, name, dataType)))
-                    )
+                    let outerColumn (name: string) =
+                        let dataType =
+                            binding.Schema.TryFindField name |> Option.map (fun f -> f.DataType) |> Option.defaultValue LogicalType.Unknown
+                        ScalarExpr.OuterColumn(binding.Scope, name, dataType)
+                    // A subquery translated there reads the enclosing row as the row it is evaluated for. Here that is
+                    // this query's row: its reads go to the enclosing one.
+                    let rec outside (e: ScalarExpr) =
+                        match e with
+                        | ScalarExpr.Column name -> outerColumn name
+                        | ScalarExpr.Subquery(scope, _, _) ->
+                            match ScalarExprOps.mapChildren outside e with
+                            | ScalarExpr.Subquery(_, plan, kind) ->
+                                ScalarExpr.Subquery(scope, LogicalPlanOps.mapOuterColumns scope (fun name _ -> outerColumn name) plan, kind)
+                            | other -> other
+                        | _ -> ScalarExprOps.mapChildren outside e
+                    eval outerCtx expr |> Option.map outside
                 | _ -> None
         | _ -> None
 

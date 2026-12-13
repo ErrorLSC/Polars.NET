@@ -275,10 +275,90 @@ let ``SQL In as a value is true on a match, false over no rows, else null when t
         (project (t.Scan custs) [ "Id", col "Id"; "in", isIn (col "Credit") false (project (ordersOf t) [ "a", col "Amount" ]) ])
         [ [ 1L; false ]; [ 2L; null ]; [ 3L; false ]; [ 4L; false ]; [ 5L; false ] ]
 
+/// The column of the row the subquery with this scope is evaluated for.
+let private of' scope name = ScalarExpr.OuterColumn(scope, name, LogicalTypes.Int64)
+let private existsAt scope plan = ScalarExpr.Subquery(scope, plan, SubqueryKind.Exists)
+let private both a b = bin BinaryOp.And a b
+
+[<Fact>]
+let ``A subquery in a subquery reads the rows of both around it`` () =
+    // Orders of the customer, with or without an order of another customer on the same day.
+    let customers positive =
+        let t = Tables()
+        let others = existsAt 2 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Day") (of' 2 "Day")) (bin BinaryOp.NotEq (col "Cust") (of' 1 "Id"))))
+        t, existsAt 1 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Cust") (of' 1 "Id")) (if positive then others else not' others)))
+    let t, any = customers true
+    Conformance.rowsInOrder t (customersWhere t any) (ids [ 1L; 2L; 4L ])
+    let t, any = customers true
+    Conformance.rowsInOrder t (customersWhere t (not' any)) (ids [ 3L; 5L ])
+    let t, any = customers false
+    Conformance.rowsInOrder t (customersWhere t any) (ids [ 2L ])
+
+[<Fact>]
+let ``The outer values joined to a subquery's rows match themselves, null included`` () =
+    let key op name scope column = bin op (col name) (of' scope column)
+    let t = Tables()
+    // The inner equality on G never matches a null: for (null, null) there is no such row.
+    let inner = existsAt 2 (filter (t.Scan qs) (both (key BinaryOp.EqMissing "K" 1 "K") (key BinaryOp.Eq "G" 2 "G")))
+    Conformance.rowsInOrder t
+        (project (filter (t.Scan ps) (existsAt 1 (filter (t.Scan qs) (both (key BinaryOp.EqMissing "G" 1 "G") (not' inner))))) [ "Id", col "Id" ])
+        (ids [ 3L ])
+    // The middle's own equalities, one matching nulls and one not: (null, null) has no such row.
+    let t = Tables()
+    let inner = existsAt 2 (filter (t.Scan qs) (both (key BinaryOp.EqMissing "K" 1 "K") (key BinaryOp.EqMissing "G" 2 "G")))
+    let middle = filter (t.Scan qs) (both (both (key BinaryOp.EqMissing "K" 1 "K") (key BinaryOp.Eq "G" 1 "G")) inner)
+    Conformance.rowsInOrder t (project (filter (t.Scan ps) (existsAt 1 middle)) [ "Id", col "Id" ]) (ids [ 1L; 2L ])
+    let t = Tables()
+    let inner = existsAt 2 (filter (t.Scan qs) (both (key BinaryOp.EqMissing "K" 1 "K") (key BinaryOp.EqMissing "G" 2 "G")))
+    let count = scalarAt 1 (project (filter (t.Scan qs) (both (key BinaryOp.EqMissing "G" 1 "G") inner)) [ "n", len ])
+    Conformance.rowsInOrder t (project (t.Scan ps) [ "Id", col "Id"; "n", count ]) [ [ 1L; 2L ]; [ 2L; 2L ]; [ 3L; 1L ]; [ 4L; 0L ] ]
+
+type FK = { Id: int64; V: float }
+
+[<Fact>]
+let ``Floating outer values match as grouping keys do: NaN with NaN, zero with negative zero`` () =
+    let rows: FK array = [| { Id = 1L; V = nan }; { Id = 2L; V = nan }; { Id = 3L; V = -0.0 }; { Id = 4L; V = 0.0 }; { Id = 5L; V = 1.5 } |]
+    let t = Tables()
+    // The rows whose value is that of the outermost row: Eq is the engine's, NaN equal to NaN.
+    let inner = existsAt 2 (filter (t.Scan rows) (both (bin BinaryOp.Eq (col "Id") (of' 2 "Id")) (bin BinaryOp.Eq (col "V") (ScalarExpr.OuterColumn(1, "V", LogicalTypes.Float64)))))
+    let count = scalarAt 1 (project (filter (t.Scan rows) inner) [ "n", len ])
+    Conformance.rowsInOrder t (project (t.Scan rows) [ "Id", col "Id"; "n", count ]) [ [ 1L; 2L ]; [ 2L; 2L ]; [ 3L; 2L ]; [ 4L; 2L ]; [ 5L; 1L ] ]
+    let t = Tables()
+    let inner = existsAt 2 (filter (t.Scan rows) (both (bin BinaryOp.Eq (col "Id") (of' 2 "Id")) (bin BinaryOp.Eq (col "V") (ScalarExpr.OuterColumn(1, "V", LogicalTypes.Float64)))))
+    Conformance.rowsInOrder t (project (filter (t.Scan rows) (existsAt 1 (filter (t.Scan rows) inner))) [ "Id", col "Id" ]) (ids [ 1L; 2L; 3L; 4L; 5L ])
+
+[<Fact>]
+let ``The innermost of three subqueries reads all the rows around it`` () =
+    // An order y of the customer x, an order z of the same day, and an order w of y's customer, not x's number, after z.
+    let t = Tables()
+    let w = existsAt 3 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Cust") (of' 2 "Cust")) (both (bin BinaryOp.Gt (col "OrderId") (of' 3 "OrderId")) (bin BinaryOp.NotEq (col "OrderId") (of' 1 "Id")))))
+    let z = existsAt 2 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Day") (of' 2 "Day")) w))
+    let y = existsAt 1 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Cust") (of' 1 "Id")) z))
+    Conformance.rowsInOrder t (customersWhere t y) (ids [ 1L; 2L; 4L ])
+
+[<Fact>]
+let ``A check inside a subquery fails only for the rows its correlation reaches`` () =
+    // The amount of the customer's one order: customer 1 has two.
+    let check =
+        let error = { Kind = QueryErrorKind.InvalidOperation; Message = "more than one" }
+        ScalarFunction.AssertCount { Min = 0L; Max = Some 1L; TooFew = error; TooMany = error }
+    let customer (id: int64) =
+        let t = Tables()
+        let one = scalarAt 2 (project (filter (t.Scan orders) (bin BinaryOp.Eq (col "Cust") (of' 2 "Cust"))) [ "a", fn check [ len; agg AggKind.First (col "Amount") ] ])
+        let reached = existsAt 1 (filter (t.Scan orders) (both (bin BinaryOp.Eq (col "Cust") (of' 1 "Id")) (bin BinaryOp.Gt one (f64 1.0))))
+        t, customersWhere t (both (bin BinaryOp.Eq (col "Id") (i64 id)) reached)
+    let t, plan = customer 4L
+    Conformance.rowsInOrder t plan (ids [ 4L ])
+    let t, plan = customer 1L
+    Conformance.raises<InvalidOperationException> t plan "more than one"
+
 [<Fact>]
 let ``Shapes the pass does not replace are reported`` () =
     let t = Tables()
     // Correlation under a limit (a correlated top-N).
     Conformance.unsupported (customersWhere t (exists (LogicalPlan.Limit(ordersOf t, 0L, 1u))))
+    // The same one subquery further in.
+    let byDay = LogicalPlan.Limit(filter (t.Scan orders) (bin BinaryOp.Eq (col "Day") (of' 2 "Day")), 0L, 1u)
+    Conformance.unsupported (customersWhere t (exists (filter (ordersOf t) (existsAt 2 byDay))))
     // A correlated scalar that is not an aggregate.
     Conformance.unsupported (project (t.Scan custs) [ "v", scalar (project (ordersOf t) [ "Amount", col "Amount" ]) ])

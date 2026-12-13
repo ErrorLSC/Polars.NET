@@ -260,6 +260,21 @@ module internal LogicalPlanOps =
             | _ -> Set.empty
         Set.unionMany (own :: (ScalarExprOps.children expr |> List.map scopesOf))
 
+    let rec private readsRowBeyond (held: Set<int>) (e: ScalarExpr) : bool =
+        match e with
+        | ScalarExpr.OuterColumn(s, _, _) -> not (held.Contains s)
+        | ScalarExpr.Subquery(s, inner, _) -> planReadsRowBeyond (held.Add s) inner || ScalarExprOps.children e |> List.exists (readsRowBeyond held)
+        | _ -> ScalarExprOps.children e |> List.exists (readsRowBeyond held)
+
+    and private planReadsRowBeyond (held: Set<int>) (p: LogicalPlan) : bool =
+        expressionsOf p |> List.exists (readsRowBeyond held) || getInputs p |> List.exists (planReadsRowBeyond held)
+
+    /// Whether the plan reads the row of a query around it: an OuterColumn whose subquery is not in the plan.
+    let readsEnclosingRow (plan: LogicalPlan) : bool = planReadsRowBeyond Set.empty plan
+
+    /// The same of an expression: itself, or a subquery in it that reads further out than its own row.
+    let expressionReadsEnclosingRow (expr: ScalarExpr) : bool = readsRowBeyond Set.empty expr
+
     // =========================================================================
     // 3. Plan Graph Formatter / Pretty Printer
     // =========================================================================

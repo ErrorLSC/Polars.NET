@@ -226,12 +226,22 @@ public class LinqNameClashTests
                     IQueryable other = Other(left);
                     ParameterExpression x = Parameter(q.ElementType);
                     // Inside, the row's own name may be taken; the parameters are still two.
-                    LambdaExpression matches = Lambda(other, y => Expression.Equal(Path(y), Path(x)));
+                    LambdaExpression matches = Lambda(other, y => Matches(y, [x], 2));
                     if (kind == 14) return Call("Where", q, Expression.Lambda(OverSequence("Any", other.Expression, other.ElementType, matches), x));
                     Expression sum = OverSequence("Sum", OverSequence("Where", other.Expression, other.ElementType, matches), other.ElementType, Lambda(other, Path));
                     return Call("Select", q, Expression.Lambda(New(_pairs[_random.Next(2)], x, sum), x));
                 }
             }
+        }
+
+        /// <summary>A row equal in a value to one around it, and for which another query has, or has no, such row in turn.</summary>
+        private Expression Matches(ParameterExpression row, ParameterExpression[] around, int depth)
+        {
+            Expression equal = Expression.Equal(Path(row), Path(Pick(around)));
+            if (depth == 0 || _random.Next(3) != 0) return equal;
+            IQueryable other = Other(1);
+            Expression any = OverSequence("Any", other.Expression, other.ElementType, Lambda(other, inner => Matches(inner, [.. around, row], depth - 1)));
+            return Expression.AndAlso(equal, _random.Next(2) == 0 ? any : Expression.Not(any));
         }
 
         private LambdaExpression PairOf(Type left, Type right, Type definition = null)
@@ -245,7 +255,7 @@ public class LinqNameClashTests
     private static string[] Rows(IQueryable query) => [.. query.Cast<object>().AsEnumerable().Select(r => r.ToString()).Order(StringComparer.Ordinal)];
 
     /// <summary>
-    /// Every one gives the rows LINQ to Objects does. More than the suite runs: <c>LINQ_NAME_SEEDS=20000</c> (three minutes).
+    /// Every one gives the rows LINQ to Objects does. More than the suite runs: <c>LINQ_NAME_SEEDS=20000</c> (ten minutes).
     /// </summary>
     [Theory]
     [InlineData(false)]

@@ -563,9 +563,8 @@ module internal SqlExpressions =
         let shown = name |> List.map (fun p -> p.Text) |> String.concat "."
         match SqlNames.resolve binder.Scope name with
         | SqlResolution.Found(column, []) -> value (ScalarExpr.Column column.Internal) column.Type
-        | SqlResolution.Found(column, [ subquery ]) -> value (ScalarExpr.OuterColumn(subquery, column.Internal, column.Type)) column.Type
-        | SqlResolution.Found _ ->
-            fail binder span $"The column {shown} belongs to a query two or more levels out, which is not supported" None
+        // The row is that of the last query reached, which holds the last of the subqueries gone through.
+        | SqlResolution.Found(column, subqueries) -> value (ScalarExpr.OuterColumn(List.last subqueries, column.Internal, column.Type)) column.Type
         | SqlResolution.Ambiguous candidates ->
             let choices = String.Join(" or ", candidates)
             fail binder span $"The column name {shown} is ambiguous: it could be {choices}" (Some "Qualify it with its table's name or alias.")

@@ -905,7 +905,7 @@ Config.withConfig [ Config.disallowUdfPushdown true ] (fun () ->
 
 The provider compiles a query into a backend-neutral logical plan (IR), optimizes that plan, and only then lowers it to a Polars `LazyFrame`. All 22 TPC-H and 99 TPC-DS queries are written as LINQ in the test suite and run without client-side fallback. `query.ExplainLogicalPlan()` prints the IR plan, and `query.Explain()` prints the native plan Polars runs.
 
-Before the passes run, correlated subqueries (`Any`, `All`, `Count`, aggregates over another queryable) are decorrelated into joins. The compiled plan is kept in a query plan cache, so repeating a query shape skips compilation.
+Before the passes run, correlated subqueries (`Any`, `All`, `Count`, aggregates over another queryable) are decorrelated into joins. They may hold subqueries of their own, to any depth, and each may read the row of any query around it. A subquery that reads an outer row beneath its own `OrderBy`, `Take`, `GroupBy` or `Join` is not translated. The compiled plan is kept in a query plan cache, so repeating a query shape skips compilation.
 
 | Pass | Effect |
 | :--- | :--- |

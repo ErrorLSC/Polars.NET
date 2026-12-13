@@ -397,7 +397,11 @@ subquery's row (multi-level correlation).
 
 No backend evaluates a subquery. `Passes/Decorrelation` replaces each one by joins (semi, anti, or a left join that
 attaches its value as a column) before the plan is optimized or lowered, and reports the shapes it cannot replace,
-which the frontend then evaluates otherwise. The optimizer passes never see a subquery.
+which the frontend then evaluates otherwise. The optimizer passes never see a subquery. Nested subqueries are replaced
+from the outermost in. One whose rows read its outer row other than in a filter's plain conditions (in a projection, or
+in a subquery inside) is evaluated once per distinct combination of the outer values it reads, and joined back on them
+with nulls equal; NaN and -0.0 match as grouping keys do, so where outer rows differ in the sign of a zero alone, the
+subquery reads one of the two zeros for both (an expression telling them apart, `1 / x`, sees that one's sign).
 
 ## Aggregates over DefaultIfEmpty
 

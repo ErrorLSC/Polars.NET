@@ -77,7 +77,8 @@ module SqlExpressionTests =
         Assert.Equal(ScalarExpr.OuterColumn(7, "qty#1", LogicalTypes.Int64), (bindIn inner "qty").Expr)
         Assert.Equal(c "item#2", (bindIn inner "item").Expr)
         let deeper = { Relations = []; Outer = Some(inner, 8) }
-        Assert.StartsWith("The column qty belongs to a query two or more levels out", (fails deeper "qty").Message)
+        Assert.Equal(ScalarExpr.OuterColumn(7, "qty#1", LogicalTypes.Int64), (bindIn deeper "qty").Expr)
+        Assert.Equal(ScalarExpr.OuterColumn(8, "item#2", LogicalTypes.Int32), (bindIn deeper "item").Expr)
 
     // ----------------------------------------------------------------------------------------------------------
     // Literals and types
