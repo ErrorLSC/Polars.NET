@@ -17,33 +17,6 @@ module internal SubqueryPatterns =
     // 1. AST Inspection & Reflection Helpers
     // =========================================================================
 
-    /// Checks recursively whether an expression contains references to a specific parameter name.
-    let rec containsParameter (paramName: string) (expr: Expression) : bool =
-        match expr with
-        | null -> false
-        | :? ParameterExpression as p -> p.Name = paramName
-        | :? NewExpression as ne -> ne.Arguments |> Seq.exists (containsParameter paramName)
-        | :? MemberInitExpression as mie ->
-            containsParameter paramName mie.NewExpression
-            || mie.Bindings
-               |> Seq.exists (function
-                   | :? MemberAssignment as ma -> containsParameter paramName ma.Expression
-                   | _ -> false)
-        | :? NewArrayExpression as nae ->
-            nae.Expressions |> Seq.exists (containsParameter paramName)
-        | :? ConditionalExpression as cond ->
-            containsParameter paramName cond.Test
-            || containsParameter paramName cond.IfTrue
-            || containsParameter paramName cond.IfFalse
-        | MethodCall(_, target, args) ->
-            not (isNull target) && containsParameter paramName target
-            || args |> List.exists (containsParameter paramName)
-        | MemberAccess(target, _) -> not (isNull target) && containsParameter paramName target
-        | Unary(_, inner) -> containsParameter paramName inner
-        | Binary(_, left, right) -> containsParameter paramName left || containsParameter paramName right
-        | Lambda(_, body) -> containsParameter paramName body
-        | _ -> false
-
     /// Whether the expression reads a queryable anywhere: a queryable constant or an IQueryable-typed node.
     let private readsQueryable (expr: Expression) : bool =
         let mutable found = false

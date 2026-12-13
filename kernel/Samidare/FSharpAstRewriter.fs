@@ -921,7 +921,7 @@ module internal FSharpAst =
                 defParams)
         |> Option.map (fun q -> q.MakeGenericMethod typeArgs)
 
-    let private referencesParameter (p: ParameterExpression) (e: Expression) =
+    let referencesParameter (p: ParameterExpression) (e: Expression) =
         let mutable found = false
         { new ExpressionVisitor() with
             override _.VisitParameter(node) =

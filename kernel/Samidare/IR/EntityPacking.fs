@@ -193,7 +193,13 @@ module internal EntityPacking =
         (nullExtended: Lazy<Set<string>>)
         (e: Expression)
         : ScalarExpr option =
-        if not (isEntityType e.Type) then
+        // The element of a joined sequence may be an anonymous type itself; a transparent identifier has no members of its own.
+        let isWhole (fields: (string * string) list) =
+            isEntityType e.Type
+            || (let members = fields |> List.map fst |> Set.ofList
+                ClrTypeHelper.GetModelProperties e.Type |> Array.forall (fun p -> members.Contains p.Name))
+
+        if not (isEntityType e.Type || isAnonymousType e.Type) then
             None
         else
             match ctx, e with
@@ -205,6 +211,7 @@ module internal EntityPacking =
                 |> Option.orElseWith (fun () ->
                     ColumnResolver.tryExtractScopeName e
                     |> Option.bind (fun scope -> scopeFields rowShape (RowScope.Named scope) e.Type))
+                |> Option.filter isWhole
                 |> Option.map (packColumns nullExtended)
             | (TranslationContext.Entity p | TranslationContext.EntityWithCols(p, _)), (:? ParameterExpression as pe) when pe.Name = p ->
                 let available = set cols.Value
@@ -215,6 +222,21 @@ module internal EntityPacking =
                 else
                     None
             | _ -> None
+
+    /// Packs an entity built in place by a `let`: never null, even where all its members are.
+    let private tryPackBuilt (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
+        match ctx with
+        | TranslationContext.ScopedEntity(rowParam :: _, rowShape, _) when rowShape.HasComposites ->
+            tryMemberPath rowParam e
+            |> Option.filter rowShape.IsComposite
+            |> Option.bind (fun path -> scopeFields rowShape (RowScope.Path path) e.Type)
+            |> Option.map (fun fields ->
+                ScalarExpr.Function(
+                    ScalarFunction.AsStruct,
+                    fields |> List.map (fun (name, column) -> ScalarExpr.Alias(ScalarExpr.Column column, name)),
+                    LogicalType.Unknown
+                ))
+        | _ -> None
 
     /// Translates a member value to (expr, packed), where `packed` tells whether the value is, or contains,
     /// a whole entity packed into a struct; None when it cannot be translated.
@@ -227,12 +249,15 @@ module internal EntityPacking =
         // Unwrapped only to recognize an entity; an ordinary value keeps its conversions.
         let e = ExpressionPatterns.unwrap expr
 
-        match tryPackEntity ctx cols nullExtended e with
+        match tryPackBuilt ctx e |> Option.orElseWith (fun () -> tryPackEntity ctx cols nullExtended e) with
         | Some packed -> Some(packed, true)
         | None ->
             match tryPackComposite ctx cols nullExtended e with
             | Some composite -> composite
-            | None -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
+            | None ->
+                match tryHeldEntity ctx e with
+                | Some held -> Some(held, true)
+                | None -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
 
     /// A transparent identifier nested in the row (`t` in `new { t, z }` after `new { x, y }`): a struct of its
     /// members when at least one of them is a scope entity. Some None when such a member cannot be translated;
@@ -267,6 +292,17 @@ module internal EntityPacking =
     let holdsEntities (expr: Expression) =
         let t = (ExpressionPatterns.unwrap expr).Type
         isEntityType t || isTransparentRowType t
+
+    /// Whether a member value is an object of plain values built in place (`new { x.A, B = x.B + 1 }`).
+    let isCompositeValue (expr: Expression) =
+        match ExpressionPatterns.unwrap expr with
+        | :? NewExpression as ne when isAnonymousType ne.Type ->
+            ne.Arguments.Count > 0 && ne.Arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type)
+        // Of captured values and constants only: evaluated before the translation.
+        | :? ConstantExpression as c when not (isNull c.Value) && isAnonymousType c.Type ->
+            let members = ClrTypeHelper.GetModelProperties c.Type
+            members.Length > 0 && members |> Array.forall (fun p -> ClrTypeHelper.IsScalarType p.PropertyType)
+        | _ -> false
 
     let hasRowPathScopes (rowShape: RowShape) = rowShape.HasPathScopes
 
@@ -304,6 +340,17 @@ module internal EntityPacking =
                     if moved.IsEmpty then None else Some moved
                 | _ -> None)
 
+        // An entity built in place stays one at its new path.
+        let composites =
+            [ for memberName, expr in bindings do
+                if holdsEntities expr then
+                    match sides |> List.tryPick (fun (param, side) -> tryMemberPath param expr |> Option.map (fun path -> side, path)) with
+                    | Some(RowSide.Row, path) ->
+                        for p in rowShape.CompositePaths do
+                            if p.Length >= path.Length && List.take path.Length p = path then
+                                memberName :: List.skip path.Length p
+                    | _ -> () ]
+
         let rec collect acc remaining =
             match remaining with
             | [] -> Some acc
@@ -315,6 +362,7 @@ module internal EntityPacking =
 
         collect [] bindings
         |> Option.map (List.fold (fun (m: RowShape) ((scope, memberName), column) -> m.Add(scope, memberName, column)) named)
+        |> Option.map (fun shape -> composites |> List.fold (fun (m: RowShape) path -> m.AddComposite(path, m.Members(RowScope.Path path))) shape)
 
     /// Translates a projected member, packing whole entities (a join scope, a transparent identifier holding
     /// scopes, or the row parameter itself) into struct columns.

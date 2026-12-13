@@ -70,12 +70,31 @@ module internal RowStages =
                     let rowCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
                     let named = registerLetScopes rowShape state.Plan lam
                     let sides = [ p.Name, EntityPacking.rowSideOf rowShape rowCols ]
-                    let computedBindings = bindings |> List.filter (fun (_, e) -> not (EntityPacking.holdsEntities e))
+                    // A member naming several values at once (`let key = new { x.A, B = x.B + 1 }`) is an entity of the row as
+                    // well: its members are the columns they read, or computed columns under names of their own.
+                    let composites, bindings = bindings |> List.partition (fun (_, e) -> EntityPacking.isCompositeValue e)
+                    let compositeMembers =
+                        composites
+                        |> List.collect (fun (name, e) ->
+                            tryExtractMemberBindings (ExpressionPatterns.unwrap e)
+                            |> Option.defaultValue []
+                            |> List.map (fun (memberName, value) ->
+                                match ColumnResolver.tryResolveColumnNameWithContext ctx value with
+                                | Some column when List.contains column rowCols -> name, memberName, column, None
+                                | _ -> name, memberName, CompilationScope.Current.FreshName memberName, Some value))
+                    let addComposites (shape: RowShape) =
+                        compositeMembers
+                        |> List.groupBy (fun (name, _, _, _) -> name)
+                        |> List.fold (fun (shape: RowShape) (name, members) ->
+                            shape.AddComposite([ name ], members |> List.map (fun (_, memberName, column, _) -> memberName, column))) shape
+                    let ownBindings = bindings |> List.filter (fun (_, e) -> not (EntityPacking.holdsEntities e))
+                    let computedBindings =
+                        ownBindings @ (compositeMembers |> List.choose (fun (_, _, column, value) -> value |> Option.map (fun v -> column, v)))
                     // A computed member replacing an existing column would change the entity
                     // that column belongs to.
                     let shadowsColumn = computedBindings |> List.exists (fun (name, _) -> List.contains name rowCols)
 
-                    if computedBindings.Length = bindings.Length || shadowsColumn then
+                    if ownBindings.Length = bindings.Length || shadowsColumn then
                         None
                     else
                         match EntityPacking.tryReshapeRow named sides bindings with
@@ -90,7 +109,7 @@ module internal RowStages =
                                 if columns.IsEmpty then state.Plan else LogicalPlan.WithColumns(state.Plan, columns)
                             tryWithSubqueries lam.Body translate append
                             |> Option.orElseWith (fun () -> translate () |> Option.map append)
-                            |> Option.map (fun plan -> plan, reshaped)
+                            |> Option.map (fun plan -> plan, addComposites reshaped)
                         | None -> None
                 | _ -> None
 

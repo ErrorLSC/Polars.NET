@@ -15,7 +15,18 @@ module internal MemberAccessTranslator =
         match tryResolveColumnNameWithContext ctx memberExpr with
         | Some actualCol -> Some(ScalarExpr.Column actualCol)
         | None ->
+            let held =
+                match memberExpr with
+                | MemberAccess(inner, m) when not (isNull inner) && not (isNullableValue m) && not (isNullableHasValue m) ->
+                    tryHeldEntity ctx memberExpr
+                    |> Option.orElseWith (fun () ->
+                        tryHeldEntity ctx inner
+                        |> Option.map (fun parent ->
+                            let fieldType = LogicalTypes.tryOfClrType memberExpr.Type |> Option.defaultValue LogicalType.Unknown
+                            ScalarExpr.Function(ScalarFunction.StructFieldByName, [ parent; ScalarExpr.Literal(LiteralValue.String m.Name) ], fieldType)))
+                | _ -> None
             match memberExpr with
+            | _ when held.IsSome -> held
             | MemberAccess(inner, m) when isNullableValue m ->
                 eval ctx inner
 

@@ -60,8 +60,11 @@ module internal TreeBuilder =
                     | LinqStage.Cast _ | LinqStage.OfType _ | LinqStage.DefaultIfEmpty _ | LinqStage.Chunk _ | LinqStage.Shuffle | LinqStage.AggregateBy _ ->
                         processStages state rowShape tail
                     | _ -> processStages (fallback state) rowShape tail
+                | ClientResidual.None when rowShape.HasComposites && not (CompositeKeys.isReadBy stage) ->
+                    CompilationScope.Current.FallbackReason <- Some "The operator does not read a row holding an object a let builds (let key = new { .. })"
+                    processStages (fallback state) rowShape tail
                 | ClientResidual.None ->
-                    match stage with
+                    match CompositeKeys.writeOut rowShape stage with
                     | LinqStage.Unsupported operatorCall ->
                         CompilationScope.Current.FallbackReason <-
                             Some(sprintf "Query operator not translated (an overload with a comparer, or an unknown operator): %s" operatorCall)

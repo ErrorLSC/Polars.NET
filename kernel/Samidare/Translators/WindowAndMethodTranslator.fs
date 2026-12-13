@@ -213,6 +213,9 @@ module internal WindowAndMethodTranslator =
                     mie.Bindings
                     |> Seq.choose (function :? MemberAssignment as ma -> Some ma.Expression | _ -> None)
                     |> Seq.toList
+                // A key named by a `let` (`let key = new { x.A, x.B }`): its members.
+                | other when isTupleOrAnonType other.Type ->
+                    ClrTypeHelper.GetModelProperties other.Type |> Seq.map (fun p -> Expression.Property(other, p) :> Expression) |> Seq.toList
                 | other -> [ other ]
 
             let translateList (exprs: Expression list) : ScalarExpr list option =

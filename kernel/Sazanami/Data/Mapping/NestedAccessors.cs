@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Marshalling;
 using System.Diagnostics.CodeAnalysis;
 using System.Collections;
 using System.Runtime.CompilerServices;
@@ -230,9 +231,15 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         else
         {
             var structSchema = new Schema(structType.Fields, null);
-            _compiledMapper = ArrowRowMapper<T>.GetOrCreate(structSchema, foldNulls);
+            _compiledMapper = ArrowRowMapper<T>.GetOrCreate(structSchema, foldNulls && !IsBuiltOfValues(targetType));
             _childAccessors = _compiledMapper.CreateAccessors();
         }
+
+        // An anonymous object of plain values is built by the query, also of nulls alone; where there is none, the struct
+        // itself is null.
+        static bool IsBuiltOfValues(Type type) =>
+            type.Name.Contains("AnonymousType", StringComparison.Ordinal)
+            && ClrTypeHelper.GetModelProperties(type).All(static p => ClrTypeHelper.IsScalarType(p.PropertyType));
     }
 
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]

@@ -67,12 +67,16 @@ type internal RowShapeKey(scope: RowScope, memberName: string) =
 /// one entity over its own columns.
 type RowShape =
     private
-        { Columns: Map<RowShapeKey, string> }
+        { Columns: Map<RowShapeKey, string>
+          /// The paths of entities built in place from values of the row (`let key = new { x.A, B = x.B + 1 }`): there is
+          /// always one, whatever its members hold, and it is used whole as its members written out.
+          Composites: Set<string list> }
 
-    static member Empty: RowShape = { Columns = Map.empty }
+    static member Empty: RowShape = { Columns = Map.empty; Composites = Set.empty }
 
     static member OfEntries(entries: ((RowScope * string) * string) seq) : RowShape =
-        { Columns = entries |> Seq.map (fun ((s, m), c) -> RowShapeKey(s, m), c) |> Map.ofSeq }
+        { Columns = entries |> Seq.map (fun ((s, m), c) -> RowShapeKey(s, m), c) |> Map.ofSeq
+          Composites = Set.empty }
 
     member this.IsEmpty = this.Columns.IsEmpty
 
@@ -84,7 +88,20 @@ type RowShape =
     member this.TryResolve(scope: RowScope, memberName: string) : string option = this.Columns.TryFind(RowShapeKey(scope, memberName))
 
     member this.Add(scope: RowScope, memberName: string, column: string) : RowShape =
-        { Columns = this.Columns.Add(RowShapeKey(scope, memberName), column) }
+        { this with Columns = this.Columns.Add(RowShapeKey(scope, memberName), column) }
+
+    /// Adds the entity built at `path` of (member, column) pairs, which its member's name designates as well: a lookup that
+    /// goes by the name must not end at a column that happens to be named as one of its members.
+    member this.AddComposite(path: string list, members: (string * string) list) : RowShape =
+        members
+        |> List.fold (fun (shape: RowShape) (m, column) ->
+            shape.Add(RowScope.Path path, m, column).Add(RowScope.Named(List.last path), m, column)) { this with Composites = this.Composites.Add path }
+
+    member this.IsComposite(path: string list) : bool = this.Composites.Contains path
+
+    member this.HasComposites: bool = not this.Composites.IsEmpty
+
+    member this.CompositePaths: string list list = Set.toList this.Composites
 
     /// Whether the shape holds members of `scope`.
     member this.HasScope(scope: RowScope) : bool = this.Columns |> Map.exists (fun k _ -> k.Scope = scope)
@@ -127,7 +144,8 @@ type RowShape =
             |> Map.filter (fun k _ ->
                 match k.Scope with
                 | RowScope.Path _ -> false
-                | _ -> true) }
+                | _ -> true)
+          Composites = Set.empty }
 
     /// The shape where `target` also designates every member of `source`.
     member this.Alias(source: RowScope, target: RowScope) : RowShape =
@@ -138,7 +156,8 @@ type RowShape =
 
     /// The shape with every entry of `other` added (its entries win on a clash).
     member this.Union(other: RowShape) : RowShape =
-        { Columns = other.Columns |> Map.fold (fun acc key column -> Map.add key column acc) this.Columns }
+        { Columns = other.Columns |> Map.fold (fun acc key column -> Map.add key column acc) this.Columns
+          Composites = Set.union this.Composites other.Composites }
 
     override this.ToString() =
         this.Columns

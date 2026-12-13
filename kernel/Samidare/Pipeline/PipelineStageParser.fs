@@ -1114,8 +1114,8 @@ module internal PipelineStageParser =
                 | [ StripQuotes(:? LambdaExpression as r) ] -> Some r
                 | _ -> None
 
-            let paramName = colSel.Parameters.[0].Name
-            let containsParam = SubqueryPatterns.containsParameter paramName colSel.Body
+            // The outer row itself: a lambda inside may name its own parameter alike (`from o in q from x in r.Select(o => ..)`).
+            let containsParam = FSharpAst.referencesParameter colSel.Parameters.[0] colSel.Body
 
             let isGroupSource, groupKeySelOpt, baseGroupSource =
                 match source with

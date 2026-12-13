@@ -194,6 +194,10 @@ public sealed class PolarsQuery<T>
     {
         var pipeline = CompilePipeline(true);
         var compiled = pipeline.Compiled;
+        // The plan alone does not say where the members of its rows' entities are: they become struct columns, as when the
+        // rows are read.
+        if (compiled.RowShape.HasPathScopes)
+            compiled = RowMaterialization.ForMaterialization(_targetType, pipeline.Stages, compiled);
         var schema = IrOps.InferSchema(compiled.Plan);
         bool canUsePurePlan =
             ClientResidualOps.isNative(compiled.Residual)

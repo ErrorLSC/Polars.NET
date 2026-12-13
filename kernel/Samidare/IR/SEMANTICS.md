@@ -317,6 +317,19 @@ which it is true, before anything above the GroupBy runs.
   - Keys outside the subset are null.
   - Each level's own literals set their columns.
 
+- An object built in place by a `let` (`let key = new { x.A, B = x.B + 1 }`, C# anonymous types of plain values) is an
+  entity of the row: its members are the columns they read, or computed columns under names no query can hold.
+  - Used whole, it is its members written out: as a group key, a group's element, a join key, or the partition or order
+    of a window. `group x by key` and `group x by new { x.A, B = x.B + 1 }` mean the same.
+  - It is never null, whatever its members hold (`key == null` is false), also after an outer join and where it is read
+    whole in the result.
+  - Operators that look columns up by name (`DistinctBy` and the other `By` forms, `Zip`, rollups and grouping sets, as-of
+    joins) do not read such a row, and neither is an object nested in another translated: the query
+    is refused there, or runs in memory where the client evaluation policy allows it.
+- A row may hold whole entities beside values (`new { o, Week = 9 }`, a join's `new { a, b }`). A member is always that of
+  its path: `x.o.Week` is the entity's, whatever else in the row has the name, also where the rows are a join's other
+  side, the second operand of a set operation or a subquery's source.
+
 ## Grouping keys
 
 `GroupBy` and `Distinct` decide which rows share a key with one equality, the one LINQ's `GroupBy`

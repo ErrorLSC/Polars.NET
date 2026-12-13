@@ -51,7 +51,7 @@ Polars.NET includes a full expression-tree compiler (`Polars.NET.Linq`, built on
 ## 2. Supported Native Pushdown Capabilities
 
 1. **Filtering, Projection & Let Bindings**:
-   - Arbitrary `Where` predicates, `let` intermediate variables, nested struct field access (`u.Location.Geo.Lat`), anonymous types (`new { ... }`), F# records, F# anonymous records (`{| ... |}`), C# `record` / `readonly record struct` / ValueTuples, null-coalescing (`x.Nickname ?? x.FallbackName`), andF# `Option.defaultValue` / `.IsSome` / `.Value`.
+   - Arbitrary `Where` predicates, `let` intermediate variables (also several at once, `let key = new { x.A, x.B }`, then used whole in `group by`, `join ... on` and `.Over(key, ...)`), nested struct field access (`u.Location.Geo.Lat`), anonymous types (`new { ... }`), F# records, F# anonymous records (`{| ... |}`), C# `record` / `readonly record struct` / ValueTuples, null-coalescing (`x.Nickname ?? x.FallbackName`), andF# `Option.defaultValue` / `.IsSome` / `.Value`.
 2. **Mapped BCL members**: see [Section 6](#6-mapped-bcl-members). Anything else that reads row values runs as a managed UDF.
 3. **Joins & Set Operations**:
    - Inner `Join`, multi-key `Join` (`on new { a.K1, a.K2 } equals new { b.K1, b.K2 }`), `GroupJoin` + `DefaultIfEmpty()` (compiled to native Polars **Left Outer Join**), Cross Join (multiple `from` / `for` clauses), `Zip`, `Concat`, `Union`, `Distinct`, `DistinctBy`, `Except`, `Intersect`.

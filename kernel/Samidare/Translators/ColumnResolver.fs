@@ -77,6 +77,35 @@ module internal ColumnResolver =
         |> Option.filter (fun path -> not path.IsEmpty)
         |> Option.bind (fun path -> rowShape.TryResolve(RowScope.Path path, memberName))
 
+    let private isHeldType (t: Type) =
+        not (ClrTypeHelper.IsScalarType t) && not (typeof<System.Collections.IEnumerable>.IsAssignableFrom t)
+
+    /// An entity a row holds in a struct column (`x.o` of `new { o, Week = 9 }` rows read as a table: a join's other side, a
+    /// subquery's source), or one inside such an entity. Its members are the struct's fields: looked up by name, `x.o.Week`
+    /// would be the row's own `Week`.
+    let rec internal tryHeldEntity (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
+        match unwrap expr with
+        | MemberAccess(target, m) as e when not (isNull target) && isHeldType e.Type ->
+            match tryHeldEntity ctx target with
+            | Some parent ->
+                Some(ScalarExpr.Function(ScalarFunction.StructFieldByName, [ parent; ScalarExpr.Literal(LiteralValue.String m.Name) ], LogicalType.Unknown))
+            | None when isTupleOrAnonType m.DeclaringType ->
+                match ctx with
+                | TranslationContext.EntityWithCols(row, cols) ->
+                    match unwrap target with
+                    | :? ParameterExpression as p when p.Name = row && List.contains m.Name cols -> Some(ScalarExpr.Column m.Name)
+                    | _ -> None
+                | TranslationContext.ScopedEntity(rows, rowShape, _) ->
+                    let byPath = rows |> List.tryPick (fun row -> tryRowPathColumn rowShape row target m.Name)
+                    let byName () =
+                        match unwrap target with
+                        | :? ParameterExpression as p -> rowShape.TryResolve(RowScope.Named p.Name, m.Name)
+                        | _ -> None
+                    byPath |> Option.orElseWith byName |> Option.map ScalarExpr.Column
+                | _ -> None
+            | None -> None
+        | _ -> None
+
     /// Resolves the underlying physical column name using a strongly-typed TranslationContext.
     let rec internal tryResolveColumnNameWithContext (ctx: TranslationContext) (expr: Expression) : string option =
         if not ctx.AllowsColumnMemberLookup then
@@ -87,6 +116,8 @@ module internal ColumnResolver =
                 not (isNull p.Name) && p.Name.StartsWith "__key_col_"
                 ->
                 Some(p.Name.Substring 10)
+
+            | MemberAccess(inner, _) when not (isNull inner) && (tryHeldEntity ctx inner).IsSome -> None
 
             | MemberAccess(inner, m) when isNullableValue m ->
                 tryResolveColumnNameWithContext ctx inner
@@ -329,7 +360,13 @@ module internal ColumnResolver =
                     |> Option.filter rowShape.HasScope
                 | _ -> None
             let scopeOpt = pathScopeOpt |> Option.orElseWith (fun () -> tryExtractScopeName cleanE |> Option.map RowScope.Named)
+            let isBuiltInPlace =
+                match ctx, pathScopeOpt with
+                | TranslationContext.ScopedEntity(_, rowShape, _), Some(RowScope.Path path) -> rowShape.IsComposite path
+                | _ -> false
             match scopeOpt with
+            // `let key = new { .. }` is never null, whatever its members hold.
+            | Some _ when isBuiltInPlace -> Some(ScalarExpr.Literal(LiteralValue.Bool true))
             | Some scope ->
                 let findColInRowShape (rowShape: RowShape) =
                     // A Nullable<struct> entity is probed through its struct's members (not HasValue / Value).

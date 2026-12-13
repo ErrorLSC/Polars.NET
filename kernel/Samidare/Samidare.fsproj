@@ -79,6 +79,7 @@
     <Compile Include="IR/Building/GroupingSetsPlanning.fs" />
     <Compile Include="IR/Building/GroupJoinAndZipPlanning.fs" />
     <Compile Include="IR/Building/StageContext.fs" />
+    <Compile Include="IR/Building/CompositeKeys.fs" />
     <Compile Include="IR/Building/RowStages.fs" />
     <Compile Include="IR/Building/GroupStages.fs" />
     <Compile Include="IR/Building/JoinStages.fs" />

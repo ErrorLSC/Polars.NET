@@ -56,18 +56,30 @@ module internal SetStages =
     let private elementTypeOf (sequence: Expression) : Type =
         ClrTypeHelper.TryGetEnumerableElementType sequence.Type
 
+    /// The second operand's plan beside this side's, over the same columns. The entities of this side's rows become
+    /// struct columns, as the other's are.
+    let private combined (env: StageEnv) (state: CompiledLogicalQuery) (rowShape: RowShape) (secondExpr: Expression) : (LogicalPlan * LogicalPlan * RowShape) option =
+        let columns plan = (SchemaInference.inferPlanSchema plan).ColumnNames
+        env.ResolveSequence secondExpr
+        |> Option.bind (fun second ->
+            if not rowShape.HasPathScopes then
+                Some(state.Plan, second, rowShape)
+            else
+                match EntityPacking.packRow rowShape state.Plan (elementTypeOf secondExpr) with
+                | RowPacking.Packed plan when columns plan = columns second -> Some(plan, second, RowShape.Empty)
+                | _ -> None)
+        |> Option.bind (fun (first, second, shape) ->
+            alignMembers (elementTypeOf secondExpr) first second |> Option.map (fun (first, second) -> first, second, shape))
+
     /// Intersect / Except (and their By forms).
     let setOp (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (methodInfo: MethodInfo) (secondExpr: Expression) (key1Opt: LambdaExpression option) (key2Opt: LambdaExpression option) : CompiledLogicalQuery =
         match
-            env.ResolveSequence secondExpr
-            |> Option.map (fun rightPlan ->
-                match key1Opt with
-                | None -> alignMembers (elementTypeOf secondExpr) state.Plan rightPlan
-                | Some _ -> Some(state.Plan, rightPlan))
+            (match key1Opt with
+             | None -> combined env state rowShape secondExpr
+             | Some _ -> env.ResolveSequence secondExpr |> Option.map (fun rightPlan -> state.Plan, rightPlan, rowShape))
         with
-        | Some None -> continueWith (fallback state) rowShape tail
         | None -> continueWith (fallback state) rowShape tail
-        | Some(Some(leftPlan, rightPlan)) ->
+        | Some(leftPlan, rightPlan, rowShape) ->
             let state = { state with Plan = leftPlan }
             let how =
                 if methodInfo.Name.StartsWith "Intersect" then
@@ -124,16 +136,16 @@ module internal SetStages =
 
     /// Union (and UnionBy).
     let union (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (secondExpr: Expression) (keyLambdaOpt: LambdaExpression option) : CompiledLogicalQuery =
-        match env.ResolveSequence secondExpr with
-        | Some otherPlan ->
+        match combined env state rowShape secondExpr with
+        | Some(leftPlan, otherPlan, rowShape) ->
             // UnionBy dedups by key; a key that is not plain columns is not translated (rather than
             // silently deduplicating whole rows).
             let subsetOpt =
                 match keyLambdaOpt with
                 | None -> Some None
                 | Some keyLambda -> PipelineStageParser.extractDistinctColumns keyLambda |> Option.map (Array.toList >> Some)
-            match subsetOpt, alignMembers (elementTypeOf secondExpr) state.Plan otherPlan with
-            | Some subset, Some(leftPlan, otherPlan) ->
+            match subsetOpt with
+            | Some subset ->
                 let unionPlan = LogicalPlan.Union(leftPlan, otherPlan, isAll = true)
                 continueWith { state with Plan = LogicalPlan.Distinct(unionPlan, subset, DistinctKeep.First, true) } rowShape tail
             | _ ->
@@ -143,8 +155,8 @@ module internal SetStages =
 
     /// Concat.
     let concat (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (secondExpr: Expression) : CompiledLogicalQuery =
-        match env.ResolveSequence secondExpr |> Option.bind (alignMembers (elementTypeOf secondExpr) state.Plan) with
-        | Some(leftPlan, otherPlan) ->
+        match combined env state rowShape secondExpr with
+        | Some(leftPlan, otherPlan, rowShape) ->
             continueWith { state with Plan = LogicalPlan.Union(leftPlan, otherPlan, isAll = true) } rowShape tail
         | None ->
             continueWith (fallback state) rowShape tail
