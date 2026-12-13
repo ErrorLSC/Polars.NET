@@ -388,27 +388,20 @@ module internal WindowAndMethodTranslator =
             else
                 target, args
 
+        // An explicit method that cannot be evaluated is untranslatable, never replaced by the default.
+        let quantile (qExpr: Expression) (methodOpt: QuantileMethod option) =
+            match eval ctx effectiveTarget, PartialEvaluator.tryEvaluate qExpr, methodOpt with
+            | Some targetS, Some qVal, Some method ->
+                try
+                    let q = Convert.ToDouble qVal
+                    Some(ScalarExpr.Aggregation(AggKind.Quantile(q, method), Some targetS, false))
+                with ConversionFailure ->
+                    None
+            | _ -> None
+
         match effectiveArgs with
-        | [ qExpr ] ->
-            match eval ctx effectiveTarget, PartialEvaluator.tryEvaluate qExpr with
-            | Some targetS, Some qVal ->
-                try
-                    let q = Convert.ToDouble qVal
-                    Some(ScalarExpr.Aggregation(AggKind.Quantile q, Some targetS, false))
-                with ConversionFailure ->
-                    None
-            | _ -> None
-
-        | [ qExpr; _methodExpr ] ->
-            match eval ctx effectiveTarget, PartialEvaluator.tryEvaluate qExpr with
-            | Some targetS, Some qVal ->
-                try
-                    let q = Convert.ToDouble qVal
-                    Some(ScalarExpr.Aggregation(AggKind.Quantile q, Some targetS, false))
-                with ConversionFailure ->
-                    None
-            | _ -> None
-
+        | [ qExpr ] -> quantile qExpr (Some QuantileMethod.Nearest)
+        | [ qExpr; methodExpr ] -> quantile qExpr (PartialEvaluator.tryEvaluate methodExpr |> Option.map quantileMethodOf)
         | _ -> None
 
     /// bool.Parse: "true" or "false" ignoring case and surrounding white space; null for other text (where .NET throws).

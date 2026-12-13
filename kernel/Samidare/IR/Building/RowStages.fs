@@ -58,17 +58,12 @@ module internal RowStages =
         | :? ParameterExpression as p when p.Name = lam.Parameters.[0].Name ->
             continueWith state rowShape tail
         | _ ->
-            let irPlan =
-                let p = lam.Parameters.[0]
-                tryWithSubqueries lam.Body (fun () -> extractProjections (makeCtx p.Type p.Name state.Plan) state.Plan lam.Body) (fun projs -> LogicalPlan.Project(state.Plan, projs))
-            match irPlan with
-            | Some plan -> continueWith { state with Plan = plan } RowShape.Empty tail
-            | None ->
             let p = lam.Parameters.[0]
             let ctx = makeCtx p.Type p.Name state.Plan
             // A projection that keeps the row's entities (a `let`, or F#'s re-wrapping of its
             // tuple rows) leaves their columns in place: it appends the computed members and
-            // moves the entities to their new paths in the row.
+            // moves the entities to their new paths in the row. Tried first: as a projection of its members alone, the
+            // row would lose the columns of its entities.
             let transparentRowOpt =
                 match tryExtractMemberBindings lam.Body with
                 | Some bindings when EntityPacking.isTransparentRowType lam.ReturnType ->
@@ -85,18 +80,27 @@ module internal RowStages =
                     else
                         match EntityPacking.tryReshapeRow named sides bindings with
                         | Some reshaped ->
-                            let translated =
-                                computedBindings
-                                |> List.choose (fun (name, expr) ->
-                                    ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> name, s))
-                            if translated.Length = computedBindings.Length then Some(translated, reshaped) else None
+                            let translate () =
+                                let translated =
+                                    computedBindings
+                                    |> List.choose (fun (name, expr) ->
+                                        ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> name, s))
+                                if translated.Length = computedBindings.Length then Some translated else None
+                            let append (columns: (string * ScalarExpr) list) =
+                                if columns.IsEmpty then state.Plan else LogicalPlan.WithColumns(state.Plan, columns)
+                            tryWithSubqueries lam.Body translate append
+                            |> Option.orElseWith (fun () -> translate () |> Option.map append)
+                            |> Option.map (fun plan -> plan, reshaped)
                         | None -> None
                 | _ -> None
 
             match transparentRowOpt with
-            | Some(withCols, reshaped) ->
-                let plan = if withCols.IsEmpty then state.Plan else LogicalPlan.WithColumns(state.Plan, withCols)
-                continueWith { state with Plan = plan } reshaped tail
+            | Some(plan, reshaped) -> continueWith { state with Plan = plan } reshaped tail
+            | None ->
+            let irPlan =
+                tryWithSubqueries lam.Body (fun () -> extractProjections ctx state.Plan lam.Body) (fun projs -> LogicalPlan.Project(state.Plan, projs))
+            match irPlan with
+            | Some plan -> continueWith { state with Plan = plan } RowShape.Empty tail
             | None ->
                 match extractProjections ctx state.Plan lam.Body with
                 | Some projs ->

@@ -192,7 +192,7 @@ type AggKind =
     | Median
     | Std of ddof: byte
     | Var of ddof: byte
-    | Quantile of prob: double
+    | Quantile of prob: double * interpolation: QuantileMethod
     | List
     | Len
 

@@ -510,7 +510,7 @@ internal static class PolarsScalarLowerer
         {
             case AggKind.Std std: return PolarsWrapper.Std(input, std.ddof);
             case AggKind.Var var: return PolarsWrapper.Var(input, var.ddof);
-            case AggKind.Quantile q: return PolarsWrapper.Quantile(input, q.prob, PlQuantileMethod.Nearest);
+            case AggKind.Quantile q: return PolarsWrapper.Quantile(input, q.prob, PolarsVocabulary.QuantileMethod(q.interpolation));
         }
         return kind.Tag switch
         {

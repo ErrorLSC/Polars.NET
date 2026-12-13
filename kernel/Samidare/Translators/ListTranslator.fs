@@ -224,6 +224,8 @@ module internal ListTranslator =
                     | :? System.Collections.IEnumerable as coll when coll.GetType() <> typeof<string> ->
                         let elemType = ClrTypeHelper.TryGetEnumerableElementType(coll.GetType())
                         if not (isNull elemType) && ClrTypeHelper.IsScalarType elemType then
+                            // A query's rows are read into the plan, which holds for the data of now only.
+                            if coll :? System.Linq.IQueryable then CompilationScope.Current.EvaluatedAtCompile <- true
                             return NullSemantics.inCollection itemS coll elemType
                         else
                             return! None
