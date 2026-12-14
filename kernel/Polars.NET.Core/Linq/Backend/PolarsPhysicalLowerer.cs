@@ -374,6 +374,55 @@ internal static class PolarsPhysicalLowerer
     }
 
     /// <summary>
+    /// The sides and keys of a join, with keys that hold decimals of one scale: Polars joins no others, and it gives a decimal
+    /// literal the scale of its digits, which the IR does not see. Only such keys ask for the native types, which costs the
+    /// typing of both inputs.
+    /// </summary>
+    private static (LazyFrameHandle Left, LazyFrameHandle Right, ExprHandle[] LeftOn, ExprHandle[] RightOn) WithDecimalKeysAligned(
+        SourceBinding[] sources, LogicalPlan.Join join, LazyFrameHandle left, LazyFrameHandle right)
+    {
+        ExprHandle[] leftOn = LowerAll(join.leftOn), rightOn = LowerAll(join.rightOn);
+        if (leftOn.Length != rightOn.Length || !AnyDecimal(join.left, join.leftOn) || !AnyDecimal(join.right, join.rightOn)) return (left, right, leftOn, rightOn);
+
+        var (leftTypes, rightTypes) = NodeSchemas(sources, join, () => (TypesOf(left, join.leftOn), TypesOf(right, join.rightOn)));
+        DataTypeHandle[] common = [.. leftTypes.Zip(rightTypes, NativeOpsApplier.CommonType)];
+        return (Cast(left, join.leftOn, leftOn, leftTypes), Cast(right, join.rightOn, rightOn, rightTypes), leftOn, rightOn);
+
+        static bool AnyDecimal(LogicalPlan input, FSharpList<ScalarExpr> keys)
+        {
+            var schema = IrOps.InferSchema(input);
+            return keys.Any(key => HoldsDecimal(IrOps.InferType(schema, key)));
+        }
+
+        static bool HoldsDecimal(LogicalType type) => type switch
+        {
+            LogicalType.Arrow { arrowType: Decimal128Type } => true,
+            LogicalType.ListOf list => HoldsDecimal(list.element),
+            LogicalType.StructOf st => st.fields.Any(static f => HoldsDecimal(f.Item2)),
+            _ => false,
+        };
+
+        static DataTypeHandle[] TypesOf(LazyFrameHandle input, FSharpList<ScalarExpr> keys) =>
+        [
+            .. NativeOpsApplier.GetLazySchemaFields(PolarsWrapper.LazySelect(PolarsWrapper.LazyClone(input),
+                [.. keys.Select(static (key, i) => PolarsWrapper.Alias(PolarsScalarLowerer.Lower(key), $"__key{i}"))])).Select(static f => f.Type),
+        ];
+
+        // A key that is a column is cast in the rows, so that the join still knows it as that column.
+        LazyFrameHandle Cast(LazyFrameHandle input, FSharpList<ScalarExpr> keys, ExprHandle[] on, DataTypeHandle[] types)
+        {
+            List<ExprHandle> columns = [];
+            foreach (var (key, i) in keys.Select(static (key, i) => (key, i)))
+            {
+                if (PolarsWrapper.DataTypeEq(types[i], common[i])) continue;
+                if (key is ScalarExpr.Column) columns.Add(NativeOpsApplier.As(PolarsScalarLowerer.Lower(key), types[i], common[i]));
+                else on[i] = NativeOpsApplier.As(on[i], types[i], common[i]);
+            }
+            return columns.Count == 0 ? input : PolarsWrapper.LazyWithColumns(input, [.. columns]);
+        }
+    }
+
+    /// <summary>
     /// An unpivot in the IR's order: one block per unpivoted column, in the order of the columns, each block in the
     /// input's order. The streaming engine unpivots morsel by morsel (every column of one morsel before the next
     /// morsel), so the rows are numbered first and sorted by their column's position, then their number.
@@ -493,11 +542,13 @@ internal static class PolarsPhysicalLowerer
             case LogicalPlan.Join j when !j.leftOn.IsEmpty && !j.leftOn.Tail.IsEmpty && (SharedNames(j.leftOn).Contains(true) || SharedNames(j.rightOn).Contains(true)):
                 return LowerJoinOnNamedKeys(j, Lower);
             case LogicalPlan.Join j:
+            {
+                var (left, right, leftOn, rightOn) = WithDecimalKeysAligned(sources, j, Lower(j.left), Lower(j.right));
                 return PolarsWrapper.Join(
-                    Lower(j.left),
-                    Lower(j.right),
-                    LowerAll(j.leftOn),
-                    LowerAll(j.rightOn),
+                    left,
+                    right,
+                    leftOn,
+                    rightOn,
                     PolarsVocabulary.JoinType(j.how),
                     j.suffix.OrNull()!,
                     PlJoinValidation.ManyToMany,
@@ -507,6 +558,7 @@ internal static class PolarsPhysicalLowerer
                     j.nullsEqual,
                     null,
                     0UL);
+            }
 
             case LogicalPlan.JoinAsOf a:
             {

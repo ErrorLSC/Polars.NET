@@ -166,4 +166,16 @@ public class LinqStepChainTests
             .Concat(df.AsQueryable<X>().Select(x => new { A = (decimal?)(x.K * 1.25m) })).ToList());
         Assert.Contains("12345678901234567890123", error.Message);
     }
+
+    /// <summary>Equal decimals are equal keys, whatever their scales: alone, beside another key and within an object.</summary>
+    [Fact]
+    public void Decimals_of_two_scales_as_keys()
+    {
+        Same((q, y) => q.Select(x => new { x.Id, A = x.K > 1 ? 2.5m : 3m }).Join(q.Select(x => new { x.Id, A = x.K * 1.25m }), l => l.A, r => r.A, (l, r) => new { l.Id, R = r.Id }).OrderBy(p => p.Id).ThenBy(p => p.R));
+        Same((q, y) => (from l in q.Select(x => new { x.Id, A = x.K > 1 ? 2.5m : 3m }) join r in q.Select(x => new { x.Id, A = x.K * 1.25m }) on l.A equals r.A into rs from r in rs.DefaultIfEmpty() select new { l.Id, A = (int)(l.A * 100), R = r == null ? -1 : (int)(r.A * 100) }).OrderBy(p => p.Id));
+        Same((q, y) => q.Select(x => new { x.Id, x.K, A = x.K > 1 ? 2.5m : 3m }).Join(q.Select(x => new { x.Id, x.K, A = x.K * 1.25m }), l => new { l.K, l.A }, r => new { r.K, r.A }, (l, r) => new { l.Id, R = r.Id }).OrderBy(p => p.Id).ThenBy(p => p.R));
+        Same((q, y) => q.Select(x => new { P = new { x.K, A = x.K > 1 ? 2.5m : 3m } }).Intersect(q.Select(x => new { P = new { x.K, A = x.K * 1.25m } })).Select(r => r.P.K));
+        Same((q, y) => q.Select(x => x.K > 1 ? 2.5m : 3m).Except(q.Select(x => x.K * 1.25m)).Select(v => (int)v));
+        Same((q, y) => q.Select(x => x.K > 1 ? 2.5m : 3m).Where(v => q.Select(x => x.K * 1.25m).Contains(v)).Count());
+    }
 }

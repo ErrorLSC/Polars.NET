@@ -54,19 +54,19 @@ internal static class NativeOpsApplier
             rightColumns[i] = byName ? aligned : PolarsWrapper.Alias(aligned, name);
         }
         return (widensLeft ? PolarsWrapper.LazySelect(left, leftColumns) : left, PolarsWrapper.LazySelect(right, rightColumns));
-
-        static ExprHandle As(ExprHandle column, DataTypeHandle from, DataTypeHandle to) =>
-            PolarsWrapper.DataTypeEq(from, to)
-                ? column
-                // A value with too many digits for the decimal of both is an error, not a null.
-                : PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(to), strict: HoldsDecimal(to), wrapNumerical: false);
     }
+
+    /// <summary>A column as another type. A value with too many digits for a decimal is an error, not a null.</summary>
+    public static ExprHandle As(ExprHandle column, DataTypeHandle from, DataTypeHandle to) =>
+        PolarsWrapper.DataTypeEq(from, to)
+            ? column
+            : PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(to), strict: HoldsDecimal(to), wrapNumerical: false);
 
     /// <summary>
     /// The type a column of both types has: number types widen, also as the elements of lists and the fields of structs (of the
     /// same names in the same order); of any other two, the left side's.
     /// </summary>
-    private static DataTypeHandle CommonType(DataTypeHandle left, DataTypeHandle right)
+    public static DataTypeHandle CommonType(DataTypeHandle left, DataTypeHandle right)
     {
         if (PolarsWrapper.DataTypeEq(left, right)) return left;
         var (leftKind, rightKind) = (PolarsWrapper.GetDataTypeKind(left), PolarsWrapper.GetDataTypeKind(right));

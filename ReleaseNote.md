@@ -539,6 +539,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * **Rows with an object within an object could be read wrong, silently**: once a row type had been read with a nested field of one column type (`long`), another result of the same row type with another (`int`) was read with the first one's width, which gave values of other rows or of unrelated memory. It concerned every way to read rows as objects, not LINQ alone.
 * A `Count()` within an object (`new Line(g.Count(), g.Key)`) has the type of its member, so `Intersect`, `Except` and `Union` of such objects work.
 * **`Concat`, `Union`, `Append` and `Prepend` rounded decimals, silently**, where the first sequence had fewer digits after the point: `prices.Prepend(3m)` made 1.50 a 2. Both sides keep their digits, also within objects and lists, and a value that does not fit the wider scale is an error.
+* `Join`, `Intersect`, `Except` and `Contains` match decimals of two scales (`price > 100 ? 2.5m : 3m` with a computed one). They failed with "datatypes of join keys don't match".
 * `FirstOrDefault()` and its like over no rows after `Cast<T>()` give the default of a value type. They threw a `NullReferenceException`.
 * Over the rows of a group whose key holds an object, an aggregate that read another value of the key (`g.Count(y => y.Price > g.Key.Limit)`) could read the wrong one, silently.
 * An entity may be the key of a `GroupBy` (`group order by customer into g select new { g.Key.Name, N = g.Count() }`). It failed.
