@@ -25,6 +25,28 @@ type internal RowSide =
     /// One entity, as (member, physical column) pairs.
     | Entity of (string * string) list
 
+/// A row of a group beside values of its group, for the clauses after it: a transparent identifier like those of query
+/// syntax (types are told to be one by their name), for more members than a tuple has. Only lambdas are written over it.
+[<AllowNullLiteral>]
+type internal GroupTransparentIdentifier<'T1, 'T2, 'T3, 'T4, 'T5, 'T6, 'T7, 'T8, 'T9, 'T10, 'T11, 'T12, 'T13, 'T14, 'T15, 'T16, 'T17>() =
+    member val Item1 = Unchecked.defaultof<'T1> with get, set
+    member val Item2 = Unchecked.defaultof<'T2> with get, set
+    member val Item3 = Unchecked.defaultof<'T3> with get, set
+    member val Item4 = Unchecked.defaultof<'T4> with get, set
+    member val Item5 = Unchecked.defaultof<'T5> with get, set
+    member val Item6 = Unchecked.defaultof<'T6> with get, set
+    member val Item7 = Unchecked.defaultof<'T7> with get, set
+    member val Item8 = Unchecked.defaultof<'T8> with get, set
+    member val Item9 = Unchecked.defaultof<'T9> with get, set
+    member val Item10 = Unchecked.defaultof<'T10> with get, set
+    member val Item11 = Unchecked.defaultof<'T11> with get, set
+    member val Item12 = Unchecked.defaultof<'T12> with get, set
+    member val Item13 = Unchecked.defaultof<'T13> with get, set
+    member val Item14 = Unchecked.defaultof<'T14> with get, set
+    member val Item15 = Unchecked.defaultof<'T15> with get, set
+    member val Item16 = Unchecked.defaultof<'T16> with get, set
+    member val Item17 = Unchecked.defaultof<'T17> with get, set
+
 /// Materializes whole entities held in flat columns as struct columns.
 ///
 /// A transparent join (`(x, y) => new { x, y }`) keeps both entities as flat columns and records, in the
@@ -154,7 +176,7 @@ module internal EntityPacking =
     let private transparentRowTypes = System.Collections.Concurrent.ConcurrentDictionary<Type, bool>()
 
     let isTransparentRowType (t: Type) =
-        transparentRowTypes.GetOrAdd(t, fun t -> isAnonymousType t || isFSharpAnonymousObject t || isSystemTuple t)
+        transparentRowTypes.GetOrAdd(t, fun t -> isAnonymousType t || isFSharpAnonymousObject t || isSystemTuple t || t.Name.StartsWith("GroupTransparentIdentifier`", StringComparison.Ordinal))
 
     /// The members of a row: Item1..ItemN for a System tuple (fields of a ValueTuple), otherwise the model
     /// properties.

@@ -111,6 +111,7 @@ public class LinqOrderTests
     public void Elements_The_GroupBy_Selects()
     {
         AssertSame(q => q.GroupBy(x => x.V % 2, x => x.Id).SelectMany(g => g.Take(2)));
+        AssertSame(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.Where(x => g.Any(y => y.V > x.V))));
         AssertSame(q => q.GroupBy(x => x.V % 2, x => x.V * 2).SelectMany(g => g.Where(v => v > 4).OrderByDescending(v => v).Take(2), (g, v) => new { g.Key, v }));
         AssertSame(q => q.GroupBy(x => x.V % 2, x => x.V).SelectMany(g => g.OrderBy(v => v).Select(v => v + 1)));
         AssertSame(q => q.GroupBy(x => x.V % 2, x => new { x.Id, W = x.V * 2 }).SelectMany(g => g.Skip(1), (g, t) => new { g.Key, t.W }));
@@ -124,7 +125,6 @@ public class LinqOrderTests
     {
         AssertRefused(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Take(1)));
         AssertRefused(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.Reverse().Take(1)));
-        AssertRefused(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.Where(x => g.Any(y => y.V > x.V))));
     }
 
     /// <summary>Orderings and slices at random, over the rows and over the elements of each group.</summary>

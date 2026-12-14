@@ -393,8 +393,11 @@ module internal GroupStages =
                 let ordered = LogicalPlan.Sort(plan, ascending group :: run @ ties)
                 Some(LogicalPlan.Project(ordered, columns |> List.map (fun c -> c, ScalarExpr.Column c)), selection)
             | LinqStage.Filter predicate :: rest when selection.IsNone ->
-                ExprTranslator.tryTranslateToScalar (contextOf predicate) predicate.Body
-                |> Option.bind (fun condition -> apply (LogicalPlan.Filter(plan, condition)) run ties None rest)
+                let translate () = ExprTranslator.tryTranslateToScalar (contextOf predicate) predicate.Body
+                let filtered (condition: ScalarExpr) = LogicalPlan.Filter(plan, condition)
+                tryWithSubqueries predicate.Body translate filtered
+                |> Option.orElseWith (fun () -> translate () |> Option.map filtered)
+                |> Option.bind (fun plan -> apply plan run ties None rest)
             | LinqStage.Sort(key, isDesc, nullsLast, breaksTies) :: rest when selection.IsNone ->
                 RowStages.sortOrders (contextOf key) key isDesc nullsLast
                 |> Option.bind (fun orders ->
@@ -459,10 +462,23 @@ module internal GroupStages =
         if readsGroup then None else Some(Expression.Lambda(body, row))
 
     /// A SelectMany over the rows of each group: `(g, x) => ..` selects from the row and the key of its group.
-    let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) (elementOpt: LambdaExpression option) (groupValues: (string * LambdaExpression) list) : CompiledLogicalQuery =
+    let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) (elementOpt: LambdaExpression option) (groups: GroupReading) : CompiledLogicalQuery =
         let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
-        let groupValues = ResizeArray groupValues
+        let groupValues = ResizeArray groups.Values
         let row = keySelector.Parameters.[0]
+        // The lambdas of the operators, over the rows like theirs where they read the elements of the group.
+        let overElements (l: LambdaExpression) =
+            GroupSource.readingElements groups keySelector l.Parameters.[0] groups.Group l.Body |> Option.map (fun body -> Expression.Lambda(body, l.Parameters))
+        let innerStages =
+            innerStages
+            |> List.map (fun stage ->
+                let written =
+                    match stage with
+                    | LinqStage.Filter l -> overElements l |> Option.map LinqStage.Filter
+                    | LinqStage.Project l -> overElements l |> Option.map LinqStage.Project
+                    | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> overElements l |> Option.map (fun l -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies))
+                    | other -> Some other
+                written |> Option.defaultValue (LinqStage.Unsupported(string stage)))
         let scalarColumn = match columns with [ column ] when ClrTypeHelper.IsSupportedSimpleType row.Type -> Some column | _ -> None
         // Beside the values of the group, the one column of rows that are a single value needs its name.
         let named (l: LambdaExpression) =
@@ -488,7 +504,11 @@ module internal GroupStages =
                     | None -> group, Some
                 let overRow (body: Expression) =
                     let known = groupValues.Count
-                    let written = overRows body |> Option.bind (fun body -> tryOverRow keySelector selection group element (PipelineStageParser.readingGroup groupValues group None body))
+                    let written =
+                        overRows body
+                        |> Option.map (PipelineStageParser.readingGroup groupValues group None)
+                        |> Option.bind (GroupSource.readingElements groups keySelector row group)
+                        |> Option.bind (tryOverRow keySelector selection group element)
                     if written.IsNone then groupValues.RemoveRange(known, groupValues.Count - known)
                     written |> Option.map EntityKeys.reduced
                 match overRow result.Body with
@@ -500,15 +520,18 @@ module internal GroupStages =
                     |> Option.bind (fun stages ->
                         if groupValues.Count = 0 then
                             Some(None, stages)
-                        elif groupValues.Count > 6 then
+                        elif groupValues.Count > 16 then
                             CompilationScope.Current.FallbackReason <-
-                                Some "The clauses after the rows of a group read more than 6 values of it. Select the values with the rows first: from x in g select new { x, Total = g.Sum(..), .. }."
+                                Some "The clauses after the rows of a group read more than 16 values of it. Select the values with the rows first: from x in g select new { x, Total = g.Sum(..), .. }."
                             None
                         else
                             let columnOf (name: string, value: LambdaExpression) = Expression.Parameter(value.ReturnType, "__key_col_" + name)
                             let values = groupValues |> Seq.map columnOf |> Array.ofSeq
                             let types = [| yield row.Type; for value in values do yield value.Type |]
-                            let rowType = Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+                            let isTuple = types.Length <= 7
+                            let rowType =
+                                if isTuple then Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+                                else typedefof<GroupTransparentIdentifier<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType(Array.append types (Array.create (17 - types.Length) typeof<bool>))
                             let made = Expression.Parameter(rowType, "__row")
                             let overMade (body: Expression) =
                                 overRow body
@@ -517,13 +540,16 @@ module internal GroupStages =
                                         { new ExpressionVisitor() with
                                             override _.VisitParameter p =
                                                 if obj.ReferenceEquals(p, row) then
-                                                    Expression.Field(made, "Item1")
+                                                    Expression.PropertyOrField(made, "Item1")
                                                 else
                                                     match values |> Array.tryFindIndex (fun value -> value.Name = p.Name) with
-                                                    | Some i -> Expression.Field(made, $"Item{i + 2}")
+                                                    | Some i -> Expression.PropertyOrField(made, $"Item{i + 2}")
                                                     | None -> p }.Visit l.Body
                                     Expression.Lambda(body, made))
-                            let make = Expression.New(rowType.GetConstructor types, [| yield row :> Expression; for value in values do yield value :> Expression |])
+                            let held = [| yield row :> Expression; for value in values do yield value :> Expression |]
+                            let make: Expression =
+                                if isTuple then Expression.New(rowType.GetConstructor types, held)
+                                else Expression.MemberInit(Expression.New rowType, held |> Array.mapi (fun i value -> Expression.Bind(rowType.GetProperty($"Item{i + 1}", System.Reflection.BindingFlags.Instance ||| System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.NonPublic), value) :> MemberBinding))
                             writeOverParts overMade result.Body tail |> Option.map (fun stages -> Some(Expression.Lambda(make, row)), stages))
         // The values of whole groups, beside each of their rows before any operator takes rows away.
         let withGroupValues () =

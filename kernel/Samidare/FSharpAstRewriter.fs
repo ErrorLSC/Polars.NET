@@ -908,7 +908,7 @@ module internal FSharpAst =
         if t.IsGenericType then t.GetGenericTypeDefinition().FullName else t.Name
 
     /// The Queryable counterpart of an Enumerable (or Queryable) operator, instantiated with `typeArgs`.
-    let private toQueryableMethod (m: MethodInfo) (typeArgs: Type[]) : MethodInfo option =
+    let toQueryableMethod (m: MethodInfo) (typeArgs: Type[]) : MethodInfo option =
         let defParams = m.GetGenericMethodDefinition().GetParameters()
 
         typeof<Queryable>.GetMethods(BindingFlags.Public ||| BindingFlags.Static)

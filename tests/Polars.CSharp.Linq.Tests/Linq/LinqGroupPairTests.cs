@@ -1,0 +1,176 @@
+using System.Collections;
+using System.Runtime.CompilerServices;
+using Polars.CSharp.Linq;
+using Polars.NET.Core.Exceptions;
+
+namespace Polars.CSharp.Tests.Linq;
+
+/// <summary>
+/// Pairs within a group (<c>from a in g from b in g where a.Id &lt; b.Id</c>) and values of a group that read one of its elements
+/// (<c>g.Count(z => z.V > x.V)</c>), compared with LINQ to Objects.
+/// </summary>
+public class LinqGroupPairTests
+{
+    private enum E { C = 0, A = 5, B = 2 }
+    private record X(int Id, int K, string N, int V, double D, int? O, E E, char C, int[] L);
+    private record Y(int Id, string Name);
+
+    private static readonly X[] Rows =
+    [
+        new(1, 1, "a", 5, 1.5, null, E.B, 'q', [1, 2]), new(2, 2, "b", 3, double.NaN, null, E.C, 'a', []), new(3, 1, "b", 5, 0.5, null, E.A, 'b', [3]),
+        new(4, 3, "c", 9, 2, 7, E.A, 'c', [4, 4]), new(5, 2, "b", 1, -1, 4, E.C, 'z', [5]), new(6, 1, "a", 2, double.NaN, 2, E.C, 'a', [1]),
+        new(7, 4, "d", 8, double.NaN, null, E.B, 'd', []), new(8, 4, "e", 8, double.NaN, null, E.A, 'e', [9, 8, 7]),
+    ];
+
+    private static readonly Y[] Names = [new(1, "one"), new(2, "two"), new(3, "three"), new(4, "four"), new(5, "five")];
+
+    private static string Text(object value) => value switch
+    {
+        null => "null",
+        string s => s,
+        X x => $"X{x.Id}",
+        ITuple t => $"({string.Join(",", Enumerable.Range(0, t.Length).Select(i => Text(t[i])))})",
+        IEnumerable e => $"[{string.Join(" ", e.Cast<object>().Select(Text))}]",
+        _ when value.GetType().Name.Contains("AnonymousType") => $"{{{string.Join(",", value.GetType().GetProperties().Select(p => $"{p.Name}={Text(p.GetValue(value))}"))}}}",
+        _ => value.ToString(),
+    };
+
+    private static void Same(Func<IQueryable<X>, IQueryable<Y>, object> query, [CallerArgumentExpression(nameof(query))] string shape = "")
+    {
+        string expected = Outcome(query, Rows.AsQueryable(), Names.AsQueryable()), actual = InEngine(query);
+        Assert.True(expected == actual, $"{shape}\nexpected {expected}\nactual   {actual}");
+    }
+
+    /// <summary>The result, or the type of the exception it fails with.</summary>
+    private static string Outcome(Func<IQueryable<X>, IQueryable<Y>, object> query, IQueryable<X> rows, IQueryable<Y> names)
+    {
+        try { return Text(query(rows, names)); }
+        catch (ArgumentException failure) { return failure.GetType().Name; }
+    }
+
+    private static string InEngine(Func<IQueryable<X>, IQueryable<Y>, object> query)
+    {
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        return Outcome(query, rows.AsQueryable<X>(), names.AsQueryable<Y>());
+    }
+
+    [Fact]
+    public void Pairs_within_a_group()
+    {
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id select new { a, b });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id orderby b.Id descending, a.Id select new { g.Key, A = a.Id, B = b.Id, n = g.Count() });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id && g.Count() > 2 select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g.Where(b => b.Id > a.Id) select new { A = a.Id, B = b.Id, g.Key });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g.Where(b => b.Id > a.Id).DefaultIfEmpty() select new { A = a.Id, B = b == null ? 0 : b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g.Where(b => b.Id > a.Id).OrderByDescending(b => b.V).ThenBy(b => b.Id).Take(1) select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g from c in g where a.Id < b.Id && b.Id < c.Id select new { A = a.Id, B = b.Id, C = c.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id group b by a.Id into h select new { h.Key, n = h.Count() });
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g, (g, a) => new { g, a }).SelectMany(t => t.g, (t, b) => new { t.a, b }).Where(p => p.a.Id < p.b.Id).Select(p => new { A = p.a.Id, B = p.b.Id }));
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g, (g, a) => new { g, a }).SelectMany(t => t.g.Where(b => b.Id > t.a.Id)).Select(b => b.Id));
+        Same((q, y) => from g in q.GroupBy(x => x.K) where g.Count() > 1 from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K).OrderByDescending(g => g.Count()).Take(1) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) let m = g.Max(z => z.V) from a in g from b in g where a.Id < b.Id && a.V == m select new { A = a.Id, B = b.Id, m });
+    }
+
+    /// <summary>Nulls and NaNs are keys like others; so is an entity that is missing.</summary>
+    [Fact]
+    public void The_rows_of_a_group_share_its_key()
+    {
+        Same((q, y) => from g in q.GroupBy(x => x.O) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.D) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => (double?)(x.K == 3 ? null : x.D)) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => (float)x.D) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => new { x.K, x.O }) from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => new { M = x.V % 2, x.O }) from a in g from b in g where a.Id < b.Id select new { g.Key.M, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.E) from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.C) from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.N) from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.N == "b") from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.GroupBy(x => new { p = new { x.K, M = x.V % 2 } }) from a in g from b in g where a.Id < b.Id select new { g.Key.p.K, A = a.Id, B = b.Id });
+        Same((q, y) => from g in (from x in q join k in y on x.K equals k.Id select new { x, k }).GroupBy(p => p.k) from a in g from b in g where a.x.Id < b.x.Id select new { g.Key, A = a.x.Id, B = b.x.Id });
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.Id, B = b.Id });
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g from a in g select new { a.Id, c = g.Count(z => z.Id < a.Id) });
+    }
+
+    [Fact]
+    public void Values_of_a_group_read_the_element()
+    {
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) + 1, n = g.Count(), s = g.Sum(z => z.V) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.Count(z => z.V > x.V) == 0 select new { x.Id, g.Key });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where !g.Any(z => z.V > x.V) select x.Id);
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.All(z => z.V <= x.V) select x);
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, S = g.Where(z => z.Id < x.Id).Sum(z => z.V) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, M = g.Where(z => z.Id < x.Id).Max(z => (int?)z.V) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, M = g.Where(z => z.Id < x.Id).Select(z => (int?)z.V).Max() });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, M = g.Where(z => z.Id < x.Id).Select(z => z.V).Sum() });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, P = g.Where(z => z.Id < x.Id).OrderByDescending(z => z.Id).Select(z => z.N).FirstOrDefault() });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, P = g.Where(z => z.Id < x.Id).OrderByDescending(z => z.Id).FirstOrDefault() });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g let r = g.Count(z => z.V > x.V) where r < 2 orderby g.Key, r, x.Id select new { g.Key, r, x.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g orderby g.Count(z => z.V > x.V), x.Id select x.Id);
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.Count(z => z.V > x.V && z.Id > g.Key) == 0 select x.Id);
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.Select(z => z.V).Contains(x.V + 2) select x.Id);
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, L = g.Where(z => z.Id < x.Id).Select(z => z.Id).ToList() });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, A = g.Where(z => z.Id <= x.Id).Average(z => z.V) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, A = g.Min(z => Math.Abs(z.V - x.V)) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where x.V > g.Where(z => z.Id != x.Id).Select(z => z.V).DefaultIfEmpty().Max() select x.Id);
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.Count(z => z.V > x.V) == 0 join k in y on x.K equals k.Id select new { k.Name, x.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V), S = g.Count(z => z.V < x.V), U = g.Count(z => z.Id < x.Id && z.V == x.V) });
+    }
+
+    [Fact]
+    public void So_do_the_steps_within_a_group_and_groups_of_chosen_elements()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Where(x => g.Count(z => z.V > x.V) == 0)));
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Where(x => !g.Any(z => z.V > x.V)).Select(x => new { x.Id, g.Key })));
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Where(x => g.Count(z => z.V > x.V) < 2).OrderBy(x => x.V).Take(1), (g, x) => new { g.Key, x.Id }));
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Select(x => new { x.Id, R = g.Count(z => z.V > x.V) })));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => g.Count(w => w > v) == 0), (g, v) => new { g.Key, v }));
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => x.V) from a in g from b in g where a < b select new { g.Key, a, b });
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => new { x.Id, W = x.V * 2 }) from a in g from b in g where a.Id < b.Id select new { g.Key, A = a.W, B = b.W });
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => new { x.Id, W = x.V * 2 }) from a in g select new { a.Id, R = g.Count(b => b.W > a.W) });
+        Same((q, y) => from g in q.Select(x => x.V).GroupBy(v => v % 2) from v in g where g.Count(w => w > v) == 0 select new { g.Key, v });
+        Same((q, y) => from g in q.Select(x => x.V).GroupBy(v => v % 2) from v in g from w in g where v < w select new { v, w });
+    }
+
+    [Fact]
+    public void The_grouped_rows_are_a_query()
+    {
+        Same((q, y) => from g in q.Where(x => x.V > 2).GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in q.OrderByDescending(x => x.Id).Take(5).GroupBy(x => x.K) from a in g from b in g select new { A = a.Id, B = b.Id });
+        Same((q, y) => from g in (from x in q join k in y on x.K equals k.Id select new { x.Id, k.Name, x.V }).GroupBy(p => p.Name) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) });
+        Same((q, y) => y.Select(k => new { k.Id, n = (from g in q.Where(b => b.K == k.Id).GroupBy(b => b.N) from x in g from z in g where x.Id < z.Id select x).Count() }));
+        Same((q, y) => q.Select(x => new { x.Id, x.K, W = x.V * 2 }).GroupBy(p => p.K).SelectMany(g => g, (g, p) => new { p.Id, R = g.Count(z => z.W > p.W) }));
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id select 1).Count());
+        Same((q, y) => from g in q.GroupBy(x => x.K) from a in g from t in a.L where g.Any(z => z.Id == t) select new { a.Id, t });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, Top = g.Where(z => z.V == g.Max(w => w.V)).Count(z => z.Id != x.Id) });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g from k in y.Where(k => k.Id == g.Count(z => z.V > x.V)) select new { x.Id, k.Name });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g from k in y where g.Any(z => z.V == k.Id) select new { x.Id, k.Name });
+    }
+
+    [Fact]
+    public void Pairs_are_a_join()
+    {
+        using var rows = DataFrame.From<X>(Rows);
+        var pairs = from g in rows.AsQueryable<X>().GroupBy(x => x.D) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id };
+        var plan = ((Kaminari.Samidare.IQueryExplainable)pairs).InspectPlan(true);
+        Assert.False(plan.IsFullFallback || plan.HasClientPredicates || plan.HasClientProjection || plan.HasUdf, plan.FormatReport());
+        Assert.Contains("INNER JOIN", plan.NativePlan);
+    }
+
+    [Fact]
+    public void What_needs_the_group_as_a_list_is_refused()
+    {
+        Refused((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g, (a, b) => new { A = a.Id, B = b.Id })));
+        Refused((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.Contains(x) select x.Id);
+        Refused((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.OrderBy(x => g.Count(z => z.V > x.V)).Take(1), (g, x) => new { g.Key, x.Id }));
+        Refused((q, y) => from a in q from g in q.Where(b => b.K == a.K).GroupBy(b => b.N) from x in g where g.Count(z => z.V > x.V) == 0 select new { a.Id, B = x.Id });
+        // The rows of another group each time they are read.
+        Refused((q, y) => from g in q.Shuffle().GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id select a.Id);
+    }
+
+    private static void Refused(Func<IQueryable<X>, IQueryable<Y>, object> query) => Assert.Throws<PolarsPushdownException>(() => InEngine(query));
+}

@@ -714,6 +714,43 @@ module internal WindowAndMethodTranslator =
                 not m.ReturnType.IsEnum
             | _ -> false)
 
+    /// `a.Equals(b)` and `object.Equals(a, b)` of two numbers, characters, dates or other single values of one type, as `==`
+    /// but for NaN, which equals itself here (as the engine has it), and `a.CompareTo(b)` of types whose CompareTo gives -1, 0
+    /// or 1 (that of a byte or a char gives a difference). None for other calls.
+    let private tryTranslateValueComparison (valueOf: Expression -> ScalarExpr option) (m: MethodInfo) (target: Expression) (args: Expression list) : (unit -> ScalarExpr option) option =
+        let core (e: Expression) = ClrTypeHelper.UnwrapCoreType e.Type
+        let typed (e: Expression) =
+            match unboxed e with
+            | :? ConstantExpression as c when c.Type = typeof<obj> && not (isNull c.Value) -> Expression.Constant c.Value :> Expression
+            | e -> e
+        let isValue (e: Expression) = let t = core e in t.IsValueType && not t.IsEnum && ClrTypeHelper.IsSupportedSimpleType t
+        let operands =
+            match target, args with
+            | null, [ a; b ] when m.DeclaringType = typeof<obj> -> Some(typed a, typed b)
+            | target, [ b ] when not (isNull target) -> Some(target, typed b)
+            | _ -> None
+        let ofOneType = operands |> Option.filter (fun (a, b) -> isValue a && core a = core b)
+        match m.Name, ofOneType with
+        | "Equals", Some(a, b) when NaNSemantics.isFloatingClrType a.Type ->
+            Some(fun () -> Option.map2 (fun l r -> NullSemantics.equality true (a.Type, l) (b.Type, r)) (valueOf a) (valueOf b))
+        | "Equals", Some(a, b) ->
+            let lifted (e: Expression) = if e.Type = a.Type || isNull (Nullable.GetUnderlyingType a.Type) && isNull (Nullable.GetUnderlyingType b.Type) then e else Expression.Convert(e, typedefof<Nullable<_>>.MakeGenericType(core a)) :> Expression
+            Some(fun () -> valueOf (Expression.Equal(lifted a, lifted b)))
+        | "CompareTo", Some(a, b) when isNull (Nullable.GetUnderlyingType a.Type) && isNull (Nullable.GetUnderlyingType b.Type) ->
+            let t = a.Type
+            let isSign = List.contains t [ typeof<int>; typeof<int64>; typeof<uint32>; typeof<uint64>; typeof<decimal>; typeof<float>; typeof<float32> ] || ClrTypeHelper.IsTemporalType t
+            // NaN comes before the numbers.
+            let ordered (s: ScalarExpr) = if NaNSemantics.isFloatingClrType t then ScalarExpr.Function(ScalarFunction.FloatOrderKey, [ s ], LogicalTypes.Int64) else s
+            let number (n: int) = ScalarExpr.Literal(LiteralValue.Int32 n)
+            if isSign then
+                Some(fun () ->
+                    Option.map2 (fun l r ->
+                        let l, r = ordered l, ordered r
+                        ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, l, r), number 1, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, l, r), number -1, number 0))) (valueOf a) (valueOf b))
+            else
+                None
+        | _ -> None
+
     let private isOptionType (t: Type) = let struct (_, kind) = ClrTypeHelper.GetOptionalInfo t in kind <> OptionalKind.None
 
     /// F#'s Option.defaultValue and ValueOption.defaultValue of a scalar: the option's column is null for None.
@@ -752,6 +789,8 @@ module internal WindowAndMethodTranslator =
         // A chain over a MatchCollection that has no native form runs whole as a UDF.
         if RegexTranslator.readsMatchCollection effectiveTarget then
             None
+        elif (tryTranslateValueComparison (eval ctx) m target args).IsSome then
+            (tryTranslateValueComparison (eval ctx) m target args).Value ()
         elif (m.Name = "IsNull" || m.Name = "isNull") && args.Length = 1 then
             eval ctx args.Head
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)

@@ -13,6 +13,18 @@ module internal LinqConstants =
     [<Literal>]
     let DefaultLeftSuffix = "_left"
 
+/// What the stages within a group and the result after them read of the group beside its key.
+[<NoComparison; NoEquality>]
+type GroupReading =
+    {
+        /// Values of the whole group, as columns of these names.
+        Values: (string * LambdaExpression) list
+        /// The group in the lambdas of the stages, where they read its elements.
+        Group: ParameterExpression
+        /// The rows that are grouped.
+        Source: Expression
+    }
+
 /// Linear representation of query expressions before optimization/fusion
 [<RequireQualifiedAccess>]
 type LinqStage =
@@ -71,8 +83,7 @@ type LinqStage =
         resSelectorOpt: LambdaExpression option *
         /// What the grouping makes of a row (`GroupBy(x => x.Key, x => x.Value)`): the groups of the result selector hold it.
         elementOpt: LambdaExpression option *
-        /// Values of the whole group that the stages and the result read, as columns of these names.
-        groupValues: (string * LambdaExpression) list
+        groups: GroupReading
     | GroupByWithResult of LambdaExpression * LambdaExpression
     | GroupByWithElementAndResult of
         keySelector: LambdaExpression *

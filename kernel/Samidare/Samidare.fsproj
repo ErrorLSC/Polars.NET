@@ -89,6 +89,7 @@
     <Compile Include="IR/Building/RowStages.fs" />
     <Compile Include="IR/Building/GroupRows.fs" />
     <Compile Include="IR/Building/EntityKeys.fs" />
+    <Compile Include="IR/Building/GroupSource.fs" />
     <Compile Include="IR/Building/GroupStages.fs" />
     <Compile Include="IR/Building/JoinStages.fs" />
     <Compile Include="IR/Building/SetStages.fs" />

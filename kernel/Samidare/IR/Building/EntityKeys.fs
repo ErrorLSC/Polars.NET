@@ -85,6 +85,10 @@ module internal EntityKeys =
     let flat (key: LambdaExpression) : LambdaExpression =
         tryFlatten (fun _ -> false) key |> Option.map fst |> Option.defaultWith (fun () -> PipelineStageParser.spelledKey key)
 
+    /// The same, each value one that may be null: those of an entity that is missing are, and equal those of another.
+    let flatNullable (key: LambdaExpression) : LambdaExpression =
+        tryFlatten (fun _ -> true) key |> Option.map fst |> Option.defaultWith (fun () -> PipelineStageParser.spelledKey key)
+
     let private (|Null|_|) (e: Expression) =
         match ExpressionPatterns.unwrap e with
         | :? ConstantExpression as c when isNull c.Value -> Some()

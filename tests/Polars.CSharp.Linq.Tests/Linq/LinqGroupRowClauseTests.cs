@@ -217,14 +217,23 @@ public class LinqGroupRowClauseTests
         Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Where(x => x.V < g.Count()), (g, x) => Own(g.Key, x.V)));
     }
 
+    /// <summary>A row beside up to 16 values of its group.</summary>
+    [Fact]
+    public void Many_values_of_a_group_in_the_clauses_after_it()
+    {
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { v0 = g.Count(), v1 = g.Sum(z => z.V), v2 = g.Min(z => z.V), v3 = g.Max(z => z.V), v4 = g.Average(z => z.V), v5 = g.Min(z => z.Id), x.Id, x });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { v0 = g.Count(), v1 = g.Sum(z => z.V), v2 = g.Min(z => z.V), v3 = g.Max(z => z.V), v4 = g.Average(z => z.V), v5 = g.Min(z => z.Id), v6 = g.Max(z => z.Id), x.Id, x });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { v0 = g.Count(), v1 = g.Sum(z => z.V), v2 = g.Min(z => z.V), v3 = g.Max(z => z.V), v4 = g.Average(z => z.V), v5 = g.Min(z => z.Id), v6 = g.Max(z => z.Id), v7 = g.Sum(z => z.Id), v8 = g.Min(z => z.N), v9 = g.Max(z => z.N), v10 = g.Average(z => z.Id), v11 = g.Count(z => z.V > 2), v12 = g.Max(z => z.O), v13 = g.Min(z => z.O), v14 = g.Any(z => z.V > 5), v15 = g.Sum(z => z.V * z.Id), x.Id, x });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g orderby x.Id where g.Max(z => z.V) > 2 && x.V > g.Min(z => z.V) select new { v0 = g.Count(), v1 = g.Sum(z => z.V), v2 = g.Min(z => z.V), v3 = g.Max(z => z.V), v4 = g.Average(z => z.V), v5 = g.Min(z => z.Id), v6 = g.Max(z => z.Id), v7 = g.Sum(z => z.Id), x.Id, x });
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g join k in y on x.K equals k.Id orderby g.Count(), k.Name, x.Id select new { k, x, a = g.Sum(z => z.V), b = g.Min(z => z.V), c = g.Max(z => z.V), d = g.Average(z => z.V), e = g.Min(z => z.Id), f = g.Max(z => z.Id) });
+    }
+
     [Fact]
     public void What_still_needs_the_group_is_refused()
     {
-        Refused(q => from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) });
         Refused(q => from g in q.GroupBy(x => x.K) from x in g where x.V == g.Max(z => z.V) group x by x.N);
-        Refused(q => from g in q.GroupBy(x => x.K) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id });
         // More values than a row carries; of the rows themselves any number.
-        Refused(q => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { a = g.Count(), b = g.Sum(z => z.V), c = g.Min(z => z.V), d = g.Max(z => z.V), e = g.Average(z => z.V), f = g.Min(z => z.Id), h = g.Max(z => z.Id), x.Id });
+        Refused(q => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { v0 = g.Count(), v1 = g.Sum(z => z.V), v2 = g.Min(z => z.V), v3 = g.Max(z => z.V), v4 = g.Average(z => z.V), v5 = g.Min(z => z.Id), v6 = g.Max(z => z.Id), v7 = g.Sum(z => z.Id), v8 = g.Min(z => z.N), v9 = g.Max(z => z.N), v10 = g.Average(z => z.Id), v11 = g.Count(z => z.V > 2), v12 = g.Max(z => z.O), v13 = g.Min(z => z.O), v14 = g.Any(z => z.V > 5), v15 = g.Sum(z => z.V * z.Id), v16 = g.Max(z => z.V + z.Id), x.Id, x });
     }
 
     /// <summary><c>GroupBy(x => x.K, x => x.V)</c>: the group holds the elements, its key and aggregates are read beside them.</summary>
@@ -290,6 +299,6 @@ public class LinqGroupRowClauseTests
         Same((q, y) => from g in q.GroupBy(x => x.K, x => x.V) from v in g group v by g.Count() into h orderby h.Key select new { h.Key, S = h.Sum() });
         Same((q, y) => y.Select(k => new { k.Id, M = q.Where(x => x.K == k.Id).GroupBy(x => x.N, x => x.V).SelectMany(g => g.Where(v => v == g.Max())).Sum() }));
         Same((q, y) => y.Select(k => new { k.Id, M = q.GroupBy(x => x.N, x => x.V).SelectMany(g => g.Where(v => v == g.Max())).Count(v => v > k.Id) }));
-        Refused(q => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => g.Count(w => w == v) > 1)));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => g.Count(w => w == v) > 1)));
     }
 }

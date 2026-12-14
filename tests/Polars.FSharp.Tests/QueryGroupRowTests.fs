@@ -221,3 +221,37 @@ module QueryGroupRowTests =
     let ``A key asked whether it is null`` () =
         assertNative (fun sales _ ->
             sales.GroupBy(fun s -> {| Shop = s.Shop; Item = s.Item |}).Where(fun g -> not (isNull (box g.Key))).Select(fun g -> {| Shop = g.Key.Shop; Count = g.Count() |}))
+
+    [<Fact>]
+    let ``Pairs within a group`` () =
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for a in g do
+            for b in g do
+            where (a.Id < b.Id)
+            select (g.Key, a.Id, b.Id) })
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Rate into g
+            for a in g do
+            for b in g do
+            where (a.Id < b.Id)
+            select {| A = a.Id; B = b.Id |} })
+
+    [<Fact>]
+    let ``A value of a group reads the element`` () =
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            where (g.Count(fun z -> z.Price > x.Price) = 0)
+            select (g.Key, x.Id) })
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            where (not (g.Any(fun z -> z.Price > x.Price)))
+            select {| Shop = g.Key; Id = x.Id; Count = g.Count() |} })
+        assertNative (fun sales _ ->
+            sales.GroupBy(fun s -> s.Shop).SelectMany(fun g -> g.Where(fun x -> g.Count(fun z -> z.Price > x.Price) < 2)))

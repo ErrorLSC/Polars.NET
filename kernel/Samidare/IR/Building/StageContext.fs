@@ -41,11 +41,20 @@ module internal StageContext =
         | ClientResidual.RowOps ops -> { state with Residual = ClientResidual.RowOps(ops @ [ op ]) }
         | ClientResidual.LinqToObjects -> state
 
+    /// Whether a lambda reads the row of a query around this one, which a step on the client does not have.
+    let private readsRowAround (lam: LambdaExpression) = not (ExpressionPatterns.freeParameters lam).IsEmpty
+
+    let private refuseRowAround (lam: LambdaExpression) (state: CompiledLogicalQuery) =
+        CompilationScope.Current.FallbackReason <- Some $"A step that reads the row of a query around it is not translated: {lam.Body}"
+        fallback state
+
     let clientFilter (rowShape: RowShape) (lam: LambdaExpression) (state: CompiledLogicalQuery) : CompiledLogicalQuery =
-        appendClientOp rowShape (ClientRowOp.Filter(PipelineStageParser.compileClientPredicate lam, lam)) state
+        if readsRowAround lam then refuseRowAround lam state
+        else appendClientOp rowShape (ClientRowOp.Filter(PipelineStageParser.compileClientPredicate lam, lam)) state
 
     let clientMap (rowShape: RowShape) (lam: LambdaExpression) (state: CompiledLogicalQuery) : CompiledLogicalQuery =
-        appendClientOp rowShape (ClientRowOp.Map(PipelineStageParser.compileToBoxedFunc lam, lam)) state
+        if readsRowAround lam then refuseRowAround lam state
+        else appendClientOp rowShape (ClientRowOp.Map(PipelineStageParser.compileToBoxedFunc lam, lam)) state
 
     /// Splits a join result selector `(o, i) => body` that cannot be projected natively into a transparent
     /// `(o, i) => (o, i)` join followed by `t => body[o := t.Item1, i := t.Item2]`. The projection stage then
@@ -126,8 +135,19 @@ module internal StageContext =
             | LinqStage.CrossJoin(inner, Some result) :: rest -> paired result rest (fun result -> LinqStage.CrossJoin(inner, Some result))
             | LinqStage.Lateral(sequence, keepsUnmatched, None, Some result) :: rest ->
                 over sequence |> Option.bind (fun sequence -> paired result rest (fun result -> LinqStage.Lateral(sequence, keepsUnmatched, None, Some result)))
-            | LinqStage.Explode(collection, Some result) :: rest ->
-                over collection |> Option.bind (fun collection -> paired result rest (fun result -> LinqStage.Explode(collection, Some result)))
+            | LinqStage.Explode(collection, result) :: rest ->
+                let elements = inlineRows [ row ] collection
+                // The elements of the group the row holds (`from b in t.g`).
+                let elements = if isGroupingType elements.Type then Expression.Call(typeof<System.Linq.Enumerable>, "AsEnumerable", [| elements.Type.GetGenericArguments().[1] |], elements) :> Expression else elements
+                finish elements
+                |> Option.bind (fun collection ->
+                    let stage (result: LambdaExpression option) =
+                        match PipelineStageParser.tryLateral collection with
+                        | Some(sequence, keepsUnmatched, unmatched) -> LinqStage.Lateral(sequence, keepsUnmatched, unmatched, result)
+                        | None -> LinqStage.Explode(collection, result)
+                    match result with
+                    | Some result -> paired result rest (Some >> stage)
+                    | None -> Some(stage None :: rest))
             | _ -> None
         write finish row stages
 

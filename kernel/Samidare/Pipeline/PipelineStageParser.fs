@@ -832,7 +832,7 @@ module internal PipelineStageParser =
 
     /// The sequence of a SelectMany when it is a query of its own whose operators read the outer row (its root does not:
     /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, whether there was one, and its value.
-    let private tryLateral (collection: LambdaExpression) : (LambdaExpression * bool * Expression option) option =
+    let tryLateral (collection: LambdaExpression) : (LambdaExpression * bool * Expression option) option =
         let row = collection.Parameters.[0]
         let sequence, keepsUnmatched, unmatched =
             match ExpressionPatterns.unwrap collection.Body with
@@ -1102,7 +1102,16 @@ module internal PipelineStageParser =
             match e with
             | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert -> ClrTypeHelper.UnwrapCoreType u.Operand.Type = typeof<char>
             | _ -> false
+        // Within a lambda over the group's elements that also reads the row, nothing is a column: the elements are the rows
+        // of a query then (GroupSource).
+        let mutable depth = 0
         { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                let isOverElements = isNull node.Object && node.Arguments.Count > 0 && obj.ReferenceEquals(sequenceRoot node.Arguments.[0], group)
+                if isOverElements then depth <- depth + 1
+                let visited = base.VisitMethodCall node
+                if isOverElements then depth <- depth - 1
+                visited
             override _.Visit node =
                 match node, key with
                 | null, _ -> null
@@ -1111,7 +1120,7 @@ module internal PipelineStageParser =
                     match tryExtractMemberBindings key |> Option.bind (List.tryFind (fun (name, _) -> name = m.Name)) with
                     | Some(_, value) -> value
                     | None -> Expression.MakeMemberAccess(key, m)
-                | _ when ClrTypeHelper.IsScalarType node.Type && not (isCode node) && isOfGroup node ->
+                | _ when depth = 0 && ClrTypeHelper.IsScalarType node.Type && not (isCode node) && isOfGroup node ->
                     let value = Expression.Lambda(node, group)
                     let name =
                         match values |> Seq.tryFind (fun (_, known) -> known.ReturnType = node.Type && ExpressionEqualityComparer.Instance.Equals(known, value)) with
@@ -1450,13 +1459,13 @@ module internal PipelineStageParser =
             elif isOverGroups then
                 match source with
                 | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key) ]) when gm.Name = "GroupBy" ->
-                    flattenStages rows (rowsOfGroups key None colSel resSelOpt :: acc)
+                    flattenStages rows (rowsOfGroups rows key None colSel resSelOpt :: acc)
                 | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key); StripQuotes(:? LambdaExpression as element) ]) when gm.Name = "GroupBy" && element.Parameters.Count = 1 ->
-                    flattenStages rows (rowsOfGroups key (Some element) colSel resSelOpt :: acc)
+                    flattenStages rows (rowsOfGroups rows key (Some element) colSel resSelOpt :: acc)
                 // Groups chosen by steps of their own.
                 | _ ->
                     match groupingUnderSteps source with
-                    | Some(key, element) -> flattenStages source (rowsOfGroups key element colSel resSelOpt :: acc)
+                    | Some(rows, key, element) -> flattenStages source (rowsOfGroups rows key element colSel resSelOpt :: acc)
                     | None -> flattenStages source (LinqStage.Unsupported(e.ToString()) :: acc)
             else
                 if isUnpivotPattern colSel then
@@ -1548,11 +1557,11 @@ module internal PipelineStageParser =
             |> Option.map (fun (groups, group, row) -> Expression.Call(m.GetGenericMethodDefinition().MakeGenericMethod group.Type, groups :: arguments), group, row)
         | _ -> None
 
-    /// The key and element selector of the GroupBy that steps over its groups start from.
-    and private groupingUnderSteps (groups: Expression) : (LambdaExpression * LambdaExpression option) option =
+    /// The rows, the key and the element selector of the GroupBy that steps over its groups start from.
+    and private groupingUnderSteps (groups: Expression) : (Expression * LambdaExpression * LambdaExpression option) option =
         match groups with
-        | MethodCall(m, null, [ _; CleanLambda key ]) when m.Name = "GroupBy" -> Some(key, None)
-        | MethodCall(m, null, [ _; CleanLambda key; CleanLambda element ]) when m.Name = "GroupBy" && element.Parameters.Count = 1 -> Some(key, Some element)
+        | MethodCall(m, null, [ rows; CleanLambda key ]) when m.Name = "GroupBy" -> Some(rows, key, None)
+        | MethodCall(m, null, [ rows; CleanLambda key; CleanLambda element ]) when m.Name = "GroupBy" && element.Parameters.Count = 1 -> Some(rows, key, Some element)
         | MethodCall(m, null, source :: _) when
             isGroupingType (getSequenceElementType source.Type)
             && (match m.Name with
@@ -1563,7 +1572,7 @@ module internal PipelineStageParser =
     /// A SelectMany over the elements of each group. Its lambdas read the key as the key of a row, and aggregates of the
     /// group (`g.Where(x => x.Price == g.Max(y => y.Price))`) as columns; so do the result and the clauses after it
     /// (GroupStages.partitionSlice).
-    and private rowsOfGroups (key: LambdaExpression) (element: LambdaExpression option) (collection: LambdaExpression) (result: LambdaExpression option) : LinqStage =
+    and private rowsOfGroups (source: Expression) (key: LambdaExpression) (element: LambdaExpression option) (collection: LambdaExpression) (result: LambdaExpression option) : LinqStage =
         let values = ResizeArray<string * LambdaExpression>()
         let row = key.Parameters.[0].Type
         let group =
@@ -1579,10 +1588,7 @@ module internal PipelineStageParser =
             | None when l.Parameters.Count = 1 && l.Parameters.[0].Type = row -> Some l
             | _ -> None
         let overRow (l: LambdaExpression) =
-            ofRow l
-            |> Option.bind (fun l ->
-                let l = Expression.Lambda(readingGroup values group (Some(inlineRows [ l.Parameters.[0] ] key)) l.Body, l.Parameters)
-                if FSharpAst.referencesParameter group l.Body then None else Some l)
+            ofRow l |> Option.map (fun l -> Expression.Lambda(readingGroup values group (Some(inlineRows [ l.Parameters.[0] ] key)) l.Body, l.Parameters))
         let stages =
             operatorsOverGroup collection
             |> List.map (fun stage ->
@@ -1596,7 +1602,7 @@ module internal PipelineStageParser =
         let isSelected = stages |> List.exists (function LinqStage.Project _ -> true | _ -> false)
         // The elements, where no other selection follows them.
         let stages = match element with Some element when not isSelected -> stages @ [ LinqStage.Project element ] | _ -> stages
-        LinqStage.GroupPartitionSlice(key, stages, result, element, List.ofSeq values)
+        LinqStage.GroupPartitionSlice(key, stages, result, element, { Values = List.ofSeq values; Group = group; Source = source })
 
     /// The operators a SelectMany applies to its group, `g => g.OrderBy(..).Take(3)`; Unsupported for a sequence that is not
     /// the group's elements, or an operator other than these.

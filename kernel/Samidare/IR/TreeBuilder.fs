@@ -145,8 +145,8 @@ module internal TreeBuilder =
                     | LinqStage.GroupByGroupingSets(keyLambda, setsExpr, resLambda) ->
                         GroupStages.groupingSets env processStages state rowShape tail keyLambda setsExpr resLambda
 
-                    | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt, elementOpt, groupValues) ->
-                        GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt elementOpt groupValues
+                    | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt, elementOpt, groups) ->
+                        GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt elementOpt groups
 
                     | LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, resSelOpt) ->
                         JoinStages.join env processStages state rowShape tail methodInfo innerExpr outerKey innerKey resSelOpt
