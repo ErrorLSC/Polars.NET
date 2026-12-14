@@ -8,6 +8,7 @@
 #   lakehouse  fsharp  csharp  sazanami  files  config  linq
 #   area slices: csharp-delta  fsharp-delta  csharp-iceberg  fsharp-iceberg  (dropped when their whole project runs)
 #   sql slices:  fsharp-sql  linq-sql
+#   the query compiler's: tpch  tpcds (queries in C#, against DuckDB's results)  conformance (operators against LINQ to Objects)
 # Integration groups (containers: one after another, never in parallel with each other):
 #   cloud  deltalake  uc  uc-managed  iceberg-rest  iceberg-polaris  iceberg-path  fs-contract
 #   Tests that start Spark are skipped in these (SESERAGI_RUN_SPARK unset). Spark groups (minutes each; AGENTS.md: only
@@ -22,6 +23,7 @@
 #   full     unit + every integration group but Spark's
 #   spark    delta-spark iceberg-spark (never part of another preset)
 #   sql      fsharp-sql linq-sql (the SQL frontend; TPC-DS texts against DuckDB)
+#   tpc      tpch tpcds conformance (with linq and fsharp after a change of the query compiler)
 # --release builds and tests in Release (the native library with the release-local profile, thin LTO).
 # --dry-run prints the runs (lane, project, filter) and stops.
 #
@@ -50,7 +52,7 @@ for a in "$@"; do
         *) args+=("$a") ;;
     esac
 done
-[ ${#args[@]} -gt 0 ] || { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ ${#args[@]} -gt 0 ] || { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
@@ -85,6 +87,9 @@ declare -A G=(
     [csharp-iceberg]="unit|tests/Polars.CSharp.Tests|FullyQualifiedName~Iceberg|FullyQualifiedName~LakeAsync|C# Iceberg"
     [fsharp-sql]="unit|tests/Polars.FSharp.Tests|FullyQualifiedName~Polars.FSharp.Tests.Sql|F# SQL"
     [linq-sql]="unit|tests/Polars.CSharp.Linq.Tests|Category=Sql|SQL (LINQ suite)"
+    [tpch]="unit|tests/Polars.TPCH.Tests||TPC-H"
+    [tpcds]="unit|tests/Polars.Tpcds.Tests||TPC-DS"
+    [conformance]="unit|tests/Polars.NET.Linq.Conformance.Tests||LINQ conformance"
     [delta-spark]="int|$integration|DeltaKernel=Spark|DeltaKernel=UnityManaged|Delta with Spark"
     [iceberg-spark]="int|$integration|Iceberg=Path|Iceberg=Rest|Iceberg with Spark"
     [cloud]="int|$integration|DeltaKernel=Cloud|kernel on object stores"
@@ -100,9 +105,10 @@ declare -A P=(
     [quick]="lakehouse fsharp-delta csharp-delta"
     [delta]="lakehouse fsharp-delta csharp-delta cloud deltalake uc uc-managed fs-contract"
     [iceberg]="lakehouse fsharp-iceberg csharp-iceberg iceberg-rest iceberg-polaris iceberg-path"
-    [unit]="lakehouse fsharp csharp sazanami files config linq"
-    [full]="lakehouse fsharp csharp sazanami files config linq cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
+    [unit]="lakehouse fsharp csharp sazanami files config linq tpch tpcds conformance"
+    [full]="lakehouse fsharp csharp sazanami files config linq tpch tpcds conformance cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
     [sql]="fsharp-sql linq-sql"
+    [tpc]="tpch tpcds conformance"
     [spark]="delta-spark iceberg-spark"
 )
 # Memory caps of groups that need more than REGRESS_UNIT_MEM / REGRESS_INT_MEM (measured: Seseragi.Files' large IPC

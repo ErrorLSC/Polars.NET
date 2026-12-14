@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
   </ItemGroup>
 
   <ItemGroup>

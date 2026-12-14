@@ -113,7 +113,8 @@ into, and one that got 10 times faster may have stopped doing its work. Either w
 ### Choosing what to run
 
 - Use `scripts/regress.sh` with the groups the change touches (`--dry-run` shows what a group or preset runs). Pick
-  the set once, before running, and run it once; a full run (`full`) only when asked or before a release-sized merge.
+  the set once, before running, and run it once. A change of the query compiler (Samidare, the LINQ front end) runs
+  `linq fsharp tpc` at least: `tpc` is TPC-H, TPC-DS and the conformance tests. A full run (`full`) only when asked or before a release-sized merge.
   Non-performance runs may go in parallel (the script runs unit-test projects side by side, each with its own memory
   and CPU limits); integration tests that start containers stay one after another.
 - **Tests that start Spark are off by default** (`[SparkFact]`, `[SparkTheory]`, `[IcebergSparkFact]`,

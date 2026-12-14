@@ -12,6 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="LeakCheck.fs" />
     <Compile Include="Harness.fs" />
     <Compile Include="NullLogicConformance.fs" />
     <Compile Include="StringAndMembershipConformance.fs" />
@@ -42,6 +43,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\api\Polars.FSharp\Polars.FSharp.fsproj" />
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

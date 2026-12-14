@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\Polars.Tpcds.Cases\Polars.Tpcds.Cases.csproj" />
   </ItemGroup>
 
