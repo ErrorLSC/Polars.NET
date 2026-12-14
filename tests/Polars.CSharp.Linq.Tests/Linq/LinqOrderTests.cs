@@ -168,4 +168,38 @@ public class LinqOrderTests
             return rows;
         }
     }
+
+    private record Named(int Id, string Name);
+
+    /// <summary>Whether there are rows is not asked in order; the sort also met a bug of the engine's optimizer.</summary>
+    [Fact]
+    public void Any_does_not_sort()
+    {
+        Named[] list = [new(1, "one"), new(2, "two"), new(3, "three"), new(4, "four")];
+        using var df = DataFrame.From<Named>(list);
+        foreach (int id in (int[])[1, 3, 9])
+        {
+            bool Any(IQueryable<Named> rows)
+            {
+                var q = rows.OrderByDescending(x => x.Name);
+                return q.Except(q.Take(2)).OrderByDescending(x => x.Name).Any(x => x.Id == id);
+            }
+            bool All(IQueryable<Named> rows)
+            {
+                var q = rows.OrderByDescending(x => x.Name);
+                return q.Except(q.Take(2)).OrderByDescending(x => x.Name).All(x => x.Id == id);
+            }
+            bool Contains(IQueryable<Named> rows)
+            {
+                var q = rows.OrderByDescending(x => x.Name);
+                return q.Intersect(q.Take(2)).OrderByDescending(x => x.Name).Contains(list[0] with { Id = id });
+            }
+            Assert.Equal(Any(list.AsQueryable()), Any(df.AsQueryable<Named>()));
+            Assert.Equal(All(list.AsQueryable()), All(df.AsQueryable<Named>()));
+            Assert.Equal(Contains(list.AsQueryable()), Contains(df.AsQueryable<Named>()));
+        }
+        // The order chooses the rows beneath a slice.
+        Assert.True(df.AsQueryable<Named>().OrderBy(x => x.Name).Take(1).Any(x => x.Name == "four"));
+        Assert.False(df.AsQueryable<Named>().OrderBy(x => x.Name).Take(1).Any(x => x.Name == "one"));
+    }
 }

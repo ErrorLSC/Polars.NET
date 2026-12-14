@@ -132,6 +132,9 @@ module internal ScalarPlanner =
     /// Wraps a plan so that collecting it yields at most one row.
     let private firstRowOf (plan: LogicalPlan) : LogicalPlan = LogicalPlan.Limit(plan, 0L, 1u)
 
+    /// Wraps a plan so that collecting it tells whether it has rows: in which order is nothing to sort for.
+    let private anyRowOf (plan: LogicalPlan) : LogicalPlan = firstRowOf (Passes.GroupOrderRelaxation.applyToRowsAlone plan)
+
     let private filterOpt (plan: LogicalPlan) (predOpt: ScalarExpr option) : LogicalPlan =
         match predOpt with
         | Some p -> LogicalPlan.Filter(plan, p)
@@ -447,7 +450,7 @@ module internal ScalarPlanner =
             if size <= 0 then raise (ArgumentOutOfRangeException("size", "Chunk size must be positive."))
             let plan = (resolveSource rows).Plan
             if m.Name = "Any" then
-                { Terminal = ScalarTerminal.HasRows(firstRowOf plan); Finish = castFinish<'TResult> }
+                { Terminal = ScalarTerminal.HasRows(anyRowOf plan); Finish = castFinish<'TResult> }
             else
                 {
                     Terminal = ScalarTerminal.RowCount(LogicalPlan.Project(plan, [ ("len", ScalarExpr.Aggregation(AggKind.Len, None, false)) ]))
@@ -507,7 +510,7 @@ module internal ScalarPlanner =
             | ValueSome(Pushdown filterExpr) ->
                 let effectiveFilter = if isAll then ScalarExpr.Unary(UnaryOp.Not, filterExpr) else filterExpr
                 {
-                    Terminal = ScalarTerminal.HasRows(firstRowOf (LogicalPlan.Filter(src.Plan, effectiveFilter)))
+                    Terminal = ScalarTerminal.HasRows(anyRowOf (LogicalPlan.Filter(src.Plan, effectiveFilter)))
                     Finish = boolFinish isAll
                 }
 
@@ -523,7 +526,7 @@ module internal ScalarPlanner =
                 if isAll then
                     { Terminal = ScalarTerminal.Constant(box true); Finish = boolFinish false }
                 else
-                    { Terminal = ScalarTerminal.HasRows(firstRowOf src.Plan); Finish = boolFinish false }
+                    { Terminal = ScalarTerminal.HasRows(anyRowOf src.Plan); Finish = boolFinish false }
 
         // =========================================================================
         // 3. First / FirstOrDefault / Last / LastOrDefault / Single / SingleOrDefault
@@ -667,7 +670,7 @@ module internal ScalarPlanner =
             match filterExprOpt with
             | Some combinedFilter ->
                 {
-                    Terminal = ScalarTerminal.HasRows(firstRowOf (LogicalPlan.Filter(src.Plan, combinedFilter)))
+                    Terminal = ScalarTerminal.HasRows(anyRowOf (LogicalPlan.Filter(src.Plan, combinedFilter)))
                     Finish = castFinish<'TResult>
                 }
 
