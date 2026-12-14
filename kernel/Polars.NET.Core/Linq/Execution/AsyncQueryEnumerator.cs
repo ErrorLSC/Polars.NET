@@ -17,6 +17,21 @@ internal static class AsyncQueryEnumerator
     public static IAsyncEnumerator<T> OfBatchStream<T>(CancellationToken cancellationToken, LazyFrameHandle nativeLf, Func<DataFrameHandle, IEnumerable<T>> materializeBatch) =>
         new BatchStream<T>(cancellationToken, nativeLf, materializeBatch);
 
+    /// <summary>The elements of <paramref name="rows"/>, or <paramref name="element"/> where there are none.</summary>
+    public static async IAsyncEnumerator<T> OrDefault<T>(IAsyncEnumerator<T> rows, T element)
+    {
+        await using (rows.ConfigureAwait(false))
+        {
+            if (!await rows.MoveNextAsync().ConfigureAwait(false))
+            {
+                yield return element;
+                yield break;
+            }
+            do yield return rows.Current;
+            while (await rows.MoveNextAsync().ConfigureAwait(false));
+        }
+    }
+
     private sealed class DeferredRows<T>(CancellationToken cancellationToken, Func<IEnumerable<T>> run) : IAsyncEnumerator<T>
     {
         private IEnumerator<T>? _rows;

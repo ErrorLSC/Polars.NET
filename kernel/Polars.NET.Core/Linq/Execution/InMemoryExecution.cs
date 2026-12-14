@@ -134,9 +134,9 @@ internal static class InMemoryExecution
             if (split.Prefix.Type.IsAssignableFrom(localRows.GetType()))
             {
                 var suffixExpr = new NodeReplacer(split.Prefix, Expression.Constant(localRows, split.Prefix.Type)).Visit(effectiveExpr)!;
-                // Steps over groups run here by design, not as a fallback: they order as the engine does, and other queries
-                // they read run in the engine, once.
-                if (QueryCompiler.IsGroupingType(rowType)) suffixExpr = QueryCompiler.OrderTextOrdinally(QueryEvaluator.Instance.Visit(suffixExpr)!);
+                // Steps over groups, chunks and accumulators run here by design, not as a fallback: they order as the engine
+                // does, and other queries they read run in the engine, once.
+                if (QueryCompiler.IsGroupingType(rowType) || QueryCompiler.ReadsMadeElements(split.Prefix)) suffixExpr = QueryCompiler.OrderTextOrdinally(QueryEvaluator.Instance.Visit(suffixExpr)!);
                 return localRows.Provider.CreateQuery<T>(suffixExpr);
             }
         }

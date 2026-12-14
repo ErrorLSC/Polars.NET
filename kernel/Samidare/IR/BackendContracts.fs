@@ -59,7 +59,8 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     member val FallbackReason: string option = None with get, set
 
     /// Whether LINQ-to-Objects takes over only for steps over the groups the query gives (GroupSteps): the plan ends at
-    /// the GroupBy, whose groups are made in memory in any case, so the client evaluation policy has nothing to refuse.
+    /// the GroupBy, whose groups are made in memory in any case, so the client evaluation policy has nothing to refuse. The
+    /// same for steps over the elements of Chunk and AggregateBy.
     member val StepsOverGroups = false with get, set
 
     /// Highest index read per (target, separator) for the `s.Split(sep)[i]` accesses of the projection

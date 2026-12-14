@@ -125,9 +125,8 @@ module internal MissingRows =
         | Some selector -> ofBody selector [ a; b ] scope
         | None -> otherwise
 
-    /// The elements after `stage`, given those before it. In a sequence of its own (`isNested`) DefaultIfEmpty gives a row
-    /// for the missing element; in the query itself that element is made after its rows are read.
-    let rec private after (scope: Scope) (isNested: bool) (element: ElementOrigin) (stage: LinqStage) : ElementOrigin =
+    /// The elements after `stage`, given those before it.
+    let rec private after (scope: Scope) (element: ElementOrigin) (stage: LinqStage) : ElementOrigin =
         let inner (sequence: Expression) = ofSequence scope sequence
         let pair a b = built [ [ "Outer" ], a; [ "Inner" ], b ]
         match stage with
@@ -138,9 +137,8 @@ module internal MissingRows =
         | LinqStage.Chunk _ | LinqStage.AggregateBy _
         | LinqStage.Cast _ | LinqStage.OfType _ -> element
         | LinqStage.Unsupported _ | LinqStage.Unpivot(_, None) | LinqStage.Explode(_, None) -> unknown
-        | LinqStage.DefaultIfEmpty value ->
-            if not isNested then element
-            else value |> Option.map (ofExpression scope >> either element) |> Option.defaultValue (missing element)
+        | LinqStage.DefaultIfEmpty(_, value) ->
+            value |> Option.map (ofExpression scope >> either element) |> Option.defaultValue (missing element)
         | LinqStage.Project selector | LinqStage.Positional("Select", selector) -> ofBody selector [ element ] scope
         | LinqStage.Positional _ -> element
         | LinqStage.Index -> built [ [ "Index" ], present; [ "Item" ], element ]
@@ -174,7 +172,7 @@ module internal MissingRows =
             ofGroups scope key element element result
         | LinqStage.GroupPartitionSlice(key, steps, result) ->
             let grouped = match element.Elements with Some(elements, _) -> elements | None -> element
-            let taken = steps |> List.fold (after scope true) grouped
+            let taken = steps |> List.fold (after scope) grouped
             ofResult result (group (ofBody key [ grouped ] scope) grouped true) taken scope taken
         | LinqStage.GroupJoin(_, second, _, _, result) ->
             let matches = group element (inner second) false
@@ -202,14 +200,14 @@ module internal MissingRows =
                 | Some(:? Collections.ICollection as values) when values |> Seq.cast<obj> |> Seq.forall (isNull >> not) -> present
                 | _ -> unknown
         if obj.ReferenceEquals(root, sequence) then start
-        else flattenStages sequence [] |> List.fold (after scope true) start
+        else flattenStages sequence [] |> List.fold (after scope) start
 
     /// Whether the rows the plan of `stages` gives may stand for missing elements, in a query whose root is a table. They
     /// are the elements after the last stage, those a client step reads first (`residual`), or, where the query's elements
     /// are groups, the rows that are grouped.
     let mayBeRows (isGrouping: bool) (residual: ClientResidual) (stages: LinqStage list) : bool =
         let rows = if isGrouping then List.take (max 0 (stages.Length - 1)) stages else stages
-        let origins = rows |> List.scan (after [] false) present
+        let origins = rows |> List.scan (after []) present
         match residual with
         | ClientResidual.None | ClientResidual.LinqToObjects -> (List.last origins).MayBeMissing
         | ClientResidual.RowOps ops ->

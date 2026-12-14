@@ -14,6 +14,26 @@ open Kaminari.Sazanami.Marshalling
 /// Each handler compiles one stage onto the query state and continues with the remaining stages.
 module internal SetStages =
 
+    /// The rows with a column for each member of their element, one the query did not assign holding its type's default. None
+    /// when a default cannot be expressed.
+    let private withEveryMember (elementType: Type) (plan: LogicalPlan) : LogicalPlan option =
+        let defaultOf (t: Type) : ScalarExpr option =
+            let logical = LogicalTypes.tryOfClrType t
+            if not t.IsValueType || not (isNull (Nullable.GetUnderlyingType t)) then
+                logical |> Option.map (fun lt -> ScalarExpr.Literal(LiteralValue.Null lt))
+            else
+                match LiteralValue.TryOfObject(Activator.CreateInstance t), logical with
+                | Some lit, Some lt -> Some(ScalarExpr.Cast(ScalarExpr.Literal lit, lt, false))
+                | _ -> None
+        let present = (SchemaInference.inferPlanSchema plan).ColumnNames |> Set.ofList
+        let projections =
+            ClrTypeHelper.GetModelProperties elementType
+            |> List.ofArray
+            |> List.map (fun (p: PropertyInfo) ->
+                if present.Contains p.Name then Some(p.Name, ScalarExpr.Column p.Name)
+                else defaultOf p.PropertyType |> Option.map (fun d -> p.Name, d))
+        if projections |> List.forall Option.isSome then Some(LogicalPlan.Project(plan, projections |> List.map Option.get)) else None
+
     /// Gives two sides of a set operation the same columns when their element is an object whose members the
     /// sides assign differently (`new P { A = .. }` and `new P { B = .. }`): each side gets every member of the
     /// element, an unassigned one holding its type's default, as C# object initialization leaves it. Without this
@@ -25,31 +45,11 @@ module internal SetStages =
         if Set.ofList leftCols = Set.ofList rightCols || isNull elementType || ClrTypeHelper.IsSupportedSimpleType elementType then
             Some(left, right)
         else
-            let members = ClrTypeHelper.GetModelProperties elementType |> Array.toList
-            let names = members |> List.map (fun (p: PropertyInfo) -> p.Name) |> Set.ofList
+            let names = ClrTypeHelper.GetModelProperties elementType |> Array.map _.Name |> Set.ofArray
             if not (List.forall names.Contains leftCols && List.forall names.Contains rightCols) then
                 Some(left, right)
             else
-                let defaultOf (t: Type) : ScalarExpr option =
-                    let logical = LogicalTypes.tryOfClrType t
-                    if not t.IsValueType || not (isNull (Nullable.GetUnderlyingType t)) then
-                        logical |> Option.map (fun lt -> ScalarExpr.Literal(LiteralValue.Null lt))
-                    else
-                        match LiteralValue.TryOfObject(Activator.CreateInstance t), logical with
-                        | Some lit, Some lt -> Some(ScalarExpr.Cast(ScalarExpr.Literal lit, lt, false))
-                        | _ -> None
-                let complete (plan: LogicalPlan) (cols: string list) =
-                    let present = Set.ofList cols
-                    let projections =
-                        members
-                        |> List.map (fun (p: PropertyInfo) ->
-                            if present.Contains p.Name then Some(p.Name, ScalarExpr.Column p.Name)
-                            else defaultOf p.PropertyType |> Option.map (fun d -> p.Name, d))
-                    if projections |> List.forall Option.isSome then
-                        Some(LogicalPlan.Project(plan, projections |> List.map Option.get))
-                    else
-                        None
-                match complete left leftCols, complete right rightCols with
+                match withEveryMember elementType left, withEveryMember elementType right with
                 | Some l, Some r -> Some(l, r)
                 | _ -> None
 
@@ -185,7 +185,88 @@ module internal SetStages =
         | _ ->
             continueWith (fallback state) rowShape tail
 
-    /// Zip of two sequences.
+    /// The rows of one for DefaultIfEmpty, or none where `rows` has some: the element `value` (null for none) in the columns
+    /// of `rows`. None when its members are not these columns.
+    let private defaultRow (env: StageEnv) (elementType: Type) (rows: LogicalPlan) (value: obj) : LogicalPlan option =
+        let columns = (SchemaInference.inferPlanSchema rows).ColumnNames
+        let value = if isNull value && elementType.IsValueType then Activator.CreateInstance elementType else value
+        let isValue = ClrTypeHelper.IsSupportedSimpleType elementType
+        let count = CompilationScope.Current.FreshName "rows"
+        // One row over the first of the rows: their count, and what the caller makes of each column. The first value of a
+        // column without rows is a null of the column's type.
+        let nullOf (c: string) = ScalarExpr.Aggregation(AggKind.First, Some(ScalarExpr.Column c), false)
+        let counted (values: (string * ScalarExpr) list) =
+            LogicalPlan.Project(LogicalPlan.Limit(rows, 0L, 1u), (count, ScalarExpr.Aggregation(AggKind.Len, None, false)) :: values)
+        let whereEmpty (row: LogicalPlan) (column: string -> ScalarExpr) =
+            let isEmpty = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Column count, ScalarExpr.Literal(LiteralValue.Int64 0L))
+            LogicalPlan.Project(LogicalPlan.Filter(row, isEmpty), columns |> List.map (fun c -> c, column c))
+        let literal (t: Type) (v: obj) =
+            if isNull v then Some None
+            elif (ClrTypeHelper.UnwrapCoreType t).IsEnum then None
+            else ScalarExprOps.tryToLiteral v t |> Option.map Some
+        if isNull value then
+            Some(whereEmpty (counted (columns |> List.map (fun c -> c, nullOf c))) ScalarExpr.Column)
+        elif isValue && columns.Length <> 1 then
+            None
+        else
+            let members =
+                if isValue then
+                    [ columns.Head, literal elementType value ]
+                else
+                    [ for p in ClrTypeHelper.GetModelProperties elementType -> p.Name, literal p.PropertyType (p.GetValue value)
+                      if elementType.IsValueType && typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom elementType then
+                          for f in elementType.GetFields(BindingFlags.Public ||| BindingFlags.Instance) -> f.Name, literal f.FieldType (f.GetValue value) ]
+            // A member without a column would be lost. A column without a member (the table has more) is read by no one.
+            let given = Map.ofList members
+            let extra = columns |> List.filter (given.ContainsKey >> not)
+            if members |> List.exists (fun (name, _) -> not (List.contains name columns)) then
+                None
+            elif members |> List.forall (snd >> Option.isSome) then
+                let valueOf c = given.TryFind c |> Option.bind Option.get |> Option.defaultWith (fun () -> nullOf c)
+                Some(whereEmpty (counted (columns |> List.map (fun c -> c, valueOf c))) ScalarExpr.Column)
+            else
+                // A value that is no literal (an enum, a list, a nested object) comes from a table of the one element.
+                SourceResolver.singleRowPlan env.Sources value elementType
+                |> Option.bind (fun row ->
+                    let made = (SchemaInference.inferPlanSchema row).ColumnNames
+                    if not isValue && Set.ofList made <> Set.ofList (List.map fst members) then
+                        None
+                    else
+                        let empty = counted (extra |> List.map (fun c -> c, nullOf c))
+                        let joined = LogicalPlan.Join(row, empty, [], [], JoinKind.Cross, None, JoinKeyCoalescing.Default, false, true)
+                        Some(whereEmpty joined (fun c -> ScalarExpr.Column(if isValue then made.Head else c))))
+
+    /// DefaultIfEmpty: the rows, and after them the default element where there are none.
+    let defaultIfEmpty (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (elementType: Type) (valueOpt: Expression option) : CompiledLogicalQuery =
+        // The entities of the rows become struct columns, as the default element's are.
+        let rowsOpt =
+            match (if rowShape.HasPathScopes then EntityPacking.packRow rowShape state.Plan elementType else RowPacking.NotNeeded) with
+            | RowPacking.Packed plan -> Some(plan, RowShape.Empty)
+            | RowPacking.NotNeeded -> Some(state.Plan, rowShape)
+            | RowPacking.Unresolvable -> None
+        let valueIsKnown, value =
+            match valueOpt with
+            | None -> true, null
+            | Some e ->
+                match PartialEvaluator.tryEvaluate e with
+                | Some v -> true, v
+                | None -> false, null
+        rowsOpt
+        |> Option.filter (fun _ -> valueIsKnown)
+        |> Option.bind (fun (rows, shape) ->
+            // A member the query did not assign (`new P { A = .. }`) has no column yet.
+            let rows =
+                let columns = (SchemaInference.inferPlanSchema rows).ColumnNames |> Set.ofList
+                let members = if ClrTypeHelper.IsSupportedSimpleType elementType then Set.empty else ClrTypeHelper.GetModelProperties elementType |> Array.map _.Name |> Set.ofArray
+                if not (isNull value) && Set.isProperSubset columns members then withEveryMember elementType rows else Some rows
+            rows
+            |> Option.bind (fun rows -> defaultRow env elementType rows value |> Option.map (fun row -> LogicalPlan.Union(rows, row, isAll = true), shape)))
+        |> function
+            | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
+            | None ->
+                CompilationScope.Current.FallbackReason <-
+                    Some "The value of DefaultIfEmpty is not known before the query runs, or does not give the members of the element."
+                continueWith (fallback state) rowShape tail
 
     /// Unpivot (a SelectMany over member values).
     let unpivot (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (colLam: LambdaExpression) (resLambdaOpt: LambdaExpression option) : CompiledLogicalQuery =

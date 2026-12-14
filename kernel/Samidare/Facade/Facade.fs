@@ -86,7 +86,7 @@ type QueryCompiler =
     static member Compile
         (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
         : CompiledPipeline =
-        let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> GroupSteps.selectLast
+        let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> sliceUnderChunks |> GroupSteps.selectLast
         let effectiveExpr = ParameterNames.apart effectiveExpr
         use _schemas = PlanSchemaCache.Enter()
         let rootBinding = SourceBinding.Table root
@@ -123,11 +123,14 @@ type QueryCompiler =
                 let stages = flattenStages bound []
                 use scope = CompilationScope.Enter backend
                 let compiled = TreeBuilder.buildCompiledQuery rootBinding root.Schema isGrouping stages
-                if isGrouping && compiled.Residual = ClientResidual.LinqToObjects then
+                if (isGrouping || scope.StepsOverGroups) && compiled.Residual = ClientResidual.LinqToObjects then
                     match GroupSteps.tryFindQueryPerGroup bound with
                     | Some query ->
                         scope.StepsOverGroups <- false
                         scope.FallbackReason <-
+                            if not isGrouping then
+                                Some $"A step over the elements of Chunk or AggregateBy would run the query {query} once for each of them. Join the tables first."
+                            else
                             Some $"A step over the groups would run the query {query} once for each group. Select what it reads of the groups first: .Select(g => new {{ g.Key, Count = g.Count() }}), in query syntax 'select new {{ g.Key, Count = g.Count() }} into g'."
                     | None -> ()
                 let pipeline =
@@ -246,8 +249,12 @@ type QueryCompiler =
     static member ReadsNoParameter(expr: Expression) : bool = (ExpressionPatterns.freeParameters expr).IsEmpty
 
     /// A query over groups with its selections that keep the group moved behind the steps after them (GroupSteps.selectLast):
-    /// the steps before them can run in the engine. Any other query as it is.
-    static member SelectGroupsLast(expr: Expression) : Expression = GroupSteps.selectLast expr |> fst
+    /// the steps before them can run in the engine. So are the steps that take chunks by their position moved before the
+    /// Chunk. Any other query as it is.
+    static member SelectGroupsLast(expr: Expression) : Expression = sliceUnderChunks expr |> GroupSteps.selectLast |> fst
+
+    /// Whether a query has a step whose elements are made on the client, of rows (Chunk, AggregateBy).
+    static member ReadsMadeElements(expr: Expression) : bool = readsMadeElements expr
 
     /// An F# query expression's tree rewritten for translation (quotations, curried closures, AnonymousObject tuples,
     /// nested SelectMany chains); any other tree as it is.

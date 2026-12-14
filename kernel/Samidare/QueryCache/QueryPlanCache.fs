@@ -18,7 +18,8 @@ type CompiledPipeline =
         Compiled: CompiledLogicalQuery
         Stages: LinqStage list
         FallbackDiagnostic: string option
-        /// Whether LINQ-to-Objects only runs steps over the query's groups (CompilationScope.StepsOverGroups).
+        /// Whether LINQ-to-Objects only runs steps over the query's groups, or over the elements of Chunk or AggregateBy
+        /// (CompilationScope.StepsOverGroups).
         StepsOverGroups: bool
         Udfs: string list
         /// Whether translation ran part of the query (a subquery folded into a constant) against the data

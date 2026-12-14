@@ -321,6 +321,7 @@ These members are not translated. Those that take row values run as managed UDFs
 
 * **Managed UDF**: `double.ToString(format)`, `float.Parse`, `Guid.Parse`, `Count(predicate)` and `Sum(selector)` over a list column.
 * **Groups as the result** (`sales.GroupBy(s => s.Region).OrderByDescending(g => g.Count()).Take(3)`), alone or beside other values (`.Select(g => new { g, N = g.Count() })`): the engine has no column for a group. Steps that choose groups (`Where`, `OrderBy` with `Take` or `Skip`, `TakeWhile`, `DistinctBy`, `First()`) run in the engine, which then gives the rows of the groups chosen, and .NET makes the groups of them. The other steps (an `OrderBy` alone, a `Select` that keeps the group, a join) run over these groups in .NET, under every policy. Where the rows are not needed, select the key and the aggregates instead: no rows are fetched. Under the Strict policy a `Where` that does not translate is refused, and so is a step that would query another table for each group.
+* **Steps after `Chunk` and `AggregateBy`** (`sales.Chunk(1000).Select(c => c.Length)`): chunks are .NET arrays, and the accumulators are computed in .NET. The query before them runs in the engine, and the steps after them in .NET over what they make, under every policy. `Take` and `Skip` of chunks read the rows of these chunks only, and `Count()` counts in the engine. Under the Strict policy a step that would query a table for each chunk is refused.
 * **Client evaluation**: a method that takes the whole row object, and any other expression with no translation and no column inputs. Under the Strict policy it throws `PolarsPushdownException` in `Where`, and runs on the client in a final `Select`.
 
 In F#, a function or a member marked `[<ReflectedDefinition>]` is read by the query and runs in the engine as if its body were written there: a function of a module, an instance member (`policy.PriceOn r.Date`) or a member of the row (`r.Doubled`). One that is recursive, raises (`failwith`) or may be overridden stays a managed UDF.
@@ -656,7 +657,12 @@ A side cast to `Nullable<T>` first (`depts.Select(d => (Department?)d)`) is `nul
 
 Aggregates over `DefaultIfEmpty` inside a group or a correlated subquery
 (`g.Select(p => p.Id).DefaultIfEmpty().Max()`, `...DefaultIfEmpty(-1).Min()`, `Average`, `Sum`) run natively
-and return the default value for an empty group.
+and return the default value for an empty group. `DefaultIfEmpty` on a query gives its default element to all that
+follows (`sales.Where(s => s.Year == 1999).Select(s => s.Price).DefaultIfEmpty(0).Max()`), in the engine.
+
+A key that reads no column (`sales.GroupBy(s => 1)`) makes one group of all rows, and none where there are no rows. For a
+row in any case, unlike SQL's aggregates without `GROUP BY`, add it:
+`sales.GroupBy(s => 1).Select(g => new { N = g.Count() }).DefaultIfEmpty(new { N = 0 })`.
 
 Comparisons against a non-null constant (`x.V == 10`, `x.V > 5`) still reach Polars as plain comparisons inside
 a `Where`, so Parquet statistics and predicate pushdown keep working.
@@ -722,6 +728,10 @@ For `double`, `float` and `Half`:
   compiled under another culture is compiled again. A `decimal` keeps its column's scale (`2.50` in a `decimal(10, 2)`
   column), where .NET keeps each value's own; the text of a date in a culture with another calendar (Thai Buddhist,
   Persian, ...) or non-English month, day or AM/PM names is left to .NET, as a managed UDF.
+* **Text is counted in characters (Unicode code points)**: `Length`, `IndexOf`, `Substring`, `Remove`, `PadLeft`,
+  `PadRight` and indexers count an emoji, or any other character beyond U+FFFF, as one. .NET counts UTF-16 units, two
+  for such a character (`"😀a".Length` is 2 here, 3 in .NET). Steps and methods that run in .NET (managed UDFs
+  such as `Insert` and `LastIndexOf`, a `Select` on the client, steps after a `Chunk`) count as .NET does.
 * **Strings sort and compare ordinally**, by Unicode code point: `"Banana" < "apple" < "äpfel"`. This applies to
   `OrderBy`, `ThenBy`, `Min` / `Max` over strings, and `CompareTo`. .NET defaults to the current culture, so orderings over mixed-case or
   accented text can differ from LINQ to Objects. `string.Compare(a, b, ...)` is evaluated exactly as in .NET.

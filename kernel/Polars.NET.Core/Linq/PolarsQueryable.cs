@@ -11,6 +11,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
+using Polars.NET.Core.Enums;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Linq.Backend;
 using Polars.NET.Core.Linq.Execution;
@@ -38,7 +39,7 @@ internal sealed class PreparedQuery<T>(LazyFrameHandle nativeLf, ClientResidual 
     : IDisposable
 {
     /// <summary>Runs the native plan. Collecting consumes a plan, so each call collects a clone and the query can run again.</summary>
-    public DataFrameHandle Collect() => RowMaterialization.Collect(PolarsWrapper.LazyClone(nativeLf), stages);
+    public DataFrameHandle Collect() => PolarsWrapper.LazyCollect(PolarsWrapper.LazyClone(nativeLf), PlEngine.Auto);
 
     /// <summary>
     /// Materializes a collected frame as the query's elements, applying any residual row operations. The materializer
@@ -125,6 +126,12 @@ public sealed class PolarsQuery<T>
     /// </summary>
     private readonly Lazy<IQueryable?> _upcastSource;
 
+    /// <summary>
+    /// When the query ends in DefaultIfEmpty, the query before it and the default element: enumerated, its elements tell
+    /// whether there is one, so the plan need not ask. The plan of the whole query is for the queries that read this one.
+    /// </summary>
+    private readonly Lazy<(PolarsQuery<T> Rows, T Default)?> _orDefault;
+
     internal PolarsQuery(PolarsQueryProvider provider, Expression? expression)
     {
         _provider = provider;
@@ -138,6 +145,16 @@ public sealed class PolarsQuery<T>
             && _targetType.IsAssignableFrom(rowType)
                 ? ((IQueryProvider)_provider).CreateQuery(inner)
                 : null);
+        _orDefault = new Lazy<(PolarsQuery<T>, T)?>(() =>
+        {
+            if (_source is not MethodCallExpression { Method.Name: nameof(Queryable.DefaultIfEmpty) } call
+                || call.Method.DeclaringType != typeof(Queryable))
+                return null;
+            object? element = null;
+            if (call.Arguments is [_, var given] && !QueryCompiler.TryEvaluate(given, out element))
+                throw new InvalidOperationException($"The value of DefaultIfEmpty is not known before the query runs: {given}");
+            return (new PolarsQuery<T>(_provider, call.Arguments[0]), element is null ? default! : (T)element);
+        });
     }
 
     [RequiresDynamicCode(AotMessages.LinqProvider)]
@@ -243,28 +260,56 @@ public sealed class PolarsQuery<T>
     /// <summary>Explains the intermediate representation (IR) LogicalPlan tree.</summary>
     public string ExplainLogicalPlan() => IrOps.Format(GetLogicalPlan());
 
-    private bool CanCollectNativeDirectly(LazyFrameHandle nativeLf, ClientResidual residual)
+    private bool CanCollectNativeDirectly(LazyFrameHandle nativeLf, ClientResidual residual, FSharpList<LinqStage> stages)
     {
+        if (stages.Any(QueryCompiler.IsPostCollect)) return false;
         var width = PolarsWrapper.GetSchemaLen(PolarsWrapper.GetLazySchema(nativeLf));
         return ClientResidualOps.isNative(residual) && !(_isScalar && width > 1UL) && !_isGrouping;
+    }
+
+    /// <summary>
+    /// The rows of a query that ends in Shuffle, the collected frame shuffled whole: a third of the time of the plan's sort by
+    /// shuffled row numbers, which the steps after a Shuffle need. Null for any other query.
+    /// </summary>
+    private DataFrameHandle? TryCollectShuffled()
+    {
+        if (_source is not MethodCallExpression { Method.Name: "Shuffle" } call || call.Method.DeclaringType != typeof(Queryable)) return null;
+        var rows = new PolarsQuery<T>(_provider, call.Arguments[0]);
+        if (rows._upcastSource.Value is not null) return null;
+        var (nativeLf, residual, stages, _) = rows.GetCompiledPlan();
+        if (rows.CanCollectNativeDirectly(nativeLf, residual, stages))
+            return PolarsWrapper.SampleFrac(PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto), PolarsWrapper.SeriesNew("", [1.0]), false, true, null);
+        nativeLf.Dispose();
+        return null;
     }
 
     /// <summary>Evaluates the complete pipeline, executing native plan first, then materializing.</summary>
     private IEnumerable<T> ExecuteQuery()
     {
         if (_upcastSource.Value is { } rows) return ((IEnumerable)rows).Cast<T>();
+        if (_orDefault.Value is { } orDefault) return orDefault.Rows.ExecuteQuery().DefaultIfEmpty(orDefault.Default);
         var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         return residual.IsLinqToObjects
             ? InMemoryExecution.Execute<T>(_provider, EffectiveExpression())
-            : RowMaterialization.Materialize<T>(materializer, stages, residual, RowMaterialization.Collect(nativeLf, stages));
+            : RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto));
+    }
+
+    private static void EnsureRows(FSharpList<LinqStage> stages)
+    {
+        if (stages.LastOrDefault() is LinqStage.Chunk)
+            throw new InvalidOperationException(
+                "Cannot materialize a chunked sequence (IEnumerable<T[]>) into a single flat DataFrame. "
+                + "If you want to iterate over DataFrames in batches, use 'ToBatchesAsync(chunkSize)' or 'CollectBatchesStream'. "
+                + "If you want in-memory array chunks, enumerate the query directly via ToList() / foreach.");
     }
 
     /// <summary>Compiles pipeline to LazyFrameHandle. If client fallback, predicates or projections exist, materializes and transposes back.</summary>
     public LazyFrameHandle CompileToLazyFrameHandle()
     {
         if (_upcastSource.Value is { } rows) return ((IPolarsPlanSource)rows).GetCompiledLazyFrameHandle();
-        var (nativeLf, residual, _, _) = GetCompiledPlan();
-        return CanCollectNativeDirectly(nativeLf, residual)
+        var (nativeLf, residual, stages, _) = GetCompiledPlan();
+        EnsureRows(stages);
+        return CanCollectNativeDirectly(nativeLf, residual, stages)
             ? nativeLf
             : PolarsWrapper.DataFrameToLazy(DataFrameBuilder.FromRows(ExecuteQuery()));
     }
@@ -275,13 +320,9 @@ public sealed class PolarsQuery<T>
         if (_upcastSource.Value is { } rows)
             return (DataFrameHandle)rows.GetType().GetMethod(nameof(CompileToDataFrameHandle))!.Invoke(rows, [])!;
         var (nativeLf, residual, stages, _) = GetCompiledPlan();
-        if (stages.Any(s => s is LinqStage.Chunk))
-            throw new InvalidOperationException(
-                "Cannot materialize a chunked sequence (IEnumerable<T[]>) into a single flat DataFrame. "
-                + "If you want to iterate over DataFrames in batches, use 'ToBatchesAsync(chunkSize)' or 'CollectBatchesStream'. "
-                + "If you want in-memory array chunks, enumerate the query directly via ToList() / foreach.");
-        return CanCollectNativeDirectly(nativeLf, residual)
-            ? RowMaterialization.Collect(nativeLf, stages)
+        EnsureRows(stages);
+        return CanCollectNativeDirectly(nativeLf, residual, stages)
+            ? TryCollectShuffled() ?? PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto)
             : DataFrameBuilder.FromRows(ExecuteQuery());
     }
 
@@ -289,7 +330,11 @@ public sealed class PolarsQuery<T>
     {
         // No policy check here: sources needing client evaluation are enumerated by the scalar planner, and enumeration
         // (GetCompiledPlan) enforces the pipeline policy; for pure native sources it is a no-op.
-        var compiled = CompileLogicalQuery();
+        var pipeline = CompilePipeline(false);
+        var compiled = pipeline.Compiled;
+        // The plan gives the rows its last step makes the elements of.
+        if (pipeline.Stages.LastOrDefault() is { } last && QueryCompiler.IsPostCollect(last))
+            return Tuple.Create(compiled, true, (FSharpOption<Tuple<Type, Func<object, object>>>)null!);
         return ClientResidualOps.tryProjectionOnly(compiled.Residual).OrNull() is { } projection
             ? Tuple.Create(compiled, false, FSharpOption<Tuple<Type, Func<object, object>>>.Some(projection))
             : Tuple.Create(compiled, !ClientResidualOps.isNative(compiled.Residual), (FSharpOption<Tuple<Type, Func<object, object>>>)null!);
@@ -341,6 +386,8 @@ public sealed class PolarsQuery<T>
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_upcastSource.Value is null && _orDefault.Value is { } orDefault)
+            return AsyncQueryEnumerator.OrDefault(orDefault.Rows.GetAsyncEnumerator(cancellationToken), orDefault.Default);
         var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         // Residual row operations are row-local, so they can be applied batch by batch.
         bool canStreamBatches =

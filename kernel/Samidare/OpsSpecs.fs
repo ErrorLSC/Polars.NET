@@ -37,7 +37,8 @@ type LinqStage =
         keySelector: LambdaExpression *
         seedExpr: Expression *
         seedFactoryOpt: LambdaExpression option *
-        func: LambdaExpression
+        func: LambdaExpression *
+        comparerOpt: Expression option
     | Distinct
     | DistinctBy of LambdaExpression
     | Concat of Expression
@@ -87,7 +88,7 @@ type LinqStage =
     | Shuffle
     | Cast of targetType: Type
     | OfType of sourceType: Type * targetType: Type
-    | DefaultIfEmpty of defaultValExprOpt: Expression option
+    | DefaultIfEmpty of elementType: Type * defaultValExprOpt: Expression option
     | Project of LambdaExpression
     /// Select, Where, TakeWhile or SkipWhile (`operator`) whose lambda also takes the row's position in the sequence.
     | Positional of operator: string * LambdaExpression
@@ -100,22 +101,24 @@ type LinqStage =
 [<RequireQualifiedAccess>]
 module internal LinqStageTraits =
 
-    /// Stages applied to the collected frame or during materialization rather than in the native plan
-    /// (Shuffle after collect; Chunk, AggregateBy, DefaultIfEmpty while materializing). A pipeline containing
-    /// one does not end in a plain native frame: its plan cannot be grafted into another query, and its rows
-    /// cannot be streamed batch by batch.
+    /// Stages whose elements are made while the rows are materialized (arrays of rows, .NET accumulators): the plan gives
+    /// the rows before them. A query that ends in one has no plan of its own: it cannot be grafted into another query, its
+    /// rows cannot be streamed batch by batch, and the steps after it run over the elements made.
     let isPostCollect (stage: LinqStage) : bool =
         match stage with
-        | LinqStage.Shuffle
         | LinqStage.Chunk _
-        | LinqStage.AggregateBy _
-        | LinqStage.DefaultIfEmpty _ -> true
+        | LinqStage.AggregateBy _ -> true
         | _ -> false
+
+    let operatorName (stage: LinqStage) : string =
+        match stage with
+        | LinqStage.Chunk _ -> "Chunk"
+        | LinqStage.AggregateBy _ -> "AggregateBy"
+        | other -> other.ToString()
 
     /// Stages whose materialization is not a flat row stream. Client row operations (a client Where / Select)
     /// stream over flat native rows, so once one is present these stages are only correct under LINQ-to-Objects.
-    /// Shuffle is absent: it permutes the collected frame before the row operations run. OfType is present:
-    /// it filters materialized objects by runtime type.
+    /// OfType is present: it filters materialized objects by runtime type.
     let breaksRowStream (stage: LinqStage) : bool =
         match stage with
         | LinqStage.Chunk _

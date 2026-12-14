@@ -84,6 +84,15 @@ module internal EntityPacking =
         | LogicalPlan.Rename(input, existing, newNames) ->
             let renames = List.zip existing newNames |> Map.ofList
             nullExtendedColumns input |> Set.map (fun c -> renames.TryFind c |> Option.defaultValue c)
+        | LogicalPlan.Union(left, right, _) ->
+            // The row of DefaultIfEmpty() (SetStages.defaultIfEmpty) has no element.
+            let isMissingRow =
+                match right with
+                | LogicalPlan.Project(LogicalPlan.Filter(LogicalPlan.Project(LogicalPlan.Limit(_, 0L, 1u), _ :: row), _), _) ->
+                    row |> List.forall (function column, ScalarExpr.Aggregation(AggKind.First, Some(ScalarExpr.Column c), _) -> c = column | _ -> false)
+                | _ -> false
+            if isMissingRow then (SchemaInference.inferPlanSchema left).ColumnNames |> Set.ofList
+            else Set.union (nullExtendedColumns left) (nullExtendedColumns right)
         | _ -> Set.empty
 
     /// A struct of the given (field, physical column) pairs. When every column comes from the null-extended

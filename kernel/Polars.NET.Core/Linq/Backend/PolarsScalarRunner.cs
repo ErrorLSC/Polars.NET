@@ -11,14 +11,16 @@ namespace Polars.NET.Core.Linq.Backend;
 /// </summary>
 internal static class PolarsScalarRunner
 {
-    private static DataFrameHandle Collect(SourceBinding[] sources, LogicalPlan plan)
+    private static DataFrameHandle Collect(SourceBinding[] sources, LogicalPlan plan) => PolarsWrapper.LazyCollect(Lower(sources, plan), PlEngine.Auto);
+
+    private static LazyFrameHandle Lower(SourceBinding[] sources, LogicalPlan plan)
     {
         // A scalar plan wraps an optimized pipeline plan in its terminal (a row count, an aggregate), which may free the
         // pipeline's rows from their order. The terminal's expressions resolve against this backend's capabilities (a
         // checked sum asserts).
         PolarsRuntimeConfig.EnsureImported();
         var prepared = PlanOptimizer.PrepareScalarPlan(PolarsQueryBackend.Instance, sources, plan);
-        return PolarsWrapper.LazyCollect(PolarsPhysicalLowerer.LowerPlan(sources, prepared), PlEngine.Auto);
+        return PolarsPhysicalLowerer.LowerPlan(sources, prepared);
     }
 
     private static ScalarOutcome Value(object? value) => ScalarOutcome.NewValue(value);
@@ -77,8 +79,12 @@ internal static class PolarsScalarRunner
             case ScalarTerminal.HasRows t: return Value(PolarsWrapper.DataFrameHeight(Collect(sources, t.plan)) > 0L);
             case ScalarTerminal.FramesEqual t:
             {
-                var left = Collect(sources, t.left);
-                var right = Collect(sources, t.right);
+                // The same elements may be in columns of another order, type or, for single values, name.
+                var (leftPlan, rightPlan) = (Lower(sources, t.left), Lower(sources, t.right));
+                (leftPlan, rightPlan) = NativeOpsApplier.AlignSides(
+                    NativeOpsApplier.GetLazySchemaFields(leftPlan), NativeOpsApplier.GetLazySchemaFields(rightPlan), leftPlan, rightPlan);
+                var left = PolarsWrapper.LazyCollect(leftPlan, PlEngine.Auto);
+                var right = PolarsWrapper.LazyCollect(rightPlan, PlEngine.Auto);
                 return PolarsWrapper.DataFrameHeight(left) != PolarsWrapper.DataFrameHeight(right)
                     ? Value(false)
                     : Value(PolarsWrapper.DataFrameEquals(left, right, nullEqual: true));

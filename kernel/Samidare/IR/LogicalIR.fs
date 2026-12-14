@@ -510,6 +510,8 @@ type ScalarFunction =
     | IsFirstDistinct
     /// The rows of a column in reverse order.
     | ReverseRows
+    /// The rows of a column in a random order, another one each time the plan runs.
+    | ShuffleRows
     | MinBy
     | MaxBy
     | Filter
@@ -724,6 +726,7 @@ type ScalarFunction =
         | ScalarFunction.Unique -> "unique"
         | ScalarFunction.IsFirstDistinct -> "is_first_distinct"
         | ScalarFunction.ReverseRows -> "reverse_rows"
+        | ScalarFunction.ShuffleRows -> "shuffle_rows"
         | ScalarFunction.MinBy -> "min_by"
         | ScalarFunction.MaxBy -> "max_by"
         | ScalarFunction.Filter -> "filter"
@@ -888,6 +891,7 @@ type ScalarFunction =
         | "unique" -> ScalarFunction.Unique
         | "is_first_distinct" -> ScalarFunction.IsFirstDistinct
         | "reverse_rows" -> ScalarFunction.ReverseRows
+        | "shuffle_rows" -> ScalarFunction.ShuffleRows
         | "min_by" -> ScalarFunction.MinBy
         | "max_by" -> ScalarFunction.MaxBy
         | "filter" -> ScalarFunction.Filter

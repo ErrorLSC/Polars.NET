@@ -220,33 +220,48 @@ module internal PipelineStageParser =
         | MethodCall(_, null, args) -> args |> List.exists (hasStaticMethodCall methodName)
         | _ -> false
 
-    /// Recursively inspects the expression tree to locate Chunk(size) invocations.
-    let rec tryExtractChunkSize (e: Expression) : int option =
+    /// Whether an optional argument (a comparer) is not given.
+    let private isNullValue (e: Expression) : bool =
+        match ExpressionPatterns.unwrap e with
+        | :? ConstantExpression as c -> isNull c.Value
+        | _ -> false
+
+    /// The sequence and the size of a Chunk, when `e` is one.
+    let tryChunk (e: Expression) : (Expression * int) option =
         match e with
-        | null -> None
-        | MethodCall(m, null, [ _; sizeExpr ]) when m.Name = "Chunk" ->
-            PartialEvaluator.tryEvaluate sizeExpr |> Option.map Convert.ToInt32
-        | MethodCall(_, null, args) -> args |> List.tryPick tryExtractChunkSize
+        | MethodCall(m, null, [ source; size ]) when m.Name = "Chunk" && m.DeclaringType = typeof<System.Linq.Queryable> ->
+            PartialEvaluator.tryEvaluate size |> Option.map (fun size -> source, Convert.ToInt32 size)
         | _ -> None
 
-    /// Recursively inspects the expression tree to detect if Shuffle() was called.
-    let hasShuffle (e: Expression) : bool = hasStaticMethodCall "Shuffle" e
-
-    /// Recursively inspects the expression tree to locate AggregateBy invocations.
-    let rec tryExtractAggregateBy (e: Expression) =
+    /// Whether the chain of operators of `e` has a step whose elements are made on the client, of rows (chunks, the
+    /// accumulators of AggregateBy): that step, or one after it.
+    let rec readsMadeElements (e: Expression) : bool =
         match e with
-        | null -> None
-        | MethodCall(m, null, source :: CleanLambda k :: seedExpr :: CleanLambda f :: rest) when
-            m.Name = "AggregateBy"
-            ->
-            let seedLambdaOpt =
-                match seedExpr with
-                | CleanLambda s -> Some s
+        | MethodCall(m, null, source :: _) when m.DeclaringType = typeof<System.Linq.Queryable> ->
+            m.Name = "Chunk" || m.Name = "AggregateBy" || readsMadeElements source
+        | _ -> false
+
+    /// The query with the steps that take chunks by their position (Take, Skip) over the rows instead, as many for each chunk as
+    /// it holds: only the rows of the chunks taken are read.
+    let rec sliceUnderChunks (e: Expression) : Expression =
+        match e with
+        | :? MethodCallExpression as call when isNull call.Object && call.Arguments.Count > 0 && call.Method.DeclaringType = typeof<System.Linq.Queryable> ->
+            let source = sliceUnderChunks call.Arguments.[0]
+            let slice =
+                match call.Method.Name, tryChunk source with
+                | ("Take" | "Skip" as name), Some(rows, size) when size > 0 && call.Arguments.[1].Type = typeof<int> ->
+                    match PartialEvaluator.tryEvaluate call.Arguments.[1] with
+                    | Some(:? int as count) when int64 count * int64 size <= int64 Int32.MaxValue ->
+                        let row = [| getSequenceElementType rows.Type |]
+                        let rows = Expression.Call(typeof<System.Linq.Queryable>, name, row, rows, Expression.Constant(max 0 count * size))
+                        Some(Expression.Call(typeof<System.Linq.Queryable>, "Chunk", row, rows, Expression.Constant size) :> Expression)
+                    | _ -> None
                 | _ -> None
-
-            Some(source, k, seedExpr, seedLambdaOpt, f, List.tryHead rest)
-        | MethodCall(_, null, args) -> args |> List.tryPick tryExtractAggregateBy
-        | _ -> None
+            match slice with
+            | Some sliced -> sliced
+            | None when obj.ReferenceEquals(source, call.Arguments.[0]) -> e
+            | None -> call.Update(null, Seq.append [ source ] (Seq.skip 1 call.Arguments)) :> Expression
+        | _ -> e
 
     /// Recursively inspects the expression tree to locate DefaultIfEmpty invocations.
     let rec tryExtractDefaultIfEmpty (e: Expression) : (bool * obj option) option =
@@ -1142,7 +1157,7 @@ module internal PipelineStageParser =
                 | "OrderDescending" -> Some(LinqStage.SortDefault(isDescending = true, nullsLast = true))
                 | "Reverse" -> Some LinqStage.Reverse
                 | "Shuffle" -> Some LinqStage.Shuffle
-                | "DefaultIfEmpty" -> Some(LinqStage.DefaultIfEmpty None)
+                | "DefaultIfEmpty" -> Some(LinqStage.DefaultIfEmpty(getSequenceElementType source.Type, None))
                 | "Cast" when m.IsGenericMethod -> Some(LinqStage.Cast(m.GetGenericArguments().[0]))
                 | "OfType" when m.IsGenericMethod ->
                     Some(LinqStage.OfType(getSequenceElementType source.Type, m.GetGenericArguments().[0]))
@@ -1379,16 +1394,16 @@ module internal PipelineStageParser =
             flattenStages source (stage :: acc)
 
         | MethodCall(m, null, [ source; defaultExpr ]) when m.Name = "DefaultIfEmpty" ->
-            flattenStages source (LinqStage.DefaultIfEmpty(Some defaultExpr) :: acc)
+            flattenStages source (LinqStage.DefaultIfEmpty(getSequenceElementType source.Type, Some defaultExpr) :: acc)
 
-        | MethodCall(m, null, source :: CleanLambda keyLambda :: _) when m.Name = "CountBy" ->
+        | MethodCall(m, null, source :: CleanLambda keyLambda :: rest) when m.Name = "CountBy" && rest |> List.forall isNullValue ->
             flattenStages source (LinqStage.CountBy keyLambda :: acc)
 
-        | MethodCall(m, null, source :: CleanLambda k :: CleanLambda seedFactory :: CleanLambda f :: _) when m.Name = "AggregateBy" ->
-            flattenStages source (LinqStage.AggregateBy(k, null, Some seedFactory, f) :: acc)
+        | MethodCall(m, null, source :: CleanLambda k :: CleanLambda seedFactory :: CleanLambda f :: rest) when m.Name = "AggregateBy" ->
+            flattenStages source (LinqStage.AggregateBy(k, null, Some seedFactory, f, List.tryHead rest) :: acc)
 
-        | MethodCall(m, null, source :: CleanLambda k :: seedExpr :: CleanLambda f :: _) when m.Name = "AggregateBy" ->
-            flattenStages source (LinqStage.AggregateBy(k, seedExpr, None, f) :: acc)
+        | MethodCall(m, null, source :: CleanLambda k :: seedExpr :: CleanLambda f :: rest) when m.Name = "AggregateBy" ->
+            flattenStages source (LinqStage.AggregateBy(k, seedExpr, None, f, List.tryHead rest) :: acc)
 
         | _ -> endStages e acc
 

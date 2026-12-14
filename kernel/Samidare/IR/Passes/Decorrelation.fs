@@ -181,8 +181,10 @@ module internal Decorrelation =
             let exprs = exprs |> List.map toColumns
             LogicalPlan.WithColumns(plan, List.ofSeq columns), exprs
 
+    /// A projection that gives one row whatever it reads, over no rows too: aggregates, and constants beside them.
     let private isAggregating (projections: (string * ScalarExpr) list) =
-        not projections.IsEmpty && projections |> List.forall (snd >> ScalarExprOps.containsAggregation)
+        projections |> List.exists (snd >> ScalarExprOps.containsAggregation)
+        && projections |> List.forall (fun (_, e) -> ScalarExprOps.containsAggregation e || (ScalarExprOps.collectColumns e).IsEmpty && not (ScalarExprOps.containsSubquery e))
 
     // =========================================================================
     // One operator, for many outer rows at once
@@ -558,10 +560,13 @@ module internal Decorrelation =
                 let values =
                     projections
                     |> List.map (fun (name, value) ->
-                        let inner = next
-                        next <- next + 1
-                        let toCombination c _ = ScalarExpr.OuterColumn(inner, fst nameOf.[c], snd nameOf.[c])
-                        name, ScalarExpr.Subquery(inner, LogicalPlanOps.mapOuterColumns scope toCombination (LogicalPlan.Project(input, [ name, value ])), SubqueryKind.Scalar))
+                        if not (ScalarExprOps.containsAggregation value) then
+                            name, onRow value
+                        else
+                            let inner = next
+                            next <- next + 1
+                            let toCombination c _ = ScalarExpr.OuterColumn(inner, fst nameOf.[c], snd nameOf.[c])
+                            name, ScalarExpr.Subquery(inner, LogicalPlanOps.mapOuterColumns scope toCombination (LogicalPlan.Project(input, [ name, value ])), SubqueryKind.Scalar))
                 LogicalPlan.Project(combinations, values @ kept)
             | LogicalPlan.Union(left, right, isAll) ->
                 let columns = columnsOf left

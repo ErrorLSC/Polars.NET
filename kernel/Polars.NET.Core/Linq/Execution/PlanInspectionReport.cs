@@ -17,19 +17,20 @@ internal static class PlanInspectionReport
     {
         var stages = pipeline.Stages;
         int? chunkSize = stages.OfType<LinqStage.Chunk>().Select(c => (int?)c.size).FirstOrDefault();
-        bool shouldShuffle = stages.Any(s => s.IsShuffle);
+        bool accumulates = stages.Any(s => s.IsAggregateBy);
         List<string> postOps = [];
-        if (shouldShuffle) postOps.Add("[Eager Post-Processing]: Shuffle(fraction = 1.0, with_replacement = false)");
         if (isGrouping) postOps.Add("[Client Post-Processing]: Materialize to IEnumerable<IGrouping<TKey, TElement>>");
-        // The plan is that of the rows to group; the steps over the groups are no fallback of the whole query.
-        if (pipeline.StepsOverGroups) postOps.Add($"[Client Post-Processing]: LINQ-to-Objects over the groups, from '{fallbackBoundary}' on");
         if (chunkSize is { } size) postOps.Add($"[Client Post-Processing]: Chunk(size = {size}) -> Materialize as TSource[] batches");
+        if (accumulates) postOps.Add("[Client Post-Processing]: AggregateBy over the materialized rows");
+        // The plan is that of the rows to group; the steps over the groups are no fallback of the whole query.
+        string made = isGrouping ? "groups" : chunkSize is not null ? "chunks" : accumulates ? "accumulators" : "groups";
+        if (pipeline.StepsOverGroups) postOps.Add($"[Client Post-Processing]: LINQ-to-Objects over the {made}, from '{fallbackBoundary}' on");
         string planWithPostOps = postOps.Count == 0 ? nativePlan : nativePlan + "\n" + string.Join("\n", postOps);
 
         var filters = ClientResidualOps.filters(compiled.Residual);
         bool hasClientProjection =
             (compiled.Residual is ClientResidual.RowOps rowOps && rowOps.Ops.Any(op => op is ClientRowOp.Map))
-            || chunkSize is not null || shouldShuffle || isGrouping;
+            || chunkSize is not null || accumulates || isGrouping;
         return new PlanInspection(
             planWithPostOps,
             IrOps.Format(compiled.Plan),

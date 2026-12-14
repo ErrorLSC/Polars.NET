@@ -1704,9 +1704,8 @@ module TpchLinqTests =
         let standardQuery = queryQ17 "Brand#23" "MED BOX"
         assertPlan NativePushdown standardQuery
 
-        let standardResults = standardQuery.ToList()
-        Assert.Single(standardResults) |> ignore
-        Assert.Equal(0.0, standardResults.[0].avg_yearly)
+        // As in LINQ: no row, no group (SQL's aggregate without GROUP BY gives one row, of a null).
+        Assert.Empty(standardQuery.ToList())
 
         // 2. Active Dataset Case on SF=0.01: Brand#23, MED DRUM (Has 11 matching lineitems, verified by DuckDB)
         let activeQuery = queryQ17 "Brand#23" "MED DRUM"

@@ -554,6 +554,12 @@ internal static class PolarsPhysicalLowerer
                 if (SplitSumOrNull(input, g.keys, aggs, having, g.maintainOrder) is { } split) return Lower(split);
                 var lf = Lower(input);
                 var havingH = having is null ? null : PolarsScalarLowerer.Lower(having);
+                // Keys that read no column make one group of all rows, also of no row: without rows there is no group.
+                if (g.keys.All(static k => ScalarExprOps.collectColumns(k).IsEmpty))
+                {
+                    var hasRows = PolarsWrapper.Gt(PolarsWrapper.Len(), PolarsWrapper.Lit(0));
+                    havingH = havingH is null ? hasRows : PolarsWrapper.And(hasRows, havingH);
+                }
                 return PolarsWrapper.LazyGroupByAgg(lf, LowerAll(g.keys), Aliased(aggs), havingH!, g.maintainOrder);
             }
 
@@ -568,13 +574,14 @@ internal static class PolarsPhysicalLowerer
                 var orderings = s.orderings.Where(o => !ScalarExprOps.collectColumns(o.Expr).IsEmpty || ScalarExprOps.containsAggregation(o.Expr)).ToList();
                 if (orderings.Count == 0) return lf;
                 // LINQ ordering is stable: rows with equal keys keep their input order, unless the configuration lets
-                // ties come out in any order.
+                // ties come out in any order. Shuffled row numbers have no ties.
+                bool hasTies = orderings is not [{ Expr: ScalarExpr.Function { func.IsShuffleRows: true } }];
                 return PolarsWrapper.LazyFrameSort(
                     lf,
                     LowerAll(orderings.Select(o => o.Expr)),
                     [.. orderings.Select(o => o.Descending)],
                     [.. orderings.Select(o => o.NullsLast)],
-                    maintainOrder: !SamidareConfig.AllowUnstableOrdering);
+                    maintainOrder: hasTies && !SamidareConfig.AllowUnstableOrdering);
             }
 
             case LogicalPlan.Limit l when SlicesOrderedGroups(l.input):
@@ -616,8 +623,8 @@ internal static class PolarsPhysicalLowerer
                 var left = Lower(u.left);
                 var right = Lower(u.right);
                 var (leftFields, rightFields) = NodeSchemas(sources, plan, () => (NativeOpsApplier.GetLazySchemaFields(left), NativeOpsApplier.GetLazySchemaFields(right)));
-                var alignedRight = NativeOpsApplier.AlignToFields(leftFields, rightFields, right);
-                var concatenated = PolarsWrapper.LazyConcat([left, alignedRight], PlConcatType.Vertical);
+                var (alignedLeft, alignedRight) = NativeOpsApplier.AlignSides(leftFields, rightFields, left, right);
+                var concatenated = PolarsWrapper.LazyConcat([alignedLeft, alignedRight], PlConcatType.Vertical);
                 // Without isAll, the first of equal rows (null equal to null), in order.
                 return u.isAll
                     ? concatenated

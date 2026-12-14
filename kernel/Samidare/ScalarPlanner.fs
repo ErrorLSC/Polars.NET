@@ -219,18 +219,17 @@ module internal ScalarPlanner =
         | [ comparerExpr ] -> PartialEvaluator.tryEvaluate comparerExpr |> Option.toObj
         | _ -> null
 
-    /// Projects a raw materializer result object through client projection, applying default fallback for null if needed.
+    /// The result of a fetched row: through the client projection, where there is one, with the default for no row.
     let private projectClientResult<'T>
         (clientProjOpt: (Type * Func<obj, obj>) option)
         (defaultVal: obj)
         (rawEntity: obj)
         : 'T =
-        if isNull rawEntity && ClrTypeHelper.AcceptsNull typeof<'T> then
-            defaultVal :?> 'T
-        else
-            match clientProjOpt with
-            | Some(_, projFunc) -> projFunc.Invoke rawEntity :?> 'T
-            | None -> rawEntity :?> 'T
+        match clientProjOpt with
+        | Some _ when isNull rawEntity && ClrTypeHelper.AcceptsNull typeof<'T> -> defaultVal :?> 'T
+        | Some(_, projFunc) -> projFunc.Invoke rawEntity :?> 'T
+        // The row as it was read: a null is the element's, the default for want of one was given to the fetch.
+        | None -> rawEntity :?> 'T
 
     /// Composes a client-side projection Func<obj, obj> with a downstream typed LambdaExpression selector,
     /// producing a single compiled Delegate of type Func<TSource, TReturn>.
@@ -286,8 +285,9 @@ module internal ScalarPlanner =
 
         | ValueSome(Client(srcType, combinedPred)) ->
             enforceClientPredicatePolicy (kindName, predLambdaOpt)
+            let defVal = if src.ClientProjection.IsSome then ClrTypeHelper.GetDefaultValue srcType else userDefVal
             {
-                Terminal = ScalarTerminal.Rows(src.Plan, fetch srcType combinedPred (ClrTypeHelper.GetDefaultValue srcType))
+                Terminal = ScalarTerminal.Rows(src.Plan, fetch srcType combinedPred defVal)
                 Finish = fun outcome -> projectClientResult<'TResult> src.ClientProjection userDefVal (valueOf outcome)
             }
 
@@ -349,7 +349,7 @@ module internal ScalarPlanner =
                 let localRows = Expression.Call(LinqReflectionCache.GetEnumerableMethod("ToList", 1, [| elemType |]), rows)
                 let localQuery = Expression.Call(LinqReflectionCache.GetQueryableMethod("AsQueryable", 1, [| elemType |]), localRows)
                 let terminalCall = Expression.Call(m, (localQuery :> Expression) :: rest) :> Expression
-                let terminalCall = if isGroupingType elemType then TextOrder.makeOrdinal terminalCall else terminalCall
+                let terminalCall = if isGroupingType elemType || readsMadeElements source then TextOrder.makeOrdinal terminalCall else terminalCall
                 Expression.Lambda<Func<obj>>(Expression.Convert(terminalCall, typeof<obj>)).Compile().Invoke()
 
             { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
@@ -361,11 +361,11 @@ module internal ScalarPlanner =
         /// - First / Single / Last / ElementAt read only the rows they need (Take / TakeLast / Skip), then run over
         ///   those rows;
         /// - an aggregate with a scalar selector is planned again over Select(selector), a plain native aggregate.
-        /// A terminal that takes one group of a source of groups reads that group alone.
+        /// A terminal that takes one group of a source of groups, or one chunk, reads that one alone.
         let tryNarrowScopedTerminal (m: MethodInfo) (source: Expression) (rest: Expression list) : ScalarQuery<'TResult> option =
             let src = resolveSource source
-            if isGroupingType (getSequenceElementType source.Type) then
-                // Only the groups needed are chosen, and their rows fetched.
+            if isGroupingType (getSequenceElementType source.Type) || (tryChunk source).IsSome then
+                // Only the groups (or chunks) needed are chosen, and their rows fetched.
                 let group = getSequenceElementType source.Type
                 let chosen (name: string) (count: int) (groups: Expression) : Expression = Expression.Call(typeof<Queryable>, name, [| group |], groups, Expression.Constant count)
                 match m.Name, rest with
@@ -438,6 +438,22 @@ module internal ScalarPlanner =
             let any = Expression.Call(typeof<Queryable>, "Any", [| getSequenceElementType source.Type |], source, failing)
             { Terminal = ScalarTerminal.Deferred(fun () -> box (not (provider.Execute<bool> any))); Finish = castFinish<'TResult> }
 
+        // The number of chunks follows from the number of rows.
+        | MethodCall(m, null, [ source ]) when
+            (m.Name = "Count" || m.Name = "LongCount" || m.Name = "Any")
+            && (match tryChunk source with Some(rows, _) -> not (requiresClientEvaluation m rows) | None -> false)
+            ->
+            let rows, size = (tryChunk source).Value
+            if size <= 0 then raise (ArgumentOutOfRangeException("size", "Chunk size must be positive."))
+            let plan = (resolveSource rows).Plan
+            if m.Name = "Any" then
+                { Terminal = ScalarTerminal.HasRows(firstRowOf plan); Finish = castFinish<'TResult> }
+            else
+                {
+                    Terminal = ScalarTerminal.RowCount(LogicalPlan.Project(plan, [ ("len", ScalarExpr.Aggregation(AggKind.Len, None, false)) ]))
+                    Finish = fun outcome -> Convert.ChangeType((valueOf outcome :?> int64 + int64 size - 1L) / int64 size, targetType) :?> 'TResult
+                }
+
         // =========================================================================
         // 0. Sources requiring client evaluation: LINQ-to-Objects over the enumerated rows
         // =========================================================================
@@ -448,16 +464,9 @@ module internal ScalarPlanner =
         // 1. Count() / LongCount()
         // =========================================================================
         | MethodCall(m, null, source :: rest) when m.Name = "Count" || m.Name = "LongCount" ->
-            let chunkSizeOpt = tryExtractChunkSize source
             let src = resolveSource source
             let elemType = getSequenceElementType source.Type
             let predOpt = extractOptionalLambda rest
-
-            let adjustForChunk (rowCount: int64) : int64 =
-                match chunkSizeOpt with
-                | Some size when size > 0 ->
-                    if rowCount <= 0L then 0L else (rowCount + int64 size - 1L) / int64 size
-                | _ -> rowCount
 
             let toResult (count: int64) : 'TResult = Convert.ChangeType(count, targetType) :?> 'TResult
 
@@ -466,16 +475,13 @@ module internal ScalarPlanner =
                     LogicalPlan.Project(filterOpt src.Plan predOpt, [ ("len", ScalarExpr.Aggregation(AggKind.Len, None, false)) ])
                 {
                     Terminal = ScalarTerminal.RowCount lenPlan
-                    Finish = fun outcome -> valueOf outcome :?> int64 |> adjustForChunk |> toResult
+                    Finish = fun outcome -> valueOf outcome :?> int64 |> toResult
                 }
 
             let clientCount (srcType: Type) (pred: Delegate) : ScalarQuery<'TResult> =
                 {
                     Terminal = ScalarTerminal.Rows(src.Plan, RowsOp.Count(srcType, pred))
-                    Finish =
-                        fun outcome ->
-                            let countVal = valueOf outcome :?> int64
-                            (if srcType.IsArray then countVal else adjustForChunk countVal) |> toResult
+                    Finish = fun outcome -> valueOf outcome :?> int64 |> toResult
                 }
 
             match tryResolvePredicate src elemType predOpt with
@@ -696,7 +702,12 @@ module internal ScalarPlanner =
             let src = resolveSource source
 
             match SourceResolver.resolveSequencePlan backend sources secondExpr with
-            | Some secondPlan when src.ClientProjection.IsNone && isNull compObj ->
+            // Objects compare by their columns where both sides have the same ones; a table may have more than its rows' type.
+            | Some secondPlan when
+                src.ClientProjection.IsNone
+                && isNull compObj
+                && (ClrTypeHelper.IsSupportedSimpleType elemType || Set.ofList (planColumns src.Plan) = Set.ofList (planColumns secondPlan))
+                ->
                 { Terminal = ScalarTerminal.FramesEqual(src.Plan, secondPlan); Finish = castFinish<'TResult> }
 
             | Some secondPlan ->

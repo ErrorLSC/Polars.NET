@@ -149,6 +149,10 @@ passes a comparer (`StringComparer.CurrentCulture`, for instance) runs as LINQ t
 evaluation policy (see Untranslated operators). Code points above U+FFFF sort after U+E000-U+FFFF here, while
 .NET's ordinal comparison orders UTF-16 code units.
 
+**Text counts code points.** Lengths, positions and counts of characters (`Length`, `IndexOf`, `Substring`, `Remove`,
+padding, indexers) are in code points, neither UTF-8 bytes nor .NET's UTF-16 units: a character beyond U+FFFF
+counts once, where .NET counts it twice. Callbacks and client steps see .NET strings, and count as .NET does.
+
 **The `nullsEqual` flag.** `InList`, `ListContains` and `IsIn` carry `nullsEqual`.
 
 - When true, a null matches a null element, as in .NET `Contains`.
@@ -251,7 +255,8 @@ skipped.
 - `Sort` is stable. `NullsLast` places nulls. With `AllowUnstableOrdering`, the order of tied rows is unspecified, so the order of a sort's input is not
   observed and the optimizer may reorder the joins and groupings beneath it.
 - `Union` lists the left rows, then the right. Its inputs have the same column names, which a backend matches by
-  name; only single-column inputs are matched by position. When an object element's sides assign different
+  name; only single-column inputs are matched by position. A column of two number types takes one that holds the
+  values of both (a count and `-1`); of two other types, the left one's. When an object element's sides assign different
   members, the frontend completes each side with the other members at their type's default.
 - `Distinct` and `GroupBy` keep first-appearance order only with `maintainOrder`. `GroupOrderRelaxation`
   clears that flag where nothing observes the order.
@@ -293,6 +298,13 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
 - A `Project` whose projections all aggregate yields exactly one row, even over no input rows. A `GroupBy`
   over no rows yields no rows, and a `GroupingSets` level with an empty key subset still yields its one
   grand-total row.
+
+**A default for no rows.** LINQ's `DefaultIfEmpty` is a `Union` of the rows with a plan of one row, filtered by a count
+over the first of the rows (`Limit` 1) being 0. Its nulls are the `First` of a column without rows, which has the column's
+type. A `GroupBy` over no rows yields no rows also where no key reads a column.
+
+**Shuffling.** `ShuffleRows` gives a column's rows in a random order, another one each time the plan runs. LINQ's `Shuffle`
+sorts by the shuffled row numbers.
 
 **GroupBy `having`.** `having` is an aggregate predicate over a group's rows. It keeps the groups for
 which it is true, before anything above the GroupBy runs.

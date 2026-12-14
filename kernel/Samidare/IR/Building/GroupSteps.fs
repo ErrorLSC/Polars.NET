@@ -168,7 +168,7 @@ module internal GroupSteps =
         | _ -> typeof<IQueryable>.IsAssignableFrom e.Type
 
     /// A query inside a lambda of the steps over the groups that reads the group (`groups.Where(g => orders.Any(o => o.Id ==
-    /// g.Key))`): on the client it would run once for each group.
+    /// g.Key))`): on the client it would run once for each group. The same over the elements of Chunk and AggregateBy.
     let tryFindQueryPerGroup (query: Expression) : Expression option =
         let mutable found = None
         let visitor =
@@ -184,7 +184,7 @@ module internal GroupSteps =
         let rec walk (e: Expression) =
             match e with
             | :? MethodCallExpression as call when isNull call.Object && call.Arguments.Count > 0 && typeof<IQueryable>.IsAssignableFrom call.Type ->
-                if not (makesGroups call) then
+                if not (makesGroups call || call.Method.Name = "Chunk" || call.Method.Name = "AggregateBy") then
                     for argument in Seq.skip 1 call.Arguments do visitor.Visit argument |> ignore
                     if found.IsNone then walk call.Arguments.[0]
             | _ -> ()

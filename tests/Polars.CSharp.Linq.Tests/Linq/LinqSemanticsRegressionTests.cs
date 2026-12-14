@@ -144,10 +144,11 @@ public partial class LinqSemanticsRegressionTests
     [Fact]
     public void Cross_Join_Of_Several_Counts_Keeps_Each_Count()
     {
-        // Each count is a column of the same name: the third join used to give its column the name the second had.
+        // Each count is a column of the same name: the third join used to give its column the name the second had. No row is
+        // above 30: there is no group, and DefaultIfEmpty gives its count.
         using var l = DataFrame.From(Left);
         var rows = l.AsQueryable<Kv>();
-        IQueryable<long> CountAbove(long v) => rows.Where(x => x.V > v).GroupBy(_ => 1).Select(g => g.LongCount());
+        IQueryable<long> CountAbove(long v) => rows.Where(x => x.V > v).GroupBy(_ => 1).Select(g => g.LongCount()).DefaultIfEmpty();
         var (above0, above10, above20, above30) = (CountAbove(0), CountAbove(10), CountAbove(20), CountAbove(30));
         var query = from a in above0
                     from b in above10

@@ -56,9 +56,9 @@ module internal TreeBuilder =
                     match stage with
                     | LinqStage.Filter lam -> processStages (clientFilter rowShape lam state) rowShape tail
                     | LinqStage.Project lam -> processStages (clientMap rowShape lam state) rowShape tail
-                    // Order-insensitive or handled at materialization; the end-of-build check below
-                    // escalates combinations the row-op executor cannot express.
-                    | LinqStage.Cast _ | LinqStage.OfType _ | LinqStage.DefaultIfEmpty _ | LinqStage.Chunk _ | LinqStage.Shuffle | LinqStage.AggregateBy _ ->
+                    // Handled at materialization; the end-of-build check below escalates combinations the row-op
+                    // executor cannot express.
+                    | LinqStage.Cast _ | LinqStage.OfType _ | LinqStage.DefaultIfEmpty _ | LinqStage.Chunk _ | LinqStage.AggregateBy _ ->
                         processStages state rowShape tail
                     | _ -> processStages (fallback state) rowShape tail
                 | ClientResidual.None when rowShape.HasComposites && not (CompositeKeys.isReadBy stage) ->
@@ -188,12 +188,22 @@ module internal TreeBuilder =
                         else
                             processStages state rowShape tail
 
-                    | LinqStage.Cast _
-                    | LinqStage.DefaultIfEmpty _
+                    | LinqStage.Cast _ -> processStages state rowShape tail
+
+                    | LinqStage.DefaultIfEmpty(elementType, value) ->
+                        SetStages.defaultIfEmpty env processStages state rowShape tail elementType value
+
+                    | LinqStage.Shuffle ->
+                        processStages { state with Plan = RowStages.shuffle state.Plan } rowShape tail
+
+                    // Their elements are made while the rows are read: the plan ends here, and later steps run over them.
                     | LinqStage.Chunk _
-                    | LinqStage.Shuffle
                     | LinqStage.AggregateBy _ ->
-                        processStages state rowShape tail
+                        if not tail.IsEmpty then
+                            CompilationScope.Current.StepsOverGroups <- true
+                            CompilationScope.Current.FallbackReason <-
+                                Some $"The steps after '{LinqStageTraits.operatorName stage}' run over the elements it makes, which are .NET objects."
+                        processStages (if tail.IsEmpty then state else fallback state) rowShape tail
 
         let finalState =
             if not isGrouping then

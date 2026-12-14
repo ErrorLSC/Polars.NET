@@ -211,6 +211,14 @@ module internal RowStages =
                 continueWith { state with Plan = plan } shape (steps @ tail)
             | None -> continueWith (fallback state) rowShape tail
 
+    /// The rows in a random order, another one each time the plan runs.
+    let shuffle (plan: LogicalPlan) : LogicalPlan =
+        let columns = (SchemaInference.inferPlanSchema plan).ColumnNames
+        let number = CompilationScope.Current.FreshName "number"
+        let place = ScalarExpr.Function(ScalarFunction.ShuffleRows, [ ScalarExpr.Column number ], LogicalType.Unknown)
+        let shuffled = LogicalPlan.Sort(LogicalPlan.WithRowIndex(plan, number, Some 0u), [ { Expr = place; Descending = false; NullsLast = false } ])
+        LogicalPlan.Project(shuffled, columns |> List.map (fun c -> c, ScalarExpr.Column c))
+
     /// Of the plan's last `last` rows, those before position `until` of them all.
     let takeLastUntil (plan: LogicalPlan) (last: uint32) (until: int) : LogicalPlan =
         let columns = (SchemaInference.inferPlanSchema plan).ColumnNames

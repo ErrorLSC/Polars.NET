@@ -21,17 +21,6 @@ namespace Polars.NET.Core.Linq.Execution;
 /// </summary>
 internal static class RowMaterialization
 {
-    /// <summary>Applies eager row shuffling (sample_frac = 1.0, without replacement) to a DataFrame.</summary>
-    public static DataFrameHandle ApplyShuffle(DataFrameHandle df) =>
-        PolarsWrapper.SampleFrac(df, PolarsWrapper.SeriesNew("", [1.0]), false, true, null);
-
-    /// <summary>Collects the native plan, shuffling the rows when the pipeline asks for it.</summary>
-    public static DataFrameHandle Collect(LazyFrameHandle nativeLf, FSharpList<LinqStage> stages)
-    {
-        var collected = PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto);
-        return stages.Any(s => s.IsShuffle) ? ApplyShuffle(collected) : collected;
-    }
-
     /// <summary>
     /// The type the rows of the native plan are materialized as, for a query of elements <paramref name="targetType"/>:
     /// the grouped element when the query yields groups, the source of AggregateBy, the element of Chunk's arrays,
@@ -50,15 +39,12 @@ internal static class RowMaterialization
                 _ => targetType,
             };
         }
-        foreach (var stage in stages)
+        return stages.LastOrDefault() switch
         {
-            switch (stage)
-            {
-                case LinqStage.AggregateBy a: return a.keySelector.Parameters[0].Type;
-                case LinqStage.Chunk when targetType.IsArray: return targetType.GetElementType()!;
-            }
-        }
-        return targetType;
+            LinqStage.AggregateBy a => a.keySelector.Parameters[0].Type,
+            LinqStage.Chunk => targetType.GetElementType()!,
+            _ => targetType,
+        };
     }
 
     /// <summary>
@@ -108,41 +94,37 @@ internal static class RowMaterialization
         if (isGrouping) return MaterializeGroups<T>(materializer, stages, df);
 
         // Case 2: Chunk slicing via stack-based cursor
-        if (targetType.IsArray && stages.OfType<LinqStage.Chunk>().FirstOrDefault() is { } chunk)
+        if (stages.LastOrDefault() is LinqStage.Chunk chunk)
             return MaterializerInvokers.GetMaterializerChunkInvoker(targetType.GetElementType()!).Invoke(materializer, df, chunk.size).Cast<T>();
 
         // Case 3: AggregateBy (produces IEnumerable<KeyValuePair<TKey, TAccum>>)
-        if (stages.OfType<LinqStage.AggregateBy>().FirstOrDefault() is { } aggregateBy)
+        if (stages.LastOrDefault() is LinqStage.AggregateBy aggregateBy)
         {
             var genericArgs = targetType.GetGenericArguments();
             var (keyType, accumType) = (genericArgs[0], genericArgs[1]);
             var sourceElemType = aggregateBy.keySelector.Parameters[0].Type;
             var compiledKey = aggregateBy.keySelector.Compile();
             var compiledFunc = aggregateBy.func.Compile();
+            object? comparer = null;
+            if (aggregateBy.comparerOpt.OrNull() is { } comparerExpr && !QueryCompiler.TryEvaluate(comparerExpr, out comparer))
+                throw new InvalidOperationException("Failed to evaluate the comparer of AggregateBy.");
             IEnumerable result;
             if (aggregateBy.seedFactoryOpt.OrNull() is { } seedLambda)
             {
                 result = MaterializerInvokers.GetMaterializerAggByFactoryInvoker(sourceElemType, keyType, accumType)
-                    .Invoke(materializer, df, compiledKey, seedLambda.Compile(), compiledFunc, null!);
+                    .Invoke(materializer, df, compiledKey, seedLambda.Compile(), compiledFunc, comparer!);
             }
             else
             {
                 if (!QueryCompiler.TryEvaluate(aggregateBy.seedExpr, out var seed))
                     throw new InvalidOperationException("Failed to evaluate static seed for AggregateBy.");
                 result = MaterializerInvokers.GetMaterializerAggBySeedInvoker(sourceElemType, keyType, accumType)
-                    .Invoke(materializer, df, compiledKey, seed, compiledFunc, null!);
+                    .Invoke(materializer, df, compiledKey, seed, compiledFunc, comparer!);
             }
             return result.Cast<T>();
         }
 
         // Case 4: Flat row materialization (standard records, anonymous types, DTOs)
-        if (PolarsWrapper.DataFrameHeight(df) == 0L && stages.OfType<LinqStage.DefaultIfEmpty>().FirstOrDefault() is { } defaultIfEmpty)
-        {
-            T defaultItem = default!;
-            if (defaultIfEmpty.defaultValExprOpt.OrNull() is { } defaultExpr && QueryCompiler.TryEvaluate(defaultExpr, out var value) && value is not null)
-                defaultItem = (T)value;
-            return [defaultItem];
-        }
         return MaterializeFlatRows<T>(materializer, df, residual);
     }
 

@@ -2474,9 +2474,9 @@ public partial class LinqTests
             .Shuffle()
             .Chunk(3);
 
-        // 3. Assert Point 1: Plan explanation reflects both Shuffle and Chunk post-processing stages
+        // 3. Assert Point 1: Plan explanation reflects both the Shuffle (in the plan) and the Chunk (a post-processing stage)
         var planReport = query.Explain();
-        Assert.Contains("Shuffle", planReport);
+        Assert.Contains("shuffle()", planReport);
         Assert.Contains("Chunk", planReport);
 
         // 4. Assert Point 2: Scalar Count() and LongCount() must return chunk count (ceil(7 / 3) = 3), not row count (7)
@@ -2669,7 +2669,7 @@ public partial class LinqTests
         var query = df.AsQueryable<MemberRecord>()
             .Shuffle();
 
-        AssertPlan(query, HybridPushdown);
+        AssertPlan(query, NativePushdown);
 
         var results = query.ToList();
 
