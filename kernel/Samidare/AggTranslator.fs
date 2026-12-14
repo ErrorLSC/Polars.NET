@@ -78,9 +78,9 @@ module AggTranslator =
         match unwrap expr with
         | null -> None
         | :? ParameterExpression as p when p.Name = groupParamName -> Some Root
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda selector ]) when m.Name = "Select" ->
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when m.Name = "Select" ->
             Some(Select(s, selector))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda predicate ]) when m.Name = "Where" ->
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda predicate ]) when m.Name = "Where" ->
             Some(Where(s, predicate))
         | MethodCall(m, null, GroupSeqChain groupParamName s :: CleanLambda keySelector :: _) when m.Name = "OrderBy" ->
             Some(OrderBy(s, keySelector, false))

@@ -894,6 +894,8 @@ module internal FSharpAst =
             m.GetGenericMethodDefinition().GetParameters()
             |> Array.exists (fun p ->
                 let t = p.ParameterType
+                // Queryable's overloads take the function as an expression.
+                let t = if t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<Expression<_>> then t.GetGenericArguments().[0] else t
                 t.IsGenericType && (t.GetGenericArguments() |> Array.tryItem 1) = Some typeof<int>)
 
         match m.Name with

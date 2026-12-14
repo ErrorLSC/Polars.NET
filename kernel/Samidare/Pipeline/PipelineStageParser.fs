@@ -879,6 +879,10 @@ module internal PipelineStageParser =
     let rec flattenStages (e: Expression) (acc: LinqStage list) : LinqStage list =
         match e with
         | null -> fuseSortStages acc
+        | MethodCall(m, null, [ source; StripQuotes(:? LambdaExpression as l) ]) when
+            l.Parameters.Count = 2 && (m.Name = "Select" || m.Name = "Where" || m.Name = "TakeWhile" || m.Name = "SkipWhile")
+            ->
+            flattenStages source (LinqStage.Positional(m.Name, l) :: acc)
         | MethodCall(m, null, [ source; StripQuotes(:? LambdaExpression as l) ]) when m.Name = "Select" ->
             let isPassthrough (body: Expression) =
                 let p = l.Parameters.[0]

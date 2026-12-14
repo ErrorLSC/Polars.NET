@@ -79,6 +79,9 @@ module internal TreeBuilder =
                     | LinqStage.Project lam ->
                         RowStages.project env processStages state rowShape tail lam
 
+                    | LinqStage.Positional(operator, lam) ->
+                        RowStages.positional processStages state rowShape tail operator lam
+
                     | LinqStage.Sort(lam, isDesc, nullsLast) ->
                         RowStages.sort env processStages state rowShape tail lam isDesc nullsLast
 

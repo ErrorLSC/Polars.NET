@@ -87,6 +87,8 @@ type LinqStage =
     | OfType of sourceType: Type * targetType: Type
     | DefaultIfEmpty of defaultValExprOpt: Expression option
     | Project of LambdaExpression
+    /// Select, Where, TakeWhile or SkipWhile (`operator`) whose lambda also takes the row's position in the sequence.
+    | Positional of operator: string * LambdaExpression
 
 /// Execution traits of pipeline stages that several components must agree on.
 [<RequireQualifiedAccess>]

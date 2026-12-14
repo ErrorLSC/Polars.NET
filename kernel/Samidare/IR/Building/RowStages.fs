@@ -6,57 +6,55 @@ open Kaminari.Samidare
 open Kaminari.Samidare.IR.TransparentScopes
 open Kaminari.Samidare.IR.ProjectionExtraction
 open Kaminari.Samidare.IR.StageContext
+open Kaminari.Sazanami.Marshalling
 
 /// Row-level stages: filters, projections, ordering and distinct-by.
 /// Each handler compiles one stage onto the query state and continues with the remaining stages.
 module internal RowStages =
 
+    /// The plan of the rows a predicate keeps, or None when it does not translate.
+    let private tryFilter (state: CompiledLogicalQuery) (rowShape: RowShape) (lam: LambdaExpression) : LogicalPlan option =
+        let p = lam.Parameters.[0]
+        let translate () =
+            ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape p.Type p.Name state.Plan) lam.Body
+        let keep predicate = LogicalPlan.Filter(state.Plan, predicate)
+        tryWithSubqueries lam.Body translate keep
+        |> Option.orElseWith (fun () -> translate () |> Option.map keep)
+
     /// Filter: a native predicate, a decorrelated subquery predicate, or a client predicate.
     let filter (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
-        let makeCtx = StageContext.makeCtx rowShape
-        let irPlan =
-            let p = lam.Parameters.[0]
-            tryWithSubqueries
-                lam.Body
-                (fun () -> ExprTranslator.tryTranslateToScalar (makeCtx p.Type p.Name state.Plan) lam.Body)
-                (fun pred -> LogicalPlan.Filter(state.Plan, pred))
-        match irPlan with
+        match tryFilter state rowShape lam with
         | Some plan -> continueWith { state with Plan = plan } rowShape tail
-        | None ->
-        let p = lam.Parameters.[0]
-        let ctx = makeCtx p.Type p.Name state.Plan
-        match ExprTranslator.tryTranslateToScalar ctx lam.Body with
-        | Some pred ->
-            continueWith { state with Plan = LogicalPlan.Filter(state.Plan, pred) } rowShape tail
-        | None ->
-            if isUnmaterializableClientRow p.Type then
-                continueWith (fallback state) rowShape tail
-            else
-                continueWith (clientFilter rowShape lam state) rowShape tail
+        | None when isUnmaterializableClientRow lam.Parameters.[0].Type -> continueWith (fallback state) rowShape tail
+        | None -> continueWith (clientFilter rowShape lam state) rowShape tail
 
-    /// TakeWhile / SkipWhile: a cumulative predicate over the rows in order.
-    let takeSkipWhile (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (sStage: LinqStage) (lam: LambdaExpression) : CompiledLogicalQuery =
-        let makeCtx = StageContext.makeCtx rowShape
-        let isSkip = match sStage with LinqStage.SkipWhile _ -> true | _ -> false
+    /// The plan of the rows TakeWhile or SkipWhile keeps, a cumulative predicate over the rows in order, or None when the
+    /// predicate does not translate.
+    let private tryTakeSkipWhile (state: CompiledLogicalQuery) (rowShape: RowShape) (isSkip: bool) (lam: LambdaExpression) : LogicalPlan option =
         let p = lam.Parameters.[0]
-        let ctx = makeCtx p.Type p.Name state.Plan
-        match ExprTranslator.tryTranslateToScalar ctx lam.Body with
-        | Some boolExpr ->
+        ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape p.Type p.Name state.Plan) lam.Body
+        |> Option.map (fun holds ->
             let mask =
                 if isSkip then
-                    ScalarExpr.Function(ScalarFunction.CumMax, [ ScalarExpr.Unary(UnaryOp.Not, boolExpr) ], LogicalTypes.Boolean)
+                    ScalarExpr.Function(ScalarFunction.CumMax, [ ScalarExpr.Unary(UnaryOp.Not, holds) ], LogicalTypes.Boolean)
                 else
-                    ScalarExpr.Function(ScalarFunction.CumMin, [ boolExpr ], LogicalTypes.Boolean)
-            continueWith { state with Plan = LogicalPlan.Filter(state.Plan, mask) } rowShape tail
-        | None ->
-            continueWith (clientFilter rowShape lam state) rowShape tail
+                    ScalarExpr.Function(ScalarFunction.CumMin, [ holds ], LogicalTypes.Boolean)
+            LogicalPlan.Filter(state.Plan, mask))
 
-    /// Select: a native projection, an entity reshaping, or a client projection.
-    let project (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
+    /// TakeWhile / SkipWhile.
+    let takeSkipWhile (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (sStage: LinqStage) (lam: LambdaExpression) : CompiledLogicalQuery =
+        let isSkip = match sStage with LinqStage.SkipWhile _ -> true | _ -> false
+        match tryTakeSkipWhile state rowShape isSkip lam with
+        | Some plan -> continueWith { state with Plan = plan } rowShape tail
+        | None -> continueWith (clientFilter rowShape lam state) rowShape tail
+
+    /// The plan and the row shape of a projection: the rows as they are, a native projection, or an entity reshaping.
+    /// `ownColumns` are the columns of the rows; the plan may hold others that the body names. None when the projection
+    /// does not translate.
+    let private tryProject (state: CompiledLogicalQuery) (rowShape: RowShape) (ownColumns: string list) (lam: LambdaExpression) : (LogicalPlan * RowShape) option =
         let makeCtx = StageContext.makeCtx rowShape
         match ExpressionPatterns.unwrap lam.Body with
-        | :? ParameterExpression as p when p.Name = lam.Parameters.[0].Name ->
-            continueWith state rowShape tail
+        | :? ParameterExpression as p when p.Name = lam.Parameters.[0].Name -> Some(state.Plan, rowShape)
         | _ ->
             let p = lam.Parameters.[0]
             let ctx = makeCtx p.Type p.Name state.Plan
@@ -69,7 +67,7 @@ module internal RowStages =
                 | Some bindings when EntityPacking.isTransparentRowType lam.ReturnType ->
                     let rowCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
                     let named = registerLetScopes rowShape state.Plan lam
-                    let sides = [ p.Name, EntityPacking.rowSideOf rowShape rowCols ]
+                    let sides = [ p.Name, EntityPacking.rowSideOf rowShape ownColumns ]
                     // A member naming several values at once (`let key = new { x.A, B = x.B + 1 }`) is an entity of the row as
                     // well: its members are the columns they read, or computed columns under names of their own.
                     let composites, bindings = bindings |> List.partition (fun (_, e) -> EntityPacking.isCompositeValue e)
@@ -124,19 +122,64 @@ module internal RowStages =
                         | None -> None
                 | _ -> None
 
-            match transparentRowOpt with
-            | Some(plan, reshaped) -> continueWith { state with Plan = plan } reshaped tail
-            | None ->
-            let irPlan =
-                tryWithSubqueries lam.Body (fun () -> extractProjections ctx state.Plan lam.Body) (fun projs -> LogicalPlan.Project(state.Plan, projs))
-            match irPlan with
-            | Some plan -> continueWith { state with Plan = plan } RowShape.Empty tail
-            | None ->
-                match extractProjections ctx state.Plan lam.Body with
-                | Some projs ->
-                    continueWith { state with Plan = LogicalPlan.Project(state.Plan, projs) } RowShape.Empty tail
-                | None ->
-                    continueWith (clientMap rowShape lam state) RowShape.Empty tail
+            transparentRowOpt
+            |> Option.orElseWith (fun () ->
+                let translate () = extractProjections ctx state.Plan lam.Body
+                let select projections = LogicalPlan.Project(state.Plan, projections)
+                tryWithSubqueries lam.Body translate select
+                |> Option.orElseWith (fun () -> translate () |> Option.map select)
+                |> Option.map (fun plan -> plan, RowShape.Empty))
+
+    /// Select: a native projection, an entity reshaping, or a client projection.
+    let project (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
+        match tryProject state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames lam with
+        | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
+        | None -> continueWith (clientMap rowShape lam state) RowShape.Empty tail
+
+    /// Select, Where, TakeWhile or SkipWhile by a lambda over the row and its position: the position is a column of the
+    /// rows while the lambda runs. What does not translate is left to LINQ to Objects, as a client step sees no position.
+    let positional (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (operator: string) (lam: LambdaExpression) : CompiledLogicalQuery =
+        let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        let position = CompilationScope.Current.FreshName "position"
+        let numbered =
+            LogicalPlan.WithColumns(
+                LogicalPlan.WithRowIndex(state.Plan, position, Some 0u),
+                [ position, ScalarExpr.Cast(ScalarExpr.Column position, LogicalTypes.Int32, false) ])
+        let row, index = lam.Parameters.[0], lam.Parameters.[1]
+        let columnOf (name: string) (t: Type) = Expression.Parameter(t, $"__key_col_{name}") :> Expression
+        let body =
+            { new ExpressionVisitor() with
+                override _.VisitParameter(p: ParameterExpression) =
+                    if obj.ReferenceEquals(p, index) then
+                        columnOf position p.Type
+                    elif obj.ReferenceEquals(p, row) && ClrTypeHelper.IsSupportedSimpleType p.Type then
+                        // A sequence of single values: beside the position its one column needs its name.
+                        match columns with
+                        | [ column ] -> columnOf column p.Type
+                        | _ -> p
+                    else
+                        p }.Visit lam.Body
+        let overRow = Expression.Lambda(body, row)
+        let numberedState = { state with Plan = numbered }
+        let withoutPosition (plan: LogicalPlan) = LogicalPlan.Project(plan, columns |> List.map (fun c -> c, ScalarExpr.Column c))
+        let translated =
+            match operator with
+            | "Select" ->
+                match ExpressionPatterns.unwrap lam.Body with
+                | :? ParameterExpression as p when obj.ReferenceEquals(p, row) -> Some(state.Plan, rowShape)
+                | _ -> tryProject numberedState rowShape columns overRow
+            | "Where" -> tryFilter numberedState rowShape overRow |> Option.map (fun plan -> withoutPosition plan, rowShape)
+            | _ ->
+                tryTakeSkipWhile numberedState rowShape (operator = "SkipWhile") overRow
+                |> Option.map (fun plan -> withoutPosition plan, rowShape)
+        match translated with
+        | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
+        | None ->
+            let scope = CompilationScope.Current
+            let detail = match scope.FallbackReason with Some reason -> $" ({reason})" | None -> ""
+            scope.FallbackReason <-
+                Some $"The lambda of {operator} takes the row's position, and the engine cannot run it{detail}. Select the position beside the row first: .Select((x, i) => new {{ x, i }})"
+            continueWith (fallback state) rowShape tail
 
     /// OrderBy / ThenBy over a key selector (ignored while the rows are groups).
     let sort (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) (isDesc: bool) (nullsLast: bool) : CompiledLogicalQuery =

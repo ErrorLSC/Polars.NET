@@ -189,7 +189,7 @@ module internal ListTranslator =
                 Some(ListSort(target, m.Name = "OrderByDescending"))
             | "Any", [ :? LambdaExpression as lam ] -> Some(ListAny(target, Some lam))
             | "All", [ :? LambdaExpression as lam ] -> Some(ListAll(target, lam))
-            | "Select", [ :? LambdaExpression as lam ] -> Some(ListSelect(target, lam))
+            | "Select", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
             | _ -> None
 
         | _ -> None

@@ -95,6 +95,12 @@ module internal ExpressionPatterns =
         | Unary(ExpressionType.ConvertChecked, inner) -> (|CleanLambda|_|) inner
         | _ -> None
 
+    /// A lambda over the element alone, without its position (the overloads of Select and Where that also take an index).
+    let (|ElementLambda|_|) (e: Expression) =
+        match e with
+        | CleanLambda lam when lam.Parameters.Count = 1 -> Some lam
+        | _ -> None
+
     /// Recursively strips Quote, Convert, and ConvertChecked unary wrappers from an Expression.
     let rec internal unwrap (expr: Expression) : Expression =
         match expr with

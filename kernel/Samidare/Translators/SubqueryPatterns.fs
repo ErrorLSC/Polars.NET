@@ -258,16 +258,16 @@ module internal SubqueryPatterns =
 
     let rec unwrapWhere (seqExpr: Expression) : Expression * LambdaExpression list =
         match ExpressionPatterns.unwrap seqExpr with
-        | MethodCall(mWhere, null, [ src; CleanLambda lam ]) when mWhere.Name = "Where" ->
+        | MethodCall(mWhere, null, [ src; ElementLambda lam ]) when mWhere.Name = "Where" ->
             let rootSrc, lams = unwrapWhere src
             rootSrc, lams @ [ lam ]
-        | MethodCall(mWhere, src, [ CleanLambda lam ]) when mWhere.Name = "Where" ->
+        | MethodCall(mWhere, src, [ ElementLambda lam ]) when mWhere.Name = "Where" ->
             let rootSrc, lams = unwrapWhere src
             rootSrc, lams @ [ lam ]
-        | MethodCall(mSel, null, [ src; CleanLambda selLam ]) when mSel.Name = "Select" ->
+        | MethodCall(mSel, null, [ src; ElementLambda selLam ]) when mSel.Name = "Select" ->
             let rootSrc, lams = unwrapWhere src
             if not lams.IsEmpty then rootSrc, lams else seqExpr, []
-        | MethodCall(mSel, src, [ CleanLambda selLam ]) when mSel.Name = "Select" ->
+        | MethodCall(mSel, src, [ ElementLambda selLam ]) when mSel.Name = "Select" ->
             let rootSrc, lams = unwrapWhere src
             if not lams.IsEmpty then rootSrc, lams else seqExpr, []
         | other -> other, []
@@ -279,13 +279,13 @@ module internal SubqueryPatterns =
         | MethodCall(m, innerSeq, [ CleanLambda lam ]) when m.Name = "Any" -> Some(innerSeq, Some lam)
         | MethodCall(m, null, [ innerSeq ]) when m.Name = "Any" ->
             match ExpressionPatterns.unwrap innerSeq with
-            | MethodCall(mWhere, null, [ src; CleanLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
-            | MethodCall(mWhere, src, [ CleanLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
+            | MethodCall(mWhere, null, [ src; ElementLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
+            | MethodCall(mWhere, src, [ ElementLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
             | _ -> Some(innerSeq, None)
         | MethodCall(m, innerSeq, []) when m.Name = "Any" ->
             match ExpressionPatterns.unwrap innerSeq with
-            | MethodCall(mWhere, null, [ src; CleanLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
-            | MethodCall(mWhere, src, [ CleanLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
+            | MethodCall(mWhere, null, [ src; ElementLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
+            | MethodCall(mWhere, src, [ ElementLambda lam ]) when mWhere.Name = "Where" -> Some(src, Some lam)
             | _ -> Some(innerSeq, None)
         | _ -> None
 
@@ -296,10 +296,10 @@ module internal SubqueryPatterns =
     let tryMatchContains (e: Expression) : (Expression * LambdaExpression option * Expression) option =
         let matchSeqAndKey (innerSeq: Expression) (keyExpr: Expression) =
             match ExpressionPatterns.unwrap innerSeq with
-            | MethodCall(mSel, null, [ src; CleanLambda selLam ]) when
+            | MethodCall(mSel, null, [ src; ElementLambda selLam ]) when
                 mSel.Name = "Select" && not (ClrTypeHelper.IsScalarType selLam.ReturnType) ->
                 Some(src, Some selLam, keyExpr)
-            | MethodCall(mSel, src, [ CleanLambda selLam ]) when
+            | MethodCall(mSel, src, [ ElementLambda selLam ]) when
                 mSel.Name = "Select" && not (ClrTypeHelper.IsScalarType selLam.ReturnType) ->
                 Some(src, Some selLam, keyExpr)
             | otherSeq -> Some(otherSeq, None, keyExpr)
@@ -328,8 +328,8 @@ module internal SubqueryPatterns =
             let extractSeqAndSelector seqExpr =
                 match ExpressionPatterns.unwrap seqExpr with
                 // A selector over groups makes one sequence with its grouping: the groups have no plan of their own.
-                | MethodCall(mSel, null, [ src; CleanLambda selLam ]) when mSel.Name = "Select" && not (isGroups src) -> src, Some selLam
-                | MethodCall(mSel, src, [ CleanLambda selLam ]) when mSel.Name = "Select" && not (isGroups src) -> src, Some selLam
+                | MethodCall(mSel, null, [ src; ElementLambda selLam ]) when mSel.Name = "Select" && not (isGroups src) -> src, Some selLam
+                | MethodCall(mSel, src, [ ElementLambda selLam ]) when mSel.Name = "Select" && not (isGroups src) -> src, Some selLam
                 | other -> other, None
 
             match mc.Object, mc.Arguments |> Seq.toList with
