@@ -67,6 +67,44 @@ module internal StageContext =
             }.Visit(resSel.Body)
         tupleSel, Expression.Lambda(body, [| row |])
 
+    /// The body of `l` with its parameters replaced by values: a member read from a row built in place (`new { g, x }.x`, at
+    /// any depth, as each `let` of query syntax wraps the row again) is that member's value.
+    let inlineRows (values: Expression list) (l: LambdaExpression) : Expression =
+        let values = Seq.zip l.Parameters values |> List.ofSeq
+        { new ExpressionVisitor() with
+            override this.VisitParameter p =
+                values |> List.tryPick (fun (parameter, value) -> if obj.ReferenceEquals(parameter, p) then Some value else None) |> Option.defaultValue p
+            override this.VisitMember node =
+                let target = this.Visit node.Expression
+                let member' =
+                    match target with
+                    | :? NewExpression | :? MemberInitExpression ->
+                        PipelineStageParser.tryExtractMemberBindings target |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
+                    | _ -> None
+                match member' with
+                | Some(_, value) -> value
+                | None -> node.Update target }.Visit l.Body
+
+    /// The stages over rows that hold a whole group (`new { g, x }`, which query syntax keeps for its later clauses) written
+    /// over what `row` is made of: each lambda with the row's parts in its place, up to the selection that drops the group.
+    /// `finish` makes a lambda of such a body, or None when the body still needs the group; so does the result when no
+    /// selection drops it.
+    let writeOverParts (finish: Expression -> LambdaExpression option) (row: Expression) (stages: LinqStage list) : LinqStage list option =
+        let rec write (row: Expression) (stages: LinqStage list) =
+            let over (l: LambdaExpression) = inlineRows [ row ] l
+            let andRest rest stage = write row rest |> Option.map (fun rest -> stage :: rest)
+            match stages with
+            | LinqStage.Project l :: rest when l.Parameters.Count = 1 ->
+                let body = over l
+                match finish body with
+                | Some l -> Some(LinqStage.Project l :: rest)
+                | None -> write body rest
+            | LinqStage.Filter l :: rest when l.Parameters.Count = 1 -> finish (over l) |> Option.bind (fun l -> andRest rest (LinqStage.Filter l))
+            | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) :: rest -> finish (over l) |> Option.bind (fun l -> andRest rest (LinqStage.Sort(l, isDesc, nullsLast, breaksTies)))
+            | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as slice) :: rest -> andRest rest slice
+            | _ -> None
+        write row stages
+
     /// A translation context for a lambda parameter of type `t` over the rows of `plan`.
     let makeCtx (rowShape: RowShape) (t: Type) (pName: string) (plan: LogicalPlan) =
         let cols = (SchemaInference.inferPlanSchema plan).ColumnNames

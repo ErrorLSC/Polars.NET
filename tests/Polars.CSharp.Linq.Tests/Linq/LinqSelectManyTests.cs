@@ -65,6 +65,19 @@ public class LinqSelectManyTests
         Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g orderby x.V, x.Id where x.Id > 1 select new { g.Key.Name, N = g.Count(), B = x.Id });
     }
 
+    /// <summary>Each `let` wraps the row again, the group within.</summary>
+    [Fact]
+    public void Lets_After_The_Rows_Of_A_Group()
+    {
+        Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g let v = x.V + 1 select v);
+        Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g.DefaultIfEmpty() let v = x == null ? 0 : x.V orderby v, g.Key.Id select new { g.Key.Id, v });
+        Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g let v = x.V * 2 let w = v + g.Key.Id where w > 5 orderby w, x.Id, g.Key.Id select new { g.Key.Id, v, w, N = g.Count() });
+        Joined((o, r) => (from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g let v = x.V + 1 select new { g, v }).Select(t => t.v));
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g let v = x.V * 2 where v > 3 orderby v, x.Id, y.Id select new { A = y.Id, v });
+        // The elements of a GroupBy's groups.
+        Joined((o, r) => from g in r.GroupBy(x => x.V % 2) from x in g.OrderByDescending(x => x.V).Take(2) let v = x.V + g.Key let w = v * 2 where w > 9 orderby w, x.Id select new { g.Key, v, w });
+    }
+
     [Fact]
     public void The_Joins_Of_Query_Syntax()
     {
@@ -127,6 +140,8 @@ public class LinqSelectManyTests
     public void The_Characters_Of_Text_Are_No_List()
     {
         using var rows = DataFrame.From<SmRow>(Rows);
-        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => rows.AsQueryable<SmRow>().SelectMany(x => x.Name).ToList()).GetType().Name);
+        var refusal = Assert.ThrowsAny<Exception>(() => rows.AsQueryable<SmRow>().SelectMany(x => x.Name).ToList());
+        Assert.Contains("Pushdown", refusal.GetType().Name);
+        Assert.Contains("x.Name is text, not a list", refusal.Message);
     }
 }

@@ -399,25 +399,33 @@ module internal JoinStages =
                 }.Visit(resSel.Body)
             Some(Expression.Lambda(newBody, [| resSel.Parameters.[0]; rParam |]))
 
-    /// The stages of a SelectMany over the group of a GroupJoin and the `tail` after it, as one over the outer rows: `g` is the
-    /// inner rows that match (`o => inner.Where(b => innerKey(b) == outerKey(o)).OrderBy(..).Take(1)`), `g.Key` the outer row
-    /// itself. None when a step reads the row of the GroupJoin whole.
+    /// The stages of a SelectMany over the group of a GroupJoin and the `tail` after it, as one over the outer rows: the group
+    /// is the inner rows that match (`o => inner.Where(b => innerKey(b) == outerKey(o)).OrderBy(..).Take(1)`), and the key of
+    /// a GroupJoin without a selector the outer row itself. None when the result holds the group.
     let private tryOverOuterRows (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) (collection: LambdaExpression) (flattenSel: LambdaExpression option) (tail: LinqStage list) : LinqStage list option =
         let outerType, innerType = outerKey.Parameters.[0].Type, innerKey.Parameters.[0].Type
-        /// The body with the group read from the outer row `outer`.
-        let ofOuter (outer: Expression) (groupParam: ParameterExpression) (body: Expression) =
-            let o = Expression.Parameter(outerType, "outer")
+        let outer = Expression.Parameter(outerType, "outer")
+        // The row of the GroupJoin, made of the outer row and the group.
+        let group, joined =
+            match resSelOpt with
+            | Some resSel -> resSel.Parameters.[1], inlineRows [ outer; resSel.Parameters.[1] ] resSel
+            | None ->
+                let g = Expression.Parameter(collection.Parameters.[0].Type, "group")
+                g, g
+        let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
+        let replace (parameter: ParameterExpression) (value: Expression) (body: Expression) =
+            { new ExpressionVisitor() with override _.VisitParameter p = if obj.ReferenceEquals(p, parameter) then value else p }.Visit body
+        let matches =
             let rows = Expression.Parameter(typedefof<IEnumerable<_>>.MakeGenericType innerType, "group")
-            let overO = snd (groupJoinAsProjection innerExpr outerKey innerKey (Expression.Lambda(rows, o, rows)))
-            let group = { new ExpressionVisitor() with override _.VisitParameter p = if obj.ReferenceEquals(p, o) then outer else p }.Visit overO
-            let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, groupParam)
+            snd (groupJoinAsProjection innerExpr outerKey innerKey (Expression.Lambda(rows, outer, rows)))
+        /// A body over the parts with the inner rows that match for the group.
+        let ofOuter (body: Expression) =
             { new ExpressionVisitor() with
                 override _.VisitMember node =
                     if node.Member.Name = "Key" && not (isNull node.Expression) && isGroup node.Expression then outer else base.VisitMember node
-                override _.VisitParameter p = if isGroup p then group else p }.Visit body
+                override _.VisitParameter p = if isGroup p then matches else p }.Visit body
         /// Whether a result holds the group itself, as a value of its own.
-        let keepsGroup (groupParam: ParameterExpression) (body: Expression) =
-            let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, groupParam)
+        let keepsGroup (body: Expression) =
             let mutable keeps = isGroup body
             { new ExpressionVisitor() with
                 override _.VisitNew node =
@@ -427,59 +435,35 @@ module internal JoinStages =
                     if isGroup node.Expression then keeps <- true
                     base.VisitMemberAssignment node }.Visit body |> ignore
             keeps
-        let written (l: LambdaExpression) =
-            match resSelOpt with
-            | Some resSel -> tryComposeWithProjection (fst (groupJoinAsProjection innerExpr outerKey innerKey resSel)) l
-            | None ->
-                let outer = Expression.Parameter(outerType, "outer")
-                Some(Expression.Lambda(ofOuter outer l.Parameters.[0] l.Body, Seq.append [ outer ] (Seq.skip 1 l.Parameters)))
         let elementType = ClrTypeHelper.TryGetEnumerableElementType collection.ReturnType
-        let selectMany (sequence: LambdaExpression) (result: LambdaExpression option) =
+        let sequence = ofOuter (inlineRows [ joined ] collection)
+        let selectMany (result: LambdaExpression option) =
             let source = Expression.Parameter(typedefof<System.Linq.IQueryable<_>>.MakeGenericType outerType, "<>source") :> Expression
             let sequence =
-                Expression.Quote(
-                    Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(outerType, typedefof<IEnumerable<_>>.MakeGenericType elementType), sequence.Body, sequence.Parameters))
-                :> Expression
+                Expression.Quote(Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(outerType, typedefof<IEnumerable<_>>.MakeGenericType elementType), sequence, outer)) :> Expression
             let types, arguments =
                 match result with
                 | Some result -> [| outerType; elementType; result.ReturnType |], [| source; sequence; Expression.Quote result |]
                 | None -> [| outerType; elementType |], [| source; sequence |]
             PipelineStageParser.flattenStages (Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", types, arguments)) []
-        // Query syntax keeps the group in the row for a later clause (`new { g, x }`), which no column can hold: the row is the
-        // outer row and the element instead, and the clauses read them, up to the selection that drops the group.
-        let holdsGroup (l: LambdaExpression) =
-            resSelOpt.IsNone
-            && (match tryExtractMemberBindings l.Body with
-                | Some bindings -> bindings |> List.exists (fun (_, e) -> obj.ReferenceEquals(e, l.Parameters.[0]))
-                | None -> false)
-        match written collection, flattenSel with
-        | None, _ -> None
-        | Some sequence, None -> Some(selectMany sequence None @ tail)
-        | Some sequence, Some selector when holdsGroup selector ->
-            let group, element = selector.Parameters.[0], selector.Parameters.[1]
-            let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(outerType, element.Type)
-            let outer = Expression.Parameter(outerType, "outer")
-            let pair = Expression.Lambda(Expression.New(pairType.GetConstructor [| outerType; element.Type |], outer, element), outer, element)
-            let ofElement = Expression.Lambda(selector.Body, element, group)
-            let overPair (l: LambdaExpression) =
-                tryComposeWithProjection ofElement l
-                |> Option.filter (fun composed -> not (keepsGroup group composed.Body))
-                |> Option.map (fun composed ->
-                    let row = Expression.Parameter(pairType, "pair")
-                    let item (name: string) = Expression.Field(row, name) :> Expression
-                    let body = { new ExpressionVisitor() with override _.VisitParameter p = if obj.ReferenceEquals(p, element) then item "Item2" else p }.Visit composed.Body
-                    Expression.Lambda(ofOuter (item "Item1") group body, row))
-            let rec write (stages: LinqStage list) =
-                let andRest stage rest = write rest |> Option.map (fun rest -> stage :: rest)
-                match stages with
-                | LinqStage.Project l :: rest -> overPair l |> Option.map (fun l -> LinqStage.Project l :: rest)
-                | LinqStage.Filter l :: rest -> overPair l |> Option.bind (fun l -> andRest (LinqStage.Filter l) rest)
-                | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) :: rest -> overPair l |> Option.bind (fun l -> andRest (LinqStage.Sort(l, isDesc, nullsLast, breaksTies)) rest)
-                | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as slice) :: rest -> andRest slice rest
-                | _ -> None
-            write tail |> Option.map (fun tail -> selectMany sequence (Some pair) @ tail)
-        | Some _, Some selector when resSelOpt.IsNone && keepsGroup selector.Parameters.[0] selector.Body -> None
-        | Some sequence, Some selector -> written selector |> Option.map (fun result -> selectMany sequence (Some result) @ tail)
+        match flattenSel with
+        | None -> Some(selectMany None @ tail)
+        | Some selector ->
+            let element = Expression.Parameter(elementType, selector.Parameters.[1].Name)
+            let result = inlineRows [ joined; element ] selector
+            if not (keepsGroup result) then
+                Some(selectMany (Some(Expression.Lambda(ofOuter result, outer, element))) @ tail)
+            else
+                // The rows are pairs of the outer row and the element, which the later clauses read.
+                let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(outerType, elementType)
+                let pair = Expression.Lambda(Expression.New(pairType.GetConstructor [| outerType; elementType |], outer, element), outer, element)
+                let finish (body: Expression) =
+                    if keepsGroup body then
+                        None
+                    else
+                        let row = Expression.Parameter(pairType, "pair")
+                        Some(Expression.Lambda(ofOuter body |> replace outer (Expression.Field(row, "Item1")) |> replace element (Expression.Field(row, "Item2")), row))
+                writeOverParts finish result tail |> Option.map (fun tail -> selectMany (Some pair) @ tail)
 
     /// GroupJoin.
     let groupJoin (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (m: MethodInfo) (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =

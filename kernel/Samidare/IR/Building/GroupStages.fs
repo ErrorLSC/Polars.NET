@@ -474,19 +474,7 @@ module internal GroupStages =
                 match overRow result.Body with
                 | Some selector when obj.ReferenceEquals(selector.Body, selector.Parameters.[0]) -> Some tail
                 | Some selector -> Some(LinqStage.Project selector :: tail)
-                | None ->
-                    let pair = Expression.Lambda(result.Body, element, group)
-                    let written (l: LambdaExpression) = GroupJoinAndZipPlanning.tryComposeWithProjection pair l |> Option.bind (fun l -> overRow l.Body)
-                    let rec write (stages: LinqStage list) =
-                        let andRest stage rest = write rest |> Option.map (fun rest -> stage :: rest)
-                        match stages with
-                        | LinqStage.Project l :: rest -> written l |> Option.map (fun l -> LinqStage.Project l :: rest)
-                        | LinqStage.Filter l :: rest -> written l |> Option.bind (fun l -> andRest (LinqStage.Filter l) rest)
-                        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) :: rest ->
-                            written l |> Option.bind (fun l -> andRest (LinqStage.Sort(l, isDesc, nullsLast, breaksTies)) rest)
-                        | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as slice) :: rest -> andRest slice rest
-                        | _ -> None
-                    write tail
+                | None -> writeOverParts overRow result.Body tail
         let planned =
             tryRowsOfGroups state.Plan rowShape keySelector innerStages
             |> Option.bind (fun (plan, selection) -> overRows selection |> Option.map (fun stages -> plan, stages))

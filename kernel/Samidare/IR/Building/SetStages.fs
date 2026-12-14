@@ -278,7 +278,11 @@ module internal SetStages =
                 |> Option.bind (fun (rows, value) ->
                     RowStages.tryFilter rows rowShape (Expression.Lambda(replace l.Parameters.[0] value l.Body, row))
                     |> Option.map (fun plan -> { rows with Plan = plan }, value))
-            | list when list.Type <> typeof<string> ->
+            | text when text.Type = typeof<string> ->
+                CompilationScope.Current.FallbackReason <-
+                    Some $"{text} is text, not a list: a SelectMany over it would give its characters. Select a list column, or split the text in .NET after AsEnumerable()."
+                None
+            | list ->
                 let elementType = ClrTypeHelper.TryGetEnumerableElementType list.Type
                 if isNull elementType then
                     None
