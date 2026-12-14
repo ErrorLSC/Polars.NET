@@ -258,7 +258,9 @@ skipped.
 - Joins:
   - `Inner` and `Left` keep left order, then right order among a row's matches.
   - `Semi` and `Anti` keep left order.
-  - `Cross` has no order.
+  - `Cross` lists, for each left row in order, the right rows in order.
+
+  Each holds with the join's `maintainOrder`; `GroupOrderRelaxation` clears it where nothing observes the order.
 
   Constant-key left joins rely on this to attach one-row plans without reordering.
 - `Limit` takes `count` rows after `offset`.
@@ -405,6 +407,24 @@ combination of outer values. One whose rows read its outer row other than in a f
 in a subquery inside) is evaluated once per distinct combination of the outer values it reads, and joined back on them
 with nulls equal; NaN and -0.0 match as grouping keys do, so where outer rows differ in the sign of a zero alone, the
 subquery reads one of the two zeros for both (an expression telling them apart, `1 / x`, sees that one's sign).
+
+## Lateral joins
+
+`Lateral(left, scope, right, keepsUnmatched, suffix)` evaluates `right` for each row of `left`, whose OuterColumns of
+`scope` read that row, as a subquery's `plan` is evaluated. It gives the left row with each of those rows: left order,
+then right order. With `keepsUnmatched` a left row without any comes once, the right columns null. The columns are those
+of a join with that suffix.
+
+- LINQ: a `SelectMany` over a query of its own whose operators read the outer row; a trailing `DefaultIfEmpty()` is
+  `keepsUnmatched`, its default being that of an outer join's missing side (see Joins and keys). One that only filters
+  and projects is a cross join and filters over the pairs instead.
+- SQL: `LATERAL (query)` after a comma or as the right side of a cross, inner or left join, and `CROSS APPLY (query)` /
+  `OUTER APPLY (query)`, which are `CROSS JOIN LATERAL` and `LEFT JOIN LATERAL .. ON TRUE`. A left join's condition is a
+  filter of `right`: it chooses among the rows, and a left row it leaves none is kept. A query in FROM that reads the
+  items to its left without the word is refused.
+
+`Passes/Decorrelation` replaces it as it does a subquery, by a join of the left rows with the right rows for all of them;
+no optimizer pass or backend sees one.
 
 ## Aggregates over DefaultIfEmpty
 

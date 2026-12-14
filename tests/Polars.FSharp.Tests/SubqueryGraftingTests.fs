@@ -274,3 +274,42 @@ module SubqueryGraftingTests =
                         failures.Add(sprintf "%s: %s: %s" name (ex.GetType().Name) (ex.Message.Split('\n').[0]))
 
         Assert.True(failures.Count = 0, sprintf "%d of %d combinations differ:\n%s" failures.Count checkedCount (String.Join("\n", failures)))
+
+    [<Fact>]
+    let ``A for over the first rows of each row is a lateral join`` () =
+        let plan =
+            assertAgrees (fun q q2 ->
+                query {
+                    for r in q do
+                    for x in (query {
+                        for x in q2 do
+                        where (x.A = r.B)
+                        sortByDescending x.V
+                        thenBy x.Id
+                        take 2
+                    }) do
+                    select (r.Id * 100 + x.Id)
+                })
+        assertContainsAll plan [ "how=Inner"; "OVER ( PARTITION BY" ]
+
+    [<Fact>]
+    let ``A for over rows of a range, after another for`` () =
+        assertAgrees (fun q q2 ->
+            query {
+                for r in q do
+                for x in (query {
+                    for x in q2 do
+                    where (x.A = r.A && x.Id > r.Id)
+                    sortBy x.Id
+                    take 1
+                }) do
+                for y in (query {
+                    for y in q2 do
+                    where (y.V < x.V && y.B = r.B)
+                    sortByDescending y.V
+                    thenBy y.Id
+                    take 1
+                }) do
+                select (r.Id * 10000 + x.Id * 100 + y.Id)
+            })
+        |> ignore

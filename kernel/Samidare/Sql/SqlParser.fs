@@ -407,6 +407,20 @@ module internal SqlParser =
             let mutable left = this.TablePrimary()
             let mutable go = true
             while go do
+                let applied =
+                    if this.IsWord("APPLY", 1) then
+                        if this.IsWord "CROSS" then Some(SqlJoinKind.Cross, SqlJoinCondition.None)
+                        elif this.IsWord "OUTER" then
+                            let on = { Kind = SqlExprKind.Literal(SqlLiteral.Boolean true); Span = this.Peek.Span }
+                            Some(SqlJoinKind.Left, SqlJoinCondition.On on)
+                        else None
+                    else None
+                match applied with
+                | Some(kind, condition) ->
+                    this.Advance() |> ignore
+                    this.Advance() |> ignore
+                    left <- SqlTableRef.Join(left, this.LateralQuery(this.Peek.Span.Start, "after APPLY"), kind, condition, this.SpanFrom start)
+                | None ->
                 let kind =
                     if this.AcceptWord "JOIN" then Some SqlJoinKind.Inner
                     elif this.IsWord "INNER" then
@@ -438,6 +452,13 @@ module internal SqlParser =
                 | None -> go <- false
             left
 
+        /// `(query) [AS] alias` after LATERAL or APPLY.
+        member this.LateralQuery(start: int, where: string) : SqlTableRef =
+            if not (this.IsSymbol "(" && this.StartsQuery 1) then this.Expected("a query in parentheses", where)
+            let query = this.Parenthesized(fun () -> this.Query())
+            let alias = this.Alias "for a lateral query"
+            SqlTableRef.Lateral(query, alias, this.SpanFrom start)
+
         member this.TablePrimary() : SqlTableRef =
             let start = this.Peek.Span.Start
             if this.IsSymbol "(" then
@@ -450,7 +471,7 @@ module internal SqlParser =
                     let inner = this.Parenthesized(fun () -> this.TableReference())
                     this.Leave()
                     inner
-            elif this.IsWord "LATERAL" then this.Fail("LATERAL is not supported", this.Peek.Span)
+            elif this.AcceptWord "LATERAL" then this.LateralQuery(start, "after LATERAL")
             else
                 let name = this.Name "for a table"
                 if this.IsSymbol "(" then

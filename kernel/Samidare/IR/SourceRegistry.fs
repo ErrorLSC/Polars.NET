@@ -6,8 +6,8 @@ namespace Kaminari.Samidare.IR
 type internal SourceRegistry() =
     let bindings = ResizeArray<SourceBinding>()
 
-    /// Renumbers every Scan slot of a plan by the given offset, also in the subqueries it still holds (one that reads the
-    /// row of the query it is grafted into).
+    /// Renumbers every Scan slot of a plan by the given offset, also in the subqueries and lateral joins it still holds (one
+    /// that reads the row of the query it is grafted into).
     static member OffsetSlots (offset: int) (plan: LogicalPlan) : LogicalPlan =
         if offset = 0 then
             plan

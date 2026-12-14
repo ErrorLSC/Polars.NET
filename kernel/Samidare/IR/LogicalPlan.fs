@@ -30,10 +30,19 @@ module internal LogicalPlanOps =
         | LogicalPlan.Reverse input
         | LogicalPlan.SkipLast(input, _)
         | LogicalPlan.Shared(_, input) -> [ input ]
+        // The right side is evaluated per left row, as a subquery's plan (`perRowPlans`).
+        | LogicalPlan.Lateral(left, _, _, _, _) -> [ left ]
         | LogicalPlan.HorizontalConcat inputs -> inputs
         | LogicalPlan.Join(left, right, _, _, _, _, _, _, _)
         | LogicalPlan.JoinAsOf(left, right, _)
         | LogicalPlan.Union(left, right, _) -> [ left; right ]
+
+    /// The plan a node evaluates for each row of its input, with the scope its OuterColumns read that row by (the
+    /// plans of the subqueries in its expressions are not among them).
+    let perRowPlans (plan: LogicalPlan) : (int * LogicalPlan) list =
+        match plan with
+        | LogicalPlan.Lateral(_, scope, right, _, _) -> [ scope, right ]
+        | _ -> []
 
     /// Transforms immediate child subplans of a logical plan node. A node whose children all come back
     /// unchanged (the same objects) is returned itself, so passes that change nothing keep the plan's node
@@ -54,6 +63,8 @@ module internal LogicalPlanOps =
             let l = f left
             let r = f right
             if same l left && same r right then plan else LogicalPlan.JoinAsOf(l, r, spec)
+        | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, sfx) ->
+            let l = f left in if same l left then plan else LogicalPlan.Lateral(l, scope, right, keepsUnmatched, sfx)
         | LogicalPlan.GroupBy(input, keys, aggs, having, ord) ->
             let i = f input in if same i input then plan else LogicalPlan.GroupBy(i, keys, aggs, having, ord)
         | LogicalPlan.GroupingSets(input, spec) -> let i = f input in if same i input then plan else LogicalPlan.GroupingSets(i, spec)
@@ -127,6 +138,7 @@ module internal LogicalPlanOps =
                         Expr = f o.Expr
                     })
             )
+        | LogicalPlan.Lateral _
         | LogicalPlan.Limit _
         | LogicalPlan.Distinct _
         | LogicalPlan.Explode _
@@ -191,6 +203,7 @@ module internal LogicalPlanOps =
                 let onCols = onOpt |> Option.map Set.ofList |> Option.defaultValue Set.empty
                 Set.union idxCols onCols
             | LogicalPlan.Rename(_, existing, _) -> Set.ofList existing
+            | LogicalPlan.Lateral _ -> invalidOp "[Samidare Bug] A lateral join reached the optimizer."
             | LogicalPlan.Limit _
             | LogicalPlan.Union _
             | LogicalPlan.WithRowIndex _
@@ -219,9 +232,10 @@ module internal LogicalPlanOps =
         | LogicalPlan.Sort(_, orderings) -> orderings |> List.map (fun o -> o.Expr)
         | _ -> []
 
-    /// Whether any node of the plan holds a subquery.
+    /// Whether any node of the plan holds a subquery, or is a lateral join: what the Decorrelation pass replaces.
     let rec containsSubqueries (plan: LogicalPlan) : bool =
-        expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
+        not (perRowPlans plan).IsEmpty
+        || expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
         || getInputs plan |> List.exists containsSubqueries
 
     /// The names of the OuterColumns of `scope` read anywhere in the plan, nested subquery plans included.
@@ -234,7 +248,7 @@ module internal LogicalPlanOps =
                 | _ -> Set.empty
             Set.unionMany (own :: (ScalarExprOps.children e |> List.map ofExpr))
         and ofPlan (p: LogicalPlan) : Set<string> =
-            Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (getInputs p |> List.map ofPlan))
+            Set.unionMany ((expressionsOf p |> List.map ofExpr) @ (perRowPlans p |> List.map (snd >> ofPlan)) @ (getInputs p |> List.map ofPlan))
         ofPlan plan
 
     /// The plan with each OuterColumn of `scope` replaced, nested subquery plans included.
@@ -247,7 +261,10 @@ module internal LogicalPlanOps =
                 | ScalarExpr.Subquery(_, _, kind) -> ScalarExpr.Subquery(s, mapOuterColumns scope replace inner, kind)
                 | other -> other
             | _ -> ScalarExprOps.mapChildren onExpr e
-        plan |> mapInputs (mapOuterColumns scope replace) |> mapExpressions onExpr
+        match plan |> mapInputs (mapOuterColumns scope replace) |> mapExpressions onExpr with
+        | LogicalPlan.Lateral(left, s, right, keepsUnmatched, suffix) ->
+            LogicalPlan.Lateral(left, s, mapOuterColumns scope replace right, keepsUnmatched, suffix)
+        | mapped -> mapped
 
     /// The scope numbers an expression mentions: its subqueries' and OuterColumns', nested plans included.
     let rec scopesOf (expr: ScalarExpr) : Set<int> =
@@ -259,18 +276,24 @@ module internal LogicalPlanOps =
             | _ -> Set.empty
         Set.unionMany (own :: (ScalarExprOps.children expr |> List.map scopesOf))
 
-    /// The scope numbers a plan's expressions mention.
+    /// The scope numbers a plan's nodes and expressions mention.
     and planScopes (plan: LogicalPlan) : Set<int> =
-        Set.unionMany ((expressionsOf plan |> List.map scopesOf) @ (getInputs plan |> List.map planScopes))
+        Set.unionMany ((expressionsOf plan |> List.map scopesOf) @ (perRowPlans plan |> List.map (fun (s, right) -> Set.add s (planScopes right))) @ (getInputs plan |> List.map planScopes))
 
-    /// `rewrite` over every plan there is in this one: its nodes, and those of the subqueries in its expressions.
+    /// `rewrite` over every plan there is in this one: its nodes, those of the subqueries in its expressions, and those of
+    /// the right sides of its lateral joins.
     let rec rewriteNested (rule: LogicalPlan -> LogicalPlan option) (plan: LogicalPlan) : LogicalPlan =
         let rec onExpr (e: ScalarExpr) =
             match ScalarExprOps.mapChildren onExpr e with
             | ScalarExpr.Subquery(scope, inner, kind) -> ScalarExpr.Subquery(scope, rewriteNested rule inner, kind)
             | mapped -> mapped
-        let node = mapInputs (rewriteNested rule) plan
-        let mapped = if expressionsOf plan |> List.exists ScalarExprOps.containsSubquery then mapExpressions onExpr node else node
+        let holdsPlans = expressionsOf plan |> List.exists ScalarExprOps.containsSubquery
+        let mapped =
+            match mapInputs (rewriteNested rule) plan with
+            | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix) ->
+                LogicalPlan.Lateral(left, scope, rewriteNested rule right, keepsUnmatched, suffix)
+            | node when holdsPlans -> mapExpressions onExpr node
+            | node -> node
         rule mapped |> Option.defaultValue mapped
 
     let rec private readsRowBeyond (held: Set<int>) (e: ScalarExpr) : bool =
@@ -280,7 +303,9 @@ module internal LogicalPlanOps =
         | _ -> ScalarExprOps.children e |> List.exists (readsRowBeyond held)
 
     and private planReadsRowBeyond (held: Set<int>) (p: LogicalPlan) : bool =
-        expressionsOf p |> List.exists (readsRowBeyond held) || getInputs p |> List.exists (planReadsRowBeyond held)
+        expressionsOf p |> List.exists (readsRowBeyond held)
+        || perRowPlans p |> List.exists (fun (s, right) -> planReadsRowBeyond (held.Add s) right)
+        || getInputs p |> List.exists (planReadsRowBeyond held)
 
     /// Whether the plan reads the row of a query around it: an OuterColumn whose subquery is not in the plan.
     let readsEnclosingRow (plan: LogicalPlan) : bool = planReadsRowBeyond Set.empty plan
@@ -455,6 +480,7 @@ module internal LogicalPlanOps =
                     sprintf "Join: how=%A suffix=%A leftOn=[%s] rightOn=[%s]%s%s" how sfx lStr rStr nullsStr orderStr
                 | LogicalPlan.JoinAsOf(_, _, spec) ->
                     sprintf "JoinAsOf: strategy=%A leftOn=%s rightOn=%s" spec.Strategy (formatScalar spec.LeftOn) (formatScalar spec.RightOn)
+                | LogicalPlan.Lateral(_, scope, _, keepsUnmatched, sfx) -> sprintf "Lateral: #%d keepsUnmatched=%b suffix=%A" scope keepsUnmatched sfx
                 | LogicalPlan.GroupBy(_, keys, aggs, having, ord) ->
                     let keyStr = keys |> List.map formatScalar |> String.concat ", "
                     let aggStr = aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
@@ -490,7 +516,8 @@ module internal LogicalPlanOps =
                 |> List.collect ScalarExprOps.subqueries
                 |> List.distinctBy (fun (scope, _, _) -> scope)
             let inputs = getInputs plan
-            let count = subqueryPlans.Length + inputs.Length
+            let perRow = perRowPlans plan
+            let count = subqueryPlans.Length + inputs.Length + perRow.Length
             subqueryPlans
             |> List.iteri (fun i (scope, subPlan, kind) ->
                 let last = i = count - 1
@@ -501,7 +528,7 @@ module internal LogicalPlanOps =
                     | SubqueryKind.In(_, nullsEqual) -> if nullsEqual then "In (nulls equal)" else "In"
                 sb.Append(nextIndent).Append(if last then "└── " else "├── ").AppendLine(sprintf "Subquery #%d: %s" scope kindStr) |> ignore
                 formatNode (nextIndent + (if last then "    " else "│   ")) true subPlan)
-            inputs |> List.iteri (fun i input -> formatNode nextIndent (subqueryPlans.Length + i = count - 1) input)
+            inputs @ List.map snd perRow |> List.iteri (fun i input -> formatNode nextIndent (subqueryPlans.Length + i = count - 1) input)
 
         formatNode "" true root
         sb.ToString()

@@ -67,7 +67,7 @@ module internal TreeBuilder =
                     match CompositeKeys.writeOut rowShape stage with
                     | LinqStage.Unsupported operatorCall ->
                         CompilationScope.Current.FallbackReason <-
-                            Some(sprintf "Query operator not translated (an overload with a comparer, or an unknown operator): %s" operatorCall)
+                            Some(sprintf "Query operator not translated (an overload with a comparer, a count read from a row, or an unknown operator): %s" operatorCall)
                         processStages (fallback state) rowShape tail
 
                     | LinqStage.Filter lam ->
@@ -141,6 +141,9 @@ module internal TreeBuilder =
 
                     | LinqStage.CrossJoin(innerExpr, resSelOpt) ->
                         JoinStages.crossJoin env processStages state rowShape tail innerExpr resSelOpt
+
+                    | LinqStage.Lateral(sequence, keepsUnmatched, resSelOpt) ->
+                        JoinStages.lateral processStages state rowShape tail sequence keepsUnmatched resSelOpt
 
                     | LinqStage.JoinAsOf(_, inner, outerKey, innerKey, outerByOpt, innerByOpt, resSelOpt, tolerance, strategy) ->
                         JoinStages.joinAsOf env processStages state rowShape tail inner outerKey innerKey outerByOpt innerByOpt resSelOpt tolerance strategy

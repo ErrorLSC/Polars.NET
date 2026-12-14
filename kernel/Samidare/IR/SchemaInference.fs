@@ -313,6 +313,9 @@ module internal SchemaInference =
                     Fields = leftSchema.Fields @ rightFields
                 }
 
+        | LogicalPlan.Lateral(left, _, right, _, suffix) ->
+            inferPlanSchema (LogicalPlan.Join(left, right, [], [], JoinKind.Cross, suffix, JoinKeyCoalescing.KeepBoth, false, true))
+
         | LogicalPlan.JoinAsOf(left, right, spec) ->
             let leftSchema = inferPlanSchema left
             let rightSchema = inferPlanSchema right

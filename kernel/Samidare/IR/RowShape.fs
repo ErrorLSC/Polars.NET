@@ -150,6 +150,9 @@ type RowShape =
                 | _ -> true)
           Composites = Set.empty }
 
+    /// The shape without the members of `scope`.
+    member this.Without(scope: RowScope) : RowShape = { this with Columns = this.Columns |> Map.filter (fun k _ -> k.Scope <> scope) }
+
     /// The shape where `target` also designates every member of `source`.
     member this.Alias(source: RowScope, target: RowScope) : RowShape =
         if source = target then

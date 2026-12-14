@@ -3,6 +3,7 @@ namespace Kaminari.Samidare.IR
 open System
 open System.Linq.Expressions
 open Kaminari.Samidare
+open Kaminari.Sazanami.Marshalling
 
 /// Scope rules for transparent identifiers: which join result selectors keep the joined entities as
 /// flat columns, and how their members and the rows of `let` projections map to join scopes.
@@ -16,7 +17,10 @@ module internal TransparentScopes =
 
             let rec isTransparentArg (e: Expression) =
                 match ExpressionPatterns.unwrap e with
-                | :? ParameterExpression as p -> p.Name = p1 || p.Name = p2
+                // A single value is an argument as any other, unless the row is one that keeps its sides.
+                | :? ParameterExpression as p ->
+                    (p.Name = p1 || p.Name = p2)
+                    && (not (ClrTypeHelper.IsSupportedSimpleType p.Type) || EntityPacking.isTransparentRowType resSel.ReturnType || isTupleOrAnonType resSel.ReturnType)
                 | MemberAccess(target, m) when isNavigationMember m -> isTransparentArg target
                 | :? NewExpression as ne when isTupleOrAnonType ne.Type ->
                     ne.Arguments |> Seq.forall isTransparentArg

@@ -56,6 +56,9 @@ type LinqStage =
     | Explode of collectionLambda: LambdaExpression * resultLambdaOpt: LambdaExpression option
     | Unpivot of collectionLambda: LambdaExpression * resultLambdaOpt: LambdaExpression option
     | CrossJoin of innerExpr: Expression * resultLambdaOpt: LambdaExpression option
+    /// A SelectMany over a query of its own that reads the outer row (`x => q.Where(y => y.B == x.A).Take(2)`); with
+    /// `keepsUnmatched` (a trailing DefaultIfEmpty, not in `sequence`) an outer row without any comes with the default.
+    | Lateral of sequence: LambdaExpression * keepsUnmatched: bool * resultLambdaOpt: LambdaExpression option
     | SetOp of MethodInfo * Expression * LambdaExpression option * LambdaExpression option
     | GroupByKey of LambdaExpression
     | GroupPartitionSlice of

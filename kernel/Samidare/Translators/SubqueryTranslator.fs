@@ -17,29 +17,12 @@ open Kaminari.Sazanami.Marshalling
 /// subquery's kind: Exists, In, or a Scalar over an aggregate. The Decorrelation pass replaces it by joins.
 module internal SubqueryTranslator =
 
-    /// The names of the lambda parameters an expression reads and does not declare itself.
-    let private freeParameters (expr: Expression) : Set<string> =
-        let read = HashSet<string>()
-        let declared = HashSet<string>()
-        { new ExpressionVisitor() with
-            override _.VisitParameter(node: ParameterExpression) =
-                if not (isNull node.Name) then read.Add node.Name |> ignore
-                node :> Expression
-            override this.VisitLambda<'T>(node: Expression<'T>) =
-                for p in node.Parameters do
-                    if not (isNull p.Name) then declared.Add p.Name |> ignore
-                base.VisitLambda node
-        }.Visit expr
-        |> ignore
-        read.ExceptWith declared
-        Set.ofSeq read
-
     /// An expression that reads only lambda parameters of enclosing queries (of one subquery scope), translated
     /// in the enclosing context with its columns as that scope's OuterColumns.
     let tryTranslateOuterReference (eval: ScalarExprEvaluator) (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         match CompilationScope.TryCurrent with
         | Some scope when scope.ReadsOuterRows ->
-            let free = freeParameters expr
+            let free = ExpressionPatterns.freeParameters expr
             if free.IsEmpty || free |> Set.exists ctx.ContainsParam then
                 None
             else
@@ -108,7 +91,7 @@ module internal SubqueryTranslator =
         let scope = CompilationScope.Current
         let bindings =
             exprs
-            |> List.map freeParameters
+            |> List.map ExpressionPatterns.freeParameters
             |> Set.unionMany
             |> Set.filter ctx.ContainsParam
             |> Set.toList
@@ -152,7 +135,7 @@ module internal SubqueryTranslator =
         | Some resolve ->
             let root, lams = peelWheres seq
             let fromRoot =
-                if (freeParameters root).IsEmpty then
+                if (ExpressionPatterns.freeParameters root).IsEmpty then
                     resolve root
                     |> Option.bind (fun plan ->
                         lams
@@ -168,6 +151,18 @@ module internal SubqueryTranslator =
                 match predOpt with
                 | None -> Some plan
                 | Some pred -> overElement eval ctx scopeId plan pred |> Option.map (fun p -> LogicalPlan.Filter(plan, p)))
+
+    /// The rows of a sequence that reads the row `ctx` translates: its plan, whose OuterColumns read that row, and their
+    /// scope.
+    let tryRows (eval: ScalarExprEvaluator) (ctx: TranslationContext) (seq: Expression) : (int * LogicalPlan) option =
+        let scope = CompilationScope.Current
+        let scopeId = scope.NextId()
+        let saved = scope.AllowSubqueries
+        scope.AllowSubqueries <- true
+        try
+            rowsOf eval ctx scopeId (renameApart ctx seq) None |> Option.map (fun plan -> scopeId, plan)
+        finally
+            scope.AllowSubqueries <- saved
 
     /// The value a selector (or the element itself, for a one-column sequence) gives over the plan's rows.
     let private valueOf (eval: ScalarExprEvaluator) (ctx: TranslationContext) (scopeId: int) (plan: LogicalPlan) (selOpt: LambdaExpression option) =
@@ -257,7 +252,7 @@ module internal SubqueryTranslator =
     /// plan form such as Aggregate), evaluated while compiling: its value becomes a literal, and the compilation is
     /// marked so that its plan is not cached.
     let private tryEvaluateAtCompile (expr: Expression) : ScalarExpr option =
-        if not (freeParameters expr).IsEmpty || not (ClrTypeHelper.IsScalarType expr.Type || expr.Type = typeof<string>) then
+        if not (ExpressionPatterns.freeParameters expr).IsEmpty || not (ClrTypeHelper.IsScalarType expr.Type || expr.Type = typeof<string>) then
             None
         else
             try

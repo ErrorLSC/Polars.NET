@@ -124,3 +124,20 @@ module internal ExpressionPatterns =
         | :? IndexExpression as idx when idx.Arguments.Count = 1 && (idx.Object.Type.IsArray || typeof<System.Collections.IEnumerable>.IsAssignableFrom idx.Object.Type) ->
             Some(idx.Object, idx.Arguments.[0])
         | _ -> None
+
+    /// The names of the lambda parameters an expression reads and does not declare itself.
+    let internal freeParameters (expr: Expression) : Set<string> =
+        let read = System.Collections.Generic.HashSet<string>()
+        let declared = System.Collections.Generic.HashSet<string>()
+        { new ExpressionVisitor() with
+            override _.VisitParameter(node: ParameterExpression) =
+                if not (isNull node.Name) then read.Add node.Name |> ignore
+                node :> Expression
+            override this.VisitLambda<'T>(node: Expression<'T>) =
+                for p in node.Parameters do
+                    if not (isNull p.Name) then declared.Add p.Name |> ignore
+                base.VisitLambda node
+        }.Visit expr
+        |> ignore
+        read.ExceptWith declared
+        Set.ofSeq read

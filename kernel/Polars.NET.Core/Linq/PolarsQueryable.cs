@@ -217,7 +217,7 @@ public sealed class PolarsQuery<T>
         var nativeLf = PolarsPhysicalLowerer.LowerPlan(compiled.Sources, compiled.Plan);
         // The query's text only goes into a warning or an exception; rendering a large query costs.
         QueryCompiler.EnforcePipelinePolicy(
-            PolarsQueryBackend.Instance, "QueryExecution", compiled.Residual.IsLinqToObjects, compiled.Residual, () => _expression.ToString());
+            PolarsQueryBackend.Instance, "QueryExecution", compiled.Residual.IsLinqToObjects, pipeline.FallbackDiagnostic, compiled.Residual, () => _expression.ToString());
         return (nativeLf, compiled.Residual, pipeline.Stages);
     }
 

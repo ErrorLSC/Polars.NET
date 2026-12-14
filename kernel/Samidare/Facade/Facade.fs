@@ -207,12 +207,13 @@ type QueryCompiler =
     static member PackRow(rowShape: RowShape, plan: LogicalPlan, rowType: Type) : RowPacking = EntityPacking.packRow rowShape plan rowType
 
     /// Enforces the client evaluation policy on a compiled query (`stage` names the step for messages): a full
-    /// LINQ-to-Objects fallback or client predicates warn or throw as SamidareConfig.ClientEvaluationPolicy says.
+    /// LINQ-to-Objects fallback or client predicates warn or throw as SamidareConfig.ClientEvaluationPolicy says, with the pipeline's own reason for the
+    /// fallback when it recorded one.
     /// `expressionText` is called only for a message.
     static member EnforcePipelinePolicy
-        (backend: IQueryBackend, stage: string, requiresClientFallback: bool, residual: ClientResidual, expressionText: Func<string>)
+        (backend: IQueryBackend, stage: string, requiresClientFallback: bool, fallbackReason: string option, residual: ClientResidual, expressionText: Func<string>)
         : unit =
-        enforcePipelinePolicy backend stage requiresClientFallback (ClientResidualOps.filters residual) (lazy (expressionText.Invoke()))
+        enforcePipelinePolicy backend stage requiresClientFallback fallbackReason (ClientResidualOps.filters residual) (lazy (expressionText.Invoke()))
 
     /// A scalar LINQ terminal (Count, Any, First, Sum, ...) planned for `backend`: what to run and how its outcome
     /// becomes the result.

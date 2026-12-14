@@ -136,6 +136,7 @@ module internal SourceResolver =
     /// 1. Compiled queryables with a pure plan are grafted as IR subtrees (their sources join the registry).
     /// 2. Other compiled queryables and backend-native objects are bound as opaque table sources by the backend.
     /// 3. In-memory collections become deferred InMemory snapshots.
+    /// One that reads the row of a query around it has no value of its own: it is grafted, or not resolved.
     let resolveSequencePlan (binder: ISourceBinder) (sources: SourceRegistry) (expr: Expression) : LogicalPlan option =
         let queryableOpt = tryResolveCompiledQueryable expr
 
@@ -148,6 +149,7 @@ module internal SourceResolver =
         |> Option.orElseWith (fun () ->
             let valueOpt =
                 match queryableOpt with
+                | _ when not (ExpressionPatterns.freeParameters expr).IsEmpty -> None
                 | Some q -> Some(box q)
                 | None -> tryEvaluateValue expr
 

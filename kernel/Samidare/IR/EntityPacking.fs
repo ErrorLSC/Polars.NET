@@ -59,6 +59,10 @@ module internal EntityPacking =
             let _, rightNames, leftExt, _ =
                 joined left right (defaultArg spec.Suffix LinqConstants.DefaultRightSuffix)
             Set.union leftExt rightNames
+        | LogicalPlan.Lateral(left, _, right, keepsUnmatched, suffixOpt) ->
+            let _, rightNames, leftExt, rightExt =
+                joined left right (defaultArg suffixOpt LinqConstants.DefaultRightSuffix)
+            Set.union leftExt (if keepsUnmatched then rightNames else rightExt)
         | LogicalPlan.Filter(input, _)
         | LogicalPlan.Sort(input, _)
         | LogicalPlan.Limit(input, _, _)

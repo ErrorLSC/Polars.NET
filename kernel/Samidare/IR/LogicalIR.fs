@@ -1059,6 +1059,11 @@ and [<RequireQualifiedAccess>] LogicalPlan =
         nullsEqual: bool *
         maintainOrder: bool
     | JoinAsOf of left: LogicalPlan * right: LogicalPlan * spec: LogicalAsOfJoinSpec
+    /// For each left row, the rows of `right`, whose OuterColumns of `scope` read that row: left order, then right
+    /// order. With `keepsUnmatched` a left row without any comes once, the right columns null. The columns are those of
+    /// a Join with this suffix. `right` is evaluated per row, as a Subquery's plan, and is no input of the node; the
+    /// Decorrelation pass replaces the node, so no optimizer pass or backend sees it.
+    | Lateral of left: LogicalPlan * scope: int * right: LogicalPlan * keepsUnmatched: bool * suffix: string option
     /// One row per distinct key; `having` (an aggregate predicate over a group's rows) keeps the groups for
     /// which it is true. With `maintainOrder` groups appear in the order their keys first appear, otherwise
     /// in no order. Keys are equal as LINQ's GroupBy takes them: null equals null (component by component),

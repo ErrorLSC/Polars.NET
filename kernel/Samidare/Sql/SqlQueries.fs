@@ -210,12 +210,23 @@ module internal SqlQueries =
         | Leaf of LogicalPlan * SqlRelation list
         | Group of FromNode list * conditions: ScalarExpr list
         | Outer of SqlJoinKind * FromNode * FromNode * on: ScalarExpr * span: SqlSpan
+        /// A LATERAL query after every item to its left: its OuterColumns of `scope` read their row.
+        | Lateral of left: FromNode * scope: int * plan: LogicalPlan * SqlRelation list * keepsUnmatched: bool
 
     let rec private relationsOf (node: FromNode) : SqlRelation list =
         match node with
         | FromNode.Leaf(_, rs) -> rs
         | FromNode.Group(items, _) -> items |> List.collect relationsOf
         | FromNode.Outer(_, l, r, _, _) -> relationsOf l @ relationsOf r
+        | FromNode.Lateral(left, _, _, rs, _) -> relationsOf left @ rs
+
+    /// Whether a FROM item is, or joins, a LATERAL query.
+    let rec private holdsLateral (ref: SqlTableRef) : bool =
+        match ref with
+        | SqlTableRef.Lateral _ -> true
+        | SqlTableRef.Join(left, right, _, _, _) -> holdsLateral left || holdsLateral right
+        | SqlTableRef.Table _
+        | SqlTableRef.Derived _ -> false
 
     /// The columns a conjunct reads of this row, the outer columns of its subqueries included.
     let private reads (conjunct: ScalarExpr) =
@@ -320,7 +331,8 @@ module internal SqlQueries =
                     Some(parts |> List.collect fst, (parts |> List.collect snd) @ conditions)
                 else
                     None
-            | FromNode.Outer _ -> None
+            | FromNode.Outer _
+            | FromNode.Lateral _ -> None
         // A table as `bindTable` reads it: every column of a scan under its own name.
         let slotOf (plan: LogicalPlan) =
             match plan with
@@ -682,6 +694,15 @@ module internal SqlQueries =
     // FROM
     // ----------------------------------------------------------------------------------------------------------
 
+    /// The columns a query in FROM gives, under its alias.
+    and private relationOf (t: SqlTranslation) (bound: SqlBound) (alias: SqlTableAlias option) (span: SqlSpan) : SqlRelation =
+        let renames = alias |> Option.map (fun a -> a.Columns) |> Option.defaultValue []
+        if renames.Length > bound.Columns.Length then fail t span $"The derived table has {bound.Columns.Length} columns; the alias names {renames.Length}" None
+        let columns =
+            bound.Columns
+            |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Unqualified = true })
+        { Name = alias |> Option.map (fun a -> a.Name); Columns = columns }
+
     and private bindTable (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : LogicalPlan * SqlRelation list =
         match ref with
         | SqlTableRef.Table(name, alias, span) ->
@@ -747,15 +768,21 @@ module internal SqlQueries =
                         let id = t.NextShared()
                         t.DerivedTables.[key] <- (bound, id)
                         { bound with Plan = LogicalPlan.Shared(id, bound.Plan) }
-            let renames = alias |> Option.map (fun a -> a.Columns) |> Option.defaultValue []
-            if renames.Length > bound.Columns.Length then fail t span $"The derived table has {bound.Columns.Length} columns; the alias names {renames.Length}" None
-            let columns =
-                bound.Columns
-                |> List.mapi (fun i o -> { Name = (if i < renames.Length then renames.[i].Text else o.Name); Internal = o.Internal; Type = o.Type; Unqualified = true })
-            bound.Plan, [ { Name = alias |> Option.map (fun a -> a.Name); Columns = columns } ]
+            bound.Plan, [ relationOf t bound alias span ]
+        | SqlTableRef.Lateral _ -> failwith "[Samidare Bug] A LATERAL query bound as a table of its own."
         | SqlTableRef.Join(left, right, kind, condition, span) ->
-            let lp, lr = bindTable t env left
-            let rp, rr = bindTable t env right
+            let side (ref: SqlTableRef) =
+                if holdsLateral ref then
+                    let node = flatten t env ref
+                    let plan, left = build t node []
+                    (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), relationsOf node
+                else
+                    bindTable t env ref
+            match right with
+            | SqlTableRef.Lateral(_, _, span) -> fail t span "A LATERAL query is not joined with USING" (Some "Write the condition with ON, or in the query's WHERE.")
+            | _ -> ()
+            let lp, lr = side left
+            let rp, rr = side right
             let relations = lr @ rr
             let lCols, rCols = relationColumns lr, relationColumns rr
             match kind, condition with
@@ -858,29 +885,94 @@ module internal SqlQueries =
             if keys.IsEmpty || not rest.IsEmpty then fail t span "A FULL JOIN condition must be equalities between its two sides" None
             join lp rp keys JoinKind.Full
 
-    /// A FROM item as a node: inner joins (and their ON conditions) merge into one group; USING joins are planned as
-    /// written.
+    /// A FROM item as a node of its own.
     and private flatten (t: SqlTranslation) (env: SqlEnvironment) (ref: SqlTableRef) : FromNode =
+        match extend t env ([], []) ref with
+        | [ single ], [] -> single
+        | items, conditions -> FromNode.Group(items, conditions)
+
+    /// The items to the left of a FROM item and their conditions, with the item: inner joins (and their ON conditions)
+    /// merge into the group; USING joins are planned as written. A LATERAL query reads the rows of all the items before it,
+    /// and takes them in.
+    and private extend (t: SqlTranslation) (env: SqlEnvironment) (items: FromNode list, conditions: ScalarExpr list) (ref: SqlTableRef) : FromNode list * ScalarExpr list =
+        let before = FromNode.Group(items, conditions)
+        let onOf (nodes: FromNode list) (e: SqlExpr) = bindCondition t env (nodes |> List.collect relationsOf) "in a JOIN condition" e
         match ref with
         | SqlTableRef.Join(left, right, ((SqlJoinKind.Inner | SqlJoinKind.Cross) as kind), condition, _) when
             (match condition with SqlJoinCondition.Using _ -> false | _ -> true)
             ->
-            let l, r = flatten t env left, flatten t env right
-            let members (n: FromNode) =
-                match n with
-                | FromNode.Group(items, conditions) -> items, conditions
-                | other -> [ other ], []
-            let li, lc = members l
-            let ri, rc = members r
-            let on =
-                match kind, condition with
-                | SqlJoinKind.Inner, SqlJoinCondition.On e -> bindCondition t env (relationsOf l @ relationsOf r) "in a JOIN condition" e |> FilterShapes.conjuncts |> factorOrs
-                | _ -> []
-            FromNode.Group(li @ ri, lc @ rc @ on)
+            let withLeft = extend t env (items, conditions) left
+            let joined, conditions = extend t env withLeft right
+            match kind, condition with
+            | SqlJoinKind.Inner, SqlJoinCondition.On e ->
+                // The condition sees the two sides joined here, not the items before them, unless a LATERAL query took those in.
+                let mine = if holdsLateral ref then joined else List.skip items.Length joined
+                joined, conditions @ (onOf mine e |> FilterShapes.conjuncts |> factorOrs)
+            | _ -> joined, conditions
+        | SqlTableRef.Join(left, SqlTableRef.Lateral(query, alias, span), SqlJoinKind.Left, SqlJoinCondition.On e, _) ->
+            let left = FromNode.Group(extend t env (items, conditions) left)
+            let scope, plan, relation = bindLateral t env left query alias span
+            // The condition chooses among the query's rows: a row of the left that it leaves none stays, once.
+            let on = onOf [ left; FromNode.Leaf(plan, [ relation ]) ] e |> FilterShapes.conjuncts |> List.filter (fun c -> c <> ScalarExpr.Literal(LiteralValue.Bool true))
+            let plan = if on.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin (on |> List.map (readingLeft left scope)))
+            [ FromNode.Lateral(left, scope, plan, [ relation ], true) ], []
+        | SqlTableRef.Join(_, SqlTableRef.Lateral(_, _, span), ((SqlJoinKind.Right | SqlJoinKind.Full) as kind), _, _) ->
+            let word = if kind = SqlJoinKind.Right then "RIGHT" else "FULL"
+            fail t span $"A {word} JOIN cannot take a LATERAL query: its rows exist only for a row of the left side" (Some "Use JOIN LATERAL or LEFT JOIN LATERAL.")
+        // A LATERAL query inside the kept side of a left join reads the items before it: they join that side first.
+        | SqlTableRef.Join(left, right, SqlJoinKind.Left, SqlJoinCondition.On e, _) when holdsLateral left ->
+            let l = FromNode.Group(extend t env (items, conditions) left)
+            let r = after t env l right
+            [ FromNode.Outer(SqlJoinKind.Left, l, r, onOf [ l; r ] e, e.Span) ], []
         | SqlTableRef.Join(left, right, kind, SqlJoinCondition.On e, _) ->
-            let l, r = flatten t env left, flatten t env right
-            FromNode.Outer(kind, l, r, bindCondition t env (relationsOf l @ relationsOf r) "in a JOIN condition" e, e.Span)
-        | other -> FromNode.Leaf(bindTable t env other)
+            let l = flatten t env left
+            let r = if kind = SqlJoinKind.Left then after t env l right else flatten t env right
+            items @ [ FromNode.Outer(kind, l, r, onOf [ l; r ] e, e.Span) ], conditions
+        | SqlTableRef.Lateral(query, alias, span) ->
+            let scope, plan, relation = bindLateral t env before query alias span
+            if items.IsEmpty then [ FromNode.Leaf(plan, [ relation ]) ], conditions
+            else [ FromNode.Lateral(before, scope, plan, [ relation ], false) ], []
+        | SqlTableRef.Derived _ -> items @ [ after t env before ref ], conditions
+        | other -> items @ [ FromNode.Leaf(bindTable t env other) ], conditions
+
+    /// A FROM item as a node of its own, which comes after `before`: a query that reads the rows of those items without the
+    /// word LATERAL is refused with the word, not taken for one (a name mistyped would silently choose other rows).
+    and private after (t: SqlTranslation) (env: SqlEnvironment) (before: FromNode) (ref: SqlTableRef) : FromNode =
+        match ref with
+        | SqlTableRef.Derived(query, alias, span) ->
+            try
+                FromNode.Leaf(bindTable t env ref)
+            with :? SqlException as unbound when not (relationsOf before).IsEmpty ->
+                let readsBefore =
+                    try
+                        let scope, plan, _ = bindLateral t env before query alias span
+                        not (LogicalPlanOps.outerColumns scope plan).IsEmpty
+                    with :? SqlException -> false
+                if readsBefore then
+                    fail t unbound.Span "This query in FROM reads a column of the tables to its left, which takes the word LATERAL" (Some "Write JOIN LATERAL (...) ON ..., or CROSS APPLY (...).")
+                reraise ()
+        | _ -> flatten t env ref
+
+    /// A LATERAL query over the rows of `left`: the scope its OuterColumns read them by, its plan and its columns.
+    and private bindLateral (t: SqlTranslation) (env: SqlEnvironment) (left: FromNode) (query: SqlQuery) (alias: SqlTableAlias option) (span: SqlSpan) : int * LogicalPlan * SqlRelation =
+        let scope = t.NextScope()
+        let bound = bindQuery t { env with Outer = Some({ Relations = relationsOf left; Outer = env.Outer }, scope) } query
+        scope, bound.Plan, relationOf t bound alias span
+
+    /// A condition over the rows of `left` and of a LATERAL query, evaluated over the query's rows alone: the columns of
+    /// the left are its outer row's, also where a subquery in the condition reads them.
+    and private readingLeft (left: FromNode) (scope: int) (condition: ScalarExpr) : ScalarExpr =
+        let types = relationsOf left |> List.collect _.Columns |> List.map (fun c -> c.Internal, c.Type) |> dict
+        let rec onLeft (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Column name when types.ContainsKey name -> ScalarExpr.OuterColumn(scope, name, types.[name])
+            | _ ->
+                match ScalarExprOps.mapChildren onLeft e with
+                | ScalarExpr.Subquery(inner, plan, kind) ->
+                    let read name t = ScalarExpr.OuterColumn((if types.ContainsKey name then scope else inner), name, t)
+                    ScalarExpr.Subquery(inner, LogicalPlanOps.mapOuterColumns inner read plan, kind)
+                | mapped -> mapped
+        onLeft condition
 
     /// The plan of a FROM node, with the conjuncts from outside it that it can apply before joining (each as deep as the
     /// columns it reads allow); the others are returned. In a group every condition is joined or filtered, its
@@ -904,6 +996,7 @@ module internal SqlQueries =
                         | FromNode.Leaf(plan, _) -> [ plan ]
                         | FromNode.Group(members, _) -> members |> List.collect leaves
                         | FromNode.Outer(_, l, r, _, _) -> leaves l @ leaves r
+                        | FromNode.Lateral(left, _, plan, _, _) -> plan :: leaves left
                     items |> List.mapi (fun i item -> i, leaves item |> List.map t.EstimatedRows |> List.fold max 0L) |> List.maxBy snd |> fst
             let owner (c: ScalarExpr) =
                 items
@@ -929,6 +1022,10 @@ module internal SqlQueries =
                 let plan, left = build t n (if preserved |> Option.exists (fun p -> obj.ReferenceEquals(p, n)) then mine else [])
                 (if left.IsEmpty then plan else LogicalPlan.Filter(plan, conjoin left)), relationsOf n
             onJoin t kind (side l) (side r) (FilterShapes.conjuncts on) span, rest
+        | FromNode.Lateral(left, scope, plan, _, keepsUnmatched) ->
+            let mine, rest = outside |> List.partition (within (relationColumns (relationsOf left)))
+            let rows, unused = build t left mine
+            LogicalPlan.Lateral((if unused.IsEmpty then rows else LogicalPlan.Filter(rows, conjoin unused)), scope, plan, keepsUnmatched, None), rest
 
     /// Items joined one after another, starting from the one with the most rows (the fact table, as a LINQ query is
     /// written: the optimizer's rewrites read the fact table on the left), each next on the equalities between it and
@@ -977,7 +1074,16 @@ module internal SqlQueries =
     // ----------------------------------------------------------------------------------------------------------
 
     and private bindSelect (t: SqlTranslation) (env: SqlEnvironment) (s: SqlSelect) (orderBy: SqlOrderItem list) : SqlBound =
-        let from = FromNode.Group(s.From |> List.map (flatten t env), [])
+        let from =
+            s.From
+            |> List.fold
+                (fun (items, conditions) ref ->
+                    match ref with
+                    // The joins of one item are planned together, then joined with the other items.
+                    | SqlTableRef.Join _ when not (holdsLateral ref) -> items @ [ flatten t env ref ], conditions
+                    | _ -> extend t env (items, conditions) ref)
+                ([], [])
+            |> FromNode.Group
         let relations = relationsOf from
         // Two FROM items under one name are ambiguous wherever they are named.
         relations

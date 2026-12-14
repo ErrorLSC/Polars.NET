@@ -978,10 +978,12 @@ module internal FSharpAst =
                             Expression.New(pairCtor, [| a :> Expression; d :> Expression |], [| item1 :> MemberInfo; item2 :> MemberInfo |]),
                             [| a; d |])
 
+                    // A query of its own is an IQueryable: the operator takes any sequence.
+                    let collection = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(a.Type, typedefof<IEnumerable<_>>.MakeGenericType elemType), perRow, a)
                     let flatSource =
                         toQueryableMethod mc.Method [| a.Type; elemType; pairType |]
                         |> Option.map (fun m ->
-                            Expression.Call(m, mc.Arguments.[0], Expression.Quote(Expression.Lambda(perRow, a)), Expression.Quote pairSel)
+                            Expression.Call(m, mc.Arguments.[0], Expression.Quote collection, Expression.Quote pairSel)
                             :> Expression)
 
                     // Rebuilds `op` as a Queryable call over `source`, whose elements are `sourceElem`.
@@ -996,7 +998,11 @@ module internal FSharpAst =
                                     if i = 0 then source
                                     else
                                         match unwrapQuote arg with
-                                        | :? LambdaExpression as l -> Expression.Quote(rewriteLambda i l) :> Expression
+                                        | :? LambdaExpression as l ->
+                                            let l = rewriteLambda i l
+                                            // Of the operator's own type (a SelectMany's sequence may be an IQueryable).
+                                            let declared = m.GetParameters().[i].ParameterType.GetGenericArguments().[0]
+                                            Expression.Quote(Expression.Lambda(declared, l.Body, l.Parameters)) :> Expression
                                         | other -> other)
                                 |> Seq.toArray
                             Expression.Call(m, args) :> Expression)
@@ -1065,7 +1071,7 @@ module internal FSharpAst =
     /// A SelectMany over an independent sequence filtered and projected by the outer row (a correlated subquery, as C#
     /// writes a lateral join):
     ///   src.SelectMany(a => S.Where(y => P(a, y)).Select(y => f(a, y)), (a, z) => r(a, z))
-    /// where S does not read `a`. Filters and projections distribute over SelectMany, so it is the flat chain
+    /// where S, with the filters and projections before the first that reads `a`, does not read it. Filters and projections distribute over SelectMany, so it is the flat chain
     ///   src.SelectMany(a => S, (a, d) => new AnonymousObject(a, d)).Where(p => P(p.Item1, p.Item2))
     ///      .Select(p => new AnonymousObject(p.Item1, f(p.Item1, p.Item2))).Select(p => r(p.Item1, p.Item2))
     /// an uncorrelated cross join and filters over the pair, which joins become; without a result selector the last
@@ -1085,12 +1091,17 @@ module internal FSharpAst =
             match unwrapQuote mc.Arguments.[1], resSel with
             | (:? LambdaExpression as collSel), Some resSel when collSel.Parameters.Count = 1 ->
                 let a = collSel.Parameters.[0]
-                let perRow, ops = filtersAndProjections collSel.Body
+                let root, ops = filtersAndProjections collSel.Body
+                // The steps before the first that reads the outer row are the sequence's own.
+                let own, ops = (ops |> List.takeWhile (referencesParameter a >> not)), (ops |> List.skipWhile (referencesParameter a >> not))
+                let perRow = match List.tryLast own with Some last -> last :> Expression | None -> root
                 let elementOf (t: Type) =
                     t.GetInterfaces() |> Seq.append [ t ]
                     |> Seq.tryPick (fun i -> if i.IsGenericType && i.GetGenericTypeDefinition() = typedefof<IEnumerable<_>> then Some(i.GetGenericArguments().[0]) else None)
                 match elementOf perRow.Type with
-                | Some elemType when not ops.IsEmpty && not (referencesParameter a perRow) && ops |> List.exists (referencesParameter a) ->
+                // Groups are no values to pair with a row: their projections stay beside the grouping (a lateral join).
+                | Some elemType when elemType.IsGenericType && elemType.GetGenericTypeDefinition() = typedefof<System.Linq.IGrouping<_, _>> -> None
+                | Some elemType when not ops.IsEmpty && not (referencesParameter a perRow) ->
                     let pairDef = typedefof<Microsoft.FSharp.Linq.RuntimeHelpers.AnonymousObject<_, _>>
                     let pairOf (item2: Type) = pairDef.MakeGenericType(a.Type, item2)
                     let newPair (pairType: Type) (item1: Expression) (item2: Expression) =

@@ -152,6 +152,7 @@ module internal SqlFormat =
         match t with
         | SqlTableRef.Table(parts, a, _) -> qualified parts + alias a
         | SqlTableRef.Derived(q, a, _) -> "(" + query q + ")" + alias a
+        | SqlTableRef.Lateral(q, a, _) -> "LATERAL (" + query q + ")" + alias a
         | SqlTableRef.Join(left, right, kind, condition, _) ->
             let kindText =
                 match kind with

@@ -26,6 +26,17 @@ module SqlParserTests =
         | SqlSelectItem.Expr(e, _) :: _ -> e
         | other -> failwithf "unexpected items %A" other
 
+    [<Fact>]
+    let ``CROSS APPLY and OUTER APPLY are joins with a LATERAL query`` () =
+        Assert.Equal(formatted "SELECT 1 FROM a CROSS JOIN LATERAL (SELECT b.x FROM b) AS v", formatted "SELECT 1 FROM a CROSS APPLY (SELECT b.x FROM b) v")
+        Assert.Equal(formatted "SELECT 1 FROM a LEFT JOIN LATERAL (SELECT b.x FROM b) AS v(y) ON TRUE", formatted "SELECT 1 FROM a outer apply (SELECT b.x FROM b) v(y)")
+        // Printed as it is read.
+        let text = formatted "SELECT 1 FROM a, LATERAL (SELECT b.x FROM b) v LEFT JOIN c ON v.x = c.x"
+        Assert.Contains("LATERAL (", text)
+        Assert.Equal(text, formatted text)
+        // APPLY alone is a name.
+        Assert.Equal(formatted "SELECT 1 FROM a AS APPLY CROSS JOIN b", formatted "SELECT 1 FROM a APPLY CROSS JOIN b")
+
     // ----------------------------------------------------------------------------------------------------------
     // Precedence
     // ----------------------------------------------------------------------------------------------------------

@@ -197,6 +197,7 @@ public class LinqNameClashTests
                 {
                     IQueryable other = Other(left);
                     ParameterExpression t = Parameter(q.ElementType);
+                    if (_random.Next(2) == 0) return OverChosenRows(q, other, t, name);
                     LambdaExpression all = Expression.Lambda(typeof(Func<,>).MakeGenericType(q.ElementType, typeof(IEnumerable<>).MakeGenericType(other.ElementType)), other.Expression, t);
                     IQueryable pairs = Call("SelectMany", q, all, PairOf(q.ElementType, other.ElementType));
                     return Call("Where", pairs, Lambda(pairs, x => Expression.Equal(Path(x), Path(x))));
@@ -227,7 +228,7 @@ public class LinqNameClashTests
                     ParameterExpression x = Parameter(q.ElementType);
                     // Inside, the row's own name may be taken; the parameters are still two.
                     LambdaExpression matches = Lambda(other, y => Matches(y, [x], 2));
-                    if (_random.Next(2) == 0) return OverChosenRows(q, other, x, kind == 14);
+                    if (_random.Next(2) == 0) return OverChosenRows(q, other, x, name);
                     if (kind == 14) return Call("Where", q, Expression.Lambda(OverSequence("Any", other.Expression, other.ElementType, matches), x));
                     Expression sum = OverSequence("Sum", OverSequence("Where", other.Expression, other.ElementType, matches), other.ElementType, Lambda(other, Path));
                     return Call("Select", q, Expression.Lambda(New(_pairs[_random.Next(2)], x, sum), x));
@@ -236,10 +237,10 @@ public class LinqNameClashTests
         }
 
         /// <summary>
-        /// Any, a sum or the first value of rows the row around chooses, by a key or a range, then sorted and cut, made distinct,
+        /// Any, a sum or the first value of rows the row around chooses, or each of them beside it, by a key or a range, then sorted and cut, made distinct,
         /// grouped, joined or added to.
         /// </summary>
-        private IQueryable OverChosenRows(IQueryable q, IQueryable other, ParameterExpression x, bool isFilter)
+        private IQueryable OverChosenRows(IQueryable q, IQueryable other, ParameterExpression x, string use)
         {
             Expression rows = Chosen(other);
             switch (_random.Next(6))
@@ -274,7 +275,12 @@ public class LinqNameClashTests
                     break;
                 }
             }
-            if (isFilter) return Call("Where", q, Expression.Lambda(OverSequence("Any", rows, Element(rows), Of(Element(rows), y => Expression.GreaterThan(Path(y), Path(x)))), x));
+            if (use is "cross join")
+            {
+                LambdaExpression chosen = Expression.Lambda(typeof(Func<,>).MakeGenericType(q.ElementType, typeof(IEnumerable<>).MakeGenericType(Element(rows))), rows, x);
+                return Call("SelectMany", q, chosen, PairOf(q.ElementType, Element(rows)));
+            }
+            if (use is "any") return Call("Where", q, Expression.Lambda(OverSequence("Any", rows, Element(rows), Of(Element(rows), y => Expression.GreaterThan(Path(y), Path(x)))), x));
             Expression value = _random.Next(3) == 0
                 ? Over("FirstOrDefault", Mapped(Sorted(rows), Of(Element(rows), Path)), [null])
                 : OverSequence("Sum", rows, Element(rows), Of(Element(rows), Path));

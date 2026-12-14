@@ -1,6 +1,7 @@
 namespace Kaminari.Samidare.IR
 
 open System
+open System.Collections.Generic
 open System.Reflection
 open System.Linq.Expressions
 open Kaminari.Samidare
@@ -38,8 +39,12 @@ module internal JoinStages =
 
     /// Whether the rows of a result selector may be left to their paths: all its members are paths, or those that are not
     /// (F# rows carry the groups and the `let`s of the steps before) are read by no later stage, up to one that makes
-    /// other rows. A stage that takes the row whole reads them all.
+    /// other rows. A stage that takes the row whole reads them all. A side of single values is no entity with members: a
+    /// path to it names no column.
     let private keepsRowPaths (resSel: LambdaExpression) (tail: LinqStage list) =
+        if resSel.Parameters |> Seq.exists (fun p -> ClrTypeHelper.IsSupportedSimpleType p.Type) then
+            false
+        else
         isPathOnlySelector resSel
         || (let rowType = resSel.ReturnType
             let computed =
@@ -83,6 +88,7 @@ module internal JoinStages =
                 | LinqStage.Join(_, _, outerKey, _, Some r) | LinqStage.GroupJoin(_, _, outerKey, _, Some r) -> Some [ outerKey; r ]
                 | LinqStage.CrossJoin(_, Some r) -> Some [ r ]
                 | LinqStage.Explode(c, Some r) -> Some [ c; r ]
+                | LinqStage.Lateral(sequence, _, Some r) -> Some [ sequence; r ]
                 | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse -> Some []
                 | _ -> None
             let lambdas = tail |> List.map lambdasOf
@@ -91,6 +97,22 @@ module internal JoinStages =
             && lambdas |> List.forall Option.isSome
             && (for l in lambdas |> List.collect Option.get do visitor.Visit l |> ignore
                 not isRead))
+
+    /// A result selector's body with each side of single values read as the one column it is.
+    let private withValueColumns (resSel: LambdaExpression) (leftCols: string list) (rightCols: string list) : Expression =
+        let columns = Dictionary<ParameterExpression, ParameterExpression>(HashIdentity.Reference)
+        for side, sideColumns in [ resSel.Parameters.[0], leftCols; resSel.Parameters.[1], rightCols ] do
+            match sideColumns with
+            | [ column ] when ClrTypeHelper.IsSupportedSimpleType side.Type -> columns.[side] <- Expression.Parameter(side.Type, $"__key_col_{column}")
+            | _ -> ()
+        if columns.Count = 0 then
+            resSel.Body
+        else
+            { new ExpressionVisitor() with
+                override _.VisitParameter(p: ParameterExpression) =
+                    match columns.TryGetValue p with
+                    | true, column -> column
+                    | _ -> p }.Visit resSel.Body
 
     /// Splits a join result selector `(o, i) => body` that cannot be projected natively into a transparent
     /// `(o, i) => (o, i)` join followed by `t => body[o := t.Item1, i := t.Item2]`. The projection stage then
@@ -262,15 +284,19 @@ module internal JoinStages =
                             let tupleSel, proj = splitResultSelector resSel
                             joinOver env continueWith state keyShape rowShape (LinqStage.Project proj :: tail) methodInfo innerExpr outerKey innerKey (Some tupleSel)
 
+                    let selected =
+                        let given (kept: string list) (c: string) = if List.contains c kept then c + uniqueSuffix else c
+                        if isRightJoin then withValueColumns resSel (List.map (given rightCols) leftCols) rightCols
+                        else withValueColumns resSel leftCols (List.map (given leftCols) rightCols)
                     let irPlan =
                         tryWithSubqueries
                             resSel.Body
-                            (fun () -> tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin resSel.Body)
+                            (fun () -> tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin selected)
                             (fun projs -> LogicalPlan.Project(joinPlan, projs))
                     match irPlan with
                     | Some plan -> continueWith { state with Plan = plan } RowShape.Empty tail
                     | None ->
-                    match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin resSel.Body with
+                    match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix isRightJoin selected with
                     | Some projs -> continueWith { state with Plan = LogicalPlan.Project(joinPlan, projs) } RowShape.Empty tail
                     | None -> splitSelector joinPlan
             | _ ->
@@ -445,27 +471,33 @@ module internal JoinStages =
             | None ->
                 continueWith state rowShape (LinqStage.Join(m, innerExpr, outerKey, innerKey, None) :: tail)
 
-    /// A cross join (SelectMany over an uncorrelated sequence).
-    let crossJoin (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (innerExpr: Expression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
-        match env.ResolveSequence innerExpr with
-        | Some rightPlan ->
-            let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
-            let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
-            let leftColSet = Set.ofList leftCols
-            // Three or more single-value sequences joined in a row each bring a column of the same name (`LongCount`):
-            // the suffix must make the right's names new on the left built so far (TPC-DS Q88).
-            let uniqueSuffix = uniqueJoinSuffix LinqConstants.DefaultRightSuffix leftColSet rightCols
-            let joinPlan = LogicalPlan.Join(state.Plan, rightPlan, [], [], JoinKind.Cross, Some uniqueSuffix, JoinKeyCoalescing.Default, false, true)
-
+    /// A SelectMany once the rows of its sequence are planned: `joinWith` joins them to the outer rows, their columns that
+    /// share a name with one of those under the suffix; `stage` is the operator again, with another result selector.
+    let private pairsWith (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (rightPlan: LogicalPlan) (joinWith: string -> LogicalPlan option) (stage: LambdaExpression option -> LinqStage) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
+        let leftColSet = Set.ofList leftCols
+        // Three or more single-value sequences joined in a row each bring a column of the same name (`LongCount`):
+        // the suffix must make the right's names new on the left built so far (TPC-DS Q88).
+        let uniqueSuffix = uniqueJoinSuffix LinqConstants.DefaultRightSuffix leftColSet rightCols
+        let physical (c: string) = if leftColSet.Contains c then c + uniqueSuffix else c
+        match joinWith uniqueSuffix with
+        | None -> continueWith (fallback state) rowShape tail
+        | Some joinPlan ->
             let leftScope = "outer"
             let rightScope = "inner"
             let updatedRowShape =
-                PipelineStageParser.updateJoinRowShape rowShape leftScope (List.toArray leftCols) rightScope (List.toArray rightCols) uniqueSuffix false
+                // A SelectMany before this one named its sequence alike.
+                PipelineStageParser.updateJoinRowShape (rowShape.Without(RowScope.Named rightScope)) leftScope (List.toArray leftCols) rightScope (List.toArray rightCols) uniqueSuffix false
                 |> aliasResultSelectorScopes (if rowShape.IsEmpty then Some leftScope else None) rightScope resSelOpt
             // Downstream stages see the result row; the concrete selector itself reads the joined sides.
             let rowRowShape = joinResultScopes rowShape updatedRowShape leftScope rightScope resSelOpt
 
             match resSelOpt with
+            // Without a selector the result is the sequence's element.
+            | None ->
+                let element = rightCols |> List.map (fun c -> c, ScalarExpr.Column(physical c))
+                continueWith { state with Plan = LogicalPlan.Project(joinPlan, element) } RowShape.Empty tail
             | TransparentOrNoResSelector ->
                 continueWith { state with Plan = joinPlan } rowRowShape tail
             | ConcreteResSelector resSel ->
@@ -477,13 +509,57 @@ module internal JoinStages =
                         TranslationContext.ScopedEntity([ pLeft.Name; pRight.Name ], updatedRowShape, postJoinCols)
                     else
                         TranslationContext.BinaryJoin(pLeft.Name, pRight.Name, leftColSet, uniqueSuffix)
-                match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix false resSel.Body with
+                match tryExtractJoinProjections resCtx joinPlan pLeft pRight leftCols rightCols uniqueSuffix false (withValueColumns resSel leftCols (List.map physical rightCols)) with
                 | Some projs -> continueWith { state with Plan = LogicalPlan.Project(joinPlan, projs) } RowShape.Empty tail
                 | None when keepsRowPaths resSel tail -> continueWith { state with Plan = joinPlan } rowRowShape tail
                 | None ->
                     let tupleSel, proj = splitResultSelector resSel
-                    continueWith state rowShape (LinqStage.CrossJoin(innerExpr, Some tupleSel) :: LinqStage.Project proj :: tail)
+                    continueWith state rowShape (stage (Some tupleSel) :: LinqStage.Project proj :: tail)
+
+    /// A cross join (SelectMany over an uncorrelated sequence).
+    let crossJoin (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (innerExpr: Expression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        match env.ResolveSequence innerExpr with
+        | Some rightPlan ->
+            let joinWith suffix =
+                Some(LogicalPlan.Join(state.Plan, rightPlan, [], [], JoinKind.Cross, Some suffix, JoinKeyCoalescing.Default, false, true))
+            pairsWith continueWith state rowShape tail rightPlan joinWith (fun resSel -> LinqStage.CrossJoin(innerExpr, resSel)) resSelOpt
         | None ->
+            continueWith (fallback state) rowShape tail
+
+    /// A SelectMany over a query of its own that reads the outer row.
+    let lateral (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (sequence: LambdaExpression) (keepsUnmatched: bool) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        let scope = CompilationScope.Current
+        let refuse (reason: string) =
+            scope.FallbackReason <- Some $"The sequence of a SelectMany reads the outer row, and cannot run for all outer rows at once: {reason}"
+        let row = sequence.Parameters.[0]
+        let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        let ctx = PipelineStageParser.createContextWithScopeAndCols rowShape row.Type leftCols row.Name
+        match SubqueryTranslator.tryRows ExprTranslator.tryTranslateToScalar ctx sequence.Body with
+        | Some(scopeId, rightPlan) ->
+            let joinWith (suffix: string) =
+                let options: Passes.Decorrelation.Options = { Fresh = scope.FreshName; SupportsAssertions = scope.Backend.SupportsAssertions }
+                let leftColSet = Set.ofList leftCols
+                let defaults =
+                    if keepsUnmatched then
+                        valueSideDefaults (ClrTypeHelper.TryGetEnumerableElementType sequence.Body.Type) (SchemaInference.inferPlanSchema rightPlan).ColumnNames
+                    else
+                        []
+                let mutable refused = false
+                let joined =
+                    foldUnmatchedValueSides state.Plan rightPlan [] defaults
+                        (fun c -> if leftColSet.Contains c then c + suffix else c)
+                        (fun left right ->
+                            let node = LogicalPlan.Lateral(left, scopeId, right, keepsUnmatched, Some suffix)
+                            match Passes.Decorrelation.tryNode options node with
+                            | Ok plan -> plan
+                            | Error reason ->
+                                refuse reason
+                                refused <- true
+                                node)
+                if refused then None else Some joined
+            pairsWith continueWith state rowShape tail rightPlan joinWith (fun resSel -> LinqStage.Lateral(sequence, keepsUnmatched, resSel)) resSelOpt
+        | None ->
+            refuse (scope.FallbackReason |> Option.defaultValue "an operator in it has no plan")
             continueWith (fallback state) rowShape tail
 
     /// JoinAsOf.

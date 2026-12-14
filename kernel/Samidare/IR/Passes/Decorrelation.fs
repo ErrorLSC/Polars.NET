@@ -29,6 +29,8 @@ open Kaminari.Samidare.IR
 ///   as a value is that match, then whether the subquery has rows and whether it gives a null (true, false or null).
 /// - Subqueries of one node over the same rows and correlation share one grouping and one join.
 /// - Subqueries in aggregates' arguments or grouping keys are evaluated per input row, below the grouping.
+/// A lateral join (`LogicalPlan.Lateral`) is stripped the same way and becomes an inner or a left join of its rows on
+/// the equi keys; theta conditions filter the pairs of an inner one.
 /// An operator over several rows above the correlation (a limit, a distinct, a grouping, a window) runs for each value of
 /// the inner sides of its equalities apart, or for each combination of outer values (`perPartition`).
 /// Anything else (correlation under a full or as-of join, grouping sets, an unpivot) is reported as unsupported, never
@@ -150,13 +152,15 @@ module internal Decorrelation =
         let plain (e: ScalarExpr) = replaceSubqueries (fun _ -> Some(ScalarExpr.Literal(LiteralValue.Bool true))) e
         (expr :: targets expr) |> List.exists (plain >> ScalarExprOps.dependsOnOtherRows)
 
+    /// Whether evaluating the plan may fail the query.
+    let rec private planRaises (plan: LogicalPlan) : bool =
+        LogicalPlanOps.expressionsOf plan |> List.exists (fun e -> ScalarExprOps.raises e || subqueryRaises e)
+        || LogicalPlanOps.perRowPlans plan |> List.exists (snd >> planRaises)
+        || LogicalPlanOps.getInputs plan |> List.exists planRaises
+
     /// Whether a subquery of the expression may fail the query: it must then see only the rows the correlation keeps.
-    let private subqueryRaises (expr: ScalarExpr) : bool =
-        let rec ofPlan (p: LogicalPlan) =
-            LogicalPlanOps.expressionsOf p |> List.exists ofExpr || LogicalPlanOps.getInputs p |> List.exists ofPlan
-        and ofExpr (e: ScalarExpr) =
-            ScalarExprOps.raises e || ScalarExprOps.subqueries e |> List.exists (fun (_, p, _) -> ofPlan p)
-        ScalarExprOps.subqueries expr |> List.exists (fun (_, p, _) -> ofPlan p)
+    and private subqueryRaises (expr: ScalarExpr) : bool =
+        ScalarExprOps.subqueries expr |> List.exists (fun (_, p, _) -> planRaises p)
 
     /// The subqueries of the expressions as columns of the plan's rows, and the expressions reading those columns.
     let private hoist (opts: Options) (plan: LogicalPlan) (exprs: ScalarExpr list) : LogicalPlan * ScalarExpr list =
@@ -359,6 +363,12 @@ module internal Decorrelation =
                 | JoinKind.Semi
                 | JoinKind.Anti when not rightReads -> pull opts scope left |> Option.map (fun (l, pulled) -> rejoin l right, pulled)
                 | _ -> None
+            // Its right side may fail the query: it must then see only the rows the correlation keeps.
+            | LogicalPlan.Lateral(left, inner, right, keepsUnmatched, suffix) ->
+                if (LogicalPlanOps.outerColumns scope right).IsEmpty && not (planRaises right) then
+                    pullKept opts scope left |> Option.map (fun (l, pulled) -> LogicalPlan.Lateral(l, inner, right, keepsUnmatched, suffix), pulled)
+                else
+                    None
             | LogicalPlan.Project(_, projections) when isAggregating projections -> None
             | _ ->
                 match LogicalPlanOps.getInputs plan with
@@ -582,6 +592,10 @@ module internal Decorrelation =
                     let how, coalesce = match how with JoinKind.Cross -> JoinKind.Inner, JoinKeyCoalescing.KeepBoth | _ -> how, coalesce
                     let joined = join (go left) right' (leftOn @ List.map ScalarExpr.Column names) (rightOn @ (copies |> List.map (snd >> ScalarExpr.Column))) how coalesce true
                     keepOnly joined (columnsOf p @ names)
+            // The right side finds the outer values in the left row it is evaluated for.
+            | LogicalPlan.Lateral(left, inner, right, keepsUnmatched, suffix) ->
+                let toLeftRow c _ = ScalarExpr.OuterColumn(inner, fst nameOf.[c], snd nameOf.[c])
+                LogicalPlan.Lateral(go left, inner, LogicalPlanOps.mapOuterColumns scope toLeftRow right, keepsUnmatched, suffix)
             | _ ->
                 match LogicalPlanOps.getInputs p with
                 | [ input ] ->
@@ -1206,6 +1220,59 @@ module internal Decorrelation =
         | _ -> None
 
     // =========================================================================
+    // Lateral joins
+    // =========================================================================
+
+    /// `Lateral(left, scope, right, ..)` as a join of the left rows with the right side's rows for all of them at once.
+    /// `left` holds no subquery; `nested` replaces those of the right side, once its own correlation is gone.
+    let private joinLateral (opts: Options) (nested: LogicalPlan -> LogicalPlan) (left: LogicalPlan) (scope: int) (right: LogicalPlan) (keepsUnmatched: bool) (suffix: string option) : LogicalPlan =
+        let leftColumns = columnsOf left
+        let joinedColumns = columnsOf (LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix))
+        // The right side's columns under their names in the result, which no left column has.
+        let results = List.zip (columnsOf right) (List.skip leftColumns.Length joinedColumns)
+        let rows, correlation =
+            let pulled =
+                pull opts scope right
+                |> Option.map (fun (rows, pulled) -> rows, classify scope pulled)
+                // A condition beside the keys decides whether a left row has any row: not one to filter the joined rows by.
+                |> Option.filter (fun (_, correlation) -> not keepsUnmatched || (correlation.Theta.IsEmpty && correlation.OuterOnly.IsEmpty))
+            match pulled with
+            | Some pulled -> pulled
+            | None ->
+                let rows, correlation = joinOuterValues opts left scope right
+                rows, classify scope correlation
+        let nullsEqual, nullGuards = joinNulls correlation.Keys
+        let rows =
+            match conjoin nullGuards with
+            | Some guard -> LogicalPlan.Filter(nested rows, guard)
+            | None -> nested rows
+        let keys = correlation.Keys |> List.map (fun (inner, outer, _) -> opts.Fresh "key", inner, outer)
+        let conditionColumns =
+            correlation.Theta |> List.map ScalarExprOps.collectColumns |> Set.unionMany |> Set.toList |> List.map (fun c -> c, opts.Fresh "in")
+        let rows =
+            LogicalPlan.Project(rows, [
+                yield! results |> List.map (fun (c, name) -> name, ScalarExpr.Column c)
+                yield! keys |> List.map (fun (name, inner, _) -> name, inner)
+                yield! conditionColumns |> List.map (fun (c, name) -> name, ScalarExpr.Column c) ])
+        let left =
+            match conjoin correlation.OuterOnly with
+            | Some condition -> LogicalPlan.Filter(left, condition)
+            | None -> left
+        let pairs =
+            if not keys.IsEmpty then
+                let how = if keepsUnmatched then JoinKind.Left else JoinKind.Inner
+                LogicalPlan.Join(left, rows, keys |> List.map (fun (_, _, outer) -> outer), keys |> List.map (fun (name, _, _) -> ScalarExpr.Column name), how, None, JoinKeyCoalescing.Default, nullsEqual, true)
+            elif keepsUnmatched then
+                constantKey opts left rows
+            else
+                LogicalPlan.Join(left, rows, [], [], JoinKind.Cross, None, JoinKeyCoalescing.KeepBoth, false, true)
+        let matched =
+            match correlation.Theta |> List.map (ScalarExprOps.renameColumns (Map conditionColumns) >> outerAsColumns scope) |> conjoin with
+            | Some condition -> LogicalPlan.Filter(pairs, condition)
+            | None -> pairs
+        keepOnly matched joinedColumns
+
+    // =========================================================================
     // Nodes and plans
     // =========================================================================
 
@@ -1213,7 +1280,7 @@ module internal Decorrelation =
     /// subquery's plan once its own correlation is gone (see the module's summary).
     let rec private decorrelatePlan (opts: Options) (plan: LogicalPlan) : LogicalPlan =
         let plan = LogicalPlanOps.mapInputs (decorrelatePlan opts) plan
-        if LogicalPlanOps.expressionsOf plan |> List.exists ScalarExprOps.containsSubquery then
+        if not (LogicalPlanOps.perRowPlans plan).IsEmpty || LogicalPlanOps.expressionsOf plan |> List.exists ScalarExprOps.containsSubquery then
             decorrelateNode opts plan
         else
             plan
@@ -1246,6 +1313,9 @@ module internal Decorrelation =
                 unsupported "a subquery over the result of aggregates"
             rebuild (decorrelateNode opts (LogicalPlan.WithColumns(input, List.ofSeq hoisted))) keys exprs
         match node with
+        | LogicalPlan.Lateral(left, scope, right, keepsUnmatched, suffix) ->
+            check left
+            joinLateral opts nested left scope right keepsUnmatched suffix
         | LogicalPlan.GroupBy(input, keys, aggs, having, maintainOrder) ->
             perRow input keys ((aggs |> List.map snd) @ Option.toList having) (fun input keys exprs ->
                 let aggs = List.map2 (fun (n, _) e -> n, e) aggs (List.truncate aggs.Length exprs)
@@ -1296,7 +1366,7 @@ module internal Decorrelation =
         with Unsupported message ->
             Error message
 
-    /// Replaces the subqueries of one Filter, Project or WithColumns whose input holds none; Error names the shape
+    /// Replaces the subqueries of one Filter, Project or WithColumns, or one lateral join, whose input holds none; Error names the shape
     /// that cannot be replaced. A node inside a subquery that still reads an enclosing row comes back as it is: the
     /// subqueries in it are replaced with the enclosing one, after it.
     let tryNode (opts: Options) (node: LogicalPlan) : Result<LogicalPlan, string> =

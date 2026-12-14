@@ -251,10 +251,14 @@ and [<RequireQualifiedAccess>] internal SqlTableRef =
     | Table of name: SqlName * alias: SqlTableAlias option * span: SqlSpan
     /// `(query) [AS] alias`; the alias may be left out (an extension).
     | Derived of SqlQuery * alias: SqlTableAlias option * span: SqlSpan
+    /// `LATERAL (query) [AS] alias`: evaluated for each row of the FROM items to its left, whose columns it reads. CROSS
+    /// APPLY and OUTER APPLY are a cross join and a left join ON TRUE with one.
+    | Lateral of SqlQuery * alias: SqlTableAlias option * span: SqlSpan
     | Join of left: SqlTableRef * right: SqlTableRef * kind: SqlJoinKind * condition: SqlJoinCondition * span: SqlSpan
 
     member this.Span =
         match this with
         | Table(_, _, span)
         | Derived(_, _, span)
+        | Lateral(_, _, span)
         | Join(_, _, _, _, span) -> span

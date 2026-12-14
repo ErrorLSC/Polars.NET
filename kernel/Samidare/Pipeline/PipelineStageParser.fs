@@ -92,6 +92,7 @@ module internal PipelineStageParser =
         (backend: IQueryBackend)
         (stage: string)
         (requiresClientFallback: bool)
+        (fallbackReason: string option)
         (clientPredsWithAst: (Func<obj, bool> * LambdaExpression) list)
         (expressionText: Lazy<string>)
         : unit =
@@ -117,6 +118,7 @@ module internal PipelineStageParser =
                         stage,
                         expressionText.Value,
                         "Full in-memory LINQ fallback was triggered due to unsupported query operations or transparent identifiers."
+                        + (fallbackReason |> Option.map (fun reason -> $" {reason}") |> Option.defaultValue "")
                     )
                 )
             elif not clientPredsWithAst.IsEmpty then
@@ -851,12 +853,30 @@ module internal PipelineStageParser =
             None
 
     /// Recursively flattens a LINQ expression tree into a linear sequence of LinqStage values.
-    let rec flattenStages (e: Expression) (acc: LinqStage list) : LinqStage list =
-        let evalUInt32 opName (expr: Expression) =
-            match PartialEvaluator.tryEvaluate expr with
-            | Some c -> Convert.ToUInt32 c
-            | None -> failwithf "Could not evaluate %s count argument: %A" opName expr
+    /// The sequence a chain of query operators starts from.
+    let rec private sequenceRoot (e: Expression) : Expression =
+        match ExpressionPatterns.unwrap e with
+        | :? MethodCallExpression as mc when
+            isNull mc.Object && mc.Arguments.Count > 0
+            && typeof<System.Collections.IEnumerable>.IsAssignableFrom mc.Type
+            && not (isNull (ClrTypeHelper.TryGetEnumerableElementType mc.Arguments.[0].Type))
+            -> sequenceRoot mc.Arguments.[0]
+        | root -> root
 
+    /// The sequence of a SelectMany when it is a query of its own whose operators read the outer row (its root does not:
+    /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, and whether there was one.
+    let private tryLateral (collection: LambdaExpression) : (LambdaExpression * bool) option =
+        let row = collection.Parameters.[0]
+        let sequence, keepsUnmatched =
+            match ExpressionPatterns.unwrap collection.Body with
+            | MethodCall(m, null, [ sequence ]) when m.Name = "DefaultIfEmpty" -> sequence, true
+            | body -> body, false
+        if collection.Parameters.Count = 1 && FSharpAst.referencesParameter row sequence && not (FSharpAst.referencesParameter row (sequenceRoot sequence)) then
+            Some(Expression.Lambda(sequence, row), keepsUnmatched)
+        else
+            None
+
+    let rec flattenStages (e: Expression) (acc: LinqStage list) : LinqStage list =
         match e with
         | null -> fuseSortStages acc
         | MethodCall(m, null, [ source; StripQuotes(:? LambdaExpression as l) ]) when m.Name = "Select" ->
@@ -979,16 +999,18 @@ module internal PipelineStageParser =
         | MethodCall(m, null, [ source; countExpr ]) when
             m.Name = "Take" || m.Name = "Skip" || m.Name = "TakeLast" || m.Name = "SkipLast"
             ->
-            let n = evalUInt32 m.Name countExpr
-
-            let stage =
-                match m.Name with
-                | "Take" -> LinqStage.Take n
-                | "Skip" -> LinqStage.Skip n
-                | "TakeLast" -> LinqStage.TakeLast n
-                | _ -> LinqStage.SkipLast n
-
-            flattenStages source (stage :: acc)
+            match PartialEvaluator.tryEvaluate countExpr with
+            // A count read from the row of a query around this one.
+            | None -> endStages e acc
+            | Some count ->
+                let n = Convert.ToUInt32 count
+                let stage =
+                    match m.Name with
+                    | "Take" -> LinqStage.Take n
+                    | "Skip" -> LinqStage.Skip n
+                    | "TakeLast" -> LinqStage.TakeLast n
+                    | _ -> LinqStage.SkipLast n
+                flattenStages source (stage :: acc)
 
         | MethodCall(m, null, [ source; CleanLambda k; CleanLambda e; CleanLambda r ]) when m.Name = "GroupBy" ->
             flattenStages source (LinqStage.GroupByWithElementAndResult(k, e, r) :: acc)
@@ -1106,6 +1128,17 @@ module internal PipelineStageParser =
             flattenStages (FSharpAst.tryUnnestCorrelatedSelectMany mc).Value acc
         | :? MethodCallExpression as mc when (FSharpAst.tryCorrelatedLeftJoin mc).IsSome ->
             flattenStages (FSharpAst.tryCorrelatedLeftJoin mc).Value acc
+
+        // Any other query of its own that reads the outer row (paging, ordering, grouping, ...).
+        | MethodCall(m, null, source :: StripQuotes(:? LambdaExpression as collection) :: rest) when
+            m.Name = "SelectMany" && (tryLateral collection).IsSome
+            ->
+            let sequence, keepsUnmatched = (tryLateral collection).Value
+            let resSelOpt =
+                match rest with
+                | [ StripQuotes(:? LambdaExpression as r) ] -> Some r
+                | _ -> None
+            flattenStages source (LinqStage.Lateral(sequence, keepsUnmatched, resSelOpt) :: acc)
 
         | MethodCall(m, null, source :: StripQuotes(:? LambdaExpression as colSel) :: rest) when
             m.Name = "SelectMany"

@@ -14,7 +14,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 public class SqlEndToEndTests
 {
     /// Two tables written as Parquet by DuckDB, read by both sides.
-    static readonly Lazy<(string Dir, ISqlCatalog Catalog)> Data = new(() =>
+    internal static readonly Lazy<(string Dir, ISqlCatalog Catalog)> Data = new(() =>
     {
         var dir = Directory.CreateTempSubdirectory("sql-e2e-").FullName;
         using (var connection = new DuckDBConnection("Data Source=:memory:"))
