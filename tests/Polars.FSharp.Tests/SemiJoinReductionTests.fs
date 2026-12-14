@@ -429,3 +429,148 @@ module SemiJoinReductionTests =
         // The facts use a hundredth of the dimension's keys: the range may keep all of them.
         let plan = inner (LogicalPlan.Shared(4, totalsByKey facts)) dimRange "f_k" "d_k"
         Assert.Equal(plan, SemiJoinReduction.apply [| factsWithKeyRange 10.0; sources.[1]; dimsWithKeyRange |] plan)
+
+    // A small left input against rows ranked, sorted or grouped by the join's keys (a correlated subquery's plan).
+
+    let private join how nullsEqual left right leftKeys rightKeys =
+        LogicalPlan.Join(left, right, leftKeys, rightKeys |> List.map col, how, None, JoinKeyCoalescing.Default, nullsEqual, true)
+
+    /// 26,000 dimension rows of which 260 are estimated to be kept, read again for its keys.
+    let private filteredBy nullsEqual outer outerKeys input keys =
+        let names = outerKeys |> List.mapi (fun i _ -> $"__semi_key{i}")
+        join JoinKind.Semi nullsEqual input (LogicalPlan.Project(outer, List.zip names outerKeys)) (keys |> List.map col) names
+
+    let private rankOver keys = ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.CumCount, [ col "f_v"; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32), keys |> List.map col, [])
+    let private byValue : SortOrder list = [ { Expr = col "f_v"; Descending = false; NullsLast = false } ]
+
+    let private firstOfEach keys copies input =
+        let ranked = LogicalPlan.WithColumns(LogicalPlan.WithColumns(LogicalPlan.Sort(input, byValue), copies), [ "rank", rankOver keys ])
+        LogicalPlan.Filter(ranked, ScalarExpr.Binary(BinaryOp.LtEq, col "rank", ScalarExpr.Literal(LiteralValue.UInt32 3u)))
+
+    let private firstByCopy = firstOfEach [ "apart" ] [ "apart", col "f_k" ]
+    let private unchanged plan = Assert.Equal(plan, SemiJoinReduction.apply sources plan)
+
+    [<Theory>]
+    [<InlineData(0, false)>]
+    [<InlineData(0, true)>]
+    [<InlineData(1, false)>]
+    [<InlineData(1, true)>]
+    [<InlineData(2, false)>]
+    let ``Rows ranked by the key are filtered beneath the sort, nulls as the join matches them`` (kind: int) (nullsEqual: bool) =
+        let how = [ JoinKind.Inner; JoinKind.Left; JoinKind.Semi ].[kind]
+        let expected = join how nullsEqual selective (firstByCopy (filteredBy nullsEqual selective [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "apart" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join how nullsEqual selective (firstByCopy facts) [ col "d_k" ] [ "apart" ]))
+
+    [<Fact>]
+    let ``Rows ranked by every key are filtered by all of them at once`` () =
+        let ranked = firstOfEach [ "f_k"; "f_t" ] []
+        let keys = [ col "d_k"; col "d_a" ]
+        let expected = join JoinKind.Inner true selective (ranked (filteredBy true selective keys facts [ "f_k"; "f_t" ])) keys [ "f_k"; "f_t" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Inner true selective (ranked facts) keys [ "f_k"; "f_t" ]))
+
+    [<Fact>]
+    let ``Rows ranked by one key of two are left alone`` () =
+        unchanged (join JoinKind.Inner false selective (LogicalPlan.WithColumns(facts, [ "rank", rankOver [ "f_k" ] ])) [ col "d_k"; col "d_a" ] [ "f_k"; "f_t" ])
+
+    [<Fact>]
+    let ``Rows ranked by another column are left alone`` () =
+        unchanged (join JoinKind.Inner false selective (LogicalPlan.WithColumns(facts, [ "rank", rankOver [ "f_t" ] ])) [ col "d_k" ] [ "f_k" ])
+
+    [<Fact>]
+    let ``Rows ranked together are left alone`` () =
+        let together = ScalarExpr.Function(ScalarFunction.CumCount, [ col "f_v"; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32)
+        unchanged (join JoinKind.Left false selective (LogicalPlan.WithColumns(facts, [ "rank", together ])) [ col "d_k" ] [ "f_k" ])
+
+    [<Fact>]
+    let ``Rows limited beneath the ranking are filtered above the limit, where too few are left`` () =
+        unchanged (join JoinKind.Left false selective (firstByCopy (LogicalPlan.Limit(facts, 0L, 1000u))) [ col "d_k" ] [ "apart" ])
+
+    [<Fact>]
+    let ``Groups by the key are filtered beneath the grouping of a left join`` () =
+        let expected = join JoinKind.Left true selective (totalsByKey (filteredBy true selective [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "f_k" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left true selective (totalsByKey facts) [ col "d_k" ] [ "f_k" ]))
+
+    [<Fact>]
+    let ``A grouping needs far more rows than a ranking`` () =
+        // All 26,000 dimension rows: 5,000,000 facts are 190 times as many, 500,000 returns 19 times.
+        let groups input key = LogicalPlan.GroupBy(input, [ col key ], [], None, false)
+        let sortedReturns rows = LogicalPlan.Sort(rows, [ { Expr = col "r_t"; Descending = false; NullsLast = false } ])
+        let with' rows = [| sources.[0]; SourceBinding.Table(Table("returns", returnSchema, rows)); sources.[2] |]
+        let grouped = join JoinKind.Left false dims (groups returns "r_k") [ col "d_k" ] [ "r_k" ]
+        let ranked = join JoinKind.Left false dims (groups (sortedReturns returns) "r_k") [ col "d_k" ] [ "r_k" ]
+        let fires rows plan = SemiJoinReduction.apply (with' rows) plan <> plan
+
+        Assert.Equal<bool list>([ false; true; false; true ], [ fires 2_500_000L grouped; fires 2_700_000L grouped; fires 500_000L ranked; fires 530_000L ranked ])
+
+    [<Fact>]
+    let ``A left input that is not a plain table is computed once`` () =
+        let few = LogicalPlan.Limit(dims, 0L, 10u)
+        let shared = LogicalPlan.Shared(0, few)
+        let expected = join JoinKind.Left false shared (firstByCopy (filteredBy false shared [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "apart" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left false few (firstByCopy facts) [ col "d_k" ] [ "apart" ]))
+
+    type private UnknownTable(name: string, schema: LogicalSchema) =
+        interface ILogicalTableSource with
+            member _.Name = name
+            member _.Schema = schema
+
+    [<Fact>]
+    let ``A left input of unknown size filters nothing`` () =
+        let plan = join JoinKind.Left false (LogicalPlan.Limit(dims, 0L, 10u)) (firstByCopy facts) [ col "d_k" ] [ "apart" ]
+        Assert.Equal(plan, SemiJoinReduction.apply [| sources.[0]; sources.[1]; SourceBinding.Table(UnknownTable("dims", dimSchema)) |] plan)
+
+    [<Fact>]
+    let ``Rows of unknown number are not filtered`` () =
+        let plan = join JoinKind.Left false selective (firstByCopy facts) [ col "d_k" ] [ "apart" ]
+        Assert.Equal(plan, SemiJoinReduction.apply [| SourceBinding.Table(UnknownTable("facts", factSchema)); sources.[1]; sources.[2] |] plan)
+
+    [<Fact>]
+    let ``The key of a join beneath the ranking filters the side that holds it`` () =
+        let ranked left right = firstOfEach [ "f_k" ] [] (inner left right "f_t" "r_t")
+        let expected = join JoinKind.Left false selective (ranked (filteredBy false selective [ col "d_k" ] facts [ "f_k" ]) returns) [ col "d_k" ] [ "f_k" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left false selective (ranked facts returns) [ col "d_k" ] [ "f_k" ]))
+
+        let mirrored left right = firstOfEach [ "f_k" ] [] (inner left right "r_t" "f_t")
+        let expected = join JoinKind.Left false selective (mirrored returns (filteredBy false selective [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "f_k" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left false selective (mirrored returns facts) [ col "d_k" ] [ "f_k" ]))
+
+    [<Fact>]
+    let ``A left input filtered by a user's function is computed once`` () =
+        let udf = ScalarExpr.Udf("f", [ col "d_a" ], LogicalTypes.Boolean, UdfInvoker.SingleBatch(obj (), typeof<bool>))
+        let few = LogicalPlan.Filter(selective, udf)
+        let shared = LogicalPlan.Shared(0, few)
+        let expected = join JoinKind.Left false shared (firstByCopy (filteredBy false shared [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "apart" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left false few (firstByCopy facts) [ col "d_k" ] [ "apart" ]))
+
+    [<Fact>]
+    let ``Distinct rows are filtered beneath when the key is one of their columns, else above`` () =
+        let ranked subset rows = firstOfEach [ "f_k" ] [] (LogicalPlan.Distinct(rows, Some subset, DistinctKeep.First, true))
+        let filtered rows = filteredBy false selective [ col "d_k" ] rows [ "f_k" ]
+        let reduced subset = SemiJoinReduction.apply sources (join JoinKind.Left false selective (ranked subset facts) [ col "d_k" ] [ "f_k" ])
+
+        Assert.Equal(join JoinKind.Left false selective (ranked [ "f_t"; "f_k" ] (filtered facts)) [ col "d_k" ] [ "f_k" ], reduced [ "f_t"; "f_k" ])
+        let above = firstOfEach [ "f_k" ] [] (filtered (LogicalPlan.Distinct(facts, Some [ "f_t" ], DistinctKeep.First, true)))
+        Assert.Equal(join JoinKind.Left false selective above [ col "d_k" ] [ "f_k" ], reduced [ "f_t" ])
+
+    [<Fact>]
+    let ``A key from the right of a left join is filtered above that join`` () =
+        // Beneath it, a row whose match is gone would stay, with a null key.
+        let leftJoin = join JoinKind.Left false returns facts [ col "r_t" ] [ "f_t" ]
+        let ranked rows = firstOfEach [ "f_k" ] [] rows
+        let expected = join JoinKind.Left true selective (ranked (filteredBy true selective [ col "d_k" ] leftJoin [ "f_k" ])) [ col "d_k" ] [ "f_k" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left true selective (ranked leftJoin) [ col "d_k" ] [ "f_k" ]))
+
+    [<Fact>]
+    let ``Reversed rows are filtered beneath the sort they reverse`` () =
+        let reversed rows = LogicalPlan.Reverse(LogicalPlan.Sort(rows, byValue))
+        let expected = join JoinKind.Left false selective (reversed (filteredBy false selective [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "f_k" ]
+        Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Left false selective (reversed facts) [ col "d_k" ] [ "f_k" ]))
+
+    [<Fact>]
+    let ``Two left inputs computed once are told apart`` () =
+        let few count = LogicalPlan.Limit(dims, 0L, count)
+        let one count = join JoinKind.Semi false (few count) (firstByCopy facts) [ col "d_k" ] [ "apart" ]
+        let reduced id count =
+            let shared = LogicalPlan.Shared(id, few count)
+            join JoinKind.Semi false shared (firstByCopy (filteredBy false shared [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "apart" ]
+        Assert.Equal(LogicalPlan.Union(reduced 0 10u, reduced 1 20u, true), SemiJoinReduction.apply sources (LogicalPlan.Union(one 10u, one 20u, true)))

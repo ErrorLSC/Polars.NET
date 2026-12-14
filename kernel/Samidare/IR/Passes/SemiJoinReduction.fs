@@ -39,6 +39,12 @@ open Kaminari.Samidare.IR
 /// from the dimensions on the other side, following that key through joins between dimensions: in
 /// `(f ⋈ σ(d1) ⋈ d2 ON d1.w = d2.w) ⋈ t ON (f.i, d2.k) = (t.i, t.k)` the column `d2.k` only takes the values of
 /// `σ(d1) ⋈ d2`. The semi join costs little even when it removes few rows, so only the relative sizes decide.
+///
+/// A correlated subquery or a lateral join leaves the small outer rows joined to the inner rows ranked, sorted or
+/// grouped by the correlation's keys, over the whole inner table. Where the outer rows are far fewer, the inner rows
+/// are filtered by their keys beneath that work. What the work computes for one key reads no row of another, so it loses
+/// whole keys, and only those no outer row has: the join may be an inner, left or semi join, on any number of keys, and
+/// match nulls.
 module internal SemiJoinReduction =
 
     /// The largest estimated share of its table's rows that a selective table may keep. A single equality is estimated
@@ -57,6 +63,10 @@ module internal SemiJoinReduction =
     /// How many times more rows a table must have than the key set that filters it, for a join on several columns and
     /// for filtering a join's right input by the keys of its left.
     let private minKeySetReduction = 100.0
+
+    /// How many times more rows than the key set there must be beneath a sort or a window for filtering them by the
+    /// keys to pay. Both cost far more per row than a hash grouping, which needs `minKeySetReduction`.
+    let private minRankedReduction = 20.0
 
     /// Whether the plan reads a table through row-local filters and plain renames, and if so whether it filters.
     let private tableRead (plan: LogicalPlan) =
@@ -169,6 +179,95 @@ module internal SemiJoinReduction =
             | JoinKind.Anti when leftColumns.Contains key && not (rightColumns.Contains key) -> keySource key left
             | _ -> None
         | _ -> None
+
+    /// Whether an expression reads other rows only through windows partitioned by every one of `keys`: its value for a
+    /// row then stays when the rows of other keys are gone.
+    let private readsWithinKeys (keys: string list) (expr: ScalarExpr) =
+        let rec withoutOwnWindows (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Window(inner, partitionBy, orderBy) when
+                keys |> List.forall (fun key -> partitionBy |> List.contains (ScalarExpr.Column key))
+                && not (ScalarExprOps.containsWindow inner || ScalarExprOps.containsSubquery inner)
+                && not (partitionBy |> List.exists ScalarExprOps.dependsOnOtherRows)
+                && not (orderBy |> List.exists (fun o -> ScalarExprOps.dependsOnOtherRows o.Expr))
+                ->
+                ScalarExpr.Literal(LiteralValue.Bool true)
+            | _ -> ScalarExprOps.mapChildren withoutOwnWindows e
+        not (ScalarExprOps.dependsOnOtherRows (withoutOwnWindows expr))
+
+    /// The columns beneath a list of output columns that `keys` copy, or None when one is computed. A column the list does
+    /// not name is its input's when `keepsOthers`.
+    let private copiedKeys (keepsOthers: bool) (columns: (string * ScalarExpr) list) (keys: string list) : string list option =
+        let sources =
+            keys
+            |> List.map (fun key ->
+                match columns |> List.tryFind (fst >> (=) key) with
+                | Some(_, ScalarExpr.Column source) -> Some source
+                | None when keepsOthers -> Some key
+                | _ -> None)
+        if sources |> List.forall Option.isSome then Some(sources |> List.map Option.get) else None
+
+    /// `node` with the rows whose `keys` are not in a key set left out by `filter`, beneath every sort, window and
+    /// grouping that treats each key apart. None when the rows there are too few to pay for it: `reduction` is how many
+    /// times more than `keyRows` they must be for the work passed so far, without limit when none was.
+    let rec private reduceWithinKeys
+        (rows: LogicalPlan -> float)
+        (keyRows: float)
+        (filter: string list -> LogicalPlan -> LogicalPlan)
+        (reduction: float)
+        (keys: string list)
+        (node: LogicalPlan)
+        : LogicalPlan option =
+        let beneath = reduceWithinKeys rows keyRows filter
+        let here () = if rows node >= reduction * keyRows then Some(filter keys node) else None
+        let passing (reduction: float) (expr: ScalarExpr) =
+            if ScalarExprOps.containsWindow expr then min reduction minRankedReduction else reduction
+        match node with
+        | _ when (tableRead node).IsSome -> here ()
+        | LogicalPlan.Sort(input, orderings) when not (orderings |> List.exists (fun o -> ScalarExprOps.dependsOnOtherRows o.Expr)) ->
+            beneath (min reduction minRankedReduction) keys input |> Option.map (fun reduced -> LogicalPlan.Sort(reduced, orderings))
+        | LogicalPlan.Reverse input -> beneath reduction keys input |> Option.map LogicalPlan.Reverse
+        | LogicalPlan.Filter(input, predicate) when readsWithinKeys keys predicate ->
+            beneath (passing reduction predicate) keys input |> Option.map (fun reduced -> LogicalPlan.Filter(reduced, predicate))
+        | LogicalPlan.Project(input, columns)
+        | LogicalPlan.WithColumns(input, columns) ->
+            let keepsOthers = match node with LogicalPlan.WithColumns _ -> true | _ -> false
+            match copiedKeys keepsOthers columns keys with
+            | Some sources when columns |> List.forall (snd >> readsWithinKeys sources) ->
+                let reduction = columns |> List.fold (fun reduction (_, expr) -> passing reduction expr) reduction
+                beneath reduction sources input
+                |> Option.map (fun reduced ->
+                    if keepsOthers then LogicalPlan.WithColumns(reduced, columns) else LogicalPlan.Project(reduced, columns))
+            | _ -> here ()
+        | LogicalPlan.Rename(input, existing, renamed) ->
+            let original key = List.zip renamed existing |> List.tryPick (fun (n, e) -> if n = key then Some e else None) |> Option.defaultValue key
+            beneath reduction (keys |> List.map original) input |> Option.map (fun reduced -> LogicalPlan.Rename(reduced, existing, renamed))
+        | LogicalPlan.GroupBy(input, groupKeys, aggregations, having, maintainOrder) ->
+            let named =
+                groupKeys
+                |> List.choose (function
+                    | ScalarExpr.Column name as column -> Some(name, column)
+                    | ScalarExpr.Alias(column, alias) -> Some(alias, column)
+                    | _ -> None)
+            match copiedKeys false named keys with
+            | Some sources ->
+                beneath (min reduction minKeySetReduction) sources input
+                |> Option.map (fun reduced -> LogicalPlan.GroupBy(reduced, groupKeys, aggregations, having, maintainOrder))
+            | None -> here ()
+        | LogicalPlan.Distinct(input, subset, keep, maintainOrder) when
+            subset |> Option.forall (fun columns -> keys |> List.forall (fun key -> List.contains key columns))
+            ->
+            beneath reduction keys input |> Option.map (fun reduced -> LogicalPlan.Distinct(reduced, subset, keep, maintainOrder))
+        | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left as how), suffix, coalescing, nullsEqual, joinOrdered) ->
+            let leftColumns, rightColumns = columnsOf left, columnsOf right
+            let rebuild l r = LogicalPlan.Join(l, r, leftOn, rightOn, how, suffix, coalescing, nullsEqual, joinOrdered)
+            if keys |> List.forall leftColumns.Contains then
+                beneath reduction keys left |> Option.map (fun reduced -> rebuild reduced right)
+            elif how = JoinKind.Inner && keys |> List.forall (fun key -> rightColumns.Contains key && not (leftColumns.Contains key)) then
+                beneath reduction keys right |> Option.map (rebuild left)
+            else
+                here ()
+        | _ -> here ()
 
     let apply (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
         let estimate = JoinReordering.estimate (JoinReordering.tableEstimates sources)
@@ -349,8 +448,64 @@ module internal SemiJoinReduction =
 
             | _ -> None
 
-        let rec rewrite (node: LogicalPlan) : LogicalPlan =
-            match LogicalPlanOps.mapInputs rewrite node with
+        /// Whether the row count of every table beneath is known, so that an estimate says how large the plan is.
+        let rec rowsKnown (node: LogicalPlan) =
+            match node with
+            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
+                match sources.[slot] with
+                | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
+                | SourceBinding.InMemory _ -> true
+            | LogicalPlan.Scan _ -> false
+            | _ -> LogicalPlanOps.getInputs node |> List.forall rowsKnown
+
+        /// Whether a plan is a table to read again rather than to compute once: it costs little, its filters still
+        /// reach the scan, and it gives the same rows twice (a user's function may not).
+        let readsAgain (node: LogicalPlan) =
+            let rec filtersAreKnown (node: LogicalPlan) =
+                not (LogicalPlanOps.expressionsOf node |> List.exists ScalarExprOps.raises)
+                && LogicalPlanOps.getInputs node |> List.forall filtersAreKnown
+            (tableRead node).IsSome && filtersAreKnown node
+
+        /// A join whose right input ranks, sorts or groups its rows by the join's keys, with the rows beneath that work
+        /// filtered by the keys of the far smaller left input.
+        let reduceCorrelated (join: LogicalPlan) : LogicalPlan =
+            match join with
+            | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi as how), suffix, coalescing, nullsEqual, joinOrdered) when
+                not leftOn.IsEmpty
+                && rightOn |> List.forall (function ScalarExpr.Column _ -> true | _ -> false)
+                && not (leftOn |> List.exists (fun key -> ScalarExprOps.dependsOnOtherRows key || ScalarExprOps.raises key))
+                && rowsKnown left
+                ->
+                let source, reservedId =
+                    match left with
+                    | LogicalPlan.Shared _ -> left, None
+                    | _ when readsAgain left -> left, None
+                    | _ -> LogicalPlan.Shared(nextSharedId, left), Some nextSharedId
+                let names = leftOn |> List.mapi (fun i _ -> $"__semi_key{i}")
+                let keySet = LogicalPlan.Project(source, List.zip names leftOn)
+                let filter (keys: string list) (rows: LogicalPlan) =
+                    LogicalPlan.Join(
+                        rows,
+                        keySet,
+                        keys |> List.map ScalarExpr.Column,
+                        names |> List.map ScalarExpr.Column,
+                        JoinKind.Semi,
+                        None,
+                        JoinKeyCoalescing.Default,
+                        nullsEqual,
+                        true)
+                let keys = rightOn |> List.choose (function ScalarExpr.Column name -> Some name | _ -> None)
+                let knownRows (node: LogicalPlan) = if rowsKnown node then fst (estimate node) else 0.0
+                match reduceWithinKeys knownRows (fst (estimate left)) filter infinity keys right with
+                | Some reduced ->
+                    reservedId |> Option.iter (fun id -> nextSharedId <- id + 1)
+                    LogicalPlan.Join(source, reduced, leftOn, rightOn, how, suffix, coalescing, nullsEqual, joinOrdered)
+                | None -> join
+            | _ -> join
+
+        /// The reductions by a selective right input, by a small left input through a join on the key, and of composite keys.
+        let reduceSelective (node: LogicalPlan) : LogicalPlan =
+            match node with
             | LogicalPlan.Join(left, right, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], (JoinKind.Inner | JoinKind.Semi as how), suffix, coalescing, false, joinOrdered) as join when
                 isFilteredTable right
                 ->
@@ -412,5 +567,10 @@ module internal SemiJoinReduction =
                         , true)
                     LogicalPlan.Join(left, reduced, leftOn, rightOn, how, suffix, coalescing, false, joinOrdered)
             | other -> other
+
+        let rec rewrite (node: LogicalPlan) : LogicalPlan =
+            let node = LogicalPlanOps.mapInputs rewrite node
+            let reduced = reduceSelective node
+            if obj.ReferenceEquals(reduced, node) then reduceCorrelated node else reduced
 
         rewrite plan
