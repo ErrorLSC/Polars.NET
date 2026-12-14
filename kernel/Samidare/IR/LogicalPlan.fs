@@ -343,6 +343,7 @@ module internal LogicalPlanOps =
             | LiteralValue.DateTimeOffset dto -> sprintf "datetimeoffset(\"%s\")" (dto.ToString "o")
             | LiteralValue.TimeSpan ts -> sprintf "timespan(\"%s\")" (ts.ToString())
             | LiteralValue.TimeOnly to' -> sprintf "time(\"%s\")" (to'.ToString "o")
+            | LiteralValue.Guid g -> sprintf "guid(\"%O\")" g
             | LiteralValue.EmptyList element -> sprintf "[]<%s>" element.Display
 
         | ScalarExpr.Binary(op, left, right) ->

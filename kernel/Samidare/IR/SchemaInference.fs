@@ -114,6 +114,7 @@ module internal SchemaInference =
                     | left :: _ -> inferScalarType schema left
                     | [] -> LogicalType.Unknown
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
+                | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.AssertCount _ ->
                     match args with
                     | _ :: value :: _ -> inferScalarType schema value

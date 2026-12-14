@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -108,6 +109,11 @@ internal static class PolarsScalarLowerer
             case LiteralValue.DateTimeOffset v: return Typed(PolarsWrapper.Lit(v.Item), LogicalTypes.DatetimeUtc);
             case LiteralValue.TimeSpan v: return PolarsWrapper.Lit(v.Item);
             case LiteralValue.TimeOnly v: return PolarsWrapper.Lit(v.Item);
+            // A Guid's bytes in .NET order, as its columns hold them; there is no binary literal, but the engine folds this.
+            case LiteralValue.Guid v:
+                Span<byte> bytes = stackalloc byte[16];
+                v.Item.TryWriteBytes(bytes);
+                return PolarsWrapper.StrHexDecode(PolarsWrapper.Lit(Convert.ToHexString(bytes)), strict: true);
             // A typed null filtered to no rows and imploded: one empty list, a scalar that broadcasts.
             case LiteralValue.EmptyList e:
                 var none = LowerLiteral(LiteralValue.NewNull(e.element));
@@ -213,6 +219,10 @@ internal static class PolarsScalarLowerer
     /// <summary>A SortOrder as (ExprHandle, isDescending, nullsLast).</summary>
     public static (ExprHandle Expr, bool Descending, bool NullsLast) LowerSortOrder(SortOrder order) =>
         (Lower(order.Expr), order.Descending, order.NullsLast);
+
+    /// <summary>The strftime pattern that reads text by a .NET custom format (a one-letter one is a standard format).</summary>
+    private static string ParseFormat(string format) =>
+        (format.Length > 1 ? PolarsDateText.TryStrftime(format, "") : null) ?? DateTimeFormatHelper.ToChronoFormat(format)!;
 
     /// <summary>An item of a .NET string concatenation, which reads a null as the empty string.</summary>
     public static ExprHandle LowerConcatItem(ScalarExpr item) =>
@@ -770,17 +780,17 @@ internal static class PolarsScalarLowerer
             case ({ IsDtTotalNanoseconds: true }, [var a]): return PolarsWrapper.DtTotalNanoseconds(L(a), fractional: true);
             case ({ IsStrToDatetime: true }, [var e, ScalarExpr.Literal { value: LiteralValue.String format }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
             {
-                string? chrono = string.IsNullOrEmpty(format.Item) ? null : DateTimeFormatHelper.ToChronoFormat(format.Item);
+                string? chrono = string.IsNullOrEmpty(format.Item) ? null : ParseFormat(format.Item);
                 return PolarsWrapper.StrToDatetime(e: L(e), unit: PlTimeUnit.Microseconds, timeZone: null!, format: chrono!, strict: false, exact: exact.Item, cache: true, ambiguous: PolarsWrapper.Lit("raise"));
             }
             case ({ IsStrToDatetime: true }, [var e, ScalarExpr.Literal { value: LiteralValue.Null }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
                 return PolarsWrapper.StrToDatetime(e: L(e), unit: PlTimeUnit.Microseconds, timeZone: null!, format: null!, strict: false, exact: exact.Item, cache: true, ambiguous: PolarsWrapper.Lit("raise"));
             case ({ IsStrToDate: true }, [var e, ScalarExpr.Literal { value: LiteralValue.String format }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
-                return PolarsWrapper.StrToDate(L(e), DateTimeFormatHelper.ToChronoFormat(format.Item), strict: false, exact: exact.Item, cache: true);
+                return PolarsWrapper.StrToDate(L(e), ParseFormat(format.Item), strict: false, exact: exact.Item, cache: true);
             case ({ IsStrToDate: true }, [var e, ScalarExpr.Literal { value: LiteralValue.Null }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
                 return PolarsWrapper.StrToDate(L(e), format: null!, strict: false, exact: exact.Item, cache: true);
             case ({ IsStrToTime: true }, [var e, ScalarExpr.Literal { value: LiteralValue.String format }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
-                return PolarsWrapper.StrToTime(L(e), DateTimeFormatHelper.ToChronoFormat(format.Item), strict: false, exact: exact.Item, cache: true);
+                return PolarsWrapper.StrToTime(L(e), ParseFormat(format.Item), strict: false, exact: exact.Item, cache: true);
             case ({ IsStrToTime: true }, [var e, ScalarExpr.Literal { value: LiteralValue.Null }, ScalarExpr.Literal { value: LiteralValue.Bool exact }]):
                 return PolarsWrapper.StrToTime(L(e), format: null!, strict: false, exact: exact.Item, cache: true);
             case ({ IsDtFromParts: true }, [var year, var month, var day]): return LowerDateFromParts(L(year), L(month), L(day));
@@ -924,6 +934,7 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.Quantile(LowerPerRow(a), q.Item, PolarsVocabulary.QuantileMethod(quantile.method));
             case ({ IsSeriesGet: true }, [var a, var index]): return PolarsWrapper.Get(LowerPerRow(a), L(index), nullOnOob: true);
             case ({ IsFloatOrderKey: true }, [var value]): return PolarsWrapper.DotNetFloatOrderKey(L(value));
+            case ({ IsGuidOrderKey: true }, [var value]): return PolarsWrapper.Map(L(value), GuidOrder.Keys, NativeDataTypeResolver.GetDataTypeHandle(typeof(Guid)));
             // Off the guard's rows the value is null, which is always listed (SEMANTICS.md, Guards).
             case (ScalarFunction.RequireListed listed, [var value, var guard]):
             {

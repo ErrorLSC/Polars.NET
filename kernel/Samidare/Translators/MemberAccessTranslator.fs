@@ -65,8 +65,12 @@ module internal MemberAccessTranslator =
                 | "Millisecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMillisecond, [ x ], LogicalTypes.Int32))
                 | "Microsecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMicrosecond, [ x ], LogicalTypes.Int32))
                 | "Nanosecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtNanosecond, [ x ], LogicalTypes.Int32))
-                | "Date" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtDate, [ x ], LogicalTypes.Date))
-                | "TimeOfDay" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTime, [ x ], LogicalTypes.Time))
+                // A DateTime at midnight, not a date: it has hours, which `.Date.AddHours(8)` moves.
+                | "Date" ->
+                    t ()
+                    |> Option.map (fun x ->
+                        ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.DtDate, [ x ], LogicalTypes.Date), LogicalTypes.Datetime, false))
+                | "TimeOfDay" -> t () |> Option.map TemporalConstruction.timeOfDay
                 | _ -> None
 
             | MemberAccess(target, m) when not (isNull target) && not (isNullableHasValue m) && target.Type = typeof<TimeSpan> ->

@@ -306,6 +306,7 @@ module AggTranslator =
             let by =
                 match ScalarExprOps.tryEnumMapping key.Body.Type with
                 | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.Ordered, by, mapping)
+                | None when ScalarExprOps.isGuid key.Body.Type -> ScalarExprOps.guidOrderKey by
                 | None -> by
             ScalarExpr.Function((if m.Name = "MinBy" then ScalarFunction.MinBy else ScalarFunction.MaxBy), [ values; through resolved.Steps by ], LogicalType.Unknown))
 

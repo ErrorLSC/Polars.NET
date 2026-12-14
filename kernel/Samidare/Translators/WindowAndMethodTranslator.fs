@@ -883,12 +883,12 @@ module internal WindowAndMethodTranslator =
             match m.Name, args with
             | "Take", [ strExpr; countExpr ] when strExpr.Type = typeof<string> ->
                 match eval ctx strExpr, eval ctx countExpr with
-                | Some strS, Some countS -> Some(ScalarExpr.Function(ScalarFunction.Head, [ strS; countS ], LogicalTypes.String))
+                | Some strS, Some countS -> Some(ScalarExpr.Function(ScalarFunction.Head, [ strS; elementCount countS ], LogicalTypes.String))
                 | _ -> None
 
             | "TakeLast", [ strExpr; countExpr ] when strExpr.Type = typeof<string> ->
                 match eval ctx strExpr, eval ctx countExpr with
-                | Some strS, Some countS -> Some(ScalarExpr.Function(ScalarFunction.Tail, [ strS; countS ], LogicalTypes.String))
+                | Some strS, Some countS -> Some(ScalarExpr.Function(ScalarFunction.Tail, [ strS; elementCount countS ], LogicalTypes.String))
                 | _ -> None
 
             | "Reverse", [ strExpr ] when strExpr.Type = typeof<string> ->

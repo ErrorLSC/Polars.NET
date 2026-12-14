@@ -125,6 +125,17 @@ public static class ArrowReader
         Type underlyingType = Nullable.GetUnderlyingType(targetType) ?? targetType;
         return CreateCoreAccessor(array, underlyingType);
     }
+
+    /// <summary>The Guids of a column: 16 bytes in .NET order, or, of a fixed size (a uuid), in RFC 4122 order.</summary>
+    internal static Func<int, Guid?> CreateGuidGetter(IArrowArray array) => array switch
+    {
+        BinaryViewArray a => idx => a.IsNull(idx) ? null : new Guid(a.GetBytes(idx)),
+        FixedSizeBinaryArray a => idx => a.IsNull(idx) ? null : new Guid(a.GetBytes(idx), bigEndian: true),
+        BinaryArray a => idx => a.IsNull(idx) ? null : new Guid(a.GetBytes(idx)),
+        LargeBinaryArray a => idx => a.IsNull(idx) ? null : new Guid(a.GetBytes(idx)),
+        _ => _ => null,
+    };
+
     // Specialized F# Option Accessor Builder
     private static Func<int, object?> CreateFSharpOptionAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] U>(IArrowArray array)
     {
@@ -255,6 +266,12 @@ public static class ArrowReader
                 if (array is BinaryArray ba) return idx => ba.GetBytes(idx).ToArray();
                 if (array is LargeBinaryArray lba) return idx => lba.GetBytes(idx).ToArray();
                 if (array is FixedSizeBinaryArray fba) return idx => fba.GetBytes(idx).ToArray();
+        }
+
+        if (type == typeof(Guid))
+        {
+            var guidAt = CreateGuidGetter(array);
+            return idx => guidAt(idx);
         }
 
         // Enum: member names (the values of an engine Enum) or underlying integers
@@ -832,16 +849,7 @@ internal static class FastAccessorBuilder
 
         if (underlyingType == typeof(Guid))
         {
-            Guid? guidGetter(int idx)
-            {
-                if (array.IsNull(idx)) return null;
-                if (array is BinaryViewArray bv) return new Guid(bv.GetBytes(idx));
-                if (array is FixedSizeBinaryArray fb) return new Guid(fb.GetBytes(idx), bigEndian: true); // a uuid: RFC 4122 order
-                if (array is BinaryArray ba) return new Guid(ba.GetBytes(idx));
-                if (array is LargeBinaryArray lba) return new Guid(lba.GetBytes(idx));
-                return null;
-            }
-            return CastGetter<Guid, TProp>(guidGetter, isNullable);
+            return CastGetter<Guid, TProp>(ArrowReader.CreateGuidGetter(array), isNullable);
         }
 
         // =========================================================

@@ -144,6 +144,7 @@ module internal PipelineStageParser =
                 | true, value -> value
                 | _ -> Enum.Parse(t, name)
             | _ when t.IsEnum -> Enum.ToObject(t, raw)
+            | :? (byte array) as bytes when t = typeof<Guid> -> box (Guid bytes)
             | _ -> Convert.ChangeType(raw, t)
 
         let isEmpty = isNull rawScalar
@@ -1123,9 +1124,12 @@ module internal PipelineStageParser =
                 match m.Name with
                 | "Distinct" -> Some LinqStage.Distinct
                 | "Index" -> Some LinqStage.Index
-                // An enum sorts by its underlying values, through the key x => x (Ordered), not its stored form.
+                // An enum sorts by its underlying values and a Guid by its order key, through the key x => x, not the
+                // stored form.
                 | "Order"
-                | "OrderDescending" when (ScalarExprOps.tryEnumMapping (m.GetGenericArguments().[0])).IsSome ->
+                | "OrderDescending" when
+                    (ScalarExprOps.tryEnumMapping (m.GetGenericArguments().[0])).IsSome || ScalarExprOps.isGuid (m.GetGenericArguments().[0])
+                    ->
                     let element = Expression.Parameter(m.GetGenericArguments().[0], "x")
                     let isDescending = m.Name = "OrderDescending"
                     Some(LinqStage.Sort(Expression.Lambda(element, element), isDescending, isDescending, false))

@@ -3,7 +3,9 @@ namespace Kaminari.Samidare
 open System
 open System.Globalization
 open System.Linq.Expressions
+open Kaminari.Samidare.Config
 open Kaminari.Samidare.IR
+open Kaminari.Sazanami.Data.Udf
 
 /// .NET's text of a value (ToString(), the text a string concatenation, string.Format or Convert.ToString writes)
 /// under a culture, for the types an engine can write as .NET does. The culture is the thread's current culture when
@@ -48,11 +50,64 @@ module internal DotNetText =
             NegativeInfinity = nf.NegativeInfinitySymbol
         }
 
+    /// The text of a date or time (a column of type `t`) in a custom format of `culture`, where the backend writes it as
+    /// .NET does (calendars, names, specifiers it may not have).
+    let private tryDateText (culture: CultureInfo) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        match CompilationScope.TryCurrent with
+        | Some scope when scope.Backend.IsDateTextSupported(format, culture.Name) ->
+            Some(ScalarExpr.Function(ScalarFunction.DtToText(format, culture.Name), [ s ], LogicalTypes.String))
+        | _ -> None
+
+    let private isDateOrTime (t: Type) =
+        t = typeof<DateTime> || t = typeof<DateTimeOffset> || t = typeof<DateOnly> || t = typeof<TimeOnly>
+
+    /// The custom format, and the culture that reads it, a format string of a date or time type stands for: a one-letter
+    /// (standard) format's own, any other format itself. None for a standard format the type does not have and for "U",
+    /// which converts to another zone.
+    let tryCustomFormat (culture: CultureInfo) (t: Type) (format: string) : (CultureInfo * string) option =
+        let patterns = culture.DateTimeFormat
+        let own pattern = Some(culture, pattern)
+        let invariant pattern = Some(CultureInfo.InvariantCulture, pattern)
+        let date, time = t <> typeof<TimeOnly>, t <> typeof<DateOnly>
+        match format with
+        | "d" when date -> own patterns.ShortDatePattern
+        | "D" when date -> own patterns.LongDatePattern
+        | "t" when time -> own patterns.ShortTimePattern
+        | "T" when time -> own patterns.LongTimePattern
+        | "M" | "m" when date -> own patterns.MonthDayPattern
+        | "Y" | "y" when date -> own patterns.YearMonthPattern
+        | "f" when date && time -> own (patterns.LongDatePattern + " " + patterns.ShortTimePattern)
+        | "F" when date && time -> own patterns.FullDateTimePattern
+        | "g" when date && time -> own (patterns.ShortDatePattern + " " + patterns.ShortTimePattern)
+        | "G" when date && time -> own (patterns.ShortDatePattern + " " + patterns.LongTimePattern)
+        | "s" when date && time -> invariant "yyyy-MM-ddTHH:mm:ss"
+        | "u" when date && time -> invariant "yyyy-MM-dd HH:mm:ssZ"
+        | "R" | "r" when date && time -> invariant "ddd, dd MMM yyyy HH:mm:ss 'GMT'"
+        | "R" | "r" when date -> invariant "ddd, dd MMM yyyy"
+        | "R" | "r" -> invariant "HH:mm:ss"
+        | "O" | "o" when not time -> invariant "yyyy-MM-dd"
+        | "O" | "o" when not date -> invariant "HH:mm:ss.fffffff"
+        | "O" | "o" when t = typeof<DateTime> -> invariant "yyyy-MM-ddTHH:mm:ss.fffffff"
+        | _ when format.Length = 1 -> None
+        | _ -> own format
+
+    /// The text of the values `s`, of type `t`, by a callback into .NET under `culture`.
+    let private textByCallback (culture: CultureInfo) (t: Type) (s: ScalarExpr) : ScalarExpr option =
+        if SamidareConfig.DisallowUdfPushdown then
+            None
+        else
+            let text = Func<obj, obj>(function :? IFormattable as v -> box (v.ToString(null, culture)) | v -> if isNull v then null else box (v.ToString()))
+            let callback = ArrowUdfBatchAdapter.CreateSingle(text, t, typeof<string>)
+            ArrowUdfBatchAdapter.WarnUdfDetected("ToString", t.Name)
+            CompilationScope.Current.RecordUdf(sprintf "ToString: the text of a %s" t.Name)
+            Some(ScalarExpr.Udf("ToString", [ s ], LogicalTypes.String, UdfInvoker.SingleBatch(box callback, typeof<string>)))
+
     /// The translated value `s`, of type `t`, as .NET's ToString() writes it under `culture`, for a string
     /// concatenation, string.Format or ToString: floating values as .NET lays out their shortest round-trip digits;
     /// integers and decimals with the culture's signs and separator (a decimal keeps its column's scale, where .NET keeps
     /// each value's own); booleans as "True" / "False"; dates and times by the culture's general patterns (G, d, t).
-    /// Values of other types are left as they are. None where the culture's text cannot be written natively.
+    /// A callback writes the text the engine cannot (a TimeSpan, a Guid, a DateTimeOffset, a culture's own calendar or
+    /// names); None where callbacks are disallowed. Values of other types are left as they are.
     let asDotNetText (culture: CultureInfo) (t: Type) (s: ScalarExpr) : ScalarExpr option =
         let t = core t
         let symbols = symbolsOf culture
@@ -64,12 +119,7 @@ module internal DotNetText =
                     [ e; ScalarExpr.Literal(LiteralValue.String from); ScalarExpr.Literal(LiteralValue.String into); ScalarExpr.Literal(LiteralValue.Bool true) ],
                     LogicalTypes.String)
         let asText (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.String, false)
-        // A date's text where the backend writes it as .NET does (calendars, names, specifiers it may not have).
-        let dated (format: string) =
-            match CompilationScope.TryCurrent with
-            | Some scope when scope.Backend.IsDateTextSupported(format, culture.Name) ->
-                Some(ScalarExpr.Function(ScalarFunction.DtToText(format, culture.Name), [ s ], LogicalTypes.String))
-            | _ -> None
+        let dated (format: string) = tryDateText culture format s |> Option.orElseWith (fun () -> textByCallback culture t s)
         if t = typeof<double> || t = typeof<float32> then
             Some(ScalarExpr.Function(ScalarFunction.FloatToText symbols, [ s ], LogicalTypes.String))
         elif t = typeof<bool> then
@@ -85,5 +135,13 @@ module internal DotNetText =
             dated culture.DateTimeFormat.ShortDatePattern
         elif t = typeof<TimeOnly> then
             dated culture.DateTimeFormat.ShortTimePattern
+        elif t = typeof<TimeSpan> || t = typeof<DateTimeOffset> || t = typeof<Guid> then
+            textByCallback culture t s
         else
             Some s
+
+    /// `value.ToString(format, culture)` of a date or time of type `t`; None where the engine does not write it as .NET.
+    let tryFormattedDate (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        if not (isDateOrTime t) then None
+        elif String.IsNullOrEmpty format then asDotNetText culture t s
+        else tryCustomFormat culture t format |> Option.bind (fun (culture, pattern) -> tryDateText culture pattern s)

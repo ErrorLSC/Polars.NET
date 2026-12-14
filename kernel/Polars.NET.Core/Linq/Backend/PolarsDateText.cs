@@ -10,7 +10,7 @@ internal static class PolarsDateText
     /// A .NET custom date and time format of the culture named <paramref name="cultureName"/> as a strftime pattern,
     /// or null where the engine cannot write it as .NET does: a calendar other than the Gregorian one (th-TH's Buddhist
     /// era, fa-IR's Persian calendar), names (months, days, AM/PM) other than the invariant culture's English ones,
-    /// fractions of a second, eras, time zones, one-letter years.
+    /// fractions of a second of other than 3 or 6 digits, eras, time zones, one-letter years.
     /// </summary>
     public static string? TryStrftime(string format, string cultureName)
     {
@@ -49,6 +49,8 @@ internal static class PolarsDateText
                 ('s', 1) => "%-S",
                 ('s', 2) => "%S",
                 ('t', 2) when englishAmPm => "%p",
+                ('f', 3) => "%3f",
+                ('f', 6) => "%6f",
                 _ => null,
             };
             if (specifier is not null)
@@ -75,6 +77,12 @@ internal static class PolarsDateText
                     Literal(format.Substring(i + 1, close - i - 1));
                     i = close + 1;
                     break;
+                // "%d" is the one-letter custom format "d".
+                case '%' when run == 1 && i + 1 < format.Length:
+                    i++;
+                    break;
+                case '%':
+                    return null;
                 case '\\' when i + 1 < format.Length:
                     Literal(format[i + 1].ToString());
                     i += 2;

@@ -149,6 +149,10 @@ passes a comparer (`StringComparer.CurrentCulture`, for instance) runs as LINQ t
 evaluation policy (see Untranslated operators). Code points above U+FFFF sort after U+E000-U+FFFF here, while
 .NET's ordinal comparison orders UTF-16 code units.
 
+**Guids.** A Guid is the 16 bytes .NET keeps, in a binary column; equality compares them. Their order is not that of
+Guids, so the frontend orders (`Sort`, `<`, `Min` / `Max`, `MinBy` / `MaxBy`) by `GuidOrderKey`, and takes the key of the
+least or greatest key to have the Guid back. A backend compares binary values bytewise.
+
 **Text counts code points.** Lengths, positions and counts of characters (`Length`, `IndexOf`, `Substring`, `Remove`,
 padding, indexers) are in code points, neither UTF-8 bytes nor .NET's UTF-16 units: a character beyond U+FFFF
 counts once, where .NET counts it twice. Callbacks and client steps see .NET strings, and count as .NET does.

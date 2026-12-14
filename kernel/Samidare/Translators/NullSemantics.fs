@@ -143,9 +143,11 @@ module internal NaNSemantics =
         | _ -> cmp
 
     /// The sort orders for a key of CLR type `keyType`: a floating key sorts by FloatOrderKey, which places NaN
-    /// before the numbers as .NET does (nulls keep the place the order gives them).
+    /// before the numbers as .NET does (nulls keep the place the order gives them), a Guid by GuidOrderKey.
     let sortOrders (keyType: Type) (order: SortOrder) : SortOrder list =
         if isFloatingClrType keyType then
             [ { order with Expr = ScalarExpr.Function(ScalarFunction.FloatOrderKey, [ order.Expr ], LogicalTypes.Int64) } ]
+        elif ScalarExprOps.isGuid keyType then
+            [ { order with Expr = ScalarExprOps.guidOrderKey order.Expr } ]
         else
             [ order ]

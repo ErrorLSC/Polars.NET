@@ -576,7 +576,11 @@ module internal ScalarPlanner =
 
             match translatedColExprOpt with
             | Some colExpr ->
-                let aggPlan = LogicalPlan.Project(src.Plan, [ (m.Name, resolveScalarAggExpr m.Name (ScalarExprOps.reductionOperand m colExpr)) ])
+                let aggregate =
+                    match m.Name with
+                    | "Min" | "Max" -> ScalarExprOps.extremumOf targetType (resolveScalarAggExpr m.Name) (ScalarExprOps.reductionOperand m colExpr)
+                    | _ -> resolveScalarAggExpr m.Name (ScalarExprOps.reductionOperand m colExpr)
+                let aggPlan = LogicalPlan.Project(src.Plan, [ (m.Name, aggregate) ])
                 {
                     Terminal = ScalarTerminal.ScalarValue aggPlan
                     Finish = fun outcome -> boxScalarResult<'TResult> (valueOf outcome, m.Name)

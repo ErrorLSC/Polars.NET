@@ -128,6 +128,8 @@ module internal OperatorAndUdfTranslator =
                 || op = ExpressionType.GreaterThan
                 || op = ExpressionType.GreaterThanOrEqual
                 ->
+                // The engine orders a Guid's bytes as stored, which is not the order of Guids.
+                let l, r = if ScalarExprOps.isGuid leftType then ScalarExprOps.guidOrderKey l, ScalarExprOps.guidOrderKey r else l, r
                 tryTranslateBinary op l r
                 |> Option.map (NaNSemantics.comparison op (leftNaNType, l) (rightNaNType, r))
                 |> Option.map (NullSemantics.liftedComparison resultType [ leftType, l; rightType, r ])
@@ -394,6 +396,7 @@ module internal OperatorAndUdfTranslator =
             exprDependsOn paramPredicate c.Test || exprDependsOn paramPredicate c.IfTrue || exprDependsOn paramPredicate c.IfFalse
         | :? InvocationExpression as inv ->
             exprDependsOn paramPredicate inv.Expression || (inv.Arguments |> Seq.exists (exprDependsOn paramPredicate))
+        | :? NewArrayExpression as a -> a.Expressions |> Seq.exists (exprDependsOn paramPredicate)
         | :? LambdaExpression as l ->
             exprDependsOn paramPredicate l.Body
         | :? ConstantExpression -> false
@@ -459,6 +462,12 @@ module internal OperatorAndUdfTranslator =
     let rec private udfInputs (ctx: TranslationContext) (a: Expression) : Expression list =
         if isNull a || not (exprDependsOnContext ctx a) then
             []
+        // A boxed value is read as the type it is of, which its column does not tell (a Guid's bytes, an enum's name).
+        elif a.Type = typeof<obj> && a.NodeType = ExpressionType.Convert then
+            udfInputs ctx (a :?> UnaryExpression).Operand
+        // The arguments of string.Format and its kin beyond the third come as an object[].
+        elif a.Type = typeof<obj array> && a.NodeType = ExpressionType.NewArrayInit then
+            (a :?> NewArrayExpression).Expressions |> List.ofSeq |> List.collect (udfInputs ctx)
         elif not (ListTranslator.isDictionary a.Type || RegexTranslator.readsMatchCollection a) then
             [ a ]
         else

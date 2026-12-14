@@ -200,6 +200,20 @@ module ScalarExprOps =
         | "Variance" -> Some(ScalarExpr.Aggregation(AggKind.Var 1uy, Some targetColExpr, false))
         | _ -> None
 
+    let isGuid (t: Type) = t = typeof<Guid> || (not (isNull t) && ClrTypeHelper.UnwrapCoreType t = typeof<Guid>)
+
+    /// Guids as bytes that order as they do in .NET, and such bytes as the Guids (ScalarFunction.GuidOrderKey).
+    let guidOrderKey (value: ScalarExpr) : ScalarExpr =
+        match value with
+        | ScalarExpr.Literal(LiteralValue.Guid g) -> ScalarExpr.Literal(LiteralValue.Guid(Guid(g.ToByteArray(), bigEndian = true)))
+        | ScalarExpr.Literal(LiteralValue.Null _) -> value
+        | ScalarExpr.Function(ScalarFunction.GuidOrderKey, [ guid ], _) -> guid
+        | _ -> ScalarExpr.Function(ScalarFunction.GuidOrderKey, [ value ], LogicalTypes.Binary)
+
+    /// `aggregate` (a Min or Max) of values of type `t`, in .NET's order: Guids by their order keys.
+    let extremumOf (t: Type) (aggregate: ScalarExpr -> ScalarExpr) (operand: ScalarExpr) : ScalarExpr =
+        if isGuid t then guidOrderKey (aggregate (guidOrderKey operand)) else aggregate operand
+
     /// The operand of the reduction `m`: an enum's, for Min / Max, ordered as its underlying values.
     let reductionOperand (m: System.Reflection.MethodInfo) (operand: ScalarExpr) : ScalarExpr =
         match m.Name, tryEnumMapping m.ReturnType with
@@ -209,7 +223,11 @@ module ScalarExprOps =
     /// The reduction `m` (Min, Max, Sum, ...) of `targetColExpr`: an enum's Min / Max ordered as its underlying values
     /// (EnumConversion.Ordered).
     let translateReduction (m: System.Reflection.MethodInfo) (targetColExpr: ScalarExpr) : ScalarExpr option =
-        translateReductionOp m.Name (reductionOperand m targetColExpr)
+        match m.Name with
+        | "Min" | "Max" when isGuid m.ReturnType ->
+            let kind = if m.Name = "Min" then AggKind.Min else AggKind.Max
+            Some(extremumOf m.ReturnType (fun keys -> ScalarExpr.Aggregation(kind, Some keys, false)) targetColExpr)
+        | _ -> translateReductionOp m.Name (reductionOperand m targetColExpr)
 
     /// Pure symbolic translation of statistical dispersion reduction operations.
     let translateDispersionOp

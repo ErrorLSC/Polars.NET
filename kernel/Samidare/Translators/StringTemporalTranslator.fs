@@ -64,6 +64,42 @@ module internal StringTemporalTranslator =
     [<Literal>]
     let private maxNativeSplitPieces = 32
 
+    /// Whether an int operand is known not to be negative.
+    let private isNotNegative (e: ScalarExpr) =
+        match e with
+        | ScalarExpr.Literal(LiteralValue.Int32 n) -> n >= 0
+        | ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, _, _), _, _) -> true
+        | _ -> false
+
+    let private int32 (n: int) = ScalarExpr.Literal(LiteralValue.Int32 n)
+    let private atLeastZero (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.GtEq, e, int32 0)
+
+    /// `text.Substring(start[, length])`, null where `start` or `length` is negative. The engine counts a negative start
+    /// from the end and fails on a negative length, also in the rows a guard leaves out
+    /// (`s.Contains(",") ? s.Substring(0, s.IndexOf(",")) : s`).
+    let private substring (text: ScalarExpr) (start: ScalarExpr) (length: ScalarExpr option) : ScalarExpr =
+        let noOffset = ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32)
+        let checks = start :: Option.toList length |> List.filter (isNotNegative >> not) |> List.map atLeastZero
+        let offset =
+            if checks.IsEmpty then start
+            else ScalarExpr.Conditional(checks |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b)), start, noOffset)
+        let count =
+            match length with
+            | None -> ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64)
+            | Some n when isNotNegative n -> n
+            | Some n -> ScalarExpr.Conditional(atLeastZero n, n, int32 0)
+        ScalarExpr.Function(ScalarFunction.Slice, [ text; offset; count ], LogicalTypes.String)
+
+    /// The count of Take, TakeLast or Skip: less than none is none (the engine counts a negative one from the other end).
+    let internal elementCount (count: ScalarExpr) : ScalarExpr =
+        if isNotNegative count then count
+        else ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, count, int32 0), int32 0, count)
+
+    /// A width to pad to, null (and the padded text with it) where it is negative.
+    let private paddedWidth (width: ScalarExpr) : ScalarExpr =
+        if isNotNegative width then width
+        else ScalarExpr.Conditional(atLeastZero width, width, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32))
+
     let internal translateStringMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -314,11 +350,11 @@ module internal StringTemporalTranslator =
         | "ToLowerInvariant", [] -> targetS () |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ToLower, [ t ], LogicalTypes.String))
         | "Substring", [ startExpr ] ->
             match targetS (), eval ctx startExpr with
-            | Some t, Some startS -> Some(ScalarExpr.Function(ScalarFunction.Slice, [ t; startS; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64) ], LogicalTypes.String))
+            | Some t, Some startS -> Some(substring t startS None)
             | _ -> None
         | "Substring", [ startExpr; lenExpr ] ->
             match targetS (), eval ctx startExpr, eval ctx lenExpr with
-            | Some t, Some startS, Some lenS -> Some(ScalarExpr.Function(ScalarFunction.Slice, [ t; startS; lenS ], LogicalTypes.String))
+            | Some t, Some startS, Some lenS -> Some(substring t startS (Some lenS))
             | _ -> None
 
         // --- Replace ---
@@ -344,29 +380,29 @@ module internal StringTemporalTranslator =
         // --- PadLeft / PadRight ---
         | "PadLeft", [ widthExpr ] ->
             match targetS (), eval ctx widthExpr with
-            | Some t, Some w -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; w; ScalarExpr.Literal(LiteralValue.String " ") ], LogicalTypes.String))
+            | Some t, Some w -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String " ") ], LogicalTypes.String))
             | _ -> None
 
         | "PadLeft", [ widthExpr; padCharExpr ] ->
             match targetS (), eval ctx widthExpr with
             | Some t, Some w ->
                 match PartialEvaluator.tryEvaluate padCharExpr with
-                | Some(:? char as c) -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; w; ScalarExpr.Literal(LiteralValue.String(string c)) ], LogicalTypes.String))
-                | Some(:? string as s) -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; w; ScalarExpr.Literal(LiteralValue.String s) ], LogicalTypes.String))
+                | Some(:? char as c) -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String(string c)) ], LogicalTypes.String))
+                | Some(:? string as s) -> Some(ScalarExpr.Function(ScalarFunction.PadStart, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String s) ], LogicalTypes.String))
                 | _ -> None
             | _ -> None
 
         | "PadRight", [ widthExpr ] ->
             match targetS (), eval ctx widthExpr with
-            | Some t, Some w -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; w; ScalarExpr.Literal(LiteralValue.String " ") ], LogicalTypes.String))
+            | Some t, Some w -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String " ") ], LogicalTypes.String))
             | _ -> None
 
         | "PadRight", [ widthExpr; padCharExpr ] ->
             match targetS (), eval ctx widthExpr with
             | Some t, Some w ->
                 match PartialEvaluator.tryEvaluate padCharExpr with
-                | Some(:? char as c) -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; w; ScalarExpr.Literal(LiteralValue.String(string c)) ], LogicalTypes.String))
-                | Some(:? string as s) -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; w; ScalarExpr.Literal(LiteralValue.String s) ], LogicalTypes.String))
+                | Some(:? char as c) -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String(string c)) ], LogicalTypes.String))
+                | Some(:? string as s) -> Some(ScalarExpr.Function(ScalarFunction.PadEnd, [ t; paddedWidth w; ScalarExpr.Literal(LiteralValue.String s) ], LogicalTypes.String))
                 | _ -> None
             | _ -> None
 
@@ -384,7 +420,7 @@ module internal StringTemporalTranslator =
         | "get_Chars", [ idxExpr ] ->
             match targetS (), eval ctx idxExpr with
             | Some t, Some idxS ->
-                Some(ScalarExpr.Function(ScalarFunction.Slice, [ t; idxS; ScalarExpr.Literal(LiteralValue.Int32 1) ], LogicalTypes.String))
+                Some(substring t idxS (Some(int32 1)))
             | _ -> None
 
         // --- Split ---
@@ -494,16 +530,21 @@ module internal StringTemporalTranslator =
         | "Remove", [ startExpr ] ->
             match targetS (), eval ctx startExpr with
             | Some t, Some startS ->
-                Some(ScalarExpr.Function(ScalarFunction.Slice, [ t; ScalarExpr.Literal(LiteralValue.Int32 0); startS ], LogicalTypes.String))
+                Some(substring t (int32 0) (Some startS))
             | _ -> None
 
         | "Remove", [ startExpr; countExpr ] ->
             match targetS (), eval ctx startExpr, eval ctx countExpr with
             | Some t, Some startS, Some countS ->
-                let prefix = ScalarExpr.Function(ScalarFunction.Slice, [ t; ScalarExpr.Literal(LiteralValue.Int32 0); startS ], LogicalTypes.String)
-                let suffixOffset = ScalarExpr.Binary(BinaryOp.Add, startS, countS)
-                let suffix = ScalarExpr.Function(ScalarFunction.Slice, [ t; suffixOffset; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64) ], LogicalTypes.String)
-                Some(ScalarExpr.Function(ScalarFunction.FormatString, [ ScalarExpr.Literal(LiteralValue.String "{}{}"); prefix; suffix ], LogicalTypes.String))
+                let prefix = substring t (int32 0) (Some startS)
+                let suffix = substring t (ScalarExpr.Binary(BinaryOp.Add, startS, countS)) None
+                let removed = ScalarExpr.Function(ScalarFunction.FormatString, [ ScalarExpr.Literal(LiteralValue.String "{}{}"); prefix; suffix ], LogicalTypes.String)
+                // The pieces read a null as "".
+                match [ startS; countS ] |> List.filter (isNotNegative >> not) |> List.map atLeastZero with
+                | [] -> Some removed
+                | checks ->
+                    let valid = checks |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
+                    Some(ScalarExpr.Conditional(valid, removed, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String)))
             | _ -> None
 
         | _ -> None
@@ -520,6 +561,23 @@ module internal StringTemporalTranslator =
             ScalarExpr.Function(parse, [ trimmed; ScalarExpr.Literal(LiteralValue.String format); ScalarExpr.Literal(LiteralValue.Bool true) ], resultType)
         ScalarExpr.Coalesce [ yield! List.map exact formats; inferred ]
 
+    /// The custom format that reads, in the invariant culture, what ParseExact reads by `format` in `culture`. None where
+    /// the engine would read it otherwise: a two-digit year (another century), a date without its year, month or day
+    /// (.NET takes today's, or the first), separators of the culture's own.
+    let private tryParseFormat (culture: CultureInfo) (t: Type) (format: string) : string option =
+        tryCustomFormat culture t format
+        |> Option.filter (fun (culture, pattern) ->
+            let patterns = culture.DateTimeFormat
+            let whole = t = typeof<TimeOnly> || (pattern.Contains "yyyy" && pattern.Contains 'M' && pattern.Contains 'd')
+            whole
+            && not (Regex.IsMatch(pattern, "(?<!y)yy(?!y)"))
+            && (patterns.DateSeparator = "/" || not (pattern.Contains '/'))
+            && (patterns.TimeSeparator = ":" || not (pattern.Contains ':'))
+            && (match CompilationScope.TryCurrent with
+                | Some scope -> scope.Backend.IsDateTextSupported(pattern, culture.Name)
+                | None -> false))
+        |> Option.map snd
+
     let internal translateTemporalMethod
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -529,12 +587,37 @@ module internal StringTemporalTranslator =
         : ScalarExpr option =
         let targetS () = eval ctx target
 
-        match m.Name, args with
-        | "ParseExact", strExpr :: formatExpr :: _ when isNull target && m.DeclaringType = typeof<DateTime> ->
-            match eval ctx strExpr, PartialEvaluator.tryEvaluate formatExpr with
-            | Some strS, Some(:? string as netFormat) ->
-                Some(ScalarExpr.Function(ScalarFunction.StrToDatetime, [ strS; ScalarExpr.Literal(LiteralValue.String netFormat); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Datetime))
+        /// The culture of an optional IFormatProvider argument: the current one where there is none, or a null.
+        let cultureOf (provider: Expression list) =
+            match provider with
+            | [] -> Some CultureInfo.CurrentCulture
+            | p :: _ ->
+                match PartialEvaluator.tryEvaluate p with
+                | Some null -> Some CultureInfo.CurrentCulture
+                | _ -> tryCultureOf p
+
+        /// `ParseExact(text, format[, provider[, style]])` in a format the engine reads as .NET does; another one leaves
+        /// the call to a callback.
+        let parsedExactly (parse: ScalarFunction) (resultType: LogicalType) (text: Expression) (formatExpr: Expression) (rest: Expression list) =
+            let plainStyle =
+                match rest with
+                | [ _; style ] ->
+                    match PartialEvaluator.tryEvaluate style with
+                    | Some(:? DateTimeStyles as s) -> s = DateTimeStyles.None
+                    | _ -> false
+                | _ -> true
+            match cultureOf rest, PartialEvaluator.tryEvaluate formatExpr with
+            | Some culture, Some(:? string as format) when plainStyle && format <> "" ->
+                tryParseFormat culture m.DeclaringType format
+                |> Option.bind (fun pattern ->
+                    eval ctx text
+                    |> Option.map (fun s ->
+                        ScalarExpr.Function(parse, [ s; ScalarExpr.Literal(LiteralValue.String pattern); ScalarExpr.Literal(LiteralValue.Bool true) ], resultType)))
             | _ -> None
+
+        match m.Name, args with
+        | "ParseExact", strExpr :: formatExpr :: rest when isNull target && m.DeclaringType = typeof<DateTime> ->
+            parsedExactly ScalarFunction.StrToDatetime LogicalTypes.Datetime strExpr formatExpr rest
 
         | "Parse", [ strExpr ]
         | "Parse", strExpr :: _ when isNull target && m.DeclaringType = typeof<DateTime> ->
@@ -543,11 +626,8 @@ module internal StringTemporalTranslator =
                 isoParses ScalarFunction.StrToDatetime LogicalTypes.Datetime isoDateTimeFormats strS
                     (ScalarExpr.Function(ScalarFunction.StrToDatetime, [ strS; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String); ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Datetime)))
 
-        | "ParseExact", strExpr :: formatExpr :: _ when isNull target && m.DeclaringType = typeof<DateOnly> ->
-            match eval ctx strExpr, PartialEvaluator.tryEvaluate formatExpr with
-            | Some strS, Some(:? string as netFormat) ->
-                Some(ScalarExpr.Function(ScalarFunction.StrToDate, [ strS; ScalarExpr.Literal(LiteralValue.String netFormat); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Date))
-            | _ -> None
+        | "ParseExact", strExpr :: formatExpr :: rest when isNull target && m.DeclaringType = typeof<DateOnly> ->
+            parsedExactly ScalarFunction.StrToDate LogicalTypes.Date strExpr formatExpr rest
 
         | "Parse", [ strExpr ]
         | "Parse", strExpr :: _ when isNull target && m.DeclaringType = typeof<DateOnly> ->
@@ -556,11 +636,8 @@ module internal StringTemporalTranslator =
                 isoParses ScalarFunction.StrToDate LogicalTypes.Date ScalarExprOps.isoDateFormats strS
                     (ScalarExpr.Function(ScalarFunction.StrToDate, [ strS; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String); ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Date)))
 
-        | "ParseExact", strExpr :: formatExpr :: _ when isNull target && m.DeclaringType = typeof<TimeOnly> ->
-            match eval ctx strExpr, PartialEvaluator.tryEvaluate formatExpr with
-            | Some strS, Some(:? string as netFormat) ->
-                Some(ScalarExpr.Function(ScalarFunction.StrToTime, [ strS; ScalarExpr.Literal(LiteralValue.String netFormat); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Time))
-            | _ -> None
+        | "ParseExact", strExpr :: formatExpr :: rest when isNull target && m.DeclaringType = typeof<TimeOnly> ->
+            parsedExactly ScalarFunction.StrToTime LogicalTypes.Time strExpr formatExpr rest
 
         | "Parse", [ strExpr ]
         | "Parse", strExpr :: _ when isNull target && m.DeclaringType = typeof<TimeOnly> ->
@@ -576,13 +653,10 @@ module internal StringTemporalTranslator =
                 let dtExpr = ScalarExpr.Function(ScalarFunction.StrToDate, [ dateStrExpr; ScalarExpr.Literal(LiteralValue.String "yyyy-MM-dd"); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Date)
                 ScalarExpr.Function(ScalarFunction.DtIsLeapYear, [ dtExpr ], LogicalTypes.Boolean))
 
-        | "ToString", [ formatExpr ] ->
-            match targetS (), PartialEvaluator.tryEvaluate formatExpr with
-            | Some t, Some(:? string as netFormat) ->
-                if not (String.IsNullOrEmpty netFormat) then
-                    Some(ScalarExpr.Function(ScalarFunction.DtToString, [ t; ScalarExpr.Literal(LiteralValue.String netFormat) ], LogicalTypes.String))
-                else
-                    None
+        // A format the engine does not write as .NET does leaves the call to a callback.
+        | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 ->
+            match targetS (), cultureOf provider, PartialEvaluator.tryEvaluate formatExpr with
+            | Some t, Some culture, Some(:? string | null as format) -> tryFormattedDate culture target.Type (string format) t
             | _ -> None
 
         | "FromDayNumber", [ days ] when m.DeclaringType = typeof<DateOnly> -> eval ctx days |> Option.map (TemporalConstruction.asInt64 >> TemporalConstruction.dateOfDayNumber)

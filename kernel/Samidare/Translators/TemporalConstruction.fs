@@ -64,6 +64,11 @@ module internal TemporalConstruction =
     let internal dateTimeOf (date: ScalarExpr) (time: ScalarExpr) : ScalarExpr =
         dateTimeAt date (ScalarExpr.Binary(BinaryOp.FloorDivide, asInt64 time, number 1000L))
 
+    /// DateTime.TimeOfDay, a TimeSpan: the microseconds since midnight.
+    let internal timeOfDay (dateTime: ScalarExpr) : ScalarExpr =
+        let nanos = asInt64 (ScalarExpr.Function(ScalarFunction.DtTime, [ dateTime ], LogicalTypes.Time))
+        ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.FloorDivide, nanos, number 1000L), LogicalTypes.Duration, false)
+
     /// The ticks of the unit `AddDays`, `AddHours`, ... count in.
     let internal ticksOfUnit (addMethod: string) : int64 option =
         match addMethod with

@@ -272,12 +272,13 @@ module internal ListTranslator =
                 | Some t, Some sep -> Some(ScalarExpr.Function(ScalarFunction.ListJoin, [ t; ScalarExpr.Literal(LiteralValue.String sep) ], LogicalTypes.String))
                 | _ -> None
 
-        | ListHead(target, countExpr) -> t2 target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListHead, [ t; c ], LogicalTypes.ListOfUnknown))
-        | ListTail(target, countExpr) -> t2 target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListTail, [ t; c ], LogicalTypes.ListOfUnknown))
+        | ListHead(target, countExpr) -> t2 target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListHead, [ t; elementCount c ], LogicalTypes.ListOfUnknown))
+        | ListTail(target, countExpr) -> t2 target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListTail, [ t; elementCount c ], LogicalTypes.ListOfUnknown))
 
         | ListSlice(target, offsetExpr, lengthOpt) ->
             match t2 target offsetExpr with
             | Some(t, offset) ->
+                let offset = elementCount offset
                 match lengthOpt with
                 | Some lenExpr -> t1 lenExpr |> Option.map (fun len -> ScalarExpr.Function(ScalarFunction.ListSlice, [ t; offset; len ], LogicalTypes.ListOfUnknown))
                 | None -> Some(ScalarExpr.Function(ScalarFunction.ListSlice, [ t; offset; ScalarExpr.Literal(LiteralValue.Int64 Int64.MaxValue) ], LogicalTypes.ListOfUnknown))

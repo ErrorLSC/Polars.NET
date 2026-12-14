@@ -27,6 +27,7 @@ type LiteralValue =
     | DateTimeOffset of DateTimeOffset
     | TimeSpan of TimeSpan
     | TimeOnly of TimeOnly
+    | Guid of Guid
     /// An empty list whose elements have the given type (the value of a list aggregate over no rows).
     | EmptyList of element: LogicalType
     with
@@ -53,6 +54,7 @@ type LiteralValue =
             | DateTimeOffset _ -> LogicalTypes.DatetimeUtc
             | TimeSpan _ -> LogicalTypes.Duration
             | TimeOnly _ -> LogicalTypes.Time
+            | Guid _ -> LogicalTypes.Binary
             | EmptyList element -> LogicalType.ListOf element
 
         /// Extracts the boxed object representation on demand for FFI boundaries.
@@ -78,6 +80,7 @@ type LiteralValue =
             | DateTimeOffset dto -> box dto
             | TimeSpan ts -> box ts
             | TimeOnly to' -> box to'
+            | Guid g -> box g
             | EmptyList _ -> box ([||]: obj array)
 
         /// Converts a dynamic runtime object into a strongly-typed LiteralValue.
@@ -110,6 +113,7 @@ type LiteralValue =
             | :? DateTimeOffset as dto -> Some(LiteralValue.DateTimeOffset dto)
             | :? TimeSpan as ts -> Some(LiteralValue.TimeSpan ts)
             | :? TimeOnly as to' -> Some(LiteralValue.TimeOnly to')
+            | :? Guid as g -> Some(LiteralValue.Guid g)
             | _ -> None
 
 /// Binary operations supported in ScalarExpr
@@ -523,6 +527,10 @@ type ScalarFunction =
     /// `[value]` over floating values: an integer whose order is .NET's order of them (Comparer<T>.Default): NaN
     /// before every number, -0.0 equal to 0.0; null for null. A sort by it is a .NET sort by the value.
     | FloatOrderKey
+    /// `[value]` over Guids: bytes whose order is .NET's order of them (Guid.CompareTo), where their own bytes, the first
+    /// eight of which .NET stores group by group from the last, have another. Its own inverse: the key of a key is the
+    /// Guid. Null for null.
+    | GuidOrderKey
     /// `[value; guard]`: the value when it is null or one of `values`; otherwise the query fails with `message`, its
     /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
     /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
@@ -743,6 +751,7 @@ type ScalarFunction =
         | ScalarFunction.FloatingToDecimal -> "floating_to_decimal"
         | ScalarFunction.RequireListed _ -> "require_listed"
         | ScalarFunction.FloatOrderKey -> "float_order_key"
+        | ScalarFunction.GuidOrderKey -> "guid_order_key"
         | ScalarFunction.Custom name -> name
 
     static member FromString(str: string) : ScalarFunction =
