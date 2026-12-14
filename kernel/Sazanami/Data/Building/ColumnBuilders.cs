@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Arrow.Builders;
 
 namespace Kaminari.Sazanami.Data.Building;
@@ -76,11 +77,11 @@ internal static class ColumnBuilderFactory
             typeId == ArrowTypeId.Dictionary ||
             typeId == ArrowTypeId.Union)
         {
-            return new ComplexTypeColumnBuilder(capacity);
+            return new ComplexTypeColumnBuilder(capacity, netType);
         }
         if (netType != typeof(string) && !netType.IsValueType && netType != typeof(byte[]))
         {
-            return new ComplexTypeColumnBuilder(capacity);
+            return new ComplexTypeColumnBuilder(capacity, netType);
         }
 
         // =====================================
@@ -908,7 +909,7 @@ internal sealed class DurationColumnBuilder : ColumnBuilder
     }
 }
 
-internal sealed class ComplexTypeColumnBuilder(int capacity) : ColumnBuilder
+internal sealed class ComplexTypeColumnBuilder(int capacity, Type declaredType) : ColumnBuilder
 {
     private readonly List<object?> _buffer = new(capacity);
 
@@ -935,17 +936,16 @@ internal sealed class ComplexTypeColumnBuilder(int capacity) : ColumnBuilder
 
     public override IArrowArray Build()
     {
-        if (_buffer.Count == 0) return new NullArray(0);
-
-        var firstItem = _buffer.FirstOrDefault(x => x != null);
-        if (firstItem == null)
+        // Without a value to tell the type, the declared one does, so that a batch of nulls is of the column's type.
+        Type declared = ClrTypeHelper.UnwrapCoreType(declaredType);
+        Type? runtimeType = _buffer.FirstOrDefault(x => x != null)?.GetType()
+            ?? (declared.IsInterface || declared.IsAbstract || declared == typeof(object) ? null : declared);
+        if (runtimeType is null)
         {
             var nullArray = new NullArray(_buffer.Count);
             _buffer.Clear();
             return nullArray;
         }
-
-        Type runtimeType = firstItem.GetType();
 
         if (_fastBuildDelegate == null || _cachedRuntimeType != runtimeType)
         {

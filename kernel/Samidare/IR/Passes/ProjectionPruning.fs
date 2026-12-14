@@ -21,7 +21,18 @@ module internal ProjectionPruning =
                        ScalarExprOps.containsAggregation e
                        || ScalarExprOps.dependsOnOtherRows e
                        || Set.isEmpty (Set.intersect (ScalarExprOps.collectColumns e) innerNames))
-            if overAggregates || innerProjs |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e) then
+            // A callback runs once for each place it is written in: one read more than once stays below.
+            let repeatsCallback () =
+                match innerProjs |> List.filter (snd >> ScalarExprOps.containsCallback) |> List.map fst |> Set.ofList with
+                | callbacks when callbacks.IsEmpty -> false
+                | callbacks ->
+                    let rec reads (e: ScalarExpr) : string list =
+                        match e with
+                        | ScalarExpr.Column c when callbacks.Contains c -> [ c ]
+                        | _ -> ScalarExprOps.children e |> List.collect reads
+                    let read = outerProjs |> List.collect (snd >> reads)
+                    read.Length > (List.distinct read).Length
+            if overAggregates || repeatsCallback () || innerProjs |> List.exists (fun (_, e) -> ScalarExprOps.containsWindow e) then
                 LogicalPlan.Project(prune (LogicalPlan.Project(innerInput, innerProjs)), outerProjs)
             else
                 let prunedInput = prune innerInput

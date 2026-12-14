@@ -268,7 +268,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `s.Length`, `s[i]` | `Length` counts characters |
 | `Contains`, `StartsWith`, `EndsWith` (`string` or `char`, optional `StringComparison`) | Only the `*IgnoreCase` comparisons change the result; the comparison must be a constant |
 | `IndexOf(value[, start[, count]][, StringComparison])`, `IndexOfAny(chars[, start[, count]])` | Returns -1 when absent |
-| `ToUpper()`, `ToLower()`, `ToUpperInvariant()`, `ToLowerInvariant()` | No culture overloads |
+| `ToUpper()`, `ToLower()`, `ToUpperInvariant()`, `ToLowerInvariant()` | No culture overloads. A character whose capital is several characters becomes them (`ß` is `SS`, `ﬁ` is `FI`); .NET keeps it |
 | `Substring(start[, length])`, `Remove(start[, count])` | |
 | `Replace(old, new[, StringComparison])` | `string` or `char` operands |
 | `Trim`, `TrimStart`, `TrimEnd` (optional `char` or `char[]`), `PadLeft`, `PadRight` (optional constant pad) | |
@@ -276,6 +276,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `Equals(other[, StringComparison])`, `string.Equals(a, b[, StringComparison])` | |
 | `string.IsNullOrEmpty`, `string.IsNullOrWhiteSpace` | |
 | `a + b`, `string.Concat(a, b, ...)`, interpolation, `string.Format(constantFormat, ...)`, `string.Join(constantSep, items)` | A null operand reads as `""`; values are written as .NET writes them (see *Strings*). A format with an alignment or specifier (`{0,8}`, `{0:F2}`) or escaped braces runs as a managed UDF |
+| `decimal.ToString("F2")` (a constant format of `F` and up to 18 digits; a culture) | Other numeric formats run as a managed UDF |
 | `x.ToString()`, `x.ToString(culture)` and `Convert.ToString(x)` of numbers, `bool`, `DateTime`, `DateOnly`, `TimeOnly` | As .NET writes them under the current culture or the one given (see *Strings*) |
 | `char.ToUpper(c)`, `char.ToLower(c)` and the invariant forms | |
 | `Encoding.UTF8.GetByteCount(s)` | Any other `Encoding` runs as a managed UDF |
@@ -294,6 +295,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `new DateOnly(y, m, d)`; `new DateTime(y, m, d[, h, min, s[, ms[, us]]])`, `new DateTime(date, time)`, `new DateTime(ticks)`; `new TimeOnly(h, min[, s[, ms[, us]]])`, `new TimeOnly(ticks)`; `new TimeSpan(h, min, s)`, `new TimeSpan(d, h, min, s[, ms[, us]])`, `new TimeSpan(ticks)` | Numbers that make no date or time (February 30) give null (see *Where .NET would throw*). A constructor with a `DateTimeKind` or a `Calendar` is not translated |
 | `new DateTimeOffset(dateTime)`, `new DateTimeOffset(dateTime, offset)`, `new DateTimeOffset(y, m, d, h, min, s, offset)` | The offset must be a constant. Without one the time is taken as UTC, not local, as by `(DateTimeOffset)dateTime` |
 | `DateOnly`: `DayNumber`, `FromDayNumber`, `FromDateTime`, `ToDateTime(time)`, `AddDays(days)` (a column too); `TimeOnly.FromDateTime` | |
+| `TimeOnly - TimeOnly`, `TimeOnly.AddHours` and `AddMinutes` of a constant; `TimeSpan / number`, `TimeSpan / TimeSpan` | Times go around midnight. A `TimeSpan` column keeps microseconds |
 | `TimeSpan`: `TotalDays`, `TotalHours`, `TotalMinutes`, `TotalSeconds`, `TotalMilliseconds`, `TotalMicroseconds`, `TotalNanoseconds`, `Days`, `Hours`, `Minutes`, `Seconds`, `Milliseconds`, `Microseconds`, `Nanoseconds`, also on a date subtraction | |
 | `ToString(constantFormat)`, `DateTime.Parse`, `DateTime.ParseExact`, `DateOnly.Parse`, `DateOnly.ParseExact`, `TimeOnly.Parse`, `TimeOnly.ParseExact`, `DateTime.IsLeapYear` | `Parse` reads ISO 8601 text (`2024-01-02`, `2024-01-02 10:00`, `2024-01-02T10:00:00.25`) row by row; other text takes one format inferred from the column's first value, so use `ParseExact` for it. Values keep microseconds. `ToString` takes custom and standard formats (`"M/d/yyyy"`, `"g"`) and a culture. Formats the engine cannot write or read as .NET does run as managed UDFs: parts of a second of other than 3 or 6 digits (so `"o"` of a `DateTime` too), zones, names that are not English; for `ParseExact` also years of two digits and dates without a year, month or day |
 | `Regex.IsMatch`, `Regex.Count`, `Regex.Split`, `Regex.Replace`, `Regex.Match(...).Success`, `.Value`, `.Groups[i].Value`, `.Groups["name"].Value`, `Regex.Matches(...).Count`, `Regex.Matches(...).Select(m => m.Value)`, `Regex.Escape` | Static or instance form, with a constant pattern. Any other `Matches` selector runs as a managed UDF. `RegexOptions.IgnoreCase`, `Multiline`, `Singleline` and `IgnorePatternWhitespace` are honored. A pattern the Rust engine rejects, such as one with lookaround, runs as a managed UDF |
@@ -385,6 +387,8 @@ let q =
 
 * An argument can be any translatable expression over the row, such as `Scoring.Discounted(s.Price * s.Qty)`. Delegates (`Func<double, double>`) work the same way as methods.
 * UDFs work in `Where`, `Select`, `OrderBy`, group keys and `Merge` conditions and setters. A UDF that takes a whole group's values (`Spread(g.Select(x => x.Price))`) runs once per group.
+* A UDF may have any name, also one the engine knows (`Max`, `Rank`): only methods of .NET, F# and Polars.NET are translated.
+* A UDF may return a tuple or a record. Its members can be read by the steps after it (`.Select(s => Split(s.Text)).Where(t => t.Item1 != "")`), and it runs once per row however often they are read.
 * The return type must map to an Arrow type. A UDF that takes the whole row object (`Check(s)`) cannot be pushed down, because the row is not a column: it follows the client evaluation policy below.
 * Polars can invoke a UDF from several threads, so it must be thread safe. A short warning is printed once per UDF site, as a callback is slower than a native expression.
 * On the right of `&&`, `||` and `??`, and in a `?:` branch, a UDF runs only on the rows that reach it.

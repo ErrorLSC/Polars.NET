@@ -8,6 +8,7 @@ using System.Reflection;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Geo;
 using Kaminari.Sazanami.Variants;
@@ -55,8 +56,11 @@ internal static class RowLayout
 
     [ThreadStatic] private static HashSet<Type>? t_resolving;
 
-    /// <summary>The properties a record type is laid out as, or null when the type is not a record (one value column).</summary>
-    public static PropertyInfo[]? Members([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type)
+    /// <summary>
+    /// The members a record type is laid out as, or null when the type is not a record (one value column): its properties,
+    /// or the fields of a type that has no property (a ValueTuple, a plain struct).
+    /// </summary>
+    public static MemberInfo[]? Members([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type)
     {
         // A LINQ group is its key (a record of one member), not the sequence of its elements.
         if (Grouping(type) is { } grouping) return [grouping.GetProperty(nameof(IGrouping<int, int>.Key))!];
@@ -64,7 +68,9 @@ internal static class RowLayout
             || type.IsInterface || type.IsAbstract || ElementType(type) is not null)
             return null;
         PropertyInfo[] members = ClrTypeHelper.GetModelProperties(type);
-        return members.Length > 0 ? members : null;
+        if (members.Length > 0) return members;
+        FieldInfo[] fields = type.GetFields(BindingFlags.Public | BindingFlags.Instance);
+        return fields.Length > 0 ? fields : null;
     }
 
     public static RowNode Resolve([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type)
@@ -183,20 +189,20 @@ internal static class RowLayout
     /// The nodes of <paramref name="members"/> and the code appending them: for each one,
     /// <c>((Writer)writers[i]).Write(row.Member)</c>, a direct call on the member's concrete writer.
     /// </summary>
-    public static (RowNode[] Nodes, Action<TRow, ArrowValueWriter[]> Append) CompileMembers<TRow>(PropertyInfo[] members)
+    public static (RowNode[] Nodes, Action<TRow, ArrowValueWriter[]> Append) CompileMembers<TRow>(MemberInfo[] members)
     {
-        RowNode[] nodes = [.. members.Select(m => Resolve(m.PropertyType))];
+        RowNode[] nodes = [.. members.Select(m => Resolve(ArrowTypeResolver.GetMemberType(m)))];
         ParameterExpression row = Expression.Parameter(typeof(TRow), "row");
         ParameterExpression writers = Expression.Parameter(typeof(ArrowValueWriter[]), "writers");
         Expression[] calls = [.. members.Select((m, i) => (Expression)Expression.Call(
             Expression.Convert(Expression.ArrayIndex(writers, Expression.Constant(i)), nodes[i].WriterType),
-            nodes[i].WriterType.GetMethod(nameof(ArrowValueWriter<int>.Write), [m.PropertyType])!,
-            Expression.Property(row, m)))];
+            nodes[i].WriterType.GetMethod(nameof(ArrowValueWriter<int>.Write), [ArrowTypeResolver.GetMemberType(m)])!,
+            Expression.MakeMemberAccess(row, m)))];
         Expression body = calls.Length == 0 ? Expression.Empty() : Expression.Block(calls);
         return (nodes, Expression.Lambda<Action<TRow, ArrowValueWriter[]>>(body, row, writers).Compile());
     }
 
-    private static (RowNode[] Nodes, Delegate Append) CompileStruct<TStruct>(PropertyInfo[] members) => CompileMembers<TStruct>(members);
+    private static (RowNode[] Nodes, Delegate Append) CompileStruct<TStruct>(MemberInfo[] members) => CompileMembers<TStruct>(members);
 
     /// <summary>The <see cref="IGrouping{TKey, TElement}"/> interface <paramref name="type"/> is or implements, or null.</summary>
     private static Type? Grouping([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.Interfaces)] Type type) =>
@@ -298,7 +304,7 @@ internal static class RowLayout
     /// edges they give.
     /// </summary>
     /// <exception cref="NotSupportedException">The attribute is on a member that is no Wkb, or names a CRS or edges it cannot write.</exception>
-    public static Dictionary<string, string>? MemberMetadata(PropertyInfo member, RowNode node)
+    public static Dictionary<string, string>? MemberMetadata(MemberInfo member, RowNode node)
     {
         var geometry = member.GetCustomAttribute<GeometryAttribute>();
         var geography = member.GetCustomAttribute<GeographyAttribute>();
@@ -306,7 +312,7 @@ internal static class RowLayout
         string where = $"{member.DeclaringType?.Name}.{member.Name}";
         if (geometry is not null && geography is not null) throw new NotSupportedException($"{where} is marked [Geometry] and [Geography]: a column is one or the other.");
         if (node.Metadata?.GetValueOrDefault(GeoArrowWkb.NameKey) != GeoArrowWkb.ExtensionName || node.Type is not BinaryViewType)
-            throw new NotSupportedException($"{where} is marked [{(geometry is not null ? "Geometry" : "Geography")}], which applies to Wkb members (Wkb, Wkb?, options of Wkb), not to {member.PropertyType.Name}.");
+            throw new NotSupportedException($"{where} is marked [{(geometry is not null ? "Geometry" : "Geography")}], which applies to Wkb members (Wkb, Wkb?, options of Wkb), not to {ArrowTypeResolver.GetMemberType(member).Name}.");
         string? crs = geometry?.Crs ?? geography!.Crs;
         if (crs?.StartsWith("projjson:", StringComparison.Ordinal) == true)
             throw new NotSupportedException($"{where} names the CRS '{crs}', a key of a file's metadata: give the PROJJSON object itself.");

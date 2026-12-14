@@ -89,6 +89,10 @@ module internal PredicatePushdown =
                 // Ensure predicate does not contain aggregations, window functions, or subqueries before pushing
                 if ScalarExprOps.containsAggregation pred || ScalarExprOps.containsWindow pred || ScalarExprOps.containsSubquery pred then
                     LogicalPlan.Filter(plan, pred)
+                // Beneath it, the predicate would call back for a value the projection calls back for as well: twice the work, and
+                // another value where the method does not give the same one again.
+                elif projs |> List.exists (fun (name, e) -> refCols.Contains name && ScalarExprOps.containsCallback e) then
+                    LogicalPlan.Filter(plan, pred)
                 // σ_p(π_rank(R)) ≠ π_rank(σ_p(R)): a projection whose values depend on other rows sees a
                 // different input once the filter moves below it.
                 elif projs |> List.exists (fun (_, e) -> ScalarExprOps.dependsOnOtherRows e) then

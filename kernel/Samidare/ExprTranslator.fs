@@ -72,6 +72,7 @@ module internal ExprTranslator =
             | MemberAccess _ as memberExpr -> MemberAccessTranslator.translateMemberAccess eval ctx memberExpr
 
             // 5. Method Calls (Strings, DateTime, Math, Windows, Reductions, etc.)
+            | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
             | MethodCall(m, target, args) ->
                 match WindowAndMethodTranslator.translateMethodCall eval ctx m target args with
                 | Some s -> Some s

@@ -180,7 +180,20 @@ public class LinqLetCompositeTests
         var rows = orders.Select(o => new { o, key = new { Item = o.Store, Week = o.Week } });
 
         Assert.Throws<PolarsPushdownException>(() => rows.DistinctBy(x => x.key.Item).ToArray());
-        Assert.Throws<PolarsPushdownException>(() => (from o in orders let key = new { o.Item, Inner = new { o.Week } } orderby key.Inner.Week select o.Amount).ToArray());
+    }
+
+    /// <summary>An object in the object a let builds is a struct: its members are its own, not the columns of their names.</summary>
+    [Fact]
+    public void An_object_inside_it_is_read_by_its_own_members()
+    {
+        using var df = DataFrame.From<Order>(Orders);
+        static string[] Ordered(IQueryable<Order> orders) =>
+            [.. (from o in orders let key = new { o.Item, Inner = new { Week = -o.Week } } orderby key.Inner.Week, o.Amount, key.Item select new { o.Item, o.Amount, key.Inner.Week }).AsEnumerable().Select(r => $"{r}")];
+        static string[] Kept(IQueryable<Order> orders) =>
+            [.. (from o in orders let key = new { o.Item, Inner = new { Week = -o.Week } } where key.Inner.Week < -1 select new { key.Item, o.Week }).AsEnumerable().Select(r => $"{r}")];
+        Assert.Equal(Ordered(Orders.AsQueryable()), Ordered(df.AsQueryable<Order>()));
+        Assert.Equal(Kept(Orders.AsQueryable()), Kept(df.AsQueryable<Order>()));
+        Assert.NotEmpty(Kept(df.AsQueryable<Order>()));
     }
 
     private static bool Odd(int number) => number % 2 == 1;

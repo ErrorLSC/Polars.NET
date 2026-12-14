@@ -190,4 +190,49 @@ public class LinqGroupSequenceTests
         Same((q, _) => q.CountBy(_ => 1));
         Same((_, r) => r.CountBy(k => k));
     }
+
+    private class Named { public int Kind { get; set; } public string Name { get; set; } public override string ToString() => $"{Kind}{Name}"; }
+
+    /// <summary>Keys of several members, of which an inner group's are named alike.</summary>
+    [Fact]
+    public void The_key_of_several_members_is_the_groups_own()
+    {
+        Same((q, _) => q.GroupBy(x => new { x.Kind, x.Name }).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Name).Select(g => new { g.Key.Kind, A = g.GroupBy(x => new { Kind = x.Value, x.Name }).Max(h => h.Key.Kind) }));
+        Same((q, _) => q.GroupBy(x => new { x.Kind, x.Name }).OrderBy(g => g.GroupBy(x => new { Kind = -x.Value, x.Name }).Max(h => h.Key.Kind)).ThenBy(g => g.Key.Name).Select(g => g.Key.Name));
+        Same((q, _) => q.GroupBy(x => new { x.Kind, x.Name }).Where(g => g.GroupBy(x => new { Kind = x.Value }).First().Key.Kind > 4).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Name).Select(g => g.Key));
+        Same((q, _) => q.GroupBy(x => x.Kind).Select(g => new { G = g.Key, P = g.CountBy(x => x.Value).First() }).OrderBy(r => r.P.Key).ThenBy(r => r.G).Select(r => r.G));
+        Same((q, _) => q.GroupBy(x => x.Kind).Select(g => new { g, N = g.Count() }).OrderBy(r => r.g.Key).Select(r => r.g.Key));
+        Same((q, _) => from x in q group x by x.Kind into g let top = g.OrderByDescending(x => x.Value).First() orderby top.Id, g.Key select new { g.Key, top.Name });
+    }
+
+    [Fact]
+    public void What_a_callback_lists_and_reads_twice()
+    {
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Count(x => x.Value > g.Average(y => y.Value) || x.Value == g.Min(y => y.Value))));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Concat(g).OrderBy(x => x.Name).Select(x => x.Id)));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).Order()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, A = g.SelectMany(x => x.Tags).Where(t => t > 1) }));
+        Same((q, r) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Count(x => r.Any(k => k.Id == x.Id))));
+        // A callback has no rows of another query.
+        Refused(q => q.GroupBy(x => x.Kind).Select(g => g.Where(x => q.Select(y => y.Value).Contains(x.Id)).Count()));
+    }
+
+    [Fact]
+    public void Values_of_the_group_beside_its_rows_have_their_types()
+    {
+        Same((q, _) => q.GroupBy(x => x.Kind).SelectMany(g => g.Select(x => new { x.Id, Sum = (long)g.Max(y => y.Value), N = g.LongCount(), A = g.Average(y => y.Value) })).OrderBy(p => p.Id));
+        Same((q, _) => q.GroupBy(x => new { x.Kind, x.Name }).SelectMany(g => g.Select(x => new { x.Id, g.Key.Kind, First = g.First().Name })).OrderBy(p => p.Id));
+        Same((q, _) => q.GroupBy(x => x.Kind, x => x.Value).SelectMany(g => g.OrderBy(v => v).Take(1)).OrderBy(v => v));
+        // The key of something else is not the group's.
+        Refused(q => q.GroupBy(x => x.Kind).SelectMany(g => g.Where(x => x.Value == g.CountBy(y => y.Value).First().Key)));
+    }
+
+    /// <summary>An object without a constructor over its members is written by its setters.</summary>
+    [Fact]
+    public void An_entity_of_setters_is_a_key()
+    {
+        using var rows = DataFrame.From<Row>(Rows);
+        var groups = rows.AsQueryable<Row>().Select(x => new Named { Kind = x.Kind, Name = x.Name }).GroupBy(x => x).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Name).Select(g => new { g.Key.Kind, g.Key.Name, N = g.Count() }).ToList();
+        Assert.Equal(Rows.GroupBy(x => (x.Kind, x.Name)).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Name).Select(g => new { g.Key.Kind, g.Key.Name, N = g.Count() }), groups);
+    }
 }

@@ -6,6 +6,7 @@ open Kaminari.Samidare
 open Kaminari.Samidare.IR.TransparentScopes
 open Kaminari.Samidare.IR.ProjectionExtraction
 open Kaminari.Samidare.IR.StageContext
+open Kaminari.Sazanami.Data.Building
 open Kaminari.Sazanami.Marshalling
 
 /// Row-level stages: filters, projections, ordering and distinct-by.
@@ -125,7 +126,19 @@ module internal RowStages =
             transparentRowOpt
             |> Option.orElseWith (fun () ->
                 let translate () = extractProjections ctx state.Plan lam.Body
-                let select projections = LogicalPlan.Project(state.Plan, projections)
+                let select (projections: (string * ScalarExpr) list) =
+                    let rows = LogicalPlan.Project(state.Plan, projections)
+                    let body = ExpressionPatterns.unwrap lam.Body
+                    match projections with
+                    // An object a callback gives is one value, a struct: the rows are its members.
+                    | [ column, ScalarExpr.Udf _ ] when (tryExtractMemberBindings body).IsNone && not (typeof<Apache.Arrow.IArrowArray>.IsAssignableFrom body.Type) ->
+                        match RowLayout.Members body.Type with
+                        | null -> rows
+                        | members ->
+                            let field (name: string) =
+                                ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column column; ScalarExpr.Literal(LiteralValue.String name) ], LogicalType.Unknown)
+                            LogicalPlan.Project(rows, [ for m in members -> m.Name, field m.Name ])
+                    | _ -> rows
                 tryWithSubqueries lam.Body translate select
                 |> Option.orElseWith (fun () -> translate () |> Option.map select)
                 |> Option.map (fun plan -> plan, RowShape.Empty))

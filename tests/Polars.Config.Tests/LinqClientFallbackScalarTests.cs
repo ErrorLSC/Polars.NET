@@ -1,3 +1,4 @@
+using Polars.NET.Core.Exceptions;
 using Polars.CSharp.Linq;
 using Polars.NET.Core.Enums;
 using Pl = Polars.CSharp.Polars;
@@ -80,4 +81,16 @@ public class LinqClientFallbackScalarTests
     [Trait("LINQ", "ClientFallbackScalar")]
     public void Scalar_Terminal_After_Client_Fallback_Matches_LinqToObjects(string terminalName) =>
         AssertMatchesLinqToObjects(ClientFallbackQuery, terminalName);
+
+    /// <summary>What the engine has no expression for is computed of a group by a callback, which is one like any other.</summary>
+    [Fact]
+    public void A_callback_over_a_group_is_refused_where_they_are_disallowed()
+    {
+        using var df = DataFrame.FromRows(Rows);
+        var query = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary)));
+        Assert.Equal(Rows.GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary))).Order(), query.ToList().Order());
+        using (Pl.Config.SetDisallowUdfPushdown(true).BeginScope())
+        using (Pl.Config.SetClientEvaluationPolicy(ClientEvaluationPolicy.Strict).BeginScope())
+            Assert.Throws<PolarsPushdownException>(() => query.ToList());
+    }
 }

@@ -426,7 +426,21 @@ module internal OperatorAndUdfTranslator =
             let asm = m.DeclaringType.Assembly
             asm = typeof<Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypeResolver>.Assembly
             || asm = typeof<TranslationContext>.Assembly
-            || CompilationScope.Current.Backend.IsEngineAssembly asm
+            // A predicate for a file reader is compiled without a query around it.
+            || CompilationScope.TryCurrent |> Option.exists (fun scope -> scope.Backend.IsEngineAssembly asm)
+
+    /// Whether a method is the user's, or of a library of theirs: it is called, whatever its name. A method is known by its
+    /// name (Sum, First, Rank, ...) only where .NET, F# or the engine declares it.
+    let internal isUsersMethod (m: MethodInfo) : bool =
+        not (isNull m.DeclaringType)
+        && not (isEngineMethod m)
+        && (let assembly = m.DeclaringType.Assembly.GetName().Name
+            not (assembly = "System"
+                 || assembly = "mscorlib"
+                 || assembly = "netstandard"
+                 || assembly = "FSharp.Core"
+                 || assembly.StartsWith("System.", StringComparison.Ordinal)
+                 || assembly.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal)))
 
     /// Checks whether a method is an internal LINQ query operator or engine method
     let internal isInternalOrLinqMethod (m: MethodInfo) : bool =

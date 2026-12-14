@@ -84,6 +84,7 @@ module AggTranslator =
         match unwrap expr with
         | null -> None
         | :? ParameterExpression as p when p.Name = groupParamName -> Some Root
+        | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> None
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when m.Name = "Select" ->
             Some(Select(s, selector))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda predicate ]) when m.Name = "Where" ->
@@ -408,6 +409,7 @@ module AggTranslator =
         let elements = { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape }
 
         match cleanExpr with
+        | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
         // ---------------------------------------------------------------------
         // string.Join(sep, seq)
         // ---------------------------------------------------------------------
@@ -666,7 +668,7 @@ module AggTranslator =
                     found.Add node
                     node
                 | _ -> base.Visit node }.Visit expr |> ignore
-        if isPossible && found.Count > 0 then Some(List.ofSeq found |> List.distinct) else None
+        if isPossible && found.Count > 0 then Some(List.ofSeq found) else None
 
     and private tryTranslateGroupUdf
         (groupParamName: string)
@@ -698,7 +700,8 @@ module AggTranslator =
                     | :? MemberExpression as m when not (isNull m.Expression) && CompilationScope.Current.WholeGroupCallbacks -> None, [ m.Expression ]
                     | _ -> None, []
 
-                if rawArgs.IsEmpty || readsKey groupParamName expr || not (rawArgs |> List.exists (OperatorAndUdfTranslator.exprDependsOnParam groupParamName)) then
+                // A tuple is a row of its parts, each translated by itself.
+                if rawArgs.IsEmpty || buildsTuple expr || readsKey groupParamName expr || not (rawArgs |> List.exists (OperatorAndUdfTranslator.exprDependsOnParam groupParamName)) then
                     None
                 else
                     let methodName =

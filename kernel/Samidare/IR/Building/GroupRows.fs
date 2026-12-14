@@ -10,6 +10,7 @@ open Kaminari.Samidare
 open Kaminari.Samidare.IR.GroupByPlanning
 open Kaminari.Samidare.IR.ProjectionExtraction
 open Kaminari.Samidare.IR.StageContext
+open Kaminari.Sazanami.Data.Building
 open Kaminari.Sazanami.Marshalling
 
 /// The row that stands for a group while steps over groups run in the engine: the values the steps read of it, each in a
@@ -227,7 +228,8 @@ module internal GroupRows =
             // One of two elements.
             | :? ConditionalExpression as c -> isCalled c.IfTrue && isCalled c.IfFalse
             | _ -> false
-        EntityPacking.holdsEntities e && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
+        let isTuple = e.Type.IsValueType && ClrTypeHelper.IsTupleOrAnonymousType e.Type && isNull (Nullable.GetUnderlyingType e.Type)
+        (isTuple || EntityPacking.holdsEntities e) && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
 
     /// A row of the element alone, in a struct column.
     let rowOfElement (element: Expression) : Expression =
@@ -238,7 +240,7 @@ module internal GroupRows =
     let overElements (continueWith: StageContinuation) (state: CompiledLogicalQuery) (body: Expression) (stages: LinqStage list) : CompiledLogicalQuery =
         let field (name: string) =
             ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column "Item1"; ScalarExpr.Literal(LiteralValue.String name) ], LogicalType.Unknown)
-        let members = [ for p in ClrTypeHelper.GetModelProperties body.Type -> p.Name, field p.Name ]
+        let members = match RowLayout.Members body.Type with null -> [] | members -> [ for m in members -> m.Name, field m.Name ]
         if members.IsEmpty then
             CompilationScope.Current.FallbackReason <- Some $"The element {body} has no members."
             fallback state

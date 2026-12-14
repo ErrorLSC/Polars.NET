@@ -235,6 +235,14 @@ module internal EntityPacking =
             members.Length > 0 && members |> Array.forall (fun p -> ClrTypeHelper.IsScalarType p.PropertyType)
         | _ -> false
 
+    /// Whether a member value is an anonymous object or a tuple built in place, of plain values, lists and such objects.
+    let rec private isBuiltInPlace (expr: Expression) : bool =
+        let ofValues (arguments: Expression seq) = arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type || not (isNull (ClrTypeHelper.TryGetEnumerableElementType a.Type)) || isBuiltInPlace a)
+        match ExpressionPatterns.unwrap expr with
+        | :? NewExpression as ne -> ne.Arguments.Count > 0 && (isAnonymousType ne.Type && not (isNull ne.Members) || buildsTuple ne) && ofValues ne.Arguments
+        | :? MethodCallExpression as call -> buildsTuple call && ofValues call.Arguments
+        | _ -> false
+
     /// Packs an entity built in place by a `let`: never null, even where all its members are.
     let private tryPackBuilt (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
         match ctx with
@@ -270,11 +278,11 @@ module internal EntityPacking =
             | None ->
                 match e with
                 // An object built in the projection itself (`new { x.A, Key = new { x.B, x.C } }`).
-                | :? NewExpression as ne when isCompositeValue ne && not (isNull ne.Members) ->
+                | _ when isBuiltInPlace e ->
                     let fields =
-                        Seq.zip ne.Members ne.Arguments
-                        |> Seq.map (fun (m, value) -> ExprTranslator.tryTranslateToScalar ctx value |> Option.map (fun s -> ScalarExpr.Alias(s, m.Name)))
-                        |> Seq.toList
+                        tryExtractMemberBindings e
+                        |> Option.defaultValue []
+                        |> List.map (fun (name, value) -> translate ctx cols nullExtended value |> Option.map (fun (s, _) -> ScalarExpr.Alias(s, name)))
                     if fields |> List.forall Option.isSome then
                         Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true)
                     else

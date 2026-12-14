@@ -28,6 +28,14 @@ module internal RowExpressions =
                         Char.ToUpperInvariant(p.Name.[0]).ToString() + p.Name.Substring 1)
             |> Seq.toList
 
+    /// Whether an expression builds a tuple: `ValueTuple.Create(a, b)`, `Tuple.Create(a, b)`, `new ValueTuple<A, B>(a, b)`.
+    let buildsTuple (expr: Expression) : bool =
+        let isTuple (t: Type) = not (isNull t) && t.Namespace = "System" && (t.Name.StartsWith "ValueTuple" || t.Name.StartsWith "Tuple")
+        match expr with
+        | MethodCall(m, null, _ :: _) -> m.Name = "Create" && isTuple m.DeclaringType
+        | :? NewExpression as construction -> construction.Arguments.Count > 0 && isTuple construction.Type
+        | _ -> false
+
     /// Uniformly extracts member name and expression pairs from NewExpression or MemberInitExpression
     let tryExtractMemberBindings (expr: Expression) : (string * Expression) list option =
         match expr with
@@ -48,7 +56,7 @@ module internal RowExpressions =
             else
                 None
         | MethodCall(m, null, args) when
-            m.Name = "Create" && not (isNull m.DeclaringType) && (m.DeclaringType.Name = "Tuple" || m.DeclaringType.Name = "ValueTuple")
+            buildsTuple expr
             ->
             let names = [ for i in 1 .. args.Length -> sprintf "Item%d" i ]
             Some(List.zip names args)
