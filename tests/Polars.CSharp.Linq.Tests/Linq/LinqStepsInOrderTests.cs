@@ -312,6 +312,7 @@ public class LinqStepsInOrderTests
         // The engine counts in unsigned integers: -1 beside them was null.
         AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { N = (int?)g.Count() }).Append(new { N = (int?)-1 }));
         AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => g.Count()).Concat(q.Select(x => -x.Id)));
+        AssertSame((q, _) => q.Select(x => (int?)null).Concat(q.Select(x => (int?)x.Id)));
         AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => g.Count()).Union(q.Select(x => -x.Id)));
         AssertSame((q, _) => q.Where(x => x.Id > 99).GroupBy(x => x.Key).Select(g => g.Count()).DefaultIfEmpty(-1).Select(n => n + 0));
         SoNumbers[] numbers = [new(1, 1.5f, 1), new(2, 2.5f, uint.MaxValue)];

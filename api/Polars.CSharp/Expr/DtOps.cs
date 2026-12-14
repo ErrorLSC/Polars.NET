@@ -216,7 +216,7 @@ public readonly struct DtOps
     /// <summary>
     /// Convert a Date/Time/Datetime column into a String column with the given format.
     /// </summary>
-    /// <param name="format">Format codes. Both .NET or Rust chrono syntax are accepted.
+    /// <param name="format">A .NET format ("M/d/yyyy", "g"; invariant culture) or, with a '%' in it, a strftime pattern ("%Y-%m-%d").
     ///  <para>If no format is provided, the appropriate ISO format for the underlying data type is used. This can be made explicit by passing "iso" or "iso:strict" as the format string.</para>
     /// </param>
     public Expr ToString(string format="iso") 

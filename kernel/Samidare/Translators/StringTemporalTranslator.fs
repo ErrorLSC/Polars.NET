@@ -570,7 +570,6 @@ module internal StringTemporalTranslator =
             let patterns = culture.DateTimeFormat
             let whole = t = typeof<TimeOnly> || (pattern.Contains "yyyy" && pattern.Contains 'M' && pattern.Contains 'd')
             whole
-            && not (Regex.IsMatch(pattern, "(?<!y)yy(?!y)"))
             && (patterns.DateSeparator = "/" || not (pattern.Contains '/'))
             && (patterns.TimeSeparator = ":" || not (pattern.Contains ':'))
             && (match CompilationScope.TryCurrent with

@@ -211,7 +211,7 @@ type DtOps(handle: ExprHandle) =
         let frac = defaultArg fractional false
         new Expr(PolarsWrapper.DtTotalNanoseconds(handle, frac))
 
-    /// <summary> Format datetime to string using the given format string (strftime). </summary>
+    /// <summary> Format datetime to string using a .NET format ("M/d/yyyy", "g"; invariant culture) or, with a '%' in it, a strftime pattern. </summary>
     member _.ToString(?format: string) =
         let fmt = defaultArg format "iso"
         new Expr(PolarsWrapper.DtToString(handle, DateTimeFormatHelper.ToChronoFormat fmt))

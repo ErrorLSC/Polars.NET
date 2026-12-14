@@ -43,6 +43,8 @@ public class LinqKeysAndEntitiesTests
         AssertSame((q, _) => q.UnionBy(More, x => x.V % 2));
         AssertSame((q, _) => q.ExceptBy(new[] { 0 }, x => x.V % 2));
         AssertSame((q, _) => q.IntersectBy(new[] { 0 }, x => x.V % 2));
+        // The column of a computed key is gone for the steps after it.
+        AssertSame((q, _) => q.ExceptBy(new[] { 0 }, x => x.V % 2).Concat(q));
         AssertSame((q, _) => q.ExceptBy(new[] { new { Key = 3, Name = "a" } }, x => new { x.Key, x.Name }));
         AssertSame((q, r) => q.IntersectBy(r.Select(y => new { Key = y.Id, y.Name }), x => new { x.Key, x.Name }));
     }

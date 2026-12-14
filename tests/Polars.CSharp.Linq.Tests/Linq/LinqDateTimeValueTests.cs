@@ -174,5 +174,26 @@ public class LinqDateTimeValueTests
             df.AsQueryable<Text>().Select(r => DateTime.ParseExact(r.Us, "MM/dd/yy", CultureInfo.InvariantCulture)).ToList());
     }
 
+    /// <summary>What .NET fills in, skips or separates by the culture is not the engine's to read.</summary>
+    [Fact]
+    public void Dates_the_engine_reads_otherwise_are_left_to_dotnet() => InCulture("de-DE", () =>
+    {
+        using var df = DataFrame.From<Text>([new(0, "2024-02", " 9.2.2024", "9.2.2024")]);
+        var rows = df.AsQueryable<Text>();
+
+        Assert.Equal(new DateTime(2024, 2, 1), rows.Select(r => DateTime.ParseExact(r.Us, "yyyy-MM", null)).Single());
+        Assert.Equal(new DateTime(2024, 2, 9), rows.Select(r => DateTime.ParseExact(r.Clock, "d.M.yyyy", null, DateTimeStyles.AllowLeadingWhite)).Single());
+        Assert.Equal(new DateTime(2024, 2, 9), rows.Select(r => DateTime.ParseExact(r.German, "d/M/yyyy", null)).Single());
+    });
+
+    [Fact]
+    public void Text_of_many_values_filters()
+    {
+        using var df = DataFrame.From<Row>(Rows);
+        string first = $"{Rows[0].Id,4}|{Rows[0].At:d. MMMM}|{Rows[0].N}|{Rows[0].Span:c}";
+
+        Assert.Equal([0], df.AsQueryable<Row>().Where(r => $"{r.Id,4}|{r.At:d. MMMM}|{r.N}|{r.Span:c}" == first).Select(r => r.Id).ToList());
+    }
+
     private record Text(int Id, string Us, string Clock, string German);
 }
