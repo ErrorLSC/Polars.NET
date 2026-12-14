@@ -242,8 +242,20 @@ module internal SchemaInference =
         | LogicalPlan.Distinct(input, _, _, _)
         | LogicalPlan.Reverse input
         | LogicalPlan.SkipLast(input, _)
-        | LogicalPlan.Shared(_, input)
-        | LogicalPlan.Explode(input, _, _, _) -> inferPlanSchema input
+        | LogicalPlan.Shared(_, input) -> inferPlanSchema input
+
+        // The exploded columns hold the elements of their lists.
+        | LogicalPlan.Explode(input, columns, _, _) ->
+            let schema = inferPlanSchema input
+            let elementOf (t: LogicalType) =
+                match t with
+                | LogicalType.ListOf element -> element
+                | LogicalType.Arrow(:? Apache.Arrow.Types.ListType as list) -> LogicalType.Arrow list.ValueDataType
+                | LogicalType.Arrow(:? Apache.Arrow.Types.LargeListType as list) -> LogicalType.Arrow list.ValueDataType
+                | LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as list) -> LogicalType.Arrow list.ValueDataType
+                | _ -> LogicalType.Unknown
+            { schema with
+                Fields = schema.Fields |> List.map (fun f -> if List.contains f.Name columns then { f with DataType = elementOf f.DataType; Nullable = true } else f) }
 
         | LogicalPlan.Project(input, projs) ->
             let inSchema = inferPlanSchema input

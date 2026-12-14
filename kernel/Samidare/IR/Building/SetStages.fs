@@ -258,26 +258,44 @@ module internal SetStages =
         | None ->
             continueWith (fallback state) rowShape tail
 
-    /// Explode (a SelectMany over a collection member).
+    /// A SelectMany over a list of the row (`x => x.Tags.Where(..)`): a row for each element, in a column of its own, over which
+    /// the list's Where and Select run; a list without elements gives no row.
     let explode (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (colLam: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
-        let makeCtx = StageContext.makeCtx rowShape
-        let p = colLam.Parameters.[0]
-        let ctx = makeCtx p.Type p.Name state.Plan
-        match ColumnResolver.tryResolveColumnNameWithContext ctx colLam.Body with
-        | Some col ->
-            let explodePlan = LogicalPlan.Explode(state.Plan, [ col ], true, true)
-            let finalPlan =
-                match resSelOpt with
-                | Some resSel when resSel.Parameters.Count >= 2 ->
-                    let itemParam = resSel.Parameters.[1]
-                    let renames = extractBinaryResultRenames resSel (Some(itemParam.Name, col))
-                    if not renames.IsEmpty then
-                        let oldCols = renames |> List.map fst
-                        let newCols = renames |> List.map snd
-                        LogicalPlan.Rename(explodePlan, oldCols, newCols)
-                    else
-                        explodePlan
-                | _ -> explodePlan
-            continueWith { state with Plan = finalPlan } rowShape tail
-        | None ->
-            continueWith (fallback state) rowShape tail
+        let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        let row = colLam.Parameters.[0]
+        let item = CompilationScope.Current.FreshName "item"
+        let replace (parameter: ParameterExpression) (value: Expression) (body: Expression) =
+            { new ExpressionVisitor() with
+                override _.VisitParameter p = if obj.ReferenceEquals(p, parameter) then value else p }.Visit body
+        // The rows with an element each, and the element's value once the operators above the list ran over it.
+        let rec rowsOf (sequence: Expression) : (CompiledLogicalQuery * Expression) option =
+            match ExpressionPatterns.unwrap sequence with
+            | MethodCall(m, null, [ source ]) when m.Name = "AsEnumerable" || m.Name = "ToList" || m.Name = "ToArray" -> rowsOf source
+            | MethodCall(m, null, [ source; StripQuotes(:? LambdaExpression as l) ]) when m.DeclaringType = typeof<System.Linq.Enumerable> && m.Name = "Select" && l.Parameters.Count = 1 ->
+                rowsOf source |> Option.map (fun (rows, value) -> rows, replace l.Parameters.[0] value l.Body)
+            | MethodCall(m, null, [ source; StripQuotes(:? LambdaExpression as l) ]) when m.DeclaringType = typeof<System.Linq.Enumerable> && m.Name = "Where" && l.Parameters.Count = 1 ->
+                rowsOf source
+                |> Option.bind (fun (rows, value) ->
+                    RowStages.tryFilter rows rowShape (Expression.Lambda(replace l.Parameters.[0] value l.Body, row))
+                    |> Option.map (fun plan -> { rows with Plan = plan }, value))
+            | list when list.Type <> typeof<string> ->
+                let elementType = ClrTypeHelper.TryGetEnumerableElementType list.Type
+                if isNull elementType then
+                    None
+                else
+                    ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape row.Type row.Name state.Plan) list
+                    |> Option.map (fun elements ->
+                        let plan = LogicalPlan.Explode(LogicalPlan.WithColumns(state.Plan, [ item, elements ]), [ item ], false, false)
+                        { state with Plan = plan }, Expression.Parameter(elementType, $"__key_col_{item}") :> Expression)
+            | _ -> None
+        let exploded =
+            rowsOf colLam.Body
+            |> Option.bind (fun (rows, value) ->
+                let result =
+                    match resSelOpt with
+                    | Some result -> Expression.Lambda(result.Body |> replace result.Parameters.[0] row |> replace result.Parameters.[1] value, row)
+                    | None -> Expression.Lambda(value, row)
+                RowStages.tryProject rows rowShape columns result)
+        match exploded with
+        | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
+        | None -> continueWith (fallback state) rowShape tail

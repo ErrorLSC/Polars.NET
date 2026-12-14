@@ -358,12 +358,6 @@ module internal PipelineStageParser =
                 None
         | _ -> None
 
-    /// Extracts target column name for SelectMany/Explode
-    let extractExplodeColumn (colLambda: LambdaExpression) : string option =
-        match colLambda.Body with
-        | ExtractColumnName colName -> Some colName
-        | _ -> None
-
     /// Uniformly extracts member name and expression pairs from NewExpression or MemberInitExpression
     let tryExtractMemberBindings (expr: Expression) : (string * Expression) list option =
         match expr with
@@ -1358,25 +1352,12 @@ module internal PipelineStageParser =
                 // Groups chosen by steps of their own.
                 | _ -> flattenStages source (LinqStage.Unsupported(e.ToString()) :: acc)
             else
-                let nestedStagesOpt =
-                    if containsParam then
-                        match ExpressionPatterns.unwrap colSel.Body with
-                        | :? MethodCallExpression as innerMc when innerMc.Method.Name <> "DefaultIfEmpty" ->
-                            let innerStages = flattenStages innerMc []
-                            if not innerStages.IsEmpty then Some innerStages else None
-                        | _ -> None
-                    else
-                        None
-
-                match nestedStagesOpt with
-                | Some innerStages -> flattenStages source (innerStages @ acc)
-                | None ->
-                    if isUnpivotPattern colSel then
-                        flattenStages source (LinqStage.Unpivot(colSel, resSelOpt) :: acc)
-                    elif containsParam then
-                        flattenStages source (LinqStage.Explode(colSel, resSelOpt) :: acc)
-                    else
-                        flattenStages source (LinqStage.CrossJoin(colSel.Body, resSelOpt) :: acc)
+                if isUnpivotPattern colSel then
+                    flattenStages source (LinqStage.Unpivot(colSel, resSelOpt) :: acc)
+                elif containsParam then
+                    flattenStages source (LinqStage.Explode(colSel, resSelOpt) :: acc)
+                else
+                    flattenStages source (LinqStage.CrossJoin(colSel.Body, resSelOpt) :: acc)
 
         | MethodCall(m, null, [ source; second ]) when m.Name = "Zip" ->
             flattenStages source (LinqStage.Zip(second, None) :: acc)

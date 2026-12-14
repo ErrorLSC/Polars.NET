@@ -13,7 +13,7 @@ open Kaminari.Sazanami.Marshalling
 module internal RowStages =
 
     /// The plan of the rows a predicate keeps, or None when it does not translate.
-    let private tryFilter (state: CompiledLogicalQuery) (rowShape: RowShape) (lam: LambdaExpression) : LogicalPlan option =
+    let tryFilter (state: CompiledLogicalQuery) (rowShape: RowShape) (lam: LambdaExpression) : LogicalPlan option =
         let p = lam.Parameters.[0]
         let translate () =
             ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape p.Type p.Name state.Plan) lam.Body
@@ -51,7 +51,7 @@ module internal RowStages =
     /// The plan and the row shape of a projection: the rows as they are, a native projection, or an entity reshaping.
     /// `ownColumns` are the columns of the rows; the plan may hold others that the body names. None when the projection
     /// does not translate.
-    let private tryProject (state: CompiledLogicalQuery) (rowShape: RowShape) (ownColumns: string list) (lam: LambdaExpression) : (LogicalPlan * RowShape) option =
+    let tryProject (state: CompiledLogicalQuery) (rowShape: RowShape) (ownColumns: string list) (lam: LambdaExpression) : (LogicalPlan * RowShape) option =
         let makeCtx = StageContext.makeCtx rowShape
         match ExpressionPatterns.unwrap lam.Body with
         | :? ParameterExpression as p when p.Name = lam.Parameters.[0].Name -> Some(state.Plan, rowShape)

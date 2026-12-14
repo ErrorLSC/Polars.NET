@@ -1,0 +1,132 @@
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Polars.CSharp.Linq;
+
+namespace Polars.CSharp.Tests;
+
+public record SmRow(int Id, string Name, int V, int? Opt);
+
+public record SmOuter(int Id, string Name);
+
+public record SmList(int Id, int[] T);
+
+/// <summary>
+/// A SelectMany over the groups of a GroupJoin and over a list of the row, against LINQ to Objects: operators inside it and
+/// its result selector were dropped, and the result read another column, silently.
+/// </summary>
+public class LinqSelectManyTests
+{
+    private static readonly SmRow[] Rows =
+        [new(1, "b", 10, null), new(2, "d", 20, 1), new(3, "a", 5, null), new(4, "c", 7, 2), new(5, "b", 1, 1), new(6, "a", 5, 2)];
+
+    private static readonly SmOuter[] Outers = [new(1, "b"), new(2, "a"), new(2, "a"), new(3, "zz"), new(4, null)];
+
+    private static readonly SmList[] Lists = [new(1, [3, 1, 2]), new(2, [5]), new(3, []), new(4, [9, 1])];
+
+    private static void Joined<T>(Func<IQueryable<SmOuter>, IQueryable<SmRow>, IQueryable<T>> query)
+    {
+        using var outers = DataFrame.From<SmOuter>(Outers);
+        using var rows = DataFrame.From<SmRow>(Rows);
+        Assert.Equal(query(Outers.AsQueryable(), Rows.AsQueryable()).ToList(), query(outers.AsQueryable<SmOuter>(), rows.AsQueryable<SmRow>()).ToList());
+    }
+
+    private static void Listed<T>(Func<IQueryable<SmList>, IQueryable<T>> query)
+    {
+        using var lists = DataFrame.From<SmList>(Lists);
+        Assert.Equal(query(Lists.AsQueryable()).ToList(), query(lists.AsQueryable<SmList>()).ToList());
+    }
+
+    [Fact]
+    public void Rows_Of_A_GroupJoins_Groups()
+    {
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.Where(x => x.V > 3)));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.Select(x => x.V * 2)));
+        Joined((o, r) => o.GroupJoin(r, y => y.Id, x => x.Opt).SelectMany(g => g, (g, x) => new { g.Key.Id, B = x.Id }));
+    }
+
+    [Fact]
+    public void Results_Over_A_GroupJoins_Groups()
+    {
+        // One value: the key's Id alone was the result.
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.Where(x => x.V > 3), (g, x) => g.Key.Id + x.V));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.Where(x => x.V > 3), (g, x) => new { A = g.Key.Id, B = x.Id }));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.Where(x => x.Id > g.Key.Id), (g, x) => new { A = g.Key.Id, B = x.Id }));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g, (g, x) => new { N = g.Count(), x.Id }));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.OrderBy(x => x.V).ThenByDescending(x => x.Id).Take(1), (g, x) => new { K = g.Key.Name, x.Id }));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.DefaultIfEmpty(), (g, x) => new { g.Key.Id, V = x == null ? -1 : x.V }));
+        Joined((o, r) => o.GroupJoin(r, y => y.Name, x => x.Name).SelectMany(g => g.Where(x => x.V > 9).DefaultIfEmpty(), (g, x) => new { g.Key.Id, V = x == null ? -1 : x.Id }));
+    }
+
+    [Fact]
+    public void Clauses_After_A_GroupJoins_Groups()
+    {
+        Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g where x.V > 1 orderby x.V, x.Id, g.Key.Id select new { g.Key.Id, B = x.Id });
+        Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) from x in g orderby x.V, x.Id where x.Id > 1 select new { g.Key.Name, N = g.Count(), B = x.Id });
+    }
+
+    [Fact]
+    public void The_Joins_Of_Query_Syntax()
+    {
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g select new { A = y.Id, B = x.Id });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g.Where(x => x.V > 3) select new { A = y.Id, B = x.Id });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g.OrderByDescending(x => x.Id).Take(1) select new { A = y.Id, B = x.Id });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g.DefaultIfEmpty() select new { A = y.Id, B = x == null ? 0 : x.Id });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g select new { A = y.Id, N = g.Count() });
+    }
+
+    [Fact]
+    public void A_Result_Holding_The_Group_Is_Refused()
+    {
+        using var outers = DataFrame.From<SmOuter>(Outers);
+        using var rows = DataFrame.From<SmRow>(Rows);
+        var groups = outers.AsQueryable<SmOuter>().GroupJoin(rows.AsQueryable<SmRow>(), y => y.Name, x => x.Name);
+        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => groups.SelectMany(g => g, (g, x) => new { g, x }).ToList()).GetType().Name);
+        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => groups.SelectMany(g => g, (g, x) => new { g, x }).Select(t => new { t.g, t.x.Id }).ToList()).GetType().Name);
+        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => groups.SelectMany(g => g, (g, x) => new { x.Id, Of = new { g } }).ToList()).GetType().Name);
+        // The groups alone are a result.
+        Assert.Equal(
+            Outers.AsQueryable().GroupJoin(Rows.AsQueryable(), y => y.Name, x => x.Name).SelectMany(g => g, (g, x) => g).AsEnumerable().Select(g => (g.Key, g.Count())),
+            groups.SelectMany(g => g, (g, x) => g).AsEnumerable().Select(g => (g.Key, g.Count())));
+    }
+
+    [Fact]
+    public void Elements_Of_A_List()
+    {
+        // The elements, not the first column; no row for an empty list.
+        Listed(s => s.SelectMany(x => x.T));
+        Listed(s => s.SelectMany(x => x.T, (x, t) => new { x.Id, t }));
+        Listed(s => s.SelectMany(x => x.T, (x, t) => x.Id * 10 + t));
+        Listed(s => s.SelectMany(x => x.T).OrderByDescending(t => t).Take(2));
+        Listed(s => s.SelectMany(x => x.T).GroupBy(t => t % 2).Select(g => new { g.Key, N = g.Count(), S = g.Sum() }));
+        Listed(s => s.SelectMany(x => x.T, (x, t) => new { x, t }).Where(p => p.t > 2).Select(p => new { p.x.Id, p.t }));
+        Listed(s => from x in s from t in x.T from u in x.T where t < u select new { x.Id, t, u });
+    }
+
+    [Fact]
+    public void The_Plan_Knows_The_Type_Of_The_Elements()
+    {
+        using var lists = DataFrame.From<SmList>(Lists);
+        var plan = ((IQueryExplainable)lists.AsQueryable<SmList>().SelectMany(x => x.T)).GetLogicalPlan();
+        Assert.Equal(LogicalTypes.Int32, Assert.Single(IrOps.InferSchema(plan).Fields).DataType);
+    }
+
+    [Fact]
+    public void Operators_Over_A_List()
+    {
+        Listed(s => s.SelectMany(x => x.T.Where(t => t > 1)));
+        Listed(s => s.SelectMany(x => x.T.Where(t => t > 1), (x, t) => new { x.Id, t }));
+        Listed(s => s.SelectMany(x => x.T.Where(t => t > x.Id).Select(t => t * x.Id)));
+        Listed(s => s.SelectMany(x => x.T.Select(t => t * 2).Where(t => t > 2)));
+        Listed(s => s.SelectMany(x => x.T.Order()));
+        Listed(s => s.SelectMany(x => x.T.Take(2), (x, t) => new { x.Id, t }));
+        Listed(s => s.SelectMany(x => x.T.DefaultIfEmpty(), (x, t) => new { x.Id, t }));
+    }
+
+    [Fact]
+    public void The_Characters_Of_Text_Are_No_List()
+    {
+        using var rows = DataFrame.From<SmRow>(Rows);
+        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => rows.AsQueryable<SmRow>().SelectMany(x => x.Name).ToList()).GetType().Name);
+    }
+}
