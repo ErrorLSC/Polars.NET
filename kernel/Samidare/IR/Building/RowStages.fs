@@ -193,6 +193,15 @@ module internal RowStages =
                 Some $"The lambda of {operator} takes the row's position, and the engine cannot run it{detail}. Select the position beside the row first: .Select((x, i) => new {{ x, i }})"
             continueWith (fallback state) rowShape tail
 
+    /// Of the plan's last `last` rows, those before position `until` of them all.
+    let takeLastUntil (plan: LogicalPlan) (last: uint32) (until: int) : LogicalPlan =
+        let columns = (SchemaInference.inferPlanSchema plan).ColumnNames
+        let number = CompilationScope.Current.FreshName "number"
+        let lastRows = LogicalPlan.Limit(LogicalPlan.WithRowIndex(plan, number, Some 0u), -int64 last, last)
+        let before =
+            ScalarExpr.Binary(BinaryOp.Lt, ScalarExpr.Cast(ScalarExpr.Column number, LogicalTypes.Int64, false), ScalarExpr.Literal(LiteralValue.Int64(int64 until)))
+        LogicalPlan.Project(LogicalPlan.Filter(lastRows, before), columns |> List.map (fun c -> c, ScalarExpr.Column c))
+
     /// Take, Skip, TakeLast or SkipLast of a count read from the row of a query around this one: a condition on the rows'
     /// numbers, from the end for the last two. A count below 1 is 0, as in LINQ.
     let countFromRow (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (operator: string) (count: Expression) : CompiledLogicalQuery =

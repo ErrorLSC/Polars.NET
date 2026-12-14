@@ -348,3 +348,23 @@ module internal PartialEvaluator =
                 }
 
             visitor.Visit expr
+
+/// The argument of `Take(range)`.
+[<AutoOpen>]
+module internal RangeValue =
+
+    /// A constant or captured range.
+    let (|RangeValue|_|) (e: Expression) : Range option =
+        if e.Type <> typeof<Range> then
+            None
+        else
+            match PartialEvaluator.tryEvaluate e with
+            | Some(:? Range as range) -> Some range
+            | _ -> None
+
+    /// The rows to skip and how many to take then (None: all), for a range that counts from the start alone.
+    let tryFromStart (range: Range) : (int * int option) option =
+        match range.Start.IsFromEnd, range.End.IsFromEnd with
+        | false, false -> Some(range.Start.Value, Some(max 0 (range.End.Value - range.Start.Value)))
+        | false, true when range.End.Value = 0 -> Some(range.Start.Value, None)
+        | _ -> None

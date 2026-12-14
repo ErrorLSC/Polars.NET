@@ -177,7 +177,11 @@ module internal ListTranslator =
             // 2-arg value/collection operations
             | "Contains", [ itemExpr ] -> Some(ListContains(target, itemExpr))
             | "ElementAt", [ indexExpr ] -> Some(ListGet(target, indexExpr))
-            | "Take", [ countExpr ] -> Some(ListHead(target, countExpr))
+            | "Take", [ RangeValue range ] ->
+                RangeValue.tryFromStart range
+                |> Option.map (fun (first, count) ->
+                    ListSlice(target, Expression.Constant first, count |> Option.map (fun c -> Expression.Constant c :> Expression)))
+            | "Take", [ countExpr ] when countExpr.Type = typeof<int> -> Some(ListHead(target, countExpr))
             | "TakeLast", [ countExpr ] -> Some(ListTail(target, countExpr))
             | "Skip", [ countExpr ] -> Some(ListSlice(target, countExpr, None))
             | "Intersect", [ otherExpr ] -> Some(ListSetIntersection(target, otherExpr))

@@ -208,6 +208,7 @@ type QueryPlanCache private () =
         | :? DateOnly
         | :? TimeOnly
         | :? TimeSpan
+        | :? Range
         | :? Guid -> keyed value
         | :? double as d -> keyed (box (BitConverter.DoubleToInt64Bits d))
         | :? float32 as f -> keyed (box (BitConverter.SingleToInt32Bits f))

@@ -94,7 +94,13 @@ module AggTranslator =
             Some(OrderBySelf(s, false, m.GetGenericArguments().[0]))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "OrderDescending" ->
             Some(OrderBySelf(s, true, m.GetGenericArguments().[0]))
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Take" ->
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; RangeValue range ]) when m.Name = "Take" ->
+            match RangeValue.tryFromStart range with
+            | Some(first, count) ->
+                let fromFirst = Skip(s, Expression.Constant first)
+                Some(match count with Some count -> Take(fromFirst, Expression.Constant count) | None -> fromFirst)
+            | None -> None
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Take" && countExpr.Type = typeof<int> ->
             Some(Take(s, countExpr))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Skip" ->
             Some(Skip(s, countExpr))

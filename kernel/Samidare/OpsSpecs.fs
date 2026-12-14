@@ -90,6 +90,8 @@ type LinqStage =
     | Project of LambdaExpression
     /// Select, Where, TakeWhile or SkipWhile (`operator`) whose lambda also takes the row's position in the sequence.
     | Positional of operator: string * LambdaExpression
+    /// Of the last `last` rows, those before position `until` (`Take(^last..until)`).
+    | TakeLastUntil of last: uint32 * until: int
     /// Take, Skip, TakeLast or SkipLast (`operator`) of a count read from the row of a query around this one.
     | CountFromRow of operator: string * count: Expression
 

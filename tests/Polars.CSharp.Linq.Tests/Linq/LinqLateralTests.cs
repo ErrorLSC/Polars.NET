@@ -246,7 +246,6 @@ public class LinqLateralTests
 
         Refused(q.SelectMany(x => q.Where(y => y.B == x.A).OrderBy(y => y.C, Comparer<int>.Default).Take(1), (x, y) => new Pair(x.A, y.A)), "The sequence of a SelectMany reads the outer row", "OrderBy");
         Refused(q.SelectMany(x => q.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Other(x)), (x, y) => new Pair(x.A, y.A)), "the value of DefaultIfEmpty", "Other(x)");
-        Refused(q.Take(1..3).Select(x => new Pair(x.A, x.B)), "Take(");
         Refused(q.GroupBy(x => x.A).SelectMany(g => q.Where(y => g.Any(x => x.B == y.B)).Take(1), (g, y) => new Pair(g.Key, y.A)), "reads the group itself", ".Select(g => new { g.Key");
         Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C, g.Key select new Pair(g.Key, y.C), "reads the group itself", "into g");
 

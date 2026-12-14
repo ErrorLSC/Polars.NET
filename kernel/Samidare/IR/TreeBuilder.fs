@@ -100,6 +100,9 @@ module internal TreeBuilder =
                     | LinqStage.SkipLast count ->
                         processStages { state with Plan = LogicalPlan.SkipLast(state.Plan, count) } rowShape tail
 
+                    | LinqStage.TakeLastUntil(last, until) ->
+                        processStages { state with Plan = RowStages.takeLastUntil state.Plan last until } rowShape tail
+
                     | LinqStage.CountFromRow(operator, count) ->
                         RowStages.countFromRow processStages state rowShape tail operator count
 

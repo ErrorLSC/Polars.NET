@@ -1096,6 +1096,18 @@ module internal PipelineStageParser =
                     | _ -> LinqStage.SkipLast n
                 flattenStages source (stage :: acc)
 
+        // Take(range): the rows from its start to before its end, either counted from the last row.
+        | MethodCall(m, null, [ source; RangeValue range ]) when m.Name = "Take" ->
+            let first, last = range.Start.Value, range.End.Value
+            let stages =
+                match range.Start.IsFromEnd, range.End.IsFromEnd with
+                | false, false -> [ LinqStage.Skip(uint32 first); LinqStage.Take(uint32 (max 0 (last - first))) ]
+                | false, true -> [ LinqStage.Skip(uint32 first); LinqStage.SkipLast(uint32 last) ]
+                | true, true -> [ LinqStage.TakeLast(uint32 first); LinqStage.SkipLast(uint32 last) ]
+                | true, false -> [ LinqStage.TakeLastUntil(uint32 first, last) ]
+            let keepsAll (stage: LinqStage) = match stage with LinqStage.Skip 0u | LinqStage.SkipLast 0u -> true | _ -> false
+            flattenStages source ((stages |> List.filter (keepsAll >> not)) @ acc)
+
         | MethodCall(m, null, [ source; CleanLambda k; CleanLambda e; CleanLambda r ]) when m.Name = "GroupBy" ->
             flattenStages source (LinqStage.GroupByWithElementAndResult(k, e, r) :: acc)
 
