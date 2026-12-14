@@ -103,4 +103,27 @@ public class LinqStepChainTests
         Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g where !g.Any(z => z.V > x.V) select x).GroupBy(x => x.N, x => x.Id));
         Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where x.V == g.Max(z => z.V) group x by x.N);
     }
+
+    /// <summary>
+    /// The same row type with a nested field of another type: the second was read with the width the first was, values of other
+    /// rows and of other memory.
+    /// </summary>
+    [Fact]
+    public void Nested_fields_of_two_types_are_each_read_as_their_own()
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, P = g.Key > 1 ? new Y(g.Count(), "m") : null }).Select((x, i) => new { x.Key, P = x.P ?? new Y(i, "new") }).Select(p => new { p, M = q.Where(z => z.K == p.Key).Sum(z => z.V) }));
+            Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, P = g.Key > 1 ? new Y(g.Key, "m") : null }).Select((x, i) => new { x.Key, P = x.P ?? new Y(i, "new") }).Select(p => new { p, M = q.Where(z => z.K == p.Key).Sum(z => z.V) }));
+        }
+    }
+
+    /// <summary>A count in an object is the integer its member is: objects of both queries are compared.</summary>
+    [Fact]
+    public void Counts_in_objects_compare_with_other_integers()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { P = new Y(g.Count(), "m") }).Intersect(q.Select(x => new { P = new Y(x.K, "m") })));
+        Same((q, y) => q.Select(x => new { P = new Y(x.K, "m") }).Except(q.GroupBy(x => x.K).Select(g => new { P = new Y(g.Count(), "m") })));
+        Same((q, y) => q.Select(x => new { P = new Y(q.Count(z => z.K == x.K), "m") }).Union(q.Select(x => new { P = new Y(x.V, "m") })));
+    }
 }

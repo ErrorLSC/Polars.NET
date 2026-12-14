@@ -211,7 +211,7 @@ module internal EntityPacking =
     /// Packs an expression that denotes one whole entity: a join scope or a single-table row parameter.
     let private tryPackEntity
         (ctx: TranslationContext)
-        (cols: Lazy<string list>)
+        (cols: Lazy<LogicalSchema>)
         (nullExtended: Lazy<Set<string>>)
         (e: Expression)
         : ScalarExpr option =
@@ -237,7 +237,7 @@ module internal EntityPacking =
                 |> Option.filter isWhole
                 |> Option.map (packColumns nullExtended)
             | (TranslationContext.Entity p | TranslationContext.EntityWithCols(p, _)), (:? ParameterExpression as pe) when pe.Name = p ->
-                let available = set cols.Value
+                let available = set cols.Value.ColumnNames
                 let props = ClrTypeHelper.GetModelProperties e.Type
 
                 if props.Length > 0 && props |> Array.forall (fun prop -> available.Contains prop.Name) then
@@ -335,11 +335,21 @@ module internal EntityPacking =
                 ))
         | _ -> None
 
+    /// A field of an object as the integer its member is: the engine counts in types of its own, and a struct of another type is
+    /// no key or row beside one of this.
+    let private ofDeclaredType (schema: LogicalSchema) (declared: Type) (value: ScalarExpr) : ScalarExpr =
+        match LogicalTypes.tryOfClrType declared with
+        | Some integer when integer = LogicalTypes.Int32 || integer = LogicalTypes.Int64 ->
+            let actual = SchemaInference.inferScalarType schema value
+            if actual <> integer && List.contains actual [ LogicalTypes.Int32; LogicalTypes.Int64; LogicalTypes.UInt32; LogicalType.Unknown ] then ScalarExpr.Cast(value, integer, false)
+            else value
+        | _ -> value
+
     /// Translates a member value to (expr, packed), where `packed` tells whether the value is, or contains,
     /// a whole entity packed into a struct; None when it cannot be translated.
     let rec private translate
         (ctx: TranslationContext)
-        (cols: Lazy<string list>)
+        (cols: Lazy<LogicalSchema>)
         (nullExtended: Lazy<Set<string>>)
         (expr: Expression)
         : (ScalarExpr * bool) option =
@@ -359,7 +369,7 @@ module internal EntityPacking =
                     let fields =
                         tryExtractMemberBindings e
                         |> Option.defaultValue []
-                        |> List.map (fun (name, value) -> translate ctx cols nullExtended value |> Option.map (fun (s, _) -> ScalarExpr.Alias(s, name)))
+                        |> List.map (fun (name, value) -> translate ctx cols nullExtended value |> Option.map (fun (s, _) -> ScalarExpr.Alias(ofDeclaredType cols.Value value.Type s, name)))
                     if fields |> List.forall Option.isSome then
                         Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true)
                     else
@@ -381,7 +391,7 @@ module internal EntityPacking =
                 | _ -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
 
     /// One of two objects, each a struct or null.
-    and private translateChoice (ctx: TranslationContext) (cols: Lazy<string list>) (nullExtended: Lazy<Set<string>>) (e: Expression) : ScalarExpr option =
+    and private translateChoice (ctx: TranslationContext) (cols: Lazy<LogicalSchema>) (nullExtended: Lazy<Set<string>>) (e: Expression) : ScalarExpr option =
         let objectOf (e: Expression) =
             if isNullConstant e then Some(ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
             else translate ctx cols nullExtended e |> Option.filter snd |> Option.map fst
@@ -400,7 +410,7 @@ module internal EntityPacking =
     /// None when it holds no entity and is translated as an ordinary value.
     and private tryPackComposite
         (ctx: TranslationContext)
-        (cols: Lazy<string list>)
+        (cols: Lazy<LogicalSchema>)
         (nullExtended: Lazy<Set<string>>)
         (e: Expression)
         : (ScalarExpr * bool) option option =
@@ -543,7 +553,7 @@ module internal EntityPacking =
     /// Translates a projected member, packing whole entities (a join scope, a transparent identifier holding
     /// scopes, or the row parameter itself) into struct columns.
     let tryTranslateMember (ctx: TranslationContext) (plan: LogicalPlan) (expr: Expression) : ScalarExpr option =
-        let cols = lazy (SchemaInference.inferPlanSchema plan).ColumnNames
+        let cols = lazy (SchemaInference.inferPlanSchema plan)
         let nullExtended = lazy (nullExtendedColumns plan)
         translate ctx cols nullExtended expr |> Option.map fst
 
@@ -554,13 +564,14 @@ module internal EntityPacking =
             RowPacking.NotNeeded
         else
             let row = Expression.Parameter(rowType, "<>row")
-            let cols = (SchemaInference.inferPlanSchema plan).ColumnNames
+            let schema = lazy (SchemaInference.inferPlanSchema plan)
+            let cols = schema.Value.ColumnNames
             let ctx = TranslationContext.ScopedEntity([ row.Name ], rowShape, cols)
             let nullExtended = lazy (nullExtendedColumns plan)
 
             let members =
                 rowMembers rowType
-                |> Array.map (fun name -> name, translate ctx (Lazy<string list>.CreateFromValue cols) nullExtended (Expression.PropertyOrField(row, name)))
+                |> Array.map (fun name -> name, translate ctx schema nullExtended (Expression.PropertyOrField(row, name)))
 
             // Scope resolution falls back to the member's own name, which need not be a column of the plan.
             let available = set cols
