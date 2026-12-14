@@ -34,6 +34,12 @@ module internal SetStages =
                 else defaultOf p.PropertyType |> Option.map (fun d -> p.Name, d))
         if projections |> List.forall Option.isSome then Some(LogicalPlan.Project(plan, projections |> List.map Option.get)) else None
 
+    /// The rows of single values in a column named as that of `other`, so that the steps after a union find it in both sides.
+    let private namedAs (other: LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
+        match (SchemaInference.inferPlanSchema other).ColumnNames, (SchemaInference.inferPlanSchema plan).ColumnNames with
+        | [ name ], [ own ] when name <> own -> LogicalPlan.Project(plan, [ name, ScalarExpr.Column own ])
+        | _ -> plan
+
     /// Gives two sides of a set operation the same columns when their element is an object whose members the
     /// sides assign differently (`new P { A = .. }` and `new P { B = .. }`): each side gets every member of the
     /// element, an unassigned one holding its type's default, as C# object initialization leaves it. Without this
@@ -43,7 +49,7 @@ module internal SetStages =
         let leftCols = (SchemaInference.inferPlanSchema left).ColumnNames
         let rightCols = (SchemaInference.inferPlanSchema right).ColumnNames
         if Set.ofList leftCols = Set.ofList rightCols || isNull elementType || ClrTypeHelper.IsSupportedSimpleType elementType then
-            Some(left, right)
+            Some(left, namedAs left right)
         else
             let names = ClrTypeHelper.GetModelProperties elementType |> Array.map _.Name |> Set.ofArray
             if not (List.forall names.Contains leftCols && List.forall names.Contains rightCols) then
@@ -71,6 +77,25 @@ module internal SetStages =
         |> Option.bind (fun (first, second, shape) ->
             alignMembers (elementTypeOf secondExpr) first second |> Option.map (fun (first, second) -> first, second, shape))
 
+    /// IntersectBy and ExceptBy: the first row of each key that is, or is not, among the keys of the other sequence.
+    let private setOpByKeys (how: JoinKind) (rowShape: RowShape) (plan: LogicalPlan) (key: LambdaExpression) (keys: LogicalPlan) : LogicalPlan option =
+        let row = key.Parameters.[0]
+        let columns = (SchemaInference.inferPlanSchema plan).ColumnNames
+        let others = (SchemaInference.inferPlanSchema keys).ColumnNames
+        // The other side's columns: the members of a key of several, or the one of a single value.
+        let otherKeys =
+            match tryExtractMemberBindings key.Body with
+            | Some members when members |> List.forall (fun (name, _) -> List.contains name others) -> Some(List.map fst members)
+            | None when others.Length = 1 -> Some others
+            | _ -> None
+        match otherKeys, tryKeyColumns (makeCtx rowShape row.Type row.Name plan) plan key with
+        | Some otherKeys, Some(keyed, names) when otherKeys.Length = names.Length ->
+            let joined =
+                LogicalPlan.Join(keyed, keys, names |> List.map ScalarExpr.Column, otherKeys |> List.map ScalarExpr.Column, how, None, JoinKeyCoalescing.Default, true, true)
+            let distinct = LogicalPlan.Distinct(joined, Some(List.distinct names), DistinctKeep.First, true)
+            Some(if obj.ReferenceEquals(keyed, plan) then distinct else LogicalPlan.Project(distinct, columns |> List.map (fun c -> c, ScalarExpr.Column c)))
+        | _ -> None
+
     /// Intersect / Except (and their By forms).
     let setOp (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (methodInfo: MethodInfo) (secondExpr: Expression) (key1Opt: LambdaExpression option) (key2Opt: LambdaExpression option) : CompiledLogicalQuery =
         match
@@ -79,6 +104,11 @@ module internal SetStages =
              | Some _ -> env.ResolveSequence secondExpr |> Option.map (fun rightPlan -> state.Plan, rightPlan, rowShape))
         with
         | None -> continueWith (fallback state) rowShape tail
+        | Some(leftPlan, rightPlan, rowShape) when key1Opt.IsSome && key2Opt.IsNone ->
+            let how = if methodInfo.Name.StartsWith "Intersect" then JoinKind.Semi else JoinKind.Anti
+            match setOpByKeys how rowShape leftPlan key1Opt.Value rightPlan with
+            | Some plan -> continueWith { state with Plan = plan } rowShape tail
+            | None -> continueWith (fallback state) rowShape tail
         | Some(leftPlan, rightPlan, rowShape) ->
             let state = { state with Plan = leftPlan }
             let how =
@@ -99,13 +129,6 @@ module internal SetStages =
                     let ctx2 = PipelineStageParser.createContextWithScopeAndCols RowShape.Empty p2.Type rightCols p2.Name
                     match ExprTranslator.tryTranslateToScalar ctx1 k1.Body, ExprTranslator.tryTranslateToScalar ctx2 k2.Body with
                     | Some lk, Some rk -> Some([ lk ], [ rk ])
-                    | _ -> None
-                | Some k1, None ->
-                    let p1 = k1.Parameters.[0]
-                    let ctx1 = PipelineStageParser.createContextWithScopeAndCols rowShape p1.Type leftCols p1.Name
-                    match ExprTranslator.tryTranslateToScalar ctx1 k1.Body with
-                    | Some lk when rightCols.Length > 0 ->
-                        Some([ lk ], [ ScalarExpr.Column rightCols.[0] ])
                     | _ -> None
                 | None, None ->
                     if leftCols.Length = rightCols.Length && leftCols.Length > 0 then
@@ -138,17 +161,12 @@ module internal SetStages =
     let union (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (secondExpr: Expression) (keyLambdaOpt: LambdaExpression option) : CompiledLogicalQuery =
         match combined env state rowShape secondExpr with
         | Some(leftPlan, otherPlan, rowShape) ->
-            // UnionBy dedups by key; a key that is not plain columns is not translated (rather than
-            // silently deduplicating whole rows).
-            let subsetOpt =
-                match keyLambdaOpt with
-                | None -> Some None
-                | Some keyLambda -> PipelineStageParser.extractDistinctColumns keyLambda |> Option.map (Array.toList >> Some)
-            match subsetOpt with
-            | Some subset ->
-                let unionPlan = LogicalPlan.Union(leftPlan, otherPlan, isAll = true)
-                continueWith { state with Plan = LogicalPlan.Distinct(unionPlan, subset, DistinctKeep.First, true) } rowShape tail
-            | _ ->
+            let both = LogicalPlan.Union(leftPlan, otherPlan, isAll = true)
+            match (match keyLambdaOpt with
+                   | None -> Some(LogicalPlan.Distinct(both, None, DistinctKeep.First, true))
+                   | Some key -> RowStages.distinctRows rowShape both key) with
+            | Some distinct -> continueWith { state with Plan = distinct } rowShape tail
+            | None ->
                 continueWith (fallback state) rowShape tail
         | None ->
             continueWith (fallback state) rowShape tail
@@ -167,7 +185,7 @@ module internal SetStages =
         | Some elem when not (isNull elem) ->
             match SourceResolver.singleRowPlan env.Sources elem (elem.GetType()) with
             | Some otherPlan ->
-                continueWith { state with Plan = LogicalPlan.Union(state.Plan, otherPlan, isAll = true) } rowShape tail
+                continueWith { state with Plan = LogicalPlan.Union(state.Plan, namedAs state.Plan otherPlan, isAll = true) } rowShape tail
             | None ->
                 continueWith (fallback state) rowShape tail
         | _ ->
@@ -179,7 +197,7 @@ module internal SetStages =
         | Some elem when not (isNull elem) ->
             match SourceResolver.singleRowPlan env.Sources elem (elem.GetType()) with
             | Some otherPlan ->
-                continueWith { state with Plan = LogicalPlan.Union(otherPlan, state.Plan, isAll = true) } rowShape tail
+                continueWith { state with Plan = LogicalPlan.Union(namedAs state.Plan otherPlan, state.Plan, isAll = true) } rowShape tail
             | None ->
                 continueWith (fallback state) rowShape tail
         | _ ->

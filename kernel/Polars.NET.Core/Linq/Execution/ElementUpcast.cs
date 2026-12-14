@@ -86,6 +86,15 @@ internal static class ElementUpcast
             return Expression.Call(select, narrowedSource, Expression.Quote(Expression.Lambda(body, narrowedSelector.Parameters)));
         }
 
+        // The elements that are not null, as the type they have.
+        if (m.Name == "OfType" && args.Count == 1)
+        {
+            var target = m.GetGenericArguments()[0];
+            if (ElementTypeOf(TryStrip(args[0]) ?? args[0]) is not { } sourceType || !IsUpcast(sourceType, target)) return null;
+            var present = Nullable.GetUnderlyingType(sourceType) ?? sourceType;
+            return Expression.Call(m.GetGenericMethodDefinition().MakeGenericMethod(present), TryStrip(args[0]) ?? args[0]);
+        }
+
         if (m.Name == "Cast" && args.Count == 1)
         {
             var target = m.GetGenericArguments()[0];

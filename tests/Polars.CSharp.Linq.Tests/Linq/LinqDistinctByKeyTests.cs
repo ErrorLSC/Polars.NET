@@ -38,16 +38,16 @@ public class LinqDistinctByKeyTests
         using var df = Sales();
         var sales = df.AsQueryable<Sale>();
 
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => new { Year = s.Year / 10 })));
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => new Period(s.Year / 10, s.Month))));
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => new Slot { Year = s.Year / 10 })));
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => new DateOnly(s.Year, 1, 1))));
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => (int)s.Price)));
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => new { Price = (int)s.Price })));
-        Assert.Throws<PolarsPushdownException>(() => Ids(sales.DistinctBy(s => (byte)s.Year)));
+        Assert.Equal([1], Ids(sales.DistinctBy(s => new { Year = s.Year / 10 })));
+        Assert.Equal([1, 3], Ids(sales.DistinctBy(s => new Period(s.Year / 10, s.Month))));
+        Assert.Equal([1], Ids(sales.DistinctBy(s => new Slot { Year = s.Year / 10 })));
+        Assert.Equal([1, 2], Ids(sales.DistinctBy(s => new DateOnly(s.Year, 1, 1))));
+        Assert.Equal([1, 3], Ids(sales.DistinctBy(s => (int)s.Price)));
+        Assert.Equal([1, 3], Ids(sales.DistinctBy(s => new { Price = (int)s.Price })));
+        Assert.Equal([1, 2], Ids(sales.DistinctBy(s => (byte)s.Year)));
     }
 
-    /// <summary>The way to a computed key: compute it first.</summary>
+    /// <summary>A computed key as a member of the rows.</summary>
     [Fact]
     public void A_computed_key_may_be_projected_first()
     {

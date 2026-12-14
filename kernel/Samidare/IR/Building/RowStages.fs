@@ -306,10 +306,18 @@ module internal RowStages =
         let newOrder = { SortOrder.Expr = ScalarExpr.Column targetCol; Descending = isDesc; NullsLast = nullsLast }
         continueWith { state with Plan = LogicalPlan.Sort(state.Plan, [ newOrder ]) } rowShape tail
 
-    /// DistinctBy over plain columns.
+    /// The first row of each key (DistinctBy, and UnionBy over the rows of both).
+    let distinctRows (rowShape: RowShape) (plan: LogicalPlan) (key: LambdaExpression) : LogicalPlan option =
+        let row = key.Parameters.[0]
+        ProjectionExtraction.tryKeyColumns (StageContext.makeCtx rowShape row.Type row.Name plan) plan key
+        |> Option.map (fun (keyed, keys) ->
+            let distinct = LogicalPlan.Distinct(keyed, Some(List.distinct keys), DistinctKeep.First, true)
+            if obj.ReferenceEquals(keyed, plan) then distinct
+            else LogicalPlan.Project(distinct, (SchemaInference.inferPlanSchema plan).ColumnNames |> List.map (fun c -> c, ScalarExpr.Column c)))
+
+    /// DistinctBy.
     let distinctBy (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
-        match PipelineStageParser.extractDistinctColumns lam with
-        | Some cols ->
-            continueWith { state with Plan = LogicalPlan.Distinct(state.Plan, Some (Array.toList cols), DistinctKeep.First, true) } rowShape tail
+        match distinctRows rowShape state.Plan lam with
+        | Some plan -> continueWith { state with Plan = plan } rowShape tail
         | None ->
             continueWith (fallback state) rowShape tail

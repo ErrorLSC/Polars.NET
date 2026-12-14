@@ -34,6 +34,26 @@ module internal ProjectionExtraction =
                 if members |> List.forall Option.isSome then Some(members |> List.map Option.get) else None
             | None -> None
 
+    /// The key of a DistinctBy, a UnionBy or another By operator as columns of the rows, one for each member of a key of
+    /// several: those it reads, or columns added to the plan for what it computes. None when it does not translate.
+    let tryKeyColumns (ctx: TranslationContext) (plan: LogicalPlan) (keyLambda: LambdaExpression) : (LogicalPlan * string list) option =
+        let columns = (SchemaInference.inferPlanSchema plan).ColumnNames
+        let keys =
+            match ExpressionPatterns.unwrap keyLambda.Body with
+            // The element itself, when it is an object: all its columns.
+            | :? ParameterExpression as p when not (ClrTypeHelper.IsSupportedSimpleType p.Type) -> Some(columns |> List.map ScalarExpr.Column)
+            | body ->
+                let parts = tryExtractMemberBindings body |> Option.map (List.map snd) |> Option.defaultValue [ keyLambda.Body ]
+                // A whole entity of the row is one value.
+                let translated = parts |> List.map (EntityPacking.tryTranslateMember ctx plan)
+                if translated |> List.forall Option.isSome then Some(translated |> List.map Option.get) else None
+        keys
+        |> Option.filter (fun keys -> not keys.IsEmpty && not (keys |> List.exists ScalarExprOps.dependsOnOtherRows))
+        |> Option.map (fun keys ->
+            let named = keys |> List.map (function ScalarExpr.Column c when List.contains c columns -> c, None | key -> CompilationScope.Current.FreshName "by", Some key)
+            let computed = named |> List.choose (fun (name, key) -> key |> Option.map (fun key -> name, key))
+            (if computed.IsEmpty then plan else LogicalPlan.WithColumns(plan, computed)), named |> List.map fst)
+
     /// Whether a selector's body is the whole element a subquery gives (`x => orders.First(o => o.Id == x.Id)`).
     let isSubqueryElement (body: Expression) =
         EntityPacking.holdsEntities body && SubqueryPatterns.containsSubquery body && (tryExtractMemberBindings (ExpressionPatterns.unwrap body)).IsNone
@@ -71,7 +91,18 @@ module internal ProjectionExtraction =
                 scope.SplitIndexHints <- None
         | None ->
             let unwrappedBody = ExpressionPatterns.unwrap body
+            // The members of an entity that is one value, a struct: the row is the entity, not a row that holds it.
+            let membersOf (entity: ScalarExpr) =
+                [ for p in ClrTypeHelper.GetModelProperties unwrappedBody.Type ->
+                      p.Name, ScalarExpr.Function(ScalarFunction.StructFieldByName, [ entity; ScalarExpr.Literal(LiteralValue.String p.Name) ], LogicalType.Unknown) ]
+            // An F# option is one value, not an object with members.
+            let isEntity =
+                let t = unwrappedBody.Type
+                EntityPacking.holdsEntities unwrappedBody
+                && not (t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<option<_>> || t.GetGenericTypeDefinition() = typedefof<voption<_>>))
+            let held = if isEntity then ColumnResolver.tryHeldEntity ctx unwrappedBody else None
             match unwrappedBody with
+            | _ when held.IsSome -> Some(membersOf held.Value)
             | MemberAccess _ as ma when not (ClrTypeHelper.IsScalarType ma.Type) && (ColumnResolver.tryResolveColumnNameWithContext ctx ma).IsNone ->
                 let entityProps = ma.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
                 let matchedProjs =
@@ -88,6 +119,8 @@ module internal ProjectionExtraction =
                     None
             // The whole element of a subquery: the row would be one struct column, not the element's members.
             | _ when isSubqueryElement body -> None
+            // A choice of entities (`p == null ? null : p.Item`).
+            | :? ConditionalExpression when isEntity -> ExprTranslator.tryTranslateToScalar ctx body |> Option.map membersOf
             | _ ->
                 // The body itself, not its unwrapped form: a conversion such as (int)e is part of the value.
                 ExprTranslator.tryTranslateToScalar ctx body

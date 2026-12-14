@@ -306,56 +306,6 @@ module internal PipelineStageParser =
         | :? MethodCallExpression as mc when mc.Arguments.Count > 0 -> tryFindRootQueryable mc.Arguments.[0]
         | _ -> None
 
-    /// Whether a conversion in `e` may give two values of its operand the same result (`(int)x` of a floating `x`).
-    let rec private mergesValues (e: Expression) : bool =
-        // The bits of an integer type, and of those a floating or decimal type holds exactly.
-        let integerBits (t: Type) =
-            match Type.GetTypeCode t with
-            | TypeCode.SByte | TypeCode.Byte -> Some 8
-            | TypeCode.Int16 | TypeCode.UInt16 | TypeCode.Char -> Some 16
-            | TypeCode.Int32 | TypeCode.UInt32 -> Some 32
-            | TypeCode.Int64 | TypeCode.UInt64 -> Some 64
-            | _ -> None
-        let exactBits (t: Type) =
-            match Type.GetTypeCode t with
-            | TypeCode.Single -> Some 24
-            | TypeCode.Double -> Some 53
-            | TypeCode.Decimal -> Some 96
-            | _ -> None
-        match e with
-        | Unary((ExpressionType.Convert | ExpressionType.ConvertChecked), inner) ->
-            let core (t: Type) = match Nullable.GetUnderlyingType t with null -> t | u -> u
-            let source, target = core inner.Type, core e.Type
-            let merges =
-                match integerBits source, exactBits source, integerBits target, exactBits target with
-                | Some from, _, Some into, _
-                | Some from, _, _, Some into -> into < from
-                | _, Some _, Some _, _ -> true
-                | _, Some _, _, Some _ -> source <> target && not (source = typeof<float32> && target = typeof<float>)
-                | _ -> false
-            merges || mergesValues inner
-        | _ -> false
-
-    /// The columns a DistinctBy key reads: one column, or a key built of columns only. None for a key with a computed part.
-    /// The columns are those the parts read, not the members they are assigned to (`new { Year = r.Year / 10 }`).
-    let extractDistinctColumns (keyLambda: LambdaExpression) : string array option =
-        let columnsOf (parts: Expression seq) =
-            let columns = parts |> Seq.map (fun part -> if mergesValues part then None else (|ExtractColumnName|_|) part) |> Seq.toArray
-            if columns.Length > 0 && columns |> Array.forall Option.isSome then
-                Some(columns |> Array.map Option.get |> Array.distinct)
-            else
-                None
-
-        match keyLambda.Body with
-        | ExtractColumnName _ as column -> columnsOf [ column ]
-        | :? NewExpression as newExpr when not (isValueConstruction newExpr) -> columnsOf newExpr.Arguments
-        | :? MemberInitExpression as initExpr when initExpr.NewExpression.Arguments.Count = 0 ->
-            if initExpr.Bindings |> Seq.forall (fun b -> b :? MemberAssignment) then
-                initExpr.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> columnsOf
-            else
-                None
-        | _ -> None
-
     /// Pattern structure representing an Unpivot (Melt) operation extracted from SelectMany
     type internal UnpivotPattern =
         {
@@ -712,6 +662,26 @@ module internal PipelineStageParser =
             else
                 None
         | None -> None
+
+    /// The members a tuple is compared by, in their order; none for another type.
+    let private tupleMembers (t: Type) : string list =
+        if not t.IsGenericType || not (typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom t) then []
+        else [ for i in 1 .. t.GetGenericArguments().Length -> if i = 8 then "Rest" else $"Item{i}" ]
+
+    /// The sorts by a key: one, or those by the members of a tuple, which orders by them one after the other.
+    let private sortStages (key: LambdaExpression) (isDescending: bool) (breaksTies: bool) : LinqStage list =
+        let rec parts (e: Expression) : Expression list =
+            match tupleMembers e.Type with
+            | [] -> [ e ]
+            | members ->
+                match ExpressionPatterns.unwrap e with
+                | MethodCall(m, null, args) when m.Name = "Create" && args.Length = members.Length -> args |> List.collect parts
+                | :? NewExpression as made when made.Arguments.Count = members.Length -> made.Arguments |> List.ofSeq |> List.collect parts
+                | _ -> members |> List.collect (fun name -> parts (Expression.PropertyOrField(e, name)))
+        parts key.Body
+        |> List.mapi (fun i part ->
+            let key = if obj.ReferenceEquals(part, key.Body) then key else Expression.Lambda(part, key.Parameters)
+            LinqStage.Sort(key, isDescending, isDescending, breaksTies || i > 0))
 
     /// Fuses adjacent sort stages that represent null-handling idioms (e.g. OrderBy(x => x.Score == null).ThenBy(x => x.Score))
     let rec fuseSortStages (stages: LinqStage list) : LinqStage list =
@@ -1107,18 +1077,24 @@ module internal PipelineStageParser =
             || m.Name = "TakeWhile"
             || m.Name = "SkipWhile"
             ->
-            let stage =
+            let stages =
                 match m.Name with
-                | "Where" -> LinqStage.Filter l
-                | "OrderBy" | "ThenBy" -> LinqStage.Sort(l, isDescending = false, nullsLast = false, breaksTies = (m.Name = "ThenBy"))
-                | "OrderByDescending" | "ThenByDescending" ->
-                    LinqStage.Sort(l, isDescending = true, nullsLast = true, breaksTies = (m.Name = "ThenByDescending"))
-                | "DistinctBy" -> LinqStage.DistinctBy l
-                | "GroupBy" -> LinqStage.GroupByKey l
-                | "TakeWhile" -> LinqStage.TakeWhile l
-                | _ -> LinqStage.SkipWhile l
+                | "Where" -> [ LinqStage.Filter l ]
+                | "OrderBy" | "OrderByDescending" -> sortStages l (m.Name = "OrderByDescending") false
+                | "ThenBy" | "ThenByDescending" -> sortStages l (m.Name = "ThenByDescending") true
+                | "DistinctBy" -> [ LinqStage.DistinctBy l ]
+                | "GroupBy" -> [ LinqStage.GroupByKey l ]
+                | "TakeWhile" -> [ LinqStage.TakeWhile l ]
+                | _ -> [ LinqStage.SkipWhile l ]
 
-            flattenStages source (stage :: acc)
+            flattenStages source (stages @ acc)
+
+        // Tuples are ordered by their members, one after the other.
+        | MethodCall(m, null, [ source ]) when
+            (m.Name = "Order" || m.Name = "OrderDescending") && not (tupleMembers (getSequenceElementType source.Type)).IsEmpty
+            ->
+            let element = Expression.Parameter(getSequenceElementType source.Type, "x")
+            flattenStages source (sortStages (Expression.Lambda(element, element)) (m.Name = "OrderDescending") false @ acc)
 
         // Multidimensional Groupings (Scheme A & Scheme B)
         // Scheme A: RollUp / Cube / GroupingSets with result selector
@@ -1153,6 +1129,7 @@ module internal PipelineStageParser =
                     let element = Expression.Parameter(m.GetGenericArguments().[0], "x")
                     let isDescending = m.Name = "OrderDescending"
                     Some(LinqStage.Sort(Expression.Lambda(element, element), isDescending, isDescending, false))
+                | "Order" | "OrderDescending" when not (tupleMembers (m.GetGenericArguments().[0])).IsEmpty -> None
                 | "Order" -> Some(LinqStage.SortDefault(isDescending = false, nullsLast = false))
                 | "OrderDescending" -> Some(LinqStage.SortDefault(isDescending = true, nullsLast = true))
                 | "Reverse" -> Some LinqStage.Reverse

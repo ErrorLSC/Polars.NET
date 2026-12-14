@@ -1,0 +1,100 @@
+using Polars.CSharp.Linq;
+using static Polars.CSharp.Tests.LinqNullRowTests;
+
+namespace Polars.CSharp.Tests;
+
+/// <summary>
+/// Keys of the By operators, whole entities of a second sequence, and the orders and types of elements, compared with LINQ
+/// to Objects.
+/// </summary>
+public class LinqKeysAndEntitiesTests
+{
+    private static readonly NrRow Given = new(-1, -2, -3, "given", 5);
+
+    private static readonly NrRow[] More = [Given, new(20, 3, 3, "n", 1)];
+
+    [Fact]
+    public void A_Key_Inside_A_Nested_Row()
+    {
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).DistinctBy(p => p.y.Id));
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).DistinctBy(p => new { p.y.Name, p.x.Key }).Select(p => p.x.Id * 10 + p.y.Id));
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).DistinctBy(p => p.y).Select(p => p.x.Id * 10 + p.y.Id));
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).DistinctBy(p => p.y.Id).Count());
+        AssertSame((q, _) => q.Select(x => new { A = x, B = x.V }).DistinctBy(p => p.A.Key).Select(p => p.A.Id));
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).UnionBy(from x in q from y in r select new { x, y }, p => p.y.Id).Select(p => p.x.Id * 10 + p.y.Id));
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).ExceptBy(new[] { 1, 2 }, p => p.y.Id).Select(p => p.x.Id * 10 + p.y.Id));
+        AssertSame((q, r) => (from x in q from y in r select new { x, y }).IntersectBy(new[] { 1, 2 }, p => p.y.Id).Select(p => p.x.Id * 10 + p.y.Id));
+    }
+
+    [Fact]
+    public void Computed_Keys()
+    {
+        AssertSame((q, _) => q.DistinctBy(x => x.V % 2));
+        AssertSame((q, _) => q.DistinctBy(x => x.Name.ToUpper()));
+        AssertSame((q, _) => q.DistinctBy(x => new { A = x.V % 3, x.Key }));
+        AssertSame((q, _) => q.DistinctBy(x => ValueTuple.Create(x.Key, x.Name)));
+        AssertSame((q, _) => q.DistinctBy(x => x.Opt));
+        AssertSame((q, _) => q.DistinctBy(x => x.Opt == null));
+        AssertSame((q, _) => q.DistinctBy(x => (byte)x.V));
+        AssertSame((q, _) => q.DistinctBy(_ => 1));
+        AssertSame((q, _) => q.Concat(q).DistinctBy(x => x));
+        AssertSame((q, _) => q.Select(x => x.V).DistinctBy(x => x % 2));
+        AssertSame((q, _) => q.Select(x => x.Name).DistinctBy(x => x.Length));
+        AssertSame((q, _) => q.UnionBy(More, x => x.V % 2));
+        AssertSame((q, _) => q.ExceptBy(new[] { 0 }, x => x.V % 2));
+        AssertSame((q, _) => q.IntersectBy(new[] { 0 }, x => x.V % 2));
+        AssertSame((q, _) => q.ExceptBy(new[] { new { Key = 3, Name = "a" } }, x => new { x.Key, x.Name }));
+        AssertSame((q, r) => q.IntersectBy(r.Select(y => new { Key = y.Id, y.Name }), x => new { x.Key, x.Name }));
+    }
+
+    [Fact]
+    public void A_Whole_Entity_Of_The_Other_Side()
+    {
+        AssertSame((q, r) => q.Take(3).Zip(from x in q from y in r select new { x, y }, (_, p) => p.x));
+        AssertSame((q, r) => q.Take(3).Zip(from x in q from y in r select new { x, y }, (_, p) => p.y));
+        AssertSame((q, r) => r.Join(from x in q join y in r on x.Id equals y.Id select new { x, y }, a => a.Id, p => p.y.Id, (_, p) => p.x));
+        AssertSame((q, r) => from a in r from p in (from x in q join y in r on x.Id equals y.Id select new { x, y }) select p.y);
+        AssertSame((q, r) => from a in r from p in (from x in q join y in r on x.Id equals y.Id select new { x, y }) where p.y.Id == a.Id select p.x);
+        AssertSame((q, r) => r.LeftJoin(from x in q join y in r on x.Id equals y.Id where x.Id > 1 select new { x, y }, a => a.Id, p => p.y.Id, (_, p) => p == null ? null : p.y));
+    }
+
+    [Fact]
+    public void Steps_Over_Values_Of_Columns_Named_Differently()
+    {
+        AssertSame((q, r) => q.Select(x => x.V).Concat(r.Select(y => y.Id)).Where(v => v > 2));
+        AssertSame((q, r) => q.Select(x => x.V).Union(r.Select(y => y.Id)).Where(v => v > 2));
+        AssertSame((q, _) => q.Select(x => x.V).Append(3).Where(v => v > 2));
+        AssertSame((q, _) => q.Select(x => x.V).Prepend(3).Where(v => v > 2));
+        AssertSame((q, _) => q.Select(x => x.Name).Append("w").Where(v => v != "a"));
+        AssertSame((q, r) => q.Select(x => x.V).Concat(r.Select(y => y.Id)).Where(v => v > 2).Sum());
+    }
+
+    [Fact]
+    public void OfType_Drops_Nulls()
+    {
+        AssertSame((q, _) => q.Select(x => x.Opt).OfType<int>());
+        AssertSame((q, _) => q.Select(x => x.Opt).OfType<int?>());
+        AssertSame((q, _) => q.Select(x => x.Opt).OfType<object>());
+        AssertSame((q, _) => q.Select(x => x.Opt).OfType<int>().Count());
+        AssertSame((q, _) => q.Select(x => x.Opt).OfType<int>().Where(v => v > 1).Select(v => v + 1));
+        AssertSame((q, _) => q.Select(x => x.V).OfType<object>());
+        AssertSame((q, _) => q.Select(x => x.V).OfType<long>());
+        AssertSame((q, _) => q.Select(x => x.Opt == null ? null : x.Name).OfType<string>());
+        AssertSame((q, _) => q.OfType<NrRow>().Take(2));
+        AssertSame((q, r) => q.LeftJoin(r, x => x.Id, y => y.Id, (_, y) => y).OfType<NrOther>());
+        AssertSame((q, r) => q.LeftJoin(r, x => x.Id, y => y.Id, (_, y) => y).OfType<NrOther>().Count());
+    }
+
+    [Fact]
+    public void Tuples_Are_Ordered_By_All_Their_Members()
+    {
+        AssertSame((q, _) => q.Select(x => ValueTuple.Create(x.Key, x.V)).Order());
+        AssertSame((q, _) => q.Select(x => ValueTuple.Create(x.Opt, x.V)).Order());
+        AssertSame((q, _) => q.Select(x => ValueTuple.Create(x.Opt, x.V)).OrderDescending());
+        AssertSame((q, _) => q.Select(x => Tuple.Create(x.Key, x.Name, x.V)).Order());
+        AssertSame((q, _) => q.OrderBy(x => ValueTuple.Create(x.Key, x.V)));
+        AssertSame((q, _) => q.OrderByDescending(x => ValueTuple.Create(x.Opt, x.V)));
+        AssertSame((q, _) => q.OrderBy(x => x.Name).ThenByDescending(x => ValueTuple.Create(x.Key, x.V)));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).OrderBy(g => ValueTuple.Create(g.Count(), g.Key)).Select(g => g.Key));
+    }
+}

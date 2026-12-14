@@ -1,7 +1,9 @@
 namespace Kaminari.Samidare.IR
 
 open System
+open System.Linq.Expressions
 open Kaminari.Samidare
+open Kaminari.Sazanami.Marshalling
 open Kaminari.Samidare.IR.StageContext
 
 /// Constructs pure symbolic LogicalPlan relational trees from LINQ query stages.
@@ -38,6 +40,10 @@ module internal TreeBuilder =
                 RowShape = RowShape.Empty
                 RowsMayBeMissing = true
             }
+
+        /// Whether the elements before the stage that `tail` follows may be missing.
+        let mayBeMissingBefore (tail: LinqStage list) =
+            MissingRows.mayBeRows false ClientResidual.None (List.take (max 0 (stages.Length - tail.Length - 1)) stages)
 
         /// Compiles the remaining stages onto the state: natively while the rows stay native, as client row
         /// operations once a client step has run, and not at all once LINQ-to-Objects has taken over.
@@ -183,10 +189,20 @@ module internal TreeBuilder =
                         SetStages.explode env processStages state rowShape tail colLam resSelOpt
 
                     | LinqStage.OfType(sourceType, targetType) ->
-                        if not (targetType.IsAssignableFrom sourceType || sourceType.IsAssignableFrom targetType) then
+                        let core (t: Type) = match Nullable.GetUnderlyingType t with null -> t | u -> u
+                        if not ((core targetType).IsAssignableFrom(core sourceType) || (core sourceType).IsAssignableFrom(core targetType)) then
                             processStages { state with Plan = LogicalPlan.Filter(state.Plan, ScalarExpr.Literal(LiteralValue.Bool false)) } rowShape tail
-                        else
+                        elif not (ClrTypeHelper.AcceptsNull sourceType) then
                             processStages state rowShape tail
+                        else
+                            // A null is of no type.
+                            let element = Expression.Parameter(sourceType, "x")
+                            let isThere = Expression.NotEqual(element, Expression.Constant(null, sourceType))
+                            match ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape sourceType element.Name state.Plan) isThere with
+                            | Some isThere -> processStages { state with Plan = LogicalPlan.Filter(state.Plan, isThere) } rowShape tail
+                            // Rows that do not tell whether they stand for a missing element.
+                            | None when mayBeMissingBefore tail -> processStages (fallback state) rowShape tail
+                            | None -> processStages state rowShape tail
 
                     | LinqStage.Cast _ -> processStages state rowShape tail
 
