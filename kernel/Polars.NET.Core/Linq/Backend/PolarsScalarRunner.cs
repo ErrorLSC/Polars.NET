@@ -92,5 +92,5 @@ internal static class PolarsScalarRunner
 
     /// <summary>Executes a planned scalar query and applies its managed post-processing.</summary>
     public static T Execute<T>(IDataFrameMaterializer mat, PlannedScalar<T> planned) =>
-        planned.Query.Finish.Invoke(Run(mat, planned.Sources, planned.Query.Terminal));
+        planned.Query.Finish.Invoke(Run(mat.WithRows(planned.RowsMayBeMissing), planned.Sources, planned.Query.Terminal));
 }

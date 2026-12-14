@@ -791,7 +791,7 @@ module internal PipelineStageParser =
 
     /// Recursively flattens a LINQ expression tree into a linear sequence of LinqStage values.
     /// The sequence a chain of query operators starts from.
-    let rec private sequenceRoot (e: Expression) : Expression =
+    let rec sequenceRoot (e: Expression) : Expression =
         match ExpressionPatterns.unwrap e with
         | :? MethodCallExpression as mc when
             isNull mc.Object && mc.Arguments.Count > 0

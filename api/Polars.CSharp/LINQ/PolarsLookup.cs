@@ -48,6 +48,7 @@ internal sealed class PolarsPartitionEnumerator<TElement> : IEnumerator<TElement
 /// </summary>
 public sealed class PolarsGrouping<TKey, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement> : IGrouping<TKey, TElement>, IReadOnlyList<TElement>
 {
+    private readonly NullFolding _folding;
     private ArrowBatchCursor<TElement>? _cursor;
 
     public TKey Key { get; }
@@ -63,7 +64,7 @@ public sealed class PolarsGrouping<TKey, [DynamicallyAccessedMembers(Dynamically
     public int Count => checked((int)DataFrame.Height);
 
     private ArrowBatchCursor<TElement> EnsureCursor()
-        => _cursor ??= DataFrameRowMapper<TElement>.CreateCursor(DataFrame.Handle, foldNulls: true);
+        => _cursor ??= DataFrameRowMapper<TElement>.CreateCursor(DataFrame.Handle, _folding);
 
     public TElement this[int index]
     {
@@ -75,8 +76,9 @@ public sealed class PolarsGrouping<TKey, [DynamicallyAccessedMembers(Dynamically
         }
     }
 
-    internal PolarsGrouping(TKey key, DataFrame df)
+    internal PolarsGrouping(TKey key, DataFrame df, NullFolding folding)
     {
+        _folding = folding;
         Key = key;
         DataFrame = df;
     }

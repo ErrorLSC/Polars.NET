@@ -7,6 +7,7 @@ using Polars.NET.Core.Linq;
 using Kaminari.Samidare;
 using Polars.NET.Core.Linq.Backend;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
 
 namespace Polars.CSharp.Linq;
@@ -140,6 +141,7 @@ public static partial class LinqExtensions
         }
 
         // 6. Groups in the order their keys first appear (partitions keep that order)
+        var folding = QueryCompiler.MaySelectMissing(source.Expression, elementSelector) ? NullFolding.All : NullFolding.Nested;
         var groups = new List<PolarsGrouping<TKey, TElement>>(partitions.Length);
 
         foreach (var partDf in partitions)
@@ -167,7 +169,7 @@ public static partial class LinqExtensions
             var finalDf = elemExprs is not null
                 ? partDf.Select(elemExprs)
                 : tempKeyCols.Count > 0 ? partDf.Drop([.. tempKeyCols]) : partDf;
-            groups.Add(new PolarsGrouping<TKey, TElement>(key, finalDf));
+            groups.Add(new PolarsGrouping<TKey, TElement>(key, finalDf, folding));
         }
 
         return new PolarsLookup<TKey, TElement>(groups, comparer);

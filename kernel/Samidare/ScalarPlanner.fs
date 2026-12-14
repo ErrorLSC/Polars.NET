@@ -71,6 +71,8 @@ type PlannedScalar<'T> =
     {
         Query: ScalarQuery<'T>
         Sources: SourceBinding array
+        /// Whether a row the terminal reads may stand for a missing element (CompiledLogicalQuery.RowsMayBeMissing).
+        RowsMayBeMissing: bool
     }
 
 /// Resolved predicate: native pushdown as a symbolic ScalarExpr, or a composed managed predicate.
@@ -89,6 +91,8 @@ type internal ScalarSource =
         /// True when the plan's rows are a transparent identifier whose entities are still flat columns
         /// (CompiledLogicalQuery.RowShape): its rows are read through the enumerated source, which packs them.
         HasRowScopes: bool
+        /// CompiledLogicalQuery.RowsMayBeMissing.
+        RowsMayBeMissing: bool
     }
 
 /// Pure planner for LINQ scalar & single-row terminal operations
@@ -297,11 +301,10 @@ module internal ScalarPlanner =
         (backend: IQueryBackend)
         (sources: SourceRegistry)
         (provider: IQueryProvider)
+        (sourceCache: Dictionary<Expression, ScalarSource>)
         (expression: Expression)
         : ScalarQuery<'TResult> =
         let targetType = typeof<'TResult>
-
-        let sourceCache = Dictionary<Expression, ScalarSource>(HashIdentity.Reference)
 
         let resolveSource (src: Expression) : ScalarSource =
             match sourceCache.TryGetValue src with
@@ -316,6 +319,7 @@ module internal ScalarPlanner =
                             RequiresClientEvaluation = requiresClientEvaluation
                             ClientProjection = clientProjOpt
                             HasRowScopes = not compiled.RowShape.IsEmpty
+                            RowsMayBeMissing = compiled.RowsMayBeMissing
                         }
                     | _ -> failwithf "Unable to extract a logical plan from query source: %A" src
                 sourceCache.[src] <- resolved
@@ -790,5 +794,11 @@ module internal ScalarPlanner =
     let plan<'TResult> (backend: IQueryBackend) (provider: IQueryProvider) (expression: Expression) : PlannedScalar<'TResult> =
         use _scope = CompilationScope.Enter backend
         let sources = SourceRegistry()
-        let query = planWith<'TResult> backend sources provider expression
-        { Query = query; Sources = sources.ToArray() }
+        let read = Dictionary<Expression, ScalarSource>(HashIdentity.Reference)
+        let query = planWith<'TResult> backend sources provider read expression
+        let mayMiss =
+            match query.Terminal, expression with
+            // The rows of the other plan are read alike.
+            | ScalarTerminal.Rows(_, RowsOp.SequenceEqualPlan _), (:? MethodCallExpression as call) -> MissingRows.mayBeIn call.Arguments.[1]
+            | _ -> false
+        { Query = query; Sources = sources.ToArray(); RowsMayBeMissing = mayMiss || read.Values |> Seq.exists _.RowsMayBeMissing }

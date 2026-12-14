@@ -39,6 +39,11 @@ public interface IPolarsSchema : IDisposable, IReadOnlyDictionary<string, IPolar
 
 public interface IDataFrameMaterializer
 {
+    /// <summary>
+    /// The materializer for a query whose rows may stand for missing elements, or may not: a row whose columns are all null
+    /// is read as null in the former, as an object of nulls in the latter.
+    /// </summary>
+    IDataFrameMaterializer WithRows(bool mayBeMissing);
     IEnumerable<T> Materialize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrameHandle handle);
     T MaterializeScalar<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrameHandle handle);
     TAccum Aggregate<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource, TAccum>(

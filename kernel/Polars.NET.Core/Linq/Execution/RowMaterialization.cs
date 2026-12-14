@@ -80,8 +80,8 @@ internal static class RowMaterialization
         if (compiled.RowShape.IsEmpty) return compiled;
         return QueryCompiler.PackRow(compiled.RowShape, compiled.Plan, MaterializedRowType(targetType, stages)) switch
         {
-            RowPacking.Packed packed => new CompiledLogicalQuery(packed.Item, compiled.Sources, compiled.Residual, RowShape.Empty),
-            { IsUnresolvable: true } => new CompiledLogicalQuery(compiled.Plan, compiled.Sources, ClientResidual.LinqToObjects, compiled.RowShape),
+            RowPacking.Packed packed => new CompiledLogicalQuery(packed.Item, compiled.Sources, compiled.Residual, RowShape.Empty, compiled.RowsMayBeMissing),
+            { IsUnresolvable: true } => new CompiledLogicalQuery(compiled.Plan, compiled.Sources, ClientResidual.LinqToObjects, compiled.RowShape, compiled.RowsMayBeMissing),
             _ => compiled,
         };
     }

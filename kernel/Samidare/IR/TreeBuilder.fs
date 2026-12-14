@@ -36,6 +36,7 @@ module internal TreeBuilder =
                 Sources = [||]
                 Residual = ClientResidual.None
                 RowShape = RowShape.Empty
+                RowsMayBeMissing = true
             }
 
         /// Compiles the remaining stages onto the state: natively while the rows stay native, as client row
@@ -238,4 +239,8 @@ module internal TreeBuilder =
             | ClientResidual.RowOps _ when needsLinqToObjects -> fallback finalState
             | _ -> finalState
 
-        { completed with Sources = sources.ToArray() }
+        // Groups chosen in the engine: the plan's rows are those to group.
+        let rowStages = if isGrouping then GroupSteps.split stages |> Option.map fst |> Option.defaultValue stages else stages
+        { completed with
+            Sources = sources.ToArray()
+            RowsMayBeMissing = MissingRows.mayBeRows isGrouping completed.Residual rowStages }

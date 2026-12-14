@@ -1193,6 +1193,9 @@ type CompiledLogicalQuery =
         /// materializes the elements packs those entities first (EntityPacking.packRow), while one that grafts
         /// the plan reads the flat columns.
         RowShape: RowShape
+        /// Whether a row whose columns are all null may stand for a missing element (an outer join's other side), which
+        /// is read as null. Where it may not, such a row is an object of nulls (`new { x.Optional }`).
+        RowsMayBeMissing: bool
     }
 
 /// Statistics a table source may offer the optimizer. They steer plan choices only, never results.

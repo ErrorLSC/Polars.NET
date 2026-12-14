@@ -306,19 +306,17 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
     }
 
     /// <summary>
-    /// The mapper of rows of <paramref name="schema"/>. With <paramref name="foldNulls"/>, an object whose mapped columns
-    /// are all null is null (the row itself, a tuple's element, a nested record), as a query's outer join leaves a
-    /// missing side; without it (data read as rows), it is an object of nulls.
+    /// The mapper of rows of <paramref name="schema"/>, which reads objects of nulls alone as <paramref name="folding"/> says.
     /// </summary>
-    public static CompiledArrowRowMapper<T> GetOrCreate(Schema schema, bool foldNulls = false)
+    public static CompiledArrowRowMapper<T> GetOrCreate(Schema schema, NullFolding folding = NullFolding.None)
     {
-        string signature = ComputeSchemaSignature(schema) + (foldNulls ? "|fold" : "");
+        string signature = ComputeSchemaSignature(schema) + folding switch { NullFolding.None => "", NullFolding.Nested => "|nested", _ => "|all" };
         if (Cache.TryGetValue(signature, out var cached))
         {
             return cached;
         }
 
-        var compiled = BuildMapper(schema, foldNulls);
+        var compiled = BuildMapper(schema, folding);
         return Cache.GetOrAdd(signature, compiled);
     }
 
@@ -329,16 +327,16 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         => new(null, ownsBatch: false, [], static (_, _) => default!, 0);
 
     /// <summary>
-    /// Creates a row cursor over an existing Arrow RecordBatch (<paramref name="foldNulls"/>: see <see cref="GetOrCreate"/>).
+    /// Creates a row cursor over an existing Arrow RecordBatch (<paramref name="folding"/>: see <see cref="GetOrCreate"/>).
     /// </summary>
-    public static ArrowBatchCursor<T> CreateCursor(RecordBatch batch, bool ownsBatch = false, bool foldNulls = false)
+    public static ArrowBatchCursor<T> CreateCursor(RecordBatch batch, bool ownsBatch = false, NullFolding folding = NullFolding.None)
     {
         if (batch.Length == 0)
         {
             return new ArrowBatchCursor<T>(batch, ownsBatch, [], static (_, _) => default!, 0);
         }
 
-        var mapper = GetOrCreate(batch.Schema, foldNulls);
+        var mapper = GetOrCreate(batch.Schema, folding);
         var accessors = mapper.CreateAccessors();
         mapper.BindBatch(accessors, batch);
         return new ArrowBatchCursor<T>(batch, ownsBatch, accessors, mapper.HydrateRow, batch.Length);
@@ -424,8 +422,9 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             : [.. t.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name)];
     }
 
-    private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, bool foldNulls)
+    private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding)
     {
+        bool foldNulls = folding != NullFolding.None;
         var targetType = typeof(T);
         var accessorsParam = Expression.Parameter(typeof(ColumnAccessor[]), "accessors");
         var idxParam = Expression.Parameter(typeof(int), "rowIndex");
@@ -613,7 +612,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             return false;
         }
 
-        Expression BuildSingleObjectExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type objTargetType, int tupleIndex)
+        Expression BuildSingleObjectExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type objTargetType, int tupleIndex, bool folds)
         {
             var underlyingNullable = Nullable.GetUnderlyingType(objTargetType);
             bool isOpt = IsFSharpOption(objTargetType);
@@ -825,7 +824,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             }
 
             // Outer Join Null folding: If target accepts null and all mapped columns are null in current row, fold to null/None/ValueNone
-            if (foldNulls && isNullable && usedColIndices.Count > 0)
+            if (folds && isNullable && usedColIndices.Count > 0)
             {
                 var distinctCols = usedColIndices.Distinct().ToArray();
                 var allNullExpr = distinctCols
@@ -930,7 +929,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 return Expression.Default(subType);
             }
 
-            return BuildSingleObjectExpr(subType, tupleIdx);
+            return BuildSingleObjectExpr(subType, tupleIdx, foldNulls);
         }
 
         Expression rootExpr;
@@ -995,7 +994,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         // Branch 3: Standard single object, F# record, or C# record/class/struct
         else
         {
-            rootExpr = BuildSingleObjectExpr(targetType, 0);
+            rootExpr = BuildSingleObjectExpr(targetType, 0, folding == NullFolding.All);
         }
 
         try

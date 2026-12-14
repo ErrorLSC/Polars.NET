@@ -75,6 +75,7 @@
     <Compile Include="QueryCache/QueryPlanCache.fs" />
     <Compile Include="Pipeline/PipelineTypes.fs" />
     <Compile Include="Pipeline/PipelineStageParser.fs" />
+    <Compile Include="Pipeline/MissingRows.fs" />
     <Compile Include="IR/EntityPacking.fs" />
     <Compile Include="IR/Building/TransparentScopes.fs" />
     <Compile Include="IR/Building/ProjectionExtraction.fs" />

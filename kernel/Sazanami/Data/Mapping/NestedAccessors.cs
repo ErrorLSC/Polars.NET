@@ -231,7 +231,7 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         else
         {
             var structSchema = new Schema(structType.Fields, null);
-            _compiledMapper = ArrowRowMapper<T>.GetOrCreate(structSchema, foldNulls && !IsBuiltOfValues(targetType));
+            _compiledMapper = ArrowRowMapper<T>.GetOrCreate(structSchema, foldNulls && !IsBuiltOfValues(targetType) ? NullFolding.All : NullFolding.None);
             _childAccessors = _compiledMapper.CreateAccessors();
         }
 

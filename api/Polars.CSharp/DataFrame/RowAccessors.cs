@@ -32,9 +32,9 @@ public ref struct DataFrameRowEnumerator<[DynamicallyAccessedMembers(Dynamically
     private T? _current;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal DataFrameRowEnumerator(DataFrame df, bool foldNulls = false)
+    internal DataFrameRowEnumerator(DataFrame df, NullFolding folding = NullFolding.None)
     {
-        _cursor = DataFrameRowMapper<T>.CreateCursor(df.Handle, foldNulls);
+        _cursor = DataFrameRowMapper<T>.CreateCursor(df.Handle, folding);
         Length = _cursor.Length;
         _index = -1L;
         _current = default;
@@ -269,20 +269,19 @@ public sealed class PolarsRowEnumerable<[DynamicallyAccessedMembers(DynamicallyA
     public int Count => checked((int)_df.Height);
     public bool IsReadOnly => true;
 
-    // With foldNulls (query results), an object whose mapped columns are all null is null, as an outer join leaves a
-    // missing side; a frame's rows are objects of nulls.
-    private readonly bool _foldNulls;
+    // None for a frame's rows, which are objects of nulls; a query's rows may be missing elements.
+    private readonly NullFolding _folding;
 
-    internal PolarsRowEnumerable(DataFrame df, bool foldNulls = false)
+    internal PolarsRowEnumerable(DataFrame df, NullFolding folding = NullFolding.None)
     {
         _df = df;
-        _foldNulls = foldNulls;
+        _folding = folding;
     }
 
     public void CopyTo(T[] array, int arrayIndex)
     {
         ArgumentNullException.ThrowIfNull(array);
-        using var cursor = DataFrameRowMapper<T>.CreateCursor(_df.Handle, _foldNulls);
+        using var cursor = DataFrameRowMapper<T>.CreateCursor(_df.Handle, _folding);
         int len = cursor.Length;
         if (arrayIndex < 0 || arrayIndex + len > array.Length)
             throw new ArgumentOutOfRangeException(nameof(arrayIndex));
@@ -299,13 +298,13 @@ public sealed class PolarsRowEnumerable<[DynamicallyAccessedMembers(DynamicallyA
     public bool Remove(T item) => throw new NotSupportedException();
 
     // Fast-path: duck-typed struct enumerator for foreach loops (Zero heap allocation)
-    public Enumerator GetEnumerator() => new(_df, _foldNulls);
+    public Enumerator GetEnumerator() => new(_df, _folding);
 
     // Generic interface fallback
-    IEnumerator<T> IEnumerable<T>.GetEnumerator() => new Enumerator(_df, _foldNulls);
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => new Enumerator(_df, _folding);
 
     // Non-generic interface fallback
-    IEnumerator IEnumerable.GetEnumerator() => new Enumerator(_df, _foldNulls);
+    IEnumerator IEnumerable.GetEnumerator() => new Enumerator(_df, _folding);
 
     public struct Enumerator : IEnumerator<T>
     {
@@ -314,9 +313,9 @@ public sealed class PolarsRowEnumerable<[DynamicallyAccessedMembers(DynamicallyA
         private long _index;
         private T? _current;
 
-        internal Enumerator(DataFrame df, bool foldNulls)
+        internal Enumerator(DataFrame df, NullFolding folding)
         {
-            _cursor = DataFrameRowMapper<T>.CreateCursor(df.Handle, foldNulls);
+            _cursor = DataFrameRowMapper<T>.CreateCursor(df.Handle, folding);
             _height = _cursor.Length;
             _index = -1L;
             _current = default;

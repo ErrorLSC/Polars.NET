@@ -211,6 +211,9 @@ type QueryCompiler =
             true
         | None -> false
 
+    /// Whether an element `selector` gives for an element of `sequence` may be missing (CompiledLogicalQuery.RowsMayBeMissing).
+    static member MaySelectMissing(sequence: Expression, selector: LambdaExpression) : bool = MissingRows.maySelect sequence selector
+
     /// Whether a query's element type is a group (IGrouping, or what a GroupJoin yields).
     static member IsGroupingType(t: Type) : bool = isGroupingType t
 

@@ -211,14 +211,14 @@ public sealed class PolarsQuery<T>
     /// Compiles the pipeline into the native LazyFrameHandle, the managed residual and the normalized stages, enforcing
     /// the client evaluation policy.
     /// </summary>
-    private (LazyFrameHandle NativeLf, ClientResidual Residual, FSharpList<LinqStage> Stages) GetCompiledPlan()
+    private (LazyFrameHandle NativeLf, ClientResidual Residual, FSharpList<LinqStage> Stages, IDataFrameMaterializer Materializer) GetCompiledPlan()
     {
         var (pipeline, compiled) = CompileForMaterialization();
         var nativeLf = PolarsPhysicalLowerer.LowerPlan(compiled.Sources, compiled.Plan);
         // The query's text only goes into a warning or an exception; rendering a large query costs.
         QueryCompiler.EnforcePipelinePolicy(
             PolarsQueryBackend.Instance, "QueryExecution", compiled.Residual.IsLinqToObjects && !pipeline.StepsOverGroups, pipeline.FallbackDiagnostic, compiled.Residual, () => _expression.ToString());
-        return (nativeLf, compiled.Residual, pipeline.Stages);
+        return (nativeLf, compiled.Residual, pipeline.Stages, _materializer.WithRows(compiled.RowsMayBeMissing));
     }
 
     /// <summary>
@@ -228,13 +228,13 @@ public sealed class PolarsQuery<T>
     internal PreparedQuery<T> Prepare()
     {
         if (_upcastSource.Value is not null) throw new InvalidOperationException("Prepare does not support queries that upcast their elements.");
-        var (nativeLf, residual, stages) = GetCompiledPlan();
+        var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         if (residual.IsLinqToObjects)
         {
             nativeLf.Dispose();
             throw new InvalidOperationException("Prepare needs a natively executable query; this one falls back to LINQ-to-Objects.");
         }
-        return new PreparedQuery<T>(nativeLf, residual, stages, _materializer);
+        return new PreparedQuery<T>(nativeLf, residual, stages, materializer);
     }
 
     /// <summary>Compiles pipeline and builds the target LogicalPlan IR tree.</summary>
@@ -253,17 +253,17 @@ public sealed class PolarsQuery<T>
     private IEnumerable<T> ExecuteQuery()
     {
         if (_upcastSource.Value is { } rows) return ((IEnumerable)rows).Cast<T>();
-        var (nativeLf, residual, stages) = GetCompiledPlan();
+        var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         return residual.IsLinqToObjects
             ? InMemoryExecution.Execute<T>(_provider, EffectiveExpression())
-            : RowMaterialization.Materialize<T>(_materializer, stages, residual, RowMaterialization.Collect(nativeLf, stages));
+            : RowMaterialization.Materialize<T>(materializer, stages, residual, RowMaterialization.Collect(nativeLf, stages));
     }
 
     /// <summary>Compiles pipeline to LazyFrameHandle. If client fallback, predicates or projections exist, materializes and transposes back.</summary>
     public LazyFrameHandle CompileToLazyFrameHandle()
     {
         if (_upcastSource.Value is { } rows) return ((IPolarsPlanSource)rows).GetCompiledLazyFrameHandle();
-        var (nativeLf, residual, _) = GetCompiledPlan();
+        var (nativeLf, residual, _, _) = GetCompiledPlan();
         return CanCollectNativeDirectly(nativeLf, residual)
             ? nativeLf
             : PolarsWrapper.DataFrameToLazy(DataFrameBuilder.FromRows(ExecuteQuery()));
@@ -274,7 +274,7 @@ public sealed class PolarsQuery<T>
     {
         if (_upcastSource.Value is { } rows)
             return (DataFrameHandle)rows.GetType().GetMethod(nameof(CompileToDataFrameHandle))!.Invoke(rows, [])!;
-        var (nativeLf, residual, stages) = GetCompiledPlan();
+        var (nativeLf, residual, stages, _) = GetCompiledPlan();
         if (stages.Any(s => s is LinqStage.Chunk))
             throw new InvalidOperationException(
                 "Cannot materialize a chunked sequence (IEnumerable<T[]>) into a single flat DataFrame. "
@@ -341,7 +341,7 @@ public sealed class PolarsQuery<T>
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var (nativeLf, residual, stages) = GetCompiledPlan();
+        var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         // Residual row operations are row-local, so they can be applied batch by batch.
         bool canStreamBatches =
             _upcastSource.Value is null
@@ -349,7 +349,7 @@ public sealed class PolarsQuery<T>
             && !_isGrouping
             && !stages.Any(QueryCompiler.IsPostCollect);
         return canStreamBatches
-            ? AsyncQueryEnumerator.OfBatchStream(cancellationToken, nativeLf, df => RowMaterialization.MaterializeFlatRows<T>(_materializer, df, residual))
+            ? AsyncQueryEnumerator.OfBatchStream(cancellationToken, nativeLf, df => RowMaterialization.MaterializeFlatRows<T>(materializer, df, residual))
             : AsyncQueryEnumerator.OfDeferredRows(cancellationToken, ExecuteQuery);
     }
 }

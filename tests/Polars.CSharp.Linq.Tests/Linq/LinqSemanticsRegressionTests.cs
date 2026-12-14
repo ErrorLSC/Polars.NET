@@ -1985,14 +1985,13 @@ public partial class LinqSemanticsRegressionTests
     [Fact]
     public void Row_HasValue_Without_A_Non_Nullable_Member_Is_Not_Probed()
     {
-        // No member column can tell the row's presence, so the projection runs on the client. Known pre-existing
-        // limitation: an entity is stored as flat columns without a presence bit, and the materializer reads an
-        // all-null row as a null Nullable<struct>, so (null, null) gives false where LINQ to Objects gives true.
+        // No member column can tell the row's presence, so the projection runs on the client. The rows of a table are all
+        // there, also one of nulls alone.
         AllNullable[] rows = [new(1, "a"), new(null, null)];
         using var df = DataFrame.From(rows);
         var q = df.AsQueryable(rows).Select(x => (AllNullable?)x).Select(x => x.HasValue);
         Assert.DoesNotContain("100% Native Pushdown", q.Explain());
-        Assert.Equal([true, false], q.ToList());
+        Assert.Equal([true, true], q.ToList());
     }
 
     [Fact]

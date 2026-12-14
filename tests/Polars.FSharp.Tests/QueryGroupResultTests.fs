@@ -7,6 +7,10 @@ open Polars.FSharp.Query
 
 type GrfRow = { Id: int; Name: string; V: int }
 
+type GrfOptional = { Id: int; Key: int; Opt: int option }
+
+type GrfOptions = { A: int option; B: string option }
+
 /// <summary>
 /// F# queries whose elements are groups, orderings after others, and the elements of each group: the results are those of
 /// the same query over the records in memory.
@@ -75,3 +79,19 @@ module QueryGroupResultTests =
         check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Take(2).OrderBy(fun x -> x.V).Select(fun x -> x.Id).ToList() |> List.ofSeq) })
         check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Key, g.Select(fun x -> x.V) |> List.ofSeq) })
         check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Skip(1).Select(fun x -> x.V) |> Array.ofSeq |> List.ofArray) })
+
+    [<Fact>]
+    let ``A row the query builds is there, also of nulls alone`` () =
+        let rows = [| { Id = 1; Key = 3; Opt = None }; { Id = 2; Key = 5; Opt = Some 1 }; { Id = 3; Key = 1; Opt = None } |]
+        let check (query: IQueryable<GrfOptional> -> IQueryable<'T>) =
+            use frame = DataFrame.ofRecords rows
+            Assert.Equal<'T list>(query (rows.AsQueryable()) |> List.ofSeq, query (frame.AsQueryable<GrfOptional>()) |> List.ofSeq)
+        check (fun s -> query { for r in s do select { A = r.Opt; B = None } })
+        check (fun s -> query { for r in s do select {| A = r.Opt |} })
+        check (fun s -> query { for r in s do select (r.Opt, r.Opt) })
+        check (fun s -> query { for r in s do select (r.Id, { A = r.Opt; B = None }) })
+        check (fun s -> query { for r in s do select r.Opt })
+        check (fun s -> query { for r in s do groupBy r.Key into g; select {| M = g.Max(fun r -> r.Opt) |} })
+        // The other side of an outer join is missing.
+        check (fun s -> query { for r in s do leftOuterJoin t in s on (r.Id = t.Key) into g; for t in g.DefaultIfEmpty() do select t })
+        check (fun s -> query { for r in s do leftOuterJoin t in s on (r.Id = t.Key) into g; for t in g.DefaultIfEmpty() do select (r.Id, t) })

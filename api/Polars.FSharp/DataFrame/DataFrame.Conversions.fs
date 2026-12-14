@@ -38,12 +38,12 @@ type RowEnumerator<'T> =
     val mutable private _current: 'T
 
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
-    internal new(df: DataFrame) = RowEnumerator<'T>(df, false)
+    internal new(df: DataFrame) = RowEnumerator<'T>(df, NullFolding.None)
 
-    /// <summary>With foldNulls (query results), an object whose mapped columns are all null is null (an outer join's missing side).</summary>
+    /// <summary>Reads objects of nulls alone as <paramref name="folding"/> says.</summary>
     [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
-    internal new(df: DataFrame, foldNulls: bool) =
-        let cursor = DataFrameRowMapper<'T>.CreateCursor(df.Handle, foldNulls)
+    internal new(df: DataFrame, folding: NullFolding) =
+        let cursor = DataFrameRowMapper<'T>.CreateCursor(df.Handle, folding)
 
         {
             _df = df
@@ -746,7 +746,12 @@ module DataFrameConversions =
 
             this.Rows<'T>().ToList()
 
-type FSharpRowCursorMaterializer() =
+type FSharpRowCursorMaterializer internal (folding: NullFolding) =
+    static let rowsPresent = FSharpRowCursorMaterializer(NullFolding.Nested)
+    static let mayMiss = FSharpRowCursorMaterializer(NullFolding.All)
+
+    new() = FSharpRowCursorMaterializer(NullFolding.All)
+
     static member handleEmptySequence<'TSource>() : 'TSource =
         let t = typeof<'TSource>
 
@@ -756,9 +761,11 @@ type FSharpRowCursorMaterializer() =
             invalidOp "Sequence contains no elements."
 
     interface IDataFrameMaterializer with
+        member _.WithRows(mayBeMissing: bool) : IDataFrameMaterializer = if mayBeMissing then mayMiss else rowsPresent
+
         member _.Materialize<'T>(handle: DataFrameHandle) : IEnumerable<'T> =
             seq {
-                use cursor = DataFrameRowMapper<'T>.CreateCursor(handle, true)
+                use cursor = DataFrameRowMapper<'T>.CreateCursor(handle, folding)
                 let len = cursor.Length
 
                 for rowIdx = 0 to len - 1 do
@@ -791,7 +798,7 @@ type FSharpRowCursorMaterializer() =
             (handle: DataFrameHandle, seed: 'TAccum, folder: Func<'TAccum, 'TSource, 'TAccum>)
             : 'TAccum =
             use df = new DataFrame(handle)
-            let mutable enumerator = RowEnumerator<'TSource>(df, true)
+            let mutable enumerator = RowEnumerator<'TSource>(df, folding)
 
             let mutable acc = seed
 
@@ -818,7 +825,7 @@ type FSharpRowCursorMaterializer() =
             let dict = Dictionary<'TKey, 'TAccum>(comparer)
 
             if df.Height > 0L then
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
 
                 while enumerator.MoveNext() do
                     let current = enumerator.Current
@@ -848,7 +855,7 @@ type FSharpRowCursorMaterializer() =
             let dict = Dictionary<'TKey, 'TAccum>(comparer)
 
             if df.Height > 0L then
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
 
                 while enumerator.MoveNext() do
                     let current = enumerator.Current
@@ -870,7 +877,7 @@ type FSharpRowCursorMaterializer() =
 
             seq {
                 if df.Height > 0L then
-                    let mutable enumerator = RowEnumerator<'T>(df, true)
+                    let mutable enumerator = RowEnumerator<'T>(df, folding)
                     let buffer = ResizeArray<'T> chunkSize
 
                     while enumerator.MoveNext() do
@@ -890,7 +897,7 @@ type FSharpRowCursorMaterializer() =
             if df.Height = 0L then
                 false
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
 
                 if isNull (box predicate) then
                     enumerator.MoveNext()
@@ -911,7 +918,7 @@ type FSharpRowCursorMaterializer() =
             if df.Height = 0L then
                 true
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable allMatched = true
 
                 while allMatched && enumerator.MoveNext() do
@@ -922,12 +929,12 @@ type FSharpRowCursorMaterializer() =
 
         member _.First<'TSource>(handle: DataFrameHandle, predicate: Func<'TSource, bool>) : 'TSource =
             use df = new DataFrame(handle)
-            let enumerator = RowEnumerator<'TSource>(df, true)
+            let enumerator = RowEnumerator<'TSource>(df, folding)
 
             if isNull (box predicate) then
                 enumerator.First()
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
                 let mutable result = Unchecked.defaultof<'TSource>
 
@@ -945,14 +952,14 @@ type FSharpRowCursorMaterializer() =
             (handle: DataFrameHandle, predicate: Func<'TSource, bool>, defaultValue: 'TSource)
             : 'TSource =
             use df = new DataFrame(handle)
-            let enumerator = RowEnumerator<'TSource>(df, true)
+            let enumerator = RowEnumerator<'TSource>(df, folding)
 
             if isNull (box predicate) then
                 match enumerator.TryFirstValue() with
                 | ValueSome row -> row
                 | ValueNone -> defaultValue
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
                 let mutable result = defaultValue
 
@@ -965,12 +972,12 @@ type FSharpRowCursorMaterializer() =
 
         member _.Last<'TSource>(handle: DataFrameHandle, predicate: Func<'TSource, bool>) : 'TSource =
             use df = new DataFrame(handle)
-            let enumerator = RowEnumerator<'TSource>(df, true)
+            let enumerator = RowEnumerator<'TSource>(df, folding)
 
             if isNull (box predicate) then
                 enumerator.Last()
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
                 let mutable lastMatch = Unchecked.defaultof<'TSource>
 
@@ -989,14 +996,14 @@ type FSharpRowCursorMaterializer() =
             : 'TSource =
             use df = new DataFrame(handle)
 
-            let enumerator = RowEnumerator<'TSource>(df, true)
+            let enumerator = RowEnumerator<'TSource>(df, folding)
 
             if isNull (box predicate) then
                 match enumerator.TryLastValue() with
                 | ValueSome row -> row
                 | ValueNone -> defaultValue
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
                 let mutable lastMatch = defaultValue
 
@@ -1016,7 +1023,7 @@ type FSharpRowCursorMaterializer() =
             elif height = 0L then
                 0L
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable count = 0L
 
                 while enumerator.MoveNext() do
@@ -1035,12 +1042,12 @@ type FSharpRowCursorMaterializer() =
                 elif height > 1L then
                     invalidOp "Sequence contains more than one element."
                 else
-                    RowEnumerator<'TSource>(df, true).First()
+                    RowEnumerator<'TSource>(df, folding).First()
 
             elif height = 0L then
                 invalidOp "Sequence contains no matching element."
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
                 let mutable matchVal = Unchecked.defaultof<'TSource>
 
@@ -1069,13 +1076,13 @@ type FSharpRowCursorMaterializer() =
                 elif height > 1L then
                     invalidOp "Sequence contains more than one element."
                 else
-                    match RowEnumerator<'TSource>(df, true).TryFirstValue() with
+                    match RowEnumerator<'TSource>(df, folding).TryFirstValue() with
                     | ValueSome row -> row
                     | ValueNone -> defaultValue
             elif height = 0L then
                 defaultValue
             else
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
                 let mutable matchVal = defaultValue
 
@@ -1095,7 +1102,7 @@ type FSharpRowCursorMaterializer() =
 
             use df = new DataFrame(handle)
 
-            RowEnumerator<'TSource>(df, true).Item index
+            RowEnumerator<'TSource>(df, folding).Item index
 
         member _.ElementAtOrDefault<'TSource>(handle: DataFrameHandle, index: int64) : 'TSource =
             if index < 0L then
@@ -1103,7 +1110,7 @@ type FSharpRowCursorMaterializer() =
             else
                 use df = new DataFrame(handle)
 
-                match RowEnumerator<'TSource>(df, true).TryGetValueItem index with
+                match RowEnumerator<'TSource>(df, folding).TryGetValueItem index with
                 | ValueSome row -> row
                 | ValueNone -> Unchecked.defaultof<'TSource>
 
@@ -1121,7 +1128,7 @@ type FSharpRowCursorMaterializer() =
                     else
                         comparer
 
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
                 let mutable found = false
 
                 while not found && enumerator.MoveNext() do
@@ -1147,8 +1154,8 @@ type FSharpRowCursorMaterializer() =
                     else
                         comparer
 
-                let mutable enum1 = RowEnumerator<'TSource>(df1, true)
-                let mutable enum2 = RowEnumerator<'TSource>(df2, true)
+                let mutable enum1 = RowEnumerator<'TSource>(df1, folding)
+                let mutable enum2 = RowEnumerator<'TSource>(df2, folding)
                 let mutable equal = true
 
                 while equal && enum1.MoveNext() && enum2.MoveNext() do
@@ -1175,7 +1182,7 @@ type FSharpRowCursorMaterializer() =
             | :? ICollection<'TSource> as c when df.Height <> int64 c.Count -> false
             | :? IReadOnlyCollection<'TSource> as rc when df.Height <> int64 rc.Count -> false
             | _ ->
-                let mutable enum1 = RowEnumerator<'TSource>(df, true)
+                let mutable enum1 = RowEnumerator<'TSource>(df, folding)
                 use enum2 = second.GetEnumerator()
                 let mutable equal = true
 
@@ -1202,7 +1209,7 @@ type FSharpRowCursorMaterializer() =
                     else
                         comparer
 
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
 
                 if not (enumerator.MoveNext()) then
                     FSharpRowCursorMaterializer.handleEmptySequence<'TSource>()
@@ -1237,7 +1244,7 @@ type FSharpRowCursorMaterializer() =
                     else
                         comparer
 
-                let mutable enumerator = RowEnumerator<'TSource>(df, true)
+                let mutable enumerator = RowEnumerator<'TSource>(df, folding)
 
                 if not (enumerator.MoveNext()) then
                     FSharpRowCursorMaterializer.handleEmptySequence<'TSource>()

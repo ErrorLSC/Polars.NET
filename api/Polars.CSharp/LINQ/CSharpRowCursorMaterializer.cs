@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using Polars.NET.Core;
 using Polars.NET.Core.Helpers;
+using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
 
 namespace Polars.CSharp.Linq;
@@ -9,16 +10,20 @@ namespace Polars.CSharp.Linq;
 /// <summary>
 /// Bridges Polars.NET.Core DataFrameHandle to the strongly-typed zero-allocation C# Row Cursor.
 /// </summary>
-internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
+internal sealed class CSharpRowCursorMaterializer(NullFolding folding) : IDataFrameMaterializer
 {
-    public static readonly CSharpRowCursorMaterializer Instance = new();
+    private static readonly CSharpRowCursorMaterializer RowsPresent = new(NullFolding.Nested);
+
+    public static readonly CSharpRowCursorMaterializer Instance = new(NullFolding.All);
+
+    public IDataFrameMaterializer WithRows(bool mayBeMissing) => mayBeMissing ? Instance : RowsPresent;
 
     public IEnumerable<T> Materialize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrameHandle handle)
     {
         var df = new DataFrame(handle);
 
         // Return lazy, O(1) memory row stream
-        return new PolarsRowEnumerable<T>(df, foldNulls: true);
+        return new PolarsRowEnumerable<T>(df, folding);
     }
     public T MaterializeScalar<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrameHandle handle)
     {
@@ -37,7 +42,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         Func<TAccum, TSource, TAccum> folder)
     {
         var df = new DataFrame(handle);
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         TAccum acc = seed;
         while (enumerator.MoveNext())
@@ -57,7 +62,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         var df = new DataFrame(handle);
         var dict = new Dictionary<TKey, TAccum>(comparer);
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         while (enumerator.MoveNext())
         {
             TSource current = enumerator.Current;
@@ -100,7 +105,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         }
 
         // Stream rows using zero-heap ref struct enumerator
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         while (enumerator.MoveNext())
         {
             TSource current = enumerator.Current;
@@ -155,7 +160,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         if (height == 0)
             return 0L;
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         long count = 0L;
 
         while (enumerator.MoveNext())
@@ -170,13 +175,13 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
     /// <summary>
     /// Reads a single chunk batch directly into an array in a dedicated stack frame without crossing yield boundaries.
     /// </summary>
-    private static T[] ReadChunkBatch<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrame df, long offset, int count)
+    private T[] ReadChunkBatch<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrame df, long offset, int count)
     {
         var chunkArray = new T[count];
 
         // Slice the DataFrame for the current batch or initialize enumerator for this range
         using var batchDf = df.Slice(offset, (ulong)count);
-        using var enumerator = new DataFrameRowEnumerator<T>(batchDf, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<T>(batchDf, folding);
 
         int idx = 0;
         while (enumerator.MoveNext() && idx < count)
@@ -192,7 +197,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         if (df.Height == 0)
             return false;
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         // Case 1: Any() without predicate - simply checks if there is at least one row
         if (predicate == null)
@@ -215,7 +220,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         if (df.Height == 0)
             return true;
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         while (enumerator.MoveNext())
         {
             // Early exit if any row violates the predicate
@@ -228,7 +233,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
     public TSource First<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource>(DataFrameHandle handle, Func<TSource, bool>? predicate = null)
     {
         var df = new DataFrame(handle);
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         if (predicate == null)
         {
@@ -247,7 +252,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
     public TSource? FirstOrDefault<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource>(DataFrameHandle handle, Func<TSource, bool>? predicate = null, TSource? defaultValue = default)
     {
         var df = new DataFrame(handle);
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         if (predicate == null)
         {
@@ -266,7 +271,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
     {
         var df = new DataFrame(handle);
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         if (predicate == null)
         {
@@ -295,7 +300,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
     {
         var df = new DataFrame(handle);
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         if (predicate == null)
         {
@@ -328,14 +333,14 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
             if (height > 1)
                 throw new InvalidOperationException("Sequence contains more than one element.");
 
-            using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+            using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
             return enumerator.ElementAt(0);
         }
 
         if (height == 0)
             throw new InvalidOperationException("Sequence contains no matching element.");
 
-        using var scanEnumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var scanEnumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         bool found = false;
         TSource match = default!;
 
@@ -369,14 +374,14 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
             if (height > 1)
                 throw new InvalidOperationException("Sequence contains more than one element.");
 
-            using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+            using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
             return enumerator.ElementAt(0);
         }
 
         if (height == 0)
             return defaultValue;
 
-        using var scanEnumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var scanEnumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         bool found = false;
         TSource? match = defaultValue;
 
@@ -401,7 +406,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
 
         var df = new DataFrame(handle);
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         return enumerator.ElementAt(index);
     }
 
@@ -412,7 +417,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
 
         var df = new DataFrame(handle);
 
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
         return enumerator.ElementAtOrDefault(index);
     }
     public bool Contains<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource>(DataFrameHandle handle, TSource item, IEqualityComparer<TSource>? comparer = null)
@@ -422,7 +427,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
             return false;
 
         var comp = comparer ?? EqualityComparer<TSource>.Default;
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         while (enumerator.MoveNext())
         {
@@ -445,8 +450,8 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
 
         var comp = comparer ?? EqualityComparer<TSource>.Default;
 
-        using var enum1 = new DataFrameRowEnumerator<TSource>(df1, foldNulls: true);
-        using var enum2 = new DataFrameRowEnumerator<TSource>(df2, foldNulls: true);
+        using var enum1 = new DataFrameRowEnumerator<TSource>(df1, folding);
+        using var enum2 = new DataFrameRowEnumerator<TSource>(df2, folding);
 
         while (enum1.MoveNext() && enum2.MoveNext())
         {
@@ -469,7 +474,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
         if (second is IReadOnlyCollection<TSource> rCol && df.Height != rCol.Count)
             return false;
 
-        using var enum1 = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enum1 = new DataFrameRowEnumerator<TSource>(df, folding);
         using var enum2 = second.GetEnumerator();
 
         while (enum1.MoveNext())
@@ -496,7 +501,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
             return HandleEmptySequence<TSource>();
 
         var comp = comparer ?? Comparer<TKey>.Default;
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         if (!enumerator.MoveNext())
             return HandleEmptySequence<TSource>();
@@ -527,7 +532,7 @@ internal sealed class CSharpRowCursorMaterializer : IDataFrameMaterializer
             return HandleEmptySequence<TSource>();
 
         var comp = comparer ?? Comparer<TKey>.Default;
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, foldNulls: true);
+        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
 
         if (!enumerator.MoveNext())
             return HandleEmptySequence<TSource>();
