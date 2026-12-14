@@ -953,19 +953,10 @@ module internal WindowAndMethodTranslator =
                 eval ctx target
                 |> Option.bind (tryTranslateCast typeof<string>)
 
-            | "ToString", [ formatExpr ] ->
-                match eval ctx target, PartialEvaluator.tryEvaluate formatExpr with
-                | Some t, Some(:? string as fmt) ->
-                    if fmt.StartsWith("F", StringComparison.OrdinalIgnoreCase) then
-                        let scale =
-                            let s = fmt.Substring 1
-                            match Int32.TryParse(s) with
-                            | true, v -> v
-                            | false, _ -> 2
-                        let scaled = ScalarExpr.Cast(t, LogicalTypes.decimalOf 38 scale, false)
-                        tryTranslateCast typeof<string> scaled
-                    else
-                        None
+            | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 ->
+                let culture = match provider with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
+                match eval ctx target, culture, PartialEvaluator.tryEvaluate formatExpr with
+                | Some t, Some culture, Some(:? string as format) -> tryFixedPoint culture format t
                 | _ -> None
             | _ -> None
 

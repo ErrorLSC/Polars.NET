@@ -196,4 +196,54 @@ public class LinqDateTimeValueTests
     }
 
     private record Text(int Id, string Us, string Clock, string German);
+
+    /// <summary>The time from one to the other, past midnight where the other is the next day's: it was negative.</summary>
+    [Fact]
+    public void Times_go_around_midnight()
+    {
+        var noon = new TimeOnly(12, 0);
+        Same(r => r.Time - noon);
+        Same(r => noon - r.Time);
+        Same(r => (r.Time - noon).Hours);
+        Same(r => r.Time - r.Time);
+        Same(r => r.Time.AddHours(5));
+        Same(r => r.Time.AddHours(-30.5));
+        Same(r => r.Time.AddMinutes(90));
+        Same(r => r.Time.AddMinutes(-0.5));
+        Same(r => r.Time.AddHours(24) == r.Time);
+        Same(r => r.Time.AddHours(13) > r.Time);
+    }
+
+    /// <summary>The engine counts them since the second.</summary>
+    [Fact]
+    public void Microseconds_are_since_the_millisecond()
+    {
+        Same(r => r.At.Millisecond);
+        Same(r => r.At.Microsecond);
+        Same(r => r.At.Nanosecond);
+        Same(r => r.Time.Microsecond);
+        Same(r => r.Instant.Microsecond);
+        Same(r => r.At.Millisecond * 1000 + r.At.Microsecond);
+    }
+
+    [Fact]
+    public void An_instant_moved_by_a_constant_is_one()
+    {
+        var since = new DateTimeOffset(2000, 2, 1, 0, 0, 0, TimeSpan.Zero);
+        Same(r => r.Instant.AddDays(1) > since);
+        Same(r => r.Instant.AddHours(-1.5) == since);
+        Same(r => r.Instant.AddMinutes(90).AddSeconds(1));
+        Same(r => r.Day.AddDays(3) > new DateOnly(2000, 2, 2));
+    }
+
+    [Fact]
+    public void Spans_divide()
+    {
+        var hour = TimeSpan.FromHours(1);
+        Same(r => r.Span / 2);
+        Same(r => r.Span / 2.5);
+        Same(r => r.Span / (r.N + 1.0) < hour);
+        Same(r => r.Span / hour > 1);
+        Same(r => (r.At - r.At.AddDays(-1)) / 4);
+    }
 }

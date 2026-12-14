@@ -149,6 +149,8 @@ module internal OperatorAndUdfTranslator =
                             ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Decimal),
                             r)
                 Some(ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(l, LogicalTypes.Decimal, false), divisor))
+            | Some l, Some r when op = ExpressionType.Subtract && ClrTypeHelper.UnwrapCoreType leftType = typeof<TimeOnly> -> Some(TemporalConstruction.timeBetween l r)
+            | Some l, Some r when op = ExpressionType.Divide && ClrTypeHelper.UnwrapCoreType leftType = typeof<TimeSpan> -> Some(TemporalConstruction.dividedSpan l rightType r)
             | Some l, Some r -> tryTranslateBinary op l r
             | _ -> None
 

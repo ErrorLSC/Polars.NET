@@ -47,6 +47,10 @@ module internal MemberAccessTranslator =
                 let part (fn: ScalarFunction) =
                     t () |> Option.map (fun x -> ScalarExpr.Cast(ScalarExpr.Function(fn, [ x ], LogicalTypes.Int16), LogicalTypes.Int32, false))
 
+                // The engine counts these since the second, .NET since the millisecond and the microsecond.
+                let beyond (fn: ScalarFunction) =
+                    t () |> Option.map (fun x -> ScalarExpr.Binary(BinaryOp.Modulo, ScalarExpr.Function(fn, [ x ], LogicalTypes.Int32), ScalarExpr.Literal(LiteralValue.Int32 1000)))
+
                 match m.Name with
                 | "Year" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtYear, [ x ], LogicalTypes.Int32))
                 | "Month" -> part ScalarFunction.DtMonth
@@ -63,8 +67,8 @@ module internal MemberAccessTranslator =
                 | "Minute" -> part ScalarFunction.DtMinute
                 | "Second" -> part ScalarFunction.DtSecond
                 | "Millisecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMillisecond, [ x ], LogicalTypes.Int32))
-                | "Microsecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMicrosecond, [ x ], LogicalTypes.Int32))
-                | "Nanosecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtNanosecond, [ x ], LogicalTypes.Int32))
+                | "Microsecond" -> beyond ScalarFunction.DtMicrosecond
+                | "Nanosecond" -> beyond ScalarFunction.DtNanosecond
                 // A DateTime at midnight, not a date: it has hours, which `.Date.AddHours(8)` moves.
                 | "Date" ->
                     t ()

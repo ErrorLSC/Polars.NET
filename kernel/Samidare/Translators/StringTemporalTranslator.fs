@@ -690,6 +690,12 @@ module internal StringTemporalTranslator =
             let resultType = if m.DeclaringType = typeof<DateTime> then LogicalTypes.Datetime else LogicalTypes.DatetimeUtc
             targetS () |> Option.bind (fun t -> TemporalConstruction.addUnits eval ctx resultType (TemporalConstruction.ticksOfUnit addMethod).Value t amount)
 
+        | ("AddHours" | "AddMinutes") as addMethod, [ amount ] when m.DeclaringType = typeof<TimeOnly> ->
+            match targetS (), PartialEvaluator.tryEvaluate amount with
+            | Some time, Some(:? float as amount) ->
+                Some(TemporalConstruction.timeLater time (int64 (amount * float (TemporalConstruction.ticksOfUnit addMethod).Value)))
+            | _ -> None
+
         | "AddDays" | "AddHours" | "AddMinutes" | "AddSeconds" as addOp, [ offsetExpr ] ->
             let offsetOf (amount: float) =
                 match addOp with
@@ -698,8 +704,13 @@ module internal StringTemporalTranslator =
                 | "AddMinutes" -> TimeSpan.FromMinutes amount
                 | _ -> TimeSpan.FromSeconds amount
 
+            let resultType =
+                if m.DeclaringType = typeof<DateTimeOffset> then LogicalTypes.DatetimeUtc
+                elif m.DeclaringType = typeof<DateOnly> then LogicalTypes.Date
+                else LogicalTypes.Datetime
+
             match targetS (), PartialEvaluator.tryEvaluate offsetExpr with
             | Some t, Some v ->
-                Some(ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ t; ScalarExpr.Literal(LiteralValue.TimeSpan(offsetOf (Convert.ToDouble v))) ], LogicalTypes.Datetime))
+                Some(ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ t; ScalarExpr.Literal(LiteralValue.TimeSpan(offsetOf (Convert.ToDouble v))) ], resultType))
             | _ -> None
         | _ -> None

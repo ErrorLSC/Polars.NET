@@ -123,7 +123,9 @@ module internal DotNetText =
         if t = typeof<double> || t = typeof<float32> then
             Some(ScalarExpr.Function(ScalarFunction.FloatToText symbols, [ s ], LogicalTypes.String))
         elif t = typeof<bool> then
-            Some(ScalarExpr.Conditional(s, ScalarExpr.Literal(LiteralValue.String "True"), ScalarExpr.Literal(LiteralValue.String "False")))
+            let text (value: string) = ScalarExpr.Literal(LiteralValue.String value)
+            // A null is neither, and has no text.
+            Some(ScalarExpr.Conditional(s, text "True", ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.Not, s), text "False", ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String))))
         elif isInteger t then
             Some(asText s |> replace "-" symbols.NegativeSign)
         elif t = typeof<decimal> then
@@ -139,6 +141,23 @@ module internal DotNetText =
             textByCallback culture t s
         else
             Some s
+
+    /// `value.ToString("F2", culture)` of a decimal: halves round away from zero, and "F" has the culture's digits. None for
+    /// another format, or more digits than surely fit.
+    let tryFixedPoint (culture: CultureInfo) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        let digits =
+            match format with
+            | "F" | "f" -> Some culture.NumberFormat.NumberDecimalDigits
+            | _ when format.Length > 1 && Char.ToUpperInvariant format.[0] = 'F' ->
+                match Int32.TryParse(format.AsSpan 1, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, n -> Some n
+                | _ -> None
+            | _ -> None
+        digits
+        |> Option.filter (fun n -> n <= 18)
+        |> Option.bind (fun n ->
+            let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ s; ScalarExpr.Literal(LiteralValue.Int32 n) ], LogicalType.Unknown)
+            asDotNetText culture typeof<decimal> (ScalarExpr.Cast(rounded, LogicalTypes.decimalOf 38 n, false)))
 
     /// `value.ToString(format, culture)` of a date or time of type `t`; None where the engine does not write it as .NET.
     let tryFormattedDate (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =

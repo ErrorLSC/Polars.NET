@@ -69,6 +69,32 @@ module internal TemporalConstruction =
         let nanos = asInt64 (ScalarExpr.Function(ScalarFunction.DtTime, [ dateTime ], LogicalTypes.Time))
         ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.FloorDivide, nanos, number 1000L), LogicalTypes.Duration, false)
 
+    let private nanosPerDay = 1000L * microsPerDay
+
+    /// `left - right` of two TimeOnly, a TimeSpan: the time from `right` on to `left`, past midnight where that is the next day's.
+    let internal timeBetween (left: ScalarExpr) (right: ScalarExpr) : ScalarExpr =
+        let nanos = ScalarExpr.Binary(BinaryOp.Subtract, asInt64 left, asInt64 right)
+        let onward = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, nanos, number 0L), plus nanos (number nanosPerDay), nanos)
+        ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.FloorDivide, onward, number 1000L), LogicalTypes.Duration, false)
+
+    /// A TimeOnly `ticks` later (or earlier), around midnight.
+    let internal timeLater (time: ScalarExpr) (ticks: int64) : ScalarExpr =
+        let later = (ticks % TimeSpan.TicksPerDay + TimeSpan.TicksPerDay) % TimeSpan.TicksPerDay
+        let nanos = plus (asInt64 time) (number (100L * later))
+        let wrapped = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.GtEq, nanos, number nanosPerDay), plus nanos (number -nanosPerDay), nanos)
+        ScalarExpr.Cast(wrapped, LogicalTypes.Time, false)
+
+    /// `span / divisor`, the divisor a double (a TimeSpan, rounded to ticks as .NET does) or a TimeSpan (their ratio, a double).
+    let internal dividedSpan (span: ScalarExpr) (divisorType: Type) (divisor: ScalarExpr) : ScalarExpr =
+        let real (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Float64, false)
+        let micros (span: ScalarExpr) = real (asInt64 (ScalarExpr.Cast(span, LogicalTypes.Duration, false)))
+        if Nullable.GetUnderlyingType divisorType = typeof<TimeSpan> || divisorType = typeof<TimeSpan> then
+            ScalarExpr.Binary(BinaryOp.Divide, micros span, micros divisor)
+        else
+            let ticks = ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Binary(BinaryOp.Multiply, micros span, ScalarExpr.Literal(LiteralValue.Float64 10.0)), real divisor)
+            let rounded = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfToEven, [ ticks ], LogicalTypes.Float64), LogicalTypes.Int64, false)
+            ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.TruncatedDivide, rounded, number 10L), LogicalTypes.Duration, false)
+
     /// The ticks of the unit `AddDays`, `AddHours`, ... count in.
     let internal ticksOfUnit (addMethod: string) : int64 option =
         match addMethod with

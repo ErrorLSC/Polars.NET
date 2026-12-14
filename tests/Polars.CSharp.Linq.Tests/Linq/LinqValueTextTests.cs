@@ -136,4 +136,45 @@ public class LinqValueTextTests
             });
         }
     }
+
+    private record Optional(int Id, bool? Flag, decimal Price);
+
+    private static readonly Optional[] Options =
+        [new(1, true, 12.345m), new(2, null, 2.005m), new(3, false, -2.5m), new(4, null, 0.5m), new(5, true, -0.001m), new(6, null, 99999999.995m)];
+
+    private static void Same(Expression<Func<Optional, string>> selector)
+    {
+        using var df = DataFrame.From<Optional>(Options);
+        var query = df.AsQueryable<Optional>().Select(selector);
+        Assert.Contains(Native, query.Explain().Split('\n')[0]);
+        Assert.Equal(Options.Select(selector.Compile()), query.ToList());
+    }
+
+    /// <summary>It was "False".</summary>
+    [Fact]
+    public void A_null_bool_has_no_text()
+    {
+        Same(r => r.Flag.ToString());
+        Same(r => $"{r.Flag}");
+        Same(r => "a" + r.Flag);
+        Same(r => string.Concat(r.Flag, "|"));
+        Same(r => r.Flag.HasValue ? r.Flag.ToString() : "none");
+    }
+
+    /// <summary>Halves went to the even digit, the separator was always a dot, and any format that starts with an F was "F2".</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("de-DE")]
+    [InlineData("sv-SE")]
+    public void A_decimal_with_fixed_digits(string culture) => InCulture(culture, () =>
+    {
+        Same(r => r.Price.ToString("F2"));
+        Same(r => r.Price.ToString("F0"));
+        Same(r => r.Price.ToString("f1"));
+        Same(r => r.Price.ToString("F"));
+        Same(r => r.Price.ToString("F2", CultureInfo.InvariantCulture));
+        using var df = DataFrame.From<Optional>(Options);
+        Assert.Equal(Options.Select(r => r.Price.ToString("F2x")), df.AsQueryable<Optional>().Select(r => r.Price.ToString("F2x")).ToList());
+        Assert.Equal(Options.Select(r => r.Price.ToString("F20")), df.AsQueryable<Optional>().Select(r => r.Price.ToString("F20")).ToList());
+    });
 }
