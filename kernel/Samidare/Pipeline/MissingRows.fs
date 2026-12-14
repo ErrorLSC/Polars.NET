@@ -219,6 +219,11 @@ module internal MissingRows =
             // Rewritten on the way: a step before it may have left an element out.
             | None -> origins |> List.exists _.MayBeMissing
 
+    /// Whether a value read of `row`, an element after `stages`, may be missing, in a query whose root is a table.
+    let mayBeMissingAfter (stages: LinqStage list) (row: ParameterExpression) : Expression -> bool =
+        let element = lazy (stages |> List.fold (after []) present)
+        fun value -> (ofExpression [ row, element.Value ] value).MayBeMissing
+
     /// Whether an element `selector` gives for an element of `sequence` may be missing.
     let maySelect (sequence: Expression) (selector: LambdaExpression) : bool = (ofBody selector [ ofSequence [] sequence ] []).MayBeMissing
 

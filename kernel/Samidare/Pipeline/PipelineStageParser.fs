@@ -1034,7 +1034,7 @@ module internal PipelineStageParser =
 
     /// A key that is an entity (`group x by customer`) as the object of its members it is grouped by; any other key as it is,
     /// as is one of a type that cannot be written from its members.
-    let private spelledKey (key: LambdaExpression) : LambdaExpression =
+    let spelledKey (key: LambdaExpression) : LambdaExpression =
         match ExpressionPatterns.unwrap key.Body with
         | :? ParameterExpression | :? MemberExpression as entity when
             ClrTypeHelper.IsStructType entity.Type
@@ -1189,7 +1189,7 @@ module internal PipelineStageParser =
                 | "OrderBy" | "OrderByDescending" -> sortStages l (m.Name = "OrderByDescending") false
                 | "ThenBy" | "ThenByDescending" -> sortStages l (m.Name = "ThenByDescending") true
                 | "DistinctBy" -> [ LinqStage.DistinctBy l ]
-                | "GroupBy" -> [ LinqStage.GroupByKey(spelledKey l) ]
+                | "GroupBy" -> [ LinqStage.GroupByKey l ]
                 | "TakeWhile" -> [ LinqStage.TakeWhile l ]
                 | _ -> [ LinqStage.SkipWhile l ]
 
@@ -1291,14 +1291,14 @@ module internal PipelineStageParser =
             flattenStages source ((stages |> List.filter (keepsAll >> not)) @ acc)
 
         | MethodCall(m, null, [ source; CleanLambda k; CleanLambda e; CleanLambda r ]) when m.Name = "GroupBy" ->
-            flattenStages source (LinqStage.GroupByWithElementAndResult(spelledKey k, e, r) :: acc)
+            flattenStages source (LinqStage.GroupByWithElementAndResult(k, e, r) :: acc)
 
         | MethodCall(m,
                      null,
                      [ source; StripQuotes(:? LambdaExpression as k); StripQuotes(:? LambdaExpression as r) ]) when
             m.Name = "GroupBy"
             ->
-            flattenStages source (LinqStage.GroupByWithResult(spelledKey k, r) :: acc)
+            flattenStages source (LinqStage.GroupByWithResult(k, r) :: acc)
 
         // Join, LeftJoin, RightJoin, FullJoin, GroupJoin (with optional result selector)
         | MethodCall(m,
@@ -1564,7 +1564,6 @@ module internal PipelineStageParser =
     /// group (`g.Where(x => x.Price == g.Max(y => y.Price))`) as columns; so do the result and the clauses after it
     /// (GroupStages.partitionSlice).
     and private rowsOfGroups (key: LambdaExpression) (element: LambdaExpression option) (collection: LambdaExpression) (result: LambdaExpression option) : LinqStage =
-        let key = spelledKey key
         let values = ResizeArray<string * LambdaExpression>()
         let row = key.Parameters.[0].Type
         let group =

@@ -27,6 +27,62 @@ module internal GroupSteps =
         || (t.IsGenericType && t.GetGenericArguments() |> Array.exists holdsGroupingType)
         || (not t.IsGenericType && not (ClrTypeHelper.IsScalarType t) && t.GetProperties() |> Array.exists (fun p -> isGroupingType p.PropertyType))
 
+    /// Whether a row holds a sequence that is read as it is enumerated (`ks` of `join k in keys on .. into ks`), which no
+    /// column of the rows does.
+    let rec private holdsSequence (row: Type) =
+        isTupleOrAnonType row
+        && row.GetGenericArguments() |> Array.exists (fun t -> t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<seq<_>> || isGroupingType t) || holdsSequence t)
+
+    /// A GroupBy over rows that hold such a sequence, over rows of what its key and its elements read of them instead: the
+    /// rows of a result that holds groups are grouped on the client. As it is where they read the sequence, or whole rows.
+    let private overReadParts (call: MethodCallExpression) : Expression =
+        match List.ofSeq call.Arguments with
+        | [ source; CleanLambda key; CleanLambda element ] when call.Method.Name = "GroupBy" && element.Parameters.Count = 1 && holdsSequence key.Parameters.[0].Type ->
+            let row = Expression.Parameter(key.Parameters.[0].Type, "__row")
+            let parts = ResizeArray<Expression>()
+            let mutable isRead = true
+            /// The value of the row that `e`, a member of it at some depth, is or is read of.
+            let rec partOf (e: Expression) : Expression option =
+                match e with
+                | :? ParameterExpression as p when obj.ReferenceEquals(p, row) -> Some e
+                | MemberAccess(target, _) when not (isNull target) ->
+                    partOf target |> Option.map (fun part -> if obj.ReferenceEquals(part, target) && isTupleOrAnonType part.Type then e else part)
+                | _ -> None
+            let over (replace: Expression -> Expression) (l: LambdaExpression) =
+                { new ExpressionVisitor() with
+                    override _.Visit node =
+                        match (if isNull node then None else partOf node) with
+                        | Some part when obj.ReferenceEquals(part, node) -> replace node
+                        | _ -> base.Visit node }.Visit(inlineRows [ row ] l)
+            let placeOf (part: Expression) = parts.FindIndex(fun known -> ExpressionEqualityComparer.Instance.Equals(known, part))
+            let collect (part: Expression) =
+                if holdsSequence part.Type || (part.Type.IsGenericType && part.Type.GetGenericTypeDefinition() = typedefof<seq<_>>) then isRead <- false
+                elif placeOf part < 0 then parts.Add part
+                part
+            for l in [ key; element ] do over collect l |> ignore
+            if isRead && parts.Count > 0 && parts.Count <= 7 then
+                let types = parts |> Seq.map _.Type |> Array.ofSeq
+                let made = Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+                let rows = Expression.Call(typeof<Queryable>, "Select", [| row.Type; made |], source, Expression.Quote(Expression.Lambda(Expression.New(made.GetConstructor types, parts), row)))
+                let p = Expression.Parameter(made, "__parts")
+                let ofParts (l: LambdaExpression) = Expression.Quote(Expression.Lambda(over (fun part -> Expression.Field(p, $"Item{placeOf part + 1}")) l, p)) :> Expression
+                Expression.Call(typeof<Queryable>, "GroupBy", [| made; key.ReturnType; element.ReturnType |], rows, ofParts key, ofParts element)
+            else
+                call
+        | _ -> call
+
+    /// The groupings on the way to the source of a query.
+    let rec private overReadPartsWithin (e: Expression) : Expression =
+        match e with
+        | :? MethodCallExpression as call when isQueryable call ->
+            if call.Method.Name = "GroupBy" then
+                overReadParts call
+            else
+                match overReadPartsWithin call.Arguments.[0] with
+                | source when obj.ReferenceEquals(source, call.Arguments.[0]) -> e
+                | source -> call.Update(null, Seq.append [ source ] (Seq.skip 1 call.Arguments))
+        | _ -> e
+
     /// A query with steps over groups, its selections that keep the group (`let n = g.Count()`, `.Select(g => new { g, N =
     /// g.Count() })`) moved behind the steps after them, each step written over the group itself: the steps can then run in
     /// the engine, and the selection over the groups they leave. Any other query as it is. Also whether the rows of the result
@@ -104,7 +160,8 @@ module internal GroupSteps =
             let rewritten, openGroups = rebuild query
             let holdsGroups = openGroups.IsSome || holdsGroupingType (ClrTypeHelper.TryGetEnumerableElementType query.Type |> Option.ofObj |> Option.defaultValue query.Type)
             // Conditions and orders over a `let` are folded into the grouping as they are (GroupStages.slurp).
-            (if moved && (sliced || holdsGroups) then rewritten else query), holdsGroups
+            let written = if moved && (sliced || holdsGroups) then rewritten else query
+            (if holdsGroups then overReadPartsWithin written else written), holdsGroups
 
     /// The stages up to the last one that makes groups, with it, and the steps over its groups. None when no stage makes
     /// the groups.

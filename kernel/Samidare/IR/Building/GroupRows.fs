@@ -182,12 +182,23 @@ module internal GroupRows =
         | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.TakeLastUntil _ | LinqStage.Reverse -> true
         | _ -> false
 
+    /// Whether a value of a group is a whole element of it (`g.OrderBy(..).First()`): an object of several columns.
+    let isElementOfGroup (e: Expression) =
+        let rec isCalled (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? MethodCallExpression -> true
+            | MemberAccess(target, _) when not (isNull target) -> isCalled target
+            // One of two elements.
+            | :? ConditionalExpression as c -> isCalled c.IfTrue && isCalled c.IfFalse
+            | _ -> false
+        EntityPacking.holdsEntities e && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
+
     /// The steps over the groups of a GroupBy, and the stages after them.
     let private splitSteps (stages: LinqStage list) : LinqStage list * LinqStage list = List.takeWhile isStep stages, List.skipWhile isStep stages
 
     /// Whether a value is an object of several, built where it stands.
     let private isBuilt (value: Expression) =
-        not (ClrTypeHelper.IsScalarType value.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap value)).IsSome
+        not (ClrTypeHelper.IsScalarType value.Type) && ((tryExtractMemberBindings (ExpressionPatterns.unwrap value)).IsSome || EntityPacking.isChoice value)
 
     /// Whether the stages after a GroupBy are not what the fold of them into the grouping (GroupStages.slurp) knows:
     /// conditions and orders, then a selection.
@@ -203,7 +214,7 @@ module internal GroupRows =
             tryExtractMemberBindings l.Body
             |> Option.defaultValue []
             |> List.exists (fun (_, value) -> not (ClrTypeHelper.IsScalarType value.Type) && (isKeyOf l.Parameters.[0] value || isBuilt value && not (holdsGroup l.Parameters.[0] l.Body))) -> true
-        | LinqStage.Project _ :: _ -> steps |> List.exists (folds >> not)
+        | LinqStage.Project l :: _ -> EntityPacking.isChoice l.Body && not (isElementOfGroup l.Body) || steps |> List.exists (folds >> not)
         | _ -> false
 
     /// Whether the query ends with a selection that builds objects within its rows (`new { g.Key, Of = new { N = g.Count() } }`):
@@ -212,7 +223,7 @@ module internal GroupRows =
         match splitSteps stages with
         | _, [ LinqStage.Project l ] ->
             not (holdsGroup l.Parameters.[0] l.Body)
-            && (tryExtractMemberBindings (ExpressionPatterns.unwrap l.Body) |> Option.defaultValue [] |> List.exists (snd >> isBuilt))
+            && (EntityPacking.isChoice l.Body || tryExtractMemberBindings (ExpressionPatterns.unwrap l.Body) |> Option.defaultValue [] |> List.exists (snd >> isBuilt))
         | _ -> false
 
     /// Whether conditions or orders over the groups come before a selection.
@@ -232,17 +243,6 @@ module internal GroupRows =
         | LinqStage.Project l -> LinqStage.Project(f l)
         | LinqStage.Join(m, inner, outerKey, innerKey, Some result) -> LinqStage.Join(m, inner, f outerKey, innerKey, Some(f result))
         | slice -> slice
-
-    /// Whether a value of a group is a whole element of it (`g.OrderBy(..).First()`): an object of several columns.
-    let isElementOfGroup (e: Expression) =
-        let rec isCalled (e: Expression) =
-            match ExpressionPatterns.unwrap e with
-            | :? MethodCallExpression -> true
-            | MemberAccess(target, _) when not (isNull target) -> isCalled target
-            // One of two elements.
-            | :? ConditionalExpression as c -> isCalled c.IfTrue && isCalled c.IfFalse
-            | _ -> false
-        EntityPacking.holdsEntities e && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
 
     /// A row of the element alone, in a struct column.
     let rowOfElement (element: Expression) : Expression =

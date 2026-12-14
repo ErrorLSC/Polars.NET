@@ -183,3 +183,41 @@ module QueryGroupRowTests =
             Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
                 rows.Select(fun s -> Doubled s.Price).Where(fun d -> d.Price = 10).ToList() |> ignore)
         Assert.Contains("The constructor of Doubled", refusal.Message)
+
+    /// The shops of the sales whose number is their price: there is none for some.
+    let private ofPrice (sales: IQueryable<SaleRow>) (shops: IQueryable<ShopRow>) =
+        sales.LeftJoin(shops, (fun s -> s.Price), (fun shop -> shop.No), (fun s shop -> {| Sale = s; Shop = shop |}))
+
+    [<Fact>]
+    let ``A record that may be missing is a key`` () =
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            leftOuterJoin shop in shops on (s.Price = shop.No) into matches
+            for shop in matches.DefaultIfEmpty() do
+            groupBy shop into g
+            select (g.Key, g.Count()) })
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            leftOuterJoin shop in shops on (s.Price = shop.No) into matches
+            for shop in matches.DefaultIfEmpty() do
+            groupBy shop into g
+            where (not (isNull (box g.Key)))
+            select {| City = g.Key.City; Count = g.Count() |} })
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            leftOuterJoin shop in shops on (s.Price = shop.No) into matches
+            for shop in matches.DefaultIfEmpty() do
+            groupBy {| Shop = shop; Of = s.Shop |} into g
+            select {| Key = g.Key.Shop; Of = g.Key.Of; Count = g.Count() |} })
+        assertNative (fun sales shops ->
+            (ofPrice sales shops).GroupBy(fun p -> p.Shop).Select(fun g -> {| Key = g.Key; Count = g.Count() |}))
+
+    [<Fact>]
+    let ``A record a condition leaves out`` () =
+        assertNative (fun sales _ ->
+            sales.Select(fun s -> {| Id = s.Id; Shop = (if s.Price > 4 then { No = s.Price; City = s.Item } else Unchecked.defaultof<ShopRow>) |}))
+
+    [<Fact>]
+    let ``A key asked whether it is null`` () =
+        assertNative (fun sales _ ->
+            sales.GroupBy(fun s -> {| Shop = s.Shop; Item = s.Item |}).Where(fun g -> not (isNull (box g.Key))).Select(fun g -> {| Shop = g.Key.Shop; Count = g.Count() |}))

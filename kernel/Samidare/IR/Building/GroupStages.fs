@@ -490,7 +490,7 @@ module internal GroupStages =
                     let known = groupValues.Count
                     let written = overRows body |> Option.bind (fun body -> tryOverRow keySelector selection group element (PipelineStageParser.readingGroup groupValues group None body))
                     if written.IsNone then groupValues.RemoveRange(known, groupValues.Count - known)
-                    written
+                    written |> Option.map EntityKeys.reduced
                 match overRow result.Body with
                 | Some selector -> Some(Some selector, tail)
                 // Groups of such rows are made while the result is read, when no row holds the group.
@@ -533,29 +533,25 @@ module internal GroupStages =
                 let element = ColumnResolver.tryWholeRowStruct row.Type columns
                 // The key inside a lambda over the group (`g.Count(x => x.V > g.Key)`) is what its rows are grouped by.
                 let keyColumn (i: int) = $"__group_key_{i}"
-                let keyMembers = tryExtractMemberBindings keySelector.Body |> Option.defaultValue []
                 let withKeys (value: LambdaExpression) =
-                    let isKey (e: Expression) =
-                        match e with
-                        | MemberAccess(target, m) -> m.Name = "Key" && obj.ReferenceEquals(target, value.Parameters.[0])
-                        | _ -> false
-                    let part (i: int) (t: Type) = Expression.Parameter(t, "__key_col_" + keyColumn i) :> Expression
-                    { new ExpressionVisitor() with
-                        override _.VisitMember node =
-                            if isKey node && keyMembers.IsEmpty then
-                                part 0 node.Type
-                            elif isKey node.Expression then
-                                match keyMembers |> List.tryFindIndex (fun (name, _) -> name = node.Member.Name) with
-                                | Some i -> part i node.Type
-                                | None -> base.VisitMember node
-                            else
-                                base.VisitMember node }.Visit value.Body
+                    let group = value.Parameters.[0]
+                    let valueOfKey (i: int) (t: Type) = Expression.Parameter(t, "__key_col_" + keyColumn i) :> Expression
+                    if ClrTypeHelper.IsScalarType keySelector.ReturnType then
+                        Some(
+                            { new ExpressionVisitor() with
+                                override _.VisitMember node =
+                                    match node with
+                                    | MemberAccess(target, m) when m.Name = "Key" && obj.ReferenceEquals(target, group) -> valueOfKey 0 node.Type
+                                    | _ -> base.VisitMember node }.Visit value.Body)
+                    else
+                        EntityKeys.overValues keySelector group valueOfKey value.Body
                 tryExtractKeyScalars (StageContext.makeCtx rowShape row.Type row.Name state.Plan) (EntityKeys.flat keySelector)
                 |> Option.bind (fun keys ->
                     let values =
                         List.ofSeq groupValues
                         |> List.map (fun (name, value) ->
-                            AggTranslator.tryTranslateAggWithScalarColAndScope value.Parameters.[0].Name scalarColumn element rowShape (withKeys value) ""
+                            withKeys value
+                            |> Option.bind (fun body -> AggTranslator.tryTranslateAggWithScalarColAndScope value.Parameters.[0].Name scalarColumn element rowShape body "")
                             |> Option.map (ScalarExprOps.substitute (fun column -> keys |> List.indexed |> List.tryPick (fun (i, key) -> if column = keyColumn i then Some key else None)))
                             |> Option.bind (fun s -> if (ScalarExprOps.tryEnumUnderlyingType value.ReturnType).IsSome then Some s else ScalarExprOps.tryTranslateCast value.ReturnType s)
                             |> Option.map (fun s -> name, ScalarExpr.Window(s, keys, [])))
@@ -575,8 +571,8 @@ module internal GroupStages =
                 let operators =
                     innerStages
                     |> List.map (function
-                        | LinqStage.Filter l -> LinqStage.Filter(named l)
-                        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> LinqStage.Sort(named l, isDesc, nullsLast, breaksTies)
+                        | LinqStage.Filter l -> LinqStage.Filter(named (EntityKeys.reduced l))
+                        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> LinqStage.Sort(named (EntityKeys.reduced l), isDesc, nullsLast, breaksTies)
                         | other -> other)
                 withGroupValues ()
                 |> Option.bind (fun plan -> tryRowsOfGroups plan rowShape (named (EntityKeys.flat keySelector)) operators)

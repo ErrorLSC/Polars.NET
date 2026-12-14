@@ -120,7 +120,10 @@ module internal ProjectionExtraction =
             // The whole element of a subquery: the row would be one struct column, not the element's members.
             | _ when isSubqueryElement body -> None
             // A choice of entities (`p == null ? null : p.Item`).
-            | :? ConditionalExpression when isEntity -> ExprTranslator.tryTranslateToScalar ctx body |> Option.map membersOf
+            // The rows tell that one is missing by their nulls alone.
+            | _ when isEntity && EntityPacking.isChoice unwrappedBody ->
+                let held = EntityPacking.tryTranslateMember ctx plan unwrappedBody
+                if EntityPacking.isToldByNulls unwrappedBody then held |> Option.map membersOf else None
             | _ ->
                 // The body itself, not its unwrapped form: a conversion such as (int)e is part of the value.
                 ExprTranslator.tryTranslateToScalar ctx body

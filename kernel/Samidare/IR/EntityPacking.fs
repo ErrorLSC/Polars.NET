@@ -243,10 +243,19 @@ module internal EntityPacking =
         && ConstructorMembers.keepsArguments constructor' = Some true
         && Array.forall2 (fun (p: System.Reflection.ParameterInfo) (m: System.Reflection.PropertyInfo option) -> m |> Option.exists (fun m -> m.PropertyType = p.ParameterType)) parameters (membersOfParameters constructor')
 
+    let private isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
+
+    /// Whether a value is one of two objects, as a condition decides (`k == null ? null : new Y(k.Id)`, `k ?? other`).
+    let isChoice (expr: Expression) : bool =
+        match ExpressionPatterns.unwrap expr with
+        | :? ConditionalExpression as e when not e.Type.IsValueType -> isEntityType e.Type || isTransparentRowType e.Type
+        | :? BinaryExpression as e when e.NodeType = ExpressionType.Coalesce -> isEntityType e.Type || isTransparentRowType e.Type
+        | _ -> false
+
     /// Whether a member value is an anonymous object, a record, an object of its setters or a tuple built in place, of plain
     /// values, lists and such objects.
     let rec private isBuiltInPlace (expr: Expression) : bool =
-        let ofValues (arguments: Expression seq) = arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type || not (isNull (ClrTypeHelper.TryGetEnumerableElementType a.Type)) || isBuiltInPlace a)
+        let ofValues (arguments: Expression seq) = arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type || not (isNull (ClrTypeHelper.TryGetEnumerableElementType a.Type)) || isBuiltInPlace a || isChoice a)
         match ExpressionPatterns.unwrap expr with
         | :? NewExpression as ne -> ne.Arguments.Count > 0 && (isAnonymousType ne.Type && not (isNull ne.Members) || buildsTuple ne || isEntityType ne.Type && takesMembers ne.Constructor) && ofValues ne.Arguments
         | :? MemberInitExpression as init when init.NewExpression.Arguments.Count = 0 && isEntityType init.Type ->
@@ -255,6 +264,35 @@ module internal EntityPacking =
             && init.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> ofValues
         | :? MethodCallExpression as call -> buildsTuple call && ofValues call.Arguments
         | _ -> false
+
+    /// Whether a choice that gives no object can be told from one that gives an object of nulls once its members are columns:
+    /// the object holds a value that is never null, or is left out exactly where all its values are null.
+    let rec isToldByNulls (choice: Expression) : bool =
+        let branches =
+            match ExpressionPatterns.unwrap choice with
+            | :? ConditionalExpression as c -> [ c.IfTrue; c.IfFalse ]
+            | :? BinaryExpression as b -> [ b.Left; b.Right ]
+            | _ -> []
+        let nullTested =
+            let rec tested (test: Expression) =
+                match test with
+                | :? BinaryExpression as b when b.NodeType = ExpressionType.AndAlso -> tested b.Left @ tested b.Right
+                | :? BinaryExpression as b when b.NodeType = ExpressionType.Equal && isNullConstant b.Right -> [ ExpressionPatterns.unwrap b.Left ]
+                | _ -> []
+            match ExpressionPatterns.unwrap choice with
+            | :? ConditionalExpression as c when isNullConstant c.IfTrue -> tested c.Test
+            | _ -> []
+        let isTold (branch: Expression) =
+            if isChoice branch then
+                isToldByNulls branch
+            else
+                match tryExtractMemberBindings (ExpressionPatterns.unwrap branch) with
+                | Some members ->
+                    let values = members |> List.map snd
+                    values |> List.exists (fun value -> value.Type.IsValueType && isNull (Nullable.GetUnderlyingType value.Type))
+                    || values |> List.forall (fun value -> nullTested |> List.exists (fun known -> ExpressionEqualityComparer.Instance.Equals(known, ExpressionPatterns.unwrap value)))
+                | None -> true
+        not (branches |> List.exists (fun branch -> isNullConstant branch || isChoice branch)) || branches |> List.forall isTold
 
     /// Packs an entity built in place by a `let`: never null, even where all its members are.
     let private tryPackBuilt (ctx: TranslationContext) (e: Expression) : ScalarExpr option =
@@ -300,7 +338,36 @@ module internal EntityPacking =
                         Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true)
                     else
                         None
+                | _ when isChoice e -> translateChoice ctx cols nullExtended e |> Option.orElseWith (fun () -> ExprTranslator.tryTranslateToScalar ctx expr) |> Option.map (fun s -> s, true)
+                // An object the query was given (`k ?? new Y(0, "-")`, evaluated before).
+                | :? ConstantExpression as c when not (isNull c.Value) && isEntityType c.Type ->
+                    PipelineStageParser.spelledEntity c
+                    |> Option.filter isBuiltInPlace
+                    |> Option.bind tryExtractMemberBindings
+                    |> Option.bind (fun members ->
+                        let fields =
+                            members
+                            |> List.map (fun (name, value) ->
+                                let value = value :?> MemberExpression
+                                ExprTranslator.tryTranslateToScalar ctx (Expression.Constant((value.Member :?> System.Reflection.PropertyInfo).GetValue c.Value, value.Type))
+                                |> Option.map (fun s -> ScalarExpr.Alias(s, name)))
+                        if fields |> List.forall Option.isSome then Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true) else None)
                 | _ -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
+
+    /// One of two objects, each a struct or null.
+    and private translateChoice (ctx: TranslationContext) (cols: Lazy<string list>) (nullExtended: Lazy<Set<string>>) (e: Expression) : ScalarExpr option =
+        let objectOf (e: Expression) =
+            if isNullConstant e then Some(ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+            else translate ctx cols nullExtended e |> Option.filter snd |> Option.map fst
+        match e with
+        | :? ConditionalExpression as c ->
+            ExprTranslator.tryTranslateToScalar ctx c.Test
+            |> Option.bind (fun test ->
+                let where (guard: ScalarExpr) (branch: Expression) = OperatorAndUdfTranslator.withUdfGuard ctx guard (fun () -> objectOf branch)
+                Option.map2 (fun a b -> ScalarExpr.Conditional(test, a, b)) (where test c.IfTrue) (where (ScalarExpr.Unary(UnaryOp.Not, test)) c.IfFalse))
+        | :? BinaryExpression as b ->
+            Option.map2 (fun a other -> ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, a), other, a)) (objectOf b.Left) (objectOf b.Right)
+        | _ -> None
 
     /// A transparent identifier nested in the row (`t` in `new { t, z }` after `new { x, y }`): a struct of its
     /// members when at least one of them is a scope entity. Some None when such a member cannot be translated;

@@ -19,7 +19,7 @@ module internal TreeBuilder =
         (isGrouping: bool)
         (stages: LinqStage list)
         : CompiledLogicalQuery =
-        let stages = stages |> ConstructedRows.refuseAltered |> EntityKeys.writeOut
+        let stages = stages |> EntityKeys.writeOut |> ConstructedRows.refuseAltered
         let backend = CompilationScope.Current.Backend
         let sources = SourceRegistry()
         let initialPlan = sources.Scan(root, rootSchema)
