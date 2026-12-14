@@ -176,8 +176,9 @@ module internal ScalarPlanner =
         | _ -> ScalarExpr.Aggregation(AggKind.Len, None, false)
 
     /// Builds a symbolic equality filter matching an item (scalar primitive or composite entity/record)
-    /// against the columns of the target plan.
-    let private buildItemEqualityFilter (itemVal: obj) (targetPlan: LogicalPlan) : ScalarExpr option =
+    /// against the columns of the target plan. None where a member has no column or no literal: the rows are compared then,
+    /// as for an item of nulls alone among rows that may be missing (`mayMiss`), which have no values either.
+    let private buildItemEqualityFilter (itemVal: obj) (targetPlan: LogicalPlan) (mayMiss: bool) : ScalarExpr option =
         if isNull itemVal then
             None
         else
@@ -190,21 +191,23 @@ module internal ScalarPlanner =
                     | [] -> ""
                 Some(ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Column targetCol, ScalarExprOps.toLiteral itemVal itemType))
             else
-                let conditions =
+                let columns = planColumns targetPlan
+                let values =
                     itemType.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
-                    |> Array.choose (fun p ->
-                        let v = p.GetValue itemVal
-
-                        if isNull v then
-                            None
+                    |> Array.map (fun p -> p, p.GetValue itemVal)
+                let conditions =
+                    values
+                    |> Array.map (fun (p, v) ->
+                        if not (List.contains p.Name columns) then None
+                        elif isNull v then Some(ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column p.Name))
                         else
                             ScalarExprOps.tryToLiteral v p.PropertyType
                             |> Option.map (fun literal -> ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Column p.Name, literal)))
 
-                if conditions.Length > 0 then
-                    Some(conditions |> Array.reduce (fun acc c -> ScalarExpr.Binary(BinaryOp.And, acc, c)))
-                else
+                if conditions.Length = 0 || conditions |> Array.exists Option.isNone || mayMiss && values |> Array.forall (snd >> isNull) then
                     None
+                else
+                    Some(conditions |> Array.map Option.get |> Array.reduce (fun acc c -> ScalarExpr.Binary(BinaryOp.And, acc, c)))
 
     /// Extracts the effective source element type considering client projections.
     let private getEffectiveSourceType (clientProjOpt: (Type * Func<obj, obj>) option) (elemType: Type) : Type =
@@ -647,7 +650,7 @@ module internal ScalarPlanner =
 
             let filterExprOpt =
                 if src.ClientProjection.IsNone && isNull comparerObj then
-                    buildItemEqualityFilter itemVal src.Plan
+                    buildItemEqualityFilter itemVal src.Plan src.RowsMayBeMissing
                 else
                     None
 

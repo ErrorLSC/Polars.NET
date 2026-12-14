@@ -823,6 +823,15 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 }
             }
 
+            // Not one member found its column: the rows are of another shape, and would all be read as default values.
+            if (usedColIndices.Count == 0 && fieldCount > 0 && MappedMembers(actualType) is { Count: > 0 } members)
+            {
+                var columns = string.Join(", ", Enumerable.Range(0, fieldCount).Select(c => schema.GetFieldByIndex(c).Name));
+                throw new InvalidOperationException(
+                    $"No member of {actualType.Name} ({string.Join(", ", members)}) has a column of its name (columns: {columns}). "
+                    + "Read the rows as a type whose members are named as the columns, or rename the columns.");
+            }
+
             // Outer Join Null folding: If target accepts null and all mapped columns are null in current row, fold to null/None/ValueNone
             if (folds && isNullable && usedColIndices.Count > 0)
             {
@@ -875,6 +884,10 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
 
             return instanceExpr;
         }
+
+        static List<string> MappedMembers([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type) =>
+            [.. type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(static p => p.GetIndexParameters().Length == 0).Select(static p => p.Name),
+             .. type.GetFields(BindingFlags.Public | BindingFlags.Instance).Select(static f => f.Name)];
 
         Expression BuildTupleElementExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type subType, int tupleIdx)
         {

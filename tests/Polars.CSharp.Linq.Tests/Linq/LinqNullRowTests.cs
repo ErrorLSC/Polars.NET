@@ -22,7 +22,7 @@ public class NrDto
 /// </summary>
 public class LinqNullRowTests
 {
-    private static readonly NrRow[] Rows =
+    internal static readonly NrRow[] Rows =
     [
         new(1, 3, 10, "c", null), new(2, 5, 20, "b", 1), new(3, 3, 5, "a", null), new(4, 9, 7, "d", 2),
         new(5, 5, 1, "c", 1), new(6, 3, 8, "a", 2), new(7, 1, 8, "e", null),
@@ -32,7 +32,7 @@ public class LinqNullRowTests
 
     private static bool IsNull(int? n) => n is null;
 
-    private static string Text(object value) => value switch
+    internal static string Text(object value) => value switch
     {
         null => "null",
         string s => s,
@@ -45,7 +45,7 @@ public class LinqNullRowTests
         _ => value.ToString(),
     };
 
-    private static void AssertSame<T>(Func<IQueryable<NrRow>, IQueryable<NrOther>, T> query)
+    internal static void AssertSame<T>(Func<IQueryable<NrRow>, IQueryable<NrOther>, T> query)
     {
         using var rows = DataFrame.From<NrRow>(Rows);
         using var others = DataFrame.From<NrOther>(Others);
@@ -98,6 +98,38 @@ public class LinqNullRowTests
         AssertSame((q, _) => q.Select(x => new { x.Opt }).Aggregate(0, (sum, t) => sum + (t.Opt ?? 1)));
         AssertSame((q, _) => q.Select(x => new { x.Opt }).Chunk(3).ToList());
         AssertSame((q, _) => q.Select(x => new { x.Opt }).ToArray());
+    }
+
+    [Fact]
+    public void Contains_Reads_The_Nulls_Of_An_Item()
+    {
+        AssertSame((q, _) => q.Select(x => new { x.Id, x.Opt }).Contains(new { Id = 2, Opt = (int?)null }));
+        AssertSame((q, _) => q.Select(x => new { x.Id, x.Opt }).Contains(new { Id = 1, Opt = (int?)null }));
+        AssertSame((q, _) => q.Select(x => new { x.Opt }).Contains(new { Opt = (int?)null }));
+        AssertSame((q, _) => q.Select(x => new NrPair(x.Opt, x.Name)).Contains(new NrPair(null, "b")));
+        AssertSame((q, _) => q.Contains(new NrRow(2, 5, 20, "b", null)));
+        AssertSame((q, _) => q.Contains(new NrRow(1, 3, 10, "c", null)));
+        // A missing element is no object of nulls.
+        AssertSame((q, r) => r.LeftJoin(q.Where(x => x.Opt != null).Select(x => new { x.Opt, x.Key }), y => y.Id, x => x.Key, (y, x) => x).Contains(null));
+        // A member that is an object is compared too.
+        AssertSame((q, _) => q.Select(x => new { x.Id, I = new { x.Opt } }).Contains(new { Id = 2, I = new { Opt = (int?)5 } }));
+        AssertSame((q, _) => q.Select(x => new { x.Id, I = new { x.Opt } }).Contains(new { Id = 2, I = new { Opt = (int?)1 } }));
+    }
+
+    [Fact]
+    public void Rows_Of_Another_Shape_Are_Refused()
+    {
+        using var rows = DataFrame.From<NrRow>(Rows);
+        string[] members = ["A, B", "Id, Key, V, Name, Opt"];
+        Func<object>[] reads = [() => rows.Rows<NrPair>().ToList(), () => rows.Rows<NrDto>().ToList(), () => rows.AsQueryable<NrPair>().ToList(), () => rows.AsQueryable<NrDto>().First()];
+        foreach (var read in reads)
+        {
+            var refusal = Assert.Throws<InvalidOperationException>(read);
+            Assert.All(members, member => Assert.Contains(member, refusal.Message));
+        }
+        // One member with a column is enough, as before.
+        using var partly = DataFrame.FromColumns(new { A = new[] { 1, 2 }, C = new[] { 3, 4 } });
+        Assert.Equal([new NrPair(1, null), new NrPair(2, null)], partly.Rows<NrPair>().ToList());
     }
 
     [Fact]
