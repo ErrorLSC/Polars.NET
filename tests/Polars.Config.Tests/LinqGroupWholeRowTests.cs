@@ -10,8 +10,8 @@ public record WrDept(string Dept, string Region);
 
 /// <summary>
 /// Aggregations over whole group rows (g.Distinct(), g.ToList(), ...) build a struct of the element's columns.
-/// That is only valid when every element property is a column (a projection's anonymous type), not for a
-/// join's pair of entities; and a grouping used inside an aggregate is its rows, never its key.
+/// Every element property is a column (a projection's anonymous type), or an entity of the row (a join's pair), packed in a
+/// struct of its own; and a grouping used inside an aggregate is its rows, never its key.
 /// </summary>
 public class LinqGroupWholeRowTests
 {
@@ -47,17 +47,17 @@ public class LinqGroupWholeRowTests
 
     [Fact]
     [Trait("LINQ", "GroupWholeRow")]
-    public void GroupBy_Entity_Pair_Whole_Row_Is_Not_Pushed_Down()
+    public void GroupBy_Entity_Pair_Whole_Row_Is_Native_And_Correct()
     {
         using var e = DataFrame.FromRows(Emps);
         using var d = DataFrame.FromRows(Depts);
-        IQueryable<object> Query() => e.AsQueryable<WrEmp>()
+        var query = e.AsQueryable<WrEmp>()
             .Join(d.AsQueryable<WrDept>(), x => x.Dept, y => y.Dept, (x, y) => new { x, y })
             .GroupBy(p => p.y.Region)
-            .Select(g => new { g.Key, N = g.Distinct().Count() })
-            .Cast<object>();
-        // Previously translated as list operations on the key column and failed inside Polars.
-        Assert.Throws<PolarsPushdownException>(() => Query().ToList());
+            .Select(g => new { g.Key, N = g.Distinct().Count() });
+        // Its rows are structs of both entities.
+        Assert.True(IsNative(query));
+        Assert.Equal(["{ Key = EU, N = 2 }", "{ Key = US, N = 1 }"], Sorted(query));
     }
 
     [Fact]

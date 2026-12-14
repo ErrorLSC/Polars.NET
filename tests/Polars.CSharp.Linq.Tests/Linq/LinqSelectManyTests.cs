@@ -117,14 +117,21 @@ public class LinqSelectManyTests
     }
 
     [Fact]
-    public void A_Result_Holding_The_Group_Is_Refused()
+    public void A_Result_Holding_The_Group()
     {
         using var outers = DataFrame.From<SmOuter>(Outers);
         using var rows = DataFrame.From<SmRow>(Rows);
         var groups = outers.AsQueryable<SmOuter>().GroupJoin(rows.AsQueryable<SmRow>(), y => y.Name, x => x.Name);
-        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => groups.SelectMany(g => g, (g, x) => new { g, x }).ToList()).GetType().Name);
-        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => groups.SelectMany(g => g, (g, x) => new { g, x }).Select(t => new { t.g, t.x.Id }).ToList()).GetType().Name);
-        Assert.Contains("Pushdown", Assert.ThrowsAny<Exception>(() => groups.SelectMany(g => g, (g, x) => new { x.Id, Of = new { g } }).ToList()).GetType().Name);
+        var expected = Outers.AsQueryable().GroupJoin(Rows.AsQueryable(), y => y.Name, x => x.Name);
+        Assert.Equal(
+            expected.SelectMany(g => g, (g, x) => new { g, x }).AsEnumerable().Select(t => (t.g.Key, t.g.Count(), t.x.Id)),
+            groups.SelectMany(g => g, (g, x) => new { g, x }).AsEnumerable().Select(t => (t.g.Key, t.g.Count(), t.x.Id)));
+        Assert.Equal(
+            expected.SelectMany(g => g, (g, x) => new { g, x }).Select(t => new { t.g, t.x.Id }).AsEnumerable().Select(t => (t.g.Key, t.g.Count(), t.Id)),
+            groups.SelectMany(g => g, (g, x) => new { g, x }).Select(t => new { t.g, t.x.Id }).AsEnumerable().Select(t => (t.g.Key, t.g.Count(), t.Id)));
+        Assert.Equal(
+            expected.SelectMany(g => g, (g, x) => new { x.Id, Of = new { g } }).AsEnumerable().Select(t => (t.Id, t.Of.g.Key, t.Of.g.Count())),
+            groups.SelectMany(g => g, (g, x) => new { x.Id, Of = new { g } }).AsEnumerable().Select(t => (t.Id, t.Of.g.Key, t.Of.g.Count())));
         // The groups alone are a result.
         Assert.Equal(
             Outers.AsQueryable().GroupJoin(Rows.AsQueryable(), y => y.Name, x => x.Name).SelectMany(g => g, (g, x) => g).AsEnumerable().Select(g => (g.Key, g.Count())),

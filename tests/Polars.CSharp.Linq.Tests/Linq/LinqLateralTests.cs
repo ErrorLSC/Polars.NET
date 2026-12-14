@@ -283,7 +283,7 @@ public class LinqLateralTests
         Refused(from x in q group x by x.A into g from h in q.GroupBy(x => x.B).Where(h => h.Key == g.Key) select new Pair(g.Count(), h.Count()));
         Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C select new Pair(g.Select(x => x.B + y.B).Sum(), y.C), "reads the group itself");
 
-        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) select new { g, y.C }, "reads the group itself");
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) select new { g, y.C }, "once for each group");
 
         static void Refused<T>(IQueryable<T> query, params string[] reasons)
         {

@@ -202,18 +202,30 @@ module internal TreeBuilder =
                 processStages initState RowShape.Empty stages
             else
                 match GroupSteps.split stages with
+                | Some(grouped, []) -> processStages initState RowShape.Empty grouped
                 | Some(grouped, steps) ->
-                    let groups = processStages initState RowShape.Empty grouped
-                    if steps.IsEmpty then
-                        groups
-                    else
+                    // The rows of the groups that steps in the engine choose.
+                    let before, grouping = List.take (grouped.Length - 1) grouped, List.last grouped
+                    let rows = processStages initState RowShape.Empty before
+                    let reason = CompilationScope.Current.FallbackReason
+                    match GroupRows.tryChosenGroups processStages rows rows.RowShape grouping steps with
+                    | Some chosen -> { chosen with RowShape = rows.RowShape }
+                    | None ->
+                        CompilationScope.Current.FallbackReason <- reason
+                        let groups = processStages initState RowShape.Empty grouped
                         if groups.Residual = ClientResidual.None then
                             let scope = CompilationScope.Current
                             // In a scope of its own: the plan is thrown away, and its diagnostics with it.
                             let translates (stages: LinqStage list) =
                                 use _scope = CompilationScope.Enter backend
                                 (buildCompiledQuery root rootSchema false stages).Residual = ClientResidual.None
-                            let refusal = GroupSteps.tryRefuse translates grouped steps
+                            // The steps that the engine runs: the longest start of them that does.
+                            let leading = steps |> List.takeWhile GroupRows.isStep
+                            let inEngine =
+                                seq { leading.Length .. -1 .. 1 }
+                                |> Seq.tryFind (fun n -> (GroupRows.tryChosenGroups processStages rows rows.RowShape grouping (List.take n steps)).IsSome)
+                                |> Option.defaultValue 0
+                            let refusal = GroupSteps.tryRefuse translates grouped (List.skip inEngine steps)
                             scope.StepsOverGroups <- refusal.IsNone
                             scope.FallbackReason <- refusal |> Option.orElse (Some "The query's elements are groups: the steps after the grouping run over the materialized groups.")
                         fallback groups

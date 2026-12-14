@@ -26,12 +26,6 @@ internal static class InMemoryExecution
     {
         static bool IsQueryable(Type t) => typeof(IQueryable).IsAssignableFrom(t);
 
-        // No step over groups is native but the one that makes them.
-        static bool IsStepOverGroups(MethodCallExpression call) =>
-            call.Method.Name is not ("GroupBy" or "GroupJoin")
-            && ClrTypeHelper.TryGetEnumerableElementType(call.Type) is { } element
-            && QueryCompiler.IsGroupingType(element);
-
         bool CompilesNatively(Expression prefix)
         {
             try
@@ -53,7 +47,7 @@ internal static class InMemoryExecution
             var prefix = consumer.Arguments[0];
             // ThenBy needs the ordered sequence its OrderBy produced, so the two are never split.
             bool splitsOrdering = consumer.Method.Name is "ThenBy" or "ThenByDescending";
-            if (prefix is MethodCallExpression source && !splitsOrdering && !IsStepOverGroups(source) && CompilesNatively(prefix)) return (consumer, prefix);
+            if (prefix is MethodCallExpression && !splitsOrdering && CompilesNatively(prefix)) return (consumer, prefix);
         }
         return null;
     }

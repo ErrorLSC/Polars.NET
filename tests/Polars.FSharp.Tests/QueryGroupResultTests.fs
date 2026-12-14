@@ -50,3 +50,28 @@ module QueryGroupResultTests =
         check (fun s -> query { for r in s do groupBy r.Name into g; for x in g.OrderByDescending(fun x -> x.V).Take(1) do select x })
         check (fun s -> query { for r in s do groupBy r.Name into g; for x in g.OrderBy(fun x -> x.V % 2).ThenByDescending(fun x -> x.Id).Take(2) do select (g.Key, x.Id) })
         check (fun s -> query { for r in s do groupBy (r.Name, r.V % 2) into g; for x in g.OrderBy(fun x -> x.V).Take(1) do select {| Name = fst g.Key; Odd = snd g.Key; Id = x.Id |} })
+
+    /// Groups beside other values, as their keys and elements.
+    [<Fact>]
+    let ``Whole groups beside other values`` () =
+        let shown (pairs: IQueryable<IGrouping<'K, GrfRow> * int>) = [ for g, n in pairs -> g.Key, List.ofSeq g, n ]
+        let checkPairs (query: IQueryable<GrfRow> -> IQueryable<IGrouping<'K, GrfRow> * int>) =
+            use frame = DataFrame.ofRecords rows
+            Assert.Equal<('K * GrfRow list * int) list>(shown (query (rows.AsQueryable())), shown (query (frame.AsQueryable<GrfRow>())))
+        checkPairs (fun s -> query { for r in s do groupBy r.Name into g; select (g, g.Count()) })
+        checkPairs (fun s -> query { for r in s do groupBy r.Name into g; let n = g.Count() in where (n > 1); sortByDescending g.Key; select (g, n) })
+        checkPairs (fun s -> query { for r in s do groupBy r.Name into g; sortByDescending (g.Count()); thenBy g.Key; take 2; select (g, g.Count()) })
+
+    [<Fact>]
+    let ``Groups chosen before the selection`` () =
+        check (fun s -> query { for r in s do groupBy r.Name into g; sortByDescending (g.Count()); thenBy g.Key; take 2; select (g.Key, g.Sum(fun r -> r.V)) })
+        check (fun s -> query { for r in s do groupBy r.Name into g; skip 1; select {| Name = g.Key; Count = g.Count() |} })
+        check (fun s -> query { for r in s do groupBy (r.Name, r.V % 2) into g; sortBy (g.Max(fun r -> r.V)); take 3; select (fst g.Key, g.Count()) })
+
+    [<Fact>]
+    let ``One row of each group`` () =
+        check (fun s -> query { for r in s do groupBy r.Name into g; select (g.First()) })
+        check (fun s -> query { for r in s do groupBy r.Name into g; select (g.OrderByDescending(fun x -> x.V).First()) })
+        check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Take(2).OrderBy(fun x -> x.V).Select(fun x -> x.Id).ToList() |> List.ofSeq) })
+        check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Key, g.Select(fun x -> x.V) |> List.ofSeq) })
+        check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Skip(1).Select(fun x -> x.V) |> Array.ofSeq |> List.ofArray) })

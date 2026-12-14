@@ -291,23 +291,6 @@ module internal PipelineStageParser =
         | :? MethodCallExpression as mc when mc.Arguments.Count > 0 -> tryFindRootQueryable mc.Arguments.[0]
         | _ -> None
 
-    /// Extracts member names matching properties or capitalizes them to PascalCase
-    let extractPascalCaseMemberNames (newExpr: NewExpression) : string list =
-        if not (isNull newExpr.Members) then
-            newExpr.Members |> Seq.map (fun m -> m.Name) |> Seq.toList
-        else
-            let t = newExpr.Type
-            newExpr.Constructor.GetParameters()
-            |> Seq.map (fun p ->
-                if String.IsNullOrEmpty p.Name then
-                    "Col"
-                else
-                    match t.GetProperty(p.Name, BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.IgnoreCase) with
-                    | prop when not (isNull prop) -> prop.Name
-                    | _ ->
-                        Char.ToUpperInvariant(p.Name.[0]).ToString() + p.Name.Substring 1)
-            |> Seq.toList
-
     /// Whether a conversion in `e` may give two values of its operand the same result (`(int)x` of a floating `x`).
     let rec private mergesValues (e: Expression) : bool =
         // The bits of an integer type, and of those a floating or decimal type holds exactly.
@@ -354,46 +337,6 @@ module internal PipelineStageParser =
         | :? MemberInitExpression as initExpr when initExpr.NewExpression.Arguments.Count = 0 ->
             if initExpr.Bindings |> Seq.forall (fun b -> b :? MemberAssignment) then
                 initExpr.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> columnsOf
-            else
-                None
-        | _ -> None
-
-    /// Uniformly extracts member name and expression pairs from NewExpression or MemberInitExpression
-    let tryExtractMemberBindings (expr: Expression) : (string * Expression) list option =
-        match expr with
-        | :? NewExpression as newExpr when isValueConstruction newExpr -> None
-        | :? NewExpression as newExpr ->
-            let names = extractPascalCaseMemberNames newExpr
-            Some(List.zip names (newExpr.Arguments |> Seq.toList))
-        | :? MemberInitExpression as initExpr ->
-            let bindings =
-                initExpr.Bindings
-                |> Seq.choose (function
-                    | :? MemberAssignment as a -> Some(a.Member.Name, a.Expression)
-                    | _ -> None)
-                |> Seq.toList
-
-            if bindings.Length = initExpr.Bindings.Count then
-                Some bindings
-            else
-                None
-        | MethodCall(m, null, args) when
-            m.Name = "Create" && not (isNull m.DeclaringType) && (m.DeclaringType.Name = "Tuple" || m.DeclaringType.Name = "ValueTuple")
-            ->
-            let names = [ for i in 1 .. args.Length -> sprintf "Item%d" i ]
-            Some(List.zip names args)
-        | MethodCall(m, null, [ k; v ]) when m.Name = "Create" && not (isNull m.DeclaringType) && m.DeclaringType.Name = "KeyValuePair" ->
-            Some [ "Key", k; "Value", v ]
-        | :? NewExpression as ne when ne.Type.Name.StartsWith "KeyValuePair" && ne.Arguments.Count = 2 ->
-            Some [ "Key", ne.Arguments.[0]; "Value", ne.Arguments.[1] ]
-        | :? ConstantExpression as ce when not (isNull ce.Value) && not (ClrTypeHelper.IsScalarType ce.Type) ->
-            let props = ce.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
-            if props.Length > 0 then
-                let bindings =
-                    props
-                    |> Array.map (fun p -> p.Name, Expression.Constant(p.GetValue(ce.Value), p.PropertyType) :> Expression)
-                    |> Array.toList
-                Some bindings
             else
                 None
         | _ -> None
@@ -1350,7 +1293,11 @@ module internal PipelineStageParser =
                 | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key); StripQuotes(:? LambdaExpression as element) ]) when gm.Name = "GroupBy" && element.Parameters.Count = 1 ->
                     flattenStages rows (LinqStage.GroupPartitionSlice(key, overElements element (operatorsOverGroup colSel), resSelOpt) :: acc)
                 // Groups chosen by steps of their own.
-                | _ -> flattenStages source (LinqStage.Unsupported(e.ToString()) :: acc)
+                | _ ->
+                    match groupingUnderSteps source with
+                    | Some(key, None) -> flattenStages source (LinqStage.GroupPartitionSlice(key, operatorsOverGroup colSel, resSelOpt) :: acc)
+                    | Some(key, Some element) -> flattenStages source (LinqStage.GroupPartitionSlice(key, overElements element (operatorsOverGroup colSel), resSelOpt) :: acc)
+                    | None -> flattenStages source (LinqStage.Unsupported(e.ToString()) :: acc)
             else
                 if isUnpivotPattern colSel then
                     flattenStages source (LinqStage.Unpivot(colSel, resSelOpt) :: acc)
@@ -1396,6 +1343,18 @@ module internal PipelineStageParser =
             flattenStages source (LinqStage.AggregateBy(k, seedExpr, None, f) :: acc)
 
         | _ -> endStages e acc
+
+    /// The key and element selector of the GroupBy that steps over its groups start from.
+    and private groupingUnderSteps (groups: Expression) : (LambdaExpression * LambdaExpression option) option =
+        match groups with
+        | MethodCall(m, null, [ _; CleanLambda key ]) when m.Name = "GroupBy" -> Some(key, None)
+        | MethodCall(m, null, [ _; CleanLambda key; CleanLambda element ]) when m.Name = "GroupBy" && element.Parameters.Count = 1 -> Some(key, Some element)
+        | MethodCall(m, null, source :: _) when
+            isGroupingType (getSequenceElementType source.Type)
+            && (match m.Name with
+                | "Where" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "Take" | "Skip" | "TakeLast" | "SkipLast" | "TakeWhile" | "SkipWhile" | "DistinctBy" | "Reverse" -> true
+                | _ -> false) -> groupingUnderSteps source
+        | _ -> None
 
     /// The operators a SelectMany applies to its group, `g => g.OrderBy(..).Take(3)`; Unsupported for a sequence that is not
     /// the group's elements, or an operator other than these.

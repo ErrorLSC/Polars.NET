@@ -910,6 +910,7 @@ internal static class PolarsScalarLowerer
             case ({ IsImplode: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool maintainOrder }]): return PolarsWrapper.Implode(LowerPerRow(a), maintainOrder: maintainOrder.Item);
             case ({ IsNUnique: true }, [var a]): return PolarsWrapper.NUnique(LowerPerRow(a));
             case ({ IsUnique: true }, [var a]): return PolarsWrapper.ExprUnique(LowerPerRow(a));
+            case ({ IsIsFirstDistinct: true }, [var a]): return PolarsWrapper.ExprIsFirstDistinct(LowerPerRow(a));
             // The first of the values whose key is the least (greatest), as LINQ's MinBy / MaxBy: the engine's min_by /
             // max_by leave ties undefined (the streaming engine picks any). Null and NaN keys are passed over, as there.
             case ({ IsMinBy: true }, [var a, var by]):

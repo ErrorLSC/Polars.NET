@@ -1,4 +1,6 @@
 using System.Collections;
+using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using Polars.CSharp.Linq;
 using Kaminari.Samidare;
 
@@ -31,6 +33,9 @@ public class LinqGroupResultTests
         null => "null",
         string s => s,
         GrRow r => $"#{r.Id}",
+        GrOther o => $"~{o.Id}",
+        ITuple t => "(" + string.Join(",", Enumerable.Range(0, t.Length).Select(i => Text(t[i]))) + ")",
+        _ when value.GetType().Name.Contains("AnonymousType") => "{" + string.Join(",", value.GetType().GetProperties().Select(p => Text(p.GetValue(value)))) + "}",
         IEnumerable e => KeyOf(e) + "[" + string.Join(" ", e.Cast<object>().Select(Text)) + "]",
         _ => value.ToString(),
     };
@@ -151,6 +156,9 @@ public class LinqGroupResultTests
         AssertSame((q, _) => q.GroupBy(x => x.Name).MaxBy(g => g.Sum(x => x.V)));
         AssertSame((q, _) => q.GroupBy(x => x.Name).MinBy(g => g.Key));
         AssertSame((q, _) => q.GroupBy(x => x.Name).Skip(1).First());
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Last());
+        AssertSame((q, _) => q.GroupBy(x => x.Name).OrderBy(g => g.Key).LastOrDefault());
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Where(g => g.Key == "d").Single());
         AssertSame((q, _) => q.GroupBy(x => x.Name).First(g => g.Count() == 2));
         AssertSame((q, _) => q.GroupBy(x => x.Name).OrderBy(g => g.Key).Last(g => g.Count() > 1));
         AssertSame((q, _) => q.GroupBy(x => x.Name).Single(g => g.Key == "d"));
@@ -198,8 +206,16 @@ public class LinqGroupResultTests
         using var rows = DataFrame.From<GrRow>(Rows);
         var report = ((IQueryExplainable)rows.AsQueryable<GrRow>().Where(x => x.Id > 1).GroupBy(x => x.Name).Skip(1).Take(2)).InspectPlan(true);
         Assert.False(report.IsFullFallback);
-        Assert.Contains("over the groups, from 'Skip' on", report.FormatReport());
         Assert.Contains("FILTER", report.NativePlan);
+        // Both steps choose groups in the engine, and nothing is left to run over them.
+        Assert.DoesNotContain("LINQ-to-Objects", report.FormatReport());
+        Assert.Contains("AGGREGATE", report.NativePlan);
+
+        // Every group is fetched to be ordered, and the order is made in .NET.
+        var ordered = ((IQueryExplainable)rows.AsQueryable<GrRow>().GroupBy(x => x.Name).Where(g => g.Count() > 1).Select(g => new { g, N = g.Count() })).InspectPlan(true);
+        Assert.Contains("over the groups, from 'Select' on", ordered.FormatReport());
+        Assert.Contains("AGGREGATE", ordered.NativePlan);
+        Assert.Contains("over the groups, from 'OrderBy' on", ((IQueryExplainable)rows.AsQueryable<GrRow>().GroupBy(x => x.Name).OrderBy(g => g.Key)).InspectPlan(true).FormatReport());
 
         // Of two groupings, only the last is no aggregation of the engine.
         var twice = ((IQueryExplainable)rows.AsQueryable<GrRow>().GroupBy(x => x.Name).Select(g => new { g.Key, N = g.Count() }).GroupBy(t => t.N).Take(1)).InspectPlan(true);
@@ -237,19 +253,72 @@ public class LinqGroupResultTests
     [Fact]
     public void What_The_Policy_Refuses()
     {
-        AssertRefused((q, _) => q.GroupBy(x => x.Name).Where(g => IsOdd(g.Count())), "is not translated");
-        AssertRefused((q, _) => q.GroupBy(x => x.Name).Take(3).Where(g => IsOdd(g.Count())), "is not translated");
-        AssertRefused((q, _) => from x in q group x by x.Name into g let n = g.Count() where IsOdd(n) select g, "is not translated");
+        AssertRefused((q, _) => q.GroupBy(x => x.Name).Where(g => g.Reverse().First().V > 3), "is not translated");
+        AssertRefused((q, _) => q.GroupBy(x => x.Name).Take(3).Where(g => g.Reverse().First().V > 3), "is not translated");
+        AssertRefused((q, _) => from x in q group x by x.Name into g let n = g.Reverse().First().V where n > 3 select g, "is not translated");
         AssertRefused((q, r) => q.GroupBy(x => x.Name).Join(r, g => g.Key, y => y.Name, (g, y) => new { g, y }).Where(t => t.y.Id > 1).Select(t => t.g), "Filter the groups before they are joined");
         // A query for each group.
-        AssertRefused((q, r) => q.GroupBy(x => x.Name).Where(g => r.Any(y => y.Name == g.Key)), "once for each group");
         AssertRefused((q, r) => q.GroupBy(x => x.Name).OrderBy(g => r.Count(y => y.Name == g.Key)), "once for each group");
         AssertRefused((q, r) => from g in q.GroupBy(x => x.Name) from y in r.Where(y => y.Name == g.Key).Take(1) select g, "once for each group");
         AssertRefused((q, r) => from g in q.GroupBy(x => x.Name) from y in r.Where(y => y.Name == g.Key).DefaultIfEmpty() select g, "once for each group");
-        // A group beside other values: it was read as its key, and failed as the rows were made.
-        AssertRefused((q, _) => q.GroupBy(x => x.Name).Select(g => new { g, N = g.Count() }), "whole group");
+        // An aggregate that reads the other side of a join too.
+        AssertRefused((q, r) => q.GroupBy(x => x.Name).Take(3).Join(r, g => g.Key, y => y.Name, (g, y) => new { y.Id, N = g.Count(x => x.V > y.Id) }), "read whole");
         // What runs before the GroupBy is no step over groups.
         AssertRefused((q, _) => q.DistinctBy(x => x.Name, StringComparer.OrdinalIgnoreCase).GroupBy(x => x.Name).Take(1), "DistinctBy");
+    }
+
+    /// <summary>Groups beside other values: the engine chooses the groups, and the rows of the result are made of them in .NET.</summary>
+    [Fact]
+    public void Whole_Groups_In_The_Result()
+    {
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => new { g, N = g.Count() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => new { g.Key, N = g.Count(), g }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => ValueTuple.Create(g, g.Count())));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => new { g, N = g.Count() }).Where(t => t.N > 1).OrderByDescending(t => t.N).Take(1));
+        AssertSame((q, _) => from x in q group x by x.Name into g let n = g.Count() where n > 1 orderby g.Key select new { g, n });
+        AssertSame((q, _) => q.GroupBy(x => new { x.Name, x.Opt }).OrderBy(g => g.Key.Name).ThenBy(g => g.Key.Opt).Take(3).Select(g => new { g, S = g.Sum(x => x.V) }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name, x => new { x.V, W = x.Id * 2 }).Select(g => new { g, N = g.Max(t => t.W) }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name, x => x.V).Where(g => g.Sum() > 7).Select(g => new { g, N = g.Sum() }));
+        AssertSame((q, _) => from x in q group x by x.Name into g from x in g select new { g, x });
+        AssertSame((q, r) => from g in q.GroupBy(x => x.Name) join y in r on g.Key equals y.Name select new { g, y });
+        // A sequence of the group's elements, evaluated as it is read.
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => new { g.Key, Late = g.Where(x => x.Id > 2) }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => new { g.Key, ByName = g.OrderBy(x => x.V) }));
+        // A selection that keeps the group, then one that does not.
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select(g => new { g, N = g.Count() }).OrderByDescending(t => t.N).Take(2).Select(t => new { t.g.Key, t.N, Rows = t.g.ToList() }));
+
+        using var rows = DataFrame.From<GrRow>(Rows);
+        Assert.Equal(["c", "b", "a", "d", "e"], rows.AsQueryable<GrRow>().GroupBy(x => x.Name, (k, g) => new { k, g }).AsEnumerable().Where(t => t.g.All(x => x.Name == t.k)).Select(t => t.k));
+    }
+
+    /// <summary>Steps that choose groups, then what is selected of them: refused before.</summary>
+    [Fact]
+    public void Groups_Are_Chosen_Before_The_Selection()
+    {
+        AssertSame((q, _) => q.GroupBy(x => x.Name).OrderByDescending(g => g.Count()).Take(2).Select(g => new { g.Key, N = g.Count() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Take(3).Where(g => g.Key != "c").Select(g => new { g.Key, Rows = g.ToList() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Reverse().Select(g => g.Key));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Where((g, i) => i > 0 && g.Count() > 1).Select(g => new { g.Key, S = g.Sum(x => x.V) }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Select((g, i) => new { g.Key, i, N = g.Count() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Take(3).DistinctBy(g => g.Count()).Select(g => g.Key));
+        AssertSame((q, _) => q.GroupBy(x => new { x.Name, x.Opt }).OrderBy(g => g.Key.Name).ThenBy(g => g.Key.Opt).Skip(1).Take(3).Select(g => new { g.Key, N = g.Count() }));
+        AssertSame((q, _) => q.GroupBy(x => new { x.Name, x.Opt }).Select(g => new { K = g.Key, N = g.Count() }).Where(t => t.K.Name != "c").OrderBy(t => t.K.Name).ThenBy(t => t.K.Opt));
+        // More values than a tuple holds.
+        AssertSame((q, _) => q.GroupBy(x => x.Name).OrderBy(g => g.Key).Take(3).Select(g => new { g.Key, A = g.Sum(x => x.V), B = g.Min(x => x.V), C = g.Max(x => x.V), D = g.Count(), E = g.Max(x => x.Id), F = g.Min(x => x.Id), G = g.First().V, H = g.Last().V }));
+        AssertSame((q, r) => q.GroupBy(x => x.Name).OrderByDescending(g => g.Count()).Take(3).Join(r, g => g.Key, y => y.Name, (g, y) => new { g.Key, y.Id, N = g.Count() }));
+        AssertSame((q, r) => q.GroupBy(x => x.Name).Take(3).Select(g => new { g.Key, N = r.Count(y => y.Name == g.Key) }));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).OrderByDescending(g => g.Sum(x => x.V)).Take(2).SelectMany(g => g.OrderBy(x => x.V).Take(2), (g, x) => new { g.Key, x.Id }));
+        AssertSame((q, _) => q.GroupBy(x => x.V % 2).Where(g => g.Count() > 2).SelectMany(g => g.Where(x => x.V > 1)).Select(x => x.Id));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Take(3).Sum(g => g.Count()));
+        // A condition of the user's own is called for each group, as it is for each row.
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Where(g => IsOdd(g.Count())));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Where(g => IsOdd(g.Count())).Select(g => g.Key));
+        AssertSame((q, _) => q.GroupBy(x => x.Name).Take(3).Where(g => IsOdd(g.Count())));
+        AssertSame((q, _) => from x in q group x by x.Name into g let n = g.Count() where IsOdd(n) select new { g, n });
+        // A condition that reads another table is a join in the engine.
+        AssertSame((q, r) => q.GroupBy(x => x.Name).Where(g => r.Any(y => y.Name == g.Key)));
+        // The steps after a selection read the order of the groups.
+        AssertSame((q, _) => q.OrderByDescending(x => x.Id).GroupBy(x => x.Name).Select(g => new { g.Key, N = g.Count() }).TakeWhile(t => t.N != 2).OrderBy(t => t.Key));
     }
 
     /// <summary>Chains of steps over groups, at random, against LINQ to Objects.</summary>
@@ -258,7 +327,7 @@ public class LinqGroupResultTests
     {
         var random = new Random(20261214);
         string[] names = ["a", "b", "c", "d", "e", "f", "g"];
-        for (int round = 0; round < 150; round++)
+        for (int round = 0; round < 250; round++)
         {
             GrRow[] data = [.. Enumerable.Range(0, random.Next(0, 25)).Select(i => new GrRow(i, names[random.Next(names.Length)], random.Next(-5, 6), random.Next(3) == 0 ? null : random.Next(3)))];
             using var df = DataFrame.From<GrRow>(data);
@@ -269,7 +338,26 @@ public class LinqGroupResultTests
             Assert.True(expected == actual, $"round {round}: {applied}\nexpected {expected}\nactual   {actual}");
         }
 
-        static IQueryable<IGrouping<string, GrRow>> Chain(IQueryable<GrRow> rows, Random random, List<string> steps)
+        // By a key that may be null, by two, and by one value, which is also the order of the groups.
+        static object Chain(IQueryable<GrRow> rows, Random random, List<string> steps) => random.Next(3) switch
+        {
+            0 => Result(Groups(rows, x => x.Name, g => g.Key != "c", g => g.Key, random, steps), random),
+            1 => Result(Groups(rows, x => x.Opt, g => g.Key != 1, g => g.Key, random, steps), random),
+            _ => Result(Groups(rows, x => new { x.Opt, x.Name }, g => g.Key.Opt != 2, g => g.Key.Name, random, steps), random),
+        };
+
+        static object Result<TKey>(IQueryable<IGrouping<TKey, GrRow>> groups, Random random) => random.Next(5) switch
+        {
+            0 => groups.Select(g => ValueTuple.Create(g, g.Count())),
+            1 => groups.Select(g => g.Sum(x => x.V)),
+            2 => groups.Select(g => g.OrderBy(x => x.V).ThenBy(x => x.Id).First()),
+            3 => groups.SelectMany(g => g.Skip(1)),
+            _ => groups,
+        };
+
+        static IQueryable<IGrouping<TKey, GrRow>> Groups<TKey, TOrder>(
+            IQueryable<GrRow> rows, Expression<Func<GrRow, TKey>> key, Expression<Func<IGrouping<TKey, GrRow>, bool>> keyCondition,
+            Expression<Func<IGrouping<TKey, GrRow>, TOrder>> keyOrder, Random random, List<string> steps)
         {
             rows = random.Next(4) switch
             {
@@ -277,7 +365,7 @@ public class LinqGroupResultTests
                 1 => Step(rows.Where(x => x.V > -3).Take(12), "rows filtered"),
                 _ => rows,
             };
-            var groups = rows.GroupBy(x => x.Name);
+            var groups = rows.GroupBy(key);
             for (int count = random.Next(1, 5); count > 0; count--)
             {
                 int n = random.Next(0, 5);
@@ -288,11 +376,11 @@ public class LinqGroupResultTests
                     2 => Step(groups.TakeLast(n), $"TakeLast({n})"),
                     3 => Step(groups.SkipLast(n), $"SkipLast({n})"),
                     4 => Step(groups.Reverse(), "Reverse"),
-                    5 => Step(groups.OrderBy(g => g.Key), "OrderBy(Key)"),
+                    5 => Step(groups.OrderBy(keyOrder), "OrderBy(Key)"),
                     6 => Step(groups.OrderByDescending(g => g.Count()), "OrderByDescending(Count)"),
-                    7 => Step(groups.OrderBy(g => g.Sum(x => x.V)).ThenByDescending(g => g.Key), "OrderBy(Sum).ThenByDescending(Key)"),
+                    7 => Step(groups.OrderBy(g => g.Sum(x => x.V)).ThenByDescending(keyOrder), "OrderBy(Sum).ThenByDescending(Key)"),
                     8 => Step(groups.Where(g => g.Count() > 1), "Where(Count > 1)"),
-                    9 => Step(groups.Where(g => g.Key != "c"), "Where(Key != c)"),
+                    9 => Step(groups.Where(keyCondition), "Where(Key)"),
                     10 => Step(groups.Where((g, i) => i != n), $"Where(i != {n})"),
                     11 => Step(groups.TakeWhile(g => g.Count() < n + 1), $"TakeWhile(Count < {n + 1})"),
                     12 => Step(groups.SkipWhile(g => g.Max(x => x.V) > n), $"SkipWhile(Max > {n})"),

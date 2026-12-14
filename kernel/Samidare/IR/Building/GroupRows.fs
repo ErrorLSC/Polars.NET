@@ -1,0 +1,371 @@
+namespace Kaminari.Samidare.IR
+
+open System
+open System.Collections
+open System.Collections.Generic
+open System.Linq
+open System.Linq.Expressions
+open System.Reflection
+open Kaminari.Samidare
+open Kaminari.Samidare.IR.GroupByPlanning
+open Kaminari.Samidare.IR.ProjectionExtraction
+open Kaminari.Samidare.IR.StageContext
+open Kaminari.Sazanami.Marshalling
+
+/// The row that stands for a group while steps over groups run in the engine: the values the steps read of it, each in a
+/// column. Only lambdas are written over it; no row is ever made.
+[<AllowNullLiteral>]
+type internal GroupRow<'T1, 'T2, 'T3, 'T4, 'T5, 'T6, 'T7, 'T8, 'T9, 'T10, 'T11, 'T12, 'T13, 'T14, 'T15, 'T16>() =
+    member val Part1 = Unchecked.defaultof<'T1> with get, set
+    member val Part2 = Unchecked.defaultof<'T2> with get, set
+    member val Part3 = Unchecked.defaultof<'T3> with get, set
+    member val Part4 = Unchecked.defaultof<'T4> with get, set
+    member val Part5 = Unchecked.defaultof<'T5> with get, set
+    member val Part6 = Unchecked.defaultof<'T6> with get, set
+    member val Part7 = Unchecked.defaultof<'T7> with get, set
+    member val Part8 = Unchecked.defaultof<'T8> with get, set
+    member val Part9 = Unchecked.defaultof<'T9> with get, set
+    member val Part10 = Unchecked.defaultof<'T10> with get, set
+    member val Part11 = Unchecked.defaultof<'T11> with get, set
+    member val Part12 = Unchecked.defaultof<'T12> with get, set
+    member val Part13 = Unchecked.defaultof<'T13> with get, set
+    member val Part14 = Unchecked.defaultof<'T14> with get, set
+    member val Part15 = Unchecked.defaultof<'T15> with get, set
+    member val Part16 = Unchecked.defaultof<'T16> with get, set
+
+/// Steps over the groups of a GroupBy (`groups.OrderByDescending(g => g.Count()).Take(10)`) over one row for each group
+/// instead, which holds what the steps read: parts of the key and aggregates. The steps run in their order, as over any
+/// rows; then a selection makes the result of these rows, or the rows of the groups chosen are fetched.
+module internal GroupRows =
+
+    [<Literal>]
+    let private MaxParts = 16
+
+    /// A sequence evaluated as it is read, which no column holds.
+    let private isLazySequence (t: Type) =
+        typeof<IQueryable>.IsAssignableFrom t
+        || (t.IsGenericType
+            && (let definition = t.GetGenericTypeDefinition()
+                definition = typedefof<IEnumerable<_>> || definition = typedefof<IOrderedEnumerable<_>> || definition = typedefof<IGrouping<_, _>>))
+
+    let private isSequence (t: Type) = t <> typeof<string> && typeof<IEnumerable>.IsAssignableFrom t
+
+    /// What a call or a member is of: the object, or the first argument of a static method.
+    let private targetOf (e: Expression) : Expression option =
+        match e with
+        | :? MethodCallExpression as call when not (isNull call.Object) -> Some call.Object
+        | :? MethodCallExpression as call when call.Arguments.Count > 0 -> Some call.Arguments.[0]
+        | :? MemberExpression as m when not (isNull m.Expression) -> Some m.Expression
+        | _ -> None
+
+    let private isKeyOf (group: ParameterExpression) (e: Expression) =
+        match e with
+        | MemberAccess(target, m) -> m.Name = "Key" && obj.ReferenceEquals(target, group)
+        | _ -> false
+
+    /// Whether `e` is a sequence made of the group's elements.
+    let rec private isOfGroup (group: ParameterExpression) (e: Expression) =
+        match ExpressionPatterns.unwrap e with
+        | :? ParameterExpression as p -> obj.ReferenceEquals(p, group)
+        | e when isSequence e.Type && not (isKeyOf group e) -> targetOf e |> Option.exists (isOfGroup group)
+        | _ -> false
+
+    /// Whether `e` is one value read of the group's elements: an aggregate, a list of them, or a member of one of them
+    /// (`g.First().Name`).
+    let rec private isValueOfGroup (group: ParameterExpression) (e: Expression) =
+        not (isLazySequence e.Type)
+        && not (isKeyOf group e)
+        && (match targetOf e with
+            | Some target when isOfGroup group target -> true
+            | Some target -> e :? MemberExpression && not (ClrTypeHelper.IsScalarType target.Type) && isValueOfGroup group target
+            | None -> false)
+
+    /// Whether a body reads the group for more than values of it: holds it whole, or a sequence of its elements.
+    let holdsGroup (group: ParameterExpression) (body: Expression) : bool =
+        let mutable holds = false
+        { new ExpressionVisitor() with
+            override _.Visit node =
+                if isNull node || isKeyOf group node || isValueOfGroup group node then node else base.Visit node
+            override _.VisitParameter p =
+                if obj.ReferenceEquals(p, group) then holds <- true
+                p }.Visit body |> ignore
+        holds
+
+    /// The parts of the group's key, one for each expression the key is made of, or None for a key of another form.
+    let private keyParts (key: LambdaExpression) (group: ParameterExpression) : Expression list option =
+        let whole = Expression.Property(group, "Key") :> Expression
+        if ClrTypeHelper.IsScalarType whole.Type then
+            Some [ whole ]
+        else
+            match tryExtractMemberBindings (ExpressionPatterns.unwrap key.Body) with
+            | Some(_ :: _ as members) when members |> List.forall (fun (name, value) -> ClrTypeHelper.IsScalarType value.Type && whole.Type.GetMember(name).Length = 1) ->
+                Some(members |> List.map (fun (name, _) -> Expression.PropertyOrField(whole, name)))
+            | _ -> None
+
+    /// Writes lambdas over a group as lambdas over its row, collecting the parts they read.
+    type private Lifter(key: LambdaExpression, group: ParameterExpression) =
+        let parts = ResizeArray<Expression>()
+        let mutable row: ParameterExpression = null
+        let mutable failure: string option = None
+
+        member _.Parts = parts
+        member _.Failure = failure
+
+        /// Adds `e` to the parts, unless it is one of them, and returns its place.
+        member _.PartOf(e: Expression) : int =
+            match parts.FindIndex(fun known -> known.Type = e.Type && ExpressionEqualityComparer.Instance.Equals(known, e)) with
+            | -1 ->
+                parts.Add e
+                parts.Count - 1
+            | known -> known
+
+        /// Reads the lambda's first parameter, a group; the others stay.
+        member this.Collect(l: LambdaExpression) : unit = this.Write(l, false) |> ignore
+
+        /// The lambda over the row, once every lambda is collected and the row's type known.
+        member this.Lift(l: LambdaExpression) : LambdaExpression =
+            if isNull row then
+                let types = [| for i in 0 .. MaxParts - 1 -> if i < parts.Count then parts.[i].Type else typeof<bool> |]
+                row <- Expression.Parameter(typedefof<GroupRow<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType types, "__groupRow")
+            Expression.Lambda(this.Write(l, true), Seq.append [ row ] (Seq.skip 1 l.Parameters))
+
+        member _.RowType = row.Type
+
+        member private this.Write(l: LambdaExpression, replace: bool) : Expression =
+            let body =
+                { new ExpressionVisitor() with
+                    override _.VisitParameter p = if obj.ReferenceEquals(p, l.Parameters.[0]) then group else p }.Visit l.Body
+            let part (e: Expression) =
+                let place = this.PartOf e
+                if replace then Expression.Property(row, $"Part{place + 1}") :> Expression else e
+            // The other rows and values these lambdas range over (a join's other side, a position, a subquery's rows): an
+            // aggregate that reads one is no value of the group alone. A row of a query around this one is the same for all.
+            let others = HashSet<string>()
+            for p in Seq.skip 1 l.Parameters do others.Add p.Name |> ignore
+            { new ExpressionVisitor() with
+                override _.VisitLambda<'D>(node: Expression<'D>) =
+                    for p in node.Parameters do others.Add p.Name |> ignore
+                    base.VisitLambda node }.Visit l.Body |> ignore
+            { new ExpressionVisitor() with
+                override this.Visit node =
+                    if isNull node then
+                        node
+                    elif isValueOfGroup group node && not (ExpressionPatterns.freeParameters node |> Set.exists others.Contains) then
+                        part node
+                    elif isKeyOf group node then
+                        if ClrTypeHelper.IsScalarType node.Type then
+                            part node
+                        else
+                            // A key of several values, whole: the object of its parts.
+                            match ExpressionPatterns.unwrap key.Body, keyParts key group with
+                            | (:? NewExpression as made), Some values when made.Type = node.Type ->
+                                let values = values |> List.map part
+                                if isNull made.Members then Expression.New(made.Constructor, values) else Expression.New(made.Constructor, values, made.Members)
+                            | _ ->
+                                failure <- Some $"The key {key.Body} is read whole."
+                                node
+                    else
+                        match node with
+                        | MemberAccess(target, _) when isKeyOf group target && ClrTypeHelper.IsScalarType node.Type && not (ClrTypeHelper.IsScalarType target.Type) -> part node
+                        | _ -> base.Visit node
+                override _.VisitParameter p =
+                    if obj.ReferenceEquals(p, group) then
+                        failure <- Some $"The group is read whole in {l.Body}."
+                    p }.Visit body
+
+    /// Whether a stage is a step that leaves groups (chooses or orders them).
+    let isStep (stage: LinqStage) =
+        match stage with
+        | LinqStage.Filter _ | LinqStage.Sort _ | LinqStage.TakeWhile _ | LinqStage.SkipWhile _ | LinqStage.DistinctBy _
+        | LinqStage.Positional(("Where" | "TakeWhile" | "SkipWhile"), _)
+        | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.TakeLastUntil _ | LinqStage.Reverse -> true
+        | _ -> false
+
+    /// The steps over the groups of a GroupBy, and the stages after them.
+    let private splitSteps (stages: LinqStage list) : LinqStage list * LinqStage list = List.takeWhile isStep stages, List.skipWhile isStep stages
+
+    /// Whether the stages after a GroupBy are not what the fold of them into the grouping (GroupStages.slurp) knows:
+    /// conditions and orders, then a selection.
+    let isNeeded (stages: LinqStage list) : bool =
+        let steps, rest = splitSteps stages
+        let folds (stage: LinqStage) = match stage with LinqStage.Filter _ | LinqStage.Sort _ -> true | _ -> false
+        match rest with
+        | LinqStage.GroupPartitionSlice _ :: _ -> not steps.IsEmpty
+        | LinqStage.Positional("Select", _) :: _ | LinqStage.Join(_, _, _, _, Some _) :: _ -> true
+        // A key of several values, whole (`new { K = g.Key, .. }`), is an object to the stages after the selection.
+        | LinqStage.Project l :: _ :: _ when
+            tryExtractMemberBindings l.Body
+            |> Option.defaultValue []
+            |> List.exists (fun (_, value) -> isKeyOf l.Parameters.[0] value && not (ClrTypeHelper.IsScalarType value.Type)) -> true
+        | LinqStage.Project _ :: _ -> steps |> List.exists (folds >> not)
+        | _ -> false
+
+    /// Whether conditions or orders over the groups come before a selection.
+    let isPossible (stages: LinqStage list) : bool =
+        match splitSteps stages with
+        | _ :: _, LinqStage.Project _ :: _ -> true
+        | _ -> false
+
+    let private mapLambda (f: LambdaExpression -> LambdaExpression) (stage: LinqStage) : LinqStage =
+        match stage with
+        | LinqStage.Filter l -> LinqStage.Filter(f l)
+        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> LinqStage.Sort(f l, isDesc, nullsLast, breaksTies)
+        | LinqStage.TakeWhile l -> LinqStage.TakeWhile(f l)
+        | LinqStage.SkipWhile l -> LinqStage.SkipWhile(f l)
+        | LinqStage.DistinctBy l -> LinqStage.DistinctBy(f l)
+        | LinqStage.Positional(operator, l) -> LinqStage.Positional(operator, f l)
+        | LinqStage.Project l -> LinqStage.Project(f l)
+        | LinqStage.Join(m, inner, outerKey, innerKey, Some result) -> LinqStage.Join(m, inner, f outerKey, innerKey, Some(f result))
+        | slice -> slice
+
+    /// Whether a value of a group is a whole element of it (`g.OrderBy(..).First()`): an object of several columns.
+    let isElementOfGroup (e: Expression) =
+        let rec isCalled (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? MethodCallExpression -> true
+            | MemberAccess(target, _) when not (isNull target) -> isCalled target
+            | _ -> false
+        EntityPacking.holdsEntities e && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
+
+    /// A row of the element alone, in a struct column.
+    let rowOfElement (element: Expression) : Expression =
+        Expression.New(typedefof<ValueTuple<_>>.MakeGenericType(element.Type).GetConstructor [| element.Type |], element)
+
+    /// The stages after a selection of one element of each group, over a plan of such rows (rowOfElement): the members of the
+    /// element become the columns of the rows. An element that is missing leaves a row of nulls, which is read as null.
+    let overElements (continueWith: StageContinuation) (state: CompiledLogicalQuery) (body: Expression) (stages: LinqStage list) : CompiledLogicalQuery =
+        let field (name: string) =
+            ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column "Item1"; ScalarExpr.Literal(LiteralValue.String name) ], LogicalType.Unknown)
+        let members = [ for p in ClrTypeHelper.GetModelProperties body.Type -> p.Name, field p.Name ]
+        if members.IsEmpty then
+            CompilationScope.Current.FallbackReason <- Some $"The element {body} has no members."
+            fallback state
+        else
+            continueWith { state with Plan = LogicalPlan.Project(state.Plan, members) } RowShape.Empty stages
+
+    /// The stages over a row for each group, after the plan of these rows, with the parts given first. Error tells what
+    /// does not translate.
+    let private tryRows
+        (continueWith: StageContinuation)
+        (state: CompiledLogicalQuery)
+        (rowShape: RowShape)
+        (key: LambdaExpression)
+        (element: LambdaExpression option)
+        (first: ParameterExpression -> Expression list)
+        (stages: LinqStage list)
+        : Result<CompiledLogicalQuery, string> =
+        let group = Expression.Parameter(typedefof<IGrouping<_, _>>.MakeGenericType(key.ReturnType, (element |> Option.map _.ReturnType |> Option.defaultValue key.Parameters.[0].Type)), "__group")
+        let lifter = Lifter(key, group)
+        for part in first group do lifter.PartOf part |> ignore
+        let collect (l: LambdaExpression) =
+            lifter.Collect l
+            l
+        for stage in stages do mapLambda collect stage |> ignore
+        // A row has a column, whatever is read.
+        if lifter.Parts.Count = 0 then
+            keyParts key group |> Option.iter (List.head >> lifter.PartOf >> ignore)
+        if lifter.Failure.IsSome then
+            Error lifter.Failure.Value
+        elif lifter.Parts.Count = 0 || lifter.Parts.Count > MaxParts then
+            Error $"The steps over the groups read more than {MaxParts} values of a group. Select what is needed first: .Select(g => new {{ g.Key, Count = g.Count() }})."
+        else
+            let lifted = stages |> List.map (mapLambda lifter.Lift)
+            // Without a lambda (`Take(3)` alone) no row type is made yet.
+            let rowType = (lifter.Lift(Expression.Lambda(Expression.Constant 0, group)) |> ignore; lifter.RowType)
+            let memberOf (i: int) = rowType.GetProperty($"Part{i + 1}", BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic)
+            let planOf (parts: (int * Expression) list) =
+                let row = Expression.MemberInit(Expression.New rowType, parts |> List.map (fun (i, part) -> Expression.Bind(memberOf i, part) :> MemberBinding))
+                let fold: GroupFoldContext = { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] }
+                buildUnifiedGroupByPlan state.Plan fold row group.Name (ExpressionPatterns.unwrap >> isKeyOf group) rowShape
+            let parts = lifter.Parts |> Seq.indexed |> List.ofSeq
+            match planOf parts with
+            | None ->
+                let untranslated = parts |> List.tryFind (fun part -> (planOf [ part ]).IsNone) |> Option.map (fun (_, part) -> string part) |> Option.defaultValue "the grouping"
+                Error $"A value the steps over the groups read is not translated: {untranslated}"
+            | Some plan ->
+                let reason = CompilationScope.Current.FallbackReason
+                let result = continueWith { state with Plan = plan } RowShape.Empty lifted
+                match result.Residual with
+                | ClientResidual.None -> Ok result
+                | ClientResidual.RowOps(op :: _) ->
+                    CompilationScope.Current.FallbackReason <- reason
+                    Error $"A step over the groups is not translated: {op.Lambda.Body}"
+                | _ -> Error(CompilationScope.Current.FallbackReason |> Option.defaultValue "A step over the groups is not translated.")
+
+    /// The rows of the groups the steps leave, group by group in the order of the steps, those of a group in their own
+    /// order: the plan with its rows chosen and ordered, its columns and shape as they were.
+    let tryChoose
+        (continueWith: StageContinuation)
+        (state: CompiledLogicalQuery)
+        (rowShape: RowShape)
+        (key: LambdaExpression)
+        (element: LambdaExpression option)
+        (steps: LinqStage list)
+        : Result<CompiledLogicalQuery, string> =
+        let keyParameter = key.Parameters.[0]
+        let keys = tryExtractKeyScalars (StageContext.makeCtx rowShape keyParameter.Type keyParameter.Name state.Plan) key
+        let partsOf (group: ParameterExpression) = keyParts key group |> Option.defaultValue []
+        match keys with
+        | Some keys ->
+            tryRows continueWith state rowShape key element partsOf steps
+            |> Result.bind (fun chosen ->
+                // The parts of the key come first in a row.
+                let parts = partsOf (Expression.Parameter(typedefof<IGrouping<_, _>>.MakeGenericType(key.ReturnType, keyParameter.Type), "g"))
+                if parts.Length <> keys.Length then
+                    Error $"The groups are made by a key that is not translated: {key.Body}"
+                else
+                    let scope = CompilationScope.Current
+                    let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+                    let ofGroups = keys |> List.mapi (fun i _ -> scope.FreshName "group", ScalarExpr.Column $"Part{i + 1}")
+                    let ofRows = keys |> List.map (fun key -> scope.FreshName "key", key)
+                    let named (columns: (string * ScalarExpr) list) = columns |> List.map (fst >> ScalarExpr.Column)
+                    let rows =
+                        LogicalPlan.Join(
+                            LogicalPlan.Project(chosen.Plan, ofGroups), LogicalPlan.WithColumns(state.Plan, ofRows), named ofGroups, named ofRows,
+                            JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, true, true)
+                    Ok { state with Plan = LogicalPlan.Project(rows, columns |> List.map (fun c -> c, ScalarExpr.Column c)) })
+        | _ -> Error $"The groups are made by a key that is not translated: {key.Body}"
+
+    /// Whether steps choose some of the groups. Steps that only order them leave every row to be fetched.
+    let private chooses (steps: LinqStage list) = steps |> List.exists (function LinqStage.Sort _ | LinqStage.Reverse -> false | _ -> true)
+
+    /// The rows of the groups that steps over the groups of the query's last stage choose, or None when the steps do not all
+    /// run in the engine or choose none.
+    let tryChosenGroups (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (grouping: LinqStage) (steps: LinqStage list) : CompiledLogicalQuery option =
+        if chooses steps && List.forall isStep steps && state.Residual = ClientResidual.None then
+            match CompositeKeys.writeOut rowShape grouping with
+            | LinqStage.GroupByKey key -> tryChoose continueWith state rowShape key None steps |> Result.toOption
+            | LinqStage.GroupByWithResult(key, element) when element.Parameters.Count = 1 ->
+                tryChoose continueWith state rowShape key (Some element) steps |> Result.toOption
+            | _ -> None
+        else
+            None
+
+    /// The stages after a GroupBy that are steps over its groups, then what reads the groups: a selection, a join, or the
+    /// rows of the groups chosen.
+    let compile
+        (continueWith: StageContinuation)
+        (state: CompiledLogicalQuery)
+        (rowShape: RowShape)
+        (key: LambdaExpression)
+        (element: LambdaExpression option)
+        (stages: LinqStage list)
+        : CompiledLogicalQuery =
+        let steps, rest = splitSteps stages
+        let refuse reason =
+            CompilationScope.Current.FallbackReason <- Some reason
+            fallback state
+        match rest with
+        | LinqStage.GroupPartitionSlice _ :: _ ->
+            match tryChoose continueWith state rowShape key element steps with
+            | Ok chosen -> continueWith chosen rowShape rest
+            | Error reason -> refuse reason
+        | LinqStage.Project l :: rest when isElementOfGroup l.Body ->
+            match tryRows continueWith state rowShape key element (fun _ -> []) (steps @ [ LinqStage.Project(Expression.Lambda(rowOfElement l.Body, l.Parameters)) ]) with
+            | Ok rows -> overElements continueWith rows l.Body rest
+            | Error reason -> refuse reason
+        | reader :: rest ->
+            match tryRows continueWith state rowShape key element (fun _ -> []) (steps @ [ reader ]) with
+            | Ok result -> continueWith result result.RowShape rest
+            | Error reason -> refuse reason
+        | [] -> fallback state

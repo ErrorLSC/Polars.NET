@@ -506,6 +506,8 @@ type ScalarFunction =
     | Implode
     | NUnique
     | Unique
+    /// Whether a value is the first of its equals among the rows (null equals null).
+    | IsFirstDistinct
     | MinBy
     | MaxBy
     | Filter
@@ -718,6 +720,7 @@ type ScalarFunction =
         | ScalarFunction.Implode -> "implode"
         | ScalarFunction.NUnique -> "n_unique"
         | ScalarFunction.Unique -> "unique"
+        | ScalarFunction.IsFirstDistinct -> "is_first_distinct"
         | ScalarFunction.MinBy -> "min_by"
         | ScalarFunction.MaxBy -> "max_by"
         | ScalarFunction.Filter -> "filter"
@@ -880,6 +883,7 @@ type ScalarFunction =
         | "implode" -> ScalarFunction.Implode
         | "n_unique" -> ScalarFunction.NUnique
         | "unique" -> ScalarFunction.Unique
+        | "is_first_distinct" -> ScalarFunction.IsFirstDistinct
         | "min_by" -> ScalarFunction.MinBy
         | "max_by" -> ScalarFunction.MaxBy
         | "filter" -> ScalarFunction.Filter

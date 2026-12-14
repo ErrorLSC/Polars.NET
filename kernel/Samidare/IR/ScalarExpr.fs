@@ -430,7 +430,7 @@ module ScalarExprOps =
 
     /// Functions whose value for a row depends on the other rows of the column (series and group modifiers).
     /// An unknown Custom function is assumed to be one.
-    let private isFrameFunction (fn: ScalarFunction) : bool =
+    let isFrameFunction (fn: ScalarFunction) : bool =
         match fn with
         | ScalarFunction.Shift
         | ScalarFunction.Diff _
@@ -448,6 +448,7 @@ module ScalarExprOps =
         | ScalarFunction.Implode
         | ScalarFunction.NUnique
         | ScalarFunction.Unique
+        | ScalarFunction.IsFirstDistinct
         | ScalarFunction.MinBy
         | ScalarFunction.MaxBy
         | ScalarFunction.Filter

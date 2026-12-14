@@ -86,9 +86,9 @@ type QueryCompiler =
     static member Compile
         (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
         : CompiledPipeline =
-        let effectiveExpr = QueryCompiler.InlineComposedRoot effectiveExpr |> ParameterNames.apart
+        let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> GroupSteps.selectLast
+        let effectiveExpr = ParameterNames.apart effectiveExpr
         use _schemas = PlanSchemaCache.Enter()
-        let isGrouping = isGroupingType targetType || targetType.IsArray && isGroupingType (targetType.GetElementType())
         let rootBinding = SourceBinding.Table root
 
         // The cache key covers composed query constants (query values embedded in the expression, such as a subquery)
@@ -150,7 +150,11 @@ type QueryCompiler =
                                             Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
                                             compiled.Sources
                             }
-                        Stages = stages
+                        // Groups chosen in the engine: the plan's rows are those to group, as without the steps that chose them.
+                        Stages =
+                            match compiled.Residual with
+                            | ClientResidual.None when isGrouping -> GroupSteps.split stages |> Option.map fst |> Option.defaultValue stages
+                            | _ -> stages
                         FallbackDiagnostic = scope.FallbackReason
                         StepsOverGroups = scope.StepsOverGroups
                         Udfs = scope.Udfs
@@ -237,6 +241,10 @@ type QueryCompiler =
 
     /// Whether an expression reads no lambda parameter it does not declare: it has one value.
     static member ReadsNoParameter(expr: Expression) : bool = (ExpressionPatterns.freeParameters expr).IsEmpty
+
+    /// A query over groups with its selections that keep the group moved behind the steps after them (GroupSteps.selectLast):
+    /// the steps before them can run in the engine. Any other query as it is.
+    static member SelectGroupsLast(expr: Expression) : Expression = GroupSteps.selectLast expr |> fst
 
     /// An F# query expression's tree rewritten for translation (quotations, curried closures, AnonymousObject tuples,
     /// nested SelectMany chains); any other tree as it is.

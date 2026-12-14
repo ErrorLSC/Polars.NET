@@ -108,7 +108,8 @@ module internal SchemaInference =
                 | ScalarFunction.BitRightShift
                 // A group's distinct values (Distinct in a group chain) are of the values' type: a sum over them is
                 // checked as any other.
-                | ScalarFunction.Unique ->
+                | ScalarFunction.Unique
+                | ScalarFunction.Filter ->
                     match args with
                     | left :: _ -> inferScalarType schema left
                     | [] -> LogicalType.Unknown
@@ -191,7 +192,7 @@ module internal SchemaInference =
             match inferScalarType schema target with
             | LogicalType.ListOf element -> element
             | _ -> LogicalType.Unknown
-        | ScalarExpr.Slice _ -> LogicalType.Unknown
+        | ScalarExpr.Slice(inner, _, _) -> inferScalarType schema inner
 
         | ScalarExpr.Subquery(_, plan, kind) ->
             match kind with

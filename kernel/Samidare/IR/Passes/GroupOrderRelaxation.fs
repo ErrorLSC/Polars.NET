@@ -64,14 +64,15 @@ module internal GroupOrderRelaxation =
         | ScalarExpr.Cast(inner, _, _)
         | ScalarExpr.EnumConvert(_, inner, _) -> recurse inner
         | ScalarExpr.Binary(_, left, right) -> recurse left && recurse right
-        | ScalarExpr.Function(_, args, _) -> args |> List.forall recurse
+        // Of the functions that read other rows, these give the same rows or the same value in any order.
+        | ScalarExpr.Function((ScalarFunction.Filter | ScalarFunction.Unique | ScalarFunction.NUnique | ScalarFunction.Quantile _), args, _) -> args |> List.forall recurse
+        | ScalarExpr.Function(fn, args, _) -> not (ScalarExprOps.isFrameFunction fn) && args |> List.forall recurse
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> recurse test && recurse ifTrue && recurse ifFalse
         | ScalarExpr.Coalesce exprs -> exprs |> List.forall recurse
         | _ -> false
 
-    /// Whether a projection may read the rows' order (windows, aggregations over the whole input).
-    let private readsOrder (expr: ScalarExpr) =
-        ScalarExprOps.containsWindow expr || ScalarExprOps.containsAggregation expr
+    /// Whether a projection may read the rows' order (windows, aggregations over the whole input, cumulative functions).
+    let private readsOrder (expr: ScalarExpr) = ScalarExprOps.dependsOnOtherRows expr
 
     /// The partitions in which an expression reads its input's order: one column set per window whose value depends
     /// on order inside its partition. None when it reads order some other way (a frame function, an aggregation over

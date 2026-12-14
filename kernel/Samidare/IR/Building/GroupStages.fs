@@ -258,6 +258,10 @@ module internal GroupStages =
                     CompilationScope.Current.FallbackReason <-
                         Some "The result holds a whole group, which no column can. Select its elements, .Select(g => new { g.Key, Rows = g.ToList() }), or the groups alone."
                     fallback state
+                elif GroupRows.isElementOfGroup finalProjBody then
+                    match buildUnifiedGroupByPlan state.Plan ctx (GroupRows.rowOfElement finalProjBody) gParamName isKeyArg rowShape with
+                    | Some plan -> GroupRows.overElements continueWith { state with Plan = plan } finalProjBody next
+                    | None -> continueWith (fallback state) rowShape next
                 else
                     match buildUnifiedGroupByPlan state.Plan ctx finalProjBody gParamName isKeyArg rowShape with
                     | Some nextPlan -> continueWith { state with Plan = nextPlan } RowShape.Empty next
@@ -287,12 +291,37 @@ module internal GroupStages =
         | None ->
             continueWith (fallback state) rowShape tail
 
+    /// The stages after a grouping folded into it, or, where a condition or an order does not translate so (a method of the
+    /// user's own), run over a row for each group.
+    let private foldOrRows (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (key: LambdaExpression) (element: LambdaExpression option) : CompiledLogicalQuery =
+        if GroupRows.isNeeded tail then
+            GroupRows.compile continueWith state rowShape key element tail
+        else
+            let scope = CompilationScope.Current
+            let folded = slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
+            if folded.Residual = ClientResidual.LinqToObjects && GroupRows.isPossible tail then
+                let reason = scope.FallbackReason
+                let rows = GroupRows.compile continueWith state rowShape key element tail
+                if rows.Residual = ClientResidual.LinqToObjects then
+                    scope.FallbackReason <- reason |> Option.orElse scope.FallbackReason
+                    folded
+                else
+                    scope.FallbackReason <- None
+                    rows
+            else
+                folded
+
     /// GroupBy(key): the start of a grouped pipeline.
     let groupByKey (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLambda: LambdaExpression) : CompiledLogicalQuery =
         if env.IsGrouping && tail.IsEmpty then
             continueWith state rowShape tail
         else
-            slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLambda; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
+            foldOrRows env continueWith state rowShape tail keyLambda None
+
+    /// A result selector over the key and the rows of a group (`(k, g) => g.First()`) as a selection over the group.
+    let private overGroup (key: LambdaExpression) (element: Type) (result: LambdaExpression) : LambdaExpression =
+        let group = Expression.Parameter(typedefof<System.Linq.IGrouping<_, _>>.MakeGenericType(key.ReturnType, element), "g")
+        Expression.Lambda(inlineRows [ Expression.Property(group, "Key"); group ] result, group)
 
     /// GroupBy(key, resultSelector).
     let groupByWithResult (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLam: LambdaExpression) (resLam: LambdaExpression) : CompiledLogicalQuery =
@@ -301,7 +330,9 @@ module internal GroupStages =
             if env.IsGrouping && tail.IsEmpty then
                 continueWith state rowShape tail
             else
-                slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLam; ElemLambdaOpt = Some resLam; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
+                foldOrRows env continueWith state rowShape tail keyLam (Some resLam)
+        elif GroupRows.isElementOfGroup resLam.Body then
+            groupByKey env continueWith state rowShape (LinqStage.Project(overGroup keyLam keyLam.Parameters.[0].Type resLam) :: tail) keyLam
         else
             let keyP = keyLam.Parameters.[0]
             let keyCtx = makeCtx keyP.Type keyP.Name state.Plan
@@ -326,6 +357,9 @@ module internal GroupStages =
     /// GroupBy(key, elementSelector, resultSelector): always planned whole, since the result selector alone
     /// (tryExtractGroupByResult) would read the source's columns for the element's members.
     let groupByWithElementAndResult (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLam: LambdaExpression) (elemLam: LambdaExpression) (resLam: LambdaExpression) : CompiledLogicalQuery =
+      if GroupRows.isElementOfGroup resLam.Body then
+        groupByWithResult env continueWith state rowShape (LinqStage.Project(overGroup keyLam elemLam.ReturnType resLam) :: tail) keyLam elemLam
+      else
         let keyP = keyLam.Parameters.[0]
         let resKeyParamName = if resLam.Parameters.Count >= 1 then resLam.Parameters.[0].Name else keyP.Name
         let isKeyArg (e: Expression) =

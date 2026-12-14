@@ -4,18 +4,116 @@ open System
 open System.Linq
 open System.Linq.Expressions
 open Kaminari.Samidare
+open Kaminari.Samidare.ExpressionPatterns
 open Kaminari.Sazanami.Marshalling
 
-/// Queries whose elements are groups. The engine has no column for a group, so the plan ends at the stage that makes the
-/// groups, the materialization groups its rows, and the steps after it (`groups.OrderBy(g => g.Key).Take(3)`) run over
-/// those groups with LINQ-to-Objects. Every row of every group is fetched for the result in any case, so the client
-/// evaluation policy lets these steps run, except a Where whose condition does not translate (the policy is there to
+/// Queries whose elements are groups, or hold them. The engine has no column for a group, so the plan ends with the rows of
+/// the groups and the materialization groups them. Steps that choose groups (`groups.OrderByDescending(g => g.Count())
+/// .Take(3)`) run in the engine where they translate (GroupRows), and the plan gives the rows of the groups chosen; the
+/// other steps after the grouping run over the groups with LINQ-to-Objects. The rows of these groups are fetched for the
+/// result in any case, so the client evaluation policy lets these steps run, except a Where whose condition does not translate (the policy is there to
 /// refuse it) and a query of another table for each group.
 module internal GroupSteps =
+
+    let private isQueryable (call: MethodCallExpression) = call.Method.DeclaringType = typeof<Queryable> && call.Arguments.Count > 0
+
+    let private makesGroups (call: MethodCallExpression) =
+        (call.Method.Name = "GroupBy" || call.Method.Name = "GroupJoin") && isGroupingType (ClrTypeHelper.TryGetEnumerableElementType call.Type)
+
+    /// Whether a type holds groups: a group, or a row or an object with a member that is one.
+    let rec private holdsGroupingType (t: Type) =
+        isGroupingType t
+        || (t.IsArray && holdsGroupingType (t.GetElementType()))
+        || (t.IsGenericType && t.GetGenericArguments() |> Array.exists holdsGroupingType)
+        || (not t.IsGenericType && not (ClrTypeHelper.IsScalarType t) && t.GetProperties() |> Array.exists (fun p -> isGroupingType p.PropertyType))
+
+    /// A query with steps over groups, its selections that keep the group (`let n = g.Count()`, `.Select(g => new { g, N =
+    /// g.Count() })`) moved behind the steps after them, each step written over the group itself: the steps can then run in
+    /// the engine, and the selection over the groups they leave. Any other query as it is. Also whether the rows of the result
+    /// hold groups, or sequences of their elements that are evaluated as they are read.
+    let selectLast (query: Expression) : Expression * bool =
+        let rec hasGroups (e: Expression) =
+            match e with
+            | :? MethodCallExpression as call when isQueryable call -> call.Method.Name = "GroupBy" || call.Method.Name = "GroupJoin" || hasGroups call.Arguments.[0]
+            | _ -> false
+        if not (hasGroups query) then
+            query, false
+        else
+            let mutable moved = false
+            let mutable sliced = false
+            let select (groups: Expression) (group: ParameterExpression) (element: Expression) =
+                if obj.ReferenceEquals(element, group) then groups
+                else Expression.Call(typeof<Queryable>, "Select", [| group.Type; element.Type |], groups, Expression.Quote(Expression.Lambda(element, group))) :> Expression
+            let grouped (groups: Expression) =
+                let group = Expression.Parameter(ClrTypeHelper.TryGetEnumerableElementType groups.Type, "__group")
+                groups, Some(groups, group, group :> Expression)
+            /// The query, and where its rows are made of one group each: the groups, a group, and the row made of it.
+            let rec rebuild (e: Expression) : Expression * (Expression * ParameterExpression * Expression) option =
+                match e with
+                | :? MethodCallExpression as call when isQueryable call ->
+                    let source, openGroups = rebuild call.Arguments.[0]
+                    let withSource (source: Expression) =
+                        if obj.ReferenceEquals(source, call.Arguments.[0]) then call :> Expression
+                        else call.Update(null, Seq.append [ source ] (Seq.skip 1 call.Arguments))
+                    match openGroups, List.ofSeq (Seq.skip 1 call.Arguments) with
+                    | _ when makesGroups call -> grouped (withSource source)
+                    // A result selector that keeps the rows of the group (`(k, g) => new { k, g }`).
+                    | _, (CleanLambda key as keyArgument) :: rest when
+                        call.Method.Name = "GroupBy"
+                        && (match List.tryLast rest with Some(CleanLambda result) -> result.Parameters.Count = 2 | _ -> false) ->
+                        let elementArguments, resultArgument = List.take (rest.Length - 1) rest, List.last rest
+                        match elementArguments, resultArgument with
+                        | ([] | [ CleanLambda _ ]), CleanLambda result ->
+                            let rowType = key.Parameters.[0].Type
+                            let types = [| rowType; key.ReturnType; match elementArguments with [ CleanLambda element ] -> element.ReturnType | _ -> () |]
+                            let groups = Expression.Call(typeof<Queryable>, "GroupBy", types, Array.ofList (source :: keyArgument :: elementArguments))
+                            let _, openGroups = grouped groups
+                            let _, group, _ = openGroups.Value
+                            let row = inlineRows [ Expression.Property(group, "Key"); group ] result
+                            if GroupRows.holdsGroup group row then
+                                moved <- true
+                                sliced <- true
+                                select groups group row, Some(groups :> Expression, group, row)
+                            else
+                                withSource source, None
+                        | _ -> withSource source, None
+                    | Some(groups, group, row), arguments ->
+                        let isRow = not (obj.ReferenceEquals(row, group))
+                        /// The operator over the groups.
+                        let over (arguments: Expression list) =
+                            if isRow then moved <- true
+                            let types = call.Method.GetGenericArguments()
+                            types.[0] <- group.Type
+                            let groups = Expression.Call(call.Method.GetGenericMethodDefinition().MakeGenericMethod types, groups :: arguments) :> Expression
+                            select groups group row, Some(groups, group, row)
+                        match call.Method.Name, arguments with
+                        | "Select", [ CleanLambda l ] when l.Parameters.Count = 1 ->
+                            let made = inlineRows [ row ] l
+                            if GroupRows.holdsGroup group made then select groups group made, Some(groups, group, made)
+                            else select groups group made, None
+                        | ("Where" | "TakeWhile" | "SkipWhile" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "DistinctBy" as name), [ CleanLambda l ] ->
+                            if name <> "Where" && not (name.StartsWith "OrderBy") && not (name.StartsWith "ThenBy") then sliced <- true
+                            if l.Parameters.Count = 2 then sliced <- true
+                            over [ Expression.Quote(Expression.Lambda(inlineRows (row :: [ for p in Seq.skip 1 l.Parameters -> p ]) l, Seq.append [ group ] (Seq.skip 1 l.Parameters))) ]
+                        | ("Take" | "Skip" | "TakeLast" | "SkipLast" | "Reverse"), _ ->
+                            sliced <- true
+                            over arguments
+                        | _ -> withSource source, None
+                    | None, _ -> withSource source, None
+                | _ -> e, None
+            let rewritten, openGroups = rebuild query
+            let holdsGroups = openGroups.IsSome || holdsGroupingType (ClrTypeHelper.TryGetEnumerableElementType query.Type |> Option.ofObj |> Option.defaultValue query.Type)
+            // Conditions and orders over a `let` are folded into the grouping as they are (GroupStages.slurp).
+            (if moved && (sliced || holdsGroups) then rewritten else query), holdsGroups
 
     /// The stages up to the last one that makes groups, with it, and the steps over its groups. None when no stage makes
     /// the groups.
     let split (stages: LinqStage list) : (LinqStage list * LinqStage list) option =
+        // A SelectMany over groups chosen by steps of their own comes after these steps.
+        let isOverSteps (i: int) =
+            match List.take i stages |> List.rev |> List.skipWhile GroupRows.isStep with
+            | (LinqStage.GroupByKey _ | LinqStage.GroupByWithResult _) :: _ -> true
+            | _ -> false
         let makesGroups =
             function
             | LinqStage.GroupByKey _
@@ -23,10 +121,11 @@ module internal GroupSteps =
             | LinqStage.GroupJoin(_, _, _, _, None) -> true
             | LinqStage.GroupByWithResult(_, element) -> element.Parameters.Count < 2
             | _ -> false
-        match List.tryFindIndexBack makesGroups stages with
+        let last = stages |> List.indexed |> List.tryFindBack (fun (i, stage) -> makesGroups stage && not ((match stage with LinqStage.GroupPartitionSlice _ -> true | _ -> false) && isOverSteps i))
+        match last with
         | None -> None
-        | Some i ->
-            match stages.[i] with
+        | Some(i, stage) ->
+            match stage with
             // `groups.SelectMany(g => ..)`: a step over the groups of the GroupBy it was parsed with.
             | LinqStage.GroupPartitionSlice(key, _, _) -> Some(List.take i stages @ [ LinqStage.GroupByKey key ], List.skip i stages)
             | _ -> Some(List.splitAt (i + 1) stages)
@@ -85,8 +184,7 @@ module internal GroupSteps =
         let rec walk (e: Expression) =
             match e with
             | :? MethodCallExpression as call when isNull call.Object && call.Arguments.Count > 0 && typeof<IQueryable>.IsAssignableFrom call.Type ->
-                let makesGroups = (call.Method.Name = "GroupBy" || call.Method.Name = "GroupJoin") && isGroupingType (ClrTypeHelper.TryGetEnumerableElementType call.Type)
-                if not makesGroups then
+                if not (makesGroups call) then
                     for argument in Seq.skip 1 call.Arguments do visitor.Visit argument |> ignore
                     if found.IsNone then walk call.Arguments.[0]
             | _ -> ()

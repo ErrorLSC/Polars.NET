@@ -1,0 +1,87 @@
+namespace Kaminari.Samidare
+
+open System
+open System.Linq.Expressions
+open System.Reflection
+open Kaminari.Samidare.ExpressionPatterns
+open Kaminari.Sazanami.Marshalling
+
+/// Expressions that build a row (`new { x.A, B = x.B + 1 }`): the members they bind, and lambdas written over such a row in
+/// terms of what it is built from.
+[<AutoOpen>]
+module internal RowExpressions =
+
+    /// Extracts member names matching properties or capitalizes them to PascalCase
+    let extractPascalCaseMemberNames (newExpr: NewExpression) : string list =
+        if not (isNull newExpr.Members) then
+            newExpr.Members |> Seq.map (fun m -> m.Name) |> Seq.toList
+        else
+            let t = newExpr.Type
+            newExpr.Constructor.GetParameters()
+            |> Seq.map (fun p ->
+                if String.IsNullOrEmpty p.Name then
+                    "Col"
+                else
+                    match t.GetProperty(p.Name, BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.IgnoreCase) with
+                    | prop when not (isNull prop) -> prop.Name
+                    | _ ->
+                        Char.ToUpperInvariant(p.Name.[0]).ToString() + p.Name.Substring 1)
+            |> Seq.toList
+
+    /// Uniformly extracts member name and expression pairs from NewExpression or MemberInitExpression
+    let tryExtractMemberBindings (expr: Expression) : (string * Expression) list option =
+        match expr with
+        | :? NewExpression as newExpr when isValueConstruction newExpr -> None
+        | :? NewExpression as newExpr ->
+            let names = extractPascalCaseMemberNames newExpr
+            Some(List.zip names (newExpr.Arguments |> Seq.toList))
+        | :? MemberInitExpression as initExpr ->
+            let bindings =
+                initExpr.Bindings
+                |> Seq.choose (function
+                    | :? MemberAssignment as a -> Some(a.Member.Name, a.Expression)
+                    | _ -> None)
+                |> Seq.toList
+
+            if bindings.Length = initExpr.Bindings.Count then
+                Some bindings
+            else
+                None
+        | MethodCall(m, null, args) when
+            m.Name = "Create" && not (isNull m.DeclaringType) && (m.DeclaringType.Name = "Tuple" || m.DeclaringType.Name = "ValueTuple")
+            ->
+            let names = [ for i in 1 .. args.Length -> sprintf "Item%d" i ]
+            Some(List.zip names args)
+        | MethodCall(m, null, [ k; v ]) when m.Name = "Create" && not (isNull m.DeclaringType) && m.DeclaringType.Name = "KeyValuePair" ->
+            Some [ "Key", k; "Value", v ]
+        | :? NewExpression as ne when ne.Type.Name.StartsWith "KeyValuePair" && ne.Arguments.Count = 2 ->
+            Some [ "Key", ne.Arguments.[0]; "Value", ne.Arguments.[1] ]
+        | :? ConstantExpression as ce when not (isNull ce.Value) && not (ClrTypeHelper.IsScalarType ce.Type) ->
+            let props = ce.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
+            if props.Length > 0 then
+                let bindings =
+                    props
+                    |> Array.map (fun p -> p.Name, Expression.Constant(p.GetValue(ce.Value), p.PropertyType) :> Expression)
+                    |> Array.toList
+                Some bindings
+            else
+                None
+        | _ -> None
+
+    /// The body of `l` with its parameters replaced by values: a member read from a row built in place (`new { g, x }.x`, at
+    /// any depth, as each `let` of query syntax wraps the row again) is that member's value.
+    let inlineRows (values: Expression list) (l: LambdaExpression) : Expression =
+        let values = Seq.zip l.Parameters values |> List.ofSeq
+        { new ExpressionVisitor() with
+            override this.VisitParameter p =
+                values |> List.tryPick (fun (parameter, value) -> if obj.ReferenceEquals(parameter, p) then Some value else None) |> Option.defaultValue p
+            override this.VisitMember node =
+                let target = this.Visit node.Expression
+                let member' =
+                    match target with
+                    | :? NewExpression | :? MemberInitExpression ->
+                        tryExtractMemberBindings target |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
+                    | _ -> None
+                match member' with
+                | Some(_, value) -> value
+                | None -> node.Update target }.Visit l.Body

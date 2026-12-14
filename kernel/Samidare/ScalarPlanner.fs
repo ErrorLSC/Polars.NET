@@ -354,9 +354,23 @@ module internal ScalarPlanner =
         /// - First / Single / Last / ElementAt read only the rows they need (Take / TakeLast / Skip), then run over
         ///   those rows;
         /// - an aggregate with a scalar selector is planned again over Select(selector), a plain native aggregate.
+        /// A terminal that takes one group of a source of groups reads that group alone.
         let tryNarrowScopedTerminal (m: MethodInfo) (source: Expression) (rest: Expression list) : ScalarQuery<'TResult> option =
             let src = resolveSource source
-            if not src.HasRowScopes || src.RequiresClientEvaluation || isGroupingType (getSequenceElementType source.Type) then
+            if isGroupingType (getSequenceElementType source.Type) then
+                // Only the groups needed are chosen, and their rows fetched.
+                let group = getSequenceElementType source.Type
+                let chosen (name: string) (count: int) (groups: Expression) : Expression = Expression.Call(typeof<Queryable>, name, [| group |], groups, Expression.Constant count)
+                match m.Name, rest with
+                | ("First" | "FirstOrDefault"), [] -> Some(evaluateOverClientRows m (chosen "Take" 1 source) [])
+                | ("Single" | "SingleOrDefault"), [] -> Some(evaluateOverClientRows m (chosen "Take" 2 source) [])
+                | ("Last" | "LastOrDefault"), [] -> Some(evaluateOverClientRows m (chosen "TakeLast" 1 source) [])
+                | ("ElementAt" | "ElementAtOrDefault"), [ index ] when index.Type = typeof<int> ->
+                    match PartialEvaluator.tryEvaluate index with
+                    | Some(:? int as i) when i >= 0 -> Some(evaluateOverClientRows m (source |> chosen "Skip" i |> chosen "Take" 1) [ Expression.Constant 0 ])
+                    | _ -> None
+                | _ -> None
+            elif not src.HasRowScopes || src.RequiresClientEvaluation then
                 None
             else
                 let elemType = getSequenceElementType source.Type

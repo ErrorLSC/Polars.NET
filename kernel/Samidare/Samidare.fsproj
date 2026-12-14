@@ -51,6 +51,7 @@
     <Compile Include="TextOrder.fs" />
     <Compile Include="LinqReflectionCache.fs" />
     <Compile Include="ScopeNavigation.fs" />
+    <Compile Include="RowExpressions.fs" />
     <Compile Include="Translators/TranslationContext.fs" />
     <Compile Include="Translators/NullSemantics.fs" />
     <Compile Include="Translators/SubqueryPatterns.fs" />
@@ -83,6 +84,7 @@
     <Compile Include="IR/Building/StageContext.fs" />
     <Compile Include="IR/Building/CompositeKeys.fs" />
     <Compile Include="IR/Building/RowStages.fs" />
+    <Compile Include="IR/Building/GroupRows.fs" />
     <Compile Include="IR/Building/GroupStages.fs" />
     <Compile Include="IR/Building/JoinStages.fs" />
     <Compile Include="IR/Building/SetStages.fs" />

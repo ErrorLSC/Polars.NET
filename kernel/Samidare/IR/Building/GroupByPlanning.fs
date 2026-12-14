@@ -56,33 +56,29 @@ module internal GroupByPlanning =
             Some core
 
         | MethodCall(m, target, callArgs) when
-            isGroupReductionCall target callArgs && targetColExprOpt.IsSome && m.Name <> "Any"
+            isGroupReductionCall target callArgs && targetColExprOpt.IsSome && (ScalarExprOps.translateReduction m targetColExprOpt.Value).IsSome
             ->
             ScalarExprOps.translateReduction m targetColExprOpt.Value
 
         | _ ->
-            match tryMatchNestedListAgg argExpr with
-            | Some selLambda ->
-                let selParam = selLambda.Parameters.[0]
-                let selCtx = PipelineStageParser.createContextWithScopeAndCols rowShape selParam.Type cols selParam.Name
-                match ColumnResolver.tryResolveColumnNameWithContext selCtx selLambda.Body with
-                | Some cName -> Some(ScalarExpr.Column cName)
-                | None ->
-                    ExprTranslator.tryTranslateToScalar selCtx selLambda.Body
-                    |> Option.map (fun value ->
-                        // The engine lists a group's rows by itself, but not a constant, which reads none.
-                        if (ScalarExprOps.collectColumns value).IsEmpty then
-                            ScalarExpr.Function(ScalarFunction.Implode, [ value; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown)
-                        else
-                            value)
-            | None ->
-                AggTranslator.tryTranslateAggWithScalarColAndScope
-                    groupParamName
-                    scalarColOpt
-                    wholeRowStructOpt
-                    rowShape
-                    argExpr
-                    ""
+            let listed =
+                tryMatchNestedListAgg argExpr
+                |> Option.bind (fun selLambda ->
+                    let selParam = selLambda.Parameters.[0]
+                    let selCtx = PipelineStageParser.createContextWithScopeAndCols rowShape selParam.Type cols selParam.Name
+                    match ColumnResolver.tryResolveColumnNameWithContext selCtx selLambda.Body with
+                    | Some cName -> Some(ScalarExpr.Column cName)
+                    | None ->
+                        ExprTranslator.tryTranslateToScalar selCtx selLambda.Body
+                        |> Option.map (fun value ->
+                            // The engine lists a group's rows by itself, but not a constant, which reads none.
+                            if (ScalarExprOps.collectColumns value).IsEmpty then
+                                ScalarExpr.Function(ScalarFunction.Implode, [ value; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown)
+                            else
+                                value))
+            listed
+            |> Option.orElseWith (fun () ->
+                AggTranslator.tryTranslateAggWithScalarColAndScope groupParamName scalarColOpt wholeRowStructOpt rowShape argExpr "")
 
     /// Pure symbolic GroupBy builder powering both single-key and multi-key GroupBy pipelines (C# LINQ & F# QueryBuilder).
     let buildUnifiedGroupByPlan
@@ -139,7 +135,8 @@ module internal GroupByPlanning =
             |> Option.bind (fun el ->
                 let elParam = el.Parameters.[0]
                 let elCtx = PipelineStageParser.createContextWithScopeAndCols rowShape elParam.Type cols elParam.Name
-                ExprTranslator.tryTranslateToScalar elCtx el.Body)
+                // An entity of the row (`t => t.x`) is no column: wholeRowStructOpt packs it.
+                if EntityPacking.holdsEntities el.Body then None else ExprTranslator.tryTranslateToScalar elCtx el.Body)
 
         let elemScoreMapOpt =
             ctx.ElemLambdaOpt
@@ -198,9 +195,22 @@ module internal GroupByPlanning =
                 EntityPacking.elementShape rowShape sourceCols (computedElements |> List.map (fun (name, column, _) -> name, column)) el)
             |> Option.map (fun element -> element.Union named.WithoutPathScopes)
             |> Option.defaultValue named
-        let elemType = keyParam.Type
-
-        let wholeRowStructOpt = ColumnResolver.tryWholeRowStruct elemType sourceCols
+        // An element as one value: a struct of the row's columns, or of what the element selector makes of them.
+        let wholeRowStructOpt =
+            match ctx.ElemLambdaOpt with
+            | None -> ColumnResolver.tryWholeRowStruct keyParam.Type sourceCols |> Option.orElseWith (fun () -> EntityPacking.tryTranslateMember keyCtx basePlan keyParam)
+            | Some el ->
+                let elParam = el.Parameters.[0]
+                let elCtx = PipelineStageParser.createContextWithScopeAndCols rowShape elParam.Type cols elParam.Name
+                let valueOf (e: Expression) =
+                    match ExpressionPatterns.unwrap e with
+                    | :? ParameterExpression -> ColumnResolver.tryWholeRowStruct elParam.Type sourceCols |> Option.orElseWith (fun () -> EntityPacking.tryTranslateMember elCtx basePlan e)
+                    | _ -> EntityPacking.tryTranslateMember elCtx basePlan e
+                match tryExtractMemberBindings (ExpressionPatterns.unwrap el.Body) with
+                | Some members ->
+                    let fields = members |> List.map (fun (name, value) -> valueOf value |> Option.map (fun s -> ScalarExpr.Alias(s, name)))
+                    if fields |> List.forall Option.isSome then Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown)) else None
+                | None -> valueOf el.Body
 
         let translateKeyPart (e: Expression) : ScalarExpr option =
             match ExprTranslator.tryTranslateToScalar keyCtx e with
@@ -331,7 +341,7 @@ module internal GroupByPlanning =
                     match ctx.ElemLambdaOpt with
                     | Some el ->
                         match el.Body with
-                        | ExtractColumnName c -> Some c
+                        | ExtractColumnName c when not (EntityPacking.holdsEntities el.Body) -> Some c
                         | _ -> None
                     | None ->
                         PipelineStageParser.tryGetScalarColumnNameFromCols keyParam.Type cols

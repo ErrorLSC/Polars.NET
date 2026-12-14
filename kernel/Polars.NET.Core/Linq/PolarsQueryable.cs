@@ -163,7 +163,7 @@ public sealed class PolarsQuery<T>
     }
 
     private Expression EffectiveExpression() =>
-        _provider.Language == QueryLanguage.FSharp ? QueryCompiler.RewriteFSharpQuery(_expression) : _expression;
+        QueryCompiler.SelectGroupsLast(_provider.Language == QueryLanguage.FSharp ? QueryCompiler.RewriteFSharpQuery(_expression) : _expression);
 
     /// <summary>Compiles the pipeline to optimized IR (see QueryCompiler.Compile).</summary>
     private CompiledPipeline CompilePipeline(bool mergeDiagnostics) =>
@@ -310,8 +310,13 @@ public sealed class PolarsQuery<T>
     public PlanInspection GetPlanInspection(bool optimized)
     {
         var (pipeline, compiled) = CompileForMaterialization();
-        var nativeLf = PolarsPhysicalLowerer.LowerPlan(compiled.Sources, compiled.Plan);
-        string? fallbackBoundary = compiled.Residual.IsLinqToObjects ? TryFindNativePrefix(EffectiveExpression())?.Consumer.Method.Name : null;
+        var split = compiled.Residual.IsLinqToObjects ? TryFindNativePrefix(EffectiveExpression()) : null;
+        // The plan that runs is that of the groups the steps in the engine choose.
+        var executed = pipeline.StepsOverGroups && split is { Prefix: var prefix } && ((IQueryProvider)_provider).CreateQuery(prefix) is IInternalQueryExplainable groups
+            ? groups.CompileLogicalQuery()
+            : compiled;
+        var nativeLf = PolarsPhysicalLowerer.LowerPlan(executed.Sources, executed.Plan);
+        string? fallbackBoundary = split?.Consumer.Method.Name;
         return PlanInspectionReport.Build(pipeline, compiled, PolarsWrapper.Explain(nativeLf, optimized), _isGrouping, fallbackBoundary);
     }
 
