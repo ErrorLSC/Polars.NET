@@ -171,6 +171,32 @@ module internal OperatorAndUdfTranslator =
             if NaNSemantics.isFloatingClrType source then e.Type else source
         | _ -> e.Type
 
+    let private isChar (t: Type) = t = typeof<char> || t = typeof<Nullable<char>>
+
+    /// The operands of a comparison of characters, which C# compares as ints (`(int)x.C == 97`), as characters: they are
+    /// stored as text, whose order is theirs.
+    let private asCharacters (op: ExpressionType) (left: Expression) (right: Expression) : Expression * Expression =
+        // The character under the conversions, to int and from there to int?.
+        let rec converted (e: Expression) : Expression option =
+            match e with
+            | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert -> if isChar u.Operand.Type then Some u.Operand else converted u.Operand
+            | _ -> None
+        let character (e: Expression) : Expression option =
+            match e with
+            | :? ConstantExpression as c when isNull c.Value -> Some(Expression.Constant(null, typeof<Nullable<char>>))
+            | :? ConstantExpression as c when (c.Value :? int) && unbox<int> c.Value >= 0 && unbox<int> c.Value <= int Char.MaxValue ->
+                Some(Expression.Constant(char (unbox<int> c.Value), typeof<char>))
+            | _ -> converted e
+        let converts (e: Expression) = (converted e).IsSome
+        match op with
+        | ExpressionType.Equal | ExpressionType.NotEqual
+        | ExpressionType.LessThan | ExpressionType.LessThanOrEqual
+        | ExpressionType.GreaterThan | ExpressionType.GreaterThanOrEqual when converts left || converts right ->
+            match character left, character right with
+            | Some l, Some r -> l, r
+            | _ -> left, right
+        | _ -> left, right
+
     let internal translateBinaryExpr
         (eval: ScalarExprEvaluator)
         (ctx: TranslationContext)
@@ -179,6 +205,7 @@ module internal OperatorAndUdfTranslator =
         (right: Expression)
         (resultType: Type)
         : ScalarExpr option =
+        let left, right = asCharacters op left right
         let translateNullCheckTarget targetExpr =
             eval ctx targetExpr
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx targetExpr)
@@ -279,6 +306,9 @@ module internal OperatorAndUdfTranslator =
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked when targetType = operand.Type || Nullable.GetUnderlyingType targetType = operand.Type ->
             eval ctx operand
+        // A character is stored as text, which no cast turns into its code or back.
+        | ExpressionType.Convert
+        | ExpressionType.ConvertChecked when targetType <> typeof<obj> && isChar operand.Type <> isChar targetType -> None
         // (E)Enum.Parse(typeof(E), text): the parse already gives the enum.
         | ExpressionType.Convert when
             (match operand with

@@ -137,7 +137,19 @@ module internal SourceResolver =
     /// 2. Other compiled queryables and backend-native objects are bound as opaque table sources by the backend.
     /// 3. In-memory collections become deferred InMemory snapshots.
     /// One that reads the row of a query around it has no value of its own: it is grafted, or not resolved.
+    /// Nor has one whose elements are groups: a group has a key and elements, which no row of columns holds.
     let resolveSequencePlan (binder: ISourceBinder) (sources: SourceRegistry) (expr: Expression) : LogicalPlan option =
+        let element = ClrTypeHelper.TryGetEnumerableElementType expr.Type
+        let isOfGroups =
+            not (isNull element) && element.IsGenericType && element.GetGenericTypeDefinition() = typedefof<IGrouping<_, _>>
+            && not (isNull (tryRootChain expr |> Option.map fst |> Option.toObj))
+        if isOfGroups then
+            CompilationScope.TryCurrent
+            |> Option.iter (fun scope ->
+                scope.FallbackReason <-
+                    Some "A step reads the groups of another query (a join's inner side, for one). Select what it reads of them first: .GroupBy(..).Select(g => new { g.Key, Count = g.Count() }).")
+            None
+        else
         let queryableOpt = tryResolveCompiledQueryable expr
 
         let purePlanOpt =

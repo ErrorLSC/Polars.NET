@@ -41,14 +41,17 @@ module internal MemberAccessTranslator =
                 // C# Length is an int (the engine counts in u32, which cannot be negated).
                 eval ctx target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
 
-            | MemberAccess(target, m) when not (isNull target) && ClrTypeHelper.IsTemporalType target.Type && target.Type <> typeof<TimeSpan> ->
+            | MemberAccess(target, m) when not (isNull target) && not (isNullableHasValue m) && ClrTypeHelper.IsTemporalType target.Type && target.Type <> typeof<TimeSpan> ->
                 let t () = eval ctx target
+                // The engine counts these in 8 or 16 bits, which `Month * 100` leaves; they are ints in C#.
+                let part (fn: ScalarFunction) =
+                    t () |> Option.map (fun x -> ScalarExpr.Cast(ScalarExpr.Function(fn, [ x ], LogicalTypes.Int16), LogicalTypes.Int32, false))
 
                 match m.Name with
                 | "Year" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtYear, [ x ], LogicalTypes.Int32))
-                | "Month" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMonth, [ x ], LogicalTypes.Int32))
-                | "Day" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtDay, [ x ], LogicalTypes.Int32))
-                | "DayOfYear" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtOrdinalDay, [ x ], LogicalTypes.Int32))
+                | "Month" -> part ScalarFunction.DtMonth
+                | "Day" -> part ScalarFunction.DtDay
+                | "DayOfYear" -> part ScalarFunction.DtOrdinalDay
                 | "DayNumber" -> t () |> Option.map TemporalConstruction.dayNumberOf
                 | "DayOfWeek" ->
                     t ()
@@ -56,9 +59,9 @@ module internal MemberAccessTranslator =
                         let weekday = ScalarExpr.Function(ScalarFunction.DtWeekday, [ dtH ], LogicalTypes.Int8)
                         let weekdayInt = ScalarExpr.Cast(weekday, LogicalTypes.Int32, isStrict = false)
                         Some(ScalarExpr.Binary(BinaryOp.Modulo, weekdayInt, ScalarExpr.Literal(LiteralValue.Int32 7))))
-                | "Hour" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtHour, [ x ], LogicalTypes.Int32))
-                | "Minute" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMinute, [ x ], LogicalTypes.Int32))
-                | "Second" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtSecond, [ x ], LogicalTypes.Int32))
+                | "Hour" -> part ScalarFunction.DtHour
+                | "Minute" -> part ScalarFunction.DtMinute
+                | "Second" -> part ScalarFunction.DtSecond
                 | "Millisecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMillisecond, [ x ], LogicalTypes.Int32))
                 | "Microsecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtMicrosecond, [ x ], LogicalTypes.Int32))
                 | "Nanosecond" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtNanosecond, [ x ], LogicalTypes.Int32))
@@ -66,7 +69,7 @@ module internal MemberAccessTranslator =
                 | "TimeOfDay" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTime, [ x ], LogicalTypes.Time))
                 | _ -> None
 
-            | MemberAccess(target, m) when not (isNull target) && target.Type = typeof<TimeSpan> ->
+            | MemberAccess(target, m) when not (isNull target) && not (isNullableHasValue m) && target.Type = typeof<TimeSpan> ->
                 let t () = eval ctx target
 
                 // A TimeSpan component is its whole count of the unit, truncated, with the carry into the next unit removed.

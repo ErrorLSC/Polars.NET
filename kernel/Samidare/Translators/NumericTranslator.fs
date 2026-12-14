@@ -28,6 +28,8 @@ module internal NumericTranslator =
 
     let private tryExtractDecimals (expr: Expression) : int option =
         match PartialEvaluator.tryEvaluate expr with
+        // A mode without a translation is no count of digits.
+        | Some(:? MidpointRounding) -> None
         | Some d ->
             try
                 Some(Convert.ToInt32 d)
@@ -293,6 +295,11 @@ module internal NumericTranslator =
         | "Truncate", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Truncate, [ a ], LogicalType.Unknown))
         | "Sign", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sign, [ a ], LogicalType.Unknown))
         | "Round", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfToEven, [ a ], LogicalType.Unknown))
+        | "Round", [ x; mode ] when (match PartialEvaluator.tryEvaluate mode with
+                                     | Some(:? MidpointRounding as m) -> m = MidpointRounding.ToNegativeInfinity || m = MidpointRounding.ToPositiveInfinity
+                                     | _ -> false) ->
+            let isDown = PartialEvaluator.tryEvaluate mode = Some(box MidpointRounding.ToNegativeInfinity)
+            t1 x |> Option.map (fun a -> ScalarExpr.Function((if isDown then ScalarFunction.Floor else ScalarFunction.Ceil), [ a ], LogicalType.Unknown))
         | "Round", [ x; arg2 ] ->
             match t1 x with
             | None -> None
