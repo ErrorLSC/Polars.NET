@@ -72,20 +72,64 @@ module internal StageContext =
     /// `finish` makes a lambda of such a body, or None when the body still needs the group; so does the result when no
     /// selection drops it.
     let writeOverParts (finish: Expression -> LambdaExpression option) (row: Expression) (stages: LinqStage list) : LinqStage list option =
-        let rec write (row: Expression) (stages: LinqStage list) =
-            let over (l: LambdaExpression) = inlineRows [ row ] l
-            let andRest rest stage = write row rest |> Option.map (fun rest -> stage :: rest)
+        let rec write (finish: Expression -> LambdaExpression option) (row: Expression) (stages: LinqStage list) =
+            let over (l: LambdaExpression) = finish (inlineRows [ row ] l)
+            /// A lambda over the row and another value, which stays.
+            let beside (l: LambdaExpression) =
+                finish (inlineRows [ row; l.Parameters.[1] ] l) |> Option.map (fun written -> Expression.Lambda(written.Body, written.Parameters.[0], l.Parameters.[1]))
+            let andRest rest stage = write finish row rest |> Option.map (fun rest -> stage :: rest)
+            /// A stage that puts each row beside one of another sequence. Where its result still holds the group, the rows
+            /// are pairs, which the stages after it read.
+            let paired (result: LambdaExpression) (rest: LinqStage list) (stage: LambdaExpression -> LinqStage) =
+                match beside result with
+                | Some result -> Some(stage result :: rest)
+                | None ->
+                    finish (Expression.Constant 0)
+                    |> Option.bind (fun ofRow ->
+                        let made, other = ofRow.Parameters.[0], result.Parameters.[1]
+                        let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(made.Type, other.Type)
+                        let pair = Expression.Parameter(pairType, "__pair")
+                        let finishPair (body: Expression) =
+                            finish body
+                            |> Option.map (fun l ->
+                                let body =
+                                    { new ExpressionVisitor() with
+                                        override _.VisitParameter p =
+                                            if obj.ReferenceEquals(p, l.Parameters.[0]) then Expression.Field(pair, "Item1")
+                                            elif obj.ReferenceEquals(p, other) then Expression.Field(pair, "Item2")
+                                            else p }.Visit l.Body
+                                Expression.Lambda(body, pair))
+                        write finishPair (inlineRows [ row; other ] result) rest
+                        |> Option.map (fun rest -> stage (Expression.Lambda(Expression.New(pairType.GetConstructor [| made.Type; other.Type |], made, other), made, other)) :: rest))
             match stages with
             | LinqStage.Project l :: rest when l.Parameters.Count = 1 ->
-                let body = over l
-                match finish body with
+                match over l with
                 | Some l -> Some(LinqStage.Project l :: rest)
-                | None -> write body rest
-            | LinqStage.Filter l :: rest when l.Parameters.Count = 1 -> finish (over l) |> Option.bind (fun l -> andRest rest (LinqStage.Filter l))
-            | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) :: rest -> finish (over l) |> Option.bind (fun l -> andRest rest (LinqStage.Sort(l, isDesc, nullsLast, breaksTies)))
+                | None -> write finish (inlineRows [ row ] l) rest
+            | LinqStage.Filter l :: rest when l.Parameters.Count = 1 -> over l |> Option.bind (LinqStage.Filter >> andRest rest)
+            | LinqStage.TakeWhile l :: rest -> over l |> Option.bind (LinqStage.TakeWhile >> andRest rest)
+            | LinqStage.SkipWhile l :: rest -> over l |> Option.bind (LinqStage.SkipWhile >> andRest rest)
+            | LinqStage.DistinctBy l :: rest -> over l |> Option.bind (LinqStage.DistinctBy >> andRest rest)
+            | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) :: rest -> over l |> Option.bind (fun l -> andRest rest (LinqStage.Sort(l, isDesc, nullsLast, breaksTies)))
+            | LinqStage.Positional("Select", l) :: rest -> beside l |> Option.map (fun l -> LinqStage.Positional("Select", l) :: rest)
+            | LinqStage.Positional(operator, l) :: rest -> beside l |> Option.bind (fun l -> andRest rest (LinqStage.Positional(operator, l)))
             | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as slice) :: rest -> andRest rest slice
+            // A grouping whose elements are chosen: `group x by x.Name`.
+            | LinqStage.GroupByWithResult(key, element) :: rest when element.Parameters.Count = 1 ->
+                Option.map2 (fun key element -> LinqStage.GroupByWithResult(key, element) :: rest) (over key) (over element)
+            | LinqStage.GroupByWithElementAndResult(key, element, result) :: rest ->
+                Option.map2 (fun key element -> LinqStage.GroupByWithElementAndResult(key, element, result) :: rest) (over key) (over element)
+            | LinqStage.Join(m, inner, outerKey, innerKey, Some result) :: rest ->
+                over outerKey |> Option.bind (fun outerKey -> paired result rest (fun result -> LinqStage.Join(m, inner, outerKey, innerKey, Some result)))
+            | LinqStage.GroupJoin(m, inner, outerKey, innerKey, Some result) :: rest ->
+                over outerKey |> Option.bind (fun outerKey -> paired result rest (fun result -> LinqStage.GroupJoin(m, inner, outerKey, innerKey, Some result)))
+            | LinqStage.CrossJoin(inner, Some result) :: rest -> paired result rest (fun result -> LinqStage.CrossJoin(inner, Some result))
+            | LinqStage.Lateral(sequence, keepsUnmatched, None, Some result) :: rest ->
+                over sequence |> Option.bind (fun sequence -> paired result rest (fun result -> LinqStage.Lateral(sequence, keepsUnmatched, None, Some result)))
+            | LinqStage.Explode(collection, Some result) :: rest ->
+                over collection |> Option.bind (fun collection -> paired result rest (fun result -> LinqStage.Explode(collection, Some result)))
             | _ -> None
-        write row stages
+        write finish row stages
 
     /// A translation context for a lambda parameter of type `t` over the rows of `plan`.
     let makeCtx (rowShape: RowShape) (t: Type) (pName: string) (plan: LogicalPlan) =

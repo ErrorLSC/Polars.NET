@@ -9,6 +9,7 @@ open Kaminari.Samidare.IR.ProjectionExtraction
 open Kaminari.Samidare.IR.GroupByPlanning
 open Kaminari.Samidare.IR.GroupingSetsPlanning
 open Kaminari.Samidare.IR.StageContext
+open Kaminari.Sazanami.Marshalling
 
 /// Grouping stages: group-bys (plain, with selectors, rollup / cube / grouping sets), per-group slices, and the fold of the stages that follow a group-by into it.
 /// Each handler compiles one stage onto the query state and continues with the remaining stages.
@@ -460,44 +461,124 @@ module internal GroupStages =
     /// A SelectMany over the rows of each group: `(g, x) => ..` selects from the row and the key of its group.
     let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) (groupValues: (string * LambdaExpression) list) : CompiledLogicalQuery =
         let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        let groupValues = ResizeArray groupValues
+        let row = keySelector.Parameters.[0]
+        let scalarColumn = match columns with [ column ] when ClrTypeHelper.IsSupportedSimpleType row.Type -> Some column | _ -> None
+        // Beside the values of the group, the one column of rows that are a single value needs its name.
+        let named (l: LambdaExpression) =
+            match scalarColumn with
+            | Some column when groupValues.Count > 0 ->
+                let value = Expression.Parameter(row.Type, $"__key_col_{column}")
+                Expression.Lambda(inlineRows [ value ] l, l.Parameters)
+            | _ -> l
+        let selection = innerStages |> List.tryPick (function LinqStage.Project l -> Some l | _ -> None)
+        // The selection of the rows, the result selector written into it, and the stages after it. A row holding the group
+        // (`new { g, x }`, which query syntax makes for a later clause) is read part by part up to the selection that drops
+        // it; the values of the group these stages read are then members of the rows they run over.
+        let selected =
+            match resSelOpt with
+            | None -> Some(selection, tail)
+            | Some result ->
+                let group, element = result.Parameters.[0], result.Parameters.[1]
+                let overRow (body: Expression) =
+                    let known = groupValues.Count
+                    let written = tryOverRow keySelector selection group element (PipelineStageParser.readingGroup groupValues group None body)
+                    if written.IsNone then groupValues.RemoveRange(known, groupValues.Count - known)
+                    written
+                match overRow result.Body with
+                | Some selector -> Some(Some selector, tail)
+                // Groups of such rows are made while the result is read, when no row holds the group.
+                | None when env.IsGrouping -> None
+                | None ->
+                    writeOverParts overRow result.Body tail
+                    |> Option.bind (fun stages ->
+                        if groupValues.Count = 0 then
+                            Some(None, stages)
+                        elif groupValues.Count > 6 then
+                            CompilationScope.Current.FallbackReason <-
+                                Some "The clauses after the rows of a group read more than 6 values of it. Select the values with the rows first: from x in g select new { x, Total = g.Sum(..), .. }."
+                            None
+                        else
+                            let columnOf (name: string, value: LambdaExpression) = Expression.Parameter(value.ReturnType, "__key_col_" + name)
+                            let values = groupValues |> Seq.map columnOf |> Array.ofSeq
+                            let types = [| yield row.Type; for value in values do yield value.Type |]
+                            let rowType = Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+                            let made = Expression.Parameter(rowType, "__row")
+                            let overMade (body: Expression) =
+                                overRow body
+                                |> Option.map (fun l ->
+                                    let body =
+                                        { new ExpressionVisitor() with
+                                            override _.VisitParameter p =
+                                                if obj.ReferenceEquals(p, row) then
+                                                    Expression.Field(made, "Item1")
+                                                else
+                                                    match values |> Array.tryFindIndex (fun value -> value.Name = p.Name) with
+                                                    | Some i -> Expression.Field(made, $"Item{i + 2}")
+                                                    | None -> p }.Visit l.Body
+                                    Expression.Lambda(body, made))
+                            let make = Expression.New(rowType.GetConstructor types, [| yield row :> Expression; for value in values do yield value :> Expression |])
+                            writeOverParts overMade result.Body tail |> Option.map (fun stages -> Some(Expression.Lambda(make, row)), stages))
         // The values of whole groups, beside each of their rows before any operator takes rows away.
-        let withGroupValues =
-            if groupValues.IsEmpty then
+        let withGroupValues () =
+            if groupValues.Count = 0 then
                 Some state.Plan
             else
-                let row = keySelector.Parameters.[0]
                 let element = ColumnResolver.tryWholeRowStruct row.Type columns
+                // The key inside a lambda over the group (`g.Count(x => x.V > g.Key)`) is what its rows are grouped by.
+                let keyColumn (i: int) = $"__group_key_{i}"
+                let keyMembers = tryExtractMemberBindings keySelector.Body |> Option.defaultValue []
+                let withKeys (value: LambdaExpression) =
+                    let isKey (e: Expression) =
+                        match e with
+                        | MemberAccess(target, m) -> m.Name = "Key" && obj.ReferenceEquals(target, value.Parameters.[0])
+                        | _ -> false
+                    let part (i: int) (t: Type) = Expression.Parameter(t, "__key_col_" + keyColumn i) :> Expression
+                    { new ExpressionVisitor() with
+                        override _.VisitMember node =
+                            if isKey node && keyMembers.IsEmpty then
+                                part 0 node.Type
+                            elif isKey node.Expression then
+                                match keyMembers |> List.tryFindIndex (fun (name, _) -> name = node.Member.Name) with
+                                | Some i -> part i node.Type
+                                | None -> base.VisitMember node
+                            else
+                                base.VisitMember node }.Visit value.Body
                 tryExtractKeyScalars (StageContext.makeCtx rowShape row.Type row.Name state.Plan) keySelector
                 |> Option.bind (fun keys ->
                     let values =
-                        groupValues
+                        List.ofSeq groupValues
                         |> List.map (fun (name, value) ->
-                            AggTranslator.tryTranslateAggWithScalarColAndScope value.Parameters.[0].Name None element rowShape value.Body ""
-                            |> Option.bind (ScalarExprOps.tryTranslateCast value.ReturnType)
+                            AggTranslator.tryTranslateAggWithScalarColAndScope value.Parameters.[0].Name scalarColumn element rowShape (withKeys value) ""
+                            |> Option.map (ScalarExprOps.substitute (fun column -> keys |> List.indexed |> List.tryPick (fun (i, key) -> if column = keyColumn i then Some key else None)))
+                            |> Option.bind (fun s -> if (ScalarExprOps.tryEnumUnderlyingType value.ReturnType).IsSome then Some s else ScalarExprOps.tryTranslateCast value.ReturnType s)
                             |> Option.map (fun s -> name, ScalarExpr.Window(s, keys, [])))
                     if values |> List.forall Option.isSome then Some(LogicalPlan.WithColumns(state.Plan, values |> List.map Option.get)) else None)
-        // The stages over the rows, the result selector written into them. A row holding the group (`new { g, x }`, which
-        // query syntax makes for a later clause) is read part by part up to the selection that drops it.
-        let overRows (selection: LambdaExpression option) =
-            match resSelOpt with
-            | None -> Some((selection |> Option.map LinqStage.Project |> Option.toList) @ tail)
-            | Some result ->
-                let group, element = result.Parameters.[0], result.Parameters.[1]
-                let overRow = tryOverRow keySelector selection group element
-                match overRow result.Body with
-                | Some selector when obj.ReferenceEquals(selector.Body, selector.Parameters.[0]) -> Some tail
-                | Some selector -> Some(LinqStage.Project selector :: tail)
-                | None -> writeOverParts overRow result.Body tail
+        // After the selection the rows no longer have the values of their group, nor do whole rows.
+        let compile (plan: LogicalPlan) (selection: LambdaExpression option) (stages: LinqStage list) =
+            let rows = { state with Plan = plan }
+            let rowsOnly () = Some(continueWith { state with Plan = LogicalPlan.Project(plan, columns |> List.map (fun c -> c, ScalarExpr.Column c)) } rowShape stages)
+            match selection with
+            | _ when groupValues.Count = 0 -> Some(continueWith rows rowShape ((selection |> Option.map LinqStage.Project |> Option.toList) @ stages))
+            | None -> rowsOnly ()
+            | Some l when obj.ReferenceEquals(ExpressionPatterns.unwrap l.Body, row) -> rowsOnly ()
+            | Some l -> RowStages.tryProject rows rowShape columns (named l) |> Option.map (fun (plan, shape) -> continueWith { state with Plan = plan } shape stages)
         let planned =
-            withGroupValues
-            |> Option.bind (fun plan -> tryRowsOfGroups plan rowShape keySelector innerStages)
-            |> Option.bind (fun (plan, selection) ->
-                // Whole rows have no column for what chose them.
-                let plan = if groupValues.IsEmpty || selection.IsSome || resSelOpt.IsSome then plan else LogicalPlan.Project(plan, columns |> List.map (fun c -> c, ScalarExpr.Column c))
-                overRows selection |> Option.map (fun stages -> plan, stages))
+            selected
+            |> Option.bind (fun (selection, stages) ->
+                let operators =
+                    innerStages
+                    |> List.map (function
+                        | LinqStage.Filter l -> LinqStage.Filter(named l)
+                        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> LinqStage.Sort(named l, isDesc, nullsLast, breaksTies)
+                        | other -> other)
+                withGroupValues ()
+                |> Option.bind (fun plan -> tryRowsOfGroups plan rowShape (named keySelector) operators)
+                |> Option.bind (fun (plan, _) -> compile plan selection stages))
         match planned with
-        | Some(plan, stages) -> continueWith { state with Plan = plan } rowShape stages
+        | Some compiled -> compiled
         | None ->
-            CompilationScope.Current.FallbackReason <-
-                Some "A SelectMany over the elements of a group translates with Where, OrderBy / ThenBy, Take, Skip, TakeLast, SkipLast and a last Select inside, and a result that reads the element, the group's key and aggregates of the group."
+            if CompilationScope.Current.FallbackReason.IsNone then
+                CompilationScope.Current.FallbackReason <-
+                    Some "A SelectMany over the elements of a group translates with Where, OrderBy / ThenBy, Take, Skip, TakeLast, SkipLast and a last Select inside, and a result that reads the element, the group's key and aggregates of the group."
             continueWith (fallback state) rowShape tail

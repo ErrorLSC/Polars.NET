@@ -1044,26 +1044,39 @@ module internal PipelineStageParser =
         | _ -> key
 
     /// `body`, of a lambda inside a SelectMany over `group`, with the group's key written as `key` (where given), and every
-    /// value it reads of the group as a whole as a column, added to `values`.
-    let private readingGroup (values: ResizeArray<string * LambdaExpression>) (group: ParameterExpression) (key: Expression option) (body: Expression) : Expression =
+    /// value it reads of the group as a whole as a column, added to `values` unless it is one of them.
+    let readingGroup (values: ResizeArray<string * LambdaExpression>) (group: ParameterExpression) (key: Expression option) (body: Expression) : Expression =
         let isKey (e: Expression) =
             match ExpressionPatterns.unwrap e with
             | MemberAccess(target, m) -> m.Name = "Key" && obj.ReferenceEquals(target, group)
             | _ -> false
-        // Whether a value is of the group alone, and of more than its key.
+        // Whether a value is of the group alone, beside its key.
         let isOfGroup (e: Expression) =
-            let mutable readsGroup, readsOther = false, false
+            let mutable readsGroup, readsOther, depth = false, false, 0
             let bound = System.Collections.Generic.HashSet<ParameterExpression>()
             { new ExpressionVisitor() with
-                override _.VisitMember node = if isKey node then node :> Expression else base.VisitMember node
+                override _.VisitMember node =
+                    if isKey node then
+                        if depth = 0 then readsOther <- true
+                        node :> Expression
+                    else
+                        base.VisitMember node
                 override _.VisitLambda(node: Expression<'D>) =
                     for p in node.Parameters do bound.Add p |> ignore
-                    base.VisitLambda node
+                    depth <- depth + 1
+                    let visited = base.VisitLambda node
+                    depth <- depth - 1
+                    visited
                 override _.VisitParameter p =
                     if obj.ReferenceEquals(p, group) then readsGroup <- true
                     elif not (bound.Contains p) then readsOther <- true
                     p }.Visit e |> ignore
             readsGroup && not readsOther
+        // A character compares by its code, which no column holds: the character is the value.
+        let isCode (e: Expression) =
+            match e with
+            | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert -> ClrTypeHelper.UnwrapCoreType u.Operand.Type = typeof<char>
+            | _ -> false
         { new ExpressionVisitor() with
             override _.Visit node =
                 match node, key with
@@ -1073,9 +1086,15 @@ module internal PipelineStageParser =
                     match tryExtractMemberBindings key |> Option.bind (List.tryFind (fun (name, _) -> name = m.Name)) with
                     | Some(_, value) -> value
                     | None -> Expression.MakeMemberAccess(key, m)
-                | _ when ClrTypeHelper.IsScalarType node.Type && not (ClrTypeHelper.UnwrapCoreType node.Type).IsEnum && isOfGroup node ->
-                    let name = $"__of_group_{values.Count}"
-                    values.Add(name, Expression.Lambda(node, group))
+                | _ when ClrTypeHelper.IsScalarType node.Type && not (isCode node) && isOfGroup node ->
+                    let value = Expression.Lambda(node, group)
+                    let name =
+                        match values |> Seq.tryFind (fun (_, known) -> known.ReturnType = node.Type && ExpressionEqualityComparer.Instance.Equals(known, value)) with
+                        | Some(name, _) -> name
+                        | None ->
+                            let name = $"__of_group_{values.Count}"
+                            values.Add(name, value)
+                            name
                     Expression.Parameter(node.Type, "__key_col_" + name)
                 | _ -> base.Visit node }.Visit body
 
@@ -1391,7 +1410,19 @@ module internal PipelineStageParser =
                 && isGroupingType (getSequenceElementType source.Type)
                 && (match source with MethodCall(gm, _, _) -> gm.Name <> "GroupJoin" | _ -> true)
 
-            if isOverGroups then
+            if not isOverGroups && containsParam && (groupsUnderLets source).IsSome then
+                // `let m = g.Max(..)` before the rows of the groups: what it names is written where it is read.
+                let groups, group, row = (groupsUnderLets source).Value
+                let elementType = ClrTypeHelper.TryGetEnumerableElementType colSel.ReturnType
+                let collection = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(group.Type, typedefof<seq<_>>.MakeGenericType elementType), inlineRows [ row ] colSel, group)
+                let types, result =
+                    match resSelOpt with
+                    | Some r ->
+                        [| group.Type; elementType; r.ReturnType |],
+                        [ Expression.Quote(Expression.Lambda(inlineRows [ row; r.Parameters.[1] ] r, group, r.Parameters.[1])) :> Expression ]
+                    | None -> [| group.Type; elementType |], []
+                flattenStages (Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", types, Array.ofList (groups :: Expression.Quote collection :: result))) acc
+            elif isOverGroups then
                 match source with
                 | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key) ]) when gm.Name = "GroupBy" ->
                     flattenStages rows (rowsOfGroups key None colSel resSelOpt :: acc)
@@ -1466,6 +1497,32 @@ module internal PipelineStageParser =
 
         | _ -> endStages e acc
 
+    /// Steps over the groups of a GroupBy with a selection that keeps the group among them (`let m = g.Max(..) where m > 3`):
+    /// the same steps over the groups themselves, a group, and the row the selections make of it.
+    and private groupsUnderLets (rows: Expression) : (Expression * ParameterExpression * Expression) option =
+        match rows with
+        | MethodCall(m, null, _) when m.DeclaringType = typeof<System.Linq.Queryable> && isGroupingType (getSequenceElementType rows.Type) ->
+            groupingUnderSteps rows |> Option.map (fun _ ->
+                let group = Expression.Parameter(getSequenceElementType rows.Type, "__group")
+                rows, group, group)
+        | MethodCall(m, null, [ source; CleanLambda l ]) when m.DeclaringType = typeof<System.Linq.Queryable> && l.Parameters.Count = 1 ->
+            groupsUnderLets source
+            |> Option.bind (fun (groups, group, row) ->
+                let body = inlineRows [ row ] l
+                match m.Name with
+                | "Select" -> Some(groups, group, body)
+                | "Where" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "TakeWhile" | "SkipWhile" | "DistinctBy" ->
+                    let types = m.GetGenericArguments()
+                    types.[0] <- group.Type
+                    Some(Expression.Call(m.GetGenericMethodDefinition().MakeGenericMethod types, groups, Expression.Quote(Expression.Lambda(body, group))), group, row)
+                | _ -> None)
+        | MethodCall(m, null, source :: arguments) when
+            m.DeclaringType = typeof<System.Linq.Queryable>
+            && (match m.Name with "Take" | "Skip" | "TakeLast" | "SkipLast" | "Reverse" -> true | _ -> false) ->
+            groupsUnderLets source
+            |> Option.map (fun (groups, group, row) -> Expression.Call(m.GetGenericMethodDefinition().MakeGenericMethod group.Type, groups :: arguments), group, row)
+        | _ -> None
+
     /// The key and element selector of the GroupBy that steps over its groups start from.
     and private groupingUnderSteps (groups: Expression) : (LambdaExpression * LambdaExpression option) option =
         match groups with
@@ -1478,8 +1535,9 @@ module internal PipelineStageParser =
                 | _ -> false) -> groupingUnderSteps source
         | _ -> None
 
-    /// A SelectMany over the elements of each group. Its lambdas, and the result, read the key as the key of a row, and
-    /// aggregates of the group (`g.Where(x => x.Price == g.Max(y => y.Price))`) as columns.
+    /// A SelectMany over the elements of each group. Its lambdas read the key as the key of a row, and aggregates of the
+    /// group (`g.Where(x => x.Price == g.Max(y => y.Price))`) as columns; so do the result and the clauses after it
+    /// (GroupStages.partitionSlice).
     and private rowsOfGroups (key: LambdaExpression) (element: LambdaExpression option) (collection: LambdaExpression) (result: LambdaExpression option) : LinqStage =
         let key = spelledKey key
         let values = ResizeArray<string * LambdaExpression>()
@@ -1509,7 +1567,6 @@ module internal PipelineStageParser =
                         | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> overRow l |> Option.map (fun l -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies))
                         | other -> Some other
                     written |> Option.defaultValue (LinqStage.Unsupported(string stage)))
-            let result = result |> Option.map (fun r -> Expression.Lambda(readingGroup values r.Parameters.[0] None r.Body, r.Parameters))
             LinqStage.GroupPartitionSlice(key, stages, result, List.ofSeq values)
 
     /// The operators a SelectMany applies to its group, `g => g.OrderBy(..).Take(3)`; Unsupported for a sequence that is not
