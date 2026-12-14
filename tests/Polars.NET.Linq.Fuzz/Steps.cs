@@ -13,6 +13,7 @@ public record Shop(int Id, string Name, int? W);
 public record Pair(int A, string? B);
 public record Loose(int? A, string? B);
 public record Side(Sale A, Shop? B);
+public record Rec(int Id, int? A, string? B, double C, Pair? P);
 
 /// <summary>
 /// Chains of steps that are no relational algebra: positions, slices, steps over groups and their elements, pairs within a group,
@@ -22,7 +23,11 @@ public record Side(Sale A, Shop? B);
 public static class Steps
 {
     private sealed record Step(string Name, Func<IQueryable<Sale>, IQueryable<Sale>, IQueryable<Shop>, IQueryable<Sale>> Run);
-    private sealed record End(string Name, Func<IQueryable<Sale>, IQueryable<Sale>, IQueryable<Shop>, object?> Run);
+    private sealed record End(string Name, Func<IQueryable<Sale>, IQueryable<Sale>, IQueryable<Shop>, object?> Run)
+    {
+        /// <summary>The same with a step fewer.</summary>
+        public Func<IEnumerable<End>> Fewer { get; init; } = static () => [];
+    }
     private sealed record Data(Sale[] Rows, Sale[] Others, Shop[] Shops);
 
     private static Step S(Func<IQueryable<Sale>, IQueryable<Sale>, IQueryable<Shop>, IQueryable<Sale>> run, [CallerArgumentExpression(nameof(run))] string name = "") => new(name["(q, o, y) => ".Length..], run);
@@ -104,6 +109,80 @@ public static class Steps
         ];
     }
 
+    private sealed record Made(string Name, Func<IQueryable<Sale>, IQueryable<Sale>, IQueryable<Shop>, IQueryable<Rec>> Run);
+    private sealed record RecStep(string Name, Func<IQueryable<Rec>, IQueryable<Rec>, IQueryable<Rec>> Run);
+    private sealed record RecEnd(string Name, Func<IQueryable<Rec>, IQueryable<Rec>, object?> Run);
+
+    private static Made M(Func<IQueryable<Sale>, IQueryable<Sale>, IQueryable<Shop>, IQueryable<Rec>> run, [CallerArgumentExpression(nameof(run))] string name = "") => new(name["(q, o, y) => ".Length..], run);
+    private static RecStep V(Func<IQueryable<Rec>, IQueryable<Rec>, IQueryable<Rec>> run, [CallerArgumentExpression(nameof(run))] string name = "") => new(name["(r, t) => ".Length..], run);
+    private static RecEnd W(Func<IQueryable<Rec>, IQueryable<Rec>, object?> run, [CallerArgumentExpression(nameof(run))] string name = "") => new(name["(r, t) => ".Length..], run);
+
+    /// <summary>Records made of rows, of groups, of rows within groups, of joins and of subqueries.</summary>
+    private static readonly Made[] Makes =
+    [
+        M((q, o, y) => q.Select(x => new Rec(x.Id, x.N, x.T, x.D, null))), M((q, o, y) => q.Select(x => new Rec(x.Id, x.K > 2 ? x.N : x.K, x.T ?? x.S, x.D, x.B ? new Pair(x.K, x.T) : null))), M((q, o, y) => q.Select((x, i) => new Rec(i, x.K, x.S, x.F ?? x.D, new Pair(i, x.S)))),
+        M((q, o, y) => q.GroupBy(x => x.K).Select(g => new Rec(g.Key, g.Max(x => x.N), g.Min(x => x.T), g.Sum(x => x.K), null))), M((q, o, y) => q.GroupBy(x => x.N).Select(g => new Rec(g.Count(), g.Key, g.First().S, g.Max(x => x.D), g.Key == null ? null : new Pair(g.Key.Value, g.Max(x => x.S))))), M((q, o, y) => q.GroupBy(x => new { x.T, x.B }).Select(g => new Rec(g.Min(x => x.Id), g.Count(), g.Key.T, g.Average(x => x.K), g.Key.B ? new Pair(g.Count(), g.Key.T) : null))),
+        M((q, o, y) => q.GroupBy(x => x.E, (e, g) => new Rec(g.Count(), (int)e, e.ToString(), 1, null))), M((q, o, y) => q.GroupBy(x => x.D).Where(g => g.Count() > 1).OrderBy(g => g.Min(x => x.Id)).Select(g => new Rec(g.Min(x => x.Id), g.Count(), null, g.Key, null))), M((q, o, y) => from g in q.GroupBy(x => x.K) from x in g select new Rec(x.Id, g.Count(), x.S, g.Max(z => z.K), new Pair(g.Key, g.Min(z => z.S)))),
+        M((q, o, y) => from g in q.GroupBy(x => x.T) from x in g where x.Id != g.Min(z => z.Id) select new Rec(x.Id, g.Count(z => z.Id < x.Id), g.Key, x.D, null)), M((q, o, y) => from g in q.GroupBy(x => x.B) from a in g from b in g where a.Id < b.Id && a.K == b.K select new Rec(a.Id, b.Id, b.T, a.D, new Pair(g.Count(), a.S))), M((q, o, y) => q.GroupBy(x => x.K).SelectMany(g => g.OrderByDescending(x => x.Id).Take(2), (g, x) => new Rec(x.Id, g.Key, x.T, x.D, null))),
+        M((q, o, y) => from x in q join k in y on x.K equals k.Id into ks from k in ks.DefaultIfEmpty() select new Rec(x.Id, k == null ? null : k.W, k == null ? "-" : k.Name, x.D, k == null ? null : new Pair(k.Id, k.Name))), M((q, o, y) => q.Join(o, x => x.K, z => z.K, (x, z) => new Rec(x.Id, z.Id, x.T, z.D, new Pair(z.K, z.T)))), M((q, o, y) => from x in q join k in y on x.N equals k.W into ks select new Rec(x.Id, ks.Count(), ks.Max(k => k.Name), x.D, null)),
+        M((q, o, y) => q.Select(x => new Rec(x.Id, o.Where(z => z.K == x.K).Max(z => (int?)z.Id), o.Where(z => z.N == x.N).OrderBy(z => z.Id).Select(z => z.S).FirstOrDefault(), o.Count(z => z.K < x.K), null))), M((q, o, y) => from x in q let c = o.Count(z => z.N == x.N) where c < 3 select new Rec(x.Id, c, x.S, x.D, new Pair(c, x.T))), M((q, o, y) => from x in q from z in o.Where(z => z.K >= x.K).OrderBy(z => z.K).ThenBy(z => z.Id).Take(2).DefaultIfEmpty() select new Rec(x.Id, z == null ? null : z.Id, z == null ? null : z.T, x.D, null)),
+        M((q, o, y) => q.Select(x => new Rec(x.Id, 1, x.T, x.D, null)).Concat(o.Select(z => new Rec(z.Id, z.N, null, 2, new Pair(z.K, z.S))))), M((q, o, y) => q.Zip(o, (x, z) => new Rec(x.Id, z.Id, z.T, x.D, x.K > z.K ? new Pair(x.K, z.S) : null))), M((q, o, y) => q.CountBy(x => x.S).Select(p => new Rec(p.Value, p.Value, p.Key, 0, null))), M((q, o, y) => q.GroupBy(x => x.K).Select(g => g.OrderBy(x => x.D).ThenBy(x => x.Id).First()).Select(x => new Rec(x.Id, x.N, x.T, x.D, null))),
+    ];
+
+    private static readonly RecStep[] RecSteps =
+    [
+        V((r, t) => r.Where(x => x.P == null)), V((r, t) => r.Where(x => x.P != null && x.P.A > 1)), V((r, t) => r.Where(x => x.A > 1 || x.B == null)), V((r, t) => r.Where(x => x.C.Equals(x.C) && x.C < 3)), V((r, t) => r.Where((x, i) => i % 2 == 0)), V((r, t) => r.Where(x => (x.B ?? "").Length > 0)),
+        V((r, t) => r.OrderBy(x => x.B).ThenBy(x => x.Id)), V((r, t) => r.OrderByDescending(x => x.C).ThenBy(x => x.A)), V((r, t) => r.OrderBy(x => x.P == null).ThenBy(x => x.B)), V((r, t) => r.OrderBy(x => x.P == null ? -1 : x.P.A)), V((r, t) => r.Skip(1)), V((r, t) => r.Take(6)), V((r, t) => r.TakeLast(5)), V((r, t) => r.Reverse()),
+        V((r, t) => r.Distinct()), V((r, t) => r.DistinctBy(x => x.A)), V((r, t) => r.DistinctBy(x => x.P)), V((r, t) => r.DistinctBy(x => new { x.B, N = x.P == null })), V((r, t) => r.Concat(t)), V((r, t) => r.Union(t)), V((r, t) => r.Except(t)), V((r, t) => r.Intersect(t)), V((r, t) => r.ExceptBy(t.Select(z => z.B), x => x.B)), V((r, t) => r.UnionBy(t, x => x.P)),
+        V((r, t) => r.Where(x => t.Any(z => z.A == x.A))), V((r, t) => r.Where(x => !t.Any(z => z.B == x.B && z.Id > x.Id))), V((r, t) => r.Select(x => new Rec(x.Id, x.P == null ? null : x.P.A, x.B, x.C * 2, x.P))), V((r, t) => r.Select(x => new Rec(x.Id, x.A, x.P == null ? "none" : x.P.B, x.C, x.A == null ? null : new Pair(x.A.Value, x.B)))), V((r, t) => r.Select((x, i) => new Rec(i, x.A, x.B, x.C, x.P ?? new Pair(i, "new")))),
+        V((r, t) => r.GroupBy(x => x.P).Select(g => new Rec(g.Count(), g.Max(x => x.A), g.Min(x => x.B), g.Max(x => x.C), g.Key))), V((r, t) => r.GroupBy(x => x.B).Select(g => g.First())), V((r, t) => from g in r.GroupBy(x => x.A) from x in g where x.Id == g.Max(z => z.Id) select x), V((r, t) => r.GroupBy(x => x.C).SelectMany(g => g.OrderBy(x => x.Id).Take(1))), V((r, t) => from x in r join z in t on x.A equals z.A select new Rec(x.Id, z.Id, x.B, z.C, z.P)), V((r, t) => from x in r from z in t.Where(z => z.Id > x.Id).OrderBy(z => z.Id).ThenBy(z => z.B).Take(1) select new Rec(x.Id, z.Id, z.B, x.C, x.P)),
+        V((r, t) => r.Select(x => new { x, w = x.A ?? 0 }).Where(p => p.w >= 0).OrderBy(p => p.w).Select(p => p.x)), V((r, t) => r.SkipWhile(x => x.P == null)), V((r, t) => r.TakeWhile(x => x.A != 0)), V((r, t) => r.Append(new Rec(-1, null, "end", 0.5, new Pair(1, null)))), V((r, t) => r.DefaultIfEmpty(new Rec(-2, 1, null, 1, null))), V((r, t) => r.Index().OrderByDescending(p => p.Index).Select(p => p.Item)),
+    ];
+
+    private static readonly RecEnd[] RecEnds =
+    [
+        W((r, t) => r), W((r, t) => r.Count()), W((r, t) => r.Select(x => x.P)), W((r, t) => r.Select(x => new { x.Id, N = x.P == null ? null : x.P.B })), W((r, t) => r.FirstOrDefault(x => x.P != null)), W((r, t) => r.Any(x => x.P == null && x.A != null)), W((r, t) => r.Sum(x => x.A)), W((r, t) => r.Max(x => x.B)), W((r, t) => r.MinBy(x => x.C)), W((r, t) => r.GroupBy(x => x.P)), W((r, t) => r.GroupBy(x => x.A).Select(g => new { g.Key, N = g.Count(x => x.P != null), L = g.Select(x => x.B).ToList() })),
+        W((r, t) => r.GroupBy(x => new { x.P, x.B }).Select(g => new { g.Key, N = g.Count() })), W((r, t) => r.Contains(new Rec(1, 1, "a", 1, null))), W((r, t) => r.Select(x => x.C).Distinct().Order()), W((r, t) => r.Zip(t)), W((r, t) => r.Chunk(2)), W((r, t) => r.SequenceEqual(t)), W((r, t) => r.CountBy(x => x.B ?? "-")), W((r, t) => from g in r.GroupBy(x => x.B) from a in g from b in g where a.Id < b.Id select new { A = a.Id, B = b.Id, g.Key }), W((r, t) => r.LastOrDefault()), W((r, t) => r.Select(x => new { x, M = t.Where(z => z.A == x.A).Sum(z => z.C) })), W((r, t) => r.Average(x => x.A)), W((r, t) => r.ElementAtOrDefault(2)), W((r, t) => r.ToLookup(x => x.B)),
+    ];
+
+    /// <summary>Records, steps over them, with records of the same kind made of the other rows beside them, and an end.</summary>
+    private static End OverRecords(Made made, IReadOnlyList<RecStep> steps, RecEnd end) =>
+        new($"{made.Name}{string.Concat(steps.Select(s => $"\n     -> {s.Name}"))}\n     => {end.Name}", (q, o, y) =>
+        {
+            var t = made.Run(o, q, y);
+            return end.Run(steps.Aggregate(made.Run(q, o, y), (r, step) => step.Run(r, t)), t);
+        }) { Fewer = () => steps.Select((_, i) => OverRecords(made, [.. steps.Where((_, j) => j != i)], end)) };
+
+    /// <summary>Chains over a sequence of single values: those of a member, or what steps make of them.</summary>
+    private static Func<Random, End> Values<V>(System.Linq.Expressions.Expression<Func<Sale, V>> member, System.Linq.Expressions.Expression<Func<V, bool>> condition, System.Linq.Expressions.Expression<Func<V, int>> number, V extra, [CallerArgumentExpression(nameof(member))] string name = "")
+    {
+        (string Name, Func<IQueryable<V>, IQueryable<V>, IQueryable<V>> Run)[] steps =
+        [
+            ("Where", (v, w) => v.Where(condition)), ("Order", (v, w) => v.Order()), ("OrderDescending", (v, w) => v.OrderDescending()), ("OrderBy number", (v, w) => v.OrderBy(number)), ("Distinct", (v, w) => v.Distinct()), ("Reverse", (v, w) => v.Reverse()), ("Skip 1", (v, w) => v.Skip(1)), ("Take 5", (v, w) => v.Take(5)), ("TakeLast 4", (v, w) => v.TakeLast(4)), ("Take ^3..^1", (v, w) => v.Take(^3..^1)),
+            ("Concat", (v, w) => v.Concat(w)), ("Union", (v, w) => v.Union(w)), ("Intersect", (v, w) => v.Intersect(w)), ("Except", (v, w) => v.Except(w)), ("Append", (v, w) => v.Append(extra)), ("Prepend", (v, w) => v.Prepend(extra)), ("DefaultIfEmpty", (v, w) => v.DefaultIfEmpty(extra)), ("TakeWhile", (v, w) => v.TakeWhile(condition)), ("SkipWhile", (v, w) => v.SkipWhile(condition)),
+            ("Where (x, i)", (v, w) => v.Where((x, i) => i % 2 == 0)), ("DistinctBy number", (v, w) => v.DistinctBy(number)), ("GroupBy first", (v, w) => v.GroupBy(x => x).Select(g => g.Key)), ("GroupBy rows", (v, w) => v.GroupBy(number).SelectMany(g => g)), ("Zip", (v, w) => v.Zip(w, (a, b) => b)), ("Index", (v, w) => v.Index().Where(p => p.Index > 0).Select(p => p.Item)), ("Any in other", (v, w) => v.Where(x => w.Contains(x))), ("not in other", (v, w) => v.Where(x => !w.Contains(x))), ("let", (v, w) => v.Select(x => new { x, n = 1 }).Select(p => p.x)),
+        ];
+        (string Name, Func<IQueryable<V>, IQueryable<V>, object?> Run)[] ends =
+        [
+            ("all", (v, w) => v), ("Count", (v, w) => v.Count()), ("Count where", (v, w) => v.Count(condition)), ("FirstOrDefault", (v, w) => v.FirstOrDefault()), ("Last", (v, w) => v.Last()), ("Min", (v, w) => v.Min()), ("Max", (v, w) => v.Max()), ("Sum number", (v, w) => v.Sum(number)), ("Contains", (v, w) => v.Contains(extra)), ("SequenceEqual", (v, w) => v.SequenceEqual(w)), ("ElementAtOrDefault", (v, w) => v.ElementAtOrDefault(1)), ("MaxBy number", (v, w) => v.MaxBy(number)),
+            ("pairs", (v, w) => v.Select((x, i) => new { i, x })), ("groups", (v, w) => v.GroupBy(x => x).Select(g => new { g.Key, N = g.Count() })), ("groups of number", (v, w) => v.GroupBy(number).Select(g => new { g.Key, M = g.Max(), L = g.ToList() })), ("whole groups", (v, w) => v.GroupBy(number)), ("Chunk", (v, w) => v.Chunk(2)), ("Zip", (v, w) => v.Zip(w)), ("ToHashSet", (v, w) => v.ToHashSet().Count), ("rows of groups", (v, w) => from g in v.GroupBy(number) from x in g select new { g.Key, x, N = g.Count() }), ("Join", (v, w) => v.Join(w, x => x, z => z, (x, z) => new { x, z })), ("SelectMany", (v, w) => from x in v from z in w.Take(2) select new { x, z }), ("count in other", (v, w) => v.Select(x => new { x, N = w.Count(z => z!.Equals(x)) })),
+        ];
+        return r => Chain([.. Enumerable.Range(0, r.Next(0, 5)).Select(_ => steps[r.Next(steps.Length)])], ends[r.Next(ends.Length)]);
+
+        End Chain((string Name, Func<IQueryable<V>, IQueryable<V>, IQueryable<V>> Run)[] chosen, (string Name, Func<IQueryable<V>, IQueryable<V>, object?> Run) end) =>
+            new($"q.Select({name}) -> {string.Join(" -> ", chosen.Select(c => c.Name))} => {end.Name}  [where {condition}, number {number}]", (q, o, _) =>
+            {
+                var w = o.Select(member);
+                return end.Run(chosen.Aggregate(q.Select(member), (v, step) => step.Run(v, w)), w);
+            }) { Fewer = () => chosen.Select((_, i) => Chain([.. chosen.Where((_, j) => j != i)], end)) };
+    }
+
+    private static readonly Func<Random, End>[] Singles =
+    [
+        Values(x => x.N, x => x > 1, x => x ?? 5, 2), Values(x => x.K, x => x > 1, x => x % 3, 2), Values(x => x.D, x => x < 2, x => x.Equals(0.5) ? 1 : 2, 1.0), Values(x => x.F, x => x != null, x => x == null ? 0 : 1, null), Values(x => x.S, x => x != "a", x => x.Length, "b"), Values(x => x.T, x => x == null || x.CompareTo("a") > 0, x => (x ?? "").Length, null),
+        Values(x => x.E, x => x != Level.Mid, x => (int)x, Level.High), Values(x => x.Day, x => x.Month == 1, x => x.Day, new DateOnly(2024, 2, 1)), Values(x => x.B, x => x, x => x ? 1 : 0, true), Values(x => x.Day.ToDateTime(new TimeOnly(x.K, 30)), x => x.Hour > 1, x => x.Hour, new DateTime(2024, 1, 1)), Values(x => x.K * 1.5m, x => x > 1.5m, x => (int)x, 3m), Values(x => (long)x.K, x => x > 1, x => (int)x, 4L),
+    ];
+
     private static Data Make(Random r)
     {
         T Pick<T>(T[] values) => values[r.Next(values.Length)];
@@ -120,6 +199,8 @@ public static class Steps
         string s => $"\"{s}\"",
         double d => d == 0 ? "0" : d.ToString("G12"),
         _ when value.GetType() is { IsGenericType: true } t && value is IEnumerable e && t.GetInterfaces().FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IGrouping<,>)) is { } grouping => $"{Text(grouping.GetProperty("Key")!.GetValue(value))}:{List(e)}",
+        // A column has one scale for all its values.
+        decimal d => d.ToString("G29", System.Globalization.CultureInfo.InvariantCulture),
         IEnumerable e => List(e),
         ITuple t => $"({string.Join(", ", Enumerable.Range(0, t.Length).Select(i => Text(t[i])))})",
         Sale s => $"#{s.Id}({s.K} {Text(s.N)} {Text(s.D)} {Text(s.F)} {Text(s.S)} {Text(s.T)} {s.E} {(s.B ? "t" : "f")} {s.Day:dd})",
@@ -156,11 +237,12 @@ public static class Steps
     }
 
     /// <summary>The smallest of the steps and rows with the same kind of outcome.</summary>
-    private static (Data Data, List<Step> Steps) Shrink(Data data, List<Step> steps, End end, Kind kind)
+    private static (Data Data, List<Step> Steps, End End) Shrink(Data data, List<Step> steps, End end, Kind kind)
     {
         bool Holds(Data d, List<Step> s) => Run(d, s, end).Kind == kind;
         for (int i = steps.Count - 1; i >= 0; i--)
             if (List_(steps, i) is var fewer && Holds(data, fewer)) steps = fewer;
+        while (end.Fewer().FirstOrDefault(fewer => Run(data, steps, fewer).Kind == kind) is { } shorter) end = shorter;
         for (int pass = 0; pass < 2; pass++)
         {
             for (int i = data.Rows.Length - 1; i >= 0; i--)
@@ -170,7 +252,7 @@ public static class Steps
             for (int i = data.Shops.Length - 1; i >= 0; i--)
                 if (data with { Shops = [.. data.Shops[..i], .. data.Shops[(i + 1)..]] } is var fewer && Holds(fewer, steps)) data = fewer;
         }
-        return (data, steps);
+        return (data, steps, end);
 
         static List<Step> List_(List<Step> steps, int without) => [.. steps.Where((_, i) => i != without)];
     }
@@ -186,11 +268,13 @@ public static class Steps
             Random r = new(unchecked((int)(seed * 1_000_003 + i)));
             var data = Make(r);
             List<Step> steps = [.. Enumerable.Range(0, r.Next(0, 5)).Select(_ => RowSteps[r.Next(RowSteps.Length)])];
-            var end = Ends[r.Next(Ends.Length)];
+            var end = r.Next(3) == 0 ? Singles[r.Next(Singles.Length)](r)
+                : r.Next(2) == 0 ? Ends[r.Next(Ends.Length)]
+                : OverRecords(Makes[r.Next(Makes.Length)], [.. Enumerable.Range(0, r.Next(0, 4)).Select(_ => RecSteps[r.Next(RecSteps.Length)])], RecEnds[r.Next(RecEnds.Length)]);
             var (kind, _, _) = Run(data, steps, end);
             kinds[kind] = kinds.GetValueOrDefault(kind) + 1;
             if (kind is Kind.Same or Kind.RefThrows || kind == Kind.Refused && !showRefused) continue;
-            (data, steps) = Shrink(data, steps, end, kind);
+            (data, steps, end) = Shrink(data, steps, end, kind);
             var (_, want, got) = Run(data, steps, end);
             string shape = $"{string.Join("\n     ", steps.Select(s => s.Name))}\n  => {end.Name}";
             var into = kind == Kind.Refused ? refusals : findings;
