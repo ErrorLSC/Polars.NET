@@ -542,32 +542,6 @@ module internal PipelineStageParser =
 
         Expression.Lambda(delegateType, newBody, [| pOuter; pInnerGroup |])
 
-    /// Universally extracts column renaming mappings from a two-parameter result selector
-    let extractBinaryResultRenames
-        (resLambda: LambdaExpression)
-        (explodedInfoOpt: (string * string) option)
-        : (string * string) list =
-        match resLambda.Body with
-        | :? NewExpression as newExpr when not (isValueConstruction newExpr) ->
-            let args = newExpr.Arguments |> Seq.toList
-            let memberNames = extractPascalCaseMemberNames newExpr
-
-            List.zip memberNames args
-            |> List.choose (fun (memName, arg) ->
-                match explodedInfoOpt with
-                | Some(itemParamName, explodedCol) when
-                    (match arg with
-                     | :? ParameterExpression as p -> p.Name = itemParamName
-                     | _ -> false)
-                    && memName <> explodedCol
-                    ->
-                    Some(explodedCol, memName)
-                | _ ->
-                    match arg with
-                    | ExtractColumnName srcCol when srcCol <> memName -> Some(srcCol, memName)
-                    | _ -> None)
-        | _ -> []
-
     // =========================================================================
     // 3. LINQ Expression Stage Flattener
     // =========================================================================
@@ -794,6 +768,11 @@ module internal PipelineStageParser =
                 }.Visit result.Body
             if isWhole.Value then None
             else Some(Expression.Lambda(body, [ for p in result.Parameters -> if obj.ReferenceEquals(p, group) then overRows else p ]))
+
+    /// `(a, b) => (a, b)`, what a Zip without a selector gives.
+    let private tupleOf (first: Type) (second: Type) : LambdaExpression =
+        let a, b = Expression.Parameter(first, "__first"), Expression.Parameter(second, "__second")
+        Expression.Lambda(Expression.New(typedefof<ValueTuple<_, _>>.MakeGenericType(first, second).GetConstructor [| first; second |], a, b), a, b)
 
     let private isGroupingSets (m: MethodInfo) =
         match m.Name with
@@ -1369,13 +1348,20 @@ module internal PipelineStageParser =
                     flattenStages source (LinqStage.CrossJoin(colSel.Body, resSelOpt) :: acc)
 
         | MethodCall(m, null, [ source; second ]) when m.Name = "Zip" ->
-            flattenStages source (LinqStage.Zip(second, None) :: acc)
+            let types = m.GetGenericArguments()
+            flattenStages source (LinqStage.Zip(second, Some(tupleOf types.[0] types.[1])) :: acc)
 
         | MethodCall(m, null, [ source; second; StripQuotes(:? LambdaExpression as resSel) ]) when m.Name = "Zip" ->
             flattenStages source (LinqStage.Zip(second, Some resSel) :: acc)
 
         | MethodCall(m, null, [ first; second; third ]) when m.Name = "Zip" ->
-            flattenStages first (LinqStage.Zip3(second, third) :: acc)
+            // The pairs of the first two with the third.
+            let types = m.GetGenericArguments()
+            let pairs = tupleOf types.[0] types.[1]
+            let pair, last = Expression.Parameter(pairs.ReturnType, "__pair"), Expression.Parameter(types.[2], "__third")
+            let triple = typedefof<ValueTuple<_, _, _>>.MakeGenericType types
+            let body = Expression.New(triple.GetConstructor types, Expression.Field(pair, "Item1"), Expression.Field(pair, "Item2"), last)
+            flattenStages first (LinqStage.Zip(second, Some pairs) :: LinqStage.Zip(third, Some(Expression.Lambda(body, pair, last))) :: acc)
 
         | MethodCall(m, null, [ source; sizeExpr ]) when m.Name = "Chunk" ->
             match PartialEvaluator.tryEvaluate sizeExpr with

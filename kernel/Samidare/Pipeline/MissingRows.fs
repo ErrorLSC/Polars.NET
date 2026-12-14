@@ -165,7 +165,6 @@ module internal MissingRows =
             ofResult result element other scope other
         | LinqStage.Unpivot(_, result) | LinqStage.Explode(_, result) -> ofResult result element unknown scope unknown
         | LinqStage.Zip(second, result) -> ofResult result element (inner second) scope (pair element (inner second))
-        | LinqStage.Zip3(second, third) -> built [ [], element; [], inner second; [], inner third ]
         | LinqStage.GroupByKey key -> group (ofBody key [ element ] scope) element true
         | LinqStage.GroupByWithResult(key, selector) when selector.Parameters.Count = 1 ->
             group (ofBody key [ element ] scope) (ofBody selector [ element ] scope) true

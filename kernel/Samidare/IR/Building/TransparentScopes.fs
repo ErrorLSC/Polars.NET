@@ -33,6 +33,8 @@ module internal TransparentScopes =
     let (|TransparentOrNoResSelector|ConcreteResSelector|) (resSelOpt: LambdaExpression option) =
         match resSelOpt with
         | Some resSel when not (isTransparentJoinResSelector resSel) -> ConcreteResSelector resSel
+        // A pair of single values (`(a, b) => new { a, b }`) has no members to keep: its columns are the values.
+        | Some resSel when resSel.Parameters |> Seq.forall (fun p -> Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType p.Type) -> ConcreteResSelector resSel
         | _ -> TransparentOrNoResSelector
 
     /// Registers the names a two-parameter result selector gives the joined sides as scopes: its parameters,

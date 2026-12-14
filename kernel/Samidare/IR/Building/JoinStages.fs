@@ -7,7 +7,7 @@ open System.Linq.Expressions
 open Kaminari.Samidare
 open Kaminari.Samidare.IR.TransparentScopes
 open Kaminari.Samidare.IR.ProjectionExtraction
-open Kaminari.Samidare.IR.GroupJoinAndZipPlanning
+open Kaminari.Samidare.IR.GroupJoinPlanning
 open Kaminari.Samidare.IR.StageContext
 open Kaminari.Sazanami.Marshalling
 
@@ -640,6 +640,29 @@ module internal JoinStages =
             let joinWith suffix =
                 Some(LogicalPlan.Join(state.Plan, rightPlan, [], [], JoinKind.Cross, Some suffix, JoinKeyCoalescing.Default, false, true))
             pairsWith continueWith state rowShape tail rightPlan joinWith (fun resSel -> LinqStage.CrossJoin(innerExpr, resSel)) resSelOpt
+        | None ->
+            continueWith (fallback state) rowShape tail
+
+    /// Zip: the rows of both at each position, as far as the shorter goes.
+    let zip (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (secondExpr: Expression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        match env.ResolveSequence secondExpr with
+        | Some rightPlan ->
+            let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+            let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
+            let joinWith (suffix: string) =
+                let scope = CompilationScope.Current
+                let numbered (side: string) (plan: LogicalPlan) =
+                    let position = scope.FreshName side
+                    position, LogicalPlan.WithRowIndex(plan, position, None)
+                let physical = rightCols |> List.map (fun c -> if List.contains c leftCols then c + suffix else c)
+                let renamed = if physical = rightCols then rightPlan else LogicalPlan.Rename(rightPlan, rightCols, physical)
+                let leftPosition, left = numbered "first" state.Plan
+                let rightPosition, right = numbered "second" renamed
+                // The engine fills the shorter side with nulls: its rows have no position there.
+                let isThere (position: string) = ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column position)
+                let pairs = LogicalPlan.Filter(LogicalPlan.HorizontalConcat [ left; right ], ScalarExpr.Binary(BinaryOp.And, isThere leftPosition, isThere rightPosition))
+                Some(LogicalPlan.Project(pairs, leftCols @ physical |> List.map (fun c -> c, ScalarExpr.Column c)))
+            pairsWith continueWith state rowShape tail rightPlan joinWith (fun resSel -> LinqStage.Zip(secondExpr, resSel)) resSelOpt
         | None ->
             continueWith (fallback state) rowShape tail
 

@@ -83,7 +83,6 @@ type LinqStage =
         innerKey: LambdaExpression *
         resSelOpt: LambdaExpression option
     | Zip of secondExpr: Expression * resultLambdaOpt: LambdaExpression option
-    | Zip3 of secondExpr: Expression * thirdExpr: Expression
     | Reverse
     | Shuffle
     | Cast of targetType: Type

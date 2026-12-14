@@ -4,24 +4,8 @@ open System
 open System.Linq.Expressions
 open Kaminari.Samidare
 
-/// Plans combining a second sequence row by row: a GroupJoin with a result selector, and Zip.
-module internal GroupJoinAndZipPlanning =
-
-    /// Disambiguates duplicate column names in a LogicalPlan against an existing set of columns by appending a suffix.
-    let private disambiguatePlanColumns
-        (existingCols: Set<string>)
-        (plan: LogicalPlan)
-        (suffix: string)
-        : LogicalPlan * Set<string> * Map<string, string> =
-        let cols = (SchemaInference.inferPlanSchema plan).ColumnNames
-        let duplicates = cols |> List.filter existingCols.Contains
-        if not duplicates.IsEmpty then
-            let newNames = duplicates |> List.map (fun c -> c + suffix)
-            let suffixMap = List.zip duplicates newNames |> Map.ofList
-            let renamedPlan = LogicalPlan.Rename(plan, duplicates, newNames)
-            renamedPlan, existingCols |> Set.union (Set.ofList cols), suffixMap
-        else
-            plan, existingCols |> Set.union (Set.ofList cols), Map.empty
+/// A GroupJoin with a result selector, planned as a projection over its outer rows.
+module internal GroupJoinPlanning =
 
     /// Replaces parameters by expressions (by reference).
     let private substitute (map: (ParameterExpression * Expression) list) (body: Expression) : Expression =
@@ -114,44 +98,4 @@ module internal GroupJoinAndZipPlanning =
             else
                 let parameters = Seq.append [ projection.Parameters.[0] ] (Seq.skip 1 l.Parameters) |> Seq.toArray
                 Some(Expression.Lambda(body, parameters))
-        | _ -> None
-
-    /// Pure symbolic 2-way Zip builder into HorizontalConcat and optional column renames.
-    let buildZipPlan
-        (resolveSequence: Expression -> LogicalPlan option)
-        (basePlan: LogicalPlan)
-        (secondExpr: Expression)
-        (resLambdaOpt: LambdaExpression option)
-        : LogicalPlan option =
-        resolveSequence secondExpr
-        |> Option.map (fun otherPlan ->
-            let baseCols = (SchemaInference.inferPlanSchema basePlan).ColumnNames |> Set.ofList
-            let safeSecondPlan, _, suffixMap = disambiguatePlanColumns baseCols otherPlan "_second"
-            let zipPlan = LogicalPlan.HorizontalConcat [ basePlan; safeSecondPlan ]
-            match resLambdaOpt with
-            | Some resLambda ->
-                let renames =
-                    extractBinaryResultRenames resLambda None
-                    |> List.map (fun (srcCol, destCol) ->
-                        suffixMap.TryFind srcCol |> Option.defaultValue srcCol, destCol)
-                if renames.IsEmpty then zipPlan
-                else LogicalPlan.Rename(zipPlan, renames |> List.map fst, renames |> List.map snd)
-            | None -> zipPlan)
-
-    /// Pure symbolic 3-way Zip builder into HorizontalConcat.
-    let buildZip3Plan
-        (resolveSequence: Expression -> LogicalPlan option)
-        (basePlan: LogicalPlan)
-        (secondExpr: Expression)
-        (thirdExpr: Expression)
-        : LogicalPlan option =
-        match
-            resolveSequence secondExpr,
-            resolveSequence thirdExpr
-        with
-        | Some secondPlan, Some thirdPlan ->
-            let baseCols = (SchemaInference.inferPlanSchema basePlan).ColumnNames |> Set.ofList
-            let safeSecondPlan, colsAfter2, _ = disambiguatePlanColumns baseCols secondPlan "_second"
-            let safeThirdPlan, _, _ = disambiguatePlanColumns colsAfter2 thirdPlan "_third"
-            Some(LogicalPlan.HorizontalConcat [ basePlan; safeSecondPlan; safeThirdPlan ])
         | _ -> None

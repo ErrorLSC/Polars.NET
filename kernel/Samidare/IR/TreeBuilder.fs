@@ -174,10 +174,7 @@ module internal TreeBuilder =
                         SetStages.prepend env processStages state rowShape tail elemExpr
 
                     | LinqStage.Zip(secondExpr, resSelOpt) ->
-                        SetStages.zip env processStages state rowShape tail secondExpr resSelOpt
-
-                    | LinqStage.Zip3(secondExpr, thirdExpr) ->
-                        SetStages.zip3 env processStages state rowShape tail secondExpr thirdExpr
+                        JoinStages.zip env processStages state rowShape tail secondExpr resSelOpt
 
                     | LinqStage.Unpivot(colLam, resLambdaOpt) ->
                         SetStages.unpivot env processStages state rowShape tail colLam resLambdaOpt

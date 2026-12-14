@@ -6,7 +6,7 @@ open System.Linq.Expressions
 open Kaminari.Samidare
 open Kaminari.Samidare.IR.TransparentScopes
 open Kaminari.Samidare.IR.ProjectionExtraction
-open Kaminari.Samidare.IR.GroupJoinAndZipPlanning
+open Kaminari.Samidare.IR.GroupJoinPlanning
 open Kaminari.Samidare.IR.StageContext
 open Kaminari.Sazanami.Marshalling
 
@@ -186,20 +186,6 @@ module internal SetStages =
             continueWith (fallback state) rowShape tail
 
     /// Zip of two sequences.
-    let zip (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (secondExpr: Expression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
-        match buildZipPlan env.ResolveSequence state.Plan secondExpr resSelOpt with
-        | Some nextPlan ->
-            continueWith { state with Plan = nextPlan } RowShape.Empty tail
-        | None ->
-            continueWith (fallback state) rowShape tail
-
-    /// Zip of three sequences.
-    let zip3 (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (secondExpr: Expression) (thirdExpr: Expression) : CompiledLogicalQuery =
-        match buildZip3Plan env.ResolveSequence state.Plan secondExpr thirdExpr with
-        | Some nextPlan ->
-            continueWith { state with Plan = nextPlan } RowShape.Empty tail
-        | None ->
-            continueWith (fallback state) rowShape tail
 
     /// Unpivot (a SelectMany over member values).
     let unpivot (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (colLam: LambdaExpression) (resLambdaOpt: LambdaExpression option) : CompiledLogicalQuery =
