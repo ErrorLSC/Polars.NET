@@ -231,7 +231,6 @@ public class LinqGroupRowClauseTests
     [Fact]
     public void What_still_needs_the_group_is_refused()
     {
-        Refused(q => from g in q.GroupBy(x => x.K) from x in g where x.V == g.Max(z => z.V) group x by x.N);
         // More values than a row carries; of the rows themselves any number.
         Refused(q => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { v0 = g.Count(), v1 = g.Sum(z => z.V), v2 = g.Min(z => z.V), v3 = g.Max(z => z.V), v4 = g.Average(z => z.V), v5 = g.Min(z => z.Id), v6 = g.Max(z => z.Id), v7 = g.Sum(z => z.Id), v8 = g.Min(z => z.N), v9 = g.Max(z => z.N), v10 = g.Average(z => z.Id), v11 = g.Count(z => z.V > 2), v12 = g.Max(z => z.O), v13 = g.Min(z => z.O), v14 = g.Any(z => z.V > 5), v15 = g.Sum(z => z.V * z.Id), v16 = g.Max(z => z.V + z.Id), x.Id, x });
     }

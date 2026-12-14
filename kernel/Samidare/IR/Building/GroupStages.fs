@@ -513,9 +513,10 @@ module internal GroupStages =
                     written |> Option.map EntityKeys.reduced
                 match overRow result.Body with
                 | Some selector -> Some(Some selector, tail)
-                // Groups of such rows are made while the result is read, when no row holds the group.
-                | None when env.IsGrouping -> None
                 | None ->
+                    // Groups as the result are made of the rows the last stage reads, as it is written: none that hold a group.
+                    let keepsLast (stages: LinqStage list) = not env.IsGrouping || (not stages.IsEmpty && obj.ReferenceEquals(List.last stages, List.last tail))
+                    let writeOverParts finish row tail = writeOverParts finish row tail |> Option.filter keepsLast
                     writeOverParts overRow result.Body tail
                     |> Option.bind (fun stages ->
                         if groupValues.Count = 0 then

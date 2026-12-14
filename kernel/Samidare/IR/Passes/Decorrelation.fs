@@ -486,10 +486,10 @@ module internal Decorrelation =
         | None -> pairs
 
     /// Whether values of the type can be a join key and compared for distinctness on every backend.
-    let private isKeyType (t: LogicalType) =
+    let rec private isKeyType (t: LogicalType) =
         match t with
-        | LogicalType.ListOf _
-        | LogicalType.StructOf _ -> false
+        | LogicalType.ListOf _ -> false
+        | LogicalType.StructOf fields -> fields |> List.forall (snd >> isKeyType)
         | LogicalType.Arrow arrow ->
             match arrow with
             | :? Apache.Arrow.Types.NestedType -> false

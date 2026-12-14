@@ -3,6 +3,7 @@ namespace Kaminari.Samidare
 open Kaminari.Samidare.IR
 open System
 open System.Linq.Expressions
+open Kaminari.Sazanami.Marshalling
 
 [<AutoOpen>]
 module internal ExprTranslator =
@@ -68,6 +69,27 @@ module internal ExprTranslator =
                 else
                     Some(ScalarExprOps.toLiteral constExpr.Value constExpr.Type)
 
+            // 4a. A member of one of two objects (`(k ?? other).Name`): one of their members. That of none is null.
+            | MemberAccess(target, m) when not (isNull target) && (match unwrap target with
+                                                                   | :? ConditionalExpression | :? BinaryExpression as e -> not (ClrTypeHelper.IsScalarType e.Type) && isNull (ClrTypeHelper.TryGetEnumerableElementType e.Type)
+                                                                   | _ -> false) ->
+                let memberOf (e: Expression) : Expression =
+                    match unwrap e with
+                    | :? ConstantExpression as c when isNull c.Value -> Expression.Default expr.Type
+                    // Built here, of arguments its constructor keeps as they are.
+                    | :? NewExpression as built when not (isNull built.Constructor) && (isTupleOrAnonType built.Type || ConstructorMembers.keepsArguments built.Constructor = Some true) ->
+                        tryExtractMemberBindings built |> Option.bind (List.tryFind (fun (name, _) -> name = m.Name)) |> Option.map snd |> Option.defaultWith (fun () -> Expression.MakeMemberAccess(built, m))
+                    | e -> Expression.MakeMemberAccess(e, m)
+                let isNullable (t: Type) = not t.IsValueType || not (isNull (Nullable.GetUnderlyingType t))
+                let nothingIn (e: Expression) = match unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
+                match unwrap target with
+                // A value that cannot be null has no place for the missing one.
+                | :? ConditionalExpression as c when isNullable expr.Type || not (nothingIn c.IfTrue || nothingIn c.IfFalse) ->
+                    eval ctx (Expression.Condition(c.Test, memberOf c.IfTrue, memberOf c.IfFalse))
+                | :? BinaryExpression as b when b.NodeType = ExpressionType.Coalesce && not (nothingIn b.Right) ->
+                    eval ctx (Expression.Condition(Expression.Equal(b.Left, Expression.Constant(null, b.Left.Type)), memberOf b.Right, memberOf b.Left))
+                | _ -> None
+
             // 4. Member / Property Access
             | MemberAccess _ as memberExpr -> MemberAccessTranslator.translateMemberAccess eval ctx memberExpr
 
@@ -101,34 +123,7 @@ module internal ExprTranslator =
                     | None -> eval ctx e
                 match testOpt, branch id cond.IfTrue, branch (fun t -> ScalarExpr.Unary(UnaryOp.Not, t)) cond.IfFalse with
                 | Some testS, Some trueS, Some falseS -> Some(ScalarExpr.Conditional(testS, trueS, falseS))
-                | _ ->
-                    let hasParam (e: Expression) =
-                        let rec check expr =
-                            match unwrap expr with
-                            | null -> false
-                            | :? ParameterExpression as p -> ctx.ContainsParam p.Name
-                            | MethodCall(_, target, args) -> not (isNull target) && check target || args |> List.exists check
-                            | MemberAccess(target, _) -> not (isNull target) && check target
-                            | Unary(_, inner) -> check inner
-                            | Binary(_, left, right) -> check left || check right
-                            | _ -> false
-                        check e
-
-                    let colExprOpt, fallbackExprOpt =
-                        if hasParam cond.IfTrue && not (hasParam cond.IfFalse) then
-                            Some cond.IfTrue, Some cond.IfFalse
-                        elif hasParam cond.IfFalse && not (hasParam cond.IfTrue) then
-                            Some cond.IfFalse, Some cond.IfTrue
-                        else
-                            None, None
-
-                    match colExprOpt, fallbackExprOpt with
-                    | Some colExpr, Some fallbackExpr ->
-                        match eval ctx colExpr, eval ctx fallbackExpr with
-                        | Some colS, Some fallbackS ->
-                            Some(ScalarExpr.Function(ScalarFunction.FillNull, [ colS; fallbackS ], LogicalType.Unknown))
-                        | _ -> None
-                    | _ -> None
+                | _ -> None
 
             // 9. Parameter mapping: delegate physical column resolution directly to TranslationContext
             | :? ParameterExpression as p ->

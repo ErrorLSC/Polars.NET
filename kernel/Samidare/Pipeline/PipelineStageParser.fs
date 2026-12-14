@@ -1238,18 +1238,22 @@ module internal PipelineStageParser =
             let row, position = Expression.Parameter(element, "__item"), Expression.Parameter(typeof<int>, "__index")
             let pair = typedefof<ValueTuple<_, _>>.MakeGenericType(typeof<int>, element)
             let body = Expression.New(pair.GetConstructor [| typeof<int>; element |], position, row)
-            flattenStages source (LinqStage.Positional("Select", Expression.Lambda(body, row, position)) :: acc)
+            match acc with
+            // A group has no column to be held beside its position: what is read of it has.
+            | LinqStage.Project l :: rest when isGroupingType element && l.Parameters.Count = 1 ->
+                flattenStages source (LinqStage.Positional("Select", Expression.Lambda(inlineRows [ body ] l, row, position)) :: rest)
+            | _ -> flattenStages source (LinqStage.Positional("Select", Expression.Lambda(body, row, position)) :: acc)
 
         // Single-argument (source-only) stages
         | MethodCall(m, null, [ source ]) ->
             let stageOpt =
                 match m.Name with
                 | "Distinct" -> Some LinqStage.Distinct
-                // An enum sorts by its underlying values and a Guid by its order key, through the key x => x, not the
-                // stored form.
+                // An enum sorts by its underlying values, a Guid by its order key and NaN before the numbers, through the key
+                // x => x, not the stored form.
                 | "Order"
                 | "OrderDescending" when
-                    (ScalarExprOps.tryEnumMapping (m.GetGenericArguments().[0])).IsSome || ScalarExprOps.isGuid (m.GetGenericArguments().[0])
+                    (ScalarExprOps.tryEnumMapping (m.GetGenericArguments().[0])).IsSome || ScalarExprOps.isGuid (m.GetGenericArguments().[0]) || NaNSemantics.isFloatingClrType (m.GetGenericArguments().[0])
                     ->
                     let element = Expression.Parameter(m.GetGenericArguments().[0], "x")
                     let isDescending = m.Name = "OrderDescending"

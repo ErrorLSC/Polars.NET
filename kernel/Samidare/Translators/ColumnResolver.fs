@@ -107,7 +107,12 @@ module internal ColumnResolver =
                         | _ -> None
                     byPath |> Option.orElseWith byName |> Option.map ScalarExpr.Column
                 | _ -> None
-            | None -> None
+            | None ->
+                match ctx, unwrap target with
+                // A record made of entities (`new Pair(customer, order)`): each is a column of its row.
+                | TranslationContext.EntityWithCols(row, cols), (:? ParameterExpression as p) when p.Name = row && List.contains m.Name cols -> Some(ScalarExpr.Column m.Name)
+                | TranslationContext.Entity row, (:? ParameterExpression as p) when p.Name = row -> Some(ScalarExpr.Column m.Name)
+                | _ -> None
         | _ -> None
 
     /// Resolves the underlying physical column name using a strongly-typed TranslationContext.

@@ -249,7 +249,8 @@ module internal EntityPacking =
     /// Whether a member value is an object of plain values built in place (`new { x.A, B = x.B + 1 }`).
     let isCompositeValue (expr: Expression) =
         match ExpressionPatterns.unwrap expr with
-        | :? NewExpression as ne when isAnonymousType ne.Type ->
+        // F# nests the members of a row after the seventh in another.
+        | :? NewExpression as ne when isAnonymousType ne.Type || isFSharpAnonymousObject ne.Type ->
             ne.Arguments.Count > 0 && ne.Arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type)
         // Of captured values and constants only: evaluated before the translation.
         | :? ConstantExpression as c when not (isNull c.Value) && isAnonymousType c.Type ->
@@ -295,14 +296,15 @@ module internal EntityPacking =
             | :? ConditionalExpression as c -> [ c.IfTrue; c.IfFalse ]
             | :? BinaryExpression as b -> [ b.Left; b.Right ]
             | _ -> []
+        // The values whose nulls leave the object out; none where anything else is asked too.
         let nullTested =
-            let rec tested (test: Expression) =
+            let rec tested (test: Expression) : Expression list option =
                 match test with
-                | :? BinaryExpression as b when b.NodeType = ExpressionType.AndAlso -> tested b.Left @ tested b.Right
-                | :? BinaryExpression as b when b.NodeType = ExpressionType.Equal && isNullConstant b.Right -> [ ExpressionPatterns.unwrap b.Left ]
-                | _ -> []
+                | :? BinaryExpression as b when b.NodeType = ExpressionType.AndAlso -> Option.map2 (@) (tested b.Left) (tested b.Right)
+                | :? BinaryExpression as b when b.NodeType = ExpressionType.Equal && isNullConstant b.Right -> Some [ ExpressionPatterns.unwrap b.Left ]
+                | _ -> None
             match ExpressionPatterns.unwrap choice with
-            | :? ConditionalExpression as c when isNullConstant c.IfTrue -> tested c.Test
+            | :? ConditionalExpression as c when isNullConstant c.IfTrue -> tested c.Test |> Option.defaultValue []
             | _ -> []
         let isTold (branch: Expression) =
             if isChoice branch then
@@ -312,7 +314,9 @@ module internal EntityPacking =
                 | Some members ->
                     let values = members |> List.map snd
                     values |> List.exists (fun value -> value.Type.IsValueType && isNull (Nullable.GetUnderlyingType value.Type))
-                    || values |> List.forall (fun value -> nullTested |> List.exists (fun known -> ExpressionEqualityComparer.Instance.Equals(known, ExpressionPatterns.unwrap value)))
+                    // An object that is there holds one of them that is not null.
+                    || not nullTested.IsEmpty
+                       && nullTested |> List.forall (fun known -> values |> List.exists (fun value -> ExpressionEqualityComparer.Instance.Equals(known, ExpressionPatterns.unwrap value)))
                 | None -> true
         not (branches |> List.exists (fun branch -> isNullConstant branch || isChoice branch)) || branches |> List.forall isTold
 

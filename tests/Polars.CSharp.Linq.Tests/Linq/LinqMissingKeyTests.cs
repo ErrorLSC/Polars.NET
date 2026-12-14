@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Runtime.CompilerServices;
 using Polars.CSharp.Linq;
+using Polars.NET.Core.Exceptions;
 
 namespace Polars.CSharp.Tests.Linq;
 
@@ -14,6 +15,7 @@ public class LinqMissingKeyTests
     private record X(int Id, int K, string N, int V, double D, int? O, E E, char C, int[] L);
     private record Y(int Id, string Name);
     private record Opt(int? A, string B);
+    private record One(int? A);
     private record Pair(int First, int Second);
     private class S { public int A { get; set; } public string B { get; set; } public override string ToString() => $"S{A}{B}"; }
     private class Valid { public Valid(int a, string b) { if (b.Length != 1) throw new ArgumentException(b); A = a; B = b; } public int A { get; } public string B { get; } public override string ToString() => $"V{A}{B}"; }
@@ -247,6 +249,65 @@ public class LinqMissingKeyTests
     {
         Assert.Equal("[five three null one two]", InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g select g.Key.Name));
         Assert.Equal("[2 1 3 1 1]", InEngine((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select k).CountBy(k => k).Select(p => p.Value)));
+    }
+
+    /// <summary>A key with a missing entity beside its values is there; an object is told from none where its values can tell.</summary>
+    [Fact]
+    public void What_is_missing_is_told_by_its_own_values()
+    {
+        Own2 own = new(3);
+        Y given = new(0, "-");
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.N, k }).RightJoin(y, t => t.N.Length, j => j.Id, (t, j) => new { t, j }).GroupBy(p => p.t).Select(g => new { g.Key, n = g.Count() }));
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.N, k }).RightJoin(y, t => t.N.Length, j => j.Id, (t, j) => new { t, j }).GroupBy(p => p.t).Select(g => new { M = g.Key == null, n = g.Count() }));
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g select new { A = g.Key ?? new Y(0, "-"), n = g.Count() });
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g select new { A = g.Key ?? given, n = g.Count() });
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by new { k, x.K } into g select new { A = g.Key.k ?? new Y(0, "-"), n = g.Count() });
+        Same((q, y) => q.Select(x => new { x.Id, a = x.V > 4 ? null : own }));
+        Same((q, y) => q.Select(x => x.V > 4 ? null : own));
+        Same((q, y) => q.Select(x => x.O == null && x.V > 4 ? null : new One(x.O)));
+        Same((q, y) => q.Select(x => x.O == null ? null : new One(x.O)));
+        Same((q, y) => q.Select(x => x.O == null && x.N == null ? null : new Opt(x.O, x.N)));
+        Same((q, y) => q.Select(x => x.O == null ? null : new Opt(x.O, null)));
+    }
+
+    [Fact]
+    public void A_member_of_a_chosen_object()
+    {
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select (k ?? new Y(0, "-")).Name);
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() where (k ?? new Y(9, "-")).Id > 4 select x.Id);
+        Same((q, y) => q.OrderBy(x => (x.V > 4 ? new Y(x.V, x.N) : new Y(0, "-")).Name).ThenBy(x => x.Id).Select(x => (x.V > 4 ? new Y(x.V, x.N) : new Y(0, "-")).Id));
+        Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by (k ?? new Y(0, "-")).Name into g select new { g.Key, n = g.Count() });
+    }
+
+    /// <summary>Found by the step-chain fuzzer (Polars.NET.Linq.Fuzz, Steps.cs).</summary>
+    [Fact]
+    public void Enums_of_whole_rows_and_the_place_of_NaN()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => g.OrderByDescending(x => x.Id).First()).Where(x => x.E != E.A));
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => g.Last()).Select(x => new { x.Id, C = x.E.CompareTo(E.B), V = (int)x.E }));
+        Same((q, y) => q.GroupBy(x => x.K).Where(g => g.Sum(x => x.V) > 3).Select(g => g.MinBy(x => x.Id)).Where(x => x.E != E.A).OrderBy(x => x.E));
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => g.MaxBy(x => x.O)).Where(x => x.E == E.C).Select(x => x.Id));
+        Same((q, y) => q.Select(x => x.V > 2 ? x : null).Where(x => x != null).Where(x => x.E != E.A).Select(x => x.Id));
+        Same((q, y) => q.Select(x => x.D).Order());
+        Same((q, y) => q.Select(x => x.D).Distinct().OrderDescending());
+        Same((q, y) => q.Select(x => x.O == null ? (double?)null : x.D).OrderDescending().Take(3));
+    }
+
+    /// <summary>A condition that does not translate is not left out: its branch would be taken for every row.</summary>
+    [Fact]
+    public void A_condition_is_not_dropped()
+    {
+        Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from a in q from b in q.Where(b => b.Id > 1).Select(b => new { b.Id, W = Own(b.K, a.K) == "1-1" ? b.V : 0 }).OrderBy(b => b.Id).Take(2) select new { A = a.Id, B = b.Id, b.W }));
+    }
+
+    private static string Own(int a, int b) => $"{a}-{b}";
+
+    /// <summary>The sequence of the join has no column.</summary>
+    [Fact]
+    public void Groups_that_read_the_sequence_of_the_join_are_refused()
+    {
+        Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group new { x.Id, n = ks.Count() } by x.K));
+        Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x.Id by ks.Count()));
     }
 
     [Fact]

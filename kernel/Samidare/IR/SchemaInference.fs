@@ -109,10 +109,25 @@ module internal SchemaInference =
                 // A group's distinct values (Distinct in a group chain) are of the values' type: a sum over them is
                 // checked as any other.
                 | ScalarFunction.Unique
+                // The rows in another order, some of them, or one of them.
+                | ScalarFunction.ReverseRows
+                | ScalarFunction.ShuffleRows
+                | ScalarFunction.Shift
+                | ScalarFunction.ForwardFill
+                | ScalarFunction.MinBy
+                | ScalarFunction.MaxBy
                 | ScalarFunction.Filter ->
                     match args with
                     | left :: _ -> inferScalarType schema left
                     | [] -> LogicalType.Unknown
+                // An object of columns: its fields keep their types, an Enum above all.
+                | ScalarFunction.AsStruct ->
+                    let fieldOf (field: ScalarExpr) =
+                        match field with
+                        | ScalarExpr.Alias(_, name) | ScalarExpr.Column name -> Some(name, inferScalarType schema field)
+                        | _ -> None
+                    let fields = args |> List.map fieldOf
+                    if fields |> List.forall Option.isSome then LogicalType.StructOf(fields |> List.map Option.get) else LogicalType.Unknown
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.AssertCount _ ->
@@ -173,15 +188,26 @@ module internal SchemaInference =
             | AggKind.Last
             | AggKind.FirstNonNull
             | AggKind.LastNonNull
-            | AggKind.Quantile _
-            | AggKind.List ->
+            | AggKind.Quantile _ ->
                 match innerOpt with
                 | Some inner -> inferScalarType schema inner
+                | None -> LogicalType.Unknown
+            | AggKind.List ->
+                match innerOpt with
+                | Some inner ->
+                    match inferScalarType schema inner with
+                    | LogicalType.StructOf _ as element -> LogicalType.ListOf element
+                    | element -> element
                 | None -> LogicalType.Unknown
 
         | ScalarExpr.Window(inner, _, _)
         | ScalarExpr.SortBy(inner, _) -> inferScalarType schema inner
 
+        // The null of one branch has the type of the other.
+        | ScalarExpr.Conditional(_, (ScalarExpr.Literal(LiteralValue.Null _) as none), other) ->
+            match inferScalarType schema other with
+            | LogicalType.Unknown -> inferScalarType schema none
+            | known -> known
         | ScalarExpr.Conditional(_, ifTrue, _) -> inferScalarType schema ifTrue
 
         | ScalarExpr.Coalesce exprs ->

@@ -33,6 +33,9 @@ module internal TransparentScopes =
     let (|TransparentOrNoResSelector|ConcreteResSelector|) (resSelOpt: LambdaExpression option) =
         match resSelOpt with
         | Some resSel when not (isTransparentJoinResSelector resSel) -> ConcreteResSelector resSel
+        // A record made of the sides is no row of query syntax: the steps after it read its members, which become columns.
+        | Some resSel when not (EntityPacking.isTransparentRowType resSel.ReturnType || isTupleOrAnonType resSel.ReturnType) && (tryExtractMemberBindings resSel.Body).IsSome ->
+            ConcreteResSelector resSel
         // A pair of single values (`(a, b) => new { a, b }`) has no members to keep: its columns are the values.
         | Some resSel when resSel.Parameters |> Seq.forall (fun p -> Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType p.Type) -> ConcreteResSelector resSel
         | _ -> TransparentOrNoResSelector
@@ -113,7 +116,10 @@ module internal TransparentScopes =
             let leftSide = if EntityPacking.hasRowPathScopes preJoin then RowSide.Row else RowSide.Entity(entries leftScope)
             let sides = [ resSel.Parameters.[0].Name, leftSide; resSel.Parameters.[1].Name, RowSide.Entity(entries rightScope) ]
 
+            // An object of computed values (F# nests a `let` after the seventh member of a row) is no scope: the stages that
+            // read it are given a selection of its values (JoinStages.keepsRowPaths).
             tryExtractMemberBindings resSel.Body
+            |> Option.map (List.filter (fun (_, value) -> not (EntityPacking.isCompositeValue value)))
             |> Option.bind (EntityPacking.tryReshapeRow updated sides)
             |> Option.defaultWith (fun () -> updated.WithoutPathScopes)
         | _ -> updated

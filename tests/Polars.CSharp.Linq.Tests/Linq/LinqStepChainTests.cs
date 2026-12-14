@@ -1,0 +1,106 @@
+using System.Collections;
+using System.Runtime.CompilerServices;
+using Polars.CSharp.Linq;
+
+namespace Polars.CSharp.Tests.Linq;
+
+/// <summary>
+/// Shapes the step-chain fuzzer (Polars.NET.Linq.Fuzz, Steps.cs) found refused: rows that are records of entities, steps over groups
+/// whose key is a tuple, groups beside their position, and groups made of rows chosen within groups. Compared with LINQ to Objects.
+/// </summary>
+public class LinqStepChainTests
+{
+    private enum E { C = 0, A = 5, B = 2 }
+    private record X(int Id, int K, string N, int V, double D, int? O, E E, char C, int[] L);
+    private record Y(int Id, string Name);
+    private record Opt(int? A, string B);
+    private record Side(X A, Y B);
+    private record Two(X L, X R);
+
+    private static readonly X[] Rows =
+    [
+        new(1, 1, "a", 5, 1.5, null, E.B, 'q', [1, 2]), new(2, 2, "b", 3, double.NaN, null, E.C, 'a', []), new(3, 1, "b", 5, 0.5, null, E.A, 'b', [3]),
+        new(4, 3, "c", 9, 2, 7, E.A, 'c', [4, 4]), new(5, 2, "b", 1, -1, 4, E.C, 'z', [5]), new(6, 1, "a", 2, double.NaN, 2, E.C, 'a', [1]),
+        new(7, 4, "d", 8, double.NaN, null, E.B, 'd', []), new(8, 4, "e", 8, double.NaN, null, E.A, 'e', [9, 8, 7]),
+    ];
+
+    private static readonly Y[] Names = [new(1, "one"), new(2, "two"), new(3, "three"), new(4, "four"), new(5, "five")];
+
+    private static string Text(object value) => value switch
+    {
+        null => "null",
+        string s => s,
+        X x => $"X{x.Id}",
+        ITuple t => $"({string.Join(",", Enumerable.Range(0, t.Length).Select(i => Text(t[i])))})",
+        IEnumerable e => $"[{string.Join(" ", e.Cast<object>().Select(Text))}]",
+        _ when value.GetType().Name.Contains("AnonymousType") => $"{{{string.Join(",", value.GetType().GetProperties().Select(p => $"{p.Name}={Text(p.GetValue(value))}"))}}}",
+        _ => value.ToString(),
+    };
+
+    private static void Same(Func<IQueryable<X>, IQueryable<Y>, object> query, [CallerArgumentExpression(nameof(query))] string shape = "")
+    {
+        string expected = Outcome(query, Rows.AsQueryable(), Names.AsQueryable()), actual = InEngine(query);
+        Assert.True(expected == actual, $"{shape}\nexpected {expected}\nactual   {actual}");
+    }
+
+    /// <summary>The result, or the type of the exception it fails with.</summary>
+    private static string Outcome(Func<IQueryable<X>, IQueryable<Y>, object> query, IQueryable<X> rows, IQueryable<Y> names)
+    {
+        try { return Text(query(rows, names)); }
+        catch (ArgumentException failure) { return failure.GetType().Name; }
+    }
+
+    private static string InEngine(Func<IQueryable<X>, IQueryable<Y>, object> query)
+    {
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        return Outcome(query, rows.AsQueryable<X>(), names.AsQueryable<Y>());
+    }
+
+    private static IQueryable<Side> J(IQueryable<X> q, IQueryable<Y> y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new Side(x, k);
+
+    [Fact]
+    public void Rows_that_are_records_of_entities()
+    {
+        Same((q, y) => J(q, y));
+        Same((q, y) => J(q, y).Where(p => p.B == null).Select(p => p.A.Id));
+        Same((q, y) => J(q, y).Where(p => p.B != null).Select(p => p.B!.Name));
+        Same((q, y) => J(q, y).OrderBy(p => p.B == null).ThenByDescending(p => p.A.Id).Select(p => new { p.A.Id, p.B }));
+        Same((q, y) => J(q, y).GroupBy(p => p.B).Select(g => new { g.Key, N = g.Count() }));
+        Same((q, y) => J(q, y).GroupBy(p => p.A.K).Select(g => new { g.Key, C = g.Count(p => p.B != null), F = g.OrderBy(p => p.A.Id).First().B }));
+        Same((q, y) => J(q, y).DistinctBy(p => new { p.B, p.A.K }).Select(p => p.A.Id));
+        Same((q, y) => from g in J(q, y).GroupBy(p => p.B) from a in g from b in g where a.A.Id < b.A.Id select new { g.Key, A = a.A.Id, B = b.A.Id });
+        Same((q, y) => q.Join(y, x => x.V, k => k.Id, (x, k) => new Side(x, k)).OrderBy(p => p.A.Id).Select(p => p.A.Id));
+        Same((q, y) => J(q, y).OrderByDescending(p => p.A.Id).Take(3));
+        Same((q, y) => J(q, y).First(p => p.B == null).A.Id);
+        Same((q, y) => J(q, y).Select(p => p.B).Where(b => b != null).Select(b => b!.Name));
+        Same((q, y) => q.RightJoin(y, x => x.V, k => k.Id, (x, k) => new Side(x!, k)).OrderBy(p => p.B!.Id).Select(p => new { M = p.A == null, p.B }));
+        Same((q, y) => from a in q from b in q where a.Id < b.Id select new Two(a, b) into t where t.L.K == t.R.K select new { t.L.Id, R = t.R.Id });
+    }
+
+    [Fact]
+    public void Steps_over_groups_of_a_tuple()
+    {
+        Same((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).Where((g, i) => i % 2 == 0).Select(g => new { g.Key, S = g.Sum(x => x.Id) }));
+        Same((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).TakeWhile(g => g.Count() < 3).Select(g => g.Key));
+        Same((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).Reverse().Select(g => new { g.Key, N = g.Max(x => x.Id) }));
+        Same((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).OrderBy(g => g.Min(x => x.Id)).Skip(1).Take(2).Select(g => g.Key));
+        Same((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).Select((g, i) => new { i, g.Key, N = g.Count() }));
+        Same((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).Select(g => new { g.Key, N = g.Count() }).Distinct());
+    }
+
+    [Fact]
+    public void Groups_beside_their_position()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).Index().Select(p => new { p.Index, N = p.Item.Count() }));
+        Same((q, y) => q.GroupBy(x => new { x.K, x.N }).OrderByDescending(g => g.Count()).Index().Select(p => new { p.Index, p.Item.Key, M = p.Item.Max(x => x.V) }));
+    }
+
+    [Fact]
+    public void Groups_of_rows_chosen_within_groups()
+    {
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g where x.Id == g.Max(z => z.Id) select x).GroupBy(x => x.E));
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g where !g.Any(z => z.V > x.V) select x).GroupBy(x => x.N, x => x.Id));
+        Same((q, y) => from g in q.GroupBy(x => x.K) from x in g where x.V == g.Max(z => z.V) group x by x.N);
+    }
+}

@@ -42,7 +42,10 @@ module internal JoinStages =
     /// other rows. A stage that takes the row whole reads them all. A side of single values is no entity with members: a
     /// path to it names no column.
     let private keepsRowPaths (resSel: LambdaExpression) (tail: LinqStage list) =
-        if resSel.Parameters |> Seq.exists (fun p -> ClrTypeHelper.IsSupportedSimpleType p.Type) then
+        if
+            resSel.Parameters |> Seq.exists (fun p -> ClrTypeHelper.IsSupportedSimpleType p.Type)
+            || (tryExtractMemberBindings resSel.Body).IsSome && not (EntityPacking.isTransparentRowType resSel.ReturnType || isTupleOrAnonType resSel.ReturnType)
+        then
             false
         else
         isPathOnlySelector resSel

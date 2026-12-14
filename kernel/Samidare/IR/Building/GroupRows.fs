@@ -162,6 +162,7 @@ module internal GroupRows =
                             | (:? NewExpression as made), Some values when made.Type = node.Type ->
                                 let values = values |> List.map part
                                 if isNull made.Members then Expression.New(made.Constructor, values) else Expression.New(made.Constructor, values, made.Members)
+                            | (:? MethodCallExpression as made), Some values when buildsTuple made && made.Type = node.Type -> made.Update(null, values |> List.map part)
                             | _ ->
                                 failure <- Some $"The key {key.Body} is read whole."
                                 node

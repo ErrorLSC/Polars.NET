@@ -281,3 +281,106 @@ module QueryNestedEntityTests =
                         where (isNull (box d))
                         select e.Name
             })
+
+    [<Fact>]
+    let ``A left join sorted by a member of the missing record`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                sortBy d.Name
+                thenByDescending (if isNull (box e) then "" else e.Name)
+                select (if isNull (box e) then "-" else e.Name)
+            })
+
+    [<Fact>]
+    let ``Two left joins sorted by a member of the first missing record`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                leftOuterJoin f in fq on (d.Floor = f.Floor) into fs
+                for f in fs.DefaultIfEmpty() do
+                sortBy d.Name
+                thenByDescending (if isNull (box e) then "" else e.Name)
+                select (if isNull (box e) then "-" else e.Name)
+            })
+
+    [<Fact>]
+    let ``Three left joins sorted by a member of the first missing record`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                leftOuterJoin f in fq on (d.Floor = f.Floor) into fs
+                for f in fs.DefaultIfEmpty() do
+                leftOuterJoin g in eq on (d.DeptId + 1 = g.DeptId) into gs
+                for g in gs.DefaultIfEmpty() do
+                sortBy d.Name
+                thenByDescending (if isNull (box e) then "" else e.Name)
+                select (if isNull (box e) then "-" else e.Name)
+            })
+
+    [<Fact>]
+    let ``Three left joins select a member of the first missing record`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                leftOuterJoin f in fq on (d.Floor = f.Floor) into fs
+                for f in fs.DefaultIfEmpty() do
+                leftOuterJoin g in eq on (d.DeptId + 1 = g.DeptId) into gs
+                for g in gs.DefaultIfEmpty() do
+                select (if isNull (box e) then "-" else e.Name)
+            })
+
+    [<Fact>]
+    let ``Three left joins filtered to the rows without the first`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                leftOuterJoin f in fq on (d.Floor = f.Floor) into fs
+                for f in fs.DefaultIfEmpty() do
+                leftOuterJoin g in eq on (d.DeptId + 1 = g.DeptId) into gs
+                for g in gs.DefaultIfEmpty() do
+                where (isNull (box e))
+                select d.Name
+            })
+
+    [<Fact>]
+    let ``Two left joins and a let`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                leftOuterJoin f in fq on (d.Floor = f.Floor) into fs
+                for f in fs.DefaultIfEmpty() do
+                let k = d.DeptId * 2
+                sortBy d.Name
+                thenByDescending (if isNull (box e) then "" else e.Name)
+                select (if isNull (box e) then "-" else e.Name)
+            })
+
+    [<Fact>]
+    let ``Three left joins and a let`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for d in dq do
+                leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es
+                for e in es.DefaultIfEmpty() do
+                leftOuterJoin f in fq on (d.Floor = f.Floor) into fs
+                for f in fs.DefaultIfEmpty() do
+                leftOuterJoin g in eq on (d.DeptId + 1 = g.DeptId) into gs
+                for g in gs.DefaultIfEmpty() do
+                let k = d.DeptId * 2
+                sortBy d.Name
+                thenByDescending (if isNull (box e) then "" else e.Name)
+                select (if isNull (box e) then "-" else e.Name)
+            })
