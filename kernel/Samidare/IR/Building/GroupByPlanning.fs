@@ -81,7 +81,25 @@ module internal GroupByPlanning =
                 AggTranslator.tryTranslateAggWithScalarColAndScope groupParamName scalarColOpt wholeRowStructOpt rowShape argExpr "")
 
     /// Pure symbolic GroupBy builder powering both single-key and multi-key GroupBy pipelines (C# LINQ & F# QueryBuilder).
+    /// Whether an expression reads a part of it under a condition alone.
+    let private isConditional (expr: Expression) : bool =
+        let found = ref false
+        { new ExpressionVisitor() with
+            override _.VisitConditional node =
+                found.Value <- true
+                node :> Expression
+            override _.VisitBinary node =
+                match node.NodeType with
+                | ExpressionType.AndAlso | ExpressionType.OrElse | ExpressionType.Coalesce ->
+                    found.Value <- true
+                    node :> Expression
+                | _ -> base.VisitBinary node }.Visit expr |> ignore
+        found.Value
+
+    /// With `isChecked`, an element that a group must have (First after a Where) and has not fails the query, once the groups
+    /// that the conditions over them leave out are gone.
     let buildUnifiedGroupByPlan
+        (isChecked: bool)
         (basePlan: LogicalPlan)
         (ctx: GroupFoldContext)
         (projBody: Expression)
@@ -462,7 +480,7 @@ module internal GroupByPlanning =
                     let values = keyDefs |> List.mapi (fun index (_, value) -> innerKeyColumn index, value) |> Map.ofList
                     ScalarExprOps.substitute values.TryFind scalar
 
-                let tryTranslateSingleAgg (rawArgExpr: Expression) : ScalarExpr option =
+                let tryTranslateCheckedAgg (rawArgExpr: Expression) : ScalarExpr option =
                     let translate expr =
                         tryTranslateGroupByAggScalar
                             groupParamName
@@ -479,6 +497,15 @@ module internal GroupByPlanning =
                         translate rewritten
                         |> Option.map withInnerKeys
                         |> Option.orElseWith (fun () -> translate rawArgExpr)
+
+                let tryTranslateSingleAgg = tryTranslateCheckedAgg >> Option.map ScalarExprOps.withoutCountChecks
+
+                // The checks of a result member's value: the column of what is counted, the count, and its range.
+                let countChecks = ResizeArray<string * string * ScalarExpr * CountCheck>()
+                let addChecks (memberName: string) (value: ScalarExpr) =
+                    if isChecked && CompilationScope.Current.Backend.SupportsAssertions then
+                        for count, check in ScalarExprOps.countChecks (RaisingGuards.ofExpr value) do
+                            countChecks.Add(memberName, $"__group_count_{countChecks.Count}", count, check)
 
                 let windowAggs = ResizeArray<Expression * string * ScalarExpr>()
 
@@ -580,11 +607,19 @@ module internal GroupByPlanning =
                 let classifiedNonKeyArgs =
                     nonKeyArgs
                     |> List.map (fun (colName, argExpr) ->
-                        match tryTranslateSingleAgg argExpr with
-                        | Some aggS -> Choice1Of3(colName, aggS)
+                        match tryTranslateCheckedAgg argExpr with
+                        | Some aggS ->
+                            addChecks colName aggS
+                            Choice1Of3(colName, ScalarExprOps.withoutCountChecks aggS)
                         | None ->
                             match tryTranslatePostGroupExpr None argExpr with
-                            | Some derivedS -> Choice2Of3(colName, derivedS)
+                            | Some derivedS ->
+                                // What it is computed from is there, unless a condition decides whether it is read.
+                                if not (isConditional argExpr) then
+                                    let read = ScalarExprOps.collectColumns derivedS
+                                    for aggregate, column, _ in List.ofSeq windowAggs do
+                                        if read.Contains column then tryTranslateCheckedAgg aggregate |> Option.iter (addChecks colName)
+                                Choice2Of3(colName, derivedS)
                             | None -> Choice3Of3 colName)
 
                 if classifiedNonKeyArgs |> List.exists (function Choice3Of3 _ -> true | _ -> false) then
@@ -786,6 +821,7 @@ module internal GroupByPlanning =
                             (classifiedNonKeyArgs |> List.choose (function Choice1Of3(c, s) -> Some(c, s) | _ -> None))
                             @ (windowAggs |> Seq.map (fun (_, c, s) -> c, s) |> Seq.toList)
                             @ (extraHavingAggs |> Seq.map (fun (_, c, s) -> c, s) |> Seq.toList)
+                            @ (countChecks |> Seq.map (fun (_, column, count, _) -> column, count) |> Seq.toList)
 
                         let groupPlan = LogicalPlan.GroupBy(basePlan, keyAliasedExprs, allAggs, None, true)
 
@@ -846,8 +882,15 @@ module internal GroupByPlanning =
                                         let fields = parts |> List.mapi (fun i (name, column) -> ScalarExpr.Alias(ScalarExpr.Column column, (if isTuple then $"Item{i + 1}" else name)))
                                         [ (memName, ScalarExpr.Function(ScalarFunction.AsStruct, fields, LogicalType.Unknown)) ]
                                     else
-                                        parts |> List.map (fun (_, column) -> column, ScalarExpr.Column column)
+                                        parts |> List.map (fun (name, column) -> (if keyIsComposite then name else column), ScalarExpr.Column column)
                                 else
-                                    [ (memName, ScalarExpr.Column memName) ])
+                                    let value =
+                                        countChecks
+                                        |> Seq.filter (fun (name, _, _, _) -> name = memName)
+                                        |> Seq.fold
+                                            (fun value (_, column, _, check) ->
+                                                ScalarExpr.Function(ScalarFunction.AssertCount check, [ ScalarExpr.Column column; value; ScalarExprOps.unguarded ], LogicalType.Unknown))
+                                            (ScalarExpr.Column memName)
+                                    [ (memName, value) ])
 
                         Some(LogicalPlan.Project(afterLateSortPlan, orderedColProjs))

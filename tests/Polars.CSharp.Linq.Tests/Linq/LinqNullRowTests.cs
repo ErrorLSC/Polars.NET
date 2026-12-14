@@ -32,6 +32,8 @@ public class LinqNullRowTests
 
     private static bool IsNull(int? n) => n is null;
 
+    private static string Describe(NrRow row) => row is null ? "none" : row.Name;
+
     internal static string Text(object value) => value switch
     {
         null => "null",
@@ -165,6 +167,11 @@ public class LinqNullRowTests
         AssertSame((q, r) => r.LeftJoin(q.Select(x => new { x.Key, x.V }), y => y.Id, x => x.Key, (y, x) => x));
         AssertSame((q, r) => q.RightJoin(r, x => x.Key, y => y.Id, (x, y) => x));
         AssertSame((q, r) => q.FullJoin(r, x => x.Key, y => y.Id, (x, y) => y));
+        AssertSame((q, r) => q.FullJoin(r, x => x.Key, y => y.Id, (x, y) => x));
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => ValueTuple.Create(y, x)));
+        // A step that runs in .NET reads the element before it.
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => x).Select(x => new { D = Describe(x) }));
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => x).GroupBy(x => x == null ? 0 : 1));
         AssertSame((q, r) => r.GroupJoin(q, y => y.Id, x => x.Key, (y, g) => g.FirstOrDefault()));
         AssertSame((q, r) => from y in r join x in q on y.Id equals x.Key into g from x in g.DefaultIfEmpty() select x);
         AssertSame((q, r) => from y in r from x in q.Where(x => x.Key == y.Id).DefaultIfEmpty() select x);

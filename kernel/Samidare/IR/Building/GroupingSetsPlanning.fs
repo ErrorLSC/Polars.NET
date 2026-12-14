@@ -314,7 +314,7 @@ module internal GroupingSetsPlanning =
                 let targetColExprOpt = scalarColOpt |> Option.map ScalarExpr.Column
 
                 let tryTranslateSingleAgg (argExpr: Expression) =
-                    tryTranslateGroupByAggScalar groupParamName targetColExprOpt scalarColOpt wholeRowStructOpt rowShape cols argExpr
+                    tryTranslateGroupByAggScalar groupParamName targetColExprOpt scalarColOpt wholeRowStructOpt rowShape cols argExpr |> Option.map ScalarExprOps.withoutCountChecks
 
                 let isGroupAggCall (node: MethodCallExpression) =
                     let targetOpt =

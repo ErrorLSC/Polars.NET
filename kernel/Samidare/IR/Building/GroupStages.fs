@@ -259,11 +259,11 @@ module internal GroupStages =
                         Some "The result holds a whole group, which no column can. Select its elements, .Select(g => new { g.Key, Rows = g.ToList() }), or the groups alone."
                     fallback state
                 elif GroupRows.isElementOfGroup finalProjBody then
-                    match buildUnifiedGroupByPlan state.Plan ctx (GroupRows.rowOfElement finalProjBody) gParamName isKeyArg rowShape with
+                    match buildUnifiedGroupByPlan true state.Plan ctx (GroupRows.rowOfElement finalProjBody) gParamName isKeyArg rowShape with
                     | Some plan -> GroupRows.overElements continueWith { state with Plan = plan } finalProjBody next
                     | None -> continueWith (fallback state) rowShape next
                 else
-                    match buildUnifiedGroupByPlan state.Plan ctx finalProjBody gParamName isKeyArg rowShape with
+                    match buildUnifiedGroupByPlan true state.Plan ctx finalProjBody gParamName isKeyArg rowShape with
                     | Some nextPlan -> continueWith { state with Plan = nextPlan } RowShape.Empty next
                     | None -> continueWith (fallback state) rowShape next
         // The groups themselves, after steps over them.

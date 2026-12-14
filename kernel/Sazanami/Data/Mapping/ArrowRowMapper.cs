@@ -425,6 +425,9 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
     private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding)
     {
         bool foldNulls = folding != NullFolding.None;
+        // Columns without names of their own (a tuple's Item1, Item2, ...) stand for an anonymous type's members at their
+        // positions; any others are a projection whose names were lost.
+        bool readsByPosition = schema.FieldsList.Select(static (f, i) => f.Name == $"Item{i + 1}").All(static named => named);
         var targetType = typeof(T);
         var accessorsParam = Expression.Parameter(typeof(ColumnAccessor[]), "accessors");
         var idxParam = Expression.Parameter(typeof(int), "rowIndex");
@@ -732,7 +735,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                     {
                         var param = ctorParams[i];
                         int colIdx = resolvedParamCols[i];
-                        if (colIdx == -1 && !anyNamedMatch && isCompilerGenerated && tupleIndex == 0 && i < fieldCount)
+                        if (colIdx == -1 && !anyNamedMatch && readsByPosition && isCompilerGenerated && tupleIndex == 0 && i < fieldCount)
                         {
                             colIdx = i;
                         }

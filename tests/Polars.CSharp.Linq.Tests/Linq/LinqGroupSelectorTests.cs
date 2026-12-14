@@ -64,6 +64,50 @@ public class LinqGroupSelectorTests
         AssertSame((q, _) => q.GroupBy(x => x.Key, x => x.V == 20).Select(g => new { g.Key, F = g.FirstOrDefault(v => !v) }));
     }
 
+    private static void AssertThrows<TException>(Func<IQueryable<NrRow>, IQueryable> query) where TException : Exception
+    {
+        using var frame = DataFrame.From<NrRow>(Rows);
+        Assert.Throws<TException>(() => Text(query(Rows.AsQueryable())));
+        Assert.Throws<TException>(() => Text(query(frame.AsQueryable<NrRow>())));
+    }
+
+    [Fact]
+    public void An_Element_That_Is_Not_There_Fails_As_In_LINQ()
+    {
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => g.First(x => x.V > 15)));
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.Where(x => x.V > 15).First() }));
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.Select(x => x.Opt).Last(v => v > 1) }));
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.Skip(1).First().Name }));
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.First(x => x.V > 15).Name.ToUpper() }));
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.Single().V }));
+        AssertThrows<InvalidOperationException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.SingleOrDefault(x => x.V < 9) }));
+        AssertThrows<ArgumentOutOfRangeException>(q => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.ElementAt(1).Id }));
+    }
+
+    [Fact]
+    public void An_Element_Is_Asked_For_Only_Where_It_Is_Read()
+    {
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Where(g => g.Any(x => x.V > 15)).Select(g => g.First(x => x.V > 15)));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Where(g => g.Any(x => x.V > 15)).Select(g => new { g.Key, F = g.First(x => x.V > 15).Name }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Take(2).Where(g => g.Any(x => x.V > 15)).Select(g => g.First(x => x.V > 15)));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.Any(x => x.V > 15) ? g.First(x => x.V > 15).V : -1 }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.Any(x => x.V > 15) ? g.First(x => x.V > 15).Name.ToUpper() : "" }));
+    }
+
+    [Fact]
+    public void One_Element_And_The_Last_Ones()
+    {
+        AssertSame((q, _) => q.GroupBy(x => x.Id).Select(g => new { g.Key, F = g.Single().V }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.SingleOrDefault(x => x.V > 15), N = g.Where(x => x.V == 7).Select(x => x.V).SingleOrDefault() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => g.ElementAt(0)));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, F = g.ElementAtOrDefault(1), V = g.Select(x => x.V).ElementAtOrDefault(1) }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, A = g.TakeLast(5).Take(1).Sum(x => x.V), B = g.TakeLast(2).Select(x => x.Id).ToList() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, C = g.SkipLast(1).Count(), D = g.SkipLast(9).Count(), L = g.OrderBy(x => x.V).SkipLast(1).Select(x => x.Id).ToList() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, A = g.AsEnumerable().Reverse().First().Id, B = g.OrderBy(x => x.V).Reverse().Select(x => x.Id).ToList() }));
+        AssertSame((q, _) => q.GroupBy(x => x.Opt).Select(g => g.Key == null ? g.First() : g.Last()));
+        AssertSame((q, _) => q.GroupBy(x => x.Opt).Select(g => new { g.Key, F = g.Key == null ? g.First() : g.Last() }));
+    }
+
     /// <summary>Grouping sets have no LINQ to Objects: the elements written out in the aggregates are the comparison.</summary>
     [Fact]
     public void Grouping_Sets_Over_Selected_Elements()

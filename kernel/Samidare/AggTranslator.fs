@@ -70,10 +70,14 @@ module AggTranslator =
         | OrderBySelf of source: GroupSeq * isDescending: bool * elementType: Type
         | Take of source: GroupSeq * countExpr: Expression
         | Skip of source: GroupSeq * countExpr: Expression
+        | TakeLast of source: GroupSeq * countExpr: Expression
+        | Reversed of source: GroupSeq
 
     /// Whether a method lists a sequence: LINQ's, or F#'s List.ofSeq, Array.ofSeq, Seq.toList, ...
     let private isListing (m: MethodInfo) =
         m.Name = "ToList" || m.Name = "ToArray" || ((m.Name = "OfSeq" || m.Name = "OfArray" || m.Name = "OfList") && (m.DeclaringType.Name = "ListModule" || m.DeclaringType.Name = "ArrayModule"))
+
+    let private isNotSeqModule (m: MethodInfo) = m.DeclaringType.Name <> "SeqModule"
 
     /// Active pattern extracting intermediate transformation chains on the group source `g`.
     let rec private (|GroupSeqChain|_|) (groupParamName: string) (expr: Expression) : GroupSeq option =
@@ -106,8 +110,11 @@ module AggTranslator =
             Some(Take(s, countExpr))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "Skip" ->
             Some(Skip(s, countExpr))
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "TakeLast" -> Some(TakeLast(s, countExpr))
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; countExpr ]) when m.Name = "SkipLast" -> Some(Reversed(Skip(Reversed s, countExpr)))
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Reverse" && isNotSeqModule m -> Some(Reversed s)
         // Not F#'s Seq.distinct, which is rewritten to LINQ's where the two agree (FSharpAst.tryAsLinqMethod).
-        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Distinct" && m.DeclaringType.Name <> "SeqModule" ->
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "Distinct" && isNotSeqModule m ->
             Some(Distinct s)
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda keySelector ]) when m.Name = "DistinctBy" ->
             Some(DistinctBy(s, keySelector))
@@ -129,6 +136,7 @@ module AggTranslator =
         | Rows of offset: int64 * count: int64 option
         /// The first row of each value of the key.
         | KeepFirst of key: ScalarExpr
+        | Backwards
 
     type private ResolvedGroupSeq =
         {
@@ -204,8 +212,9 @@ module AggTranslator =
             | Keep q, Keep p :: rest -> Keep(ScalarExpr.Binary(BinaryOp.And, p, q)) :: rest
             | Keep _, (Order _ as order) :: rest -> order :: add step rest
             | Order(keys, _), Order(before, earlier) :: rest -> Order(keys, before @ earlier) :: rest
-            | Rows(0L, Some n), Rows(offset, count) :: rest -> Rows(offset, Some(match count with Some c -> min c n | None -> n)) :: rest
+            | Rows(0L, Some n), Rows(offset, count) :: rest when offset >= 0L -> Rows(offset, Some(match count with Some c -> min c n | None -> n)) :: rest
             | Rows(n, None), Rows(offset, count) :: rest when offset >= 0L -> Rows(offset + n, count |> Option.map (fun c -> max 0L (c - n))) :: rest
+            | Backwards, Backwards :: rest -> rest
             | _ -> step :: steps
         { resolved with Steps = add step resolved.Steps }
 
@@ -238,6 +247,8 @@ module AggTranslator =
             eval source |> Option.bind (fun prev -> targetOf elements prev |> Option.map (fun value -> orderBy prev (linqSortOrders elementType value isDesc)))
         | Take(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(0L, Some n)) prev) (eval source) (count countExpr)
         | Skip(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(n, None)) prev) (eval source) (count countExpr)
+        | TakeLast(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(-n, Some n)) prev) (eval source) (count countExpr)
+        | Reversed source -> eval source |> Option.map (addStep Backwards)
 
     /// A value of each row of the group, after the steps: the same rows are left of every value, in the same order.
     let rec private through (steps: RowStep list) (value: ScalarExpr) : ScalarExpr =
@@ -249,6 +260,7 @@ module AggTranslator =
             match step with
             | Keep predicate -> keep (after predicate)
             | KeepFirst key -> keep (ScalarExpr.Function(ScalarFunction.IsFirstDistinct, [ after key ], LogicalTypes.Boolean))
+            | Backwards -> ScalarExpr.Function(ScalarFunction.ReverseRows, [ after value ], LogicalType.Unknown)
             | Order(keys, earlier) -> ScalarExpr.SortBy(after value, keys @ earlier |> List.map (fun key -> { key with Expr = after key.Expr }))
             | Rows(offset, count) -> ScalarExpr.Slice(after value, offset, (match count with Some n -> uint32 (min n (int64 UInt32.MaxValue)) | None -> UInt32.MaxValue))
 
@@ -272,7 +284,7 @@ module AggTranslator =
     let private countRows (elements: GroupElements) (resolved: ResolvedGroupSeq) : ScalarExpr option =
         // The order of the rows decides nothing where all are counted.
         let isOrderRead = resolved.Steps |> List.exists (function Rows _ -> true | _ -> false)
-        let steps = if isOrderRead then resolved.Steps else resolved.Steps |> List.filter (function Order _ -> false | _ -> true)
+        let steps = if isOrderRead then resolved.Steps else resolved.Steps |> List.filter (function Order _ | Backwards -> false | _ -> true)
         let isSet (value: ScalarExpr) = ScalarExpr.Unary(UnaryOp.IsNotNull, value)
         match steps with
         | [] -> Some(ScalarExpr.Aggregation(AggKind.Len, None, false))
@@ -343,7 +355,7 @@ module AggTranslator =
             match m.Name with
             | "Select" | "Where" | "OrderBy" | "OrderByDescending"
             | "ThenBy" | "ThenByDescending" | "Order" | "OrderDescending"
-            | "Take" | "Skip" | "Distinct" | "DistinctBy" | "AsEnumerable"
+            | "Take" | "Skip" | "TakeLast" | "SkipLast" | "Reverse" | "Distinct" | "DistinctBy" | "AsEnumerable"
             | "GroupBy" | "GroupJoin" | "Join" -> true
             | _ -> false
         else false
@@ -358,6 +370,21 @@ module AggTranslator =
     let private isScalarLikeResultType (t: Type) =
         ClrTypeHelper.IsScalarType t
         || (t.IsValueType && not (typeof<System.Collections.IEnumerable>.IsAssignableFrom t))
+
+    /// An element taken of a group's sequence: the operator, the sequence, the index of ElementAt, and the member read of it.
+    let private (|ElementOf|_|) (groupParamName: string) (expr: Expression) : (MethodInfo * GroupSeq * Expression option * (Type * MemberInfo) option) option =
+        let element (e: Expression) =
+            match e with
+            | MethodCall(m, null, [ GroupSeqChain groupParamName seq ]) ->
+                match m.Name with
+                | "First" | "FirstOrDefault" | "Last" | "LastOrDefault" | "Single" | "SingleOrDefault" when isNotSeqModule m -> Some(m, seq, None)
+                | _ -> None
+            | MethodCall(m, null, [ GroupSeqChain groupParamName seq; index ]) when (m.Name = "ElementAt" || m.Name = "ElementAtOrDefault") && index.Type = typeof<int> -> Some(m, seq, Some index)
+            | _ -> None
+        match expr with
+        | MemberAccess(target, memberInfo) when not (isNull target) ->
+            element target |> Option.map (fun (m, seq, index) -> m, seq, index, Some(target.Type, memberInfo))
+        | _ -> element expr |> Option.map (fun (m, seq, index) -> m, seq, index, None)
 
     let rec private tryTranslateAggCore
         (groupParamName: string)
@@ -492,6 +519,46 @@ module AggTranslator =
             |> Option.map (fun values -> ScalarExpr.Function(ScalarFunction.Implode, [ values; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown))
 
         // ---------------------------------------------------------------------
+        // One element: seq.First() / Last() / Single() / ElementAt(index), their OrDefault forms, and a member of it
+        // ---------------------------------------------------------------------
+        | ElementOf groupParamName (m, seq, index, memberOpt) ->
+            let isOrDefault = m.Name.EndsWith "OrDefault"
+            let pick = if m.Name.StartsWith "Last" then AggKind.Last else AggKind.First
+            match evalGroupSeq elements seq, index |> Option.map (PartialEvaluator.tryEvaluate >> Option.map Convert.ToInt64) with
+            | None, _ | _, Some None -> None
+            | _, Some(Some i) when i < 0L -> None
+            | Some resolved, position ->
+                let resolved = match position with Some(Some i) -> addStep (Rows(i, Some 1L)) resolved | _ -> resolved
+                let mayBeNone = resolved.Steps |> List.exists (function Keep _ | Rows _ -> true | _ -> false)
+                let value =
+                    match memberOpt with
+                    | Some(element, memberInfo) -> membersOf elements resolved element memberInfo
+                    | None -> elementsOf elements resolved
+                    |> Option.map (fun values -> ScalarExpr.Aggregation(pick, Some values, false))
+                let value =
+                    // The default of a value type where no element is left, not null.
+                    if isOrDefault && mayBeNone && memberOpt.IsNone && m.ReturnType.IsValueType && isNull (Nullable.GetUnderlyingType m.ReturnType) then
+                        value |> Option.map (fun value ->
+                            tryToLiteral (Activator.CreateInstance m.ReturnType) m.ReturnType
+                            |> Option.map (fun none -> ScalarExpr.Coalesce [ value; none ])
+                            |> Option.defaultValue value)
+                    else value
+                let invalid message = { Kind = QueryErrorKind.InvalidOperation; Message = message }
+                let none =
+                    if position.IsSome then { Kind = QueryErrorKind.ArgumentOutOfRange; Message = "" }
+                    else invalid "Sequence contains no elements"
+                let least = if isOrDefault then 0L else 1L
+                let check =
+                    if m.Name.StartsWith "Single" then Some { Min = least; Max = Some 1L; TooFew = none; TooMany = invalid "Sequence contains more than one element" }
+                    elif isOrDefault || not mayBeNone then None
+                    else Some { Min = least; Max = None; TooFew = none; TooMany = none }
+                match value, check with
+                | Some value, Some check ->
+                    countRows elements resolved
+                    |> Option.map (fun count -> ScalarExpr.Function(ScalarFunction.AssertCount check, [ count; value; ScalarExprOps.unguarded ], LogicalType.Unknown))
+                | _ -> value
+
+        // ---------------------------------------------------------------------
         // Standard Reductions (with or without selector): e.g. g.Sum(x => x.Field), g.Sum()
         // ---------------------------------------------------------------------
         | MethodCall(m, null, args) when isNativeReductionMethod m.Name ->
@@ -504,42 +571,9 @@ module AggTranslator =
             match seqOpt with
             | Some seq ->
                 evalGroupSeq elements seq
-                |> Option.bind (fun resolved ->
-                    reducedElements elements resolved m
-                    |> Option.bind (translateReduction m)
-                    |> Option.map (fun value ->
-                        // The steps may leave no element: the default of a value type, not null.
-                        match resolved.Steps |> List.exists (function Keep _ | Rows _ -> true | _ -> false) with
-                        | true when m.Name.EndsWith "OrDefault" && m.ReturnType.IsValueType && isNull (Nullable.GetUnderlyingType m.ReturnType) ->
-                            tryToLiteral (Activator.CreateInstance m.ReturnType) m.ReturnType
-                            |> Option.map (fun none -> ScalarExpr.Coalesce [ value; none ])
-                            |> Option.defaultValue value
-                        | _ -> value))
+                |> Option.bind (fun resolved -> reducedElements elements resolved m)
+                |> Option.bind (translateReduction m)
             | None -> None
-
-        // ---------------------------------------------------------------------
-        // Member Access on First / Last: seq.First().Prop / seq.Last().Prop
-        // ---------------------------------------------------------------------
-        | MemberAccess(MethodCall(m, null, [ GroupSeqChain groupParamName seq ]) as element, memberInfo) when
-            m.Name = "First" || m.Name = "FirstOrDefault" || m.Name = "Last" || m.Name = "LastOrDefault"
-            ->
-            evalGroupSeq elements seq
-            |> Option.bind (fun resolved -> membersOf elements resolved element.Type memberInfo)
-            |> Option.bind (translateReduction m)
-
-        // ---------------------------------------------------------------------
-        // ElementAt / ElementAtOrDefault: seq.ElementAt(index)
-        // ---------------------------------------------------------------------
-        | MethodCall(m, null, [ GroupSeqChain groupParamName seq; indexExpr ]) when
-            m.Name = "ElementAt" || m.Name = "ElementAtOrDefault"
-            ->
-            match evalGroupSeq elements seq, PartialEvaluator.tryEvaluate indexExpr with
-            | Some resolved, Some idxVal ->
-                let idx = Convert.ToInt64 idxVal
-                elementsOf elements resolved
-                |> Option.map (fun colS ->
-                    ScalarExpr.Function(ScalarFunction.SeriesGet, [ colS; ScalarExpr.Literal(LiteralValue.Int64 idx) ], LogicalType.Unknown))
-            | _ -> None
 
         // ---------------------------------------------------------------------
         // Composite Expressions: Binary, Unary, Constant, Conditional, MethodCall

@@ -449,6 +449,7 @@ module ScalarExprOps =
         | ScalarFunction.NUnique
         | ScalarFunction.Unique
         | ScalarFunction.IsFirstDistinct
+        | ScalarFunction.ReverseRows
         | ScalarFunction.MinBy
         | ScalarFunction.MaxBy
         | ScalarFunction.Filter
@@ -485,6 +486,24 @@ module ScalarExprOps =
         | ScalarExpr.ItemAccess(target, idx) -> dependsViaFunction target || dependsViaFunction idx
         | ScalarExpr.Udf(_, args, _, _) -> args |> List.exists dependsViaFunction
         | _ -> false
+
+    /// The expression without its count checks: the values they yield, which are null or any of several where a check fails.
+    let rec withoutCountChecks (expr: ScalarExpr) : ScalarExpr =
+        match expr with
+        | ScalarExpr.Function(ScalarFunction.AssertCount _, [ _; value; _ ], _) -> withoutCountChecks value
+        | _ -> mapChildren withoutCountChecks expr
+
+    /// The count checks of an expression, outermost first: what each counts, under its guard, and the range it allows.
+    let rec countChecks (expr: ScalarExpr) : (ScalarExpr * CountCheck) list =
+        match expr with
+        | ScalarExpr.Function(ScalarFunction.AssertCount check, [ count; value; guard ], _) ->
+            let counted = ScalarExpr.Cast(count, LogicalTypes.Int64, false)
+            let reached = if guard = unguarded then counted else ScalarExpr.Conditional(guard, counted, ScalarExpr.Literal(LiteralValue.Int64 check.Min))
+            (withoutCountChecks reached, check) :: countChecks value
+        | _ ->
+            let found = ResizeArray()
+            mapChildren (fun child -> found.AddRange(countChecks child); child) expr |> ignore
+            List.ofSeq found
 
     /// Substitutes column references in an expression using a mapping function.
     let rec substitute (subst: string -> ScalarExpr option) (expr: ScalarExpr) : ScalarExpr =

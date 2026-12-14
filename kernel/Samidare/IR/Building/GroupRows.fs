@@ -224,6 +224,8 @@ module internal GroupRows =
             match ExpressionPatterns.unwrap e with
             | :? MethodCallExpression -> true
             | MemberAccess(target, _) when not (isNull target) -> isCalled target
+            // One of two elements.
+            | :? ConditionalExpression as c -> isCalled c.IfTrue && isCalled c.IfFalse
             | _ -> false
         EntityPacking.holdsEntities e && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
 
@@ -276,7 +278,7 @@ module internal GroupRows =
             let planOf (parts: (int * Expression) list) =
                 let row = Expression.MemberInit(Expression.New rowType, parts |> List.map (fun (i, part) -> Expression.Bind(memberOf i, part) :> MemberBinding))
                 let fold: GroupFoldContext = { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] }
-                buildUnifiedGroupByPlan state.Plan fold row group.Name (ExpressionPatterns.unwrap >> isKeyOf group) rowShape
+                buildUnifiedGroupByPlan false state.Plan fold row group.Name (ExpressionPatterns.unwrap >> isKeyOf group) rowShape
             let parts = lifter.Parts |> Seq.indexed |> List.ofSeq
             match planOf parts with
             | None ->

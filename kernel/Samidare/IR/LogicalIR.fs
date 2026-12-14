@@ -508,6 +508,8 @@ type ScalarFunction =
     | Unique
     /// Whether a value is the first of its equals among the rows (null equals null).
     | IsFirstDistinct
+    /// The rows of a column in reverse order.
+    | ReverseRows
     | MinBy
     | MaxBy
     | Filter
@@ -721,6 +723,7 @@ type ScalarFunction =
         | ScalarFunction.NUnique -> "n_unique"
         | ScalarFunction.Unique -> "unique"
         | ScalarFunction.IsFirstDistinct -> "is_first_distinct"
+        | ScalarFunction.ReverseRows -> "reverse_rows"
         | ScalarFunction.MinBy -> "min_by"
         | ScalarFunction.MaxBy -> "max_by"
         | ScalarFunction.Filter -> "filter"
@@ -884,6 +887,7 @@ type ScalarFunction =
         | "n_unique" -> ScalarFunction.NUnique
         | "unique" -> ScalarFunction.Unique
         | "is_first_distinct" -> ScalarFunction.IsFirstDistinct
+        | "reverse_rows" -> ScalarFunction.ReverseRows
         | "min_by" -> ScalarFunction.MinBy
         | "max_by" -> ScalarFunction.MaxBy
         | "filter" -> ScalarFunction.Filter
