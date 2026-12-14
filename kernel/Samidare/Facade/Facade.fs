@@ -88,7 +88,7 @@ type QueryCompiler =
         : CompiledPipeline =
         let effectiveExpr = QueryCompiler.InlineComposedRoot effectiveExpr |> ParameterNames.apart
         use _schemas = PlanSchemaCache.Enter()
-        let isGrouping = isGroupingType targetType
+        let isGrouping = isGroupingType targetType || targetType.IsArray && isGroupingType (targetType.GetElementType())
         let rootBinding = SourceBinding.Table root
 
         // The cache key covers composed query constants (query values embedded in the expression, such as a subquery)
@@ -123,6 +123,13 @@ type QueryCompiler =
                 let stages = flattenStages bound []
                 use scope = CompilationScope.Enter backend
                 let compiled = TreeBuilder.buildCompiledQuery rootBinding root.Schema isGrouping stages
+                if isGrouping && compiled.Residual = ClientResidual.LinqToObjects then
+                    match GroupSteps.tryFindQueryPerGroup bound with
+                    | Some query ->
+                        scope.StepsOverGroups <- false
+                        scope.FallbackReason <-
+                            Some $"A step over the groups would run the query {query} once for each group. Select what it reads of the groups first: .Select(g => new {{ g.Key, Count = g.Count() }}), in query syntax 'select new {{ g.Key, Count = g.Count() }} into g'."
+                    | None -> ()
                 let pipeline =
                     {
                         Compiled =
@@ -145,6 +152,7 @@ type QueryCompiler =
                             }
                         Stages = stages
                         FallbackDiagnostic = scope.FallbackReason
+                        StepsOverGroups = scope.StepsOverGroups
                         Udfs = scope.Udfs
                         EvaluatedAtCompile = scope.EvaluatedAtCompile
                     }
@@ -222,6 +230,13 @@ type QueryCompiler =
 
     /// Whether a method is a scalar LINQ terminal the scalar planner plans.
     static member IsScalarReductionMethod(m: Reflection.MethodInfo) : bool = ScalarPlanner.isScalarReductionMethod m
+
+    /// The expression with its sorts by text given an ordinal comparer (the engine's order of text), for a step that runs
+    /// on the client.
+    static member OrderTextOrdinally(expr: Expression) : Expression = TextOrder.makeOrdinal expr
+
+    /// Whether an expression reads no lambda parameter it does not declare: it has one value.
+    static member ReadsNoParameter(expr: Expression) : bool = (ExpressionPatterns.freeParameters expr).IsEmpty
 
     /// An F# query expression's tree rewritten for translation (quotations, curried closures, AnonymousObject tuples,
     /// nested SelectMany chains); any other tree as it is.

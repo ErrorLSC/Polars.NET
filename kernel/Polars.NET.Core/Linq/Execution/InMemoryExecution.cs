@@ -26,6 +26,12 @@ internal static class InMemoryExecution
     {
         static bool IsQueryable(Type t) => typeof(IQueryable).IsAssignableFrom(t);
 
+        // No step over groups is native but the one that makes them.
+        static bool IsStepOverGroups(MethodCallExpression call) =>
+            call.Method.Name is not ("GroupBy" or "GroupJoin")
+            && ClrTypeHelper.TryGetEnumerableElementType(call.Type) is { } element
+            && QueryCompiler.IsGroupingType(element);
+
         bool CompilesNatively(Expression prefix)
         {
             try
@@ -47,7 +53,7 @@ internal static class InMemoryExecution
             var prefix = consumer.Arguments[0];
             // ThenBy needs the ordered sequence its OrderBy produced, so the two are never split.
             bool splitsOrdering = consumer.Method.Name is "ThenBy" or "ThenByDescending";
-            if (prefix is MethodCallExpression && !splitsOrdering && CompilesNatively(prefix)) return (consumer, prefix);
+            if (prefix is MethodCallExpression source && !splitsOrdering && !IsStepOverGroups(source) && CompilesNatively(prefix)) return (consumer, prefix);
         }
         return null;
     }
@@ -81,6 +87,43 @@ internal static class InMemoryExecution
         public override Expression? Visit(Expression? node) => ReferenceEquals(node, target) ? replacement : base.Visit(node);
     }
 
+    /// <summary>Replaces the queries of an expression that read nothing around them by their results.</summary>
+    private sealed class QueryEvaluator : ExpressionVisitor
+    {
+        public static readonly QueryEvaluator Instance = new();
+
+        public override Expression? Visit(Expression? node)
+        {
+            bool isQuery = node switch
+            {
+                ConstantExpression { Value: IPolarsPlanSource } => true,
+                MemberExpression captured => ReadsTable(captured),
+                MethodCallExpression call => call.Method.DeclaringType == typeof(Queryable) && ReadsTable(call) && QueryCompiler.ReadsNoParameter(call),
+                _ => false,
+            };
+            if (!isQuery) return base.Visit(node);
+            var value = Expression.Lambda<Func<object?>>(Expression.Convert(node!, typeof(object))).Compile().Invoke();
+            if (value is IQueryable query)
+            {
+                var rows = LinqReflectionCache.GetEnumerableMethod("ToArray", 1, [query.ElementType]).Invoke(null, [query]);
+                value = LinqReflectionCache.GetQueryableMethod("AsQueryable", 1, [query.ElementType]).Invoke(null, [rows]);
+            }
+            return Expression.Constant(value, node!.Type);
+        }
+
+        // Its source is a table, not the groups already made.
+        private static bool ReadsTable(Expression source) => source switch
+        {
+            ConstantExpression constant => constant.Value is IPolarsPlanSource,
+            // A query a lambda captured.
+            MemberExpression member => typeof(IQueryable).IsAssignableFrom(member.Type)
+                && QueryCompiler.TryEvaluate(member, out var captured) && captured is IPolarsPlanSource,
+            MethodCallExpression { Arguments: [var first, ..] } => ReadsTable(first),
+            UnaryExpression unary => ReadsTable(unary.Operand),
+            _ => false,
+        };
+    }
+
     /// <summary>
     /// Executes a pipeline that needs LINQ-to-Objects: the longest natively compilable prefix runs in Polars, and the
     /// rest of the pipeline runs via EnumerableQuery over the materialized prefix rows. Falls back to replaying the
@@ -97,6 +140,9 @@ internal static class InMemoryExecution
             if (split.Prefix.Type.IsAssignableFrom(localRows.GetType()))
             {
                 var suffixExpr = new NodeReplacer(split.Prefix, Expression.Constant(localRows, split.Prefix.Type)).Visit(effectiveExpr)!;
+                // Steps over groups run here by design, not as a fallback: they order as the engine does, and other queries
+                // they read run in the engine, once.
+                if (QueryCompiler.IsGroupingType(rowType)) suffixExpr = QueryCompiler.OrderTextOrdinally(QueryEvaluator.Instance.Visit(suffixExpr)!);
                 return localRows.Provider.CreateQuery<T>(suffixExpr);
             }
         }

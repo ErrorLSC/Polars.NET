@@ -21,6 +21,8 @@ internal static class PlanInspectionReport
         List<string> postOps = [];
         if (shouldShuffle) postOps.Add("[Eager Post-Processing]: Shuffle(fraction = 1.0, with_replacement = false)");
         if (isGrouping) postOps.Add("[Client Post-Processing]: Materialize to IEnumerable<IGrouping<TKey, TElement>>");
+        // The plan is that of the rows to group; the steps over the groups are no fallback of the whole query.
+        if (pipeline.StepsOverGroups) postOps.Add($"[Client Post-Processing]: LINQ-to-Objects over the groups, from '{fallbackBoundary}' on");
         if (chunkSize is { } size) postOps.Add($"[Client Post-Processing]: Chunk(size = {size}) -> Materialize as TSource[] batches");
         string planWithPostOps = postOps.Count == 0 ? nativePlan : nativePlan + "\n" + string.Join("\n", postOps);
 
@@ -34,7 +36,7 @@ internal static class PlanInspectionReport
             !filters.IsEmpty,
             ListModule.OfSeq(filters.Select(f => f.Item2)),
             hasClientProjection,
-            compiled.Residual.Equals(ClientResidual.LinqToObjects),
+            compiled.Residual.Equals(ClientResidual.LinqToObjects) && !pipeline.StepsOverGroups,
             fallbackBoundary.ToOption(),
             pipeline.FallbackDiagnostic,
             !pipeline.Udfs.IsEmpty,

@@ -58,6 +58,10 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     /// Why the query needs the full LINQ-to-Objects fallback, when a stage recorded it.
     member val FallbackReason: string option = None with get, set
 
+    /// Whether LINQ-to-Objects takes over only for steps over the groups the query gives (GroupSteps): the plan ends at
+    /// the GroupBy, whose groups are made in memory in any case, so the client evaluation policy has nothing to refuse.
+    member val StepsOverGroups = false with get, set
+
     /// Highest index read per (target, separator) for the `s.Split(sep)[i]` accesses of the projection
     /// being translated, so that every access splits into the same number of parts.
     member val SplitIndexHints: Map<string * string, int> option = None with get, set

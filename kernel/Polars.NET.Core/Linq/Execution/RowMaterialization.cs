@@ -39,19 +39,36 @@ internal static class RowMaterialization
     /// </summary>
     public static Type MaterializedRowType(Type targetType, FSharpList<LinqStage> stages)
     {
-        bool isGrouping = QueryCompiler.IsGroupingType(targetType);
+        // The groups are those of the last stage, which the plan's rows are to be grouped by.
+        if (QueryCompiler.IsGroupingType(targetType))
+        {
+            return stages.Last() switch
+            {
+                LinqStage.GroupByKey k => k.Item.Parameters[0].Type,
+                LinqStage.GroupByWithResult k => k.Item1.Parameters[0].Type,
+                LinqStage.GroupJoin => JoinedPairType(targetType),
+                _ => targetType,
+            };
+        }
         foreach (var stage in stages)
         {
             switch (stage)
             {
-                case LinqStage.GroupByKey k when isGrouping: return k.Item.Parameters[0].Type;
-                case LinqStage.GroupByWithResult k when isGrouping: return k.Item1.Parameters[0].Type;
-                case LinqStage.GroupByWithElementAndResult k when isGrouping: return k.keySelector.Parameters[0].Type;
                 case LinqStage.AggregateBy a: return a.keySelector.Parameters[0].Type;
                 case LinqStage.Chunk when targetType.IsArray: return targetType.GetElementType()!;
             }
         }
         return targetType;
+    }
+
+    /// <summary>
+    /// The rows of a GroupJoin whose groups are the result: an outer row, an inner one (or null) and the outer row's number.
+    /// </summary>
+    private static Type JoinedPairType(Type groupingType)
+    {
+        var types = groupingType.GetGenericArguments();
+        var inner = types[1].IsValueType && Nullable.GetUnderlyingType(types[1]) is null ? typeof(Nullable<>).MakeGenericType(types[1]) : types[1];
+        return typeof(ValueTuple<,,>).MakeGenericType(types[0], inner, typeof(int));
     }
 
     /// <summary>
@@ -88,7 +105,7 @@ internal static class RowMaterialization
         if (residual is ClientResidual.RowOps && !isGrouping) return MaterializeFlatRows<T>(materializer, df, residual);
 
         // Case 1: GroupBy & GroupJoin materialization (produces IEnumerable<IGrouping<TKey, TElement>>)
-        if (isGrouping) return MaterializeGroups<T>(materializer, stages, residual, df);
+        if (isGrouping) return MaterializeGroups<T>(materializer, stages, df);
 
         // Case 2: Chunk slicing via stack-based cursor
         if (targetType.IsArray && stages.OfType<LinqStage.Chunk>().FirstOrDefault() is { } chunk)
@@ -129,91 +146,53 @@ internal static class RowMaterialization
         return MaterializeFlatRows<T>(materializer, df, residual);
     }
 
-    /// <summary>
-    /// The order of group sort keys: F#'s generic comparison, strings ordinally (the engine's order, and the order a
-    /// pushed-down sort gives), not the current culture's.
-    /// </summary>
-    private static readonly IComparer<IComparable> GroupKeyOrder =
-        Comparer<IComparable>.Create(static (a, b) => Microsoft.FSharp.Core.LanguagePrimitives.GenericComparison(a, b));
-
-    private static IEnumerable<T> MaterializeGroups<T>(IDataFrameMaterializer materializer, FSharpList<LinqStage> stages, ClientResidual residual, DataFrameHandle df)
+    /// <summary>Groups the rows of the plan, which ends at the stage that makes the groups (the last one).</summary>
+    private static IEnumerable<T> MaterializeGroups<T>(IDataFrameMaterializer materializer, FSharpList<LinqStage> stages, DataFrameHandle df)
     {
-        var targetType = typeof(T);
-        var genericArgs = targetType.GetGenericArguments();
+        var genericArgs = typeof(T).GetGenericArguments();
         var (keyType, elemType) = (genericArgs[0], genericArgs[1]);
-
-        IEnumerable<T> ApplyGroupSort(IEnumerable<T> groups)
+        return stages.Last() switch
         {
-            if (stages.OfType<LinqStage.Sort>().FirstOrDefault() is not { } sort) return groups;
-            var param = Expression.Parameter(typeof(T), "g");
-            var boxed = Expression.Convert(Expression.Invoke(sort.Item1, param), typeof(IComparable));
-            var keySelector = Expression.Lambda<Func<T, IComparable>>(boxed, param).Compile();
-            return sort.isDescending ? groups.OrderByDescending(keySelector, GroupKeyOrder) : groups.OrderBy(keySelector, GroupKeyOrder);
+            LinqStage.GroupByKey k => GroupBy(k.Item, null),
+            LinqStage.GroupByWithResult r => GroupBy(r.Item1, r.Item2),
+            LinqStage.GroupJoin => GroupsOfPairs(),
+            var other => throw new InvalidOperationException($"The stage {other} makes no groups."),
+        };
+
+        IEnumerable<T> GroupBy(LambdaExpression key, LambdaExpression? element)
+        {
+            var rowType = key.Parameters[0].Type;
+            var rows = MaterializerInvokers.GetMaterializerInvoker(rowType).Invoke(materializer, df);
+            return (IEnumerable<T>)(element is null
+                ? LinqReflectionCache.GetEnumerableMethod("GroupBy", 2, [rowType, keyType]).Invoke(null, [rows, key.Compile()])
+                : LinqReflectionCache.GetEnumerableMethod("GroupBy", 3, [rowType, keyType, elemType]).Invoke(null, [rows, key.Compile(), element.Compile()]))!;
         }
 
-        (LambdaExpression Key, LambdaExpression? Element)? groupBy = null;
-        foreach (var stage in stages)
+        // A left join keeps the order of the outer rows: the pairs of one are next to each other.
+        IEnumerable<T> GroupsOfPairs()
         {
-            groupBy = stage switch
+            var ctor = typeof(MaterializedGrouping<,>).MakeGenericType(keyType, elemType).GetConstructors()[0];
+            var toArray = LinqReflectionCache.GetEnumerableMethod("ToArray", 1, [elemType]);
+            var cast = LinqReflectionCache.GetEnumerableMethod("Cast", 1, [elemType]);
+            List<T> groups = [];
+            List<object> members = [];
+            (object Outer, int Number)? current = null;
+            foreach (ITuple pair in MaterializerInvokers.GetMaterializerInvoker(JoinedPairType(typeof(T))).Invoke(materializer, df))
             {
-                LinqStage.GroupByKey k => (k.Item, null),
-                LinqStage.GroupByWithResult r when r.Item2.Parameters.Count < 2 => (r.Item1, r.Item2),
-                LinqStage.GroupByWithElementAndResult e => (e.keySelector, e.elemSelector),
-                _ => null,
-            };
-            if (groupBy is not null) break;
-        }
-
-        if (groupBy is { } info)
-        {
-            var compiledKeySelector = info.Key.Compile();
-            IEnumerable<T> grouped;
-            if (info.Element is { } elemLambda)
-            {
-                var sourceType = elemLambda.Parameters[0].Type;
-                var rawRows = MaterializerInvokers.GetMaterializerInvoker(sourceType).Invoke(materializer, df);
-                var groupByMethod = LinqReflectionCache.GetEnumerableMethod("GroupBy", 3, [sourceType, keyType, elemType]);
-                grouped = (IEnumerable<T>)groupByMethod.Invoke(null, [rawRows, compiledKeySelector, elemLambda.Compile()])!;
+                int number = (int)pair[2]!;
+                if (current?.Number != number) Close();
+                current = (pair[0]!, number);
+                if (pair[1] is { } inner) members.Add(inner);
             }
-            else
-            {
-                var rawRows = MaterializerInvokers.GetMaterializerInvoker(elemType).Invoke(materializer, df);
-                var groupByMethod = LinqReflectionCache.GetEnumerableMethod("GroupBy", 2, [elemType, keyType]);
-                grouped = (IEnumerable<T>)groupByMethod.Invoke(null, [rawRows, compiledKeySelector])!;
-            }
-            // Client HAVING predicates are residual filters over the groups.
-            var filtered = residual is ClientResidual.RowOps rowOps ? ClientResidualOps.apply(rowOps.Ops, grouped).Cast<T>() : grouped;
-            return ApplyGroupSort(filtered);
-        }
+            Close();
+            return groups;
 
-        if (!stages.Any(s => s is LinqStage.GroupJoin)) throw new InvalidOperationException("Could not locate keySelector for GroupBy pipeline.");
-
-        var innerNullableType = elemType.IsValueType ? typeof(Nullable<>).MakeGenericType(elemType) : elemType;
-        var pairType = typeof(ValueTuple<,>).MakeGenericType(keyType, innerNullableType);
-        var rawPairs = MaterializerInvokers.GetMaterializerInvoker(pairType).Invoke(materializer, df);
-        List<object> keyOrder = [];
-        var groupMap = new Dictionary<object, List<object>>();
-        foreach (ITuple tuple in rawPairs)
-        {
-            object outer = tuple[0]!;
-            object? inner = tuple[1];
-            if (!groupMap.TryGetValue(outer, out var list))
+            void Close()
             {
-                list = [];
-                groupMap[outer] = list;
-                keyOrder.Add(outer);
+                if (current is not { } row) return;
+                groups.Add((T)ctor.Invoke([row.Outer, toArray.Invoke(null, [cast.Invoke(null, [members])])]));
+                members = [];
             }
-            if (inner is not null) list.Add(inner);
         }
-        var ctor = typeof(MaterializedGrouping<,>).MakeGenericType(keyType, elemType).GetConstructors()[0];
-        var toArrayMethod = LinqReflectionCache.GetEnumerableMethod("ToArray", 1, [elemType]);
-        var castMethod = LinqReflectionCache.GetEnumerableMethod("Cast", 1, [elemType]);
-        List<T> result = [];
-        foreach (var key in keyOrder)
-        {
-            var typedArray = toArrayMethod.Invoke(null, [castMethod.Invoke(null, [groupMap[key]])]);
-            result.Add((T)ctor.Invoke([key, typedArray]));
-        }
-        return ApplyGroupSort(result);
     }
 }

@@ -15,7 +15,8 @@ type internal StageEnv =
         Sources: SourceRegistry
         /// Resolves a sequence expression (a join's inner side, a set operation's second operand, ...) to a plan.
         ResolveSequence: Expression -> LogicalPlan option
-        /// Whether the query's elements are groups (IGrouping), materialized from the grouped rows.
+        /// Whether the query's elements are groups (IGrouping): its last stage is the one that makes them, and the plan's
+        /// rows are the rows to group, which the materialization does.
         IsGrouping: bool
     }
 

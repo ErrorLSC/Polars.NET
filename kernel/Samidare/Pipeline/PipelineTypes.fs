@@ -24,7 +24,10 @@ type internal GroupFoldContext =
         KeyLambda: LambdaExpression
         ElemLambdaOpt: LambdaExpression option
         HavingPreds: LambdaExpression list
+        /// The keys of the last OrderBy and its ThenBys.
         SortStages: (LambdaExpression * bool * bool) list
+        /// Those of the orderings before it, which break its ties, the latest first.
+        EarlierSorts: (LambdaExpression * bool * bool) list
         /// Bodies of the transparent `let`s bound before the first having filter. A let is evaluated where it
         /// appears, so one of these that depends on other groups (a window, a rank) sees the unfiltered groups.
         PreFilterLets: Expression list

@@ -790,13 +790,13 @@ module internal PipelineStageParser =
     /// Fuses adjacent sort stages that represent null-handling idioms (e.g. OrderBy(x => x.Score == null).ThenBy(x => x.Score))
     let rec fuseSortStages (stages: LinqStage list) : LinqStage list =
         match stages with
-        | LinqStage.Sort(l1, isDesc1, nullsLast1) :: LinqStage.Sort(l2, isDesc2, nullsLast2) :: tail ->
+        | LinqStage.Sort(l1, isDesc1, nullsLast1, breaksTies1) :: (LinqStage.Sort(l2, isDesc2, _, true) as next) :: tail ->
             match tryFuseNullSortPair l1 isDesc1 l2 isDesc2 with
             | Some (fusedLambda, fusedDesc, fusedNullsLast) ->
-                fuseSortStages (LinqStage.Sort(fusedLambda, fusedDesc, fusedNullsLast) :: tail)
+                fuseSortStages (LinqStage.Sort(fusedLambda, fusedDesc, fusedNullsLast, breaksTies1) :: tail)
             | None ->
                 // Keep each stage's null placement: a stage fused in the previous step carries its own.
-                LinqStage.Sort(l1, isDesc1, nullsLast1) :: fuseSortStages (LinqStage.Sort(l2, isDesc2, nullsLast2) :: tail)
+                LinqStage.Sort(l1, isDesc1, nullsLast1, breaksTies1) :: fuseSortStages (next :: tail)
         | head :: tail -> head :: fuseSortStages tail
         | [] -> []
 
@@ -1114,8 +1114,9 @@ module internal PipelineStageParser =
             let stage =
                 match m.Name with
                 | "Where" -> LinqStage.Filter l
-                | "OrderBy" | "ThenBy" -> LinqStage.Sort(l, isDescending = false, nullsLast = false)
-                | "OrderByDescending" | "ThenByDescending" -> LinqStage.Sort(l, isDescending = true, nullsLast = true)
+                | "OrderBy" | "ThenBy" -> LinqStage.Sort(l, isDescending = false, nullsLast = false, breaksTies = (m.Name = "ThenBy"))
+                | "OrderByDescending" | "ThenByDescending" ->
+                    LinqStage.Sort(l, isDescending = true, nullsLast = true, breaksTies = (m.Name = "ThenByDescending"))
                 | "DistinctBy" -> LinqStage.DistinctBy l
                 | "GroupBy" -> LinqStage.GroupByKey l
                 | "TakeWhile" -> LinqStage.TakeWhile l
@@ -1158,7 +1159,7 @@ module internal PipelineStageParser =
                 | "OrderDescending" when (ScalarExprOps.tryEnumMapping (m.GetGenericArguments().[0])).IsSome ->
                     let element = Expression.Parameter(m.GetGenericArguments().[0], "x")
                     let isDescending = m.Name = "OrderDescending"
-                    Some(LinqStage.Sort(Expression.Lambda(element, element), isDescending, isDescending))
+                    Some(LinqStage.Sort(Expression.Lambda(element, element), isDescending, isDescending, false))
                 | "Order" -> Some(LinqStage.SortDefault(isDescending = false, nullsLast = false))
                 | "OrderDescending" -> Some(LinqStage.SortDefault(isDescending = true, nullsLast = true))
                 | "Reverse" -> Some LinqStage.Reverse
@@ -1342,19 +1343,20 @@ module internal PipelineStageParser =
             // The outer row itself: a lambda inside may name its own parameter alike (`from o in q from x in r.Select(o => ..)`).
             let containsParam = FSharpAst.referencesParameter colSel.Parameters.[0] colSel.Body
 
-            let isGroupSource, groupKeySelOpt, baseGroupSource =
-                match source with
-                | MethodCall(gm, null, gs :: StripQuotes(:? LambdaExpression as ks) :: _) when gm.Name = "GroupBy" ->
-                    true, Some ks, gs
-                | _ -> false, None, source
+            // Those of a GroupJoin are a join.
+            let isOverGroups =
+                containsParam
+                && isGroupingType (getSequenceElementType source.Type)
+                && (match source with MethodCall(gm, _, _) -> gm.Name <> "GroupJoin" | _ -> true)
 
-            if isGroupSource && containsParam then
-                let innerStages =
-                    match ExpressionPatterns.unwrap colSel.Body with
-                    | :? MethodCallExpression as innerMc -> flattenStages innerMc []
-                    | _ -> []
-                let stage = LinqStage.GroupPartitionSlice(groupKeySelOpt.Value, innerStages, resSelOpt)
-                flattenStages baseGroupSource (stage :: acc)
+            if isOverGroups then
+                match source with
+                | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key) ]) when gm.Name = "GroupBy" ->
+                    flattenStages rows (LinqStage.GroupPartitionSlice(key, operatorsOverGroup colSel, resSelOpt) :: acc)
+                | MethodCall(gm, null, [ rows; StripQuotes(:? LambdaExpression as key); StripQuotes(:? LambdaExpression as element) ]) when gm.Name = "GroupBy" && element.Parameters.Count = 1 ->
+                    flattenStages rows (LinqStage.GroupPartitionSlice(key, overElements element (operatorsOverGroup colSel), resSelOpt) :: acc)
+                // Groups chosen by steps of their own.
+                | _ -> flattenStages source (LinqStage.Unsupported(e.ToString()) :: acc)
             else
                 let nestedStagesOpt =
                     if containsParam then
@@ -1413,6 +1415,44 @@ module internal PipelineStageParser =
             flattenStages source (LinqStage.AggregateBy(k, seedExpr, None, f) :: acc)
 
         | _ -> endStages e acc
+
+    /// The operators a SelectMany applies to its group, `g => g.OrderBy(..).Take(3)`; Unsupported for a sequence that is not
+    /// the group's elements, or an operator other than these.
+    and private operatorsOverGroup (collection: LambdaExpression) : LinqStage list =
+        let rec walk (e: Expression) (acc: LinqStage list) =
+            match ExpressionPatterns.unwrap e with
+            | :? ParameterExpression as p when obj.ReferenceEquals(p, collection.Parameters.[0]) -> fuseSortStages acc
+            | MethodCall(m, null, [ source ]) when m.Name = "AsEnumerable" || m.Name = "AsQueryable" || m.Name = "ToList" || m.Name = "ToArray" -> walk source acc
+            | MethodCall(m, null, [ source; argument ]) when
+                (m.DeclaringType = typeof<System.Linq.Enumerable> || m.DeclaringType = typeof<System.Linq.Queryable>)
+                && (match m.Name with
+                    | "Where" | "Select" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "Take" | "Skip" | "TakeLast" | "SkipLast" -> true
+                    | _ -> false) ->
+                let alone = Expression.Call(m, Expression.Parameter(source.Type, "<>source"), argument)
+                walk source (flattenStages alone [] @ acc)
+            | other -> LinqStage.Unsupported(other.ToString()) :: acc
+        walk collection.Body []
+
+    /// Operators over the elements a GroupBy selects (`GroupBy(x => x.Key, x => x.Value)`) written over its rows: the selection
+    /// comes last. Their lambdas read an element of one value; one of several members is only sliced.
+    and private overElements (element: LambdaExpression) (operators: LinqStage list) : LinqStage list =
+        let row = element.Parameters.[0]
+        let overRow (l: LambdaExpression) =
+            let body =
+                { new ExpressionVisitor() with
+                    override _.VisitParameter p = if obj.ReferenceEquals(p, l.Parameters.[0]) then element.Body else p }.Visit l.Body
+            Expression.Lambda(body, row)
+        let isValue = ClrTypeHelper.IsScalarType element.ReturnType
+        let written =
+            operators
+            |> List.map (function
+                | LinqStage.Filter l when isValue -> LinqStage.Filter(overRow l)
+                | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) when isValue -> LinqStage.Sort(overRow l, isDesc, nullsLast, breaksTies)
+                | LinqStage.Project l when isValue -> LinqStage.Project(overRow l)
+                | LinqStage.Filter _ | LinqStage.Sort _ | LinqStage.Project _ as other -> LinqStage.Unsupported(string other)
+                | slice -> slice)
+        if written |> List.exists (function LinqStage.Project _ -> true | _ -> false) then written
+        else written @ [ LinqStage.Project element ]
 
     /// Ends the stages at `e`. Only the query root may end them: a call producing a query that no case above
     /// matched (an overload with a comparer, an unknown operator, a user's IQueryable extension method) is an

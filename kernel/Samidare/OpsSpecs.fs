@@ -20,7 +20,9 @@ type LinqStage =
     /// the query runs as LINQ to Objects, under the client evaluation policy, and never skips it.
     | Unsupported of operatorCall: string
     | Filter of LambdaExpression
-    | Sort of LambdaExpression * isDescending: bool * nullsLast: bool
+    /// OrderBy, or with `breaksTies` ThenBy: the key orders the rows the orderings before it leave tied. An OrderBy orders all
+    /// rows again, and those before it break its own ties.
+    | Sort of LambdaExpression * isDescending: bool * nullsLast: bool * breaksTies: bool
     | SortDefault of isDescending: bool * nullsLast: bool // For .NET 7 Order() / OrderDescending()
     | Index // For .NET 9 Index()
     | TakeWhile of LambdaExpression

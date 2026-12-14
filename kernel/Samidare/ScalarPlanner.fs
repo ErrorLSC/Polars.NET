@@ -321,9 +321,9 @@ module internal ScalarPlanner =
                 sourceCache.[src] <- resolved
                 resolved
 
-        /// Whether the terminal's source has client predicates or full client fallback, or reads rows whose
-        /// entities are still flat join scopes (only a plain count or existence check does not). Grouping
-        /// sources and Aggregate already evaluate over the enumerated source and are excluded.
+        /// Whether the terminal's source has client predicates or full client fallback, its elements are groups (its plan's
+        /// rows are not), or it reads rows whose entities are still flat join scopes (only a plain count or existence
+        /// check does not). Aggregate already evaluates over the enumerated source and is excluded.
         let requiresClientEvaluation (m: MethodInfo) (source: Expression) : bool =
             let elemType = getSequenceElementType source.Type
             let src = resolveSource source
@@ -331,8 +331,7 @@ module internal ScalarPlanner =
                 (m.Name = "Count" || m.Name = "LongCount" || m.Name = "Any") && m.GetParameters().Length = 1
 
             m.Name <> "Aggregate"
-            && not (isGroupingType elemType)
-            && (src.RequiresClientEvaluation || src.HasRowScopes && not isRowCountOnly)
+            && (isGroupingType elemType || src.RequiresClientEvaluation || src.HasRowScopes && not isRowCountOnly)
 
         /// Evaluates the terminal with LINQ-to-Objects over the rows produced by enumerating the source query.
         /// Enumeration applies client predicates / full fallback (and the pipeline policy) exactly like ToList().
@@ -342,7 +341,8 @@ module internal ScalarPlanner =
                 let rows = Expression.Constant(provider.CreateQuery source, typedefof<IEnumerable<_>>.MakeGenericType elemType)
                 let localRows = Expression.Call(LinqReflectionCache.GetEnumerableMethod("ToList", 1, [| elemType |]), rows)
                 let localQuery = Expression.Call(LinqReflectionCache.GetQueryableMethod("AsQueryable", 1, [| elemType |]), localRows)
-                let terminalCall = Expression.Call(m, (localQuery :> Expression) :: rest)
+                let terminalCall = Expression.Call(m, (localQuery :> Expression) :: rest) :> Expression
+                let terminalCall = if isGroupingType elemType then TextOrder.makeOrdinal terminalCall else terminalCall
                 Expression.Lambda<Func<obj>>(Expression.Convert(terminalCall, typeof<obj>)).Compile().Invoke()
 
             { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
@@ -356,7 +356,7 @@ module internal ScalarPlanner =
         /// - an aggregate with a scalar selector is planned again over Select(selector), a plain native aggregate.
         let tryNarrowScopedTerminal (m: MethodInfo) (source: Expression) (rest: Expression list) : ScalarQuery<'TResult> option =
             let src = resolveSource source
-            if not src.HasRowScopes || src.RequiresClientEvaluation then
+            if not src.HasRowScopes || src.RequiresClientEvaluation || isGroupingType (getSequenceElementType source.Type) then
                 None
             else
                 let elemType = getSequenceElementType source.Type
@@ -522,38 +522,7 @@ module internal ScalarPlanner =
                 | [ defExpr ] when not (typeof<LambdaExpression>.IsAssignableFrom defExpr.Type) -> None, PartialEvaluator.tryEvaluate defExpr
                 | _ -> None, None
 
-            if isGroupingType elemType then
-                let compute () : obj =
-                    let query = provider.CreateQuery source :> IEnumerable
-                    let castMethod = LinqReflectionCache.GetEnumerableMethod("Cast", 1, [| elemType |])
-                    let baseSeq = castMethod.Invoke(null, [| box query |]) :?> IEnumerable<'TResult>
-
-                    let seq =
-                        match predLambdaOpt with
-                        | Some p ->
-                            let compiled = p.Compile() :?> Func<'TResult, bool>
-                            baseSeq |> Seq.filter compiled.Invoke
-                        | None -> baseSeq
-
-                    let defaultResult =
-                        match defValOpt with
-                        | Some v -> v :?> 'TResult
-                        | None -> Unchecked.defaultof<'TResult>
-
-                    let result =
-                        match kind with
-                        | RowFetchKind.First ->
-                            if isOrDefault then Seq.tryHead seq |> Option.defaultValue defaultResult else Seq.head seq
-                        | RowFetchKind.Last ->
-                            if isOrDefault then Seq.tryLast seq |> Option.defaultValue defaultResult else Seq.last seq
-                        | RowFetchKind.Single ->
-                            if isOrDefault && Seq.isEmpty seq then defaultResult else Seq.exactlyOne seq
-
-                    box result
-
-                { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
-            else
-                planRowFetch<'TResult> kind isOrDefault defValOpt (resolveSource source) elemType predLambdaOpt
+            planRowFetch<'TResult> kind isOrDefault defValOpt (resolveSource source) elemType predLambdaOpt
 
         // =========================================================================
         // 4. Max, Min, Sum, Average with or without selector

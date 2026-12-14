@@ -11,7 +11,7 @@ module internal TreeBuilder =
     /// pushdown into LogicalPlan versus client-side fallback boundaries (client predicates, projections, full fallback).
     /// The root source is registered as slot 0; every other source the pipeline reads gets the next slot.
     /// Runs in the caller's compilation scope, which supplies the backend and collects the diagnostics.
-    let buildCompiledQuery
+    let rec buildCompiledQuery
         (root: SourceBinding)
         (rootSchema: LogicalSchema)
         (isGrouping: bool)
@@ -82,8 +82,8 @@ module internal TreeBuilder =
                     | LinqStage.Positional(operator, lam) ->
                         RowStages.positional processStages state rowShape tail operator lam
 
-                    | LinqStage.Sort(lam, isDesc, nullsLast) ->
-                        RowStages.sort env processStages state rowShape tail lam isDesc nullsLast
+                    | LinqStage.Sort(lam, isDesc, nullsLast, breaksTies) ->
+                        RowStages.sort env processStages state rowShape tail lam isDesc nullsLast breaksTies
 
                     | LinqStage.SortDefault(isDesc, nullsLast) ->
                         RowStages.sortDefault env processStages state rowShape tail isDesc nullsLast
@@ -197,7 +197,27 @@ module internal TreeBuilder =
                     | LinqStage.AggregateBy _ ->
                         processStages state rowShape tail
 
-        let finalState = processStages initState RowShape.Empty stages
+        let finalState =
+            if not isGrouping then
+                processStages initState RowShape.Empty stages
+            else
+                match GroupSteps.split stages with
+                | Some(grouped, steps) ->
+                    let groups = processStages initState RowShape.Empty grouped
+                    if steps.IsEmpty then
+                        groups
+                    else
+                        if groups.Residual = ClientResidual.None then
+                            let scope = CompilationScope.Current
+                            // In a scope of its own: the plan is thrown away, and its diagnostics with it.
+                            let translates (stages: LinqStage list) =
+                                use _scope = CompilationScope.Enter backend
+                                (buildCompiledQuery root rootSchema false stages).Residual = ClientResidual.None
+                            let refusal = GroupSteps.tryRefuse translates grouped steps
+                            scope.StepsOverGroups <- refusal.IsNone
+                            scope.FallbackReason <- refusal |> Option.orElse (Some "The query's elements are groups: the steps after the grouping run over the materialized groups.")
+                        fallback groups
+                | None -> fallback (processStages initState RowShape.Empty stages)
 
         let needsLinqToObjects = stages |> List.exists LinqStageTraits.breaksRowStream
 

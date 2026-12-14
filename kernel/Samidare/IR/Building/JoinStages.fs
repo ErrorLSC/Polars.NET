@@ -81,7 +81,7 @@ module internal JoinStages =
                         node :> Expression }
             let lambdasOf =
                 function
-                | LinqStage.Filter l | LinqStage.Project l | LinqStage.TakeWhile l | LinqStage.SkipWhile l | LinqStage.Sort(l, _, _)
+                | LinqStage.Filter l | LinqStage.Project l | LinqStage.TakeWhile l | LinqStage.SkipWhile l | LinqStage.Sort(l, _, _, _)
                 | LinqStage.GroupByKey l -> Some [ l ]
                 | LinqStage.GroupByWithResult(k, r) -> Some [ k; r ]
                 | LinqStage.GroupByWithElementAndResult(k, e, r) -> Some [ k; e; r ]
@@ -461,15 +461,34 @@ module internal JoinStages =
                         match compose f with
                         | Some f' -> LinqStage.Filter f' :: defer rest
                         | None -> LinqStage.Project projection :: stages
-                    | LinqStage.Sort(k, isDesc, nullsLast) :: rest ->
+                    | LinqStage.Sort(k, isDesc, nullsLast, breaksTies) :: rest ->
                         match compose k with
-                        | Some k' -> LinqStage.Sort(k', isDesc, nullsLast) :: defer rest
+                        | Some k' -> LinqStage.Sort(k', isDesc, nullsLast, breaksTies) :: defer rest
                         | None -> LinqStage.Project projection :: stages
                     | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as s) :: rest ->
                         s :: defer rest
                     | _ -> LinqStage.Project projection :: stages
                 let stages = if holdsGroup then defer tail else LinqStage.Project projection :: tail
                 continueWith state rowShape stages
+            | None when env.IsGrouping && tail.IsEmpty ->
+                // The groups are the result: pairs of an outer row and an inner one (or none), with the outer row's number,
+                // which tells outer rows of equal values apart (RowMaterialization).
+                let outer, inner = outerKey.Parameters.[0], innerKey.Parameters.[0]
+                let tupleOf (items: Expression list) : Expression =
+                    let types = items |> List.map _.Type |> Array.ofList
+                    let definition = if types.Length = 2 then typedefof<ValueTuple<_, _>> else typedefof<ValueTuple<_, _, _>>
+                    Expression.New(definition.MakeGenericType(types).GetConstructor types, items)
+                let number = Expression.Parameter(typeof<int>, "number")
+                let numbered = Expression.Lambda(tupleOf [ outer; number ], outer, number)
+                let row = Expression.Parameter(numbered.ReturnType, "numbered")
+                let item (name: string) = Expression.Field(row, name) :> Expression
+                let outerKey =
+                    let body =
+                        { new ExpressionVisitor() with
+                            override _.VisitParameter p = if obj.ReferenceEquals(p, outer) then item "Item1" else p :> Expression }.Visit outerKey.Body
+                    Expression.Lambda(body, row)
+                let pair = Expression.Lambda(tupleOf [ item "Item1"; inner; item "Item2" ], row, inner)
+                continueWith state rowShape [ LinqStage.Positional("Select", numbered); LinqStage.Join(m, innerExpr, outerKey, innerKey, Some pair) ]
             | None ->
                 continueWith state rowShape (LinqStage.Join(m, innerExpr, outerKey, innerKey, None) :: tail)
 

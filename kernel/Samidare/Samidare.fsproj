@@ -48,6 +48,7 @@
     <Compile Include="Sql/SqlQueries.fs" />
     <Compile Include="QueryCache/QueryCacheKey.fs" />
     <Compile Include="ExpressionPatterns.fs" />
+    <Compile Include="TextOrder.fs" />
     <Compile Include="LinqReflectionCache.fs" />
     <Compile Include="ScopeNavigation.fs" />
     <Compile Include="Translators/TranslationContext.fs" />
@@ -85,6 +86,7 @@
     <Compile Include="IR/Building/GroupStages.fs" />
     <Compile Include="IR/Building/JoinStages.fs" />
     <Compile Include="IR/Building/SetStages.fs" />
+    <Compile Include="IR/Building/GroupSteps.fs" />
     <Compile Include="IR/TreeBuilder.fs" />
     <Compile Include="IR/Passes/EnumResolution.fs" />
     <Compile Include="IR/Passes/SortSliceFusion.fs" />

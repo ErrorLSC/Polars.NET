@@ -32,13 +32,13 @@ module internal GroupStages =
         let lambdaOf =
             function
             | LinqStage.Filter l
-            | LinqStage.Sort(l, _, _)
+            | LinqStage.Sort(l, _, _, _)
             | LinqStage.Project l when l.Parameters.Count = 1 -> Some l
             | _ -> None
         let withLambda stage l =
             match stage with
             | LinqStage.Filter _ -> LinqStage.Filter l
-            | LinqStage.Sort(_, isDesc, nullsLast) -> LinqStage.Sort(l, isDesc, nullsLast)
+            | LinqStage.Sort(_, isDesc, nullsLast, breaksTies) -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies)
             | LinqStage.Project _ -> LinqStage.Project l
             | other -> other
         // The stages over the groups themselves: up to the first selection, which may carry the group in its row.
@@ -100,7 +100,7 @@ module internal GroupStages =
         for stage in stages do
             match stage with
             | LinqStage.Filter l
-            | LinqStage.Sort(l, _, _)
+            | LinqStage.Sort(l, _, _, _)
             | LinqStage.Project l -> visitor.Visit l |> ignore
             | _ -> ()
         found
@@ -157,10 +157,14 @@ module internal GroupStages =
             let newBody = substituteLet pred.Body
             let newPred = Expression.Lambda(newBody, pred.Parameters)
             slurp env continueWith state next { ctx with HavingPreds = ctx.HavingPreds @ [ newPred ] } letBindings rowShape
-        | LinqStage.Sort(sortLambda, isDesc, nullsLast) :: next ->
+        | LinqStage.Sort(sortLambda, isDesc, nullsLast, breaksTies) :: next ->
             let newBody = substituteLet sortLambda.Body
             let newSort = Expression.Lambda(newBody, sortLambda.Parameters)
-            slurp env continueWith state next { ctx with SortStages = ctx.SortStages @ [ (newSort, isDesc, nullsLast) ] } letBindings rowShape
+            let key = newSort, isDesc, nullsLast
+            let sorted =
+                if breaksTies then { ctx with SortStages = ctx.SortStages @ [ key ] }
+                else { ctx with SortStages = [ key ]; EarlierSorts = ctx.SortStages @ ctx.EarlierSorts }
+            slurp env continueWith state next sorted letBindings rowShape
         | LinqStage.Project projLambda :: next ->
             let param = projLambda.Parameters.[0]
             let isTransparentGroupLet =
@@ -248,19 +252,18 @@ module internal GroupStages =
                     | Some name -> name
                     | None -> projLambda.Parameters.[0].Name
 
-                match buildUnifiedGroupByPlan state.Plan ctx finalProjBody gParamName isKeyArg rowShape with
-                | Some nextPlan ->
-                    continueWith { state with Plan = nextPlan } RowShape.Empty next
-                | None ->
-                    continueWith (fallback state) rowShape next
-        | [] ->
-            if env.IsGrouping then
-                // The rows are the grouped elements, materialized as the key selector's input type; the
-                // residual having predicates run over the groups.
-                let grouped = { state with RowShape = rowShape }
-                ctx.HavingPreds |> List.fold (fun acc havingPred -> clientFilter RowShape.Empty havingPred acc) grouped
-            else
-                (fallback state)
+                // A group as a value of the result: the planner would read its key for it.
+                let holdsGroup = next.IsEmpty && rowValues finalProjBody |> List.exists (fun value -> isGroupingType value.Type)
+                if holdsGroup then
+                    CompilationScope.Current.FallbackReason <-
+                        Some "The result holds a whole group, which no column can. Select its elements, .Select(g => new { g.Key, Rows = g.ToList() }), or the groups alone."
+                    fallback state
+                else
+                    match buildUnifiedGroupByPlan state.Plan ctx finalProjBody gParamName isKeyArg rowShape with
+                    | Some nextPlan -> continueWith { state with Plan = nextPlan } RowShape.Empty next
+                    | None -> continueWith (fallback state) rowShape next
+        // The groups themselves, after steps over them.
+        | [] -> fallback state
         | otherHead :: otherTail ->
             match otherHead with
             | LinqStage.Lateral _ ->
@@ -286,19 +289,19 @@ module internal GroupStages =
 
     /// GroupBy(key): the start of a grouped pipeline.
     let groupByKey (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLambda: LambdaExpression) : CompiledLogicalQuery =
-        if env.IsGrouping then
+        if env.IsGrouping && tail.IsEmpty then
             continueWith state rowShape tail
         else
-            slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLambda; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; PreFilterLets = [] } Map.empty rowShape
+            slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLambda; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
 
     /// GroupBy(key, resultSelector).
     let groupByWithResult (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLam: LambdaExpression) (resLam: LambdaExpression) : CompiledLogicalQuery =
         let makeCtx = StageContext.makeCtx rowShape
         if resLam.Parameters.Count < 2 then
-            if env.IsGrouping then
+            if env.IsGrouping && tail.IsEmpty then
                 continueWith state rowShape tail
             else
-                slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLam; ElemLambdaOpt = Some resLam; HavingPreds = []; SortStages = []; PreFilterLets = [] } Map.empty rowShape
+                slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = keyLam; ElemLambdaOpt = Some resLam; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
         else
             let keyP = keyLam.Parameters.[0]
             let keyCtx = makeCtx keyP.Type keyP.Name state.Plan
@@ -312,7 +315,7 @@ module internal GroupStages =
                     | :? ParameterExpression as p when p.Name = resKeyParamName || p.Name = keyP.Name -> true
                     | MemberAccess(:? ParameterExpression as p, _) when p.Name = resKeyParamName || p.Name = keyP.Name -> true
                     | _ -> false
-                let ctx: GroupFoldContext = { KeyLambda = keyLam; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; PreFilterLets = [] }
+                let ctx: GroupFoldContext = { KeyLambda = keyLam; ElemLambdaOpt = None; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] }
                 let groupParamName = if resLam.Parameters.Count >= 2 then resLam.Parameters.[1].Name else resLam.Parameters.[0].Name
                 match buildUnifiedGroupByPlan state.Plan ctx resLam.Body groupParamName isKeyArg rowShape with
                 | Some nextPlan ->
@@ -330,7 +333,7 @@ module internal GroupStages =
             | :? ParameterExpression as p when p.Name = resKeyParamName || p.Name = keyP.Name -> true
             | MemberAccess(:? ParameterExpression as p, _) when p.Name = resKeyParamName || p.Name = keyP.Name -> true
             | _ -> false
-        let ctx: GroupFoldContext = { KeyLambda = keyLam; ElemLambdaOpt = Some elemLam; HavingPreds = []; SortStages = []; PreFilterLets = [] }
+        let ctx: GroupFoldContext = { KeyLambda = keyLam; ElemLambdaOpt = Some elemLam; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] }
         let groupParamName = if resLam.Parameters.Count >= 2 then resLam.Parameters.[1].Name else resLam.Parameters.[0].Name
         match buildUnifiedGroupByPlan state.Plan ctx resLam.Body groupParamName isKeyArg rowShape with
         | Some nextPlan ->
@@ -362,10 +365,134 @@ module internal GroupStages =
         | None ->
             continueWith (fallback state) rowShape tail
 
-    /// A per-group slice (Take / Skip / ordering inside each group).
+    /// The rows of each group after the operators of a SelectMany over it (`groups.SelectMany(g => g.OrderBy(..).Take(3))`):
+    /// group after group in the order of the groups, those of one in the order the operators leave them, with the columns of
+    /// `plan`. Also the last selection of the operators (`g.Select(x => x.V)`), left to the caller. None when an operator
+    /// does not translate.
+    let private tryRowsOfGroups (plan: LogicalPlan) (rowShape: RowShape) (keySelector: LambdaExpression) (operators: LinqStage list) : (LogicalPlan * LambdaExpression option) option =
+        let columns = (SchemaInference.inferPlanSchema plan).ColumnNames
+        let contextOf (l: LambdaExpression) = StageContext.makeCtx rowShape l.Parameters.[0].Type l.Parameters.[0].Name plan
+        let row, group = CompilationScope.Current.FreshName "row", CompilationScope.Current.FreshName "group"
+        let ascending column = { SortOrder.Expr = ScalarExpr.Column column; Descending = false; NullsLast = false }
+        let ofGroup (value: ScalarExpr) (orders: SortOrder list) =
+            ScalarExpr.Cast(ScalarExpr.Window(value, [ ScalarExpr.Column group ], orders), LogicalTypes.Int64, false)
+        let count = ofGroup (ScalarExpr.Aggregation(AggKind.Len, None, false)) []
+        // `run` are the keys of the last OrderBy and its ThenBys, `ties` the order of the rows before it.
+        let rec apply (plan: LogicalPlan) (run: SortOrder list) (ties: SortOrder list) (selection: LambdaExpression option) (operators: LinqStage list) =
+            // The row's place in its group, from 1. The row number, the last key, counts down under a descending one: a window
+            // by keys of one direction is several times faster than one by mixed directions.
+            let place () =
+                let orders =
+                    match run with
+                    | { Descending = true; NullsLast = true } :: _ ->
+                        let down = ScalarExpr.Unary(UnaryOp.Negate, ScalarExpr.Cast(ScalarExpr.Column row, LogicalTypes.Int64, false))
+                        run @ List.take (ties.Length - 1) ties @ [ { Expr = down; Descending = true; NullsLast = true } ]
+                    | _ -> run @ ties
+                ofGroup (ScalarExpr.Function(ScalarFunction.CumCount, [ ScalarExpr.Column row; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32)) orders
+            let keep (comparison: BinaryOp) (place: ScalarExpr) (n: uint32) rest =
+                apply (LogicalPlan.Filter(plan, ScalarExpr.Binary(comparison, place, ScalarExpr.Literal(LiteralValue.Int64(int64 n))))) run ties selection rest
+            match operators with
+            | [] ->
+                let ordered = LogicalPlan.Sort(plan, ascending group :: run @ ties)
+                Some(LogicalPlan.Project(ordered, columns |> List.map (fun c -> c, ScalarExpr.Column c)), selection)
+            | LinqStage.Filter predicate :: rest when selection.IsNone ->
+                ExprTranslator.tryTranslateToScalar (contextOf predicate) predicate.Body
+                |> Option.bind (fun condition -> apply (LogicalPlan.Filter(plan, condition)) run ties None rest)
+            | LinqStage.Sort(key, isDesc, nullsLast, breaksTies) :: rest when selection.IsNone ->
+                RowStages.sortOrders (contextOf key) key isDesc nullsLast
+                |> Option.bind (fun orders ->
+                    if breaksTies then apply plan (run @ orders) ties None rest
+                    else apply plan orders (run @ ties) None rest)
+            | LinqStage.Project selector :: rest when selection.IsNone -> apply plan run ties (Some selector) rest
+            | LinqStage.Take n :: rest -> keep BinaryOp.LtEq (place ()) n rest
+            | LinqStage.Skip n :: rest -> keep BinaryOp.Gt (place ()) n rest
+            | LinqStage.TakeLast n :: rest -> keep BinaryOp.Lt (ScalarExpr.Binary(BinaryOp.Subtract, count, place ())) n rest
+            | LinqStage.SkipLast n :: rest -> keep BinaryOp.GtEq (ScalarExpr.Binary(BinaryOp.Subtract, count, place ())) n rest
+            | _ -> None
+        let key = keySelector.Parameters.[0]
+        tryExtractKeyScalars (StageContext.makeCtx rowShape key.Type key.Name plan) keySelector
+        |> Option.bind (fun keys ->
+            // A group is known by its first row: the groups come in that order.
+            let numbered = LogicalPlan.WithRowIndex(plan, row, Some 0u)
+            let grouped =
+                LogicalPlan.WithColumns(numbered, [ group, ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Min, Some(ScalarExpr.Column row), false), keys, []) ])
+            apply grouped [] [ ascending row ] None operators)
+
+    /// A lambda over a group and one of its rows as a lambda over the row alone, which gives the group's key. None when it
+    /// reads more of the group.
+    let private tryOverRow (keySelector: LambdaExpression) (selection: LambdaExpression option) (group: ParameterExpression) (element: ParameterExpression) (body: Expression) : LambdaExpression option =
+        let row = keySelector.Parameters.[0]
+        let elementValue, elementMembers =
+            match selection with
+            | Some s ->
+                let value = { new ExpressionVisitor() with override _.VisitParameter p = if obj.ReferenceEquals(p, s.Parameters.[0]) then row else p }.Visit s.Body
+                value, tryExtractMemberBindings value |> Option.defaultValue []
+            | None -> row :> Expression, []
+        let keyMembers = tryExtractMemberBindings keySelector.Body |> Option.defaultValue []
+        let isKey (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | MemberAccess(target, m) -> m.Name = "Key" && obj.ReferenceEquals(target, group)
+            | _ -> false
+        let memberOf (members: (string * Expression) list) (name: string) = members |> List.tryFind (fun (n, _) -> n = name) |> Option.map snd
+        let mutable readsGroup = false
+        let visitor =
+            { new ExpressionVisitor() with
+                override _.VisitMember node =
+                    let known =
+                        if isNull node.Expression then None
+                        elif isKey node then Some keySelector.Body
+                        elif isKey node.Expression then memberOf keyMembers node.Member.Name
+                        elif obj.ReferenceEquals(node.Expression, element) then memberOf elementMembers node.Member.Name
+                        else None
+                    match known with
+                    | Some value -> value
+                    | None -> base.VisitMember node
+                override _.VisitMethodCall node =
+                    match node with
+                    | MethodCall(m, null, [ pair ]) when (m.Name = "Fst" || m.Name = "Snd") && isKey pair && keyMembers.Length = 2 ->
+                        snd keyMembers.[if m.Name = "Fst" then 0 else 1]
+                    | _ -> base.VisitMethodCall node
+                override _.VisitParameter p =
+                    if obj.ReferenceEquals(p, element) then
+                        elementValue
+                    else
+                        if obj.ReferenceEquals(p, group) then readsGroup <- true
+                        p }
+        let body = visitor.Visit body
+        if readsGroup then None else Some(Expression.Lambda(body, row))
+
+    /// A SelectMany over the rows of each group: `(g, x) => ..` selects from the row and the key of its group.
     let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
-        match buildGroupPartitionSlicePlan state.Plan keySelector innerStages resSelOpt with
-        | Some nextPlan ->
-            continueWith { state with Plan = nextPlan } RowShape.Empty tail
+        // The stages over the rows, the result selector written into them. A row holding the group (`new { g, x }`, which
+        // query syntax makes for a later clause) is read part by part up to the selection that drops it.
+        let overRows (selection: LambdaExpression option) =
+            match resSelOpt with
+            | None -> Some((selection |> Option.map LinqStage.Project |> Option.toList) @ tail)
+            | Some result ->
+                let group, element = result.Parameters.[0], result.Parameters.[1]
+                let overRow = tryOverRow keySelector selection group element
+                match overRow result.Body with
+                | Some selector when obj.ReferenceEquals(selector.Body, selector.Parameters.[0]) -> Some tail
+                | Some selector -> Some(LinqStage.Project selector :: tail)
+                | None ->
+                    let pair = Expression.Lambda(result.Body, element, group)
+                    let written (l: LambdaExpression) = GroupJoinAndZipPlanning.tryComposeWithProjection pair l |> Option.bind (fun l -> overRow l.Body)
+                    let rec write (stages: LinqStage list) =
+                        let andRest stage rest = write rest |> Option.map (fun rest -> stage :: rest)
+                        match stages with
+                        | LinqStage.Project l :: rest -> written l |> Option.map (fun l -> LinqStage.Project l :: rest)
+                        | LinqStage.Filter l :: rest -> written l |> Option.bind (fun l -> andRest (LinqStage.Filter l) rest)
+                        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) :: rest ->
+                            written l |> Option.bind (fun l -> andRest (LinqStage.Sort(l, isDesc, nullsLast, breaksTies)) rest)
+                        | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as slice) :: rest -> andRest slice rest
+                        | _ -> None
+                    write tail
+        let planned =
+            tryRowsOfGroups state.Plan rowShape keySelector innerStages
+            |> Option.bind (fun (plan, selection) -> overRows selection |> Option.map (fun stages -> plan, stages))
+        match planned with
+        | Some(plan, stages) -> continueWith { state with Plan = plan } rowShape stages
         | None ->
+            CompilationScope.Current.FallbackReason <-
+                Some "A SelectMany over the elements of a group translates with Where, OrderBy / ThenBy, Take, Skip, TakeLast, SkipLast and a last Select inside, and a result that reads the element and the group's key."
             continueWith (fallback state) rowShape tail

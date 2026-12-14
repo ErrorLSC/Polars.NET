@@ -18,6 +18,8 @@ type CompiledPipeline =
         Compiled: CompiledLogicalQuery
         Stages: LinqStage list
         FallbackDiagnostic: string option
+        /// Whether LINQ-to-Objects only runs steps over the query's groups (CompilationScope.StepsOverGroups).
+        StepsOverGroups: bool
         Udfs: string list
         /// Whether translation ran part of the query (a subquery folded into a constant) against the data
         /// it read then. Such a pipeline is not cached: a hit would bind other tables to the folded value.

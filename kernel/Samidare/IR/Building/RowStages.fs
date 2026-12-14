@@ -241,46 +241,38 @@ module internal RowStages =
             CompilationScope.Current.FallbackReason <- Some $"The count of {operator} is not translated: {count}"
             continueWith (fallback state) rowShape tail
 
-    /// OrderBy / ThenBy over a key selector (ignored while the rows are groups).
-    let sort (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) (isDesc: bool) (nullsLast: bool) : CompiledLogicalQuery =
-        let makeCtx = StageContext.makeCtx rowShape
-        if env.IsGrouping then
-            continueWith state rowShape tail
-        else
-            let p = lam.Parameters.[0]
-            let ctx = makeCtx p.Type p.Name state.Plan
-            match ExprTranslator.tryTranslateToScalar ctx lam.Body with
-            | Some s ->
-                // An enum key sorts by its underlying values (a column of its names does not).
-                let s =
-                    match ScalarExprOps.tryEnumMapping lam.Body.Type with
-                    | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.Ordered, s, mapping)
-                    | None -> s
-                // A floating key sorts NaN as .NET does (see NaNSemantics.sortOrders).
-                let newOrders =
-                    NaNSemantics.sortOrders lam.Body.Type { SortOrder.Expr = s; Descending = isDesc; NullsLast = nullsLast }
-                let newPlan =
-                    match state.Plan with
-                    | LogicalPlan.Sort(input, prevOrders) ->
-                        LogicalPlan.Sort(input, prevOrders @ newOrders)
-                    | _ ->
-                        LogicalPlan.Sort(state.Plan, newOrders)
-                continueWith { state with Plan = newPlan } rowShape tail
-            | None ->
-                continueWith (fallback state) rowShape tail
+    /// The orders a key selector sorts by, or None when it does not translate.
+    let sortOrders (ctx: TranslationContext) (key: LambdaExpression) (isDesc: bool) (nullsLast: bool) : SortOrder list option =
+        ExprTranslator.tryTranslateToScalar ctx key.Body
+        |> Option.map (fun s ->
+            // An enum key sorts by its underlying values (a column of its names does not).
+            let s =
+                match ScalarExprOps.tryEnumMapping key.Body.Type with
+                | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.Ordered, s, mapping)
+                | None -> s
+            // A floating key sorts NaN as .NET does (see NaNSemantics.sortOrders).
+            NaNSemantics.sortOrders key.Body.Type { SortOrder.Expr = s; Descending = isDesc; NullsLast = nullsLast })
+
+    /// OrderBy over a key selector, or ThenBy (`breaksTies`), whose key joins those of the sort before it. Sorts are stable:
+    /// an OrderBy over sorted rows keeps their order where its key ties.
+    let sort (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) (isDesc: bool) (nullsLast: bool) (breaksTies: bool) : CompiledLogicalQuery =
+        let p = lam.Parameters.[0]
+        match sortOrders (StageContext.makeCtx rowShape p.Type p.Name state.Plan) lam isDesc nullsLast with
+        | Some newOrders ->
+            let newPlan =
+                match state.Plan with
+                | LogicalPlan.Sort(input, prevOrders) when breaksTies -> LogicalPlan.Sort(input, prevOrders @ newOrders)
+                | _ -> LogicalPlan.Sort(state.Plan, newOrders)
+            continueWith { state with Plan = newPlan } rowShape tail
+        | None ->
+            continueWith (fallback state) rowShape tail
 
     /// Order() / OrderDescending(): sorts by the first column.
     let sortDefault (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (isDesc: bool) (nullsLast: bool) : CompiledLogicalQuery =
         let cols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
         let targetCol = if cols.Length > 0 then cols.[0] else ""
         let newOrder = { SortOrder.Expr = ScalarExpr.Column targetCol; Descending = isDesc; NullsLast = nullsLast }
-        let newPlan =
-            match state.Plan with
-            | LogicalPlan.Sort(input, prevOrders) ->
-                LogicalPlan.Sort(input, prevOrders @ [ newOrder ])
-            | _ ->
-                LogicalPlan.Sort(state.Plan, [ newOrder ])
-        continueWith { state with Plan = newPlan } rowShape tail
+        continueWith { state with Plan = LogicalPlan.Sort(state.Plan, [ newOrder ]) } rowShape tail
 
     /// DistinctBy over plain columns.
     let distinctBy (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =

@@ -123,6 +123,8 @@ module AggTranslator =
             /// The orderings of OrderBy / ThenBy, as LINQ orders: nulls first ascending and last descending,
             /// NaN before the numbers (NaNSemantics.sortOrders).
             SortKeys: SortOrder list
+            /// The orderings before the last OrderBy, which break its ties, the latest first.
+            EarlierKeys: SortOrder list
             Slice: (int64 option * int64 option) option
         }
 
@@ -183,6 +185,7 @@ module AggTranslator =
                     Filter = None
                     IsDistinct = false
                     SortKeys = []
+                    EarlierKeys = []
                     Slice = None
                 }
 
@@ -229,7 +232,7 @@ module AggTranslator =
             |> Option.bind (fun prev ->
                 resolveKeyExpr scalarColOpt rowShape prev keySelector
                 |> Option.map (fun keyExpr ->
-                    { prev with SortKeys = linqSortOrders keySelector.Body.Type keyExpr isDesc }))
+                    { prev with SortKeys = linqSortOrders keySelector.Body.Type keyExpr isDesc; EarlierKeys = prev.SortKeys @ prev.EarlierKeys }))
 
         | ThenBy(source, keySelector, isDesc) ->
             evalGroupSeq groupParamName scalarColOpt wholeRowStructOpt rowShape source
@@ -243,7 +246,7 @@ module AggTranslator =
             |> Option.bind (fun prev ->
                 prev.Target
                 |> Option.map (fun t ->
-                    { prev with SortKeys = linqSortOrders elementType t isDesc }))
+                    { prev with SortKeys = linqSortOrders elementType t isDesc; EarlierKeys = prev.SortKeys @ prev.EarlierKeys }))
 
         | Take(source, countExpr) ->
             evalGroupSeq groupParamName scalarColOpt wholeRowStructOpt rowShape source
@@ -278,18 +281,19 @@ module AggTranslator =
         match resolved.Target with
         | None -> None
         | Some initialTarget ->
+            let sortKeys = resolved.SortKeys @ resolved.EarlierKeys
             // 1. Filter
             let targetAfterFilter, sortKeysAfterFilter =
                 match resolved.Filter with
                 | Some f ->
                     let filteredTarget = ScalarExpr.Function(ScalarFunction.Filter, [ initialTarget; f ], LogicalType.Unknown)
                     let filteredSortKeys =
-                        resolved.SortKeys
+                        sortKeys
                         |> List.map (fun sk ->
                             { sk with Expr = ScalarExpr.Function(ScalarFunction.Filter, [ sk.Expr; f ], LogicalType.Unknown) })
                     filteredTarget, filteredSortKeys
                 | None ->
-                    initialTarget, resolved.SortKeys
+                    initialTarget, sortKeys
 
             // 2. SortBy
             let targetAfterSort =

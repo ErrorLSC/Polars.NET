@@ -69,6 +69,7 @@
     <Compile Include="SubqueryGraftingTests.fs" />
     <Compile Include="QueryOptionSemanticsTests.fs" />
     <Compile Include="QueryCoreFunctionTests.fs" />
+    <Compile Include="QueryGroupResultTests.fs" />
     <Compile Include="QueryConstantAggregateTests.fs" />
     <Compile Include="QueryFunctionTests.fs" />
     <Compile Include="DisplayTests.fs" />
