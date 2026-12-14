@@ -876,88 +876,183 @@ module internal PipelineStageParser =
         else
             None
 
-    /// A SelectMany from groups to a query of its own (`g => orders.Where(o => o.CustomerId == g.Key).Take(3)`), over a row
-    /// for each group: the parts of its key and the aggregates of its elements that the lambdas read,
-    /// `groups.Select(g => (g.Key, g.Count())).SelectMany(row => .., (row, o) => ..)`. None when a lambda reads the group in
-    /// another way (its elements), or more than 7 parts of it.
-    let private tryGroupsAsRows (mc: MethodCallExpression) : Expression option =
-        let isGrouping (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<System.Linq.IGrouping<_, _>>
-        match mc with
-        | MethodCall(m, null, source :: CleanLambda collection :: rest) when
-            m.Name = "SelectMany" && m.DeclaringType = typeof<System.Linq.Queryable> && rest.Length <= 1
-            && collection.Parameters.Count = 1 && isGrouping collection.Parameters.[0].Type
-            ->
-            let group = collection.Parameters.[0]
-            let resultOpt = match rest with [ CleanLambda result ] -> Some result | _ -> None
-            if FSharpAst.referencesParameter group (sequenceRoot collection.Body) || (resultOpt.IsNone && not rest.IsEmpty) then
-                None
-            else
-                // The result selector names the group by a parameter of its own.
-                let onGroup (lambda: LambdaExpression) =
-                    let own = lambda.Parameters.[0]
-                    { new ExpressionVisitor() with
-                        override _.VisitParameter p = if obj.ReferenceEquals(p, own) then group else p }.Visit lambda.Body
-                let sequence = collection.Body
-                let resultBody = resultOpt |> Option.map onGroup
-                let rec isKeyPart (e: Expression) =
+    /// The SelectMany in a chain of operators that goes from groups to a query of its own, its root not the group.
+    let rec private groupsSelectMany (e: Expression) : MethodCallExpression option =
+        match e with
+        | :? MethodCallExpression as mc when isNull mc.Object && mc.Method.DeclaringType = typeof<System.Linq.Queryable> && mc.Arguments.Count > 0 ->
+            let isOne =
+                match List.ofSeq mc.Arguments with
+                | _ :: CleanLambda collection :: _ when mc.Method.Name = "SelectMany" && collection.Parameters.Count = 1 ->
+                    let group = collection.Parameters.[0]
+                    group.Type.IsGenericType && group.Type.GetGenericTypeDefinition() = typedefof<System.Linq.IGrouping<_, _>>
+                    && not (FSharpAst.referencesParameter group (sequenceRoot collection.Body))
+                | _ -> false
+            if isOne then Some mc else groupsSelectMany mc.Arguments.[0]
+        | _ -> None
+
+    /// A query with a SelectMany from groups to a query of its own (`from g in groups from o in orders.Where(o => o.Id == g.Key)`)
+    /// over a row for each group: the parts of its key and the aggregates of its elements that the SelectMany and the steps
+    /// after it read, `groups.Select(g => (g.Key, g.Count())).SelectMany(row => .., (row, o) => ..)`. A row holding the
+    /// group (`new { g, o }`, which query syntax makes for a later clause) holds that row in its place: its type is
+    /// generic in its members. None when the group is read in another way (its elements, the whole group in the result),
+    /// or more than 7 parts of it.
+    let private (|GroupsAsRows|_|) (root: Expression) : Expression option =
+        match groupsSelectMany root with
+        | None -> None
+        | Some selectMany ->
+            let source = selectMany.Arguments.[0]
+            let groupType = (ClrTypeHelper.TryGetEnumerableElementType source.Type)
+            let group = Expression.Parameter(groupType, "group")
+            let rec mentions (t: Type) = t = groupType || (t.IsGenericType && t.GetGenericArguments() |> Array.exists mentions)
+            // Every value of the type is the group the rows hold: a step that makes other groups of the type is refused.
+            let rec isGroup (e: Expression) =
+                match e with
+                | :? ParameterExpression -> e.Type = groupType
+                | MemberAccess(target, _) -> e.Type = groupType && not (isNull target)
+                | _ -> false
+            // A key of several values read whole (`new { g.Key, o.Total }`) is the object of its members.
+            let isWholeKey (e: Expression) =
+                match e with
+                | MemberAccess(target, m) -> m.Name = "Key" && not (isNull target) && isGroup target && e.Type.Name.Contains "AnonymousType"
+                | _ -> false
+            let root =
+                { new ExpressionVisitor() with
+                    override _.Visit node = if obj.ReferenceEquals(node, source) then node else base.Visit node
+                    override _.VisitMember node =
+                        if isWholeKey node then
+                            let members = node.Type.GetConstructors().[0].GetParameters() |> Array.map (fun p -> node.Type.GetProperty p.Name)
+                            let values = members |> Array.map (fun m -> Expression.Property(node, m) :> Expression)
+                            Expression.New(node.Type.GetConstructors().[0], values, members |> Array.map (fun m -> m :> MemberInfo))
+                        elif not (isNull node.Expression) && isWholeKey node.Expression then
+                            node
+                        else
+                            base.VisitMember node }.Visit root
+            /// The group a part is read from.
+            let tryPart (e: Expression) : Expression option =
+                let rec keyOf (e: Expression) =
                     match e with
-                    | MemberAccess(target, m) when not (isNull target) ->
-                        (m.Name = "Key" && obj.ReferenceEquals(target, group)) || isKeyPart target
-                    | _ -> false
-                let isPart (e: Expression) =
-                    ClrTypeHelper.IsScalarType e.Type
-                    && (isKeyPart e
-                        || (match e with
-                            | :? MethodCallExpression as call ->
-                                isNull call.Object && call.Arguments.Count > 0
-                                && obj.ReferenceEquals(sequenceRoot call.Arguments.[0], group)
-                                && ExpressionPatterns.freeParameters e = Set.singleton group.Name
-                            | _ -> false))
-                // Every part once: `g.Key` in the sequence and in the result is one column.
-                let parts = ResizeArray<Expression>()
-                let indexOf (part: Expression) =
-                    match parts.FindIndex(fun known -> known.Type = part.Type && known.ToString() = part.ToString()) with
-                    | -1 ->
-                        parts.Add part
-                        parts.Count - 1
-                    | index -> index
-                let replaceParts (field: int -> Expression -> Expression) (e: Expression) =
-                    { new ExpressionVisitor() with
-                        override this.Visit node =
-                            match node with
-                            | null -> null
-                            | part when isPart part -> field (indexOf part) part
-                            | _ -> base.Visit node }.Visit e
-                // Once to collect the parts, which the row's type is made of, then to read them from the row.
-                for body in sequence :: Option.toList resultBody do
-                    replaceParts (fun _ part -> part) body |> ignore
-                if parts.Count = 0 || parts.Count > 7 then
+                    | MemberAccess(target, m) when not (isNull target) -> if m.Name = "Key" && isGroup target then Some target else keyOf target
+                    | _ -> None
+                if isNull e || not (ClrTypeHelper.IsScalarType e.Type) then
                     None
                 else
-                    let types = [| for part in parts -> part.Type |]
-                    let rowType = Type.GetType($"System.ValueTuple`{parts.Count}").MakeGenericType types
-                    let row = Expression.Parameter(rowType, group.Name)
-                    let overRow = replaceParts (fun index _ -> Expression.Field(row, $"Item{index + 1}") :> Expression)
-                    let sequence, resultBody = overRow sequence, resultBody |> Option.map overRow
-                    if sequence :: Option.toList resultBody |> List.exists (FSharpAst.referencesParameter group) then
-                        None
-                    else
-                        let elementType = ClrTypeHelper.TryGetEnumerableElementType sequence.Type
-                        let rows =
-                            Expression.Call(typeof<System.Linq.Queryable>, "Select", [| group.Type; rowType |], source,
-                                Expression.Quote(Expression.Lambda(Expression.New(rowType.GetConstructor types, parts), group)))
-                        let collectionType = typedefof<Func<_, _>>.MakeGenericType(rowType, typedefof<seq<_>>.MakeGenericType elementType)
-                        let collection = Expression.Quote(Expression.Lambda(collectionType, sequence, row)) :> Expression
-                        match resultOpt, resultBody with
-                        | Some result, Some body ->
-                            let selector = Expression.Quote(Expression.Lambda(body, row, result.Parameters.[1])) :> Expression
-                            Some(Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", [| rowType; result.Parameters.[1].Type; body.Type |], rows, collection, selector))
-                        | _ -> Some(Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", [| rowType; elementType |], rows, collection))
-        | _ -> None
+                    match e with
+                    | :? MethodCallExpression as call when isNull call.Object && call.Arguments.Count > 0 ->
+                        Some(sequenceRoot call.Arguments.[0]) |> Option.filter isGroup
+                    | _ -> keyOf e
+            /// The part read from `group`, whatever the path to the group was.
+            let ofGroup (part: Expression) =
+                { new ExpressionVisitor() with
+                    override _.Visit node = if not (isNull node) && isGroup node then group else base.Visit node }.Visit part
+            let parts = ResizeArray<Expression>()
+            let indexOf (part: Expression) =
+                let part = ofGroup part
+                parts.FindIndex(fun known -> known.Type = part.Type && known.ToString() = part.ToString())
+
+            let mutable readsOtherwise = mentions root.Type
+            let collector =
+                { new ExpressionVisitor() with
+                    override _.Visit node =
+                        match tryPart node with
+                        | Some _ ->
+                            if ExpressionPatterns.freeParameters (ofGroup node) <> Set.singleton group.Name then readsOtherwise <- true
+                            elif indexOf node < 0 then parts.Add(ofGroup node)
+                            node
+                        | None when isNull node || obj.ReferenceEquals(node, source) -> node
+                        | None ->
+                            if mentions node.Type then
+                                match node with
+                                | :? ParameterExpression | :? NewExpression | :? LambdaExpression -> ()
+                                | MemberAccess(target, _) when not (isNull target) && mentions target.Type -> ()
+                                | Unary(ExpressionType.Quote, _) -> ()
+                                // Not the first to make groups of the type.
+                                | :? MethodCallExpression as call when call.Arguments |> Seq.exists (fun a -> mentions a.Type) -> ()
+                                | _ -> readsOtherwise <- true
+                            // The group as a value of its own: only a row may hold it.
+                            match node with
+                            | :? NewExpression
+                            | :? MemberExpression
+                            | :? LambdaExpression
+                            | :? ParameterExpression -> ()
+                            | Unary(_, operand) when isGroup operand -> readsOtherwise <- true
+                            | :? BinaryExpression as b when isGroup b.Left || isGroup b.Right -> readsOtherwise <- true
+                            | :? MethodCallExpression as call when not (isNull call.Object) && mentions call.Object.Type || call.Arguments |> Seq.exists isGroup ->
+                                readsOtherwise <- true
+                            | _ -> ()
+                            base.Visit node
+                    override _.VisitNew node =
+                        if not (mentions node.Type) && node.Arguments |> Seq.exists (fun a -> mentions a.Type) then readsOtherwise <- true
+                        base.VisitNew node
+                    override _.VisitMember node =
+                        // A member of the group that is no scalar (a key of several values, whole).
+                        if not (isNull node.Expression) && isGroup node.Expression then readsOtherwise <- true
+                        base.VisitMember node }
+            collector.Visit root |> ignore
+
+            if readsOtherwise || parts.Count = 0 || parts.Count > 7 then
+                None
+            else
+                let types = [| for part in parts -> part.Type |]
+                let rowType = Type.GetType($"System.ValueTuple`{parts.Count}").MakeGenericType types
+                let rec mapped (t: Type) =
+                    if t = groupType then rowType
+                    elif mentions t then t.GetGenericTypeDefinition().MakeGenericType(t.GetGenericArguments() |> Array.map mapped)
+                    else t
+                let rows =
+                    Expression.Call(typeof<System.Linq.Queryable>, "Select", [| groupType; rowType |], source,
+                        Expression.Quote(Expression.Lambda(Expression.New(rowType.GetConstructor types, parts), group)))
+                let parameters = Dictionary<ParameterExpression, ParameterExpression>(HashIdentity.Reference)
+                let rewriter =
+                    { new ExpressionVisitor() with
+                        override this.Visit node =
+                            if obj.ReferenceEquals(node, source) then
+                                rows
+                            else
+                                match tryPart node with
+                                | Some groupRead -> Expression.Field(this.Visit groupRead, $"Item{indexOf node + 1}")
+                                | None -> base.Visit node
+                        override _.VisitParameter node =
+                            if not (mentions node.Type) then
+                                node
+                            else
+                                match parameters.TryGetValue node with
+                                | true, known -> known
+                                | _ ->
+                                    let parameter = Expression.Parameter(mapped node.Type, node.Name)
+                                    parameters.[node] <- parameter
+                                    parameter
+                        override this.VisitMember node =
+                            if isNull node.Expression || not (mentions node.Expression.Type) then base.VisitMember node
+                            else Expression.PropertyOrField(this.Visit node.Expression, node.Member.Name)
+                        override this.VisitNew node =
+                            if not (mentions node.Type) then
+                                base.VisitNew node
+                            else
+                                let t = mapped node.Type
+                                let arguments = node.Arguments |> Seq.map this.Visit |> Array.ofSeq
+                                let constructor' = t.GetConstructor(arguments |> Array.map _.Type)
+                                if isNull node.Members then
+                                    Expression.New(constructor', arguments)
+                                else
+                                    Expression.New(constructor', arguments, node.Members |> Seq.map (fun m -> t.GetMember(m.Name).[0]))
+                        override this.VisitLambda<'T>(node: Expression<'T>) =
+                            let parameters = node.Parameters |> Seq.map (fun p -> this.Visit p :?> ParameterExpression) |> Array.ofSeq
+                            Expression.Lambda(mapped node.Type, this.Visit node.Body, parameters)
+                        override this.VisitUnary node =
+                            if node.NodeType = ExpressionType.Quote then Expression.Quote(this.Visit node.Operand) else base.VisitUnary node
+                        override this.VisitMethodCall node =
+                            let generics = if node.Method.IsGenericMethod then node.Method.GetGenericArguments() else [||]
+                            if generics |> Array.exists mentions then
+                                Expression.Call(node.Method.GetGenericMethodDefinition().MakeGenericMethod(generics |> Array.map mapped), node.Arguments |> Seq.map this.Visit)
+                            else
+                                base.VisitMethodCall node }
+                Some(rewriter.Visit root)
 
     let rec flattenStages (e: Expression) (acc: LinqStage list) : LinqStage list =
         match e with
         | null -> fuseSortStages acc
+        // Asked of the whole query, as the steps after the SelectMany change with it.
+        | GroupsAsRows rows when acc.IsEmpty -> flattenStages rows []
         | MethodCall(m, null, [ source; StripQuotes(:? LambdaExpression as l) ]) when
             l.Parameters.Count = 2 && (m.Name = "Select" || m.Name = "Where" || m.Name = "TakeWhile" || m.Name = "SkipWhile")
             ->
@@ -1217,8 +1312,6 @@ module internal PipelineStageParser =
 
         | MethodCall(m, null, [ first; second; StripQuotes(:? LambdaExpression as keySel) ]) when m.Name = "UnionBy" ->
             flattenStages first (LinqStage.Union(second, Some keySel) :: acc)
-
-        | :? MethodCallExpression as mc when (tryGroupsAsRows mc).IsSome -> flattenStages (tryGroupsAsRows mc).Value acc
 
         // A SelectMany over an independent sequence the outer row filters or projects: a cross join and filters; with
         // DefaultIfEmpty and key equalities, a left join.

@@ -48,6 +48,8 @@ public class LinqSubqueryWholeElementTests
     private static readonly Dictionary<string, Func<IQueryable<Outer>, IQueryable<Item>, IQueryable<object?>>> Alone = new()
     {
         ["alone"] = (q, r) => q.Select(x => r.Where(y => y.Key == x.Key).FirstOrDefault()),
+        ["alone, by a position"] = (q, r) => q.Select((x, i) => r.Where(y => y.Key == x.Key).OrderBy(y => y.Value).FirstOrDefault()),
+        ["alone, chosen by the position"] = (q, r) => q.Select((x, i) => r.Where(y => y.Value == i).FirstOrDefault()),
         ["alone, after a let"] = (q, r) => from x in q let k = x.Key + 2 select r.Where(y => y.Key == k).FirstOrDefault(),
         ["held, then alone"] = (q, r) => q.Select(x => new { x.Id, V = r.Where(y => y.Key == x.Key).FirstOrDefault() }).Select(t => t.V),
         ["an object alone"] = (q, r) => q.Select(x => r.Where(y => y.Key == x.Key).Select(y => new { y.Value, y.Name }).FirstOrDefault()),

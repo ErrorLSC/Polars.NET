@@ -46,6 +46,26 @@ module internal StageContext =
     let clientMap (rowShape: RowShape) (lam: LambdaExpression) (state: CompiledLogicalQuery) : CompiledLogicalQuery =
         appendClientOp rowShape (ClientRowOp.Map(PipelineStageParser.compileToBoxedFunc lam, lam)) state
 
+    /// Splits a join result selector `(o, i) => body` that cannot be projected natively into a transparent
+    /// `(o, i) => (o, i)` join followed by `t => body[o := t.Item1, i := t.Item2]`. The projection stage then
+    /// runs it natively where it can and as a client map otherwise, instead of the selector being dropped. A lambda over a
+    /// row and its position splits alike.
+    let splitResultSelector (resSel: LambdaExpression) : LambdaExpression * LambdaExpression =
+        let o, i = resSel.Parameters.[0], resSel.Parameters.[1]
+        let tupleType = typedefof<ValueTuple<_, _>>.MakeGenericType(o.Type, i.Type)
+        let tupleSel = Expression.Lambda(Expression.New(tupleType.GetConstructor([| o.Type; i.Type |]), o, i), [| o; i |])
+        let row = Expression.Parameter(tupleType, "__joinRow")
+        let item1 = Expression.Field(row, "Item1") :> Expression
+        let item2 = Expression.Field(row, "Item2") :> Expression
+        let body =
+            { new ExpressionVisitor() with
+                override _.VisitParameter(p: ParameterExpression) =
+                    if obj.ReferenceEquals(p, o) then item1
+                    elif obj.ReferenceEquals(p, i) then item2
+                    else p :> Expression
+            }.Visit(resSel.Body)
+        tupleSel, Expression.Lambda(body, [| row |])
+
     /// A translation context for a lambda parameter of type `t` over the rows of `plan`.
     let makeCtx (rowShape: RowShape) (t: Type) (pName: string) (plan: LogicalPlan) =
         let cols = (SchemaInference.inferPlanSchema plan).ColumnNames

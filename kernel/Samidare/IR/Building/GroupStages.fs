@@ -266,7 +266,7 @@ module internal GroupStages =
             | LinqStage.Lateral _ ->
                 // The stage parser turns the groups into rows of their keys and aggregates where the lambdas read no more.
                 CompilationScope.Current.FallbackReason <-
-                    Some "A SelectMany from groups to another query reads the group itself (its elements, the whole group kept for a later step, or more than 7 of its values). Select what is needed first: .Select(g => new { g.Key, Count = g.Count() }), in query syntax 'select new { g.Key, Count = g.Count() } into g'."
+                    Some "A SelectMany from groups to another query reads the group itself (its elements, the whole group in the result, or more than 7 of its values). Select what is needed first: .Select(g => new { g.Key, Count = g.Count() }), in query syntax 'select new { g.Key, Count = g.Count() } into g'."
             | _ -> ()
             continueWith (fallback state) rowShape (otherHead :: otherTail)
 

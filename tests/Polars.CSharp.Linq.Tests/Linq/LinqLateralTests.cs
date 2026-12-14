@@ -110,6 +110,27 @@ public class LinqLateralTests
         ["ordered afterwards"] = (q, r) => from x in q group x by x.A into g select new { g.Key, N = g.Count() } into g from y in r.Where(y => y.B == g.Key).Take(2) orderby y.C, g.Key select new Pair(g.Key * 10 + g.N, y.C),
     };
 
+    /// <summary>The group read by clauses after the rows chosen for it: query syntax keeps it beside them.</summary>
+    private static readonly Dictionary<string, Func<IQueryable<ClashRow>, IQueryable<ClashRow>, IQueryable<Pair>>> GroupsKept = new()
+    {
+        ["ordered by its key"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(2) orderby y.C descending, g.Key select new Pair(g.Key, y.C),
+        ["filtered by an aggregate"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(2) where g.Count() > 1 && y.A > 1 select new Pair(g.Key, y.C),
+        ["a let of an aggregate"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(2) let s = g.Sum(x => x.C) + y.C where s > 5 select new Pair(g.Key * 100 + s, y.A),
+        ["another query after it"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(1) from z in q.Where(z => z.C > y.B && z.A == g.Key).OrderBy(z => z.C).ThenBy(z => z.B).Take(2) orderby g.Max(x => x.B), g.Key, z.C select new Pair(g.Key * 10 + y.A, z.C * 10 + g.Count()),
+        ["joined after it"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(1) join z in q on g.Key equals z.B orderby g.Key, z.C, z.A select new Pair(g.Key * 10 + y.A, z.C + g.Min(x => x.C)),
+        ["grouped again"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(2) group g.Count() by y.C into h orderby h.Key select new Pair(h.Key, h.Sum()),
+        ["by a key of two"] = (q, r) => from x in q group x by new { x.A, x.B } into g from y in r.Where(y => y.B == g.Key.A).Take(1) orderby g.Key.B, g.Key.A select new Pair(g.Key.A, g.Key.B),
+        ["a limit after it"] = (q, r) => (from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key) orderby g.Key descending, y.C select new Pair(g.Key, y.C)).Skip(1).Take(3),
+        ["or nothing"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(1).DefaultIfEmpty() orderby g.Key select new Pair(g.Key, y == null ? -1 : y.A),
+        ["kept by a member"] = (q, r) => q.GroupBy(x => x.A).SelectMany(g => r.Where(y => y.B == g.Key).Take(2), (g, y) => new { Group = g, y.C }).Where(t => t.Group.Count() < 3).Select(t => new Pair(t.Group.Key, t.C)),
+    };
+
+    public static TheoryData<string> GroupKeptShapes => [.. GroupsKept.Keys];
+
+    [Theory]
+    [MemberData(nameof(GroupKeptShapes))]
+    public void A_group_read_after_the_rows_chosen_for_it(string shape) => Same(Rows, Others, GroupsKept[shape]);
+
     public static TheoryData<string> GroupShapes => [.. OfGroups.Keys];
 
     [Theory]
@@ -195,7 +216,7 @@ public class LinqLateralTests
     [Fact]
     public void Over_no_rows()
     {
-        foreach (var query in Pairs.Values.Concat(Counts.Values).Concat(Given.Values).Concat(OfGroups.Values))
+        foreach (var query in Pairs.Values.Concat(Counts.Values).Concat(Given.Values).Concat(OfGroups.Values).Concat(GroupsKept.Values))
         {
             Same([], Others, query);
             Same(Rows, [], query);
@@ -237,6 +258,14 @@ public class LinqLateralTests
         Same(readings, readings, (q, r) => from x in q from y in r.Where(y => y.Value <= x.Value && y.Key == x.Key).OrderByDescending(y => y.Id).Take(2) select new Pair(x.Id, y.Id));
     }
 
+    /// <summary>A key of several values is an object in the result, its members values of the row.</summary>
+    [Fact]
+    public void A_group_key_of_several_values_read_whole()
+    {
+        Same(Rows, Others, (q, r) => from x in q group x by new { x.A, x.B } into g from y in r.Where(y => y.B == g.Key.A).Take(1) select new { g.Key, y.C });
+        Same(Rows, Others, (q, r) => from x in q group x by new { x.A, x.B } into g from y in r.Where(y => y.B == g.Key.A).Take(2) orderby y.C, g.Key.B select new { g.Key, N = g.Count(), y.C });
+    }
+
     /// <summary>What has no plan says so, instead of failing on the outer row's name.</summary>
     [Fact]
     public void What_does_not_translate_is_named()
@@ -247,9 +276,16 @@ public class LinqLateralTests
         Refused(q.SelectMany(x => q.Where(y => y.B == x.A).OrderBy(y => y.C, Comparer<int>.Default).Take(1), (x, y) => new Pair(x.A, y.A)), "The sequence of a SelectMany reads the outer row", "OrderBy");
         Refused(q.SelectMany(x => q.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Other(x)), (x, y) => new Pair(x.A, y.A)), "the value of DefaultIfEmpty", "Other(x)");
         Refused(q.GroupBy(x => x.A).SelectMany(g => q.Where(y => g.Any(x => x.B == y.B)).Take(1), (g, y) => new Pair(g.Key, y.A)), "reads the group itself", ".Select(g => new { g.Key");
-        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C, g.Key select new Pair(g.Key, y.C), "reads the group itself", "into g");
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) where g.Any(x => x.B == y.B) select new Pair(g.Key, y.C), "reads the group itself", "into g");
+        // An aggregate that reads another row too, and groups of the same type from elsewhere.
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C select new Pair(g.Sum(x => x.B * y.B), y.C));
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C select new Pair(q.GroupBy(x => x.A).Where(h => h.Key > g.Key).Count(), y.C));
+        Refused(from x in q group x by x.A into g from h in q.GroupBy(x => x.B).Where(h => h.Key == g.Key) select new Pair(g.Count(), h.Count()));
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C select new Pair(g.Select(x => x.B + y.B).Sum(), y.C), "reads the group itself");
 
-        static void Refused(IQueryable<Pair> query, params string[] reasons)
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) select new { g, y.C }, "reads the group itself");
+
+        static void Refused<T>(IQueryable<T> query, params string[] reasons)
         {
             string message = Assert.Throws<PolarsPushdownException>(() => query.ToArray()).Message;
             Assert.All(reasons, reason => Assert.Contains(reason, message));

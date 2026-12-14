@@ -130,26 +130,30 @@ module internal RowStages =
                 |> Option.orElseWith (fun () -> translate () |> Option.map select)
                 |> Option.map (fun plan -> plan, RowShape.Empty))
 
+    /// A selector whose body is the whole element of a subquery: read natively as the one member of a row, and taken from
+    /// that row on the client, as it may be null. None for another selector, or one that does not translate.
+    let private tryElementFromRow (state: CompiledLogicalQuery) (rowShape: RowShape) (ownColumns: string list) (lam: LambdaExpression) : CompiledLogicalQuery option =
+        if not (isSubqueryElement lam.Body) then
+            None
+        else
+            let rowType = typedefof<ValueTuple<_>>.MakeGenericType lam.Body.Type
+            let wrapped = Expression.Lambda(Expression.New(rowType.GetConstructor [| lam.Body.Type |], lam.Body), lam.Parameters)
+            tryProject state rowShape ownColumns wrapped
+            |> Option.map (fun (plan, shape) ->
+                let row = Expression.Parameter(rowType, "row")
+                clientMap shape (Expression.Lambda(Expression.Field(row, "Item1"), row)) { state with Plan = plan })
+
     /// Select: a native projection, an entity reshaping, or a client projection.
     let project (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
         match tryProject state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames lam with
         | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
         | None ->
-            // The whole element of a subquery is read as the one member of a row, and taken from it: it may be null.
-            let held =
-                if isSubqueryElement lam.Body then
-                    let rowType = typedefof<ValueTuple<_>>.MakeGenericType lam.Body.Type
-                    let wrapped = Expression.Lambda(Expression.New(rowType.GetConstructor [| lam.Body.Type |], lam.Body), lam.Parameters)
-                    tryProject state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames wrapped
-                    |> Option.map (fun (plan, shape) ->
-                        let row = Expression.Parameter(rowType, "row")
-                        clientMap shape (Expression.Lambda(Expression.Field(row, "Item1"), row)) { state with Plan = plan })
-                else
-                    None
+            let held = tryElementFromRow state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames lam
             continueWith (held |> Option.defaultWith (fun () -> clientMap rowShape lam state)) RowShape.Empty tail
 
     /// Select, Where, TakeWhile or SkipWhile by a lambda over the row and its position: the position is a column of the
-    /// rows while the lambda runs. What does not translate is left to LINQ to Objects, as a client step sees no position.
+    /// rows while the lambda runs. A lambda that does not translate so, or holds a subquery, runs as the plain operator over
+    /// the pairs of a row and its position.
     let positional (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (operator: string) (lam: LambdaExpression) : CompiledLogicalQuery =
         let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
         let position = CompilationScope.Current.FreshName "position"
@@ -159,23 +163,27 @@ module internal RowStages =
                 [ position, ScalarExpr.Cast(ScalarExpr.Column position, LogicalTypes.Int32, false) ])
         let row, index = lam.Parameters.[0], lam.Parameters.[1]
         let columnOf (name: string) (t: Type) = Expression.Parameter(t, $"__key_col_{name}") :> Expression
-        let body =
-            { new ExpressionVisitor() with
-                override _.VisitParameter(p: ParameterExpression) =
-                    if obj.ReferenceEquals(p, index) then
-                        columnOf position p.Type
-                    elif obj.ReferenceEquals(p, row) && ClrTypeHelper.IsSupportedSimpleType p.Type then
-                        // A sequence of single values: beside the position its one column needs its name.
-                        match columns with
-                        | [ column ] -> columnOf column p.Type
-                        | _ -> p
-                    else
-                        p }.Visit lam.Body
-        let overRow = Expression.Lambda(body, row)
+        let overPosition (lambda: LambdaExpression) =
+            let body =
+                { new ExpressionVisitor() with
+                    override _.VisitParameter(p: ParameterExpression) =
+                        if obj.ReferenceEquals(p, index) then
+                            columnOf position p.Type
+                        elif obj.ReferenceEquals(p, row) && ClrTypeHelper.IsSupportedSimpleType p.Type then
+                            // A sequence of single values: beside the position its one column needs its name.
+                            match columns with
+                            | [ column ] -> columnOf column p.Type
+                            | _ -> p
+                        else
+                            p }.Visit lambda.Body
+            Expression.Lambda(body, row)
+        let overRow = overPosition lam
         let numberedState = { state with Plan = numbered }
         let withoutPosition (plan: LogicalPlan) = LogicalPlan.Project(plan, columns |> List.map (fun c -> c, ScalarExpr.Column c))
-        let translated =
+        let direct =
             match operator with
+            // The position read inside a subquery is a value of the row around it.
+            | _ when SubqueryPatterns.containsSubquery lam.Body -> None
             | "Select" ->
                 match ExpressionPatterns.unwrap lam.Body with
                 | :? ParameterExpression as p when obj.ReferenceEquals(p, row) -> Some(state.Plan, rowShape)
@@ -184,14 +192,24 @@ module internal RowStages =
             | _ ->
                 tryTakeSkipWhile numberedState rowShape (operator = "SkipWhile") overRow
                 |> Option.map (fun plan -> withoutPosition plan, rowShape)
-        match translated with
+        match direct with
         | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
         | None ->
-            let scope = CompilationScope.Current
-            let detail = match scope.FallbackReason with Some reason -> $" ({reason})" | None -> ""
-            scope.FallbackReason <-
-                Some $"The lambda of {operator} takes the row's position, and the engine cannot run it{detail}. Select the position beside the row first: .Select((x, i) => new {{ x, i }})"
-            continueWith (fallback state) rowShape tail
+            let beside, ofPair = splitResultSelector lam
+            let pair = overPosition beside
+            match tryProject numberedState rowShape columns pair with
+            | Some(plan, shape) ->
+                let toRow () =
+                    let p = ofPair.Parameters.[0]
+                    LinqStage.Project(Expression.Lambda(Expression.Field(p, "Item1"), p))
+                let steps =
+                    match operator with
+                    | "Select" -> [ LinqStage.Project ofPair ]
+                    | "Where" -> [ LinqStage.Filter ofPair; toRow () ]
+                    | "TakeWhile" -> [ LinqStage.TakeWhile ofPair; toRow () ]
+                    | _ -> [ LinqStage.SkipWhile ofPair; toRow () ]
+                continueWith { state with Plan = plan } shape (steps @ tail)
+            | None -> continueWith (fallback state) rowShape tail
 
     /// Of the plan's last `last` rows, those before position `until` of them all.
     let takeLastUntil (plan: LogicalPlan) (last: uint32) (until: int) : LogicalPlan =

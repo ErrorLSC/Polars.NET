@@ -90,22 +90,32 @@ public class LinqPositionTests
         Same(Rows, Others, (q, r) => q.Where((x, i) => Own(x.A) > i).Select(x => new Pair(x.A, x.B)));
     }
 
-    /// <summary>A lambda the engine cannot run (a function of the whole row, or of the position) is refused with the form that works: the position first, then the function.</summary>
+    /// <summary>
+    /// A function of the whole row, or of the position, runs where it would in a lambda without the position: in .NET in the
+    /// last Select, refused in a Where.
+    /// </summary>
     [Fact]
-    public void A_function_of_the_whole_row_is_refused_beside_the_position()
+    public void A_function_of_the_whole_row_beside_the_position()
     {
         using var frame = DataFrame.From<ClashRow>(Rows);
         IQueryable<ClashRow> q = frame.AsQueryable<ClashRow>();
 
-        string message = Assert.Throws<PolarsPushdownException>(() => q.Select((x, i) => new Pair(Whole(x), i)).ToArray()).Message;
-        Assert.Contains("The lambda of Select takes the row's position", message);
-        Assert.Contains("new { x, i }", message);
+        Assert.Equal(Rows.Select((x, i) => new Pair(Whole(x), i)), q.Select((x, i) => new Pair(Whole(x), i)).ToArray());
+        Assert.Equal(Rows.Where(x => x.A > 1).Select((x, i) => Whole(x) + i), q.Where(x => x.A > 1).Select((x, i) => Whole(x) + i).ToArray());
         Assert.Throws<PolarsPushdownException>(() => q.Where((x, i) => Whole(x) > i).ToArray());
-        Assert.Throws<PolarsPushdownException>(() => q.Where((x, i) => Own(i) > 3).ToArray());
+        Same(Rows, Others, (q, r) => q.Select((x, i) => new Pair(Own(i), x.A)));
+    }
 
-        Assert.Equal(
-            Rows.Select((x, i) => new { x, i }).Select(t => new Pair(Whole(t.x), t.i)),
-            q.Select((x, i) => new { x, i }).Select(t => new Pair(Whole(t.x), t.i)).ToArray());
+    /// <summary>A subquery that reads the position of the row around it.</summary>
+    [Fact]
+    public void The_position_inside_a_subquery()
+    {
+        Same(Rows, Others, (q, r) => q.Select((x, i) => new Pair(i, r.Count(y => y.C > i && y.B <= x.A))));
+        Same(Rows, Others, (q, r) => q.Select((x, i) => new Pair(x.A, r.Where(y => y.B == x.A).OrderBy(y => y.C).Take(i).Sum(y => y.A))));
+        Same(Rows, Others, (q, r) => q.Where((x, i) => r.Any(y => y.C == i)));
+        Same(Rows, Others, (q, r) => q.Where((x, i) => r.Any(y => y.C == i)).Distinct().Select(x => new Pair(x.A, x.B)));
+        Same(Rows, Others, (q, r) => q.Select(x => x.B).Where((b, i) => r.Any(y => y.C == i && y.B < b)));
+        Same(Rows, Others, (q, r) => q.Select(x => x.B).Select((b, i) => b * 100 + r.Count(y => y.C > i)));
     }
 
     private static int Whole(ClashRow row) => row.A * 100 + row.B * 10 + row.C;
