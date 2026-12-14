@@ -80,8 +80,7 @@ public class LinqFewOuterRowsTests
     [Fact]
     public void A_table_of_about_the_same_size_is_not_filtered()
     {
-        // A shape of its own: the plan cache gives a query its plan whatever the sizes of the tables.
-        string plan = Same(Outer, Inner[..60], (q, r) => from x in q from y in r.Where(y => y.Key == x.Key).OrderBy(y => y.Value).ThenByDescending(y => y.Id).Take(3) select new Pair(x.Id, y.Value));
+        string plan = Same(Outer, Inner[..60], Filtered["the first three"]);
         Assert.DoesNotContain("__semi_key", plan);
     }
 

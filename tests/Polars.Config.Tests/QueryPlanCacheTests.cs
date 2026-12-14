@@ -299,6 +299,38 @@ public class QueryPlanCacheTests
         Assert.Equal(Key(intTable, otherIntTable), Key(otherIntTable, intTable));
     }
 
+    private sealed class SizedTable(LogicalSchema schema, long rows) : ILogicalTableSource, ISourceStatistics
+    {
+        public string Name => "sized";
+        public LogicalSchema Schema => schema;
+        public Microsoft.FSharp.Core.FSharpOption<long>? EstimatedRows => new(rows);
+    }
+
+    /// <summary>A plan is made for the sizes of the tables it joins: a much larger table gets a plan of its own, one a little larger does not.</summary>
+    [Fact]
+    [Trait("LINQ", "QueryPlanCache")]
+    public void Key_Includes_The_Magnitude_Of_Several_Tables()
+    {
+        Expression<Func<int>> shape = () => 0;
+        var none = new Dictionary<string, ExtractedParameter>();
+        var schema = SchemaOf(("Id", LogicalTypes.Int32));
+        SizedTable Rows(long rows) => new(schema, rows);
+        CompiledQueryKey Key(params ILogicalTableSource[] roots) =>
+            QueryPlanCache.TryCreateKey(typeof(int), shape, none, roots)!.Value;
+
+        Assert.Equal(Key(Rows(5), Rows(300)), Key(Rows(5), Rows(1000)));
+        Assert.NotEqual(Key(Rows(5), Rows(1000)), Key(Rows(5), Rows(1024)));
+        Assert.NotEqual(Key(Rows(5), Rows(1000)), Key(Rows(1000), Rows(5)));
+        Assert.NotEqual(Key(Rows(5), Rows(1000)), Key(Rows(5), new FakeTable(schema)));
+        Assert.Equal(Key(Rows(0), Rows(0)), Key(Rows(1), Rows(0)));
+
+        // A query over one table has no such choice: every size shares its plan.
+        Assert.Equal(Key(Rows(5)), Key(Rows(5_000_000)));
+        var small = Rows(5);
+        var large = Rows(5_000_000);
+        Assert.Equal(Key(small, small), Key(large, large));
+    }
+
     /// Replaces the closure read of `inner` inside `query` with the query itself as a constant, the shape F#
     /// query expressions produce for a captured query.
     private static IQueryable<T> InlineRoot<T, TInner>(IQueryable<T> query, IQueryable<TInner> inner)

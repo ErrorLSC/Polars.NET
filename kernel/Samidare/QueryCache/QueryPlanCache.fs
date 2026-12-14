@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Linq.Expressions
+open System.Numerics
 open System.Threading
 open Kaminari.Samidare
 open Kaminari.Samidare.IR
@@ -32,6 +33,11 @@ type internal RootKey =
         Schema: LogicalSchema
         /// Index of the first root reading the same table; its own index when none before it does.
         SameAs: int
+        /// The power of 4 the table's row count reaches, or -1 when it is not known or the query reads one table only.
+        /// How many rows each table has decides the order of joins and what is filtered before it is sorted or
+        /// grouped: a plan made for a small table is not the one for a large table, while a table that grows a
+        /// little keeps its plan.
+        RowMagnitude: int
     }
 
 /// Identity of a compiled pipeline: the expression shape plus every input the IR compilation depends on.
@@ -81,7 +87,7 @@ type internal QueryCacheProbe =
 
 /// Global thread-safe Query Plan Cache for LINQ queries.
 /// Caches compiled pipelines keyed by CompiledQueryKey: alpha-equivalent expression shape, parameter values,
-/// the schemas of the tables the query's roots read (and which roots share a table), and the
+/// the schemas and the rough sizes of the tables the query's roots read (and which roots share a table), and the
 /// translation-relevant configuration. A hit binds every source slot to the corresponding root of the query
 /// being compiled, so a pipeline over several tables is reused as well.
 [<AbstractClass; Sealed>]
@@ -299,6 +305,11 @@ type QueryPlanCache private () =
         visitor.Visit expression |> ignore
         List.ofSeq roots, inLambda
 
+    static member private RowMagnitude(table: ILogicalTableSource) : int =
+        match QueryStatistics.RowCount table with
+        | Some rows -> BitOperations.Log2(uint64 (max 1L rows)) / 2
+        | None -> -1
+
     /// Builds the cache key for a pipeline whose roots read `rootTables`, or None when caching is disabled
     /// or a parameter value is not cacheable.
     static member internal TryCreateKey
@@ -311,12 +322,15 @@ type QueryPlanCache private () =
         if not QueryPlanCache.Enabled then
             None
         else
+            let readsSeveralTables = rootTables |> Array.exists (fun table -> not (obj.ReferenceEquals(table, rootTables.[0])))
+
             let roots =
                 rootTables
-                |> Array.mapi (fun i table ->
+                |> Array.map (fun table ->
                     {
                         Schema = table.Schema
                         SameAs = rootTables |> Array.findIndex (fun t -> obj.ReferenceEquals(t, table))
+                        RowMagnitude = if readsSeveralTables then QueryPlanCache.RowMagnitude table else -1
                     })
                 |> List.ofArray
 
