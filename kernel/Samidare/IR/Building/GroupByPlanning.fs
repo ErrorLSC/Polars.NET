@@ -200,7 +200,7 @@ module internal GroupByPlanning =
             |> Option.defaultValue named
         let elemType = keyParam.Type
 
-        let wholeRowStructOpt = EntityPacking.tryWholeRowStruct elemType sourceCols
+        let wholeRowStructOpt = ColumnResolver.tryWholeRowStruct elemType sourceCols
 
         let translateKeyPart (e: Expression) : ScalarExpr option =
             match ExprTranslator.tryTranslateToScalar keyCtx e with

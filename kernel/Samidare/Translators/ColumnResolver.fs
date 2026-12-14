@@ -439,3 +439,17 @@ module internal ColumnResolver =
                     else None
                 | _ -> None
             | None -> None
+
+    /// Struct of an element's columns, for a value that is a whole row (g.ToList(), g.Distinct(), a subquery's First(), ...).
+    /// Built only when every property of the element type is a column of the input plan: a projection's
+    /// anonymous type qualifies, a join's pair of entities (transparent identifier) does not.
+    let tryWholeRowStruct (elemType: Type) (cols: string list) : ScalarExpr option =
+        let props = ClrTypeHelper.GetModelProperties elemType
+        let available = set cols
+
+        if props.Length > 0 && props |> Array.forall (fun p -> available.Contains p.Name) then
+            // Each field by its name: a computed column may take the column's place.
+            let colExprs = props |> Array.map (fun p -> ScalarExpr.Alias(ScalarExpr.Column p.Name, p.Name)) |> Array.toList
+            Some(ScalarExpr.Function(ScalarFunction.AsStruct, colExprs, LogicalType.Unknown))
+        else
+            None

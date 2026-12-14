@@ -163,19 +163,6 @@ module internal EntityPacking =
         | MemberAccess(target, _) -> isRootedInScope ctx target
         | _ -> false
 
-    /// Struct of a group element's columns, used by aggregations over whole rows (g.ToList(), g.Distinct(), ...).
-    /// Built only when every property of the element type is a column of the input plan: a projection's
-    /// anonymous type qualifies, a join's pair of entities (transparent identifier) does not.
-    let tryWholeRowStruct (elemType: Type) (cols: string list) : ScalarExpr option =
-        let props = ClrTypeHelper.GetModelProperties elemType
-        let available = set cols
-
-        if props.Length > 0 && props |> Array.forall (fun p -> available.Contains p.Name) then
-            let colExprs = props |> Array.map (fun p -> ScalarExpr.Column p.Name) |> Array.toList
-            Some(ScalarExpr.Function(ScalarFunction.AsStruct, colExprs, LogicalType.Unknown))
-        else
-            None
-
     /// The (member, physical column) pairs of a join scope, in the entity's property order.
     let private scopeFields (rowShape: RowShape) (scope: RowScope) (entityType: Type) =
         let entries = rowShape.Members scope

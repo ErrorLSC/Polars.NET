@@ -170,7 +170,23 @@ module internal SubqueryTranslator =
         | Some sel -> overElement eval ctx scopeId plan sel
         | None -> singleColumn plan |> Option.map ScalarExpr.Column
 
-    /// First / Last / Single / ElementAt (and their OrDefault forms), with the members read from the element: the
+    /// The default of a value type as a literal, member by member for a struct of several; None when a member has none.
+    let rec private defaultValueOf (t: Type) : ScalarExpr option =
+        let nullOf (t: Type) = LogicalTypes.tryOfClrType t |> Option.map (fun lt -> ScalarExpr.Literal(LiteralValue.Null lt))
+        if not t.IsValueType || not (isNull (Nullable.GetUnderlyingType t)) then
+            nullOf t
+        elif ClrTypeHelper.IsSupportedSimpleType t then
+            Some(ScalarExprOps.toLiteral (Activator.CreateInstance t) t)
+        else
+            let members = ClrTypeHelper.GetModelProperties t |> Array.toList |> List.map (fun p -> p.Name, defaultValueOf p.PropertyType)
+            if not members.IsEmpty && members |> List.forall (snd >> Option.isSome) then
+                let fields = members |> List.map (fun (name, value) -> ScalarExpr.Alias(value.Value, name))
+                Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields, LogicalType.Unknown))
+            else
+                None
+
+    /// First / Last / Single / ElementAt (and their OrDefault forms), with the members read from the element (or the
+    /// whole element, its members as one struct): the
     /// element of a one-row aggregate over the first rows, guarded by a count check where LINQ throws.
     let private tryElement (eval: ScalarExprEvaluator) (ctx: TranslationContext) (node: Expression) : ScalarExpr option =
         let isElementOp (name: string) =
@@ -225,7 +241,12 @@ module internal SubqueryTranslator =
                             let p = Expression.Parameter(elementType s, "e")
                             let body = path |> List.fold (fun acc m -> Expression.MakeMemberAccess(acc, m) :> Expression) (p :> Expression)
                             Some(Expression.Lambda(body, p))
+                    let isDefaulted = isOrDefault && path.IsEmpty && mc.Type.IsValueType && isNull (Nullable.GetUnderlyingType mc.Type)
+                    let defaultElement = if isDefaulted then defaultValueOf mc.Type else None
                     valueOf eval ctx scopeId plan selector
+                    |> Option.orElseWith (fun () ->
+                        if path.IsEmpty && not (ClrTypeHelper.IsScalarType mc.Type) then ColumnResolver.tryWholeRowStruct mc.Type (columnsOf plan) else None)
+                    |> Option.filter (fun _ -> not isDefaulted || defaultElement.IsSome)
                     |> Option.map (fun value ->
                         let column = "value"
                         let projected = LogicalPlan.Project(plan, [ (column, value) ])
@@ -236,10 +257,9 @@ module internal SubqueryTranslator =
                         let picked = ScalarExpr.Aggregation(pick, Some(ScalarExpr.Column column), false)
                         // An OrDefault over no rows is default(T): null, or the zero of a non-nullable value type.
                         let element =
-                            if isOrDefault && path.IsEmpty && mc.Type.IsValueType && isNull (Nullable.GetUnderlyingType mc.Type) then
-                                ScalarExpr.Coalesce [ picked; ScalarExprOps.toLiteral (Activator.CreateInstance mc.Type) mc.Type ]
-                            else
-                                picked
+                            match defaultElement with
+                            | Some value -> ScalarExpr.Coalesce [ picked; value ]
+                            | None -> picked
                         let guarded =
                             match check with
                             | Some c ->

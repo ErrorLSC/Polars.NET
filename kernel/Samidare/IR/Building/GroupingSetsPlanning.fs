@@ -141,7 +141,7 @@ module internal GroupingSetsPlanning =
         let keyParam = keyLambda.Parameters.[0]
         let keyCtx = PipelineStageParser.createContextWithScopeAndCols rowShape keyParam.Type cols keyParam.Name
 
-        let wholeRowStructOpt = EntityPacking.tryWholeRowStruct keyParam.Type cols
+        let wholeRowStructOpt = ColumnResolver.tryWholeRowStruct keyParam.Type cols
 
         let translateKeyPart (e: Expression) : ScalarExpr option =
             match ExprTranslator.tryTranslateToScalar keyCtx e with

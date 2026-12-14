@@ -34,6 +34,10 @@ module internal ProjectionExtraction =
                 if members |> List.forall Option.isSome then Some(members |> List.map Option.get) else None
             | None -> None
 
+    /// Whether a selector's body is the whole element a subquery gives (`x => orders.First(o => o.Id == x.Id)`).
+    let isSubqueryElement (body: Expression) =
+        EntityPacking.holdsEntities body && SubqueryPatterns.containsSubquery body && (tryExtractMemberBindings (ExpressionPatterns.unwrap body)).IsNone
+
     /// Extracts projection bindings (name * ScalarExpr) from a projection LambdaExpression.
     /// Whole entities among the members (a join scope, or the row parameter itself) become struct columns.
     let extractProjections (ctx: TranslationContext) (plan: LogicalPlan) (body: Expression) : (string * ScalarExpr) list option =
@@ -82,6 +86,8 @@ module internal ProjectionExtraction =
                     Some matchedProjs
                 else
                     None
+            // The whole element of a subquery: the row would be one struct column, not the element's members.
+            | _ when isSubqueryElement body -> None
             | _ ->
                 // The body itself, not its unwrapped form: a conversion such as (int)e is part of the value.
                 ExprTranslator.tryTranslateToScalar ctx body

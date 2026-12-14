@@ -134,7 +134,19 @@ module internal RowStages =
     let project (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
         match tryProject state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames lam with
         | Some(plan, shape) -> continueWith { state with Plan = plan } shape tail
-        | None -> continueWith (clientMap rowShape lam state) RowShape.Empty tail
+        | None ->
+            // The whole element of a subquery is read as the one member of a row, and taken from it: it may be null.
+            let held =
+                if isSubqueryElement lam.Body then
+                    let rowType = typedefof<ValueTuple<_>>.MakeGenericType lam.Body.Type
+                    let wrapped = Expression.Lambda(Expression.New(rowType.GetConstructor [| lam.Body.Type |], lam.Body), lam.Parameters)
+                    tryProject state rowShape (SchemaInference.inferPlanSchema state.Plan).ColumnNames wrapped
+                    |> Option.map (fun (plan, shape) ->
+                        let row = Expression.Parameter(rowType, "row")
+                        clientMap shape (Expression.Lambda(Expression.Field(row, "Item1"), row)) { state with Plan = plan })
+                else
+                    None
+            continueWith (held |> Option.defaultWith (fun () -> clientMap rowShape lam state)) RowShape.Empty tail
 
     /// Select, Where, TakeWhile or SkipWhile by a lambda over the row and its position: the position is a column of the
     /// rows while the lambda runs. What does not translate is left to LINQ to Objects, as a client step sees no position.
