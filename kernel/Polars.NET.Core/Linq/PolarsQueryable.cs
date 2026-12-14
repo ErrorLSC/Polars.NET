@@ -94,7 +94,8 @@ internal sealed class PolarsQueryProvider : IQueryProvider
     {
         var targetType = typeof(TResult);
         // An element of an upcast sequence: taken from the sequence without the upcasts, then converted.
-        if (ElementUpcast.TryStripTerminal(expression) is { } narrowed) return (TResult)((IQueryProvider)this).Execute(narrowed)!;
+        // None of a value type (FirstOrDefault over no rows) is its default.
+        if (ElementUpcast.TryStripTerminal(expression) is { } narrowed) return ((IQueryProvider)this).Execute(narrowed) is { } element ? (TResult)element : default!;
         if ((expression is MethodCallExpression call && QueryCompiler.IsScalarReductionMethod(call.Method)) || ClrTypeHelper.IsScalarType(targetType))
             return PolarsScalarRunner.Execute(Materializer, QueryCompiler.PlanScalar<TResult>(PolarsQueryBackend.Instance, this, expression));
 

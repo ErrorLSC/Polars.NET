@@ -126,4 +126,44 @@ public class LinqStepChainTests
         Same((q, y) => q.Select(x => new { P = new Y(x.K, "m") }).Except(q.GroupBy(x => x.K).Select(g => new { P = new Y(g.Count(), "m") })));
         Same((q, y) => q.Select(x => new { P = new Y(q.Count(z => z.K == x.K), "m") }).Union(q.Select(x => new { P = new Y(x.V, "m") })));
     }
+
+    [Fact]
+    public void Cast_rows_have_a_default()
+    {
+        Same((q, y) => q.Where(x => x.V > 1000).Cast<X>().Select(x => x.D).FirstOrDefault());
+        Same((q, y) => q.Where(x => x.V > 1000).Cast<X>().Select(x => x.Id).ElementAtOrDefault(0));
+        Same((q, y) => q.Where(x => x.V > 1000).Cast<X>().Select(x => x.Id).LastOrDefault());
+        Same((q, y) => q.Where(x => x.V > 1000).Cast<X>().FirstOrDefault());
+    }
+
+    /// <summary>The digits after the point of both sides are kept: those of the first alone rounded the others.</summary>
+    [Fact]
+    public void Decimals_of_two_scales_in_one_sequence()
+    {
+        Same((q, y) => q.Select(x => x.K * 1.5m).Prepend(3m).Select(v => v == 1.5m));
+        Same((q, y) => q.Select(x => x.K * 1.5m).Append(3.25m).Count(v => v > 3.1m));
+        Same((q, y) => y.Select(k => 2m).Union(q.Select(x => x.K * 1.5m)).Select(v => v * 4 == 6));
+        Same((q, y) => y.Select(k => new { A = 2m }).Concat(q.Select(x => new { A = x.K * 1.25m })).Select(p => (int)(p.A * 100)));
+        Same((q, y) => q.Select(x => x.K * 1.5m).Prepend(3m).Except(q.Select(x => x.K * 1.5m)).Count());
+    }
+
+    /// <summary>The same for the fields of an object and the elements of a list.</summary>
+    [Fact]
+    public void Decimals_of_two_scales_within_objects_and_lists()
+    {
+        Same((q, y) => q.Select(x => new { P = new { x.K, A = x.K > 1 ? 2m : 3m } }).Concat(q.Select(x => new { P = new { x.K, A = x.K * 1.25m } })).Select(r => (int)(r.P.A * 100)));
+        Same((q, y) => q.Select(x => new { P = x.K > 1 ? new { x.K, A = x.K > 1 ? 2m : 3m } : null }).Concat(q.Select(x => new { P = x.K > 1 ? null : new { x.K, A = x.K * 1.25m } })).Select(r => r.P == null ? -1 : (int)(r.P.A * 100)));
+        Same((q, y) => (int)(100 * q.GroupBy(x => x.K).Select(g => new { g.Key, L = g.Select(x => x.K > 1 ? 2m : 3m).ToList() })
+            .Concat(q.GroupBy(x => x.K).Select(g => new { g.Key, L = g.Select(x => x.K * 1.25m).ToList() })).AsEnumerable().Sum(r => r.L.Sum())));
+    }
+
+    /// <summary>A value with too many digits for the scale of the other side is an error: a null would pass for data.</summary>
+    [Fact]
+    public void A_decimal_the_common_scale_cannot_hold_is_an_error()
+    {
+        using var df = DataFrame.From<X>(Rows);
+        var error = Assert.ThrowsAny<Exception>(() => df.AsQueryable<X>().Select(x => new { A = (decimal?)(x.K > 1 ? 12345678901234567890123m : 3m) })
+            .Concat(df.AsQueryable<X>().Select(x => new { A = (decimal?)(x.K * 1.25m) })).ToList());
+        Assert.Contains("12345678901234567890123", error.Message);
+    }
 }

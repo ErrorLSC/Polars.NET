@@ -47,14 +47,7 @@ internal static class NativeOpsApplier
         {
             var (name, leftType) = leftFields[i];
             var (rightName, rightType) = byName ? (name, typesByName![name]) : rightFields[i];
-            var both = PolarsWrapper.DataTypeEq(leftType, rightType)
-                ? leftType
-                : CommonType(PolarsWrapper.GetDataTypeKind(leftType), PolarsWrapper.GetDataTypeKind(rightType)) switch
-                {
-                    PlDataType.Null => rightType,
-                    { } wider => PolarsWrapper.NewPrimitiveType((int)wider),
-                    null => leftType,
-                };
+            var both = CommonType(leftType, rightType);
             widensLeft |= !PolarsWrapper.DataTypeEq(both, leftType);
             leftColumns[i] = As(PolarsWrapper.Col(name), leftType, both);
             var aligned = As(PolarsWrapper.Col(rightName), rightType, both);
@@ -65,8 +58,80 @@ internal static class NativeOpsApplier
         static ExprHandle As(ExprHandle column, DataTypeHandle from, DataTypeHandle to) =>
             PolarsWrapper.DataTypeEq(from, to)
                 ? column
-                : PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(to), strict: false, wrapNumerical: false);
+                // A value with too many digits for the decimal of both is an error, not a null.
+                : PolarsWrapper.ExprCast(column, PolarsWrapper.DataTypeExprFromDataType(to), strict: HoldsDecimal(to), wrapNumerical: false);
     }
+
+    /// <summary>
+    /// The type a column of both types has: number types widen, also as the elements of lists and the fields of structs (of the
+    /// same names in the same order); of any other two, the left side's.
+    /// </summary>
+    private static DataTypeHandle CommonType(DataTypeHandle left, DataTypeHandle right)
+    {
+        if (PolarsWrapper.DataTypeEq(left, right)) return left;
+        var (leftKind, rightKind) = (PolarsWrapper.GetDataTypeKind(left), PolarsWrapper.GetDataTypeKind(right));
+        switch (leftKind, rightKind)
+        {
+            case (PlDataType.List, PlDataType.List):
+                return PolarsWrapper.NewListType(CommonType(PolarsWrapper.GetInnerType(left), PolarsWrapper.GetInnerType(right)));
+            case (PlDataType.Struct, PlDataType.Struct):
+                var (leftFields, rightFields) = (FieldsOf(left), FieldsOf(right));
+                return leftFields.Select(static f => f.Name).SequenceEqual(rightFields.Select(static f => f.Name))
+                    ? PolarsWrapper.NewStructType([.. leftFields.Select(static f => f.Name)], [.. leftFields.Zip(rightFields, static (l, r) => CommonType(l.Type, r.Type))])
+                    : left;
+            default:
+                return CommonDecimal(left, right) ?? CommonType(leftKind, rightKind) switch
+                {
+                    PlDataType.Null => right,
+                    { } wider => PolarsWrapper.NewPrimitiveType((int)wider),
+                    null => left,
+                };
+        }
+    }
+
+    private static (string Name, DataTypeHandle Type)[] FieldsOf(DataTypeHandle type)
+    {
+        var fields = new (string Name, DataTypeHandle Type)[PolarsWrapper.GetStructLen(type)];
+        for (int i = 0; i < fields.Length; i++)
+        {
+            PolarsWrapper.GetStructField(type, (ulong)i, out string name, out DataTypeHandle field);
+            fields[i] = (name, field);
+        }
+        return fields;
+    }
+
+    private static bool HoldsDecimal(DataTypeHandle type) => PolarsWrapper.GetDataTypeKind(type) switch
+    {
+        PlDataType.Decimal => true,
+        PlDataType.List => HoldsDecimal(PolarsWrapper.GetInnerType(type)),
+        PlDataType.Struct => FieldsOf(type).Any(static f => HoldsDecimal(f.Type)),
+        _ => false,
+    };
+
+    /// <summary>
+    /// The decimal that keeps the digits of both after the point, where one is a decimal and the other another or an integer:
+    /// the left side's type would round the right side's. Null for other types.
+    /// </summary>
+    private static DataTypeHandle? CommonDecimal(DataTypeHandle left, DataTypeHandle right)
+    {
+        var (leftKind, rightKind) = (PolarsWrapper.GetDataTypeKind(left), PolarsWrapper.GetDataTypeKind(right));
+        int? scale = (leftKind, rightKind) switch
+        {
+            (PlDataType.Decimal, PlDataType.Decimal) => Math.Max(ScaleOf(left), ScaleOf(right)),
+            (PlDataType.Decimal, _) when IsNumber(rightKind) && !IsFloat(rightKind) => ScaleOf(left),
+            (_, PlDataType.Decimal) when IsNumber(leftKind) && !IsFloat(leftKind) => ScaleOf(right),
+            _ => null,
+        };
+        return scale is { } digits ? PolarsWrapper.NewDecimalType(MaxDecimalPrecision, digits) : null;
+
+        static int ScaleOf(DataTypeHandle type)
+        {
+            PolarsWrapper.GetDecimalInfo(type, out _, out int scale);
+            return scale;
+        }
+    }
+
+    private const int MaxDecimalPrecision = 38;
 
     /// <summary>
     /// The type that holds the values of both number types, Null where the left side has no values at all (the right side's
