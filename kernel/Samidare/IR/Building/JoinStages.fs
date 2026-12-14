@@ -477,8 +477,32 @@ module internal JoinStages =
                         Some(Expression.Lambda(ofOuter body |> replace outer (Expression.Field(row, "Item1")) |> replace element (Expression.Field(row, "Item2")), row))
                 writeOverParts finish result tail |> Option.map (fun tail -> before @ selectMany (Some pair) @ tail)
 
+    /// The rows of the groups of F#'s `leftOuterJoin .. into matches` (`for m in matches do`), whose groups have their default
+    /// already, as those of C#'s `matches.DefaultIfEmpty()`, which gives them no second one. Other stages as they are.
+    let private withDefaults (resSelOpt: LambdaExpression option) (tail: LinqStage list) : LinqStage list =
+        match resSelOpt, tail with
+        | Some result, LinqStage.Explode(collection, flattened) :: rest ->
+            match ExpressionPatterns.unwrap collection.Body with
+            | MemberAccess(:? ParameterExpression as row, m) as group when obj.ReferenceEquals(row, collection.Parameters.[0]) ->
+                let hasDefault =
+                    tryExtractMemberBindings result.Body
+                    |> Option.bind (List.tryFind (fun (name, _) -> name = m.Name))
+                    |> Option.exists (fun (_, value) ->
+                        match ExpressionPatterns.unwrap value with
+                        | MethodCall(operator, null, [ :? ParameterExpression as inner ]) -> operator.Name = "DefaultIfEmpty" && obj.ReferenceEquals(inner, result.Parameters.[1])
+                        | _ -> false)
+                match ClrTypeHelper.TryGetEnumerableElementType group.Type with
+                | null -> tail
+                | element when hasDefault ->
+                    let defaulted = Expression.Call(typeof<System.Linq.Enumerable>, "DefaultIfEmpty", [| element |], group)
+                    LinqStage.Explode(Expression.Lambda(defaulted, collection.Parameters), flattened) :: rest
+                | _ -> tail
+            | _ -> tail
+        | _ -> tail
+
     /// GroupJoin.
     let groupJoin (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (m: MethodInfo) (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        let tail = withDefaults resSelOpt tail
         // `join .. into g let n = g.Count() from x in g`: clauses between the GroupJoin and the rows of its groups.
         let afterClauses =
             lazy (

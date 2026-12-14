@@ -212,3 +212,72 @@ module QueryNestedEntityTests =
                         join d2 in dq on (e.DeptId = d2.DeptId)
                         select {| e = e; d = d; d2 = d2 |}
             })
+
+    // The groups of a leftOuterJoin have their default already: `for d in ds do` is the form of F#'s documentation.
+    [<Fact>]
+    let ``Left outer join without DefaultIfEmpty`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        select (e, d)
+            })
+
+    [<Fact>]
+    let ``Left outer join without DefaultIfEmpty then steps`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        where (isNull (box d) || d.DeptId > 0)
+                        sortByDescending e.DeptId
+                        thenBy e.Name
+                        select (e.Name, (if isNull (box d) then "-" else d.Name))
+            })
+
+    [<Fact>]
+    let ``Left outer join without DefaultIfEmpty then a grouping`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        groupBy e.DeptId into g
+                        select (g.Key, g.Count())
+            })
+
+    [<Fact>]
+    let ``Left outer join without DefaultIfEmpty grouped by the record`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        groupBy d into g
+                        select (g.Key, g.Count())
+            })
+
+    [<Fact>]
+    let ``Two left outer joins without DefaultIfEmpty`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        leftOuterJoin d2 in dq on (e.DeptId + 1 = d2.DeptId) into ds2
+                        for d2 in ds2 do
+                            select (e, d, d2)
+            })
+
+    [<Fact>]
+    let ``Left outer join filtered to the unmatched rows without DefaultIfEmpty`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        where (isNull (box d))
+                        select e.Name
+            })
