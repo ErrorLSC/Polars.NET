@@ -222,4 +222,70 @@ public class LinqGroupRowClauseTests
         // More values than a row carries; of the rows themselves any number.
         Refused(q => from g in q.GroupBy(x => x.K) from x in g orderby x.Id select new { a = g.Count(), b = g.Sum(z => z.V), c = g.Min(z => z.V), d = g.Max(z => z.V), e = g.Average(z => z.V), f = g.Min(z => z.Id), h = g.Max(z => z.Id), x.Id });
     }
+
+    /// <summary><c>GroupBy(x => x.K, x => x.V)</c>: the group holds the elements, its key and aggregates are read beside them.</summary>
+    [Fact]
+    public void Rows_of_chosen_elements()
+    {
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Select(v => new { g.Key, v, M = g.Max() })));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => v == g.Max())));
+        Same((q, y) => q.GroupBy(x => x.K, x => new { x.Id, x.V }).SelectMany(g => g.Where(v => v.V == g.Max(z => z.V))));
+        Same((q, y) => q.GroupBy(x => x.K, x => new { x.Id, x.V }).SelectMany(g => g.OrderByDescending(v => v.V).ThenBy(v => v.Id).Take(1)));
+        Same((q, y) => q.GroupBy(x => x.K, x => new { x.Id, W = x.V * 2 }).SelectMany(g => g.Where(v => v.W > 4).Select(v => new { v.Id, v.W, g.Key, n = g.Count() })));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g, (g, v) => new { g.Key, v, D = g.Max() - v }));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => v > 2).Take(1), (g, v) => new { g.Key, v, n = g.Count() }));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.L).SelectMany(g => g.Select(l => l.Length)));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.E).SelectMany(g => g.Where(e => e == g.Max())));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.D).SelectMany(g => g.Where(e => e == g.Max()), (g, d) => new { g.Key, d }));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.D).SelectMany(g => g.OrderBy(d => d)));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.O).SelectMany(g => g.Where(e => e == g.Max()), (g, d) => new { g.Key, d }));
+        Same((q, y) => q.GroupBy(x => x.O, x => x.Id).SelectMany(g => g, (g, d) => new { g.Key, d, n = g.Count() }));
+        Same((q, y) => q.GroupBy(x => x.N, x => ValueTuple.Create(x.Id, x.V)).SelectMany(g => g.Where(t => t.Item2 == g.Max(z => z.Item2))));
+        Same((q, y) => q.GroupBy(x => x.N, x => ValueTuple.Create(x.Id, x.V)).SelectMany(g => g, (g, t) => new { g.Key, t.Item1, S = g.Sum(z => z.Item2) }));
+        Same((q, y) => q.GroupBy(x => x.N, x => new { x }).SelectMany(g => g, (g, t) => new { g.Key, t.x.Id, S = g.Sum(z => z.x.V) }));
+        Same((q, y) => q.GroupBy(x => new { x.K, x.N }, x => x.V).SelectMany(g => g, (g, v) => new { g.Key.N, g.Key.K, v, S = g.Sum() }));
+        Same((q, y) => q.GroupBy(x => new { x.K, x.N }, x => x.V).SelectMany(g => g.Select(v => new { g.Key, v })));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Skip(1)).Sum());
+        Same((q, y) => q.GroupBy(x => x.K, x => x.N).SelectMany(g => g.Select(n => n + g.Count())));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.N.ToUpper()).SelectMany(g => g.Where(n => n != g.Min())));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).Where(g => g.Count() > 1).OrderByDescending(g => g.Key).SelectMany(g => g.Where(v => v == g.Max())));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).OrderByDescending(g => g.Sum()).Take(2).SelectMany(g => g, (g, v) => new { g.Key, v }));
+        Same((q, y) => q.GroupBy(x => x.K, x => new { x.Id, V = (double)x.V }).SelectMany(g => g.Where(t => t.V > g.Average(z => z.V)).Select(t => t.V / 2)));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Select(v => Own(g.Count(), v))));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => v > 2), (g, v) => new { g, v }).Select(t => new { t.v, t.g.Key, m = t.g.Min() }));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => g.Max() - v > 0)));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => v > 1).Take(1).Select(v => g.Max() * 10 + v)));
+        Same((q, y) => q.GroupBy(x => x.K, x => new { A = x.V, B = new { x.Id, x.N } }).SelectMany(g => g.Where(v => v.A == g.Max(z => z.A)).Select(v => v.B.Id)));
+        Same((q, y) => q.GroupBy(x => x.K, x => new { A = x.V, B = new { x.Id, x.N } }).SelectMany(g => g, (g, v) => new { v.B, M = g.Max(z => z.B.N) }));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => v == g.First())));
+        Same((q, y) => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => g.Contains(3))));
+        Same((q, y) => q.GroupBy(x => x.K, x => x).SelectMany(g => g.Where(v => v.V == g.Max(z => z.V))));
+        Same((q, y) => q.GroupBy(x => x.K, x => Own(x.Id, x.V)).SelectMany(g => g.Where(v => v != g.Min())));
+    }
+
+    /// <summary><c>group x.V by x.K into g from v in g ..</c></summary>
+    [Fact]
+    public void Clauses_after_the_rows_of_chosen_elements()
+    {
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => x.V) from v in g where v == g.Max() orderby g.Key select new { g.Key, v });
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => x.V) from v in g orderby v, g.Key select v);
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => new { x.Id, x.N }) from v in g where g.Count() > 1 orderby v.N, v.Id select new { v, g.Key });
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => new { x.Id, x.N }) from v in g where g.Count() > 1 orderby v.N, v.Id select v);
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => new { x.Id, x.N }) let n = g.Count() where n > 1 from v in g select new { v.Id, n, F = g.Min(z => z.N) });
+        Same((q, y) => from x in q join k in y on x.K equals k.Id group x by k into g from p in g where p.V == g.Max(z => z.V) orderby p.Id select new { g.Key.Name, p.Id });
+        Same((q, y) => from x in q join k in y on x.K equals k.Id group x by k.Name into g from p in g where p.V == g.Max(z => z.V) orderby p.Id select p);
+        Same((q, y) => from x in q join k in y on x.K equals k.Id group x by k.Name into g from p in g where p.V == g.Max(z => z.V) orderby p.Id select new { g.Key, p, n = g.Count() });
+        Same((q, y) => from x in q join k in y on x.K equals k.Id group k by x.V into g from p in g orderby g.Key, p.Id select new { g.Key, p.Name, n = g.Count() });
+        Same((q, y) => from x in q join k in y on x.K equals k.Id group x by k.Name into g from p in g.OrderByDescending(z => z.V).ThenBy(z => z.Id).Take(1) select new { g.Key, p.Id, t = g.Sum(z => z.V) });
+        Same((q, y) => (from x in q join k in y on x.K equals k.Id group x by k.Name into g from p in g.Where(z => z.V < g.Max(w => w.V)) select p).Count());
+        Same((q, y) => from x in q let w = x.V * 2 group new { x, w } by x.K into g from p in g where p.w == g.Max(z => z.w) select new { p.x.Id, p.w, g.Key });
+        Same((q, y) => from x in q let w = x.V * 2 group w by x.K into g from p in g where p == g.Max() select new { p, g.Key });
+        Same((q, y) => from x in q where x.Id > 1 group x by x.N into g where g.Count() > 1 from p in g orderby p.Id select new { g.Key, p.Id, s = g.Sum(z => z.V) });
+        Same((q, y) => from g in q.GroupBy(x => x.O) from x in g where x.V == g.Max(z => z.V) select new { g.Key, x.Id });
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => x.V) from v in g join k in y on g.Key equals k.Id where v == g.Max() select new { k.Name, v });
+        Same((q, y) => from g in q.GroupBy(x => x.K, x => x.V) from v in g group v by g.Count() into h orderby h.Key select new { h.Key, S = h.Sum() });
+        Same((q, y) => y.Select(k => new { k.Id, M = q.Where(x => x.K == k.Id).GroupBy(x => x.N, x => x.V).SelectMany(g => g.Where(v => v == g.Max())).Sum() }));
+        Same((q, y) => y.Select(k => new { k.Id, M = q.GroupBy(x => x.N, x => x.V).SelectMany(g => g.Where(v => v == g.Max())).Count(v => v > k.Id) }));
+        Refused(q => q.GroupBy(x => x.K, x => x.V).SelectMany(g => g.Where(v => g.Count(w => w == v) > 1)));
+    }
 }

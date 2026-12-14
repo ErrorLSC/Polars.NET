@@ -19,6 +19,7 @@ module internal TreeBuilder =
         (isGrouping: bool)
         (stages: LinqStage list)
         : CompiledLogicalQuery =
+        let stages = ConstructedRows.refuseAltered stages
         let backend = CompilationScope.Current.Backend
         let sources = SourceRegistry()
         let initialPlan = sources.Scan(root, rootSchema)
@@ -75,6 +76,10 @@ module internal TreeBuilder =
                     | LinqStage.Unsupported operatorCall ->
                         CompilationScope.Current.FallbackReason <-
                             Some(sprintf "Query operator not translated (an overload with a comparer, a count read from a row, or an unknown operator): %s" operatorCall)
+                        processStages (fallback state) rowShape tail
+
+                    | LinqStage.Refused reason ->
+                        CompilationScope.Current.FallbackReason <- Some reason
                         processStages (fallback state) rowShape tail
 
                     | LinqStage.Filter lam ->
@@ -140,8 +145,8 @@ module internal TreeBuilder =
                     | LinqStage.GroupByGroupingSets(keyLambda, setsExpr, resLambda) ->
                         GroupStages.groupingSets env processStages state rowShape tail keyLambda setsExpr resLambda
 
-                    | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt, groupValues) ->
-                        GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt groupValues
+                    | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt, elementOpt, groupValues) ->
+                        GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt elementOpt groupValues
 
                     | LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, resSelOpt) ->
                         JoinStages.join env processStages state rowShape tail methodInfo innerExpr outerKey innerKey resSelOpt

@@ -19,6 +19,8 @@ type LinqStage =
     /// A query operator the pipeline does not translate (an overload with a comparer, an unknown operator):
     /// the query runs as LINQ to Objects, under the client evaluation policy, and never skips it.
     | Unsupported of operatorCall: string
+    /// A step that would read other values than LINQ gives, for the reason told: the query runs as with Unsupported.
+    | Refused of reason: string
     | Filter of LambdaExpression
     /// OrderBy, or with `breaksTies` ThenBy: the key orders the rows the orderings before it leave tied. An OrderBy orders all
     /// rows again, and those before it break its own ties.
@@ -67,6 +69,8 @@ type LinqStage =
         keySelector: LambdaExpression *
         innerStages: LinqStage list *
         resSelectorOpt: LambdaExpression option *
+        /// What the grouping makes of a row (`GroupBy(x => x.Key, x => x.Value)`): the groups of the result selector hold it.
+        elementOpt: LambdaExpression option *
         /// Values of the whole group that the stages and the result read, as columns of these names.
         groupValues: (string * LambdaExpression) list
     | GroupByWithResult of LambdaExpression * LambdaExpression

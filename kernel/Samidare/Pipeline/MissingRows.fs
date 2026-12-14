@@ -136,7 +136,7 @@ module internal MissingRows =
         // Made while the rows, which are those before them, are read.
         | LinqStage.Chunk _ | LinqStage.AggregateBy _
         | LinqStage.Cast _ | LinqStage.OfType _ -> element
-        | LinqStage.Unsupported _ | LinqStage.Unpivot(_, None) | LinqStage.Explode(_, None) -> unknown
+        | LinqStage.Unsupported _ | LinqStage.Refused _ | LinqStage.Unpivot(_, None) | LinqStage.Explode(_, None) -> unknown
         | LinqStage.DefaultIfEmpty(_, value) ->
             value |> Option.map (ofExpression scope >> either element) |> Option.defaultValue (missing element)
         | LinqStage.Project selector | LinqStage.Positional("Select", selector) -> ofBody selector [ element ] scope
@@ -168,7 +168,7 @@ module internal MissingRows =
         | LinqStage.GroupByWithElementAndResult(key, selector, result) -> ofGroups scope key element (ofBody selector [ element ] scope) result
         | LinqStage.GroupByRollup(key, result) | LinqStage.GroupByCube(key, result) | LinqStage.GroupByGroupingSets(key, _, result) ->
             ofGroups scope key element element result
-        | LinqStage.GroupPartitionSlice(key, steps, result, _) ->
+        | LinqStage.GroupPartitionSlice(key, steps, result, _, _) ->
             let grouped = match element.Elements with Some(elements, _) -> elements | None -> element
             let taken = steps |> List.fold (after scope) grouped
             ofResult result (group (ofBody key [ grouped ] scope) grouped true) taken scope taken

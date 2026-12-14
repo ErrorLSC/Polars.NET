@@ -1043,6 +1043,31 @@ module internal PipelineStageParser =
             spelled entity |> Option.map (fun body -> Expression.Lambda(body, key.Parameters)) |> Option.defaultValue key
         | _ -> key
 
+    /// `body`, which reads a group of the elements a GroupBy makes of its rows, over `rows`, the group of the rows themselves:
+    /// `g.Max()` as `rows.Select(element).Max()`. None when it reads the group for more than its key and sequences of its elements.
+    let readingRows (element: LambdaExpression) (group: ParameterExpression) (rows: ParameterExpression) (body: Expression) : Expression option =
+        // A row of its own: the body reads the row it is over by the selector's parameter.
+        let row = Expression.Parameter(element.Parameters.[0].Type, "__ofGroup")
+        let element = Expression.Lambda(inlineRows [ row ] element, row)
+        let elements = Expression.Call(typeof<System.Linq.Enumerable>, "Select", [| row.Type; element.ReturnType |], rows, element)
+        let mutable isWhole = false
+        let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
+        let written =
+            { new ExpressionVisitor() with
+                override _.VisitMember node =
+                    if node.Member.Name = "Key" && isGroup node.Expression then Expression.Property(rows, "Key") else base.VisitMember node
+                override this.VisitMethodCall node =
+                    let parameters = node.Method.GetParameters()
+                    let arguments =
+                        node.Arguments |> Seq.mapi (fun i argument ->
+                            if isGroup argument && parameters.[i].ParameterType.IsAssignableFrom elements.Type then elements :> Expression
+                            else this.Visit argument) |> Array.ofSeq
+                    if isWhole then node else node.Update(this.Visit node.Object, arguments)
+                override _.VisitParameter p =
+                    if obj.ReferenceEquals(p, group) then isWhole <- true
+                    p }.Visit body
+        if isWhole then None else Some written
+
     /// `body`, of a lambda inside a SelectMany over `group`, with the group's key written as `key` (where given), and every
     /// value it reads of the group as a whole as a column, added to `values` unless it is one of them.
     let readingGroup (values: ResizeArray<string * LambdaExpression>) (group: ParameterExpression) (key: Expression option) (body: Expression) : Expression =
@@ -1541,33 +1566,38 @@ module internal PipelineStageParser =
     and private rowsOfGroups (key: LambdaExpression) (element: LambdaExpression option) (collection: LambdaExpression) (result: LambdaExpression option) : LinqStage =
         let key = spelledKey key
         let values = ResizeArray<string * LambdaExpression>()
-        match element with
-        | Some element ->
-            let readsGroup (stage: LinqStage) =
-                match stage with
-                | LinqStage.Filter l | LinqStage.Project l | LinqStage.Sort(l, _, _, _) -> FSharpAst.referencesParameter collection.Parameters.[0] l.Body
-                | _ -> false
-            let stages = operatorsOverGroup collection |> List.map (fun stage -> if readsGroup stage then LinqStage.Unsupported(string stage) else stage)
-            LinqStage.GroupPartitionSlice(key, overElements element stages, result, [])
-        | None ->
-            let group = collection.Parameters.[0]
-            let overRow (l: LambdaExpression) =
-                if l.Parameters.Count = 1 && l.Parameters.[0].Type = key.Parameters.[0].Type then
-                    let l = Expression.Lambda(readingGroup values group (Some(inlineRows [ l.Parameters.[0] ] key)) l.Body, l.Parameters)
-                    if FSharpAst.referencesParameter group l.Body then None else Some l
-                else
-                    None
-            let stages =
-                operatorsOverGroup collection
-                |> List.map (fun stage ->
-                    let written =
-                        match stage with
-                        | LinqStage.Filter l -> overRow l |> Option.map LinqStage.Filter
-                        | LinqStage.Project l -> overRow l |> Option.map LinqStage.Project
-                        | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> overRow l |> Option.map (fun l -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies))
-                        | other -> Some other
-                    written |> Option.defaultValue (LinqStage.Unsupported(string stage)))
-            LinqStage.GroupPartitionSlice(key, stages, result, List.ofSeq values)
+        let row = key.Parameters.[0].Type
+        let group =
+            match element with
+            | Some _ -> Expression.Parameter(typedefof<System.Linq.IGrouping<_, _>>.MakeGenericType(key.ReturnType, row), "__group")
+            | None -> collection.Parameters.[0]
+        // A lambda over an element as one over its row.
+        let ofRow (l: LambdaExpression) =
+            match element with
+            | Some element when l.Parameters.Count = 1 && l.Parameters.[0].Type = element.ReturnType ->
+                readingRows element collection.Parameters.[0] group (inlineRows [ element.Body ] l)
+                |> Option.map (fun body -> Expression.Lambda(body, element.Parameters.[0]))
+            | None when l.Parameters.Count = 1 && l.Parameters.[0].Type = row -> Some l
+            | _ -> None
+        let overRow (l: LambdaExpression) =
+            ofRow l
+            |> Option.bind (fun l ->
+                let l = Expression.Lambda(readingGroup values group (Some(inlineRows [ l.Parameters.[0] ] key)) l.Body, l.Parameters)
+                if FSharpAst.referencesParameter group l.Body then None else Some l)
+        let stages =
+            operatorsOverGroup collection
+            |> List.map (fun stage ->
+                let written =
+                    match stage with
+                    | LinqStage.Filter l -> overRow l |> Option.map LinqStage.Filter
+                    | LinqStage.Project l -> overRow l |> Option.map LinqStage.Project
+                    | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> overRow l |> Option.map (fun l -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies))
+                    | other -> Some other
+                written |> Option.defaultValue (LinqStage.Unsupported(string stage)))
+        let isSelected = stages |> List.exists (function LinqStage.Project _ -> true | _ -> false)
+        // The elements, where no other selection follows them.
+        let stages = match element with Some element when not isSelected -> stages @ [ LinqStage.Project element ] | _ -> stages
+        LinqStage.GroupPartitionSlice(key, stages, result, element, List.ofSeq values)
 
     /// The operators a SelectMany applies to its group, `g => g.OrderBy(..).Take(3)`; Unsupported for a sequence that is not
     /// the group's elements, or an operator other than these.
@@ -1585,27 +1615,6 @@ module internal PipelineStageParser =
                 walk source (flattenStages alone [] @ acc)
             | other -> LinqStage.Unsupported(other.ToString()) :: acc
         walk collection.Body []
-
-    /// Operators over the elements a GroupBy selects (`GroupBy(x => x.Key, x => x.Value)`) written over its rows: the selection
-    /// comes last. Their lambdas read an element of one value; one of several members is only sliced.
-    and private overElements (element: LambdaExpression) (operators: LinqStage list) : LinqStage list =
-        let row = element.Parameters.[0]
-        let overRow (l: LambdaExpression) =
-            let body =
-                { new ExpressionVisitor() with
-                    override _.VisitParameter p = if obj.ReferenceEquals(p, l.Parameters.[0]) then element.Body else p }.Visit l.Body
-            Expression.Lambda(body, row)
-        let isValue = ClrTypeHelper.IsScalarType element.ReturnType
-        let written =
-            operators
-            |> List.map (function
-                | LinqStage.Filter l when isValue -> LinqStage.Filter(overRow l)
-                | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) when isValue -> LinqStage.Sort(overRow l, isDesc, nullsLast, breaksTies)
-                | LinqStage.Project l when isValue -> LinqStage.Project(overRow l)
-                | LinqStage.Filter _ | LinqStage.Sort _ | LinqStage.Project _ as other -> LinqStage.Unsupported(string other)
-                | slice -> slice)
-        if written |> List.exists (function LinqStage.Project _ -> true | _ -> false) then written
-        else written @ [ LinqStage.Project element ]
 
     /// Ends the stages at `e`. Only the query root may end them: a call producing a query that no case above
     /// matched (an overload with a comparer, an unknown operator, a user's IQueryable extension method) is an

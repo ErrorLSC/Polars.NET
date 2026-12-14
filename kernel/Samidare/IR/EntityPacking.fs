@@ -235,11 +235,24 @@ module internal EntityPacking =
             members.Length > 0 && members |> Array.forall (fun p -> ClrTypeHelper.IsScalarType p.PropertyType)
         | _ -> false
 
-    /// Whether a member value is an anonymous object or a tuple built in place, of plain values, lists and such objects.
+    /// Whether a constructor takes the members of its type, each by its name: a record's.
+    let private takesMembers (constructor': System.Reflection.ConstructorInfo) : bool =
+        let members = ClrTypeHelper.GetModelProperties constructor'.DeclaringType
+        let parameters = constructor'.GetParameters()
+        parameters.Length = members.Length
+        && ConstructorMembers.keepsArguments constructor' = Some true
+        && parameters |> Array.forall (fun p -> members |> Array.exists (fun m -> m.PropertyType = p.ParameterType && String.Equals(m.Name, p.Name, StringComparison.OrdinalIgnoreCase)))
+
+    /// Whether a member value is an anonymous object, a record, an object of its setters or a tuple built in place, of plain
+    /// values, lists and such objects.
     let rec private isBuiltInPlace (expr: Expression) : bool =
         let ofValues (arguments: Expression seq) = arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type || not (isNull (ClrTypeHelper.TryGetEnumerableElementType a.Type)) || isBuiltInPlace a)
         match ExpressionPatterns.unwrap expr with
-        | :? NewExpression as ne -> ne.Arguments.Count > 0 && (isAnonymousType ne.Type && not (isNull ne.Members) || buildsTuple ne) && ofValues ne.Arguments
+        | :? NewExpression as ne -> ne.Arguments.Count > 0 && (isAnonymousType ne.Type && not (isNull ne.Members) || buildsTuple ne || isEntityType ne.Type && takesMembers ne.Constructor) && ofValues ne.Arguments
+        | :? MemberInitExpression as init when init.NewExpression.Arguments.Count = 0 && isEntityType init.Type ->
+            init.Bindings.Count = (ClrTypeHelper.GetModelProperties init.Type).Length
+            && init.Bindings |> Seq.forall (fun b -> b :? MemberAssignment)
+            && init.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> ofValues
         | :? MethodCallExpression as call -> buildsTuple call && ofValues call.Arguments
         | _ -> false
 

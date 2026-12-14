@@ -306,7 +306,7 @@ module internal GroupStages =
                     attempt
         let rows () = GroupRows.compile continueWith state rowShape key element tail
         let fold () = slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
-        let forms = if GroupRows.isNeeded tail then [ rows ] elif GroupRows.isPossible tail then [ fold; rows ] else [ fold ]
+        let forms = if GroupRows.isNeeded tail then [ rows ] elif GroupRows.buildsObjects tail then [ rows; fold ] elif GroupRows.isPossible tail then [ fold; rows ] else [ fold ]
         // What the engine has no expression for, a callback computes of the group's elements.
         let withCallbacks (form: unit -> CompiledLogicalQuery) () =
             scope.WholeGroupCallbacks <- true
@@ -459,7 +459,7 @@ module internal GroupStages =
         if readsGroup then None else Some(Expression.Lambda(body, row))
 
     /// A SelectMany over the rows of each group: `(g, x) => ..` selects from the row and the key of its group.
-    let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) (groupValues: (string * LambdaExpression) list) : CompiledLogicalQuery =
+    let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) (elementOpt: LambdaExpression option) (groupValues: (string * LambdaExpression) list) : CompiledLogicalQuery =
         let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
         let groupValues = ResizeArray groupValues
         let row = keySelector.Parameters.[0]
@@ -480,9 +480,15 @@ module internal GroupStages =
             | None -> Some(selection, tail)
             | Some result ->
                 let group, element = result.Parameters.[0], result.Parameters.[1]
+                let group, overRows =
+                    match elementOpt with
+                    | Some made ->
+                        let rows = Expression.Parameter(typedefof<System.Linq.IGrouping<_, _>>.MakeGenericType(keySelector.ReturnType, row.Type), "__group")
+                        rows, PipelineStageParser.readingRows made group rows
+                    | None -> group, Some
                 let overRow (body: Expression) =
                     let known = groupValues.Count
-                    let written = tryOverRow keySelector selection group element (PipelineStageParser.readingGroup groupValues group None body)
+                    let written = overRows body |> Option.bind (fun body -> tryOverRow keySelector selection group element (PipelineStageParser.readingGroup groupValues group None body))
                     if written.IsNone then groupValues.RemoveRange(known, groupValues.Count - known)
                     written
                 match overRow result.Body with

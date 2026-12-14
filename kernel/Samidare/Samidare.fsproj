@@ -52,6 +52,7 @@
     <Compile Include="LinqReflectionCache.fs" />
     <Compile Include="ScopeNavigation.fs" />
     <Compile Include="RowExpressions.fs" />
+    <Compile Include="ConstructorMembers.fs" />
     <Compile Include="Translators/TranslationContext.fs" />
     <Compile Include="Translators/NullSemantics.fs" />
     <Compile Include="Translators/SubqueryPatterns.fs" />
@@ -76,6 +77,7 @@
     <Compile Include="Pipeline/PipelineTypes.fs" />
     <Compile Include="Pipeline/PipelineStageParser.fs" />
     <Compile Include="Pipeline/MissingRows.fs" />
+    <Compile Include="Pipeline/ConstructedRows.fs" />
     <Compile Include="IR/EntityPacking.fs" />
     <Compile Include="IR/Building/TransparentScopes.fs" />
     <Compile Include="IR/Building/ProjectionExtraction.fs" />

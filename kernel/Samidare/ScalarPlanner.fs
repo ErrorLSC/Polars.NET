@@ -341,7 +341,7 @@ module internal ScalarPlanner =
                 (m.Name = "Count" || m.Name = "LongCount" || m.Name = "Any") && m.GetParameters().Length = 1
 
             m.Name <> "Aggregate"
-            && (isGroupingType elemType || src.RequiresClientEvaluation || src.HasRowScopes && not isRowCountOnly)
+            && (isGroupingType elemType || src.RequiresClientEvaluation || m.GetParameters().Length > 1 && ConstructedRows.areElementsOf source || src.HasRowScopes && not isRowCountOnly)
 
         /// Evaluates the terminal with LINQ-to-Objects over the rows produced by enumerating the source query.
         /// Enumeration applies client predicates / full fallback (and the pipeline policy) exactly like ToList().

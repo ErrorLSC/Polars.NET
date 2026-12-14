@@ -127,7 +127,7 @@ module internal GroupSteps =
         | Some(i, stage) ->
             match stage with
             // `groups.SelectMany(g => ..)`: a step over the groups of the GroupBy it was parsed with.
-            | LinqStage.GroupPartitionSlice(key, _, _, _) -> Some(List.take i stages @ [ LinqStage.GroupByKey key ], List.skip i stages)
+            | LinqStage.GroupPartitionSlice(key, _, _, _, _) -> Some(List.take i stages @ [ LinqStage.GroupByKey key ], List.skip i stages)
             | _ -> Some(List.splitAt (i + 1) stages)
 
     /// Why a step cannot run over the groups on the client, or None when all can. `translates` tells whether stages

@@ -85,11 +85,9 @@ module internal RowExpressions =
                 values |> List.tryPick (fun (parameter, value) -> if obj.ReferenceEquals(parameter, p) then Some value else None) |> Option.defaultValue p
             override this.VisitMember node =
                 let target = this.Visit node.Expression
+                let isBuilt = match target with :? NewExpression | :? MemberInitExpression -> true | _ -> buildsTuple target
                 let member' =
-                    match target with
-                    | :? NewExpression | :? MemberInitExpression ->
-                        tryExtractMemberBindings target |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name))
-                    | _ -> None
+                    if isBuilt then tryExtractMemberBindings target |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name)) else None
                 match member' with
                 | Some(_, value) -> value
                 | None -> node.Update target }.Visit l.Body

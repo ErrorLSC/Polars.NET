@@ -185,6 +185,10 @@ module internal GroupRows =
     /// The steps over the groups of a GroupBy, and the stages after them.
     let private splitSteps (stages: LinqStage list) : LinqStage list * LinqStage list = List.takeWhile isStep stages, List.skipWhile isStep stages
 
+    /// Whether a value is an object of several, built where it stands.
+    let private isBuilt (value: Expression) =
+        not (ClrTypeHelper.IsScalarType value.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap value)).IsSome
+
     /// Whether the stages after a GroupBy are not what the fold of them into the grouping (GroupStages.slurp) knows:
     /// conditions and orders, then a selection.
     let isNeeded (stages: LinqStage list) : bool =
@@ -193,12 +197,22 @@ module internal GroupRows =
         match rest with
         | LinqStage.GroupPartitionSlice _ :: _ -> not steps.IsEmpty
         | LinqStage.Positional("Select", _) :: _ | LinqStage.Join(_, _, _, _, Some _) :: _ -> true
-        // A key of several values, whole (`new { K = g.Key, .. }`), is an object to the stages after the selection.
+        // A key of several values, whole (`new { K = g.Key, .. }`), is an object to the stages after the selection, as is one
+        // built in it (`new { g.Key, Of = new { N = g.Count() } }`).
         | LinqStage.Project l :: _ :: _ when
             tryExtractMemberBindings l.Body
             |> Option.defaultValue []
-            |> List.exists (fun (_, value) -> isKeyOf l.Parameters.[0] value && not (ClrTypeHelper.IsScalarType value.Type)) -> true
+            |> List.exists (fun (_, value) -> not (ClrTypeHelper.IsScalarType value.Type) && (isKeyOf l.Parameters.[0] value || isBuilt value && not (holdsGroup l.Parameters.[0] l.Body))) -> true
         | LinqStage.Project _ :: _ -> steps |> List.exists (folds >> not)
+        | _ -> false
+
+    /// Whether the query ends with a selection that builds objects within its rows (`new { g.Key, Of = new { N = g.Count() } }`):
+    /// what reads them next, a Sum for one, reads columns.
+    let buildsObjects (stages: LinqStage list) : bool =
+        match splitSteps stages with
+        | _, [ LinqStage.Project l ] ->
+            not (holdsGroup l.Parameters.[0] l.Body)
+            && (tryExtractMemberBindings (ExpressionPatterns.unwrap l.Body) |> Option.defaultValue [] |> List.exists (snd >> isBuilt))
         | _ -> false
 
     /// Whether conditions or orders over the groups come before a selection.
