@@ -14,11 +14,12 @@ type JsonDataType =
 
 module internal JsonDataTypeInference =
 
-    /// Recursively infers a symbolic JsonDataType for a .NET type.
-    /// Returns None when any nested member cannot be represented.
-    let rec tryInfer (t: Type) : JsonDataType option =
+    /// `tryInfer` within the types of `enclosing`, one of which met again has no layout.
+    let rec private tryInferWithin (enclosing: Type list) (t: Type) : JsonDataType option =
         let coreType = ClrTypeHelper.UnwrapCoreType t
-        if ClrTypeHelper.IsScalarType coreType then
+        if List.contains coreType enclosing then
+            None
+        elif ClrTypeHelper.IsScalarType coreType then
             if coreType = typeof<Guid> then
                 Some(JsonDataType.Primitive LogicalTypes.String)
             else
@@ -32,11 +33,15 @@ module internal JsonDataTypeInference =
                     let fields =
                         ArrowTypeResolver.GetReadableMembers coreType
                         |> Array.map (fun m ->
-                            ClrTypeHelper.GetSerializedName m, tryInfer (ArrowTypeResolver.GetMemberType m))
+                            ClrTypeHelper.GetSerializedName m, tryInferWithin (coreType :: enclosing) (ArrowTypeResolver.GetMemberType m))
                     if fields |> Array.forall (fun (_, opt) -> opt.IsSome) then
                         Some(JsonDataType.Struct(fields |> Array.map (fun (n, opt) -> n, opt.Value) |> Array.toList))
                     else
                         None
                 else
                     None
-            | elemType -> tryInfer elemType |> Option.map JsonDataType.List
+            | elemType -> tryInferWithin (coreType :: enclosing) elemType |> Option.map JsonDataType.List
+
+    /// Recursively infers a symbolic JsonDataType for a .NET type.
+    /// Returns None when any nested member cannot be represented, and for a type that contains itself.
+    let tryInfer (t: Type) : JsonDataType option = tryInferWithin [] t

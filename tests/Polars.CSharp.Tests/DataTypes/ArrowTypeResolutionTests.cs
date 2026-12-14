@@ -13,6 +13,10 @@ public class ArrowTypeResolutionTests
     private enum Shade { Light, Dark }
     private sealed class MemberLess;
     private sealed class Point { public int X { get; set; } public int Y { get; set; } }
+    private sealed class Node { public int Id { get; set; } public Node Next { get; set; } }
+    private sealed class Tree { public int Id { get; set; } public List<Tree> Children { get; set; } }
+    private sealed class Nesting<T> { public T Value { get; set; } public Nesting<List<T>> Deeper { get; set; } }
+    private sealed class Line { public Point From { get; set; } public Point To { get; set; } }
     private sealed class Tagged { public int Id { get; set; } public Shade Shade { get; set; } }
 
     public static TheoryData<Type> Unrepresentable() =>
@@ -25,6 +29,11 @@ public class ArrowTypeResolutionTests
         typeof(List<object>),
         typeof(Dictionary<string, Shade>),
         typeof(Tagged),
+        typeof(Node),
+        typeof(Tree),
+        typeof(Dictionary<string, Tree>),
+        typeof(Nesting<int>),
+        typeof(Type),
     ];
 
     [Theory]
@@ -53,4 +62,16 @@ public class ArrowTypeResolutionTests
         var tagged = Assert.IsType<StructType>(ArrowTypeResolver.GetArrowTypeFromNetType(typeof(Tagged)));
         Assert.IsType<StringViewType>(tagged.Fields.Single(f => f.Name == "Shade").DataType);
     }
+
+    /// <summary>A type that contains itself overflowed the stack, which ends the process.</summary>
+    [Theory]
+    [InlineData(typeof(Node))]
+    [InlineData(typeof(Tree))]
+    [InlineData(typeof(Nesting<int>))]
+    public void Lenient_Mapping_Refuses_A_Type_That_Contains_Itself(Type type) =>
+        Assert.Contains("contains itself", Assert.Throws<NotSupportedException>(() => ArrowTypeResolver.GetArrowTypeFromNetType(type)).Message);
+
+    [Fact]
+    public void A_Type_May_Be_That_Of_Two_Members() =>
+        Assert.Equal(2, Assert.IsType<StructType>(ArrowTypeResolver.TryGetArrowTypeFromNetType(typeof(Line))).Fields.Count);
 }

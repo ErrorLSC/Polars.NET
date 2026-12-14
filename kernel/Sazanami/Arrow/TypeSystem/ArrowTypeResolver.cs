@@ -17,7 +17,7 @@ public static class ArrowTypeResolver
     // =================================================================================
     public static Schema GetSchemaFromDataReader(IDataReader reader)
     {
-        var fields = new List<Field>();
+        List<Field> fields = [];
         Decimal128Type?[]? declared = null;
         bool widened = SystemDataSqlite.Gives(reader);
 
@@ -51,30 +51,33 @@ public static class ArrowTypeResolver
     // =================================================================================
     /// <summary>
     /// The Arrow type of a .NET type. A type (or a nested element, key, value or member type) without an Arrow
-    /// representation is mapped to a string type.
+    /// representation is mapped to a string type; a type that contains itself is refused.
     /// </summary>
     public static IArrowType GetArrowTypeFromNetType(
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
         Type type)
-        => ResolveArrowType(type, strict: false)!;
+        => ResolveArrowType(type, strict: false, [])!;
 
     /// <summary>
     /// The Arrow type of a .NET type, or null when the type, or any nested element, key, value or member type,
-    /// has no Arrow representation (object, enums, types without readable members, ...).
+    /// has no Arrow representation (object, enums, types without readable members, types that contain themselves, ...).
     /// </summary>
     public static IArrowType? TryGetArrowTypeFromNetType(
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
         Type type)
-        => ResolveArrowType(type, strict: true);
+        => ResolveArrowType(type, strict: true, []);
 
     /// <summary>
     /// Maps a .NET type to its Arrow type. A type without an Arrow representation maps to a string type, or,
     /// when <paramref name="strict"/>, to null, which then also makes every enclosing type null.
+    /// <paramref name="enclosing"/> holds the types being resolved around this one: one of them again has no Arrow
+    /// layout (null when strict, else refused).
     /// </summary>
     private static IArrowType? ResolveArrowType(
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
         Type type,
-        bool strict)
+        bool strict,
+        Stack<Type> enclosing)
     {
         // Handle Nullable<T> and F# Option
         bool isFSharpOption = type.IsGenericType && type.GetGenericTypeDefinition() == typeof(FSharpOption<>);
@@ -113,6 +116,25 @@ public static class ArrowTypeResolver
         if (coreType == typeof(DateTimeOffset)) return new TimestampType(TimeUnit.Microsecond, "UTC");
 
         // 4. Complex Types (Recursive)
+        if (enclosing.Contains(coreType) || enclosing.Count == MaxNesting)
+        {
+            return strict ? null : throw new NotSupportedException($"Type {coreType} contains itself; recursive types have no Arrow layout.");
+        }
+        enclosing.Push(coreType);
+        IArrowType? nested = ResolveNestedType(coreType, strict, enclosing);
+        enclosing.Pop();
+        return nested;
+    }
+
+    /// <summary>The nesting no data comes near: a generic type that nests ever new types of itself is met this deep.</summary>
+    private const int MaxNesting = 64;
+
+    private static IArrowType? ResolveNestedType(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
+        Type coreType,
+        bool strict,
+        Stack<Type> enclosing)
+    {
         // Map / Dictionary
         Type? dictInterface = (coreType.IsGenericType && coreType.GetGenericTypeDefinition() == typeof(IDictionary<,>)
             ? coreType
@@ -122,8 +144,8 @@ public static class ArrowTypeResolver
         if (dictInterface != null)
         {
             var args = dictInterface.GetGenericArguments();
-            var keyArrowType = ResolveArrowType(args[0], strict);
-            var valueArrowType = ResolveArrowType(args[1], strict);
+            var keyArrowType = ResolveArrowType(args[0], strict, enclosing);
+            var valueArrowType = ResolveArrowType(args[1], strict, enclosing);
             if (keyArrowType == null || valueArrowType == null) return null;
 
             return new MapType(keyArrowType, valueArrowType, nullable: true, keySorted: false);
@@ -134,7 +156,7 @@ public static class ArrowTypeResolver
             Type? elementType = ClrTypeHelper.TryGetEnumerableElementType(coreType);
             if (elementType != null)
             {
-                var innerField = ResolveField("item", elementType, strict);
+                var innerField = ResolveField("item", elementType, strict, enclosing);
                 return innerField == null ? null : new LargeListType(innerField);
             }
         }
@@ -145,8 +167,13 @@ public static class ArrowTypeResolver
             var members = GetReadableMembers(coreType);
             if (members.Length > 0)
             {
-                var fields = members.Select(m => ResolveField(m.Name, GetMemberType(m), strict)).ToList();
-                return fields.Contains(null) ? null : new StructType(fields!);
+                List<Field> fields = [];
+                foreach (var member in members)
+                {
+                    if (ResolveField(member.Name, GetMemberType(member), strict, enclosing) is not { } field) return null;
+                    fields.Add(field);
+                }
+                return new StructType(fields);
             }
         }
 
@@ -161,15 +188,16 @@ public static class ArrowTypeResolver
     public static Field ResolveField(string name,
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
     Type type)
-        => ResolveField(name, type, strict: false)!;
+        => ResolveField(name, type, strict: false, [])!;
 
     private static Field? ResolveField(string name,
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
     Type type,
-    bool strict)
+    bool strict,
+    Stack<Type> enclosing)
     {
         bool isNullable = ClrTypeHelper.AcceptsNull(type);
-        IArrowType? arrowType = ResolveArrowType(type, strict);
+        IArrowType? arrowType = ResolveArrowType(type, strict, enclosing);
 
         return arrowType == null ? null : new Field(name, arrowType, isNullable, WideIntegerMarker(type));
     }
