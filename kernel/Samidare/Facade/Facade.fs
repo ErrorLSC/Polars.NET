@@ -119,7 +119,7 @@ type QueryCompiler =
                     match keyed with
                     | Some(keyExpr, keyExtraction) when obj.ReferenceEquals(keyExpr, effectiveExpr) -> keyExtraction
                     | _ -> PartialEvaluator.extract effectiveExpr
-                let bound = PartialEvaluator.substituteExtracted extraction.NormalizedExpression extraction.Parameters
+                let bound = PartialEvaluator.substituteExtracted extraction.NormalizedExpression extraction.Parameters |> conditionsAsWhere
                 let stages = flattenStages bound []
                 use scope = CompilationScope.Enter backend
                 let compiled = TreeBuilder.buildCompiledQuery rootBinding root.Schema isGrouping stages

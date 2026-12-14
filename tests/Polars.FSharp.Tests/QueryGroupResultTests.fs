@@ -95,3 +95,11 @@ module QueryGroupResultTests =
         // The other side of an outer join is missing.
         check (fun s -> query { for r in s do leftOuterJoin t in s on (r.Id = t.Key) into g; for t in g.DefaultIfEmpty() do select t })
         check (fun s -> query { for r in s do leftOuterJoin t in s on (r.Id = t.Key) into g; for t in g.DefaultIfEmpty() do select (r.Id, t) })
+
+    [<Fact>]
+    let ``A whole key of several values beside others`` () =
+        check (fun s -> query { for r in s do groupBy (r.Name, r.V % 2) into g; select (g.Key, g.Count()) })
+        check (fun s -> query { for r in s do groupBy (r.Name, r.V % 2) into g; select {| Key = g.Key; N = g.Count() |} })
+        check (fun s -> query { for r in s do groupBy {| N = r.Name; O = r.V % 2 |} into g; select {| Key = g.Key; N = g.Count() |} })
+        check (fun s -> query { for r in s do groupBy r.Name into g; select (g.Key.Length, g.Count()) })
+        check (fun s -> query { for r in s do groupBy (r.Name, r.V % 2) into g; let n = g.Count() in where (n > 1); select (g.Key, n) })

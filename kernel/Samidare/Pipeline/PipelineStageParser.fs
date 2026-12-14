@@ -749,13 +749,56 @@ module internal PipelineStageParser =
         | head :: tail -> head :: fuseSortPairs tail
         | [] -> []
 
-    let rec (|GroupByCall|_|) (expr: Expression) =
+    /// A GroupBy of rows by a key, and what it selects of each row as the group's element.
+    let (|GroupByCall|_|) (expr: Expression) =
         match ExpressionPatterns.unwrap expr with
-        | MethodCall(m, _, [ source; CleanLambda k ]) when m.Name = "GroupBy" ->
-            Some(source, k)
-        | MethodCall(m, _, [ source; CleanLambda k; CleanLambda _ ]) when m.Name = "GroupBy" ->
-            Some(source, k)
+        | MethodCall(m, _, [ source; CleanLambda k ]) when m.Name = "GroupBy" -> Some(source, k, None)
+        | MethodCall(m, _, [ source; CleanLambda k; CleanLambda element ]) when m.Name = "GroupBy" && element.Parameters.Count = 1 -> Some(source, k, Some element)
         | _ -> None
+
+    /// The result selector of grouping sets over the elements a GroupBy selects, written over its rows: their elements are
+    /// `g.Select(element)`. None where it takes the group itself for more than its key and its elements.
+    let private tryResultOverRows (element: LambdaExpression option) (result: LambdaExpression) : LambdaExpression option =
+        match element with
+        | None -> Some result
+        | Some element ->
+            let row = element.Parameters.[0].Type
+            let group = Seq.last result.Parameters
+            let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
+            let isGrouping = isGroupingType group.Type
+            let overRows =
+                let groupType =
+                    if isGrouping then typedefof<IGrouping<_, _>>.MakeGenericType(group.Type.GetGenericArguments().[0], row)
+                    else typedefof<IEnumerable<_>>.MakeGenericType row
+                Expression.Parameter(groupType, group.Name)
+            let elements = Expression.Call(typeof<Enumerable>, "Select", [| row; element.ReturnType |], overRows, element)
+            let isWhole = ref false
+            let body =
+                { new ExpressionVisitor() with
+                    override _.VisitMember node =
+                        if isGrouping && node.Member.Name = "Key" && not (isNull node.Expression) && isGroup node.Expression then
+                            Expression.Property(overRows, "Key")
+                        else
+                            base.VisitMember node
+                    override this.VisitMethodCall node =
+                        let parameters = node.Method.GetParameters()
+                        let arguments =
+                            node.Arguments
+                            |> Seq.mapi (fun i argument ->
+                                if isGroup argument && parameters.[i].ParameterType.IsAssignableFrom elements.Type then elements :> Expression
+                                else this.Visit argument)
+                        node.Update(this.Visit node.Object, List.ofSeq arguments)
+                    override _.VisitParameter node =
+                        if obj.ReferenceEquals(node, group) then isWhole.Value <- true
+                        node
+                }.Visit result.Body
+            if isWhole.Value then None
+            else Some(Expression.Lambda(body, [ for p in result.Parameters -> if obj.ReferenceEquals(p, group) then overRows else p ]))
+
+    let private isGroupingSets (m: MethodInfo) =
+        match m.Name with
+        | "RollUp" | "Rollup" | "Cube" | "GroupingSets" -> true
+        | _ -> false
 
     /// The Select that must immediately follow a RollUp / Cube / GroupingSets without a result selector: it is
     /// the operator's result selector. Any other continuation is rejected, never skipped or reordered (a marker
@@ -799,6 +842,28 @@ module internal PipelineStageParser =
             && not (isNull (ClrTypeHelper.TryGetEnumerableElementType mc.Arguments.[0].Type))
             -> sequenceRoot mc.Arguments.[0]
         | root -> root
+
+    /// The expression with the element a group gives for a condition, `g.First(x => ..)`, written as the first of those that meet
+    /// it, `g.Where(x => ..).First()`: the lambda of an aggregate over a group is else what it reads of each element.
+    let conditionsAsWhere (expr: Expression) : Expression =
+        let isOverGroup (source: Expression) =
+            match sequenceRoot source with
+            | :? ParameterExpression as p -> isGroupingType p.Type || p.Type.IsGenericType && p.Type.GetGenericTypeDefinition() = typedefof<IEnumerable<_>>
+            | _ -> false
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                match base.VisitMethodCall node with
+                | MethodCall(m, null, [ source; CleanLambda condition ]) when
+                    (m.DeclaringType = typeof<Enumerable> || m.DeclaringType = typeof<Queryable>)
+                    && (match m.Name with
+                        | "First" | "FirstOrDefault" | "Last" | "LastOrDefault" | "Single" | "SingleOrDefault" -> true
+                        | _ -> false)
+                    && isOverGroup source
+                    ->
+                    let element = m.GetGenericArguments()
+                    Expression.Call(m.DeclaringType, m.Name, element, Expression.Call(m.DeclaringType, "Where", element, source, condition))
+                | visited -> visited
+        }.Visit expr
 
     /// The sequence of a SelectMany when it is a query of its own whose operators read the outer row (its root does not:
     /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, whether there was one, and its value.
@@ -1063,27 +1128,24 @@ module internal PipelineStageParser =
 
         // Multidimensional Groupings (Scheme A & Scheme B)
         // Scheme A: RollUp / Cube / GroupingSets with result selector
-        | MethodCall(m, _, [ GroupByCall(source, k); CleanLambda r ]) when m.Name = "RollUp" || m.Name = "Rollup" ->
-            flattenStages source (LinqStage.GroupByRollup(k, r) :: acc)
-
-        | MethodCall(m, _, [ GroupByCall(source, k); CleanLambda r ]) when m.Name = "Cube" ->
-            flattenStages source (LinqStage.GroupByCube(k, r) :: acc)
-
-        | MethodCall(m, _, [ GroupByCall(source, k); setsExpr; CleanLambda r ]) when m.Name = "GroupingSets" ->
-            flattenStages source (LinqStage.GroupByGroupingSets(k, setsExpr, r) :: acc)
-
-        // Scheme B: RollUp / Cube / GroupingSets without result selector, followed immediately by Select (Project)
-        | MethodCall(m, _, [ GroupByCall(source, k) ]) when m.Name = "RollUp" || m.Name = "Rollup" ->
-            let r, remaining = requireGroupingSetsSelect m.Name acc
-            flattenStages source (LinqStage.GroupByRollup(k, r) :: remaining)
-
-        | MethodCall(m, _, [ GroupByCall(source, k) ]) when m.Name = "Cube" ->
-            let r, remaining = requireGroupingSetsSelect m.Name acc
-            flattenStages source (LinqStage.GroupByCube(k, r) :: remaining)
-
-        | MethodCall(m, _, [ GroupByCall(source, k); setsExpr ]) when m.Name = "GroupingSets" ->
-            let r, remaining = requireGroupingSetsSelect m.Name acc
-            flattenStages source (LinqStage.GroupByGroupingSets(k, setsExpr, r) :: remaining)
+        | MethodCall(m, _, GroupByCall(source, k, element) :: rest) when isGroupingSets m ->
+            let sets, result, remaining =
+                match rest with
+                | [ CleanLambda r ] when m.Name <> "GroupingSets" -> None, r, acc
+                | [ sets; CleanLambda r ] -> Some sets, r, acc
+                // Scheme B: without result selector, followed immediately by Select (Project)
+                | _ ->
+                    let r, remaining = requireGroupingSetsSelect m.Name acc
+                    List.tryHead rest, r, remaining
+            match tryResultOverRows element result with
+            | None -> LinqStage.Unsupported($"{m.Name} of a GroupBy with an element selector, whose result takes the whole group: {result}") :: remaining |> flattenStages source
+            | Some overRows ->
+                let stage =
+                    match m.Name, sets with
+                    | "Cube", _ -> LinqStage.GroupByCube(k, overRows)
+                    | "GroupingSets", Some sets -> LinqStage.GroupByGroupingSets(k, sets, overRows)
+                    | _ -> LinqStage.GroupByRollup(k, overRows)
+                flattenStages source (stage :: remaining)
 
         // Single-argument (source-only) stages
         | MethodCall(m, null, [ source ]) ->

@@ -504,8 +504,17 @@ module AggTranslator =
             match seqOpt with
             | Some seq ->
                 evalGroupSeq elements seq
-                |> Option.bind (fun resolved -> reducedElements elements resolved m)
-                |> Option.bind (translateReduction m)
+                |> Option.bind (fun resolved ->
+                    reducedElements elements resolved m
+                    |> Option.bind (translateReduction m)
+                    |> Option.map (fun value ->
+                        // The steps may leave no element: the default of a value type, not null.
+                        match resolved.Steps |> List.exists (function Keep _ | Rows _ -> true | _ -> false) with
+                        | true when m.Name.EndsWith "OrDefault" && m.ReturnType.IsValueType && isNull (Nullable.GetUnderlyingType m.ReturnType) ->
+                            tryToLiteral (Activator.CreateInstance m.ReturnType) m.ReturnType
+                            |> Option.map (fun none -> ScalarExpr.Coalesce [ value; none ])
+                            |> Option.defaultValue value
+                        | _ -> value))
             | None -> None
 
         // ---------------------------------------------------------------------

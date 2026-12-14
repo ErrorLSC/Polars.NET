@@ -260,10 +260,16 @@ module internal GroupByPlanning =
         match keyDefinitionsOpt with
         | None -> None
         | Some keyDefs ->
+            // A key of one value is a column; an object, also of one member, is its members'.
+            let keyIsComposite = keyPairsOpt |> Option.exists (function [ (_, part) ] -> not (obj.ReferenceEquals(part, ctx.KeyLambda.Body)) | _ -> true)
+
             let isKeyExpression (e: Expression) : bool =
                 let cleanE = ExpressionPatterns.unwrap e
                 if isKeyArg cleanE then
                     true
+                // A member of a key of one value (`g.Key.Year`) is computed from it.
+                elif not keyIsComposite then
+                    false
                 else
                     match cleanE with
                     | MemberAccess(target, _) when isKeyArg target -> true
@@ -306,16 +312,15 @@ module internal GroupByPlanning =
                             |> List.tryPick (fun (memName, rawArg) ->
                                 let arg = ExpressionPatterns.unwrap rawArg
                                 match arg with
-                                | MemberAccess(MemberAccess(_, k), m) when k.Name = "Key" ->
+                                | MemberAccess(MemberAccess(_, k), m) when keyIsComposite && k.Name = "Key" ->
                                     if m.Name = origKeyName then Some memName
                                     elif m.Name = sprintf "Item%d" (keyIdx + 1) || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
                                     else None
-                                | MemberAccess(p, m) when isKeyArg p ->
+                                | MemberAccess(p, m) when keyIsComposite && isKeyArg p ->
                                     if m.Name = origKeyName then Some memName
-                                    elif m.Name = "Key" && keyDefs.Length = 1 then Some memName
                                     elif m.Name = sprintf "Item%d" (keyIdx + 1) || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
                                     else None
-                                | _ when isKeyArg arg && keyDefs.Length = 1 -> Some memName
+                                | _ when isKeyArg arg && not keyIsComposite -> Some memName
                                 | _ -> None)
                         origKeyName, outputColName)
                     // A key no result member holds keeps its own name, unless a result member of that name holds
@@ -352,9 +357,9 @@ module internal GroupByPlanning =
                 let tryResolveKeyPropertyCol (e: Expression) : string option =
                     let cleanE = ExpressionPatterns.unwrap e
                     match cleanE with
-                    | MemberAccess(_, m) when m.Name = "Key" && keyDefs.Length = 1 ->
+                    | MemberAccess(_, m) when m.Name = "Key" && not keyIsComposite ->
                         Some keyNameToOutputAliasMap.[fst keyDefs.[0]]
-                    | MemberAccess(MemberAccess(_, k), m) when k.Name = "Key" ->
+                    | MemberAccess(MemberAccess(_, k), m) when keyIsComposite && k.Name = "Key" ->
                         let idxOpt =
                             if m.Name = "Item1" || m.Name = "Fst" then Some 0
                             elif m.Name = "Item2" || m.Name = "Snd" then Some 1
@@ -368,7 +373,7 @@ module internal GroupByPlanning =
                             Some keyNameToOutputAliasMap.[fst keyDefs.[idx]]
                         | _ ->
                             keyNameToOutputAliasMap.TryFind m.Name |> Option.orElse (Some m.Name)
-                    | MemberAccess(p, m) when isKeyArg p ->
+                    | MemberAccess(p, m) when keyIsComposite && isKeyArg p ->
                         let idxOpt =
                             if m.Name = "Item1" || m.Name = "Fst" then Some 0
                             elif m.Name = "Item2" || m.Name = "Snd" then Some 1
@@ -382,7 +387,7 @@ module internal GroupByPlanning =
                             Some keyNameToOutputAliasMap.[fst keyDefs.[idx]]
                         | _ ->
                             keyNameToOutputAliasMap.TryFind m.Name |> Option.orElse (Some m.Name)
-                    | _ when isKeyArg cleanE && keyDefs.Length = 1 ->
+                    | _ when isKeyArg cleanE && not keyIsComposite ->
                         Some keyNameToOutputAliasMap.[fst keyDefs.[0]]
                     | _ -> None
 
@@ -415,7 +420,6 @@ module internal GroupByPlanning =
                 /// expression the rows are grouped by in its place.
                 let innerKeyColumn (index: int) = sprintf "__group_key_value_%d" index
                 let rewriteInnerKeys (expr: Expression) : Expression =
-                    let isComposite = keyPairsOpt |> Option.exists (function [ (_, part) ] -> not (obj.ReferenceEquals(part, ctx.KeyLambda.Body)) | _ -> true)
                     let placeholder (t: Type) index = Expression.Parameter(t, "__key_col_" + innerKeyColumn index) :> Expression
                     // The parameters of the lambdas around a node: one of them may share the key parameter's name.
                     let bound = Collections.Generic.Stack<ParameterExpression>()
@@ -445,14 +449,14 @@ module internal GroupByPlanning =
                         override _.VisitMember(node: MemberExpression) =
                             if bound.Count = 0 then base.VisitMember node
                             elif isKey node then
-                                if isComposite then node :> Expression else placeholder node.Type 0
-                            elif isComposite && not (isNull node.Expression) && isKey node.Expression then
+                                if keyIsComposite then node :> Expression else placeholder node.Type 0
+                            elif keyIsComposite && not (isNull node.Expression) && isKey node.Expression then
                                 match partIndex node.Member.Name with
                                 | Some index -> placeholder node.Type index
                                 | None -> node :> Expression
                             else base.VisitMember node
                         override _.VisitParameter(node: ParameterExpression) =
-                            if bound.Count > 0 && not isComposite && isKey node then placeholder node.Type 0 else node :> Expression
+                            if bound.Count > 0 && not keyIsComposite && isKey node then placeholder node.Type 0 else node :> Expression
                     }.Visit expr
                 let withInnerKeys (scalar: ScalarExpr) : ScalarExpr =
                     let values = keyDefs |> List.mapi (fun index (_, value) -> innerKeyColumn index, value) |> Map.ofList
@@ -830,160 +834,20 @@ module internal GroupByPlanning =
                                 // One part of a composite key given whole to a result selector (`(k, g) => new { k.A }`).
                                 let isKeyPart =
                                     match arg with
-                                    | MemberAccess(key, m) when keyDefs.Length > 1 ->
+                                    | MemberAccess(key, m) when keyIsComposite ->
                                         not (isNull key) && not (isGroupingType key.Type) && keyDefs |> List.exists (fun (name, _) -> name = m.Name)
                                     | _ -> false
                                 if isKeyArg arg && not isKeyPart then
-                                    if keyDefs.Length = 1 then
-                                        let c = keyNameToOutputAliasMap.[fst keyDefs.[0]]
-                                        [ (c, ScalarExpr.Column c) ]
+                                    let parts = keyDefs |> List.map (fun (name, _) -> name, keyNameToOutputAliasMap.[name])
+                                    // A row that carries the group itself (F#'s `let`) is read for its key's columns.
+                                    if keyIsComposite && not (isGroupingType arg.Type) && not (obj.ReferenceEquals(arg, ExpressionPatterns.unwrap projBody)) then
+                                        // A member of the result: the object, its members named as its type names them.
+                                        let isTuple = typeof<Runtime.CompilerServices.ITuple>.IsAssignableFrom arg.Type
+                                        let fields = parts |> List.mapi (fun i (name, column) -> ScalarExpr.Alias(ScalarExpr.Column column, (if isTuple then $"Item{i + 1}" else name)))
+                                        [ (memName, ScalarExpr.Function(ScalarFunction.AsStruct, fields, LogicalType.Unknown)) ]
                                     else
-                                        keyDefs |> List.map (fun (kName, _) ->
-                                            let c = keyNameToOutputAliasMap.[kName]
-                                            (c, ScalarExpr.Column c))
+                                        parts |> List.map (fun (_, column) -> column, ScalarExpr.Column column)
                                 else
                                     [ (memName, ScalarExpr.Column memName) ])
 
                         Some(LogicalPlan.Project(afterLateSortPlan, orderedColProjs))
-
-    /// Extracts group aggregations and projections from a GroupBy result selector LambdaExpression.
-    let tryExtractGroupByResult
-        (currentPlan: LogicalPlan)
-        (keyExprs: ScalarExpr list)
-        (resLam: LambdaExpression)
-        : LogicalPlan option =
-
-        let keyParam = resLam.Parameters.[0]
-        let groupParamOpt = if resLam.Parameters.Count >= 2 then Some resLam.Parameters.[1] else None
-
-        let isKeyArg (e: Expression) =
-            match ExpressionPatterns.unwrap e with
-            | :? ParameterExpression as p when p.Name = keyParam.Name -> true
-            | MemberAccess(target, _) when
-                (match ExpressionPatterns.unwrap target with :? ParameterExpression as p -> p.Name = keyParam.Name | _ -> false) -> true
-            | _ -> false
-
-        let tryTranslateGroupExpr (expr: Expression) : (bool * ScalarExpr) option =
-            let clean = ExpressionPatterns.unwrap expr
-            if isKeyArg clean then
-                match clean with
-                | MemberAccess(_, m) -> Some(true, ScalarExpr.Column m.Name)
-                | _ ->
-                    if keyExprs.Length = 1 then Some(true, keyExprs.[0])
-                    else None
-            else
-                match groupParamOpt with
-                | Some gp ->
-                    let isGroupTarget (e: Expression) =
-                        match ExpressionPatterns.unwrap e with
-                        | :? ParameterExpression as p -> p.Name = gp.Name
-                        | MethodCall(innerM, _, innerArgs) when innerM.Name = "Select" && innerArgs.Length >= 1 ->
-                            match ExpressionPatterns.unwrap innerArgs.[0] with
-                            | :? ParameterExpression as p -> p.Name = gp.Name
-                            | _ -> false
-                        | _ -> false
-
-                    match clean with
-                    | MethodCall(m, _, args) when args.Length >= 1 && isGroupTarget args.[0] ->
-                        match m.Name with
-                        | "Count" | "LongCount" when args.Length = 1 ->
-                            Some(false, ScalarExpr.Aggregation(AggKind.Len, None, false))
-                        | "Count" | "LongCount" when args.Length = 2 ->
-                            match args.[1] with
-                            | CleanLambda lam ->
-                                let ctx = TranslationContext.Entity lam.Parameters.[0].Name
-                                ExprTranslator.tryTranslateToScalar ctx lam.Body
-                                |> Option.map (fun s -> false, ScalarExpr.Aggregation(AggKind.Sum, Some (ScalarExpr.Cast(s, LogicalTypes.Int64, false)), false))
-                            | _ -> None
-                        | "Sum" | "Average" | "Mean" | "Min" | "Max" | "Median"
-                        | "First" | "FirstOrDefault" | "Last" | "LastOrDefault"
-                        | "Std" | "StdDev" | "Var" | "Variance" ->
-                            if args.Length = 2 then
-                                match args.[1] with
-                                | CleanLambda lam ->
-                                    let ctx = TranslationContext.Entity lam.Parameters.[0].Name
-                                    ExprTranslator.tryTranslateToScalar ctx lam.Body
-                                    |> Option.bind (fun s -> ScalarExprOps.translateReduction m s)
-                                    |> Option.map (fun s -> false, s)
-                                | _ -> None
-                            elif args.Length = 1 then
-                                match args.[0] with
-                                | MethodCall(sm, _, [ _; CleanLambda lam ]) when sm.Name = "Select" ->
-                                    let ctx = TranslationContext.Entity lam.Parameters.[0].Name
-                                    ExprTranslator.tryTranslateToScalar ctx lam.Body
-                                    |> Option.bind (fun s -> ScalarExprOps.translateReduction m s)
-                                    |> Option.map (fun s -> false, s)
-                                | _ -> None
-                            else
-                                None
-                        | "ToList" | "ToArray" ->
-                            Some(false, ScalarExpr.Aggregation(AggKind.List, None, false))
-                        | _ -> None
-                    | _ ->
-                        let ctx = TranslationContext.Entity keyParam.Name
-                        ExprTranslator.tryTranslateToScalar ctx clean |> Option.map (fun s -> false, s)
-                | None ->
-                    let ctx = TranslationContext.Entity keyParam.Name
-                    ExprTranslator.tryTranslateToScalar ctx clean |> Option.map (fun s -> false, s)
-
-        let bindingsOpt =
-            match ExpressionPatterns.unwrap resLam.Body with
-            | :? MemberInitExpression as mie ->
-                let b =
-                    mie.Bindings
-                    |> Seq.choose (function
-                        | :? MemberAssignment as ma ->
-                            tryTranslateGroupExpr ma.Expression
-                            |> Option.map (fun (isK, s) -> ma.Member.Name, isK, s)
-                        | _ -> None)
-                    |> Seq.toList
-                if b.Length = mie.Bindings.Count then Some b else None
-
-            | :? NewExpression as ne when not (isValueConstruction ne) ->
-                let names =
-                    if not (isNull ne.Members) && ne.Members.Count = ne.Arguments.Count then
-                        ne.Members |> Seq.map (fun m -> m.Name) |> Seq.toList
-                    elif not (isNull ne.Constructor) then
-                        ne.Constructor.GetParameters() |> Seq.map (fun p -> p.Name) |> Seq.toList
-                    else
-                        []
-
-                let b =
-                    ne.Arguments
-                    |> Seq.mapi (fun i arg ->
-                        let name = if i < names.Length then names.[i] else sprintf "col_%d" i
-                        tryTranslateGroupExpr arg |> Option.map (fun (isK, s) -> name, isK, s))
-                    |> Seq.toList
-
-                if b |> List.forall Option.isSome then
-                    Some(b |> List.map Option.get)
-                else
-                    None
-
-            | other ->
-                tryTranslateGroupExpr other
-                |> Option.map (fun (isK, s) -> [ ("value", isK, s) ])
-
-        match bindingsOpt with
-        | Some bindings ->
-            let aggs =
-                bindings
-                |> List.choose (fun (name, isKey, s) ->
-                    if isKey then None
-                    else Some(name, s))
-
-            let groupPlan = LogicalPlan.GroupBy(currentPlan, keyExprs, aggs, None, true)
-
-            let finalProjs =
-                bindings
-                |> List.map (fun (name, isKey, s) ->
-                    if isKey then
-                        match s with
-                        | ScalarExpr.Column cName -> name, ScalarExpr.Column cName
-                        | _ -> name, s
-                    else
-                        name, ScalarExpr.Column name)
-
-            Some (LogicalPlan.Project(groupPlan, finalProjs))
-        | None ->
-            None
