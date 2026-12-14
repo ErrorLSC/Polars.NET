@@ -265,7 +265,31 @@ module internal RowStages =
                 | _ -> LogicalPlan.Sort(state.Plan, newOrders)
             continueWith { state with Plan = newPlan } rowShape tail
         | None ->
-            continueWith (fallback state) rowShape tail
+            // A key that reads another query (`orderby orders.Count(o => o.Id == c.Id)`) is a column while the rows are sorted,
+            // with those of the ThenBys after it.
+            let thenBys = tail |> List.takeWhile (function LinqStage.Sort(_, _, _, true) -> true | _ -> false)
+            let run = LinqStage.Sort(lam, isDesc, nullsLast, breaksTies) :: thenBys
+            let keyed = run |> List.choose (function LinqStage.Sort(l, isDesc, nullsLast, _) -> Some(l, isDesc, nullsLast) | _ -> None)
+            let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+            let named = columns |> List.map (fun c -> c, ScalarExpr.Column c)
+            let keys () =
+                let translated = keyed |> List.map (fun (l, isDesc, nullsLast) -> sortOrders (StageContext.makeCtx rowShape l.Parameters.[0].Type l.Parameters.[0].Name state.Plan) l isDesc nullsLast)
+                if translated |> List.forall Option.isSome then Some(translated |> List.collect Option.get |> List.map (fun o -> CompilationScope.Current.FreshName "sort", o)) else None
+            // A ThenBy goes on with the orders of the sort before it.
+            let rows, before =
+                match state.Plan with
+                | LogicalPlan.Sort(input, orders) when breaksTies -> input, orders
+                | plan -> plan, []
+            let mutable orders = before
+            let withKeys =
+                let bodies = keyed |> List.map (fun (l, _, _) -> l.Body)
+                tryWithSubqueries (bodies |> List.tryFind SubqueryPatterns.containsSubquery |> Option.defaultValue lam.Body) keys (fun keys ->
+                    orders <- before @ (keys |> List.map (fun (name, o) -> { o with Expr = ScalarExpr.Column name }))
+                    LogicalPlan.Project(rows, named @ (keys |> List.map (fun (name, o) -> name, o.Expr))))
+            match withKeys with
+            | Some plan ->
+                continueWith { state with Plan = LogicalPlan.Project(LogicalPlan.Sort(plan, orders), named) } rowShape (List.skip thenBys.Length tail)
+            | None -> continueWith (fallback state) rowShape tail
 
     /// Order() / OrderDescending(): sorts by the first column.
     let sortDefault (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (isDesc: bool) (nullsLast: bool) : CompiledLogicalQuery =

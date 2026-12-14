@@ -78,6 +78,34 @@ public class LinqSelectManyTests
         Joined((o, r) => from g in r.GroupBy(x => x.V % 2) from x in g.OrderByDescending(x => x.V).Take(2) let v = x.V + g.Key let w = v * 2 where w > 9 orderby w, x.Id select new { g.Key, v, w });
     }
 
+    /// <summary>Clauses between a GroupJoin and the rows of its groups, which read the groups' aggregates.</summary>
+    [Fact]
+    public void Lets_Of_A_Groups_Aggregates()
+    {
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g let n = g.Count() from x in g orderby x.Id, y.Id select new { A = y.Id, n, x.V });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g let n = g.Count() where n > 1 from x in g orderby x.Id, y.Id select new { A = y.Id, n, x.V });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g let n = g.Count() let m = g.Sum(x => x.V) orderby m descending, y.Id from x in g select new { A = y.Id, n, m, x.V });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g let m = g.Sum(x => x.V) from x in g let p = x.V * 100 / m where p > 10 orderby p descending, x.Id, y.Id select new { y.Id, x.V, p });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g let n = g.Count() from x in g.DefaultIfEmpty() select new { A = y.Id, n, V = x == null ? -1 : x.V });
+        Joined((o, r) => from g in o.GroupJoin(r, y => y.Name, x => x.Name) let n = g.Count() where n > 0 from x in g select new { g.Key.Id, n, x.V });
+        Joined((o, r) => from y in o join x in r on y.Name equals x.Name into g from x in g let v = g.Count() + x.V orderby v, x.Id, y.Id select new { A = y.Id, v });
+        Joined((o, r) => (from y in o join x in r on y.Name equals x.Name into g select new { y, g }).Take(2).SelectMany(t => t.g, (t, x) => new { t.y.Id, x.V }));
+        // Clauses in their order: the first two rows, then those of them with an even Id.
+        Joined((o, r) => (from y in o join x in r on y.Name equals x.Name into g select new { y, g }).Take(2).Where(t => t.y.Id % 2 == 0).SelectMany(t => t.g, (t, x) => new { t.y.Id, x.V }));
+        Listed(s => from l in s join m in s on l.Id equals m.Id into g let n = g.Count() from t in l.T select new { l.Id, n, t });
+    }
+
+    [Fact]
+    public void Orders_By_What_Another_Query_Gives()
+    {
+        Joined((o, r) => o.OrderByDescending(y => r.Count(x => x.Name == y.Name)).ThenBy(y => y.Id));
+        Joined((o, r) => o.OrderBy(y => y.Id % 2).ThenBy(y => r.Count(x => x.Name == y.Name)).ThenByDescending(y => y.Id));
+        Joined((o, r) => o.OrderBy(y => r.Where(x => x.Name == y.Name).Min(x => (int?)x.V)).Select(y => y.Id));
+        // The key is no column of the rows after it.
+        Joined((o, r) => o.OrderBy(y => r.Count(x => x.Name == y.Name)).Distinct().Concat(o.Where(y => y.Id > 2)));
+        Joined((o, r) => o.OrderByDescending(y => y.Id).OrderBy(y => r.Any(x => x.Name == y.Name)).Take(3));
+    }
+
     [Fact]
     public void The_Joins_Of_Query_Syntax()
     {

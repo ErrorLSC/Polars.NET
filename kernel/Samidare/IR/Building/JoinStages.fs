@@ -399,10 +399,11 @@ module internal JoinStages =
                 }.Visit(resSel.Body)
             Some(Expression.Lambda(newBody, [| resSel.Parameters.[0]; rParam |]))
 
-    /// The stages of a SelectMany over the group of a GroupJoin and the `tail` after it, as one over the outer rows: the group
+    /// The stages of a SelectMany over the group of a GroupJoin, the clauses `before` it (`let n = g.Count() where n > 1`) and
+    /// the `tail` after it, as one over the outer rows: the group
     /// is the inner rows that match (`o => inner.Where(b => innerKey(b) == outerKey(o)).OrderBy(..).Take(1)`), and the key of
     /// a GroupJoin without a selector the outer row itself. None when the result holds the group.
-    let private tryOverOuterRows (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) (collection: LambdaExpression) (flattenSel: LambdaExpression option) (tail: LinqStage list) : LinqStage list option =
+    let private tryOverOuterRows (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) (before: LinqStage list) (collection: LambdaExpression) (flattenSel: LambdaExpression option) (tail: LinqStage list) : LinqStage list option =
         let outerType, innerType = outerKey.Parameters.[0].Type, innerKey.Parameters.[0].Type
         let outer = Expression.Parameter(outerType, "outer")
         // The row of the GroupJoin, made of the outer row and the group.
@@ -410,7 +411,7 @@ module internal JoinStages =
             match resSelOpt with
             | Some resSel -> resSel.Parameters.[1], inlineRows [ outer; resSel.Parameters.[1] ] resSel
             | None ->
-                let g = Expression.Parameter(collection.Parameters.[0].Type, "group")
+                let g = Expression.Parameter(typedefof<System.Linq.IGrouping<_, _>>.MakeGenericType(outerType, innerType), "group")
                 g, g
         let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
         let replace (parameter: ParameterExpression) (value: Expression) (body: Expression) =
@@ -436,6 +437,17 @@ module internal JoinStages =
                     base.VisitMemberAssignment node }.Visit body |> ignore
             keeps
         let elementType = ClrTypeHelper.TryGetEnumerableElementType collection.ReturnType
+        // The clauses before the SelectMany read the outer row alone, the group through it; a let only names a value of the row.
+        let overOuter (row: Expression) (l: LambdaExpression) = Expression.Lambda(ofOuter (inlineRows [ row ] l), outer)
+        let joined, before =
+            before
+            |> List.fold (fun (row, written) stage ->
+                match stage with
+                | LinqStage.Project l -> inlineRows [ row ] l, written
+                | LinqStage.Filter l -> row, LinqStage.Filter(overOuter row l) :: written
+                | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> row, LinqStage.Sort(overOuter row l, isDesc, nullsLast, breaksTies) :: written
+                | slice -> row, slice :: written) (joined, [])
+        let before = List.rev before
         let sequence = ofOuter (inlineRows [ joined ] collection)
         let selectMany (result: LambdaExpression option) =
             let source = Expression.Parameter(typedefof<System.Linq.IQueryable<_>>.MakeGenericType outerType, "<>source") :> Expression
@@ -447,12 +459,12 @@ module internal JoinStages =
                 | None -> [| outerType; elementType |], [| source; sequence |]
             PipelineStageParser.flattenStages (Expression.Call(typeof<System.Linq.Queryable>, "SelectMany", types, arguments)) []
         match flattenSel with
-        | None -> Some(selectMany None @ tail)
+        | None -> Some(before @ selectMany None @ tail)
         | Some selector ->
             let element = Expression.Parameter(elementType, selector.Parameters.[1].Name)
             let result = inlineRows [ joined; element ] selector
             if not (keepsGroup result) then
-                Some(selectMany (Some(Expression.Lambda(ofOuter result, outer, element))) @ tail)
+                Some(before @ selectMany (Some(Expression.Lambda(ofOuter result, outer, element))) @ tail)
             else
                 // The rows are pairs of the outer row and the element, which the later clauses read.
                 let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(outerType, elementType)
@@ -463,13 +475,26 @@ module internal JoinStages =
                     else
                         let row = Expression.Parameter(pairType, "pair")
                         Some(Expression.Lambda(ofOuter body |> replace outer (Expression.Field(row, "Item1")) |> replace element (Expression.Field(row, "Item2")), row))
-                writeOverParts finish result tail |> Option.map (fun tail -> selectMany (Some pair) @ tail)
+                writeOverParts finish result tail |> Option.map (fun tail -> before @ selectMany (Some pair) @ tail)
 
     /// GroupJoin.
     let groupJoin (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (m: MethodInfo) (innerExpr: Expression) (outerKey: LambdaExpression) (innerKey: LambdaExpression) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+        // `join .. into g let n = g.Count() from x in g`: clauses between the GroupJoin and the rows of its groups.
+        let afterClauses =
+            lazy (
+                let isClause =
+                    function
+                    | LinqStage.Project l | LinqStage.Filter l -> l.Parameters.Count = 1
+                    | LinqStage.Sort _ | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse -> true
+                    | _ -> false
+                let clauses = List.takeWhile isClause tail
+                match List.skip clauses.Length tail with
+                | LinqStage.Explode(collection, flattenSel) :: next when not clauses.IsEmpty ->
+                    tryOverOuterRows innerExpr outerKey innerKey resSelOpt clauses collection flattenSel next
+                | _ -> None)
         match tail with
         | LinqStage.Explode(collection, flattenSel) :: nextTail when resSelOpt.IsNone || (tryExtractDefaultIfEmpty collection.Body).IsNone ->
-            match tryOverOuterRows innerExpr outerKey innerKey resSelOpt collection flattenSel nextTail with
+            match tryOverOuterRows innerExpr outerKey innerKey resSelOpt [] collection flattenSel nextTail with
             | Some stages -> continueWith state rowShape stages
             | None -> continueWith (fallback state) rowShape tail
         | LinqStage.Explode(collSelector, explodeResSelOpt) :: nextTail when (tryExtractDefaultIfEmpty collSelector.Body).IsSome ->
@@ -503,6 +528,7 @@ module internal JoinStages =
                         |> Option.defaultValue rowShape
                     | _ -> rowShape
                 joinOver env continueWith state rowShape groupRowRowShape nextTail m innerExpr outerKey innerKey effResSelOpt
+        | _ when afterClauses.Value.IsSome -> continueWith state rowShape afterClauses.Value.Value
         | LinqStage.Project projLambda :: nextTail when resSelOpt.IsNone ->
             let outerType, innerType = outerKey.Parameters.[0].Type, innerKey.Parameters.[0].Type
             let desugaredResSel = PipelineStageParser.desugarGroupJoinProject projLambda outerType innerType
