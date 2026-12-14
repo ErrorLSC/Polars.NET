@@ -13,8 +13,9 @@ module internal SortSliceFusion =
         | LogicalPlan.Limit(input, 0L, count) when count = UInt32.MaxValue ->
             fuseLimit input
 
-        // Consecutive limits: Limit(Limit(input, o1, c1), o2, c2)
-        | LogicalPlan.Limit(LogicalPlan.Limit(innerInput, innerOffset, innerCount), outerOffset, outerCount) ->
+        // Consecutive limits: Limit(Limit(input, o1, c1), o2, c2). Not one from the end (a negative offset), whose first
+        // row depends on how many rows there are.
+        | LogicalPlan.Limit(LogicalPlan.Limit(innerInput, innerOffset, innerCount), outerOffset, outerCount) when innerOffset >= 0L && outerOffset >= 0L ->
             let fusedInput = fuseLimit innerInput
             let newOffset = innerOffset + outerOffset
             let newCount =

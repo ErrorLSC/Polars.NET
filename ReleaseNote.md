@@ -454,6 +454,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 ### Fixed
 
+* `TakeLast` beside another `Take` or `Skip` gave wrong rows silently: `q.Take(5).TakeLast(2)` lost the `Take`, and `q.TakeLast(5).Take(2)` over fewer than 5 rows gave too few.
 * `GroupBy` with an element selector whose members are computed (`GroupBy(r => r.Key, r => new { Value = r.Value * 2 })`): aggregates looked the member up by its name, so one named as a source column silently gave that column's values (the `* 2` was lost), and any other failed with a column not found. Also with a result selector, where one part of a composite key (`(k, g) => new { k.A, ... }`) failed with a duplicate column name.
 * F#: `groupValBy` of a record or an anonymous record failed (`ArgumentException`), and was not pushed down when a `let` or `where` followed it.
 * An aggregate of a constant or a captured value counted one row: `g.Sum(x => 4.0)` was 4 whatever the group's size, `g.Where(x => flag).Count()` was 1, `q.Average(x => 4.0)` over no rows was 4 instead of throwing, and `g.Select(x => c).ToArray()` failed. It now has the value once per row, as in LINQ to Objects.
