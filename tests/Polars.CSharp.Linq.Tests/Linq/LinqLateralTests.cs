@@ -93,6 +93,29 @@ public class LinqLateralTests
         ["two in a row"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Nothing) from v in q.Where(z => z.A == y.A).Select(z => z.C).Take(1).DefaultIfEmpty(y.C) select new Pair(x.A, v),
     };
 
+    /// <summary>For each group, rows of another query that its key or its aggregates choose.</summary>
+    private static readonly Dictionary<string, Func<IQueryable<ClashRow>, IQueryable<ClashRow>, IQueryable<Pair>>> OfGroups = new()
+    {
+        ["by the key"] = (q, r) => q.GroupBy(x => x.A).SelectMany(g => r.Where(y => y.B == g.Key).OrderBy(y => y.C).Take(1), (g, y) => new Pair(g.Key, y.A)),
+        ["by the key alone"] = (q, r) => q.GroupBy(x => x.A).SelectMany(g => r.Where(y => y.B == g.Key), (g, y) => new Pair(g.Key, y.A)),
+        ["an aggregate in the result"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(2) select new Pair(g.Key * 100 + g.Count(), g.Sum(x => x.C) * 100 + y.A),
+        ["an aggregate in the condition"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.C > g.Max(x => x.C)).OrderBy(y => y.A).ThenBy(y => y.C).Take(2) select new Pair(g.Key, y.A),
+        ["as many as the group"] = (q, r) => from x in q group x by x.A into g from y in r.OrderBy(y => y.C).ThenBy(y => y.A).Take(g.Count()) select new Pair(g.Key, y.A),
+        ["of a key of two"] = (q, r) => from x in q group x by new { x.A, x.B } into g from y in r.Where(y => y.B == g.Key.A && y.C >= g.Key.B).Take(1) select new Pair(g.Key.A * 10 + g.Key.B, y.A),
+        ["groups filtered first"] = (q, r) => from x in q group x by x.A into g where g.Count() > 1 from y in r.Where(y => y.B == g.Key).Take(1) select new Pair(g.Key, y.A),
+        ["or nothing"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(1).DefaultIfEmpty(Nothing) select new Pair(g.Key, y.A),
+        ["an aggregate with a condition"] = (q, r) => from x in q group x by x.A into g from y in r.Where(y => y.B == g.Key).Take(1) select new Pair(g.Count(x => x.B > 1), y.A),
+        ["an aggregate of another query"] = (q, r) => q.GroupBy(x => x.A).SelectMany(g => r.Where(y => y.B == g.Key && y.C > q.Where(z => z.A == g.Key).Min(z => z.B)).Take(1), (g, y) => new Pair(g.Key, y.A * 10 + r.Count(z => z.B == g.Key))),
+        ["no result selector"] = (q, r) => q.GroupBy(x => x.A).SelectMany(g => r.Where(y => y.B == g.Key).OrderBy(y => y.C).Take(1)).Select(y => new Pair(y.A, y.B)),
+        ["ordered afterwards"] = (q, r) => from x in q group x by x.A into g select new { g.Key, N = g.Count() } into g from y in r.Where(y => y.B == g.Key).Take(2) orderby y.C, g.Key select new Pair(g.Key * 10 + g.N, y.C),
+    };
+
+    public static TheoryData<string> GroupShapes => [.. OfGroups.Keys];
+
+    [Theory]
+    [MemberData(nameof(GroupShapes))]
+    public void Each_group_with_the_rows_chosen_for_it(string shape) => Same(Rows, Others, OfGroups[shape]);
+
     public static TheoryData<string> CountShapes => [.. Counts.Keys];
     public static TheoryData<string> GivenShapes => [.. Given.Keys];
 
@@ -172,7 +195,7 @@ public class LinqLateralTests
     [Fact]
     public void Over_no_rows()
     {
-        foreach (var query in Pairs.Values.Concat(Counts.Values).Concat(Given.Values))
+        foreach (var query in Pairs.Values.Concat(Counts.Values).Concat(Given.Values).Concat(OfGroups.Values))
         {
             Same([], Others, query);
             Same(Rows, [], query);
@@ -224,7 +247,8 @@ public class LinqLateralTests
         Refused(q.SelectMany(x => q.Where(y => y.B == x.A).OrderBy(y => y.C, Comparer<int>.Default).Take(1), (x, y) => new Pair(x.A, y.A)), "The sequence of a SelectMany reads the outer row", "OrderBy");
         Refused(q.SelectMany(x => q.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Other(x)), (x, y) => new Pair(x.A, y.A)), "the value of DefaultIfEmpty", "Other(x)");
         Refused(q.Take(1..3).Select(x => new Pair(x.A, x.B)), "Take(");
-        Refused(q.GroupBy(x => x.A).SelectMany(g => q.Where(y => y.B == g.Key).OrderBy(y => y.C).Take(1), (g, y) => new Pair(g.Key, y.A)));
+        Refused(q.GroupBy(x => x.A).SelectMany(g => q.Where(y => g.Any(x => x.B == y.B)).Take(1), (g, y) => new Pair(g.Key, y.A)), "reads the group itself", ".Select(g => new { g.Key");
+        Refused(from x in q group x by x.A into g from y in q.Where(y => y.B == g.Key).Take(2) orderby y.C, g.Key select new Pair(g.Key, y.C), "reads the group itself", "into g");
 
         static void Refused(IQueryable<Pair> query, params string[] reasons)
         {
