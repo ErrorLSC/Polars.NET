@@ -100,6 +100,26 @@ public class LinqNestedSubqueryTests
         Same(alike, q => q.Select(x => new Found(x.Id, q.Count(y => y.Key == x.Key && q.Any(z => z.Id == y.Id && z.Value != x.Value)))));
     }
 
+    /// <summary>Each subquery over a table of its own, the middle one compiled whole: every one reads its own table.</summary>
+    [Fact]
+    public void Three_tables()
+    {
+        ClashRow[] a = [new(1, 2, 3), new(2, 1, 3), new(3, 3, 1), new(4, 1, 5)];
+        ClashRow[] b = [new(5, 1, 1), new(6, 2, 2), new(7, 3, 3), new(8, 4, 4)];
+        ClashRow[] c = [new(0, 2, 5), new(0, 1, 6), new(0, 9, 7), new(0, 1, 8)];
+        using var da = DataFrame.From<ClashRow>(a);
+        using var db = DataFrame.From<ClashRow>(b);
+        using var dc = DataFrame.From<ClashRow>(c);
+
+        int[] actual = [.. Query(da.AsQueryable<ClashRow>(), db.AsQueryable<ClashRow>(), dc.AsQueryable<ClashRow>())];
+
+        Assert.Equal([1, 2, 4], actual);
+        Assert.Equal([.. Query(a.AsQueryable(), b.AsQueryable(), c.AsQueryable())], actual);
+
+        static IQueryable<int> Query(IQueryable<ClashRow> p, IQueryable<ClashRow> q, IQueryable<ClashRow> r) =>
+            p.Where(x => q.Where(y => y.B == x.A && r.Any(z => z.C == y.A && z.B == x.B)).OrderBy(y => y.C).Take(1).Any()).Select(x => x.A);
+    }
+
     /// <summary>The rows a subquery keeps are listed in their own order, whatever it joins to ask its questions.</summary>
     [Fact]
     public void Values_are_listed_in_the_order_of_their_rows()

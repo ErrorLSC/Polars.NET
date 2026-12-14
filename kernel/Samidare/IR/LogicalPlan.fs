@@ -263,6 +263,16 @@ module internal LogicalPlanOps =
     and planScopes (plan: LogicalPlan) : Set<int> =
         Set.unionMany ((expressionsOf plan |> List.map scopesOf) @ (getInputs plan |> List.map planScopes))
 
+    /// `rewrite` over every plan there is in this one: its nodes, and those of the subqueries in its expressions.
+    let rec rewriteNested (rule: LogicalPlan -> LogicalPlan option) (plan: LogicalPlan) : LogicalPlan =
+        let rec onExpr (e: ScalarExpr) =
+            match ScalarExprOps.mapChildren onExpr e with
+            | ScalarExpr.Subquery(scope, inner, kind) -> ScalarExpr.Subquery(scope, rewriteNested rule inner, kind)
+            | mapped -> mapped
+        let node = mapInputs (rewriteNested rule) plan
+        let mapped = if expressionsOf plan |> List.exists ScalarExprOps.containsSubquery then mapExpressions onExpr node else node
+        rule mapped |> Option.defaultValue mapped
+
     let rec private readsRowBeyond (held: Set<int>) (e: ScalarExpr) : bool =
         match e with
         | ScalarExpr.OuterColumn(s, _, _) -> not (held.Contains s)
