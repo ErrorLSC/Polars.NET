@@ -39,6 +39,10 @@ public class LinqCallbackTests
         public static Pair RecordOrNull(int a) => a > 4 ? null : new(a, a + 1);
         public static List<int> NoList(int a) => null;
         public static (int, int) Ends(IEnumerable<int> values) => (values.Min(), values.Max());
+        // Lists of one class for some groups, of another for others.
+        public static IEnumerable<int> Either(IEnumerable<int> values) => values.Count() > 1 ? values.ToList() : values.Where(v => v > 0);
+        public static IEnumerable<int> Reverse(IEnumerable<int> values) => values.Select(v => -v);
+        public static IEnumerable<T> Where<T>(IEnumerable<T> values, Func<T, bool> predicate) => values.Where(v => !predicate(v));
         public static Pair EndsRecord(IEnumerable<int> values) => new(values.Min(), values.Max());
     }
 
@@ -88,6 +92,8 @@ public class LinqCallbackTests
     {
         Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Select(x => x.Value).Median()));
         Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Select(x => x.Value).Distinct(1).Count()));
+        Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Own.Reverse(g.Select(x => x.Value)).First()));
+        Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Own.Where(g, x => x.Value > 4).Count()));
     }
 
     [Fact]
@@ -103,6 +109,7 @@ public class LinqCallbackTests
         Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Own.Ends(g.Select(x => x.Value))));
         Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Own.EndsRecord(g.Select(x => x.Value))));
         Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, T = Own.Ends(g.Select(x => x.Value)) }));
+        Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Own.Either(g.Select(x => x.Value))));
         // A batch of nulls is of the column's type.
         Same(q => q.Select(x => Own.RecordOrNull(x.Value)));
         Same(q => q.Select(x => Own.RecordOrNull(x.Value + 10)));

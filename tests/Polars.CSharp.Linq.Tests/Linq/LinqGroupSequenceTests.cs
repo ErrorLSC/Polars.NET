@@ -191,7 +191,7 @@ public class LinqGroupSequenceTests
         Same((_, r) => r.CountBy(k => k));
     }
 
-    private class Named { public int Kind { get; set; } public string Name { get; set; } public override string ToString() => $"{Kind}{Name}"; }
+    private class Named { public Named() { } public Named(long kind, string name) { Kind = (int)kind + 100; Name = name; } public int Kind { get; set; } public string Name { get; set; } public override string ToString() => $"{Kind}{Name}"; }
 
     /// <summary>Keys of several members, of which an inner group's are named alike.</summary>
     [Fact]
@@ -234,5 +234,47 @@ public class LinqGroupSequenceTests
         using var rows = DataFrame.From<Row>(Rows);
         var groups = rows.AsQueryable<Row>().Select(x => new Named { Kind = x.Kind, Name = x.Name }).GroupBy(x => x).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Name).Select(g => new { g.Key.Kind, g.Key.Name, N = g.Count() }).ToList();
         Assert.Equal(Rows.GroupBy(x => (x.Kind, x.Name)).OrderBy(g => g.Key.Kind).ThenBy(g => g.Key.Name).Select(g => new { g.Key.Kind, g.Key.Name, N = g.Count() }), groups);
+    }
+
+    /// <summary>A row of the query around a subquery over groups has a Key of its own, which was taken for the groups', silently.</summary>
+    [Fact]
+    public void The_key_of_a_row_around_is_not_the_groups()
+    {
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).Select(p => q.GroupBy(x => x.Id).Select(h => h.Key * 10 + p.Key).Max()));
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).Select(p => q.GroupBy(x => x.Id).Select(h => p.Key).Max()));
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).Select(p => q.GroupBy(x => x.Id).Select(h => h.Count() + p.Key).Max()));
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).Select(p => q.GroupBy(x => x.Id).Select(h => h.Sum(x => x.Value * p.Key)).Max()));
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).Select(p => q.GroupBy(x => x.Id).Where(h => h.Key > p.Key).Count()));
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).Select(p => q.GroupBy(x => x.Id).OrderBy(h => -h.Key * p.Key).Select(h => h.Key + p.Key).First()));
+        Same((q, _) => q.CountBy(x => x.Kind).OrderBy(p => p.Key).SelectMany(p => q.GroupBy(x => x.Id).Select(h => new { h.Key, P = p.Key, S = h.Key + p.Key })).OrderBy(r => r.P).ThenBy(r => r.Key));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => q.GroupBy(x => x.Id).Select(h => h.Key * 10 + g.Key).Max()));
+    }
+
+    private record Keyed(int Id, int Kind, Inner In);
+    private record Inner(int Key, string Tag);
+
+    [Fact]
+    public void A_member_named_Key_of_an_element_is_its_own()
+    {
+        Keyed[] list = [new(1, 1, new(7, "p")), new(2, 2, new(6, "q")), new(3, 1, new(5, "r")), new(4, 3, new(4, "s"))];
+        using var df = DataFrame.From<Keyed>(list);
+        void SameKeyed(Func<IQueryable<Keyed>, object> query) => Assert.Equal(Text(query(list.AsQueryable())), Text(query(df.AsQueryable<Keyed>())));
+        SameKeyed(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, A = g.OrderBy(x => x.Id).First().In.Key }));
+        SameKeyed(q => q.GroupBy(x => x.Kind).OrderBy(g => g.OrderBy(x => x.Id).First().In.Key).Select(g => g.Key));
+        SameKeyed(q => q.GroupBy(x => x.Kind).Where(g => g.OrderBy(x => x.Id).First().In.Key > 5).OrderBy(g => g.Key).Select(g => g.Key));
+        SameKeyed(q => q.GroupBy(x => new { x.Kind, x.In.Key }).OrderBy(g => g.Key.Key).Select(g => new { g.Key.Key, g.Key.Kind }));
+    }
+
+    /// <summary>A refusal names what the first, engine-run form does not translate; the last resort of one grouping is not another's first.</summary>
+    [Fact]
+    public void Callbacks_of_whole_groups_are_the_last_resort()
+    {
+        using var rows = DataFrame.From<Row>(Rows);
+        var q = rows.AsQueryable<Row>();
+        var refusal = Assert.Throws<PolarsPushdownException>(() => q.GroupBy(x => x.Kind).Where(g => Weight(g.Key) > 1).Select(g => new { g.Key, A = g.GroupBy(x => x.Name).Count(h => h.Count() > g.Key) }).ToList());
+        Assert.Contains("A value the steps over the groups read is not translated", refusal.Message);
+        var weighted = q.GroupBy(x => x.Kind).OrderBy(g => Weight(g.Sum(x => x.Value))).Select(g => g.Key);
+        string callback = weighted.Explain().Split('\n').Single(line => line.Contains("Weight("));
+        Assert.Contains(callback, q.GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Tags).Count()).Concat(weighted).Explain());
     }
 }

@@ -236,10 +236,21 @@ module internal GroupStages =
                 slurp env continueWith state next ctx updatedBindings rowShape
             | None ->
                 let finalProjBody = substituteLet projLambda.Body
+                let gParamName =
+                    match letBindings |> Map.tryPick (fun _ v -> match ExpressionPatterns.unwrap v with :? ParameterExpression as p when isGroupingType p.Type -> Some p.Name | _ -> None) with
+                    | Some name -> name
+                    | None -> projLambda.Parameters.[0].Name
+
+                // The row of a query around this one has members too, a Key among them.
+                let rec isOfThisRow (e: Expression) =
+                    match ExpressionPatterns.unwrap e with
+                    | :? ParameterExpression as p -> p.Name = gParamName || p.Name = projLambda.Parameters.[0].Name
+                    | MemberAccess(inner, _) when not (isNull inner) -> isOfThisRow inner
+                    | _ -> false
                 let isKeyArg (e: Expression) =
                     match ExpressionPatterns.unwrap e with
                     | MemberAccess(p, m) when
-                        not (isNull p) && (p.NodeType = ExpressionType.Parameter || isNavigationMember (match p with :? MemberExpression as me -> me.Member | _ -> null)) && m.Name = "Key"
+                        not (isNull p) && isOfThisRow p && (p.NodeType = ExpressionType.Parameter || isNavigationMember (match p with :? MemberExpression as me -> me.Member | _ -> null)) && m.Name = "Key"
                         ->
                         true
                     // A bare projection parameter bound as a member value stands for the key: F# `let` after
@@ -247,11 +258,6 @@ module internal GroupStages =
                     | :? ParameterExpression as p when p.Name = projLambda.Parameters.[0].Name ->
                         true
                     | _ -> false
-
-                let gParamName =
-                    match letBindings |> Map.tryPick (fun _ v -> match ExpressionPatterns.unwrap v with :? ParameterExpression as p when isGroupingType p.Type -> Some p.Name | _ -> None) with
-                    | Some name -> name
-                    | None -> projLambda.Parameters.[0].Name
 
                 // A group as a value of the result: the planner would read its key for it.
                 let holdsGroup = next.IsEmpty && rowValues finalProjBody |> List.exists (fun value -> isGroupingType value.Type)

@@ -228,8 +228,7 @@ module internal GroupRows =
             // One of two elements.
             | :? ConditionalExpression as c -> isCalled c.IfTrue && isCalled c.IfFalse
             | _ -> false
-        let isTuple = e.Type.IsValueType && ClrTypeHelper.IsTupleOrAnonymousType e.Type && isNull (Nullable.GetUnderlyingType e.Type)
-        (isTuple || EntityPacking.holdsEntities e) && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
+        EntityPacking.holdsEntities e && not (isGroupingType e.Type) && (tryExtractMemberBindings (ExpressionPatterns.unwrap e)).IsNone && isCalled e
 
     /// A row of the element alone, in a struct column.
     let rowOfElement (element: Expression) : Expression =

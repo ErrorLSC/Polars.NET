@@ -1039,7 +1039,6 @@ module internal PipelineStageParser =
         | :? ParameterExpression | :? MemberExpression as entity when
             ClrTypeHelper.IsStructType entity.Type
             && not (isTupleOrAnonType entity.Type)
-            && not (isGroupingType entity.Type)
             ->
             spelled entity |> Option.map (fun body -> Expression.Lambda(body, key.Parameters)) |> Option.defaultValue key
         | _ -> key
