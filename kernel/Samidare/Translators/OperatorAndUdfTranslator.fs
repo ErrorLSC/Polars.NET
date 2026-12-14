@@ -433,6 +433,16 @@ module internal OperatorAndUdfTranslator =
             m.DeclaringType = typeof<System.Linq.Queryable>
             || isEngineMethod m
 
+    /// A sequence a callback gives (`IEnumerable<T>`, lazy and of any class) as an array; any other value as it is.
+    let internal listed (expr: Expression) : Expression =
+        if expr.Type.IsGenericType && expr.Type.IsInterface && typeof<System.Collections.IEnumerable>.IsAssignableFrom expr.Type then
+            match expr.Type.GetGenericTypeDefinition() with
+            | t when t = typedefof<System.Collections.Generic.IEnumerable<_>> || t = typedefof<System.Linq.IOrderedEnumerable<_>> ->
+                Expression.Call(typeof<System.Linq.Enumerable>, "ToArray", expr.Type.GetGenericArguments(), expr)
+            | _ -> expr
+        else
+            expr
+
     /// Synthesizes and compiles a Func<obj, obj> delegate by replacing a single argument expression with a parameter.
     let internal compileSingleArgUdfDelegate (argExpr: Expression) (expr: Expression) : Func<obj, obj> =
         let inParam = Expression.Parameter(typeof<obj>, "input")
@@ -544,6 +554,7 @@ module internal OperatorAndUdfTranslator =
                         if not isSupportedReturn then
                             None
                         else
+                            let expr = listed expr
                             let udfReturnType, toUdfResult =
                                 match enumUnderlying with
                                 | Some underlying ->

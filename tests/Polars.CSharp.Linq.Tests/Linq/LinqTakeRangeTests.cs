@@ -1,6 +1,5 @@
 #nullable enable annotations
 using Polars.CSharp.Linq;
-using Polars.NET.Core.Exceptions;
 
 namespace Polars.CSharp.Tests.Linq;
 
@@ -83,13 +82,14 @@ public class LinqTakeRangeTests
 
     /// <summary>From the end of a group there is no plan: refused, never read as another range.</summary>
     [Fact]
-    public void From_the_end_of_a_group_is_refused()
+    public void From_the_end_of_a_group()
     {
         using var frame = DataFrame.From<ClashRow>(Rows);
         Range range = ^2..;
 
-        Assert.Throws<PolarsPushdownException>(() =>
-            frame.AsQueryable<ClashRow>().GroupBy(x => x.C).Select(g => new { g.Key, Sum = g.Take(range).Sum(x => x.A) }).Where(t => t.Sum > 0).ToArray());
+        Assert.Equal(
+            Rows.GroupBy(x => x.C).Select(g => new { g.Key, Sum = g.Take(range).Sum(x => x.A) }).Where(t => t.Sum > 0).OrderBy(t => t.Key).ToArray(),
+            frame.AsQueryable<ClashRow>().GroupBy(x => x.C).Select(g => new { g.Key, Sum = g.Take(range).Sum(x => x.A) }).Where(t => t.Sum > 0).OrderBy(t => t.Key).ToArray());
     }
 
     private static void Same<T, R>(T[] rows, Func<IQueryable<T>, IQueryable<R>> query, string what)

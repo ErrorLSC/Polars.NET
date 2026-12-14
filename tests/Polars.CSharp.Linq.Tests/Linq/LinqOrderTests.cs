@@ -124,7 +124,7 @@ public class LinqOrderTests
         AssertRefused(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Take(1)));
         AssertRefused(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.Reverse().Take(1)));
         AssertRefused(q => q.GroupBy(x => x.V % 2, x => new { x.Id, W = x.V * 2 }).SelectMany(g => g.OrderBy(t => t.W).Take(2)));
-        AssertRefused(q => from g in q.GroupBy(x => x.V % 2) from x in g.OrderByDescending(x => x.V).Take(3) select new { N = g.Count(), x.Id });
+        AssertRefused(q => q.GroupBy(x => x.V % 2).SelectMany(g => g.Where(x => g.Any(y => y.V > x.V))));
     }
 
     /// <summary>Orderings and slices at random, over the rows and over the elements of each group.</summary>

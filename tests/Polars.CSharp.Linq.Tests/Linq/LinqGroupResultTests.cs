@@ -253,9 +253,9 @@ public class LinqGroupResultTests
     [Fact]
     public void What_The_Policy_Refuses()
     {
-        AssertRefused((q, _) => q.GroupBy(x => x.Name).Where(g => g.Where((x, i) => i > 0).Count() > 3), "is not translated");
-        AssertRefused((q, _) => q.GroupBy(x => x.Name).Take(3).Where(g => g.Where((x, i) => i > 0).Count() > 3), "is not translated");
-        AssertRefused((q, _) => from x in q group x by x.Name into g let n = g.Where((x, i) => i > 0).Count() where n > 3 select g, "is not translated");
+        AssertRefused((q, _) => q.GroupBy(x => x.Name).Where(g => g.Where((x, i) => i > g.Key.Length).Count() > 3), "is not translated");
+        AssertRefused((q, _) => q.GroupBy(x => x.Name).Take(3).Where(g => g.Where((x, i) => i > g.Key.Length).Count() > 3), "is not translated");
+        AssertRefused((q, _) => from x in q group x by x.Name into g let n = g.Where((x, i) => i > g.Key.Length).Count() where n > 3 select g, "is not translated");
         AssertRefused((q, r) => q.GroupBy(x => x.Name).Join(r, g => g.Key, y => y.Name, (g, y) => new { g, y }).Where(t => t.y.Id > 1).Select(t => t.g), "Filter the groups before they are joined");
         // A query for each group.
         AssertRefused((q, r) => q.GroupBy(x => x.Name).OrderBy(g => r.Count(y => y.Name == g.Key)), "once for each group");

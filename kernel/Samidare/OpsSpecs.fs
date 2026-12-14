@@ -24,7 +24,6 @@ type LinqStage =
     /// rows again, and those before it break its own ties.
     | Sort of LambdaExpression * isDescending: bool * nullsLast: bool * breaksTies: bool
     | SortDefault of isDescending: bool * nullsLast: bool // For .NET 7 Order() / OrderDescending()
-    | Index // For .NET 9 Index()
     | TakeWhile of LambdaExpression
     | SkipWhile of LambdaExpression
     | Take of uint32
@@ -32,7 +31,6 @@ type LinqStage =
     | TakeLast of uint32
     | SkipLast of uint32
     | Chunk of size: int
-    | CountBy of keySelector: LambdaExpression
     | AggregateBy of
         keySelector: LambdaExpression *
         seedExpr: Expression *
@@ -68,7 +66,9 @@ type LinqStage =
     | GroupPartitionSlice of
         keySelector: LambdaExpression *
         innerStages: LinqStage list *
-        resSelectorOpt: LambdaExpression option
+        resSelectorOpt: LambdaExpression option *
+        /// Values of the whole group that the stages and the result read, as columns of these names.
+        groupValues: (string * LambdaExpression) list
     | GroupByWithResult of LambdaExpression * LambdaExpression
     | GroupByWithElementAndResult of
         keySelector: LambdaExpression *

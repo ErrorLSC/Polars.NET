@@ -141,8 +141,6 @@ module internal MissingRows =
             value |> Option.map (ofExpression scope >> either element) |> Option.defaultValue (missing element)
         | LinqStage.Project selector | LinqStage.Positional("Select", selector) -> ofBody selector [ element ] scope
         | LinqStage.Positional _ -> element
-        | LinqStage.Index -> built [ [ "Index" ], present; [ "Item" ], element ]
-        | LinqStage.CountBy _ -> present
         | LinqStage.Concat second | LinqStage.Union(second, _) -> either element (inner second)
         | LinqStage.Append value | LinqStage.Prepend value -> either element (ofExpression scope value)
         | LinqStage.Join(method, second, _, _, result) ->
@@ -170,7 +168,7 @@ module internal MissingRows =
         | LinqStage.GroupByWithElementAndResult(key, selector, result) -> ofGroups scope key element (ofBody selector [ element ] scope) result
         | LinqStage.GroupByRollup(key, result) | LinqStage.GroupByCube(key, result) | LinqStage.GroupByGroupingSets(key, _, result) ->
             ofGroups scope key element element result
-        | LinqStage.GroupPartitionSlice(key, steps, result) ->
+        | LinqStage.GroupPartitionSlice(key, steps, result, _) ->
             let grouped = match element.Elements with Some(elements, _) -> elements | None -> element
             let taken = steps |> List.fold (after scope) grouped
             ofResult result (group (ofBody key [ grouped ] scope) grouped true) taken scope taken

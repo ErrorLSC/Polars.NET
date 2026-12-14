@@ -281,6 +281,19 @@ module internal GroupByPlanning =
             // A key of one value is a column; an object, also of one member, is its members'.
             let keyIsComposite = keyPairsOpt |> Option.exists (function [ (_, part) ] -> not (obj.ReferenceEquals(part, ctx.KeyLambda.Body)) | _ -> true)
 
+            // What `.Key` is read of: this group, by itself or in a row that holds it, not a group or a pair made of its
+            // elements (`g.CountBy(x => x.V).First().Key`, `g.GroupBy(x => x.V).Select(h => h.Key)`).
+            let isThisGroup (owner: Expression) : bool =
+                let rec isMemberOfRow (e: Expression) =
+                    match ExpressionPatterns.unwrap e with
+                    | :? ParameterExpression -> true
+                    | MemberAccess(inner, _) when not (isNull inner) -> isMemberOfRow inner
+                    | _ -> false
+                match ExpressionPatterns.unwrap owner with
+                | :? ParameterExpression as p -> p.Name = groupParamName
+                | MemberAccess(inner, _) when not (isNull inner) -> isMemberOfRow inner
+                | _ -> false
+
             let isKeyExpression (e: Expression) : bool =
                 let cleanE = ExpressionPatterns.unwrap e
                 if isKeyArg cleanE then
@@ -292,7 +305,7 @@ module internal GroupByPlanning =
                     match cleanE with
                     | MemberAccess(target, _) when isKeyArg target -> true
                     | MemberAccess(MemberAccess(p, keyProp), _) when
-                        not (isNull p) && p.NodeType = ExpressionType.Parameter && keyProp.Name = "Key"
+                        not (isNull p) && p.NodeType = ExpressionType.Parameter && keyProp.Name = "Key" && isThisGroup p
                         ->
                         true
                     | _ -> false
@@ -330,7 +343,7 @@ module internal GroupByPlanning =
                             |> List.tryPick (fun (memName, rawArg) ->
                                 let arg = ExpressionPatterns.unwrap rawArg
                                 match arg with
-                                | MemberAccess(MemberAccess(_, k), m) when keyIsComposite && k.Name = "Key" ->
+                                | MemberAccess(MemberAccess(owner, k), m) when keyIsComposite && k.Name = "Key" && isThisGroup owner ->
                                     if m.Name = origKeyName then Some memName
                                     elif m.Name = sprintf "Item%d" (keyIdx + 1) || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
                                     else None
@@ -375,9 +388,9 @@ module internal GroupByPlanning =
                 let tryResolveKeyPropertyCol (e: Expression) : string option =
                     let cleanE = ExpressionPatterns.unwrap e
                     match cleanE with
-                    | MemberAccess(_, m) when m.Name = "Key" && not keyIsComposite ->
+                    | MemberAccess(owner, m) when m.Name = "Key" && not keyIsComposite && isThisGroup owner ->
                         Some keyNameToOutputAliasMap.[fst keyDefs.[0]]
-                    | MemberAccess(MemberAccess(_, k), m) when keyIsComposite && k.Name = "Key" ->
+                    | MemberAccess(MemberAccess(owner, k), m) when keyIsComposite && k.Name = "Key" && isThisGroup owner ->
                         let idxOpt =
                             if m.Name = "Item1" || m.Name = "Fst" then Some 0
                             elif m.Name = "Item2" || m.Name = "Snd" then Some 1
@@ -767,10 +780,10 @@ module internal GroupByPlanning =
                         let expandSort (sortLambda: LambdaExpression) (order: SortOrder option) =
                             order |> Option.map (NaNSemantics.sortOrders sortLambda.Body.Type) |> Option.defaultValue []
 
-                        let allSortOrders =
+                        let translatedSorts =
                             sortStages
-                            |> List.collect (fun (sortLambda, isDesc, nullsLast) ->
-                                expandSort sortLambda <|
+                            |> List.map (fun (sortLambda, isDesc, nullsLast) ->
+                                sortLambda,
                                 match resolveResultColName sortLambda.Body with
                                 | Some colName ->
                                     Some
@@ -788,6 +801,11 @@ module internal GroupByPlanning =
                                             Descending = isDesc
                                             NullsLast = nullsLast
                                         }))
+
+                        // An order that does not translate is none to leave out.
+                        if translatedSorts |> List.exists (snd >> Option.isNone) then None else
+
+                        let allSortOrders = translatedSorts |> List.collect (fun (sortLambda, order) -> expandSort sortLambda order)
 
                         let earlySortOrders =
                             if hasLateSort then

@@ -122,12 +122,6 @@ module internal TreeBuilder =
                     | LinqStage.Reverse ->
                         processStages { state with Plan = LogicalPlan.Reverse state.Plan } rowShape tail
 
-                    | LinqStage.Index ->
-                        processStages { state with Plan = LogicalPlan.WithRowIndex(state.Plan, "index", None) } rowShape tail
-
-                    | LinqStage.CountBy lam ->
-                        GroupStages.countBy env processStages state rowShape tail lam
-
                     | LinqStage.GroupByKey keyLambda ->
                         GroupStages.groupByKey env processStages state rowShape tail keyLambda
 
@@ -146,8 +140,8 @@ module internal TreeBuilder =
                     | LinqStage.GroupByGroupingSets(keyLambda, setsExpr, resLambda) ->
                         GroupStages.groupingSets env processStages state rowShape tail keyLambda setsExpr resLambda
 
-                    | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt) ->
-                        GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt
+                    | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt, groupValues) ->
+                        GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt groupValues
 
                     | LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, resSelOpt) ->
                         JoinStages.join env processStages state rowShape tail methodInfo innerExpr outerKey innerKey resSelOpt

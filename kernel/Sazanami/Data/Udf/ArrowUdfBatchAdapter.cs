@@ -195,16 +195,17 @@ public static class ArrowUdfBatchAdapter
         {
             var keyType = targetType.GetGenericArguments()[0];
             var groupingType = typeof(ArrowGrouping<,>).MakeGenericType(keyType, elementType);
-            object? defaultKey = ClrTypeHelper.GetDefaultValue(keyType);
-            return Activator.CreateInstance(groupingType, defaultKey, materializedArray);
+            return Activator.CreateInstance(groupingType, materializedArray);
         }
 
         return materializedArray;
     }
 
-    private sealed class ArrowGrouping<TKey, TElement>(TKey key, IEnumerable<TElement> elements) : IGrouping<TKey, TElement>
+    private sealed class ArrowGrouping<TKey, TElement>(IEnumerable<TElement> elements) : IGrouping<TKey, TElement>
     {
-        public TKey Key => key;
+        // The callback gets the elements alone; a default here would pass for the key.
+        public TKey Key => throw new NotSupportedException(
+            "A method that takes a whole group cannot read its Key when the query calls it. Group by the key first and call the method on the result: .ToList().Select(g => Method(g)).");
         public IEnumerator<TElement> GetEnumerator() => elements.GetEnumerator();
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => elements.GetEnumerator();
     }

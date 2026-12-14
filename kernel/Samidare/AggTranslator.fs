@@ -302,13 +302,22 @@ module AggTranslator =
     let private extremumBy (elements: GroupElements) (resolved: ResolvedGroupSeq) (m: MethodInfo) (key: LambdaExpression) (values: ScalarExpr) : ScalarExpr option =
         valueOf elements (overElement resolved key)
         |> Option.map (fun by ->
-            // An enum key compares by its underlying values.
+            // An enum key compares by its underlying values; NaN is the least of numbers, and Guids have an order of their own.
             let by =
                 match ScalarExprOps.tryEnumMapping key.Body.Type with
                 | Some mapping -> ScalarExpr.EnumConvert(EnumConversion.Ordered, by, mapping)
-                | None when ScalarExprOps.isGuid key.Body.Type -> ScalarExprOps.guidOrderKey by
-                | None -> by
-            ScalarExpr.Function((if m.Name = "MinBy" then ScalarFunction.MinBy else ScalarFunction.MaxBy), [ values; through resolved.Steps by ], LogicalType.Unknown))
+                | None -> (NaNSemantics.sortOrders key.Body.Type { Expr = by; Descending = false; NullsLast = false }).Head.Expr
+            let by = through resolved.Steps by
+            let extremum = ScalarExpr.Function((if m.Name = "MinBy" then ScalarFunction.MinBy else ScalarFunction.MaxBy), [ values; by ], LogicalType.Unknown)
+            if ClrTypeHelper.AcceptsNull key.Body.Type then
+                // Null keys are passed over, unless there are no others: the first element then.
+                let keys = ScalarExpr.Aggregation(AggKind.Count, Some by, false)
+                ScalarExpr.Conditional(
+                    ScalarExpr.Binary(BinaryOp.Eq, keys, ScalarExpr.Literal(LiteralValue.Int32 0)),
+                    ScalarExpr.Aggregation(AggKind.First, Some values, false),
+                    extremum)
+            else
+                extremum)
 
     let private tryExtractSep (sepExpr: Expression) : string option =
         match PartialEvaluator.tryEvaluate sepExpr with
@@ -431,6 +440,7 @@ module AggTranslator =
                 // The sum of a condition is an Int64 already.
                 | ScalarExpr.Aggregation(AggKind.Sum, _, _) | ScalarExpr.Aggregation(AggKind.Len, _, _) -> count
                 | _ -> castCountExpr (m.Name = "LongCount") count)
+            |> Option.orElseWith (fun () -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr)
 
         // ---------------------------------------------------------------------
         // Any over Sequence Chain: the steps and the predicate leave a row of the group.
@@ -574,7 +584,7 @@ module AggTranslator =
                 evalGroupSeq elements seq
                 |> Option.bind (fun resolved -> reducedElements elements resolved m)
                 |> Option.bind (translateReduction m)
-            | None -> None
+            | None -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
 
         // ---------------------------------------------------------------------
         // Composite Expressions: Binary, Unary, Constant, Conditional, MethodCall
@@ -630,6 +640,34 @@ module AggTranslator =
         | _ ->
             tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
 
+    /// Whether an expression reads the group's key, which the elements a callback gets do not tell.
+    and private readsKey (groupParamName: string) (expr: Expression) : bool =
+        let mutable found = false
+        { new ExpressionVisitor() with
+            override _.VisitMember node =
+                match node.Expression with
+                | :? ParameterExpression as p when p.Name = groupParamName && node.Member.Name = "Key" -> found <- true
+                | _ -> ()
+                base.VisitMember node }.Visit expr |> ignore
+        found
+
+    /// The sequences of the group an expression reads, at any depth, lambdas included; None when it reads another query.
+    and private sequencesWithin (groupParamName: string) (expr: Expression) : Expression list option =
+        let found = ResizeArray<Expression>()
+        let mutable isPossible = true
+        { new ExpressionVisitor() with
+            override _.Visit node =
+                match node with
+                | null -> null
+                | _ when typeof<System.Linq.IQueryable>.IsAssignableFrom node.Type ->
+                    isPossible <- false
+                    node
+                | :? ParameterExpression as p when p.Name = groupParamName ->
+                    found.Add node
+                    node
+                | _ -> base.Visit node }.Visit expr |> ignore
+        if isPossible && found.Count > 0 then Some(List.ofSeq found |> List.distinct) else None
+
     and private tryTranslateGroupUdf
         (groupParamName: string)
         (scalarColOpt: string option)
@@ -657,9 +695,10 @@ module AggTranslator =
                     | :? InvocationExpression as inv ->
                         let args = inv.Arguments |> Seq.toList
                         None, args
+                    | :? MemberExpression as m when not (isNull m.Expression) && CompilationScope.Current.WholeGroupCallbacks -> None, [ m.Expression ]
                     | _ -> None, []
 
-                if rawArgs.IsEmpty || not (rawArgs |> List.exists (OperatorAndUdfTranslator.exprDependsOnParam groupParamName)) then
+                if rawArgs.IsEmpty || readsKey groupParamName expr || not (rawArgs |> List.exists (OperatorAndUdfTranslator.exprDependsOnParam groupParamName)) then
                     None
                 else
                     let methodName =
@@ -672,7 +711,8 @@ module AggTranslator =
                         rawArgs
                         |> List.filter (OperatorAndUdfTranslator.exprDependsOnParam groupParamName)
 
-                    // Every dependent argument must be a sequence or rows from the group (GroupSeqChain)
+                    // Every dependent argument must be a sequence or rows from the group (GroupSeqChain), or, for a
+                    // callback of the whole group, be computed by it from such sequences.
                     let resolveArgScalar (arg: Expression) : ScalarExpr option =
                         match (|GroupSeqChain|_|) groupParamName arg with
                         | Some seq ->
@@ -682,15 +722,25 @@ module AggTranslator =
 
                     let translatedDependentArgs =
                         dependentArgs
-                        |> List.map (fun a ->
+                        |> List.collect (fun a ->
                             match resolveArgScalar a with
-                            | Some s -> Some(a, s)
-                            | None -> None)
+                            | Some s -> [ Some(a, s) ]
+                            | None when CompilationScope.Current.WholeGroupCallbacks ->
+                                match sequencesWithin groupParamName a with
+                                | Some sequences -> sequences |> List.map (fun inner -> resolveArgScalar inner |> Option.map (fun s -> inner, s))
+                                | None -> [ None ]
+                            | None -> [ None ])
 
                     if translatedDependentArgs |> List.exists Option.isNone then
                         None
                     else
-                        let isSupportedReturn = ScalarExprOps.isUdfReturnTypeSupported expr.Type
+                        // Objects are only listed for the result: what reads them runs in the callback too.
+                        let listsObjects =
+                            match ClrTypeHelper.TryGetEnumerableElementType expr.Type with
+                            | null -> false
+                            | element -> not (ClrTypeHelper.IsScalarType expr.Type || ClrTypeHelper.IsScalarType element)
+                        let isSupportedReturn =
+                            ScalarExprOps.isUdfReturnTypeSupported expr.Type && (not listsObjects || CompilationScope.Current.WholeGroupCallbacks)
 
                         if not isSupportedReturn then
                             None
@@ -698,9 +748,11 @@ module AggTranslator =
                             let retPlType =
                                 (LogicalTypes.tryOfClrType expr.Type)
                                 |> Option.defaultValue LogicalType.Unknown
-                            let dynArgs = translatedDependentArgs |> List.choose id
+                            let dynArgs = translatedDependentArgs |> List.choose id |> List.distinctBy fst
                             let dynCount = dynArgs.Length
-                            let returnsScalar = isScalarLikeResultType expr.Type
+                            // A sequence is one value, a list. Arrow data is the group's rows.
+                            let returnsScalar = isScalarLikeResultType expr.Type || not (typeof<Apache.Arrow.IArrowArray>.IsAssignableFrom expr.Type)
+                            let expr = OperatorAndUdfTranslator.listed expr
 
                             ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
                             CompilationScope.Current.RecordUdf(sprintf "%s: %s" methodName (expr.ToString()))

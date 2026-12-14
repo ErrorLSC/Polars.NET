@@ -63,6 +63,10 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     /// same for steps over the elements of Chunk and AggregateBy.
     member val StepsOverGroups = false with get, set
 
+    /// Whether an expression over a group may run whole as a callback over the group's elements (the last resort, after the
+    /// forms the engine runs).
+    member val WholeGroupCallbacks = false with get, set
+
     /// Highest index read per (target, separator) for the `s.Split(sep)[i]` accesses of the projection
     /// being translated, so that every access splits into the same number of parts.
     member val SplitIndexHints: Map<string * string, int> option = None with get, set

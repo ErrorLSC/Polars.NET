@@ -3,6 +3,7 @@ namespace Kaminari.Samidare.IR
 open System
 open System.Collections.Generic
 open System.Linq.Expressions
+open Kaminari.Samidare.Config
 open Kaminari.Samidare
 open Kaminari.Samidare.IR.ProjectionExtraction
 open Kaminari.Samidare.IR.GroupByPlanning
@@ -277,39 +278,33 @@ module internal GroupStages =
             | _ -> ()
             continueWith (fallback state) rowShape (otherHead :: otherTail)
 
-    /// CountBy: a group-by with a row count per key.
-    let countBy (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) : CompiledLogicalQuery =
-        let makeCtx = StageContext.makeCtx rowShape
-        let p = lam.Parameters.[0]
-        let ctx = makeCtx p.Type p.Name state.Plan
-        match ExprTranslator.tryTranslateToScalar ctx lam.Body with
-        | Some keyExpr ->
-            let groupPlan = LogicalPlan.GroupBy(state.Plan, [ keyExpr ], [ ("Value", ScalarExpr.Aggregation(AggKind.Len, None, false)) ], None, true)
-            let keyCol = match keyExpr with ScalarExpr.Column c -> c | _ -> "Key"
-            let projs = [ ("Key", ScalarExpr.Column keyCol); ("Value", ScalarExpr.Column "Value") ]
-            continueWith { state with Plan = LogicalPlan.Project(groupPlan, projs) } RowShape.Empty tail
-        | None ->
-            continueWith (fallback state) rowShape tail
-
     /// The stages after a grouping folded into it, or, where a condition or an order does not translate so (a method of the
     /// user's own), run over a row for each group.
     let private foldOrRows (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (key: LambdaExpression) (element: LambdaExpression option) : CompiledLogicalQuery =
-        if GroupRows.isNeeded tail then
-            GroupRows.compile continueWith state rowShape key element tail
-        else
-            let scope = CompilationScope.Current
-            let folded = slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
-            if folded.Residual = ClientResidual.LinqToObjects && GroupRows.isPossible tail then
-                let reason = scope.FallbackReason
-                let rows = GroupRows.compile continueWith state rowShape key element tail
-                if rows.Residual = ClientResidual.LinqToObjects then
-                    scope.FallbackReason <- reason |> Option.orElse scope.FallbackReason
-                    folded
-                else
-                    scope.FallbackReason <- None
-                    rows
+        let scope = CompilationScope.Current
+        let isTranslated (query: CompiledLogicalQuery) = query.Residual <> ClientResidual.LinqToObjects
+        // The first of the attempts that translates, else the first one, refused for its own reason.
+        let rec firstOf (attempts: (unit -> CompiledLogicalQuery) list) =
+            let attempt = attempts.Head ()
+            if isTranslated attempt || attempts.Tail.IsEmpty then
+                attempt
             else
-                folded
+                let reason = scope.FallbackReason
+                scope.FallbackReason <- None
+                let next = firstOf attempts.Tail
+                if isTranslated next then
+                    next
+                else
+                    scope.FallbackReason <- reason |> Option.orElse scope.FallbackReason
+                    attempt
+        let rows () = GroupRows.compile continueWith state rowShape key element tail
+        let fold () = slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
+        let forms = if GroupRows.isNeeded tail then [ rows ] elif GroupRows.isPossible tail then [ fold; rows ] else [ fold ]
+        // What the engine has no expression for, a callback computes of the group's elements.
+        let withCallbacks (form: unit -> CompiledLogicalQuery) () =
+            scope.WholeGroupCallbacks <- true
+            try form () finally scope.WholeGroupCallbacks <- false
+        firstOf (if scope.WholeGroupCallbacks || SamidareConfig.DisallowUdfPushdown then forms else forms @ List.map withCallbacks forms)
 
     /// GroupBy(key): the start of a grouped pipeline.
     let groupByKey (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keyLambda: LambdaExpression) : CompiledLogicalQuery =
@@ -457,7 +452,24 @@ module internal GroupStages =
         if readsGroup then None else Some(Expression.Lambda(body, row))
 
     /// A SelectMany over the rows of each group: `(g, x) => ..` selects from the row and the key of its group.
-    let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+    let partitionSlice (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (keySelector: LambdaExpression) (innerStages: LinqStage list) (resSelOpt: LambdaExpression option) (groupValues: (string * LambdaExpression) list) : CompiledLogicalQuery =
+        let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+        // The values of whole groups, beside each of their rows before any operator takes rows away.
+        let withGroupValues =
+            if groupValues.IsEmpty then
+                Some state.Plan
+            else
+                let row = keySelector.Parameters.[0]
+                let element = ColumnResolver.tryWholeRowStruct row.Type columns
+                tryExtractKeyScalars (StageContext.makeCtx rowShape row.Type row.Name state.Plan) keySelector
+                |> Option.bind (fun keys ->
+                    let values =
+                        groupValues
+                        |> List.map (fun (name, value) ->
+                            AggTranslator.tryTranslateAggWithScalarColAndScope value.Parameters.[0].Name None element rowShape value.Body ""
+                            |> Option.bind (ScalarExprOps.tryTranslateCast value.ReturnType)
+                            |> Option.map (fun s -> name, ScalarExpr.Window(s, keys, [])))
+                    if values |> List.forall Option.isSome then Some(LogicalPlan.WithColumns(state.Plan, values |> List.map Option.get)) else None)
         // The stages over the rows, the result selector written into them. A row holding the group (`new { g, x }`, which
         // query syntax makes for a later clause) is read part by part up to the selection that drops it.
         let overRows (selection: LambdaExpression option) =
@@ -471,11 +483,15 @@ module internal GroupStages =
                 | Some selector -> Some(LinqStage.Project selector :: tail)
                 | None -> writeOverParts overRow result.Body tail
         let planned =
-            tryRowsOfGroups state.Plan rowShape keySelector innerStages
-            |> Option.bind (fun (plan, selection) -> overRows selection |> Option.map (fun stages -> plan, stages))
+            withGroupValues
+            |> Option.bind (fun plan -> tryRowsOfGroups plan rowShape keySelector innerStages)
+            |> Option.bind (fun (plan, selection) ->
+                // Whole rows have no column for what chose them.
+                let plan = if groupValues.IsEmpty || selection.IsSome || resSelOpt.IsSome then plan else LogicalPlan.Project(plan, columns |> List.map (fun c -> c, ScalarExpr.Column c))
+                overRows selection |> Option.map (fun stages -> plan, stages))
         match planned with
         | Some(plan, stages) -> continueWith { state with Plan = plan } rowShape stages
         | None ->
             CompilationScope.Current.FallbackReason <-
-                Some "A SelectMany over the elements of a group translates with Where, OrderBy / ThenBy, Take, Skip, TakeLast, SkipLast and a last Select inside, and a result that reads the element and the group's key."
+                Some "A SelectMany over the elements of a group translates with Where, OrderBy / ThenBy, Take, Skip, TakeLast, SkipLast and a last Select inside, and a result that reads the element, the group's key and aggregates of the group."
             continueWith (fallback state) rowShape tail
