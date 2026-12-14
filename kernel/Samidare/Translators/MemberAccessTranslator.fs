@@ -62,7 +62,11 @@ module internal MemberAccessTranslator =
                     |> Option.bind (fun dtH ->
                         let weekday = ScalarExpr.Function(ScalarFunction.DtWeekday, [ dtH ], LogicalTypes.Int8)
                         let weekdayInt = ScalarExpr.Cast(weekday, LogicalTypes.Int32, isStrict = false)
-                        Some(ScalarExpr.Binary(BinaryOp.Modulo, weekdayInt, ScalarExpr.Literal(LiteralValue.Int32 7))))
+                        let day = ScalarExpr.Binary(BinaryOp.Modulo, weekdayInt, ScalarExpr.Literal(LiteralValue.Int32 7))
+                        // Stored as any other enum is, beside constants and rows of the type.
+                        match ScalarExprOps.tryEnumMapping typeof<DayOfWeek> with
+                        | Some mapping -> Some(ScalarExpr.EnumConvert(EnumConversion.FromValue, day, mapping))
+                        | None -> Some day)
                 | "Hour" -> part ScalarFunction.DtHour
                 | "Minute" -> part ScalarFunction.DtMinute
                 | "Second" -> part ScalarFunction.DtSecond

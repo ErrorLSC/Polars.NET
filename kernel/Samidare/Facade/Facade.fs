@@ -198,13 +198,6 @@ type QueryCompiler =
             true
         | None -> false
 
-    /// The seed, folder and finisher of a numeric LINQ fold (Sum, Average, Min, Max over materialized rows): the
-    /// finisher takes the folded accumulator and the row count.
-    static member CreateNumericFolder(sourceType: Type, accumType: Type, methodName: string, selector: Delegate)
-        : struct (obj * Delegate * Func<obj, int64, obj>) =
-        let seed, folder, finish = LinqReflectionCache.CreateNumericFolder(sourceType, accumType, methodName, Option.ofObj selector)
-        struct (seed, folder, Func<obj, int64, obj>(fun acc rows -> finish acc rows))
-
     /// The constant queryable a query's operator chain starts from, and its type; false when there is none.
     static member TryFindRootQueryable(expr: Expression, [<Runtime.InteropServices.Out>] root: byref<Expression>, [<Runtime.InteropServices.Out>] rootType: byref<Type>) : bool =
         match tryFindRootQueryable expr with

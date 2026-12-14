@@ -21,7 +21,6 @@ type RowsOp =
     /// First / Last / Single (OrDefault) row fetch. Yields the raw entity.
     | RowFetch of kindName: string * isOrDefault: bool * targetType: Type * predicate: Delegate * defaultValue: obj
     /// Managed numeric fold for Sum / Min / Max / Average. Yields NoRows on an empty input.
-    | NumericFold of sourceType: Type * accumType: Type * methodName: string * selector: Delegate option
     /// Row at a fixed position of an already sliced plan. Yields NoRows on an empty input.
     | ElementAt of targetType: Type * index: int64
     /// Managed Contains(item, comparer). Yields bool.
@@ -229,7 +228,7 @@ module internal ScalarPlanner =
         (rawEntity: obj)
         : 'T =
         match clientProjOpt with
-        | Some _ when isNull rawEntity && ClrTypeHelper.AcceptsNull typeof<'T> -> defaultVal :?> 'T
+        | Some _ when isNull rawEntity -> defaultVal :?> 'T
         | Some(_, projFunc) -> projFunc.Invoke rawEntity :?> 'T
         // The row as it was read: a null is the element's, the default for want of one was given to the fetch.
         | None -> rawEntity :?> 'T
@@ -589,25 +588,17 @@ module internal ScalarPlanner =
                     Finish = fun outcome -> boxScalarResult<'TResult> (valueOf outcome, m.Name)
                 }
 
-            | None ->
-                let accumType = if m.Name = "Average" then typeof<double> else targetType
-
-                let effectiveType, effectiveSelectorOpt =
-                    match selectorOpt, src.ClientProjection with
-                    | Some selector, Some(sourceType, projFunc) ->
-                        sourceType, Some(composeClientSelector sourceType elemType projFunc selector)
-                    | Some selector, None -> elemType, Some(selector.Compile())
-                    | None, Some(sourceType, projFunc) -> sourceType, Some(projFunc :> Delegate)
-                    | None, None -> elemType, None
-
-                {
-                    Terminal = ScalarTerminal.Rows(src.Plan, RowsOp.NumericFold(effectiveType, accumType, m.Name, effectiveSelectorOpt))
-                    Finish =
-                        fun outcome ->
-                            match outcome with
-                            | ScalarOutcome.NoRows -> boxScalarResult<'TResult> (null, m.Name)
-                            | ScalarOutcome.Value finished -> Convert.ChangeType(finished, targetType) :?> 'TResult
-                }
+            // LINQ's own over the rows: it knows nulls, NaN, overflow and no rows for each type.
+            | None when targetType = typeof<string> ->
+                // By the bytes of the text, as the engine orders it; only the overload without a selector takes a comparer.
+                let values =
+                    match selectorOpt with
+                    | Some selector -> Expression.Call(typeof<Queryable>, "Select", [| elemType; typeof<string> |], source, Expression.Quote selector) :> Expression
+                    | None -> source
+                let ordinal = Expression.Constant(StringComparer.Ordinal, typeof<IComparer<string>>) :> Expression
+                let extremum = Expression.Call(typeof<Queryable>, m.Name, [| typeof<string> |], values, ordinal)
+                evaluateOverClientRows extremum.Method values [ ordinal ]
+            | None -> evaluateOverClientRows m source rest
 
         // =========================================================================
         // 5. ElementAt / ElementAtOrDefault
@@ -694,7 +685,7 @@ module internal ScalarPlanner =
                                     (fun a b -> Object.Equals(a, b))
 
                     let compiledPred = Func<obj, bool>(fun projectedObj -> compFunc projectedObj itemVal)
-                    let combinedPred = LinqReflectionCache.CreateComposedPredicate(sourceType, projFunc, compiledPred, elemType)
+                    let combinedPred = LinqReflectionCache.CreateComposedPredicate(sourceType, projFunc, compiledPred, typeof<obj>)
                     { Terminal = ScalarTerminal.Rows(src.Plan, RowsOp.Any(sourceType, combinedPred)); Finish = castFinish<'TResult> }
 
                 | None ->
@@ -708,11 +699,19 @@ module internal ScalarPlanner =
             let compObj = tryExtractComparer rest
             let src = resolveSource source
 
+            let secondRows () : IEnumerable =
+                match PartialEvaluator.tryEvaluate secondExpr with
+                | Some(:? IEnumerable as seq) -> seq
+                | _ -> provider.CreateQuery(secondExpr) :> IEnumerable
+
             match SourceResolver.resolveSequencePlan backend sources secondExpr with
+            // The elements are made here, from rows the plan has.
+            | _ when src.ClientProjection.IsSome ->
+                evaluateOverClientRows m source ((Expression.Constant(secondRows (), typedefof<IEnumerable<_>>.MakeGenericType elemType) :> Expression) :: rest)
+
             // Objects compare by their columns where both sides have the same ones; a table may have more than its rows' type.
             | Some secondPlan when
-                src.ClientProjection.IsNone
-                && isNull compObj
+                isNull compObj
                 && (ClrTypeHelper.IsSupportedSimpleType elemType || Set.ofList (planColumns src.Plan) = Set.ofList (planColumns secondPlan))
                 ->
                 { Terminal = ScalarTerminal.FramesEqual(src.Plan, secondPlan); Finish = castFinish<'TResult> }
@@ -721,12 +720,7 @@ module internal ScalarPlanner =
                 { Terminal = ScalarTerminal.Rows(src.Plan, RowsOp.SequenceEqualPlan(secondPlan, elemType, compObj)); Finish = castFinish<'TResult> }
 
             | None ->
-                let secondSeq =
-                    match PartialEvaluator.tryEvaluate secondExpr with
-                    | Some(:? IEnumerable as seq) -> seq
-                    | _ -> provider.CreateQuery(secondExpr) :> IEnumerable
-
-                { Terminal = ScalarTerminal.Rows(src.Plan, RowsOp.SequenceEqualSeq(secondSeq, elemType, compObj)); Finish = castFinish<'TResult> }
+                { Terminal = ScalarTerminal.Rows(src.Plan, RowsOp.SequenceEqualSeq(secondRows (), elemType, compObj)); Finish = castFinish<'TResult> }
 
         // =========================================================================
         // 8. MinBy / MaxBy (with or without comparer)
@@ -774,7 +768,9 @@ module internal ScalarPlanner =
                         ScalarTerminal.Rows(src.Plan, RowsOp.ExtremumBy(m.Name, targetSourceType, keyType, effectiveKeySel, compObj))
                     Finish =
                         fun outcome ->
-                            projectClientResult<'TResult> src.ClientProjection (Unchecked.defaultof<'TResult>) (valueOf outcome)
+                            match valueOf outcome with
+                            | null when not (ClrTypeHelper.AcceptsNull elemType) -> raise (InvalidOperationException "Sequence contains no elements")
+                            | winner -> projectClientResult<'TResult> src.ClientProjection (Unchecked.defaultof<'TResult>) winner
                 }
 
         // =========================================================================

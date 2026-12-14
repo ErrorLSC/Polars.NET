@@ -32,7 +32,6 @@ internal static class MaterializerInvokers
     private static readonly ConcurrentDictionary<Type, Func<IDataFrameMaterializer, DataFrameHandle, DataFrameHandle, object?, bool>> SeqEqualDfCache = new();
     private static readonly ConcurrentDictionary<Type, Func<IDataFrameMaterializer, DataFrameHandle, IEnumerable, object?, bool>> SeqEqualSeqCache = new();
     private static readonly ConcurrentDictionary<(string, Type, Type), Func<IDataFrameMaterializer, DataFrameHandle, Delegate, object?, object?>> ExtremumByCache = new();
-    private static readonly ConcurrentDictionary<(Type, Type), Func<IDataFrameMaterializer, DataFrameHandle, object?, Delegate, object?>> AggregateCache = new();
 
     /// <summary>Cached MethodInfo for DataFrameBuilder.FromRows.</summary>
     public static readonly MethodInfo FromRowsMethod = typeof(DataFrameBuilder).GetMethod("FromRows", BindingFlags.Public | BindingFlags.Static)!;
@@ -243,16 +242,4 @@ internal static class MaterializerInvokers
     public static Func<IDataFrameMaterializer, DataFrameHandle, Delegate, object?, object?> GetMaterializerMinByInvoker(Type sourceType, Type keyType) => GetMaterializerExtremumByInvoker("MinBy", sourceType, keyType);
 
     public static Func<IDataFrameMaterializer, DataFrameHandle, Delegate, object?, object?> GetMaterializerMaxByInvoker(Type sourceType, Type keyType) => GetMaterializerExtremumByInvoker("MaxBy", sourceType, keyType);
-
-    /// <summary>Resolves compiled invoker for IDataFrameMaterializer.Aggregate&lt;TSource, TAccum&gt;(handle, seed, folder).</summary>
-    public static Func<IDataFrameMaterializer, DataFrameHandle, object?, Delegate, object?> GetMaterializerAggregateInvoker(Type sourceType, Type accumType) =>
-        AggregateCache.GetOrAdd((sourceType, accumType), static key =>
-        {
-            var (tSrc, tAcc) = key;
-            var (mat, handle, seed, folder) = (Mat(), Handle(), Param<object>("seed"), Param<Delegate>("folder"));
-            var call = Expression.Call(mat, FindMaterializerMethod("Aggregate", 3, tSrc, tAcc), handle,
-                Expression.Convert(seed, tAcc), Expression.Convert(folder, FuncOf(tAcc, tSrc, tAcc)));
-            return Expression.Lambda<Func<IDataFrameMaterializer, DataFrameHandle, object?, Delegate, object?>>(
-                Expression.Convert(call, typeof(object)), mat, handle, seed, folder).Compile();
-        });
 }

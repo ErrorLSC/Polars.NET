@@ -39,14 +39,6 @@ internal static class PolarsScalarRunner
                 return fetch.isOrDefault
                     ? Value(MaterializerInvokers.GetMaterializerRowFetchOrDefaultInvoker(fetch.kindName + "OrDefault", fetch.targetType).Invoke(mat, df, fetch.predicate, fetch.defaultValue))
                     : Value(MaterializerInvokers.GetMaterializerRowFetchInvoker(fetch.kindName, fetch.targetType).Invoke(mat, df, fetch.predicate));
-            case RowsOp.NumericFold fold:
-            {
-                long height = PolarsWrapper.DataFrameHeight(df);
-                if (height == 0L) return ScalarOutcome.NoRows;
-                var (seed, folder, finish) = QueryCompiler.CreateNumericFolder(fold.sourceType, fold.accumType, fold.methodName, fold.selector.OrNull());
-                var raw = MaterializerInvokers.GetMaterializerAggregateInvoker(fold.sourceType, fold.accumType).Invoke(mat, df, seed, folder);
-                return Value(finish(raw!, height));
-            }
             case RowsOp.ElementAt elementAt:
                 return PolarsWrapper.DataFrameHeight(df) == 0L
                     ? ScalarOutcome.NoRows

@@ -541,6 +541,8 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * **`Concat`, `Union`, `Append` and `Prepend` rounded decimals, silently**, where the first sequence had fewer digits after the point: `prices.Prepend(3m)` made 1.50 a 2. Both sides keep their digits, also within objects and lists, and a value that does not fit the wider scale is an error.
 * `Join`, `Intersect`, `Except` and `Contains` match decimals of two scales (`price > 100 ? 2.5m : 3m` with a computed one). They failed with "datatypes of join keys don't match".
 * `FirstOrDefault()` and its like over no rows after `Cast<T>()` give the default of a value type. They threw a `NullReferenceException`.
+* **`Min`, `Max`, `Sum` and `Average` over values the engine cannot make were wrong, some silently**: `Min` of computed `TimeOnly` values was 00:00, `Min` left out NaN, `Max` of negative infinities was `double.MinValue`, an `int` sum overflowed; nulls and text threw. They are LINQ's own now. `Contains`, `FirstOrDefault` over no rows and `SequenceEqual` of such values work.
+* **`$"{date.DayOfWeek}"` was the number of the day, silently**; it is its name. `Append`, `Prepend`, `Union` and `DefaultIfEmpty` take a `DayOfWeek` beside computed ones.
 * Over the rows of a group whose key holds an object, an aggregate that read another value of the key (`g.Count(y => y.Price > g.Key.Limit)`) could read the wrong one, silently.
 * An entity may be the key of a `GroupBy` (`group order by customer into g select new { g.Key.Name, N = g.Count() }`). It failed.
 * Steps after `Index()` failed, and tuples were numbered wrong, silently. `CountBy` takes any key (`CountBy(x => x.Date.Year)`, a key of several values, an entity); a computed one failed.

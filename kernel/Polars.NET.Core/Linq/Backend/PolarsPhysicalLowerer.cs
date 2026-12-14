@@ -382,16 +382,17 @@ internal static class PolarsPhysicalLowerer
         SourceBinding[] sources, LogicalPlan.Join join, LazyFrameHandle left, LazyFrameHandle right)
     {
         ExprHandle[] leftOn = LowerAll(join.leftOn), rightOn = LowerAll(join.rightOn);
-        if (leftOn.Length != rightOn.Length || !AnyDecimal(join.left, join.leftOn) || !AnyDecimal(join.right, join.rightOn)) return (left, right, leftOn, rightOn);
+        if (leftOn.Length != rightOn.Length || !DecimalKeys()) return (left, right, leftOn, rightOn);
 
         var (leftTypes, rightTypes) = NodeSchemas(sources, join, () => (TypesOf(left, join.leftOn), TypesOf(right, join.rightOn)));
         DataTypeHandle[] common = [.. leftTypes.Zip(rightTypes, NativeOpsApplier.CommonType)];
         return (Cast(left, join.leftOn, leftOn, leftTypes), Cast(right, join.rightOn, rightOn, rightTypes), leftOn, rightOn);
 
-        static bool AnyDecimal(LogicalPlan input, FSharpList<ScalarExpr> keys)
+        // One side may be of a type the IR does not know: a decimal on the other tells.
+        bool DecimalKeys()
         {
-            var schema = IrOps.InferSchema(input);
-            return keys.Any(key => HoldsDecimal(IrOps.InferType(schema, key)));
+            var (leftSchema, rightSchema) = (IrOps.InferSchema(join.left), IrOps.InferSchema(join.right));
+            return join.leftOn.Zip(join.rightOn).Any(keys => HoldsDecimal(IrOps.InferType(leftSchema, keys.First)) || HoldsDecimal(IrOps.InferType(rightSchema, keys.Second)));
         }
 
         static bool HoldsDecimal(LogicalType type) => type switch

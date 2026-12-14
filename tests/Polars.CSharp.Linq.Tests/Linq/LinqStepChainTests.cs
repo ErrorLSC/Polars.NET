@@ -178,4 +178,51 @@ public class LinqStepChainTests
         Same((q, y) => q.Select(x => x.K > 1 ? 2.5m : 3m).Except(q.Select(x => x.K * 1.25m)).Select(v => (int)v));
         Same((q, y) => q.Select(x => x.K > 1 ? 2.5m : 3m).Where(v => q.Select(x => x.K * 1.25m).Contains(v)).Count());
     }
+
+    /// <summary>
+    /// The engine does not make these values: the query does, from the rows. What is asked of them is LINQ's own answer, with
+    /// nulls, NaN, infinities, an overflow, text, and no rows at all.
+    /// </summary>
+    [Fact]
+    public void Terminals_over_values_made_on_the_client()
+    {
+        All(x => new TimeOnly(x.K, 5).AddMinutes(x.K * 400), new TimeOnly(1, 5));
+        All(x => x.K == 1 ? (int?)null : new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour, 7);
+        All(x => x.K == 3 ? double.NaN : -new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour * 1.0, double.NaN);
+        All(x => new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour >= 0 ? double.NegativeInfinity : 0, 0);
+
+        Same((q, y) => q.Select(x => x.K == 1 ? (int?)null : new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour).Sum());
+        Same((q, y) => q.Select(x => x.K == 1 ? (int?)null : new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour).Average());
+        Same((q, y) => q.Select(x => new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour).Average());
+        Same((q, y) => q.Where(x => x.V > 1000).Select(x => x.K == 1 ? (int?)null : new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour).Sum());
+        Same((q, y) => q.Select(x => (x.K == 1 ? "B" : x.K == 2 ? "a" : "_") + new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour).Select(t => t).Max() == "a14");
+
+        using var df = DataFrame.From<X>(Rows);
+        Assert.Throws<OverflowException>(() => df.AsQueryable<X>().Select(x => int.MaxValue - new TimeOnly(x.K, 5).AddMinutes(x.K * 400).Hour).Sum());
+
+        static void All<V>(System.Linq.Expressions.Expression<Func<X, V>> made, V value)
+        {
+            Same((q, y) => q.Select(made).Min());
+            Same((q, y) => q.Select(made).Max());
+            Same((q, y) => q.Min(made));
+            Same((q, y) => q.Select(made).Contains(value));
+            Same((q, y) => q.Where(x => x.V > 1000).Select(made).FirstOrDefault());
+            Same((q, y) => q.Where(x => x.V > 1000).Select(made).LastOrDefault());
+            Same((q, y) => q.Select(made).SequenceEqual(q.Select(made)));
+        }
+    }
+
+    /// <summary>The day of a date is stored as any other enum: beside constants of the type, and by its name in text.</summary>
+    [Fact]
+    public void Days_of_the_week_beside_constants()
+    {
+        Same((q, y) => q.Select(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).Append(DayOfWeek.Friday));
+        Same((q, y) => q.Select(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).Prepend(DayOfWeek.Friday).Min());
+        Same((q, y) => q.Where(x => x.V > 1000).Select(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).DefaultIfEmpty(DayOfWeek.Friday));
+        Same((q, y) => q.Select(x => $"{new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek}!"));
+        Same((q, y) => q.Where(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek > DayOfWeek.Monday));
+        Same((q, y) => q.Select(x => ((int)new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek + 6) % 7));
+        Same((q, y) => q.GroupBy(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).Select(g => new { g.Key, N = g.Count() }));
+        Same((q, y) => q.OrderByDescending(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).ThenBy(x => x.Id));
+    }
 }

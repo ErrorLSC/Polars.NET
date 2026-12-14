@@ -43,7 +43,7 @@ type LinqReflectionCache private () =
         ConcurrentDictionary<Type * Type * Type, Func<IEnumerable, obj, Delegate, Delegate, obj>>()
 
     static let composedPredicateCache =
-        ConcurrentDictionary<Type, Func<Func<obj, obj>, Delegate, Type, Delegate>>()
+        ConcurrentDictionary<struct (Type * Type), Func<Func<obj, obj>, Delegate, Delegate>>()
 
     /// Resolves and caches Enumerable methods for in-memory fallbacks
     static member GetEnumerableMethod(name: string, paramCount: int, typeArgs: Type array) : MethodInfo =
@@ -168,11 +168,10 @@ type LinqReflectionCache private () =
         : Delegate =
         let factory =
             composedPredicateCache.GetOrAdd(
-                sourceType,
-                Func<Type, Func<Func<obj, obj>, Delegate, Type, Delegate>>(fun tSrc ->
+                struct (sourceType, predArgType),
+                Func<struct (Type * Type), Func<Func<obj, obj>, Delegate, Delegate>>(fun (struct (tSrc, predArgType)) ->
                     let projParam = Expression.Parameter(typeof<Func<obj, obj>>, "proj")
                     let predParam = Expression.Parameter(typeof<Delegate>, "pred")
-                    let argTypeParam = Expression.Parameter(typeof<Type>, "predArgType")
 
                     let srcParam = Expression.Parameter(tSrc, "src")
                     let boxedSrc = Expression.Convert(srcParam, typeof<obj>)
@@ -187,85 +186,15 @@ type LinqReflectionCache private () =
                     let innerLambda = Expression.Lambda(innerLambdaType, predCall, srcParam)
 
                     Expression
-                        .Lambda<Func<Func<obj, obj>, Delegate, Type, Delegate>>(
+                        .Lambda<Func<Func<obj, obj>, Delegate, Delegate>>(
                             Expression.Convert(innerLambda, typeof<Delegate>),
                             projParam,
-                            predParam,
-                            argTypeParam
+                            predParam
                         )
                         .Compile())
             )
 
-        factory.Invoke(projFunc, predDelegate, predArgType)
-
-    /// Creates a strongly-typed Func<TAccum, TSource, TAccum> folder for numeric Sum/Min/Max/Average
-    static member CreateNumericFolder
-        (sourceType: Type, accumType: Type, opName: string, selectorOpt: Delegate option)
-        : obj * Delegate * (obj -> int64 -> obj) =
-        let accParam = Expression.Parameter(accumType, "acc")
-        let srcParam = Expression.Parameter(sourceType, "src")
-
-        let valExpr =
-            match selectorOpt with
-            | Some sel ->
-                let selType =
-                    typedefof<Func<_, _>>.MakeGenericType(sourceType, sel.GetType().GetGenericArguments().[1])
-
-                Expression.Convert(Expression.Invoke(Expression.Constant(sel, selType), srcParam), accumType)
-            | None -> Expression.Convert(srcParam, accumType)
-
-        match opName with
-        | "Sum" ->
-            let body = Expression.Add(accParam, valExpr)
-            let lambdaType = typedefof<Func<_, _, _>>.MakeGenericType(accumType, sourceType, accumType)
-            let folder = Expression.Lambda(lambdaType, body, accParam, srcParam).Compile()
-            let seed = Activator.CreateInstance(accumType)
-            seed, folder, (fun (acc: obj) (_: int64) -> acc)
-
-        | "Average" ->
-            let body = Expression.Add(accParam, Expression.Convert(valExpr, typeof<double>))
-            let lambdaType = typedefof<Func<_, _, _>>.MakeGenericType(typeof<double>, sourceType, typeof<double>)
-            let folder = Expression.Lambda(lambdaType, body, accParam, srcParam).Compile()
-            let seed = box 0.0
-
-            let finisher (acc: obj) (count: int64) =
-                if count = 0L then
-                    invalidOp "Sequence contains no elements"
-
-                box ((acc :?> double) / float count)
-
-            seed, folder, finisher
-
-        | "Min"
-        | "Max" ->
-            let isMin = (opName = "Min")
-            let cmp = if isMin then Expression.LessThan(valExpr, accParam) else Expression.GreaterThan(valExpr, accParam)
-            let cond = Expression.Condition(cmp, valExpr, accParam)
-            let lambdaType = typedefof<Func<_, _, _>>.MakeGenericType(accumType, sourceType, accumType)
-            let folder = Expression.Lambda(lambdaType, cond, accParam, srcParam).Compile()
-            let seedField = accumType.GetField(if isMin then "MaxValue" else "MinValue")
-
-            let seed =
-                if isNull seedField then
-                    Activator.CreateInstance(accumType)
-                else
-                    seedField.GetValue(null)
-
-            let finisher (acc: obj) (count: int64) =
-                if count = 0L then
-                    let isNullable =
-                        not (accumType.IsValueType && isNull (Nullable.GetUnderlyingType accumType))
-
-                    if isNullable then
-                        null
-                    else
-                        invalidOp "Sequence contains no elements"
-                else
-                    acc
-
-            seed, folder, finisher
-
-        | _ -> failwithf "Unsupported aggregation operator: %s" opName
+        factory.Invoke(projFunc, predDelegate)
 
     /// Creates the standard "empty/null" representation for a type,
     /// properly handling Reference Types, Nullable<T>, FSharpOption<'T>, and FSharpValueOption<'T>.

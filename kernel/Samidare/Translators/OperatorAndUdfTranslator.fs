@@ -283,7 +283,11 @@ module internal OperatorAndUdfTranslator =
         else
             let number, numberType =
                 match ScalarExprOps.tryEnumUnderlyingType operandType, ScalarExprOps.tryEnumMapping operandType with
-                | Some underlying, Some mapping -> ScalarExpr.EnumConvert(EnumConversion.ToValue, operandExpr, mapping), underlying
+                | Some underlying, Some mapping ->
+                    match operandExpr with
+                    // The value of an enum made of a value (a DayOfWeek) is that value.
+                    | ScalarExpr.EnumConvert(EnumConversion.FromValue, value, _) -> value, underlying
+                    | _ -> ScalarExpr.EnumConvert(EnumConversion.ToValue, operandExpr, mapping), underlying
                 | Some underlying, None -> operandExpr, underlying
                 | None, _ -> operandExpr, ClrTypeHelper.UnwrapCoreType operandType
 
