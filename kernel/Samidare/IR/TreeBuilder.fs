@@ -100,6 +100,9 @@ module internal TreeBuilder =
                     | LinqStage.SkipLast count ->
                         processStages { state with Plan = LogicalPlan.SkipLast(state.Plan, count) } rowShape tail
 
+                    | LinqStage.CountFromRow(operator, count) ->
+                        RowStages.countFromRow processStages state rowShape tail operator count
+
                     | LinqStage.Distinct ->
                         processStages { state with Plan = LogicalPlan.Distinct(state.Plan, None, DistinctKeep.First, true) } rowShape tail
 
@@ -145,8 +148,8 @@ module internal TreeBuilder =
                     | LinqStage.CrossJoin(innerExpr, resSelOpt) ->
                         JoinStages.crossJoin env processStages state rowShape tail innerExpr resSelOpt
 
-                    | LinqStage.Lateral(sequence, keepsUnmatched, resSelOpt) ->
-                        JoinStages.lateral processStages state rowShape tail sequence keepsUnmatched resSelOpt
+                    | LinqStage.Lateral(sequence, keepsUnmatched, unmatched, resSelOpt) ->
+                        JoinStages.lateral processStages state rowShape tail sequence keepsUnmatched unmatched resSelOpt
 
                     | LinqStage.JoinAsOf(_, inner, outerKey, innerKey, outerByOpt, innerByOpt, resSelOpt, tolerance, strategy) ->
                         JoinStages.joinAsOf env processStages state rowShape tail inner outerKey innerKey outerByOpt innerByOpt resSelOpt tolerance strategy

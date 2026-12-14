@@ -88,7 +88,7 @@ module internal JoinStages =
                 | LinqStage.Join(_, _, outerKey, _, Some r) | LinqStage.GroupJoin(_, _, outerKey, _, Some r) -> Some [ outerKey; r ]
                 | LinqStage.CrossJoin(_, Some r) -> Some [ r ]
                 | LinqStage.Explode(c, Some r) -> Some [ c; r ]
-                | LinqStage.Lateral(sequence, _, Some r) -> Some [ sequence; r ]
+                | LinqStage.Lateral(sequence, _, None, Some r) -> Some [ sequence; r ]
                 | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse -> Some []
                 | _ -> None
             let lambdas = tail |> List.map lambdasOf
@@ -158,6 +158,27 @@ module internal JoinStages =
                     defaultOf p.PropertyType |> Option.map (fun d -> p.Name, d)
                 else
                     None)
+
+    /// The (column, value) pairs of the element a DefaultIfEmpty was given, translated over the outer row (`ctx`); empty
+    /// for null, whose columns are null. None when a member does not translate or a column has no member.
+    let private tryUnmatchedValue (ctx: TranslationContext) (elementType: Type) (columns: string list) (value: Expression) : (string * ScalarExpr) list option =
+        let translate (column: string, e: Expression) =
+            ExprTranslator.tryTranslateToScalar ctx e |> Option.map (fun scalar -> column, scalar)
+        match PartialEvaluator.tryEvaluate value with
+        | Some null -> Some []
+        | evaluated ->
+            let value = match evaluated with Some v -> Expression.Constant(v, elementType) :> Expression | None -> value
+            let members =
+                if ClrTypeHelper.IsSupportedSimpleType elementType then
+                    match columns with
+                    | [ column ] -> Some [ column, value ]
+                    | _ -> None
+                else
+                    tryExtractMemberBindings (ExpressionPatterns.unwrap value)
+            members
+            |> Option.bind (fun members ->
+                let values = columns |> List.map (fun column -> members |> List.tryFind (fst >> (=) column) |> Option.bind translate)
+                if values |> List.forall Option.isSome then Some(values |> List.map Option.get) else None)
 
     /// LINQ yields `default(T)` for the unmatched side of an outer join when T is a struct, so its
     /// non-nullable value members read as 0 / false / ... rather than null. Each such side gets a marker
@@ -527,7 +548,7 @@ module internal JoinStages =
             continueWith (fallback state) rowShape tail
 
     /// A SelectMany over a query of its own that reads the outer row.
-    let lateral (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (sequence: LambdaExpression) (keepsUnmatched: bool) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
+    let lateral (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (sequence: LambdaExpression) (keepsUnmatched: bool) (unmatched: Expression option) (resSelOpt: LambdaExpression option) : CompiledLogicalQuery =
         let scope = CompilationScope.Current
         let refuse (reason: string) =
             scope.FallbackReason <- Some $"The sequence of a SelectMany reads the outer row, and cannot run for all outer rows at once: {reason}"
@@ -536,14 +557,19 @@ module internal JoinStages =
         let ctx = PipelineStageParser.createContextWithScopeAndCols rowShape row.Type leftCols row.Name
         match SubqueryTranslator.tryRows ExprTranslator.tryTranslateToScalar ctx sequence.Body with
         | Some(scopeId, rightPlan) ->
+            let rightColumns = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
+            let elementType = ClrTypeHelper.TryGetEnumerableElementType sequence.Body.Type
+            match (match unmatched with
+                   | Some value -> tryUnmatchedValue ctx elementType rightColumns value
+                   | None when keepsUnmatched -> Some(valueSideDefaults elementType rightColumns)
+                   | None -> Some []) with
+            | None ->
+                refuse $"the value of DefaultIfEmpty does not give every member of the element: {unmatched.Value}"
+                continueWith (fallback state) rowShape tail
+            | Some defaults ->
             let joinWith (suffix: string) =
                 let options: Passes.Decorrelation.Options = { Fresh = scope.FreshName; SupportsAssertions = scope.Backend.SupportsAssertions }
                 let leftColSet = Set.ofList leftCols
-                let defaults =
-                    if keepsUnmatched then
-                        valueSideDefaults (ClrTypeHelper.TryGetEnumerableElementType sequence.Body.Type) (SchemaInference.inferPlanSchema rightPlan).ColumnNames
-                    else
-                        []
                 let mutable refused = false
                 let joined =
                     foldUnmatchedValueSides state.Plan rightPlan [] defaults
@@ -557,7 +583,7 @@ module internal JoinStages =
                                 refused <- true
                                 node)
                 if refused then None else Some joined
-            pairsWith continueWith state rowShape tail rightPlan joinWith (fun resSel -> LinqStage.Lateral(sequence, keepsUnmatched, resSel)) resSelOpt
+            pairsWith continueWith state rowShape tail rightPlan joinWith (fun resSel -> LinqStage.Lateral(sequence, keepsUnmatched, unmatched, resSel)) resSelOpt
         | None ->
             refuse (scope.FallbackReason |> Option.defaultValue "an operator in it has no plan")
             continueWith (fallback state) rowShape tail

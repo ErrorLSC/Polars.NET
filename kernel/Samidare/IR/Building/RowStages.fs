@@ -181,6 +181,27 @@ module internal RowStages =
                 Some $"The lambda of {operator} takes the row's position, and the engine cannot run it{detail}. Select the position beside the row first: .Select((x, i) => new {{ x, i }})"
             continueWith (fallback state) rowShape tail
 
+    /// Take, Skip, TakeLast or SkipLast of a count read from the row of a query around this one: a condition on the rows'
+    /// numbers, from the end for the last two. A count below 1 is 0, as in LINQ.
+    let countFromRow (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (operator: string) (count: Expression) : CompiledLogicalQuery =
+        match ExprTranslator.tryTranslateToScalar (StageContext.makeCtx RowShape.Empty typeof<obj> "__rows" state.Plan) count with
+        | Some count ->
+            let columns = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+            let number = CompilationScope.Current.FreshName "number"
+            let asLong (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+            let fromEnd = operator.EndsWith "Last"
+            let turned (plan: LogicalPlan) = if fromEnd then LogicalPlan.Reverse plan else plan
+            let comparison = if operator.StartsWith "Take" then BinaryOp.Lt else BinaryOp.GtEq
+            let chosen =
+                LogicalPlan.Filter(
+                    LogicalPlan.WithRowIndex(turned state.Plan, number, Some 0u),
+                    ScalarExpr.Binary(comparison, asLong (ScalarExpr.Column number), asLong count))
+            let plan = turned (LogicalPlan.Project(chosen, columns |> List.map (fun c -> c, ScalarExpr.Column c)))
+            continueWith { state with Plan = plan } rowShape tail
+        | None ->
+            CompilationScope.Current.FallbackReason <- Some $"The count of {operator} is not translated: {count}"
+            continueWith (fallback state) rowShape tail
+
     /// OrderBy / ThenBy over a key selector (ignored while the rows are groups).
     let sort (env: StageEnv) (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) (lam: LambdaExpression) (isDesc: bool) (nullsLast: bool) : CompiledLogicalQuery =
         let makeCtx = StageContext.makeCtx rowShape

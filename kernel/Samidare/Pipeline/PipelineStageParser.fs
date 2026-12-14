@@ -864,15 +864,15 @@ module internal PipelineStageParser =
         | root -> root
 
     /// The sequence of a SelectMany when it is a query of its own whose operators read the outer row (its root does not:
-    /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, and whether there was one.
-    let private tryLateral (collection: LambdaExpression) : (LambdaExpression * bool) option =
+    /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, whether there was one, and its value.
+    let private tryLateral (collection: LambdaExpression) : (LambdaExpression * bool * Expression option) option =
         let row = collection.Parameters.[0]
-        let sequence, keepsUnmatched =
+        let sequence, keepsUnmatched, unmatched =
             match ExpressionPatterns.unwrap collection.Body with
-            | MethodCall(m, null, [ sequence ]) when m.Name = "DefaultIfEmpty" -> sequence, true
-            | body -> body, false
+            | MethodCall(m, null, sequence :: value) when m.Name = "DefaultIfEmpty" && value.Length <= 1 -> sequence, true, List.tryHead value
+            | body -> body, false, None
         if collection.Parameters.Count = 1 && FSharpAst.referencesParameter row sequence && not (FSharpAst.referencesParameter row (sequenceRoot sequence)) then
-            Some(Expression.Lambda(sequence, row), keepsUnmatched)
+            Some(Expression.Lambda(sequence, row), keepsUnmatched, unmatched)
         else
             None
 
@@ -1001,13 +1001,14 @@ module internal PipelineStageParser =
 
         // Count-based slicing stages: Take, Skip, TakeLast, SkipLast
         | MethodCall(m, null, [ source; countExpr ]) when
-            m.Name = "Take" || m.Name = "Skip" || m.Name = "TakeLast" || m.Name = "SkipLast"
+            (m.Name = "Take" || m.Name = "Skip" || m.Name = "TakeLast" || m.Name = "SkipLast") && countExpr.Type = typeof<int>
             ->
             match PartialEvaluator.tryEvaluate countExpr with
             // A count read from the row of a query around this one.
-            | None -> endStages e acc
+            | None -> flattenStages source (LinqStage.CountFromRow(m.Name, countExpr) :: acc)
             | Some count ->
-                let n = Convert.ToUInt32 count
+                // A count below 0 is 0, as in LINQ.
+                let n = uint32 (max 0 (unbox<int> count))
                 let stage =
                     match m.Name with
                     | "Take" -> LinqStage.Take n
@@ -1137,12 +1138,12 @@ module internal PipelineStageParser =
         | MethodCall(m, null, source :: StripQuotes(:? LambdaExpression as collection) :: rest) when
             m.Name = "SelectMany" && (tryLateral collection).IsSome
             ->
-            let sequence, keepsUnmatched = (tryLateral collection).Value
+            let sequence, keepsUnmatched, unmatched = (tryLateral collection).Value
             let resSelOpt =
                 match rest with
                 | [ StripQuotes(:? LambdaExpression as r) ] -> Some r
                 | _ -> None
-            flattenStages source (LinqStage.Lateral(sequence, keepsUnmatched, resSelOpt) :: acc)
+            flattenStages source (LinqStage.Lateral(sequence, keepsUnmatched, unmatched, resSelOpt) :: acc)
 
         | MethodCall(m, null, source :: StripQuotes(:? LambdaExpression as colSel) :: rest) when
             m.Name = "SelectMany"

@@ -13,6 +13,7 @@ public class LinqLateralTests
     private record Pair(int X, int Y);
     private record Maybe(int X, int? Y);
     private readonly record struct Point(int A, int B, int C);
+    private record Item(int Id, double? Price, DayOfWeek Day, string? Name);
     private record Reading(int Id, double Value, int? Key);
 
     private static readonly ClashRow[] Rows =
@@ -59,6 +60,71 @@ public class LinqLateralTests
     };
 
     private const int OfEach = 1;
+    private static readonly ClashRow Nothing = new(-1, -2, -3);
+
+    /// <summary>Counts read from the outer row, 0 and below among them (A is 1 to 6).</summary>
+    private static readonly Dictionary<string, Func<IQueryable<ClashRow>, IQueryable<ClashRow>, IQueryable<Pair>>> Counts = new()
+    {
+        ["take"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).OrderBy(y => y.C).Take(x.B) select new Pair(x.A, y.A),
+        ["take, below 1 too"] = (q, r) => from x in q from y in r.Where(y => y.B <= x.A).OrderBy(y => y.C).ThenBy(y => y.A).Take(x.C - 3) select new Pair(x.A, y.A),
+        ["skip, below 1 too"] = (q, r) => from x in q from y in r.Where(y => y.B <= x.A).OrderBy(y => y.C).ThenBy(y => y.A).Skip(x.C - 3) select new Pair(x.A, y.A),
+        ["take the last"] = (q, r) => from x in q from y in r.Where(y => y.B <= x.A).OrderBy(y => y.C).ThenBy(y => y.A).TakeLast(x.B - 1) select new Pair(x.A, y.A),
+        ["skip the last"] = (q, r) => from x in q from y in r.Where(y => y.B <= x.A).OrderBy(y => y.C).ThenBy(y => y.A).SkipLast(x.B - 1) select new Pair(x.A, y.A),
+        ["a page"] = (q, r) => from x in q from y in r.Where(y => y.C > 1).OrderBy(y => y.C).ThenBy(y => y.A).Skip(x.A - 1).Take(x.B) select new Pair(x.A, y.A),
+        ["of a table, no condition"] = (q, r) => from x in q from y in r.Take(x.A) select new Pair(x.A, y.A),
+        ["then a condition"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).Take(x.B) where y.C > 3 select new Pair(x.A, y.C),
+        ["then more"] = (q, r) => from x in q from y in r.Where(y => y.B <= x.A).Take(x.B).Select(y => y.C).Distinct() select new Pair(x.A, y),
+        ["in a subquery"] = (q, r) => q.Select(x => new Pair(x.A, r.Where(y => y.B <= x.A).OrderBy(y => y.C).ThenBy(y => y.A).Take(x.B).Sum(y => y.A))),
+        ["in a subquery's test"] = (q, r) => q.Where(x => r.Where(y => y.B <= x.A).Skip(x.B).Any()).Select(x => new Pair(x.A, x.B)),
+    };
+
+    /// <summary>A value for the rows without any.</summary>
+    private static readonly Dictionary<string, Func<IQueryable<ClashRow>, IQueryable<ClashRow>, IQueryable<Pair>>> Given = new()
+    {
+        ["a number"] = (q, r) => from x in q from v in r.Where(y => y.B == x.A).OrderBy(y => y.C).Select(y => y.C).Take(1).DefaultIfEmpty(-1) select new Pair(x.A, v),
+        ["a number of the row"] = (q, r) => from x in q from v in r.Where(y => y.B == x.A).OrderBy(y => y.C).Select(y => y.C).Take(1).DefaultIfEmpty(x.C * -10) select new Pair(x.A, v),
+        ["a captured row"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).OrderBy(y => y.C).Take(2).DefaultIfEmpty(Nothing) select new Pair(x.A, y.A * 100 + y.C),
+        ["a row built of the row"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).OrderBy(y => y.C).Take(2).DefaultIfEmpty(new ClashRow(x.C, -x.B, 0)) select new Pair(y.A, y.B),
+        ["the whole row given"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Nothing) where y.A < 0 || y.C > 3 select new Pair(x.A, y.B),
+        ["by a key alone"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).DefaultIfEmpty(Nothing) select new Pair(x.A, y.A),
+        ["by a range"] = (q, r) => from x in q from y in r.Where(y => y.C > x.C + 2).OrderBy(y => y.A).Take(2).DefaultIfEmpty(Nothing) select new Pair(x.A, y.A),
+        ["by the row alone"] = (q, r) => from x in q from y in r.Where(y => x.A > 2).OrderBy(y => y.C).Take(1).DefaultIfEmpty(Nothing) select new Pair(x.A, y.A),
+        ["a count of the row too"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).OrderBy(y => y.C).Take(x.B - 1).DefaultIfEmpty(Nothing) select new Pair(x.A, y.A),
+        ["two in a row"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Nothing) from v in q.Where(z => z.A == y.A).Select(z => z.C).Take(1).DefaultIfEmpty(y.C) select new Pair(x.A, v),
+    };
+
+    public static TheoryData<string> CountShapes => [.. Counts.Keys];
+    public static TheoryData<string> GivenShapes => [.. Given.Keys];
+
+    [Theory]
+    [MemberData(nameof(CountShapes))]
+    public void As_many_rows_as_the_row_says(string shape) => Same(Rows, Others, Counts[shape]);
+
+    [Theory]
+    [MemberData(nameof(GivenShapes))]
+    public void A_row_without_any_comes_with_the_value_given(string shape) => Same(Rows, Others, Given[shape]);
+
+    [Fact]
+    public void A_count_below_1_is_0()
+    {
+        Same(Rows, Others, (q, r) => q.Take(-1));
+        Same(Rows, Others, (q, r) => q.Skip(-1).Take(3));
+        Same(Rows, Others, (q, r) => q.TakeLast(-2));
+        Same(Rows, Others, (q, r) => q.SkipLast(-2));
+        Same(Rows, Others, (q, r) => q.TakeLast(0));
+    }
+
+    /// <summary>A null in the rows chosen is theirs, not a missing row; a null given is one; enums and text are given as any value.</summary>
+    [Fact]
+    public void A_given_value_with_nulls_enums_and_text()
+    {
+        Item[] items = [new(1, null, DayOfWeek.Friday, null), new(2, 2.5, DayOfWeek.Monday, "two")];
+
+        Same(Rows, items, (q, r) => from x in q from y in r.Where(y => y.Id == x.A).Take(1).DefaultIfEmpty(new Item(0, 9.5, DayOfWeek.Sunday, "none")) select new { x.A, y.Id, y.Price, y.Day, y.Name });
+        Same(Rows, items, (q, r) => from x in q from y in r.Where(y => y.Id == x.A).Take(1).DefaultIfEmpty(new Item(x.B, null, DayOfWeek.Tuesday, null)) select new { x.A, y.Id, y.Price, y.Day, y.Name });
+        Same(Rows, items, (q, r) => from x in q from y in r.Where(y => y.Id == x.A).Take(1).DefaultIfEmpty(null) select new { x.A, Id = y == null ? -1 : y.Id });
+        Same(Rows, items, (q, r) => from x in q from v in r.Where(y => y.Id == x.A).Select(y => y.Price).Take(1).DefaultIfEmpty(7.5) select new { x.A, v });
+    }
 
     private static readonly Dictionary<string, Func<IQueryable<ClashRow>, IQueryable<ClashRow>, IQueryable<Maybe>>> OrNothing = new()
     {
@@ -87,7 +153,7 @@ public class LinqLateralTests
     [Fact]
     public void Over_no_rows()
     {
-        foreach (var query in Pairs.Values)
+        foreach (var query in Pairs.Values.Concat(Counts.Values).Concat(Given.Values))
         {
             Same([], Others, query);
             Same(Rows, [], query);
@@ -136,7 +202,9 @@ public class LinqLateralTests
         using var left = DataFrame.From<ClashRow>(Rows);
         IQueryable<ClashRow> q = left.AsQueryable<ClashRow>();
 
-        Refused(q.SelectMany(x => q.Where(y => y.B == x.A).Take(x.B), (x, y) => new Pair(x.A, y.A)), "The sequence of a SelectMany reads the outer row", "Take(x.B)");
+        Refused(q.SelectMany(x => q.Where(y => y.B == x.A).OrderBy(y => y.C, Comparer<int>.Default).Take(1), (x, y) => new Pair(x.A, y.A)), "The sequence of a SelectMany reads the outer row", "OrderBy");
+        Refused(q.SelectMany(x => q.Where(y => y.B == x.A).Take(1).DefaultIfEmpty(Other(x)), (x, y) => new Pair(x.A, y.A)), "the value of DefaultIfEmpty", "Other(x)");
+        Refused(q.Take(1..3).Select(x => new Pair(x.A, x.B)), "Take(");
         Refused(q.GroupBy(x => x.A).SelectMany(g => q.Where(y => y.B == g.Key).OrderBy(y => y.C).Take(1), (g, y) => new Pair(g.Key, y.A)));
 
         static void Refused(IQueryable<Pair> query, params string[] reasons)
@@ -145,6 +213,8 @@ public class LinqLateralTests
             Assert.All(reasons, reason => Assert.Contains(reason, message));
         }
     }
+
+    private static ClashRow Other(ClashRow row) => row with { A = -1 };
 
     private static void Same<T, U, R>(T[] rows, U[] others, Func<IQueryable<T>, IQueryable<U>, IQueryable<R>> query)
     {

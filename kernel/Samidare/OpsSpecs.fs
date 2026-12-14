@@ -57,8 +57,9 @@ type LinqStage =
     | Unpivot of collectionLambda: LambdaExpression * resultLambdaOpt: LambdaExpression option
     | CrossJoin of innerExpr: Expression * resultLambdaOpt: LambdaExpression option
     /// A SelectMany over a query of its own that reads the outer row (`x => q.Where(y => y.B == x.A).Take(2)`); with
-    /// `keepsUnmatched` (a trailing DefaultIfEmpty, not in `sequence`) an outer row without any comes with the default.
-    | Lateral of sequence: LambdaExpression * keepsUnmatched: bool * resultLambdaOpt: LambdaExpression option
+    /// `keepsUnmatched` (a trailing DefaultIfEmpty, not in `sequence`) an outer row without any comes once, with
+    /// `unmatched` (the value given to DefaultIfEmpty, which may read the outer row) or the default.
+    | Lateral of sequence: LambdaExpression * keepsUnmatched: bool * unmatched: Expression option * resultLambdaOpt: LambdaExpression option
     | SetOp of MethodInfo * Expression * LambdaExpression option * LambdaExpression option
     | GroupByKey of LambdaExpression
     | GroupPartitionSlice of
@@ -89,6 +90,8 @@ type LinqStage =
     | Project of LambdaExpression
     /// Select, Where, TakeWhile or SkipWhile (`operator`) whose lambda also takes the row's position in the sequence.
     | Positional of operator: string * LambdaExpression
+    /// Take, Skip, TakeLast or SkipLast (`operator`) of a count read from the row of a query around this one.
+    | CountFromRow of operator: string * count: Expression
 
 /// Execution traits of pipeline stages that several components must agree on.
 [<RequireQualifiedAccess>]
