@@ -1,0 +1,185 @@
+namespace Polars.FSharp.Tests
+
+open System
+open System.Linq
+open Xunit
+open Polars.FSharp.Query
+open Polars.FSharp
+
+type SaleLevel =
+    | Low = 0
+    | High = 5
+    | Mid = 2
+
+type SaleRow = { Id: int; Shop: int; Item: string; Price: int; Rate: float; Level: SaleLevel }
+type ShopRow = { No: int; City: string }
+type SaleTop = { Best: int; Count: int }
+
+/// A record of members that differ in case alone.
+type Cased = { N: string; n: int }
+
+/// Such members of one type.
+type Twins = { V: int; v: int }
+
+/// An object whose constructor computes its member.
+type Doubled(price: int) =
+    member val Price = price * 2
+    override this.ToString() = $"D{this.Price}"
+
+/// <summary>
+/// The rows of each group with the clauses after them, groups of chosen elements, objects built of a group, keys that hold a
+/// record, and conversions around aggregates, written the F# way. Each runs in the engine and agrees with LINQ to Objects.
+/// </summary>
+module QueryGroupRowTests =
+
+    let private sale id shop item price rate level =
+        { Id = id; Shop = shop; Item = item; Price = price; Rate = rate; Level = level }
+
+    let private sales =
+        [| sale 1 1 "a" 5 1.5 SaleLevel.Mid; sale 2 2 "b" 3 nan SaleLevel.Low; sale 3 1 "b" 5 0.5 SaleLevel.High
+           sale 4 3 "c" 9 2.0 SaleLevel.High; sale 5 2 "b" 1 -1.0 SaleLevel.Low; sale 6 1 "a" 2 nan SaleLevel.Low
+           sale 7 4 "d" 8 2.7 SaleLevel.Mid; sale 8 4 "e" 8 0.2 SaleLevel.High |]
+
+    let private shops = [| { No = 1; City = "one" }; { No = 2; City = "two" }; { No = 3; City = "three" }; { No = 4; City = "four" } |]
+
+    let private shown (q: IQueryable<'T>) = q |> Seq.map (sprintf "%A") |> List.ofSeq
+
+    let private assertNative (query: IQueryable<SaleRow> -> IQueryable<ShopRow> -> IQueryable<'T>) =
+        use saleFrame = DataFrame.ofRecords sales
+        use shopFrame = DataFrame.ofRecords shops
+        let native = query (saleFrame.AsQueryable<SaleRow>()) (shopFrame.AsQueryable<ShopRow>())
+        let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        Assert.Equal<string list>(shown (query (sales.AsQueryable()) (shops.AsQueryable())), shown native)
+
+    [<Fact>]
+    let ``Clauses after the rows of a group read its aggregates`` () =
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            where (x.Price = g.Max(fun z -> z.Price))
+            select {| Shop = g.Key; Id = x.Id |} })
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            sortByDescending (g.Count())
+            thenBy x.Id
+            select (g.Key, x.Id, g.Count()) })
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            where (float x.Price > g.Average(fun z -> float z.Price))
+            select x })
+
+    [<Fact>]
+    let ``A let before and after the rows of a group`` () =
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            let top = g.Max(fun z -> z.Price)
+            for x in g do
+            where (x.Price = top)
+            select {| Shop = g.Key; Id = x.Id; Top = top |} })
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            let below = g.Max(fun z -> z.Price) - x.Price
+            where (below > 0)
+            select {| Id = x.Id; Below = below |} })
+
+    [<Fact>]
+    let ``A join after the rows of a group`` () =
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            groupBy s.Shop into g
+            for x in g do
+            where (x.Price = g.Max(fun z -> z.Price))
+            join shop in shops on (x.Shop = shop.No)
+            select {| City = shop.City; Id = x.Id |} })
+
+    [<Fact>]
+    let ``Groups of chosen elements`` () =
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupValBy s.Price s.Shop into g
+            for price in g do
+            where (price = g.Max())
+            select (g.Key, price) })
+        assertNative (fun sales _ ->
+            sales.GroupBy((fun s -> s.Shop), (fun s -> {| Id = s.Id; Price = s.Price |}))
+                .SelectMany(fun g -> g.Where(fun x -> x.Price = g.Max(fun z -> z.Price))))
+
+    [<Fact>]
+    let ``Steps read objects built of a group`` () =
+        assertNative (fun sales _ ->
+            sales.GroupBy(fun s -> s.Shop)
+                .Select(fun g -> {| Shop = g.Key; Of = {| Count = g.Count(); Best = g.Max(fun x -> x.Price) |} |})
+                .Where(fun r -> r.Of.Count > 1)
+                .OrderByDescending(fun r -> r.Of.Best)
+                .ThenBy(fun r -> r.Shop))
+        assertNative (fun sales _ ->
+            sales.GroupBy(fun s -> s.Shop)
+                .Select(fun g -> {| Shop = g.Key; Of = { Best = g.Max(fun x -> x.Price); Count = g.Count() } |})
+                .OrderBy(fun r -> r.Of.Count)
+                .ThenBy(fun r -> r.Shop))
+
+    [<Fact>]
+    let ``A record is the key, or a part of it`` () =
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            join shop in shops on (s.Shop = shop.No)
+            groupValBy s shop into g
+            sortBy g.Key.City
+            select {| City = g.Key.City; Count = g.Count() |} })
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            join shop in shops on (s.Shop = shop.No)
+            groupValBy s {| Shop = shop; Item = s.Item |} into g
+            sortBy g.Key.Shop.No
+            thenBy g.Key.Item
+            select {| City = g.Key.Shop.City; Item = g.Key.Item; Total = g.Sum(fun x -> x.Price) |} })
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            join shop in shops on (s.Shop = shop.No)
+            groupValBy s (shop, s.Item) into g
+            select {| Key = g.Key; Count = g.Count() |} })
+
+    /// <summary>The steps after <c>int (g.Average ..)</c> compared the average itself.</summary>
+    [<Fact>]
+    let ``A conversion around an aggregate is kept`` () =
+        assertNative (fun sales _ ->
+            sales.GroupBy(fun s -> s.Item)
+                .Select(fun g -> {| Item = g.Key; Mean = int (g.Average(fun x -> float x.Price + 0.5)) |})
+                .Where(fun r -> r.Mean = 3))
+        assertNative (fun sales _ -> query {
+            for s in sales do
+            groupBy s.Item into g
+            let mean = int (g.Average(fun x -> float x.Price + 0.5))
+            sortBy mean
+            thenBy g.Key
+            select (g.Key, mean * 2) })
+        assertNative (fun sales _ -> sales.Select(fun s -> s.Rate).Select(fun r -> int r).Where(fun r -> r = 2))
+        assertNative (fun sales _ ->
+            sales.GroupBy(fun s -> s.Shop).Where(fun g -> g.Max(fun x -> x.Level) = SaleLevel.Low).Select(fun g -> g.Key))
+
+    [<Fact>]
+    let ``Members that differ in case alone`` () =
+        assertNative (fun sales _ -> sales.Select(fun s -> { N = s.Item; n = s.Price }))
+        assertNative (fun sales _ -> sales.Select(fun s -> { V = s.Id; v = s.Price }).Where(fun t -> t.v > 4 && t.V > 1).OrderBy(fun t -> t.v).ThenBy(fun t -> t.V))
+        assertNative (fun sales _ ->
+            sales.Select(fun s -> {| Id = s.Id; T = { V = s.Id; v = s.Price } |}).GroupBy(fun r -> r.T).OrderBy(fun g -> g.Key.v).ThenBy(fun g -> g.Key.V).Select(fun g -> {| Key = g.Key; C = g.Count() |}))
+        assertNative (fun sales _ -> sales.GroupBy(fun s -> s.Item).Select(fun g -> {| N = g.Key; n = g.Count() |}))
+
+    [<Fact>]
+    let ``What a constructor computes is not read as its argument`` () =
+        use frame = DataFrame.ofRecords sales
+        let rows = frame.AsQueryable<SaleRow>()
+        Assert.Equal<string list>([ "D10"; "D6" ], rows.Select(fun s -> Doubled s.Price).Take(2).ToList() |> Seq.map string |> List.ofSeq)
+        let refusal =
+            Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
+                rows.Select(fun s -> Doubled s.Price).Where(fun d -> d.Price = 10).ToList() |> ignore)
+        Assert.Contains("The constructor of Doubled", refusal.Message)

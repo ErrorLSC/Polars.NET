@@ -141,6 +141,10 @@ public class LinqGroupRowClauseTests
         Assert.Equal(frame.Columns, inner.Columns);
         using var named = (from g in rows.GroupBy(x => x.K) let m = g.Max(z => z.V) from x in g where x.V == m select new { x.Id, m }).ToDataFrame();
         Assert.Equal(["Id", "m"], named.Columns);
+        // So does a row held beside a value of its group.
+        using var held = (from g in rows.GroupBy(x => x.K) from x in g select new { x, n = g.Count() }).ToDataFrame();
+        Assert.Equal(frame.Columns, held.Unnest("x").Columns.Where(c => c != "n"));
+        Same((q, y) => from g in q.GroupBy(x => new { x.K, x.N }) from x in g where g.Count(z => z.V > g.Key.K) > 0 select new { g.Key.N, x.Id });
     }
 
     [Fact]

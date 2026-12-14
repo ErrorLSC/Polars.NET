@@ -241,7 +241,7 @@ module internal EntityPacking =
         let parameters = constructor'.GetParameters()
         parameters.Length = members.Length
         && ConstructorMembers.keepsArguments constructor' = Some true
-        && parameters |> Array.forall (fun p -> members |> Array.exists (fun m -> m.PropertyType = p.ParameterType && String.Equals(m.Name, p.Name, StringComparison.OrdinalIgnoreCase)))
+        && Array.forall2 (fun (p: System.Reflection.ParameterInfo) (m: System.Reflection.PropertyInfo option) -> m |> Option.exists (fun m -> m.PropertyType = p.ParameterType)) parameters (membersOfParameters constructor')
 
     /// Whether a member value is an anonymous object, a record, an object of its setters or a tuple built in place, of plain
     /// values, lists and such objects.

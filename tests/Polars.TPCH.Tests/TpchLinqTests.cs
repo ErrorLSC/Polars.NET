@@ -1571,8 +1571,8 @@ public partial class TpchLinqTests
         AssertPlan(standardQuery, NativePushdown);
 
         var standardResults = standardQuery.ToList();
-        Assert.Single(standardResults);
-        Assert.Equal(0.0, standardResults[0].avg_yearly);
+        // No rows make no group, as in LINQ (SQL's aggregate without GROUP BY gives one row).
+        Assert.Empty(standardResults);
 
         // 2. Active Dataset Case on SF=0.01: Brand#23, MED DRUM (Has 11 matching lineitems, verified by DuckDB)
         var activeQuery = QueryQ17("Brand#23", "MED DRUM");

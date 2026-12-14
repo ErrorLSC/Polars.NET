@@ -1566,8 +1566,21 @@ module internal FSharpAst =
             else
                 visitedMc :> Expression
 
+    /// The parameters of the lambdas within an expression, and those it reads that no lambda within it declares.
+    let private parametersOf (e: Expression) : HashSet<ParameterExpression> * HashSet<ParameterExpression> =
+        let declared, read = HashSet<ParameterExpression>(HashIdentity.Reference), HashSet<ParameterExpression>(HashIdentity.Reference)
+        { new ExpressionVisitor() with
+            override _.VisitLambda(node: Expression<'D>) =
+                declared.UnionWith node.Parameters
+                base.VisitLambda node
+            override _.VisitParameter node =
+                read.Add node |> ignore
+                node }.Visit e |> ignore
+        read.ExceptWith declared
+        declared, read
+
     /// 3. StreamBindingCollector：Track parameters by reference, with fallback to ParamName and TypeName
-    type private StreamBindingCollector(bindings: Dictionary<string, NewExpression>, paramBindings: Dictionary<ParameterExpression, NewExpression>) =
+    type private StreamBindingCollector(bindings: Dictionary<string, NewExpression>, paramBindings: Dictionary<ParameterExpression, NewExpression>, makers: Dictionary<NewExpression, LambdaExpression>) =
         inherit ExpressionVisitor()
 
         let mutable lastStreamNewExpr: NewExpression option = None
@@ -1623,6 +1636,7 @@ module internal FSharpAst =
 
                     match findNestedNewExpr bodyUnwrapped with
                     | Some newNe when not isJoinMethod ->
+                        makers.[newNe] <- l
                         lastStreamNewExpr <- Some newNe
                     | _ ->
                         if isJoinMethod then
@@ -1632,7 +1646,7 @@ module internal FSharpAst =
             mc :> Expression
 
     /// 4. LetInliner: Flatten tupledArg.Item8.Item1 or tupledArg.Rest.Item1 into inlined expressions
-    type private LetInliner(bindings: Dictionary<string, NewExpression>, paramBindings: Dictionary<ParameterExpression, NewExpression>) =
+    type private LetInliner(bindings: Dictionary<string, NewExpression>, paramBindings: Dictionary<ParameterExpression, NewExpression>, makers: Dictionary<NewExpression, LambdaExpression>) =
         inherit ExpressionVisitor()
 
         let visitingMembers = HashSet<Expression>(HashIdentity.Reference)
@@ -1694,7 +1708,12 @@ module internal FSharpAst =
                                             paramMap.[unwrappedArg] <- pAccess
 
                                 let remappedChildNe = StructuralExpressionReplacer(paramMap).Visit(childNe)
-                                this.Visit remappedChildNe
+                                // What the row's other members do not hold reads the row before it, which this lambda does not know.
+                                let readsRowBefore =
+                                    match makers.TryGetValue ne with
+                                    | true, maker -> (snd (parametersOf remappedChildNe)).Overlaps(fst (parametersOf maker))
+                                    | _ -> false
+                                if readsRowBefore then Expression.MakeMemberAccess(visitedExpr, node.Member) else this.Visit remappedChildNe
                             | _ -> Expression.MakeMemberAccess(visitedExpr, node.Member) :> Expression
                         | None -> Expression.MakeMemberAccess(visitedExpr, node.Member) :> Expression
 
@@ -1713,10 +1732,11 @@ module internal FSharpAst =
 
         let bindings = Dictionary<string, NewExpression>()
         let paramBindings = Dictionary<ParameterExpression, NewExpression>(HashIdentity.Reference)
-        let collector = StreamBindingCollector(bindings, paramBindings)
+        let makers = Dictionary<NewExpression, LambdaExpression>(HashIdentity.Reference)
+        let collector = StreamBindingCollector(bindings, paramBindings, makers)
         collector.Visit normalized |> ignore
 
-        let inliner = LetInliner(bindings, paramBindings)
+        let inliner = LetInliner(bindings, paramBindings, makers)
         let inlined = inliner.Visit normalized
 
         let postReduced = betaReduce inlined

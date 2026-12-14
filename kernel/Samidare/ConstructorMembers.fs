@@ -44,18 +44,17 @@ module internal ConstructorMembers =
     let keepsArguments (constructor': ConstructorInfo) : bool option =
         cache.GetOrAdd(constructor', fun constructor' ->
             let parameters = constructor'.GetParameters()
-            let members = ClrTypeHelper.GetModelProperties constructor'.DeclaringType
-            let memberOf (p: ParameterInfo) = members |> Array.tryFind (fun m -> String.Equals(m.Name, p.Name, StringComparison.OrdinalIgnoreCase))
+            let members = membersOfParameters constructor'
             let tried = parameters |> Array.mapi (fun i p -> samples p.ParameterType i)
             let keeps (attempt: int) : bool option =
                 let arguments = tried |> Array.map (fun values -> values.[min attempt (values.Length - 1)])
                 try
                     let made = constructor'.Invoke arguments
-                    Array.forall2 (fun p (argument: obj) ->
-                        match memberOf p with
+                    Array.forall2 (fun (p: ParameterInfo, m: PropertyInfo option) (argument: obj) ->
+                        match m with
                         | Some m when m.PropertyType = p.ParameterType -> Object.Equals(m.GetValue made, argument)
                         | Some _ -> false
-                        | None -> true) parameters arguments
+                        | None -> true) (Array.zip parameters members) arguments
                     |> Some
                 with _ -> None
             match [ 0; 1; 2 ] |> List.choose keeps with

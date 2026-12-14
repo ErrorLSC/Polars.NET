@@ -11,21 +11,29 @@ open Kaminari.Sazanami.Marshalling
 [<AutoOpen>]
 module internal RowExpressions =
 
+    /// The member each parameter of a constructor gives its name to: the fields of an F# record in their order (its parameters
+    /// are spelled otherwise), else the member of that name, or of one that differs in case alone.
+    let membersOfParameters (constructor': ConstructorInfo) : PropertyInfo option array =
+        let members, parameters = ClrTypeHelper.GetModelProperties constructor'.DeclaringType, constructor'.GetParameters()
+        if ClrTypeHelper.IsFSharpRecord constructor'.DeclaringType && members.Length = parameters.Length then
+            Array.map Some members
+        else
+            parameters
+            |> Array.map (fun p ->
+                let named (comparison: StringComparison) = members |> Array.tryFind (fun m -> String.Equals(m.Name, p.Name, comparison))
+                named StringComparison.Ordinal |> Option.orElseWith (fun () -> named StringComparison.OrdinalIgnoreCase))
+
     /// Extracts member names matching properties or capitalizes them to PascalCase
     let extractPascalCaseMemberNames (newExpr: NewExpression) : string list =
         if not (isNull newExpr.Members) then
             newExpr.Members |> Seq.map (fun m -> m.Name) |> Seq.toList
         else
-            let t = newExpr.Type
-            newExpr.Constructor.GetParameters()
-            |> Seq.map (fun p ->
-                if String.IsNullOrEmpty p.Name then
-                    "Col"
-                else
-                    match t.GetProperty(p.Name, BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.IgnoreCase) with
-                    | prop when not (isNull prop) -> prop.Name
-                    | _ ->
-                        Char.ToUpperInvariant(p.Name.[0]).ToString() + p.Name.Substring 1)
+            Seq.zip (newExpr.Constructor.GetParameters()) (membersOfParameters newExpr.Constructor)
+            |> Seq.map (fun (p, m) ->
+                match m with
+                | _ when String.IsNullOrEmpty p.Name -> "Col"
+                | Some m -> m.Name
+                | None -> Char.ToUpperInvariant(p.Name.[0]).ToString() + p.Name.Substring 1)
             |> Seq.toList
 
     /// Whether an expression builds a tuple: `ValueTuple.Create(a, b)`, `Tuple.Create(a, b)`, `new ValueTuple<A, B>(a, b)`.

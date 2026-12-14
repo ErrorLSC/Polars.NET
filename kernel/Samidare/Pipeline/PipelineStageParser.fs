@@ -1023,9 +1023,7 @@ module internal PipelineStageParser =
         let constructor' =
             t.GetConstructors()
             |> Array.tryPick (fun c ->
-                let arguments =
-                    c.GetParameters()
-                    |> Array.map (fun a -> properties |> Array.tryFind (fun p -> p.PropertyType = a.ParameterType && String.Equals(p.Name, a.Name, StringComparison.OrdinalIgnoreCase)))
+                let arguments = Array.map2 (fun (a: ParameterInfo) (m: PropertyInfo option) -> m |> Option.filter (fun m -> m.PropertyType = a.ParameterType)) (c.GetParameters()) (membersOfParameters c)
                 if properties.Length > 0 && arguments.Length = properties.Length && arguments |> Array.forall Option.isSome then Some(c, arguments |> Array.map Option.get)
                 else None)
         match constructor' with

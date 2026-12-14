@@ -610,8 +610,6 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 }
             }
 
-            if (exactColumns.TryGetValue(propName, out resolvedColIdx)) return true;
-            if (serializedName != null && exactColumns.TryGetValue(serializedName, out resolvedColIdx)) return true;
             if (TryGetCol(propName, out resolvedColIdx)) return true;
             if (serializedName != null && serializedName != propName && TryGetCol(serializedName, out resolvedColIdx))
             {

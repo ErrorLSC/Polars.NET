@@ -18,6 +18,7 @@ public class LinqBuiltObjectTests
     private class P(int a, string b) { public int A => a; public string B { get; } = b; public override string ToString() => $"P{A}{B}"; }
     private class Valid { public Valid(int a, string b) { if (b.Length != 1) throw new ArgumentException(b); A = a; B = b; } public int A { get; } public string B { get; } public override string ToString() => $"V{A}{B}"; }
     private record Wide(long Id, int V, double D, int? O, E E, char C, int[] L, string N);
+    private class Trimmed(string name) { public string Name { get; } = name.Trim(); }
     private record Own2(int A) { public int A { get; } = A * 2; }
     private record Y(int Id, string Name);
 
@@ -158,5 +159,9 @@ public class LinqBuiltObjectTests
         Refused(q => q.GroupBy(x => x.K).Select(g => new Own2(g.Count())).OrderBy(p => p.A));
         var refusal = Assert.Throws<PolarsPushdownException>(() => { using var rows = DataFrame.From<X>(Rows); _ = rows.AsQueryable<X>().Select(x => new Ctor(x.V, x.N)).Where(c => c.B == "a!").ToList(); });
         Assert.Contains("The constructor of Ctor", refusal.Message);
+        // Some arguments are kept.
+        Refused(q => q.Select(x => new Trimmed(x.N)).Where(p => p.Name == "a"));
+        // A member that is not set has what the constructor gives it.
+        Refused(q => q.GroupBy(x => x.K).Select(g => new { g.Key, a = new S { A = g.Count() } }).OrderBy(p => p.a.A).ThenBy(p => p.Key));
     }
 }
