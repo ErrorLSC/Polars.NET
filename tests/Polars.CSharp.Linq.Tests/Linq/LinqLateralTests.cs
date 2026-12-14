@@ -104,6 +104,25 @@ public class LinqLateralTests
     [MemberData(nameof(GivenShapes))]
     public void A_row_without_any_comes_with_the_value_given(string shape) => Same(Rows, Others, Given[shape]);
 
+    private class Settable
+    {
+        public int A { get; set; }
+        public int B { get; set; } = 5;
+    }
+
+    /// <summary>A member the given object's initializer leaves out has a value only its constructor knows.</summary>
+    [Fact]
+    public void A_given_object_lacking_a_member_is_refused()
+    {
+        using var frame = DataFrame.From<ClashRow>(Rows);
+        IQueryable<ClashRow> q = frame.AsQueryable<ClashRow>();
+        var items = q.Select(x => new Settable { A = x.A, B = x.B });
+
+        string message = Assert.Throws<PolarsPushdownException>(() =>
+            q.SelectMany(x => items.Where(y => y.B == x.A + 3).Take(1).DefaultIfEmpty(new Settable { A = x.C }), (x, y) => new Pair(x.A, y.B)).ToArray()).Message;
+        Assert.Contains("the value of DefaultIfEmpty does not give every member", message);
+    }
+
     [Fact]
     public void A_count_below_1_is_0()
     {

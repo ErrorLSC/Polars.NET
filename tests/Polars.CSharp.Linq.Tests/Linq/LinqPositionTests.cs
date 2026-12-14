@@ -46,6 +46,7 @@ public class LinqPositionTests
         ["joined by it"] = (q, r) => q.Select((x, i) => new { x.C, i }).Join(r.Select((y, i) => new { y.A, i }), x => x.i, y => y.i, (x, y) => new Pair(x.C, y.A)),
         ["while"] = (q, r) => q.TakeWhile((x, i) => x.A > i - 4),
         ["after while"] = (q, r) => q.SkipWhile((x, i) => x.A + i < 7).Select(x => new Pair(x.A, x.B)),
+        ["while, then distinct rows"] = (q, r) => q.TakeWhile((x, i) => i < 9).Distinct(),
         ["of an uncorrelated sequence"] = (q, r) => from x in q from y in r.Select((y, i) => new Pair(y.A, i)) where y.Y < 2 select new Pair(x.A, y.X),
         ["positions, then the rows of each"] = (q, r) => from x in q from y in r.Select((y, i) => new { y.B, I = i }).Where(y => y.B == x.A).OrderByDescending(y => y.I).Take(1) select new Pair(x.A, y.I),
         ["the rows of each, then positions"] = (q, r) => from x in q from y in r.Where(y => y.B == x.A).OrderBy(y => y.C).Select((y, i) => new { y.A, I = i }) select new Pair(x.A, y.A * 10 + y.I),
