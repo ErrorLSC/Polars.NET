@@ -231,15 +231,10 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         else
         {
             var structSchema = new Schema(structType.Fields, null);
-            _compiledMapper = ArrowRowMapper<T>.GetOrCreate(structSchema, foldNulls && !IsBuiltOfValues(targetType) ? NullFolding.All : NullFolding.None);
+            // Where there is no object, the struct itself is null: one of nulls alone is an object.
+            _compiledMapper = ArrowRowMapper<T>.GetOrCreate(structSchema, foldNulls ? NullFolding.Nested : NullFolding.None);
             _childAccessors = _compiledMapper.CreateAccessors();
         }
-
-        // An anonymous object of plain values is built by the query, also of nulls alone; where there is none, the struct
-        // itself is null.
-        static bool IsBuiltOfValues(Type type) =>
-            type.Name.Contains("AnonymousType", StringComparison.Ordinal)
-            && ClrTypeHelper.GetModelProperties(type).All(static p => ClrTypeHelper.IsScalarType(p.PropertyType));
     }
 
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]

@@ -103,6 +103,20 @@ public class LinqNullRowTests
     }
 
     [Fact]
+    public void Objects_Within_A_Row_Are_There_Or_Missing()
+    {
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new { g.Key, L = g.Select(x => new NrPair(x.Opt, null)).ToList() }));
+        AssertSame((q, _) => q.GroupBy(x => new NrPair(x.Opt, null)).Select(g => new { g.Key, N = g.Count() }));
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => new { y, x }).OrderBy(t => t.y.Id).Take(3).Distinct());
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => new { y, x }).Concat(r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => new { y, x })));
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => new { y, x }).GroupBy(t => t.y.Id).Select(g => g.First()));
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => new { y, x }).Join(r, t => t.y.Id, z => z.Id, (t, z) => new { t.x, z }));
+        AssertSame((q, r) => r.LeftJoin(q, y => y.Id, x => x.Key, (y, x) => new { y, x }).SelectMany(t => r, (t, z) => new { t.x, z.Id }));
+        AssertSame((q, r) => from y in r select new { y.Id, F = q.Where(x => x.Key == y.Id).OrderBy(x => x.Id).FirstOrDefault() });
+        AssertSame((q, r) => from y in r from x in q.Where(x => x.Key == y.Id).OrderBy(x => x.V).Take(1).DefaultIfEmpty() select new { y.Id, x });
+    }
+
+    [Fact]
     public void Contains_Reads_The_Nulls_Of_An_Item()
     {
         AssertSame((q, _) => q.Select(x => new { x.Id, x.Opt }).Contains(new { Id = 2, Opt = (int?)null }));
