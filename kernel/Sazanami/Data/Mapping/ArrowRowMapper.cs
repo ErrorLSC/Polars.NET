@@ -249,60 +249,62 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
 
     public static string[] ColumnNames { get; } = CollectRequiredNames(typeof(T));
 
-    private static string ComputeSchemaSignature(Schema schema)
+    /// <summary>
+    /// The names and types of the columns, those within nested types to any depth: a compiled mapper reads each buffer as the
+    /// type it was compiled for, so one is used for no other.
+    /// </summary>
+    internal static string ComputeSchemaSignature(Schema schema)
     {
-        var fields = schema.FieldsList;
-        int count = fields.Count;
-        if (count == 0) return string.Empty;
+        StringBuilder signature = new(schema.FieldsList.Count * 24);
+        AppendFields(schema.FieldsList);
+        return signature.ToString();
 
-        var sb = new StringBuilder(count * 24);
-        for (int i = 0; i < count; i++)
+        void AppendFields(IReadOnlyList<Field> fields)
         {
-            if (i > 0) sb.Append('|');
-            var f = fields[i];
-            sb.Append(f.Name).Append(':').Append(f.DataType.TypeId).Append(':');
-            switch (f.DataType)
+            signature.Append(fields.Count).Append('(');
+            foreach (var field in fields)
             {
-                case Apache.Arrow.Types.TimestampType ts:
-                    sb.Append(ts.Unit).Append(':').Append(ts.Timezone ?? string.Empty);
+                // A name by its length: it may hold any character.
+                signature.Append(field.Name.Length).Append(':').Append(field.Name).Append(' ');
+                AppendType(field.DataType);
+                signature.Append(',');
+            }
+            signature.Append(')');
+        }
+
+        void AppendType(Apache.Arrow.Types.IArrowType type)
+        {
+            signature.Append(type.TypeId).Append(' ');
+            switch (type)
+            {
+                case Apache.Arrow.Types.TimestampType timestamp:
+                    signature.Append(timestamp.Unit).Append(' ').Append(timestamp.Timezone);
                     break;
-                case Apache.Arrow.Types.DurationType dur:
-                    sb.Append(dur.Unit);
+                case Apache.Arrow.Types.DurationType duration:
+                    signature.Append(duration.Unit);
                     break;
-                case Apache.Arrow.Types.Time64Type t64:
-                    sb.Append(t64.Unit);
+                case Apache.Arrow.Types.TimeType time:
+                    signature.Append(time.Unit);
                     break;
-                case Apache.Arrow.Types.Time32Type t32:
-                    sb.Append(t32.Unit);
+                // Decimals among them.
+                case Apache.Arrow.Types.FixedSizeBinaryType binary:
+                    signature.Append(binary.ByteWidth);
+                    if (binary is Apache.Arrow.Types.Decimal128Type d128) signature.Append(' ').Append(d128.Precision).Append(' ').Append(d128.Scale);
+                    if (binary is Apache.Arrow.Types.Decimal256Type d256) signature.Append(' ').Append(d256.Precision).Append(' ').Append(d256.Scale);
                     break;
-                case Apache.Arrow.Types.Decimal128Type d128:
-                    sb.Append(d128.Precision).Append(',').Append(d128.Scale);
+                case Apache.Arrow.Types.DictionaryType dictionary:
+                    AppendType(dictionary.IndexType);
+                    AppendType(dictionary.ValueType);
                     break;
-                case Apache.Arrow.Types.Decimal256Type d256:
-                    sb.Append(d256.Precision).Append(',').Append(d256.Scale);
-                    break;
-                case Apache.Arrow.Types.ListType lt:
-                    sb.Append(lt.ValueDataType.TypeId);
-                    break;
-                case Apache.Arrow.Types.LargeListType llt:
-                    sb.Append(llt.ValueDataType.TypeId);
-                    break;
-                case Apache.Arrow.Types.FixedSizeListType fslt:
-                    sb.Append(fslt.ValueDataType.TypeId).Append(':').Append(fslt.ListSize);
-                    break;
-                case Apache.Arrow.Types.StructType st:
-                    sb.Append(st.Fields.Count);
-                    for (int k = 0; k < st.Fields.Count; k++)
-                    {
-                        sb.Append(',').Append(st.Fields[k].Name).Append(':').Append(st.Fields[k].DataType.TypeId);
-                    }
+                case Apache.Arrow.Types.NestedType nested:
+                    if (nested is Apache.Arrow.Types.FixedSizeListType list) signature.Append(list.ListSize);
+                    AppendFields(nested.Fields);
                     break;
                 default:
-                    sb.Append(f.DataType.Name);
+                    signature.Append(type.Name);
                     break;
             }
         }
-        return sb.ToString();
     }
 
     /// <summary>
