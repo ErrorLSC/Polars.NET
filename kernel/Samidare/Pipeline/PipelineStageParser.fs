@@ -1093,12 +1093,9 @@ module internal PipelineStageParser =
                 let p = l.Parameters.[0]
 
                 let rec check (expr: Expression) =
-                    match expr with
+                    match ExpressionPatterns.unwrap expr with
                     | null -> false
                     | :? ParameterExpression as pe when pe.Name = p.Name -> true
-                    | Unary(ExpressionType.Convert, inner)
-                    | Unary(ExpressionType.ConvertChecked, inner)
-                    | Unary(ExpressionType.Quote, inner) -> check inner
                     | MemberAccess(:? ParameterExpression as pe, memInfo) when
                         pe.Name = p.Name && isFSharpAnonymousMember memInfo
                         ->

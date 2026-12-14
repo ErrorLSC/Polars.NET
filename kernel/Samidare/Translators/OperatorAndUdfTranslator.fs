@@ -179,7 +179,7 @@ module internal OperatorAndUdfTranslator =
 
     /// The operands of a comparison of characters, which C# compares as ints (`(int)x.C == 97`), as characters: they are
     /// stored as text, whose order is theirs.
-    let private asCharacters (op: ExpressionType) (left: Expression) (right: Expression) : Expression * Expression =
+    let internal asCharacters (op: ExpressionType) (left: Expression) (right: Expression) : Expression * Expression =
         // The character under the conversions, to int and from there to int?.
         let rec converted (e: Expression) : Expression option =
             match e with
@@ -407,8 +407,9 @@ module internal OperatorAndUdfTranslator =
     let internal exprDependsOnParam (paramName: string) (e: Expression) : bool =
         exprDependsOn ((=) paramName) e
 
+    /// Whether an expression reads the row: its parameters, or a column given by name (`__key_col_..`).
     let internal exprDependsOnContext (ctx: TranslationContext) (e: Expression) : bool =
-        exprDependsOn ctx.ContainsParam e
+        exprDependsOn (fun name -> ctx.ContainsParam name || name.StartsWith "__key_col_") e
 
     let internal replaceSubtrees (replacements: (Expression * Expression) list) (root: Expression) : Expression =
         let visitor =

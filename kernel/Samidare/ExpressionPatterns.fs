@@ -2,6 +2,7 @@ namespace Kaminari.Samidare
 
 open System
 open System.Linq.Expressions
+open Kaminari.Sazanami.Marshalling
 
 [<AutoOpen>]
 module internal ExceptionPatterns =
@@ -101,19 +102,25 @@ module internal ExpressionPatterns =
         | CleanLambda lam when lam.Parameters.Count = 1 -> Some lam
         | _ -> None
 
-    /// Recursively strips Quote, Convert, and ConvertChecked unary wrappers from an Expression.
+    /// Whether a conversion gives another value than its operand (`(int)x.Price`, `(int)x.Kind`, `(long)x.Id`), where one to
+    /// a nullable, a base type or an interface, or a boxing, only names it by another type.
+    let internal changesValue (conversion: UnaryExpression) : bool =
+        let source, target = ClrTypeHelper.UnwrapCoreType conversion.Operand.Type, ClrTypeHelper.UnwrapCoreType conversion.Type
+        source <> target && source.IsValueType && target.IsValueType
+
+    /// The expression without the quotes and the conversions around it that leave its value as it is.
     let rec internal unwrap (expr: Expression) : Expression =
         match expr with
         | null -> null
-        | Unary(ExpressionType.Convert, inner)
-        | Unary(ExpressionType.ConvertChecked, inner)
-        | Unary(ExpressionType.Quote, inner) -> unwrap inner
+        | :? UnaryExpression as u when u.NodeType = ExpressionType.Quote -> unwrap u.Operand
+        | :? UnaryExpression as u when (u.NodeType = ExpressionType.Convert || u.NodeType = ExpressionType.ConvertChecked) && not (changesValue u) -> unwrap u.Operand
         | other -> other
 
     /// Checks if an expression represents a null literal (or wrapped null constant).
-    let internal isNullConstantExpr (e: Expression) : bool =
+    let rec internal isNullConstantExpr (e: Expression) : bool =
         match unwrap e with
         | null -> true
+        | Unary((ExpressionType.Convert | ExpressionType.ConvertChecked), inner) -> isNullConstantExpr inner
         | :? ConstantExpression as c -> isNull c.Value
         | _ -> false
 

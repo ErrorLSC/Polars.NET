@@ -614,6 +614,7 @@ module AggTranslator =
             | _ -> None
 
         | Binary(op, left, right) ->
+            let left, right = OperatorAndUdfTranslator.asCharacters op left right
             match
                 tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape left,
                 tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape right
@@ -626,15 +627,10 @@ module AggTranslator =
                 OperatorAndUdfTranslator.combineBinary op (typeOf left, Some leftS) (typeOf right, Some rightS) cleanExpr.Type
             | _ -> None
 
+        // C# semantics as in row expressions (an enum's value, a floating value truncated, a checked conversion).
         | Unary(op, operand) ->
-            tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape operand
-            |> Option.bind (fun innerS ->
-                match op with
-                | ExpressionType.Convert
-                | ExpressionType.ConvertChecked ->
-                    tryTranslateCast cleanExpr.Type innerS
-                | _ ->
-                    OperatorAndUdfTranslator.translateUnary op innerS)
+            let eval _ e = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape e
+            OperatorAndUdfTranslator.translateUnaryExpr eval TranslationContext.Empty op operand cleanExpr.Type
 
         | Constant(v, t) ->
             Some(toLiteral v t)

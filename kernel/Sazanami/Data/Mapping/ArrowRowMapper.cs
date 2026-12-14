@@ -568,45 +568,52 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         }
 
         int fieldCount = schema.FieldsList.Count;
-        var colMap = new Dictionary<string, int>(fieldCount, StringComparer.OrdinalIgnoreCase);
+        // A name ignoring case finds a column only where none has it exactly: members may differ in case alone.
+        var exactColumns = new Dictionary<string, int>(fieldCount, StringComparer.Ordinal);
+        var foldedColumns = new Dictionary<string, int>(fieldCount, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < fieldCount; i++)
         {
-            colMap[schema.GetFieldByIndex(i).Name] = i;
+            exactColumns[schema.GetFieldByIndex(i).Name] = i;
+            foldedColumns[schema.GetFieldByIndex(i).Name] = i;
         }
+
+        bool TryGetCol(string name, out int index) => exactColumns.TryGetValue(name, out index) || foldedColumns.TryGetValue(name, out index);
 
         bool TryFindCol(string propName, string? serializedName, int tupleIndex, out int resolvedColIdx)
         {
             if (tupleIndex == 0)
             {
-                if (colMap.TryGetValue($"{propName}_left", out resolvedColIdx)) return true;
-                if (colMap.TryGetValue($"{propName}_first", out resolvedColIdx)) return true;
+                if (TryGetCol($"{propName}_left", out resolvedColIdx)) return true;
+                if (TryGetCol($"{propName}_first", out resolvedColIdx)) return true;
                 if (serializedName != null && serializedName != propName)
                 {
-                    if (colMap.TryGetValue($"{serializedName}_left", out resolvedColIdx)) return true;
-                    if (colMap.TryGetValue($"{serializedName}_first", out resolvedColIdx)) return true;
+                    if (TryGetCol($"{serializedName}_left", out resolvedColIdx)) return true;
+                    if (TryGetCol($"{serializedName}_first", out resolvedColIdx)) return true;
                 }
             }
             else if (tupleIndex == 1)
             {
-                if (colMap.TryGetValue($"{propName}_second", out resolvedColIdx)) return true;
-                if (colMap.TryGetValue($"{propName}_right", out resolvedColIdx)) return true;
+                if (TryGetCol($"{propName}_second", out resolvedColIdx)) return true;
+                if (TryGetCol($"{propName}_right", out resolvedColIdx)) return true;
                 if (serializedName != null && serializedName != propName)
                 {
-                    if (colMap.TryGetValue($"{serializedName}_second", out resolvedColIdx)) return true;
-                    if (colMap.TryGetValue($"{serializedName}_right", out resolvedColIdx)) return true;
+                    if (TryGetCol($"{serializedName}_second", out resolvedColIdx)) return true;
+                    if (TryGetCol($"{serializedName}_right", out resolvedColIdx)) return true;
                 }
             }
             else if (tupleIndex == 2)
             {
-                if (colMap.TryGetValue($"{propName}_third", out resolvedColIdx)) return true;
+                if (TryGetCol($"{propName}_third", out resolvedColIdx)) return true;
                 if (serializedName != null && serializedName != propName)
                 {
-                    if (colMap.TryGetValue($"{serializedName}_third", out resolvedColIdx)) return true;
+                    if (TryGetCol($"{serializedName}_third", out resolvedColIdx)) return true;
                 }
             }
 
-            if (colMap.TryGetValue(propName, out resolvedColIdx)) return true;
-            if (serializedName != null && serializedName != propName && colMap.TryGetValue(serializedName, out resolvedColIdx))
+            if (exactColumns.TryGetValue(propName, out resolvedColIdx)) return true;
+            if (serializedName != null && exactColumns.TryGetValue(serializedName, out resolvedColIdx)) return true;
+            if (TryGetCol(propName, out resolvedColIdx)) return true;
+            if (serializedName != null && serializedName != propName && TryGetCol(serializedName, out resolvedColIdx))
             {
                 return true;
             }
@@ -896,7 +903,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         {
             // An element packed into its own struct column (an entity of a join's tuple row) is read whole.
             if (!IsScalarLike(subType) && !IsCollectionLike(subType)
-                && colMap.TryGetValue($"Item{tupleIdx + 1}", out int packedIdx)
+                && TryGetCol($"Item{tupleIdx + 1}", out int packedIdx)
                 && schema.GetFieldByIndex(packedIdx).DataType is Apache.Arrow.Types.StructType)
             {
                 return CreateReadExpr(packedIdx, subType, $"Item{tupleIdx + 1}", strictNonOptionNullCheck: false);
@@ -925,7 +932,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 int colIdx = -1;
                 foreach (var name in candidateNames)
                 {
-                    if (colMap.TryGetValue(name, out int idx))
+                    if (TryGetCol(name, out int idx))
                     {
                         colIdx = idx;
                         break;

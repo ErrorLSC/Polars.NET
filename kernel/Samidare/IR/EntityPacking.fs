@@ -197,9 +197,9 @@ module internal EntityPacking =
         let isWhole (fields: (string * string) list) =
             isEntityType e.Type
             || (let members = fields |> List.map fst |> Set.ofList
-                ClrTypeHelper.GetModelProperties e.Type |> Array.forall (fun p -> members.Contains p.Name))
+                rowMembers e.Type |> Array.forall members.Contains)
 
-        if not (isEntityType e.Type || isAnonymousType e.Type) then
+        if not (isEntityType e.Type || isAnonymousType e.Type || isSystemTuple e.Type) then
             None
         else
             match ctx, e with

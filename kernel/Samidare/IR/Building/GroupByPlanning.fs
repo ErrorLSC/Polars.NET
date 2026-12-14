@@ -707,17 +707,9 @@ module internal GroupByPlanning =
                                 OperatorAndUdfTranslator.combineBinary op (left.Type, Some l) (right.Type, Some r) expr.Type
                             | _ ->
                                 tryTranslatePostGroupExpr (Some derivedKeyColMap) expr
-                        | Unary(op, inner) when op = ExpressionType.Convert || op = ExpressionType.ConvertChecked ->
-                            match translateHaving inner with
-                            | Some innerS ->
-                                match ScalarExprOps.tryTranslateCast (match expr with :? UnaryExpression as u -> u.Type | _ -> typeof<obj>) innerS with
-                                | Some castS -> Some castS
-                                | None -> Some innerS
-                            | None -> tryTranslatePostGroupExpr (Some derivedKeyColMap) expr
                         | Unary(op, inner) ->
-                            match translateHaving inner with
-                            | Some innerS -> OperatorAndUdfTranslator.translateUnary op innerS
-                            | None -> tryTranslatePostGroupExpr (Some derivedKeyColMap) expr
+                            OperatorAndUdfTranslator.translateUnaryExpr (fun _ e -> translateHaving e) TranslationContext.Empty op inner expr.Type
+                            |> Option.orElseWith (fun () -> tryTranslatePostGroupExpr (Some derivedKeyColMap) expr)
                         | Constant _ -> ExprTranslator.tryTranslateToScalar TranslationContext.Empty expr
                         | other ->
                             match resolveResultColName other with

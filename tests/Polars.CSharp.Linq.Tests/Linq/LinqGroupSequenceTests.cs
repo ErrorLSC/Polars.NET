@@ -175,7 +175,10 @@ public class LinqGroupSequenceTests
         Same((q, r) => q.Index().Join(r, p => p.Index, k => k.Id, (p, k) => new { p.Item.Id, k.Name }));
         Same((q, r) => r.Select(k => q.Where(x => x.Kind == k.Id).Index().Max(p => p.Index)));
         // Tuples were numbered from their own first member.
-        Refused(q => q.Select(x => ValueTuple.Create(x.Id, x.Name)).Index());
+        Same((q, _) => q.Select(x => ValueTuple.Create(x.Id, x.Name)).Index());
+        Same((q, _) => q.Select(x => ValueTuple.Create(x.Value, x.Id)).Index().Where(p => p.Item.Item1 > 4 && p.Index > 0).Select(p => new { p.Index, p.Item.Item1, p.Item.Item2 }));
+        Same((q, _) => q.Index().Index());
+        Same((q, _) => q.Index().Index().Where(p => p.Index > 1).Select(p => p.Item.Index * 10 + p.Item.Item.Id));
     }
 
     [Fact]

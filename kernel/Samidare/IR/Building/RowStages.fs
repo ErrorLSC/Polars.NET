@@ -86,14 +86,15 @@ module internal RowStages =
                         |> List.groupBy (fun (name, _, _, _) -> name)
                         |> List.fold (fun (shape: RowShape) (name, members) ->
                             shape.AddComposite([ name ], members |> List.map (fun (_, memberName, column, _) -> memberName, column))) shape
-                    let ownBindings = bindings |> List.filter (fun (_, e) -> not (EntityPacking.holdsEntities e))
+                    // A computed value takes a column of its own where its name is one of the row's: replacing that would
+                    // change the entity it belongs to.
+                    let ownBindings =
+                        bindings
+                        |> List.filter (fun (_, e) -> not (EntityPacking.holdsEntities e))
+                        |> List.map (fun (name, e) -> name, (if List.contains name rowCols then CompilationScope.Current.FreshName name else name), e)
                     let computedBindings =
-                        ownBindings @ (compositeMembers |> List.choose (fun (_, _, column, value) -> value |> Option.map (fun v -> column, v)))
-                    // A computed member replacing an existing column would change the entity
-                    // that column belongs to.
-                    let shadowsColumn = computedBindings |> List.exists (fun (name, _) -> List.contains name rowCols)
-
-                    if ownBindings.Length = bindings.Length || shadowsColumn then
+                        (ownBindings |> List.map (fun (_, column, e) -> column, e)) @ (compositeMembers |> List.choose (fun (_, _, column, value) -> value |> Option.map (fun v -> column, v)))
+                    if ownBindings.Length = bindings.Length then
                         None
                     else
                         match EntityPacking.tryReshapeRow named sides bindings with
@@ -107,7 +108,7 @@ module internal RowStages =
                             let shape =
                                 // Each value is a column under its member's name.
                                 ownBindings
-                                |> List.fold (fun (shape: RowShape) (name, _) -> shape.Add(RowScope.Path [], name, name)) (addComposites reshaped)
+                                |> List.fold (fun (shape: RowShape) (name, column, _) -> shape.Add(RowScope.Path [], name, column)) (addComposites reshaped)
                             // The columns of an entity the row no longer holds go: a Distinct would tell rows apart by them.
                             let held = shape.PathEntries |> List.map snd |> Set.ofList
                             let append (columns: (string * ScalarExpr) list) =

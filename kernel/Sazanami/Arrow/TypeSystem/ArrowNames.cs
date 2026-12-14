@@ -12,6 +12,22 @@ namespace Kaminari.Sazanami.Arrow.TypeSystem;
 internal static class ArrowNames
 {
     /// <summary>
+    /// The field a member is read from (-1: none): the one of its name or its serialized name, else one equal to either
+    /// ignoring case. Members may differ in case alone (<c>new { x.N, n = 1 }</c>).
+    /// </summary>
+    public static int IndexOf(IReadOnlyList<Field> fields, string name, string? serializedName)
+    {
+        int folded = -1;
+        for (int i = 0; i < fields.Count; i++)
+        {
+            string field = fields[i].Name;
+            if (field == name || field == serializedName) return i;
+            if (folded < 0 && (string.Equals(field, name, StringComparison.OrdinalIgnoreCase) || string.Equals(field, serializedName, StringComparison.OrdinalIgnoreCase))) folded = i;
+        }
+        return folded;
+    }
+
+    /// <summary>
     /// For each source name, the target it matches (-1: none): the target of the same name; else the only target equal
     /// to it ignoring case that no source names exactly (none when two targets are).
     /// </summary>

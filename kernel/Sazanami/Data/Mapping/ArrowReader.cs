@@ -329,17 +329,7 @@ public static class ArrowReader
             {
                 var field = fields[i];
                 var serializedName = ClrTypeHelper.GetSerializedName(field);
-                int fieldIndex = -1;
-                for (int k = 0; k < structTypeRecord.Fields.Count; k++)
-                {
-                    var fName = structTypeRecord.Fields[k].Name;
-                    if (string.Equals(fName, field.Name, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(fName, serializedName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        fieldIndex = k;
-                        break;
-                    }
-                }
+                int fieldIndex = ArrowNames.IndexOf(structTypeRecord.Fields, field.Name, serializedName);
 
                 if (fieldIndex != -1)
                 {
@@ -385,17 +375,7 @@ public static class ArrowReader
                 var p = ctorParams[i];
                 var pName = p.Name?.TrimStart('@') ?? string.Empty;
                 var serializedName = ClrTypeHelper.GetSerializedName(p);
-                int fieldIndex = -1;
-                for (int k = 0; k < structTypeCtor.Fields.Count; k++)
-                {
-                    var fName = structTypeCtor.Fields[k].Name;
-                    if (string.Equals(fName, pName, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(fName, serializedName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        fieldIndex = k;
-                        break;
-                    }
-                }
+                int fieldIndex = ArrowNames.IndexOf(structTypeCtor.Fields, pName, serializedName);
 
                 if (fieldIndex != -1)
                 {
@@ -431,17 +411,7 @@ public static class ArrowReader
         foreach (var prop in props)
         {
             var serializedName = ClrTypeHelper.GetSerializedName(prop);
-            // Find Field Index
-            int fieldIndex = -1;
-            for (int k = 0; k < structType.Fields.Count; k++)
-            {
-                var fName = structType.Fields[k].Name;
-                if (string.Equals(fName, prop.Name, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(fName, serializedName, StringComparison.OrdinalIgnoreCase))
-                {
-                    fieldIndex = k; break;
-                }
-            }
+            int fieldIndex = ArrowNames.IndexOf(structType.Fields, prop.Name, serializedName);
             if (fieldIndex == -1) continue;
 
             var childArray = structArray.Fields[fieldIndex];
