@@ -550,7 +550,7 @@ module internal GroupStages =
                                 | None -> base.VisitMember node
                             else
                                 base.VisitMember node }.Visit value.Body
-                tryExtractKeyScalars (StageContext.makeCtx rowShape row.Type row.Name state.Plan) keySelector
+                tryExtractKeyScalars (StageContext.makeCtx rowShape row.Type row.Name state.Plan) (EntityKeys.flat keySelector)
                 |> Option.bind (fun keys ->
                     let values =
                         List.ofSeq groupValues
@@ -579,7 +579,7 @@ module internal GroupStages =
                         | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> LinqStage.Sort(named l, isDesc, nullsLast, breaksTies)
                         | other -> other)
                 withGroupValues ()
-                |> Option.bind (fun plan -> tryRowsOfGroups plan rowShape (named keySelector) operators)
+                |> Option.bind (fun plan -> tryRowsOfGroups plan rowShape (named (EntityKeys.flat keySelector)) operators)
                 |> Option.bind (fun (plan, _) -> compile plan selection stages))
         match planned with
         | Some compiled -> compiled

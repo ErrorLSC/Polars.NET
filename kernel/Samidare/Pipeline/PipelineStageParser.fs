@@ -1015,32 +1015,34 @@ module internal PipelineStageParser =
                                 base.VisitMethodCall node }
                 Some(rewriter.Visit root)
 
+    /// An entity as the object of its members, or None for one of a type that cannot be written from them.
+    let spelledEntity (entity: Expression) : Expression option =
+        let t = entity.Type
+        let properties = ClrTypeHelper.GetModelProperties t
+        let read (p: PropertyInfo) = Expression.Property(entity, p) :> Expression
+        let constructor' =
+            t.GetConstructors()
+            |> Array.tryPick (fun c ->
+                let arguments =
+                    c.GetParameters()
+                    |> Array.map (fun a -> properties |> Array.tryFind (fun p -> p.PropertyType = a.ParameterType && String.Equals(p.Name, a.Name, StringComparison.OrdinalIgnoreCase)))
+                if properties.Length > 0 && arguments.Length = properties.Length && arguments |> Array.forall Option.isSome then Some(c, arguments |> Array.map Option.get)
+                else None)
+        match constructor' with
+        | Some(c, arguments) -> Some(Expression.New(c, arguments |> Array.map read))
+        | None when properties.Length > 0 && not (isNull (t.GetConstructor Type.EmptyTypes)) && properties |> Array.forall (fun p -> not (isNull (p.GetSetMethod()))) ->
+            Some(Expression.MemberInit(Expression.New t, properties |> Array.map (fun p -> Expression.Bind(p, read p) :> MemberBinding)))
+        | None -> None
+
     /// A key that is an entity (`group x by customer`) as the object of its members it is grouped by; any other key as it is,
     /// as is one of a type that cannot be written from its members.
     let private spelledKey (key: LambdaExpression) : LambdaExpression =
-        let spelled (entity: Expression) : Expression option =
-            let t = entity.Type
-            let properties = ClrTypeHelper.GetModelProperties t
-            let read (p: PropertyInfo) = Expression.Property(entity, p) :> Expression
-            let constructor' =
-                t.GetConstructors()
-                |> Array.tryPick (fun c ->
-                    let arguments =
-                        c.GetParameters()
-                        |> Array.map (fun a -> properties |> Array.tryFind (fun p -> p.PropertyType = a.ParameterType && String.Equals(p.Name, a.Name, StringComparison.OrdinalIgnoreCase)))
-                    if properties.Length > 0 && arguments.Length = properties.Length && arguments |> Array.forall Option.isSome then Some(c, arguments |> Array.map Option.get)
-                    else None)
-            match constructor' with
-            | Some(c, arguments) -> Some(Expression.New(c, arguments |> Array.map read))
-            | None when properties.Length > 0 && not (isNull (t.GetConstructor Type.EmptyTypes)) && properties |> Array.forall (fun p -> not (isNull (p.GetSetMethod()))) ->
-                Some(Expression.MemberInit(Expression.New t, properties |> Array.map (fun p -> Expression.Bind(p, read p) :> MemberBinding)))
-            | None -> None
         match ExpressionPatterns.unwrap key.Body with
         | :? ParameterExpression | :? MemberExpression as entity when
             ClrTypeHelper.IsStructType entity.Type
             && not (isTupleOrAnonType entity.Type)
             ->
-            spelled entity |> Option.map (fun body -> Expression.Lambda(body, key.Parameters)) |> Option.defaultValue key
+            spelledEntity entity |> Option.map (fun body -> Expression.Lambda(body, key.Parameters)) |> Option.defaultValue key
         | _ -> key
 
     /// `body`, which reads a group of the elements a GroupBy makes of its rows, over `rows`, the group of the rows themselves:
