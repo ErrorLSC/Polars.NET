@@ -794,20 +794,6 @@ type FSharpRowCursorMaterializer internal (folding: NullFolding) =
                 else
                     firstCol.GetValue<'T>(0L)
 
-        member _.Aggregate<'TSource, 'TAccum>
-            (handle: DataFrameHandle, seed: 'TAccum, folder: Func<'TAccum, 'TSource, 'TAccum>)
-            : 'TAccum =
-            use df = new DataFrame(handle)
-            let mutable enumerator = RowEnumerator<'TSource>(df, folding)
-
-            let mutable acc = seed
-
-            while enumerator.MoveNext() do
-
-                acc <- folder.Invoke(acc, enumerator.Current)
-
-            acc
-
         /// Overload 1: Static seed value for all groups
         member _.AggregateBy<'TSource, 'TKey, 'TAccum>
             (

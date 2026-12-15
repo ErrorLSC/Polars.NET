@@ -46,10 +46,6 @@ public interface IDataFrameMaterializer
     IDataFrameMaterializer WithRows(bool mayBeMissing);
     IEnumerable<T> Materialize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrameHandle handle);
     T MaterializeScalar<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(DataFrameHandle handle);
-    TAccum Aggregate<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource, TAccum>(
-        DataFrameHandle handle,
-        TAccum seed,
-        Func<TAccum, TSource, TAccum> folder);
     IEnumerable<KeyValuePair<TKey, TAccum>> AggregateBy<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource, TKey, TAccum>(
         DataFrameHandle handle,
         Func<TSource, TKey> keySelector,

@@ -36,21 +36,6 @@ internal sealed class CSharpRowCursorMaterializer(NullFolding folding) : IDataFr
         // Retrieve scalar from row 0, column 0 without creating Arrow buffers
         return df.GetValue<T>(0L, df.ColumnNames[0])!;
     }
-    public TAccum Aggregate<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource, TAccum>(
-        DataFrameHandle handle,
-        TAccum seed,
-        Func<TAccum, TSource, TAccum> folder)
-    {
-        var df = new DataFrame(handle);
-        using var enumerator = new DataFrameRowEnumerator<TSource>(df, folding);
-
-        TAccum acc = seed;
-        while (enumerator.MoveNext())
-        {
-            acc = folder(acc, enumerator.Current);
-        }
-        return acc;
-    }
     public IEnumerable<KeyValuePair<TKey, TAccum>> AggregateBy<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource, TKey, TAccum>(
         DataFrameHandle handle,
         Func<TSource, TKey> keySelector,
