@@ -24,8 +24,9 @@ internal sealed class PolarsQueryBackend : IQueryBackend
 
     public bool IsDateTextSupported(string format, string culture) => PolarsDateText.TryStrftime(format, culture) is not null;
 
-    // The check runs as a managed callback, which DisallowUdfPushdown rules out.
-    public bool SupportsAssertions => !SamidareConfig.DisallowUdfPushdown;
+    // Every check (AssertCount, CheckedNarrow, ...) is a native kernel: no managed callback, so DisallowUdfPushdown
+    // leaves them in the engine too.
+    public bool SupportsAssertions => true;
 
     // A row-indexed query read twice is how a correlated EXISTS is decorrelated: one selective outer query, whose
     // filters do the work. Polars finds this repeat itself and still pushes the filters into the scans, which it does

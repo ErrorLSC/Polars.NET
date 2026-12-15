@@ -541,6 +541,19 @@ public readonly partial struct PolarsWrapper
     /// The expression unchanged when every non-null value is one of <paramref name="values"/>; otherwise the query
     /// fails with <paramref name="message"/>, its first "{}" replaced by the offending value.
     /// </summary>
+    /// <summary>
+    /// .NET's cardinality check of a count expression, element by element: true where the count lies in
+    /// [<paramref name="min"/>, <paramref name="max"/>] (no upper bound for null; a null count counts as 0), else the
+    /// query fails with the error of the kind (QueryErrorKind's order) and message, which
+    /// <see cref="ManagedErrorRelay"/> raises as the .NET exception. No managed callback.
+    /// </summary>
+    public static ExprHandle DotNetAssertCount(ExprHandle expr, long min, long? max, int tooFewKind, string tooFewMessage, int tooManyKind, string tooManyMessage)
+    {
+        var h = NativeBindings.pl_expr_dotnet_assert_count(expr, min, max ?? -1, tooFewKind, tooFewMessage, tooManyKind, tooManyMessage);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
     public static ExprHandle RequireListedInts(ExprHandle expr, long[] values, string message)
     {
         var h = NativeBindings.pl_expr_require_listed_ints(expr, values, (nuint)values.Length, message);

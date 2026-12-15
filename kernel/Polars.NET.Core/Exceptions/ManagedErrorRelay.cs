@@ -10,7 +10,8 @@ namespace Polars.NET.Core.Exceptions;
 /// A native kernel that implements .NET checked arithmetic names <see cref="OverflowMarker"/> instead, which is
 /// raised as an <see cref="OverflowException"/>, <see cref="DivideByZeroMarker"/>, raised as a
 /// <see cref="DivideByZeroException"/>, or <see cref="InvalidCastMarker"/>, raised as an
-/// <see cref="InvalidCastException"/> with the text that follows it.
+/// <see cref="InvalidCastException"/> with the text that follows it. A native LINQ check (a cardinality check) names
+/// <see cref="RaiseMarker"/>, the error's kind (QueryErrorKind's order) and its message.
 /// </summary>
 internal static class ManagedErrorRelay
 {
@@ -21,6 +22,8 @@ internal static class ManagedErrorRelay
     private const string DivideByZeroMarker = "[[polars-net-divide-by-zero]]";
     /// <summary>The marker a native kernel raises for .NET's InvalidCastException (a checked cast), its text after it.</summary>
     private const string InvalidCastMarker = "[[polars-net-invalid-cast]]";
+    /// <summary>The marker a native LINQ check raises: <c>[[polars-net-raise:&lt;kind&gt;]]&lt;message&gt;</c>.</summary>
+    private const string RaiseMarker = "[[polars-net-raise:";
     private const string Suffix = "]]";
     private const int MaxPending = 1024;
 
@@ -54,6 +57,9 @@ internal static class ManagedErrorRelay
             return new InvalidCastException(text.Trim().ToString());
         }
 
+        if (message.IndexOf(RaiseMarker, StringComparison.Ordinal) is var raise and >= 0)
+            return Raised(message.AsSpan(raise + RaiseMarker.Length));
+
         int start = message.IndexOf(Prefix, StringComparison.Ordinal);
         if (start < 0)
             return null;
@@ -64,5 +70,32 @@ internal static class ManagedErrorRelay
             return null;
 
         return Pending.TryRemove(message[start..end], out var exception) ? exception : null;
+    }
+
+    /// <summary>
+    /// The .NET exception of a raised check: its kind's digit, <c>]]</c>, then its message to the end of the line (an
+    /// empty message is the exception's default one).
+    /// </summary>
+    private static Exception? Raised(ReadOnlySpan<char> marked)
+    {
+        int close = marked.IndexOf(Suffix, StringComparison.Ordinal);
+        if (close < 0 || !int.TryParse(marked[..close], out int kind))
+            return null;
+        var text = marked[(close + Suffix.Length)..];
+        if (text.IndexOfAny('\r', '\n') is var lineEnd and >= 0) text = text[..lineEnd];
+        string message = text.ToString();
+        return (kind, message) switch
+        {
+            (0, _) => new InvalidOperationException(message),
+            (1, "") => new ArgumentOutOfRangeException("index"),
+            (1, _) => new ArgumentOutOfRangeException("index", message),
+            (2, "") => new OverflowException(),
+            (2, _) => new OverflowException(message),
+            (3, "") => new DivideByZeroException(),
+            (3, _) => new DivideByZeroException(message),
+            (4, "") => new InvalidCastException(),
+            (4, _) => new InvalidCastException(message),
+            _ => null,
+        };
     }
 }

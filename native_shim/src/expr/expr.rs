@@ -3047,6 +3047,70 @@ pub extern "C" fn pl_expr_dotnet_checked_narrow(expr_ptr: *mut ExprContext, code
     })
 }
 
+/// The marker of an error a LINQ check raises (a cardinality check: First, Single, ElementAt, a scalar subquery's one
+/// row): `[[polars-net-raise:<kind>]]<message>`, relayed by Core's ManagedErrorRelay as the .NET exception of the kind
+/// (QueryErrorKind's order: 0 InvalidOperation, 1 ArgumentOutOfRange, 2 Overflow, 3 DivideByZero, 4 InvalidCast).
+const DOTNET_RAISE: &str = "[[polars-net-raise:";
+
+/// The error of a failed check, as its marker.
+#[derive(Clone)]
+struct DotNetError {
+    kind: i32,
+    message: String,
+}
+
+impl DotNetError {
+    fn raise(&self) -> PolarsError {
+        polars_err!(ComputeError: "{}{}]]{}", DOTNET_RAISE, self.kind, self.message)
+    }
+}
+
+/// .NET's cardinality check of counts (rows of a group or of a subquery): true where a count lies in [`min`, `max`]
+/// (no upper bound for None); a null count counts as 0. The first count outside fails with `too_few` or `too_many`.
+fn dotnet_assert_count(c: &Column, min: i64, max: Option<i64>, too_few: &DotNetError, too_many: &DotNetError) -> PolarsResult<Column> {
+    // The least and the most count, in the column's own type (one vectorized pass each, no widened copy).
+    let counts = c.as_materialized_series();
+    let least = match counts.min::<i64>()? {
+        Some(n) if counts.null_count() > 0 => Some(n.min(0)),
+        None if counts.null_count() > 0 => Some(0),
+        n => n,
+    };
+    if least.is_some_and(|n| n < min) {
+        return Err(too_few.raise());
+    }
+    if let Some(most) = max
+        && counts.max::<i64>()?.is_some_and(|n| n > most)
+    {
+        return Err(too_many.raise());
+    }
+    Ok(BooleanChunked::full(c.name().clone(), true, c.len()).into_column())
+}
+
+/// .NET's cardinality check of a count expression, element by element (so the streaming engine runs it): true where
+/// the count lies in [`min`, `max`] (no upper bound when `max` is negative), else the query fails with the marker of
+/// the error's kind and message (see DOTNET_RAISE).
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_assert_count(
+    expr_ptr: *mut ExprContext,
+    min: i64,
+    max: i64,
+    too_few_kind: i32,
+    too_few_message: *const c_char,
+    too_many_kind: i32,
+    too_many_message: *const c_char,
+) -> *mut ExprContext {
+    ffi_try!({
+        let ctx = unsafe { Box::from_raw(expr_ptr) };
+        let text = |ptr| ptr_to_str(ptr).map(str::to_string).map_err(|e| polars_err!(ComputeError: "invalid message: {}", e));
+        let too_few = DotNetError { kind: too_few_kind, message: text(too_few_message)? };
+        let too_many = DotNetError { kind: too_many_kind, message: text(too_many_message)? };
+        let max = (max >= 0).then_some(max);
+        let function = move |c: Column| dotnet_assert_count(&c, min, max, &too_few, &too_many);
+        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(Field::new(input_field.name().clone(), DataType::Boolean));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(function, output_map) })))
+    })
+}
+
 /// The marker of .NET's InvalidCastException (a checked cast of a value that does not convert), relayed by
 /// Core's ManagedErrorRelay with the text after it.
 const DOTNET_INVALID_CAST: &str = "[[polars-net-invalid-cast]]";
@@ -3129,6 +3193,38 @@ pub extern "C" fn pl_expr_checked_cast(expr_ptr: *mut ExprContext, dtype_ptr: *m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assert_count_is_true_within_the_range_and_raises_the_kind_outside() {
+        let few = DotNetError { kind: 0, message: "Sequence contains no elements".into() };
+        let many = DotNetError { kind: 1, message: String::new() };
+        let counts = Series::new("n".into(), &[Some(1u32), None, Some(2)]).into_column();
+        // A null count is 0: below a least of 1.
+        let e = dotnet_assert_count(&counts, 1, Some(2), &few, &many).unwrap_err().to_string();
+        assert!(e.contains("[[polars-net-raise:0]]Sequence contains no elements"), "{e}");
+        let out = dotnet_assert_count(&counts, 0, Some(2), &few, &many).unwrap();
+        assert_eq!(out.name().as_str(), "n");
+        assert_eq!((0..3).map(|i| out.bool().unwrap().get(i)).collect::<Vec<_>>(), [Some(true); 3]);
+        // The bounds themselves are in range; one beyond the most raises the other error.
+        assert!(dotnet_assert_count(&counts, 0, Some(1), &few, &many).unwrap_err().to_string().contains("[[polars-net-raise:1]]"));
+        let wide = Series::new("n".into(), &[5i64, i64::MAX]).into_column();
+        assert!(dotnet_assert_count(&wide, 5, None, &few, &many).is_ok());
+        assert!(dotnet_assert_count(&wide, 6, None, &few, &many).is_err());
+    }
+
+    #[test]
+    fn assert_count_expression_runs_in_a_query() {
+        let df = df!["n" => [1u32, 1, 3]].unwrap();
+        let few = std::ffi::CString::new("none").unwrap();
+        let many = std::ffi::CString::new("more than one").unwrap();
+        let check = |max: i64| {
+            let ctx = Box::into_raw(Box::new(ExprContext { inner: col("n") }));
+            let checked = unsafe { Box::from_raw(pl_expr_dotnet_assert_count(ctx, 1, max, 0, few.as_ptr(), 0, many.as_ptr())) };
+            df.clone().lazy().select([checked.inner]).collect()
+        };
+        assert_eq!(check(3).unwrap().column("n").unwrap().dtype(), &DataType::Boolean);
+        assert!(check(1).unwrap_err().to_string().contains("[[polars-net-raise:0]]more than one"));
+    }
 
     #[test]
     fn checked_cast_names_the_first_value_that_does_not_convert() {

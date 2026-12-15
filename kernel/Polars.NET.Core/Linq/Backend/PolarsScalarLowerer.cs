@@ -169,53 +169,6 @@ internal static class PolarsScalarLowerer
     private static System.Array LiteralArray(FSharpList<LiteralValue> values) =>
         TryLiteralArray(values) ?? throw new InvalidOperationException($"[Polars.NET.Linq Bug] Unsupported literals in a value list: {values}");
 
-    /// <summary>
-    /// The managed callback of ScalarFunction.AssertCount: true for every count in the check's range, otherwise the
-    /// check's error, relayed to the caller as the .NET exception LINQ raises.
-    /// </summary>
-    private static Func<IArrowArray, IArrowArray> CountChecker(CountCheck check)
-    {
-        static Exception Relayed(QueryError error)
-        {
-            Exception exception = error.Kind.Tag switch
-            {
-                QueryErrorKind.Tags.InvalidOperation => new InvalidOperationException(error.Message),
-                QueryErrorKind.Tags.ArgumentOutOfRange when string.IsNullOrEmpty(error.Message) => new ArgumentOutOfRangeException("index"),
-                QueryErrorKind.Tags.ArgumentOutOfRange => new ArgumentOutOfRangeException("index", error.Message),
-                QueryErrorKind.Tags.Overflow when string.IsNullOrEmpty(error.Message) => new OverflowException(),
-                QueryErrorKind.Tags.Overflow => new OverflowException(error.Message),
-                QueryErrorKind.Tags.DivideByZero when string.IsNullOrEmpty(error.Message) => new DivideByZeroException(),
-                QueryErrorKind.Tags.DivideByZero => new DivideByZeroException(error.Message),
-                QueryErrorKind.Tags.InvalidCast when string.IsNullOrEmpty(error.Message) => new InvalidCastException(),
-                QueryErrorKind.Tags.InvalidCast => new InvalidCastException(error.Message),
-                _ => throw new ArgumentOutOfRangeException(nameof(error)),
-            };
-            return ManagedErrorRelay.Capture(exception);
-        }
-
-        return counts =>
-        {
-            long ValueAt(int i) => counts switch
-            {
-                UInt32Array a => a.GetValue(i).GetValueOrDefault(),
-                UInt64Array a => (long)a.GetValue(i).GetValueOrDefault(),
-                Int64Array a => a.GetValue(i).GetValueOrDefault(),
-                Int32Array a => a.GetValue(i).GetValueOrDefault(),
-                _ => throw new InvalidOperationException($"[Polars.NET.Linq Bug] AssertCount over a {counts.GetType().Name} count"),
-            };
-
-            var builder = new BooleanArray.Builder();
-            for (int i = 0; i < counts.Length; i++)
-            {
-                long n = ValueAt(i);
-                if (n < check.Min) throw Relayed(check.TooFew);
-                if (check.Max.ToNullable() is { } max && n > max) throw Relayed(check.TooMany);
-                builder.Append(true);
-            }
-            return builder.Build(PooledArrowAllocator.Instance);
-        };
-    }
-
     /// <summary>A SortOrder as (ExprHandle, isDescending, nullsLast).</summary>
     public static (ExprHandle Expr, bool Descending, bool NullsLast) LowerSortOrder(SortOrder order) =>
         (Lower(order.Expr), order.Descending, order.NullsLast);
@@ -951,7 +904,9 @@ internal static class PolarsScalarLowerer
                 var counted = guard.Equals(ScalarExprOps.unguarded)
                     ? count
                     : ScalarExpr.NewConditional(guard, ScalarExpr.NewCast(count, LogicalTypes.Int64, false), ScalarExpr.NewLiteral(LiteralValue.NewInt64(assert.check.Min)));
-                var ok = PolarsWrapper.Map(L(counted), CountChecker(assert.check), NativeDataTypeResolver.GetDataTypeHandle(typeof(bool)));
+                // A native check, element by element: the streaming engine runs it (a managed callback made it fall back).
+                var check = assert.check;
+                var ok = PolarsWrapper.DotNetAssertCount(L(counted), check.Min, check.Max.ToNullable(), check.TooFew.Kind.Tag, check.TooFew.Message, check.TooMany.Kind.Tag, check.TooMany.Message);
                 return PolarsWrapper.IfElse(ok, L(value), PolarsWrapper.LitNull());
             }
 
