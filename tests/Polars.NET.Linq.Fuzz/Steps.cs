@@ -225,7 +225,13 @@ public static class Steps
         double d => d == 0 ? "0" : d.ToString("G12"),
         _ when value.GetType() is { IsGenericType: true } t && value is IEnumerable e && t.GetInterfaces().FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IGrouping<,>)) is { } grouping => $"{Text(grouping.GetProperty("Key")!.GetValue(value))}:{List(e)}",
         // A column has one scale for all its values.
-        decimal d => d.ToString("G29", System.Globalization.CultureInfo.InvariantCulture),
+        decimal d => decimal.Round(d, 15).ToString("G29", System.Globalization.CultureInfo.InvariantCulture),
+        // A date-time column holds microseconds.
+        DateTime t => t.ToString("yyyy-MM-ddTHH:mm:ss.ffffff"),
+        float f => f == 0 ? "0" : f.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        DateOnly t => t.ToString("O"),
+        TimeOnly t => t.ToString("O"),
+        TimeSpan t => t.ToString("c"),
         IEnumerable e => List(e),
         ITuple t => $"({string.Join(", ", Enumerable.Range(0, t.Length).Select(i => Text(t[i])))})",
         Sale s => $"#{s.Id}({s.K} {Text(s.N)} {Text(s.D)} {Text(s.F)} {Text(s.S)} {Text(s.T)} {s.E} {(s.B ? "t" : "f")} {s.Day:dd})",

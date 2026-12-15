@@ -17,7 +17,7 @@ namespace Polars.NET.Linq.Fuzz;
 //   "avoid" as 5th arg steers the structural generator around the already-reported bugs (captured filtered subquery + Contains,
 //   composite join keys with null components, Concat/Union of projections with different assigned members, GroupBy key/output
 //   name clashes, GroupJoin aggregates) so that new findings surface.
-//   Other modes: `steps <seed> <count> [show-refused]` (chains of steps that are no relational algebra, Steps.cs), `probe` (hand-written repros), `case <seed> <idx> [maxRows]` (legacy bisect).
+//   Other modes: `scalars <seed> <count> [show-refused]` (expressions of the methods of .NET over values of every kind, Scalars.cs), `steps <seed> <count> [show-refused]` (chains of steps that are no relational algebra, Steps.cs), `probe` (hand-written repros), `case <seed> <idx> [maxRows]` (legacy bisect).
 //   Structural results are compared positionally only when the plan has a total order, otherwise as sorted multisets.
 
 public record Case(int Shape, List<LambdaExpression> Lambdas, Func<Expression, Expression> Build, bool Scalar, Func<List<object?>, List<object?>>? Post);
@@ -45,6 +45,8 @@ public static class Program
     {
         if (args.Length > 0 && args[0] == "probe") { Probe.Run(); return 0; }
         if (args.Length > 2 && args[0] is "joins" or "joins-each") { Joins.Run(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3, args[0] == "joins-each"); return 0; }
+        if (args.Length > 0 && args[0] == "scalars-probe") { Scalars.Probe(); return 0; }
+        if (args.Length > 2 && args[0] is "scalars" or "scalars-each") { Scalars.Run(long.Parse(args[1]), int.Parse(args[2]), args.Contains("show-refused"), args[0] == "scalars-each", args.FirstOrDefault(a => a.StartsWith("from=")) is { } from ? int.Parse(from[5..]) : 0); return 0; }
         if (args.Length > 2 && args[0] is "steps" or "steps-each") { Steps.Run(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3, args[0] == "steps-each"); return 0; }
         if (args.Length > 2 && args[0] == "case") { Bisect(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3 ? int.Parse(args[3]) : 20, args.Length > 4); return 0; }
         long seed = args.Length > 0 ? long.Parse(args[0]) : 1;
