@@ -83,6 +83,7 @@
     <Compile Include="ParquetEngineOptionsTests.fs" />
     <Compile Include="LakeAsyncTests.fs" />
     <Compile Include="CallerContextTests.fs" />
+    <Compile Include="LogicalTypeEqualityTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

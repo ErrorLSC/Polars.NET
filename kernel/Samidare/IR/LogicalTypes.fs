@@ -40,6 +40,57 @@ module internal ArrowTypeKey =
         | :? DictionaryType as d -> sprintf "Dictionary<%s, %s>" (ofArrow d.IndexType) (ofArrow d.ValueType)
         | other -> string other.TypeId
 
+    let private zone (timezone: string) = if isNull timezone then "" else timezone
+
+    /// Whether two types have the same key (`ofArrow`), compared without building it.
+    let rec equal (a: IArrowType) (b: IArrowType) : bool =
+        obj.ReferenceEquals(a, b)
+        || a.TypeId = b.TypeId
+           && match a, b with
+              | (:? TimestampType as x), (:? TimestampType as y) -> x.Unit = y.Unit && String.Equals(zone x.Timezone, zone y.Timezone, StringComparison.Ordinal)
+              | (:? Time32Type as x), (:? Time32Type as y) -> x.Unit = y.Unit
+              | (:? Time64Type as x), (:? Time64Type as y) -> x.Unit = y.Unit
+              | (:? DurationType as x), (:? DurationType as y) -> x.Unit = y.Unit
+              | (:? Decimal128Type as x), (:? Decimal128Type as y) -> x.Precision = y.Precision && x.Scale = y.Scale
+              | (:? Decimal256Type as x), (:? Decimal256Type as y) -> x.Precision = y.Precision && x.Scale = y.Scale
+              | (:? FixedSizeBinaryType as x), (:? FixedSizeBinaryType as y) -> x.ByteWidth = y.ByteWidth
+              | (:? MapType as x), (:? MapType as y) -> equal x.KeyField.DataType y.KeyField.DataType && equal x.ValueField.DataType y.ValueField.DataType
+              | (:? ListType as x), (:? ListType as y) -> equal x.ValueDataType y.ValueDataType
+              | (:? LargeListType as x), (:? LargeListType as y) -> equal x.ValueDataType y.ValueDataType
+              | (:? FixedSizeListType as x), (:? FixedSizeListType as y) -> x.ListSize = y.ListSize && equal x.ValueDataType y.ValueDataType
+              | (:? StructType as x), (:? StructType as y) ->
+                  x.Fields.Count = y.Fields.Count
+                  && Seq.forall2
+                      (fun (f: Apache.Arrow.Field) (g: Apache.Arrow.Field) -> String.Equals(f.Name, g.Name, StringComparison.Ordinal) && equal f.DataType g.DataType)
+                      x.Fields
+                      y.Fields
+              | (:? DictionaryType as x), (:? DictionaryType as y) -> equal x.IndexType y.IndexType && equal x.ValueType y.ValueType
+              | _ -> true
+
+    /// A hash agreeing with `equal`: a list's is its elements' over ArrowTypeId.List (LogicalType.ListOf hashes alike).
+    let rec hash (t: IArrowType) : int =
+        match t with
+        | :? TimestampType as x -> HashCode.Combine(x.TypeId, x.Unit, String.GetHashCode(zone x.Timezone, StringComparison.Ordinal))
+        | :? Time32Type as x -> HashCode.Combine(x.TypeId, x.Unit)
+        | :? Time64Type as x -> HashCode.Combine(x.TypeId, x.Unit)
+        | :? DurationType as x -> HashCode.Combine(x.TypeId, x.Unit)
+        | :? Decimal128Type as x -> HashCode.Combine(x.TypeId, x.Precision, x.Scale)
+        | :? Decimal256Type as x -> HashCode.Combine(x.TypeId, x.Precision, x.Scale)
+        | :? FixedSizeBinaryType as x -> HashCode.Combine(x.TypeId, x.ByteWidth)
+        | :? MapType as x -> HashCode.Combine(x.TypeId, hash x.KeyField.DataType, hash x.ValueField.DataType)
+        | :? ListType as x -> HashCode.Combine(x.TypeId, hash x.ValueDataType)
+        | :? LargeListType as x -> HashCode.Combine(x.TypeId, hash x.ValueDataType)
+        | :? FixedSizeListType as x -> HashCode.Combine(x.TypeId, x.ListSize, hash x.ValueDataType)
+        | :? StructType as x ->
+            let mutable h = HashCode()
+            h.Add x.TypeId
+            for f in x.Fields do
+                h.Add(String.GetHashCode(f.Name, StringComparison.Ordinal))
+                h.Add(hash f.DataType)
+            h.ToHashCode()
+        | :? DictionaryType as x -> HashCode.Combine(x.TypeId, hash x.IndexType, hash x.ValueType)
+        | other -> HashCode.Combine other.TypeId
+
 /// Logical data type carried by the IR: an Apache Arrow type, a list whose element type is not
 /// statically known, an enumeration over a fixed, ordered set of string categories, or an unknown type
 /// left to the backend to infer.
@@ -60,7 +111,7 @@ type LogicalType =
     /// so they get their own case).
     | Enum of categories: string list
 
-    /// Structural key used for equality, hashing and display.
+    /// The type as text (messages, plans); equality and hashing compare the structure it shows.
     member this.Display: string =
         LogicalTypeDisplayCache.table.GetValue(this, fun boxed -> (boxed :?> LogicalType).ComputeDisplay())
 
@@ -80,12 +131,45 @@ type LogicalType =
 
     override this.ToString() = this.Display
 
+    /// Equal exactly where the Display texts are, without building them. A list of `ListOf` equals the Arrow list of
+    /// the same elements, as their texts do.
+    static member private Same(a: LogicalType, b: LogicalType) : bool =
+        obj.ReferenceEquals(a, b)
+        || match a, b with
+           | Unknown, Unknown -> true
+           | Arrow x, Arrow y -> ArrowTypeKey.equal x y
+           | ListOf x, ListOf y -> LogicalType.Same(x, y)
+           | ListOf x, Arrow(:? ListType as list)
+           | Arrow(:? ListType as list), ListOf x -> LogicalType.Same(x, Arrow list.ValueDataType)
+           | StructOf xs, StructOf ys ->
+               List.length xs = List.length ys
+               && List.forall2 (fun (n, t) (m, u) -> String.Equals(n, m, StringComparison.Ordinal) && LogicalType.Same(t, u)) xs ys
+           | Enum xs, Enum ys -> List.length xs = List.length ys && List.forall2 (fun (x: string) y -> String.Equals(x, y, StringComparison.Ordinal)) xs ys
+           | _ -> false
+
     override this.Equals(other: obj) =
         match other with
-        | :? LogicalType as o -> this.Display = o.Display
+        | :? LogicalType as o -> LogicalType.Same(this, o)
         | _ -> false
 
-    override this.GetHashCode() = this.Display.GetHashCode()
+    override this.GetHashCode() =
+        match this with
+        | Unknown -> 0x1F3D5B79
+        | Arrow t -> ArrowTypeKey.hash t
+        | ListOf element -> HashCode.Combine(ArrowTypeId.List, element.GetHashCode())
+        | StructOf fields ->
+            let mutable h = HashCode()
+            h.Add 0x2B
+            for (name, t) in fields do
+                h.Add(String.GetHashCode(name, StringComparison.Ordinal))
+                h.Add(t.GetHashCode())
+            h.ToHashCode()
+        | Enum categories ->
+            let mutable h = HashCode()
+            h.Add 0x3C
+            for c in categories do
+                h.Add(String.GetHashCode(c, StringComparison.Ordinal))
+            h.ToHashCode()
 
 /// Canonical LogicalType values and CLR type mapping for the IR.
 [<RequireQualifiedAccess>]
