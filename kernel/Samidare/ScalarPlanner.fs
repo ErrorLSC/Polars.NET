@@ -652,6 +652,17 @@ module internal ScalarPlanner =
                 | None -> failwith "Failed to evaluate item parameter for Contains."
 
             let comparerObj = tryExtractComparer rest
+            // A class that keeps object's Equals (a plain class, an array, a list) compares by reference: the query's elements
+            // are new objects, none of them the item, where comparing their values would find one.
+            let equalsOf = elemType.GetMethod("Equals", [| typeof<obj> |])
+            if isNull comparerObj && not elemType.IsValueType && elemType <> typeof<string> && not (isNull equalsOf) && equalsOf.DeclaringType = typeof<obj> then
+                raise (
+                    backend.CreatePushdownFailure(
+                        "Contains",
+                        expression.ToString(),
+                        $"Contains compares elements of {elemType.Name} by reference, as {elemType.Name} does not override Equals: the query's elements are new objects, so none of them is the item. Compare members (`.Any(x => x.Id == item.Id)`), make {elemType.Name} a record, or pass an IEqualityComparer."
+                    )
+                )
             let src = resolveSource source
 
             let filterExprOpt =

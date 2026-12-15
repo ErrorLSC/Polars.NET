@@ -96,6 +96,8 @@ unsafe internal partial class NativeBindings
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_div(ExprHandle left, ExprHandle right);
     [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_pow(ExprHandle left, ExprHandle right);
+    [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_rem(ExprHandle left, ExprHandle right);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_float_order_key(ExprHandle expr);

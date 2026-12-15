@@ -633,6 +633,9 @@ module AggTranslator =
         // ---------------------------------------------------------------------
         // Composite Expressions: Binary, Unary, Constant, Conditional, MethodCall
         // ---------------------------------------------------------------------
+        | MethodCall(m, null, [ key ]) when m.DeclaringType = typeof<NonNullKey> ->
+            tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape key |> Option.map ScalarExprOps.nonNull
+
         | MethodCall(m, target, args) when isNumericDeclaringType m.DeclaringType && isNull target ->
             translateNumericMethod
                 (tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape)

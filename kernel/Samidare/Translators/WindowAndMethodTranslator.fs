@@ -970,6 +970,9 @@ module internal WindowAndMethodTranslator =
         then
             translateTemporalMethod eval ctx m target args
 
+        elif m.DeclaringType = typeof<NonNullKey> then
+            eval ctx args.Head |> Option.map ScalarExprOps.nonNull
+
         elif isNumericDeclaringType m.DeclaringType && isNull target then
             translateNumericMethod (eval ctx) m args
 

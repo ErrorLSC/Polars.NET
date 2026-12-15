@@ -2727,6 +2727,42 @@ fn dotnet_div_rem_expr(left_ptr: *mut ExprContext, right_ptr: *mut ExprContext, 
     })
 }
 
+/// .NET's Math.Pow (MathF.Pow over two Float32 values): the C library's pow, element by element. The engine's own power
+/// takes a constant exponent of 0.5 as a square root ((-inf)^0.5 is NaN and (-0)^0.5 is -0, where pow gives +inf and
+/// +0) and small integer ones as repeated products, rounded at every step. Other operands are taken as Float64.
+fn dotnet_pow(a: &Column, b: &Column) -> PolarsResult<Column> {
+    let len = a.len().max(b.len());
+    let single = a.dtype() == &DataType::Float32 && b.dtype() == &DataType::Float32;
+    let wide = |c: &Column| -> PolarsResult<Series> {
+        let s = c.as_materialized_series().cast(&DataType::Float64)?;
+        Ok(if s.len() == 1 && len != 1 { s.new_from_index(0, len) } else { s })
+    };
+    let (x, y) = (wide(a)?, wide(b)?);
+    let out: Float64Chunked = polars_core::prelude::arity::binary_elementwise_values(x.f64()?, y.f64()?, |l: f64, r: f64| {
+        if single { (l as f32).powf(r as f32) as f64 } else { l.powf(r) }
+    });
+    let out = out.into_series().with_name(a.name().clone());
+    Ok(if single { out.cast(&DataType::Float32)? } else { out }.into_column())
+}
+
+/// .NET's Math.Pow of two expressions (see dotnet_pow): Float32 over two Float32 operands, otherwise Float64.
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_pow(left_ptr: *mut ExprContext, right_ptr: *mut ExprContext) -> *mut ExprContext {
+    ffi_try!({
+        let left = unsafe { Box::from_raw(left_ptr) }.inner;
+        let right = unsafe { Box::from_raw(right_ptr) }.inner;
+        let new_expr = left.map_many(
+            |cols: &mut [Column]| -> PolarsResult<Column> { dotnet_pow(&cols[0], &cols[1]) },
+            &[right],
+            |_schema: &Schema, fields: &[Field]| -> PolarsResult<Field> {
+                let single = fields[0].dtype() == &DataType::Float32 && fields[1].dtype() == &DataType::Float32;
+                Ok(Field::new(fields[0].name().clone(), if single { DataType::Float32 } else { DataType::Float64 }))
+            },
+        );
+        Ok(Box::into_raw(Box::new(ExprContext { inner: new_expr })))
+    })
+}
+
 /// .NET division (`/`): truncates toward zero over integers, where a zero divisor gives null; the IEEE quotient over
 /// floats.
 #[unsafe(no_mangle)]
@@ -3193,6 +3229,26 @@ pub extern "C" fn pl_expr_checked_cast(expr_ptr: *mut ExprContext, dtype_ptr: *m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pow_is_the_c_library_pow() {
+        let base = Series::new("x".into(), &[Some(f64::NEG_INFINITY), Some(-0.0), Some(1.1), None, Some(4.0)]).into_column();
+        let half = Column::new_scalar("e".into(), Scalar::from(0.5f64), 1);
+        let out = dotnet_pow(&base, &half).unwrap();
+        let out = out.f64().unwrap();
+        assert_eq!(out.get(0), Some(f64::INFINITY));
+        assert_eq!(out.get(1).map(f64::to_bits), Some(0.0f64.to_bits()));
+        assert_eq!(out.get(2).map(f64::to_bits), Some(1.1f64.powf(0.5).to_bits()));
+        assert_eq!(out.get(3), None);
+        assert_eq!(out.get(4), Some(2.0));
+        // Integer exponents: one pow, not repeated products.
+        let three = Series::new("e".into(), &[3.0f64; 5]).into_column();
+        let cubed = dotnet_pow(&base, &three).unwrap();
+        assert_eq!(cubed.f64().unwrap().get(2).map(f64::to_bits), Some(1.1f64.powf(3.0).to_bits()));
+        let single = dotnet_pow(&Series::new("x".into(), &[2.5f32]).into_column(), &Series::new("e".into(), &[3.0f32]).into_column()).unwrap();
+        assert_eq!(single.dtype(), &DataType::Float32);
+        assert_eq!(single.f32().unwrap().get(0), Some(2.5f32.powf(3.0)));
+    }
 
     #[test]
     fn assert_count_is_true_within_the_range_and_raises_the_kind_outside() {

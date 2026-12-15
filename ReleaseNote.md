@@ -455,6 +455,9 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 ### Fixed
 
+* `Math.Pow` and `MathF.Pow` gave other values than .NET for a constant exponent, silently: the engine takes 0.5 as a square root (`Math.Pow(double.NegativeInfinity, 0.5)` was NaN, not infinity; `Math.Pow(-0.0, 0.5)` was -0) and 2 to 9 as repeated products, rounded at every step (the last digit of `Math.Pow(x, 3)` could differ). Both are the C library's pow, as .NET's.
+* `Contains` of an element whose class does not override `Equals` (a plain class, an array) compared values and answered `true` where LINQ, comparing references to the query's new objects, answers `false`. It is refused, naming the fix: compare members, use a record, or pass a comparer.
+* `CountBy` of a key that is null (text, a nullable value) gave a null key; it throws `ArgumentNullException` as LINQ does.
 * `TakeLast` beside another `Take` or `Skip` gave wrong rows silently: `q.Take(5).TakeLast(2)` lost the `Take`, and `q.TakeLast(5).Take(2)` over fewer than 5 rows gave too few.
 * `GroupBy` with an element selector whose members are computed (`GroupBy(r => r.Key, r => new { Value = r.Value * 2 })`): aggregates looked the member up by its name, so one named as a source column silently gave that column's values (the `* 2` was lost), and any other failed with a column not found. Also with a result selector, where one part of a composite key (`(k, g) => new { k.A, ... }`) failed with a duplicate column name.
 * F#: `groupValBy` of a record or an anonymous record failed (`ArgumentException`), and was not pushed down when a `let` or `where` followed it.

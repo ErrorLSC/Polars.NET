@@ -668,6 +668,72 @@ public partial class LinqSemanticsRegressionTests
         Assert.Equal(expected.Message, actual!.Message);
     }
 
+    public record Pw(int Id, double X, double E, float F, string? S, int? N);
+
+    private static readonly Pw[] Powers =
+    [
+        new(1, double.NegativeInfinity, 0.5, -2.5f, "a", 1), new(2, -0.0, 0.5, 1.1f, null, null), new(3, 1.1, 3, 3.3f, "b", 2),
+        new(4, 7.77, 7, -0.0f, "a", null), new(5, double.NaN, 2, float.NegativeInfinity, "c", 1), new(6, -8, 1.0 / 3, 0.5f, "b", 3),
+    ];
+
+    /// <summary>
+    /// Math.Pow is the C library's pow: the engine took a constant exponent of 0.5 as a square root ((-inf)^0.5 is +inf,
+    /// (-0)^0.5 is +0) and small integer ones as repeated products, rounded at every step.
+    /// </summary>
+    [Fact]
+    public void Math_Pow_Is_DotNets()
+    {
+        using var df = DataFrame.From(Powers);
+        var q = df.AsQueryable<Pw>();
+        static string Bits(IEnumerable<double> values) => string.Join(",", values.Select(v => BitConverter.DoubleToInt64Bits(v)));
+        static string SingleBits(IEnumerable<float> values) => string.Join(",", values.Select(v => BitConverter.SingleToInt32Bits(v)));
+        Assert.Equal(Bits(Powers.Select(x => Math.Pow(x.X, 0.5))), Bits(q.Select(x => Math.Pow(x.X, 0.5)).ToList()));
+        foreach (var e in (double[])[2, 3, 5, 9, 0.25, -1, 1.0 / 3])
+            Assert.Equal(Bits(Powers.Select(x => Math.Pow(x.X + 0.123, e))), Bits(q.Select(x => Math.Pow(x.X + 0.123, e)).ToList()));
+        Assert.Equal(Bits(Powers.Select(x => Math.Pow(x.X, x.E))), Bits(q.Select(x => Math.Pow(x.X, x.E)).ToList()));
+        Assert.Equal(SingleBits(Powers.Select(x => MathF.Pow(x.F, 0.5f))), SingleBits(q.Select(x => MathF.Pow(x.F, 0.5f)).ToList()));
+        Assert.Equal(SingleBits(Powers.Select(x => MathF.Pow(x.F, 3f))), SingleBits(q.Select(x => MathF.Pow(x.F, 3f)).ToList()));
+    }
+
+    /// <summary>
+    /// CountBy takes no null key, as LINQ: text or a nullable value that is null throws ArgumentNullException where the
+    /// keys are read.
+    /// </summary>
+    [Fact]
+    public void CountBy_Of_A_Null_Key_Throws()
+    {
+        using var df = DataFrame.From(Powers);
+        var q = df.AsQueryable<Pw>();
+        AssertSameFailure(() => Powers.CountBy(x => x.S).ToList(), () => q.CountBy(x => x.S).ToList());
+        AssertSameFailure(() => Powers.CountBy(x => x.N).ToList(), () => q.CountBy(x => x.N).ToList());
+        // A check is evaluated where its value is read (SEMANTICS.md, AssertCount): counting the keys reads none of them.
+        Assert.Equal(4, q.CountBy(x => x.N).Count());
+        Assert.Equal(Powers.Where(x => x.S != null).CountBy(x => x.S).ToList(), q.Where(x => x.S != null).CountBy(x => x.S).ToList());
+        Assert.Equal(Powers.Where(x => x.N != null).CountBy(x => x.N).ToList(), q.Where(x => x.N != null).CountBy(x => x.N).ToList());
+        Assert.Equal(Powers.CountBy(x => x.N ?? 0).ToList(), q.CountBy(x => x.N ?? 0).ToList());
+    }
+
+    public class PlainPoint { public int A { get; set; } }
+
+    public record PointRecord(int A);
+
+    /// <summary>
+    /// Contains over elements of a class that keeps object's Equals compares references, which the query's new objects never
+    /// match: refused, with the fix. A record, an anonymous object or a comparer compare values.
+    /// </summary>
+    [Fact]
+    public void Contains_Of_Objects_Compared_By_Reference_Is_Refused()
+    {
+        using var df = DataFrame.From(Powers);
+        var q = df.AsQueryable<Pw>();
+        var refusal = Assert.Throws<PolarsPushdownException>(() => q.Select(x => new PlainPoint { A = x.Id }).Contains(new PlainPoint { A = 2 }));
+        Assert.Contains("by reference", refusal.Message);
+        Assert.Contains("record", refusal.Message);
+        Assert.True(q.Select(x => new PointRecord(x.Id)).Contains(new PointRecord(2)));
+        Assert.False(q.Select(x => new PointRecord(x.Id)).Contains(new PointRecord(9)));
+        Assert.True(q.Select(x => new { A = x.Id }).Contains(new { A = 2 }));
+    }
+
     [Fact]
     public void Single_First_And_ElementAt_In_A_Filter_Are_Plan_Joins()
     {

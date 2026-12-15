@@ -1750,10 +1750,17 @@ module internal PipelineStageParser =
             let groups = Expression.Call(operators, "GroupBy", [| element; key |], source, keyLambda)
             let g = Expression.Parameter(typedefof<System.Linq.IGrouping<_, _>>.MakeGenericType(key, element), "__g")
             let pair = typedefof<System.Collections.Generic.KeyValuePair<_, _>>.MakeGenericType(key, typeof<int>)
+            // LINQ takes no null key (ArgumentNullException): a value that can be null (text, a nullable value) is checked.
+            // An object made in the query is never null; a missing entity (an outer join's) is a null key, as its members are.
+            let groupKey = Expression.Property(g, "Key") :> Expression
+            let checkedKey =
+                if key = typeof<string> || not (isNull (Nullable.GetUnderlyingType key)) then
+                    Expression.Call(typeof<NonNullKey>.GetMethod("Of").MakeGenericMethod key, groupKey) :> Expression
+                else groupKey
             let body =
                 Expression.New(
                     pair.GetConstructor [| key; typeof<int> |],
-                    Expression.Property(g, "Key"),
+                    checkedKey,
                     Expression.Call(typeof<System.Linq.Enumerable>, "Count", [| element |], g))
             flattenStages (Expression.Call(operators, "Select", [| g.Type; pair |], groups, Expression.Lambda(body, g))) acc
 

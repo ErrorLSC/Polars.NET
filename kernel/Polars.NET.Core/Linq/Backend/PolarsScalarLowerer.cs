@@ -447,7 +447,7 @@ internal static class PolarsScalarLowerer
         BinaryOp.Tags.Modulo or BinaryOp.Tags.TruncatedDivide =>
             throw new InvalidOperationException("[Polars.NET.Linq Bug] Modulo / TruncatedDivide are lowered before their operands"),
         BinaryOp.Tags.FloorDivide => PolarsWrapper.FloorDiv(left, right),
-        BinaryOp.Tags.Power => PolarsWrapper.Pow(left, right),
+        BinaryOp.Tags.Power => PolarsWrapper.DotNetPow(left, right),
         BinaryOp.Tags.StringConcat => throw new InvalidOperationException("[Polars.NET.Linq Bug] StringConcat is lowered before its operands"),
         BinaryOp.Tags.Contains => PolarsWrapper.StrContains(left, right, literal: false, strict: false),
         BinaryOp.Tags.StartsWith => PolarsWrapper.StrStartsWith(left, right),

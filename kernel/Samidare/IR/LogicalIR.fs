@@ -274,10 +274,18 @@ type QueryErrorKind =
     | DivideByZero
     /// .NET's InvalidCastException (ScalarFunction.CheckedCast of a value that does not convert).
     | InvalidCast
+    /// .NET's ArgumentNullException (a key LINQ takes no null for, as CountBy's); the message is the parameter's name.
+    | ArgumentNull
 
 /// An error a query raises when a check fails while it runs. An empty message stands for the error kind's
 /// default message.
 type QueryError = { Kind: QueryErrorKind; Message: string }
+
+/// A key that LINQ takes no null for (CountBy's, as Dictionary's): the frontend writes `NonNullKey.Of(key)` around it.
+/// Translated, it is the key checked in the engine (ScalarExprOps.nonNull); run as is, the key or LINQ's exception.
+[<AbstractClass; Sealed>]
+type NonNullKey =
+    static member Of<'T>(key: 'T) : 'T = if isNull (box key) then raise (ArgumentNullException "key") else key
 
 /// A required range for a row count (`Single` needs exactly one row, `First` at least one, `ElementAt(n)`
 /// at least one after skipping n), and the error each side of the range raises.

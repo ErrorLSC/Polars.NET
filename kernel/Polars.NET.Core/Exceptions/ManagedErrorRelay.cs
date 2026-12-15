@@ -95,6 +95,7 @@ internal static class ManagedErrorRelay
             (3, _) => new DivideByZeroException(message),
             (4, "") => new InvalidCastException(),
             (4, _) => new InvalidCastException(message),
+            (5, _) => new ArgumentNullException(message),
             _ => null,
         };
     }

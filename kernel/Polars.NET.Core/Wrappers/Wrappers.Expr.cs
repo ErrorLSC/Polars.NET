@@ -452,6 +452,13 @@ public readonly partial struct PolarsWrapper
     /// <summary>.NET division: over integers it truncates toward zero and a zero divisor gives null; over floats the IEEE quotient.</summary>
     public static ExprHandle DotNetDiv(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_div, left, right);
 
+    /// <summary>
+    /// .NET's <see cref="Math.Pow"/> (<see cref="MathF.Pow"/> of two Float32 values), element by element: the C library's
+    /// pow. The engine's own power takes a constant exponent of 0.5 as a square root and small integer ones as repeated
+    /// products, which differ from it ((-inf)^0.5, (-0)^0.5, the last digit of x^3).
+    /// </summary>
+    public static ExprHandle DotNetPow(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_pow, left, right);
+
     /// <summary>.NET remainder (<c>%</c>): carries the dividend's sign, for integers, floats and decimals.</summary>
     public static ExprHandle DotNetRem(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_rem, left, right);
 

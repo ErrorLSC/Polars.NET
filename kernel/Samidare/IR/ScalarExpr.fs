@@ -45,6 +45,12 @@ module ScalarExprOps =
     /// The guard of a raising node evaluated on every row it sees (SEMANTICS.md, Guards).
     let unguarded: ScalarExpr = ScalarExpr.Literal(LiteralValue.Bool true)
 
+    /// `value`, a key LINQ takes no null for: the query fails with ArgumentNullException (parameter "key") where it is null.
+    let nonNull (value: ScalarExpr) : ScalarExpr =
+        let error = { Kind = QueryErrorKind.ArgumentNull; Message = "key" }
+        let nulls = ScalarExpr.Cast(ScalarExpr.Unary(UnaryOp.IsNull, value), LogicalTypes.Int64, false)
+        ScalarExpr.Function(ScalarFunction.AssertCount { Min = 0L; Max = Some 0L; TooFew = error; TooMany = error }, [ nulls; value; unguarded ], LogicalType.Unknown)
+
     /// ScalarFunction.CheckedNarrow of `value` to the integer type `target`, raising only where `guard` is true.
     let checkedNarrow (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
         ScalarExpr.Function(ScalarFunction.CheckedNarrow, [ value; guard ], target)
