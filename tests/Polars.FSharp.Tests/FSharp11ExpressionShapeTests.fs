@@ -325,8 +325,8 @@ module GroupConditionShapeTests =
         Assert.DoesNotContain(outside, Enumerable.Select(array, fun (row: AnonymousObject<string>) -> row.Item1).AsQueryable().Explain())
 
 /// <summary>
-/// F# tuples of more than seven elements (System.Tuple nesting the eighth on in its Rest) as rows, and the least and greatest
-/// tuple (minBy / maxBy). Each agrees with LINQ to Objects.
+/// F# tuples of more than seven elements (System.Tuple nesting the eighth on in its Rest) as rows and with steps after them,
+/// and the least and greatest tuple (minBy / maxBy). Each agrees with LINQ to Objects.
 /// </summary>
 module TupleShapeTests =
 
@@ -340,14 +340,37 @@ module TupleShapeTests =
 
     let private assertRows (query: IQueryable<GroupRow> -> IQueryable<'T>) = assertSame (query >> List.ofSeq)
 
+    /// The rows agree with LINQ to Objects, and every step runs in the engine.
+    let private assertNative (query: IQueryable<GroupRow> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords rows
+        let report = (query (frame.AsQueryable<GroupRow>()) :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        assertRows query
+
     [<Fact>]
     let ``Rows of nine elements`` () =
         assertRows (fun source -> query {
             for r in source do
             select (r.Key, r.Day, r.Value, r.Day + 1, r.Day + 2, r.Day + 3, r.Day + 4, r.Value * 2.0, r.Key + "!") })
 
+    /// F# builds the row of nine as an AnonymousObject first; `take` and a `where` over a `let` that takes it apart stood
+    /// between that row and the result, and were refused.
+    [<Fact>]
+    let ``Steps between a row of nine and its result`` () =
+        assertNative (fun source -> query {
+            for r in source do
+            where (r.Day > 1)
+            select (r.Key, r.Day, r.Value, r.Day + 1, r.Day + 2, r.Day + 3, r.Day + 4, r.Value * 2.0, r.Key + "!")
+            take 2 })
+        assertNative (fun source -> query {
+            for t in query { for r in source do select (r.Key, r.Day, r.Value, r.Day + 1, r.Day + 2, r.Day + 3, r.Day + 4, r.Value * 2.0, r.Key + "!") } do
+            let (k, _, _, _, _, _, _, h, i) = t
+            where (h > 4.0)
+            select (i, h, k) })
+
     [<Fact>]
     let ``The least and greatest tuple`` () =
         assertSame (fun source -> query { for r in source do maxBy (r.Key, r.Day) })
         assertSame (fun source -> query { for r in source do minBy (r.Day, r.Value) })
         assertSame (fun source -> query { for r in source do minBy (r.Key, r.Day, r.Value, r.Day, r.Day, r.Day, r.Day, -r.Value) })
+

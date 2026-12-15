@@ -44,6 +44,22 @@ module internal MemberAccessTranslator =
             match memberExpr with
             | _ when held.IsSome -> held
             | _ when ofCallback.IsSome -> ofCallback
+            // A member of `p.GetValueOrDefault()` of a Nullable struct (a tuple a method returns): the field where the struct is,
+            // else the member's default. A value-type field of a struct that is there is never null, so the two are one Coalesce.
+            | MemberAccess(MethodCall(getValue, target, []), m) when
+                getValue.Name = "GetValueOrDefault" && not (isNull target) && not (isNull (Nullable.GetUnderlyingType target.Type))
+                && not (ClrTypeHelper.IsScalarType target.Type)
+                ->
+                tryHeldEntity ctx target
+                |> Option.orElseWith (fun () -> eval ctx target)
+                |> Option.bind (fun held ->
+                    let fieldType = LogicalTypes.tryOfClrType memberExpr.Type |> Option.defaultValue LogicalType.Unknown
+                    let field = ScalarExpr.Function(ScalarFunction.StructFieldByName, [ held; ScalarExpr.Literal(LiteralValue.String m.Name) ], fieldType)
+                    if memberExpr.Type.IsValueType && isNull (Nullable.GetUnderlyingType memberExpr.Type) then
+                        if ClrTypeHelper.IsScalarType memberExpr.Type then
+                            Some(ScalarExpr.Coalesce [ field; ScalarExprOps.toLiteral (Activator.CreateInstance memberExpr.Type) memberExpr.Type ])
+                        else None
+                    else Some field)
             | MemberAccess(inner, m) when isNullableValue m ->
                 eval ctx inner
 

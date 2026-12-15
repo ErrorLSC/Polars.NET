@@ -1438,7 +1438,21 @@ module internal FSharpAst =
     /// after.Item2))</c>). One selection of the result from the source row (<c>Select(s, x => f(a, b))</c>), when the
     /// result uses the AnonymousObject only through its items.
     /// </summary>
-    let private tryFuseAnonymousObjectSelect (source: Expression) (outer: LambdaExpression) : Expression option =
+    let rec private tryFuseAnonymousObjectSelect (source: Expression) (outer: LambdaExpression) : Expression option =
+        match source with
+        // `select (…); take n` builds the AnonymousObject rows, takes some, then makes the result: Take and Skip keep the rows
+        // as they are, so the result is made first and taken after.
+        | :? MethodCallExpression as cut when
+            cut.Method.DeclaringType = typeof<Queryable> && (cut.Method.Name = "Take" || cut.Method.Name = "Skip")
+            && cut.Arguments.Count = 2 && cut.Arguments.[1].Type = typeof<int>
+            ->
+            tryFuseAnonymousObjectSelect cut.Arguments.[0] outer
+            |> Option.map (fun fused ->
+                let made = cut.Method.GetGenericMethodDefinition().MakeGenericMethod [| outer.ReturnType |]
+                Expression.Call(null, made, fused, cut.Arguments.[1]) :> Expression)
+        | _ -> tryFuseAnonymousObjectSelectAt source outer
+
+    and private tryFuseAnonymousObjectSelectAt (source: Expression) (outer: LambdaExpression) : Expression option =
         // The selector, and the operator's types and arguments before and after it.
         let maker =
             match source with
@@ -1465,6 +1479,42 @@ module internal FSharpAst =
                     Some(Expression.Call(null, made, inner.Arguments |> Seq.mapi (fun i a -> if i = place then selector else a)) :> Expression)
             | _ -> None
         | _ -> None
+
+    /// <summary>
+    /// A condition after F#'s row of a <c>let</c> (<c>Where(Select(s, x => new AnonymousObject(x, x.Rest.Item1, …)), t => t.Item2
+    /// &gt; 4)</c>) that reads only members of it standing for member reads of the source row: the condition on the source row
+    /// first (<c>Select(Where(s, x => x.Rest.Item1 &gt; 4), x => new AnonymousObject(…))</c>). The row then stands next to the
+    /// selection after it, which takes it apart. The values are member reads, so nothing is computed twice.
+    /// </summary>
+    let private tryWhereBeforeLetRow (call: MethodCallExpression) : Expression option =
+        let rec readsMembersOf (row: ParameterExpression) (e: Expression) =
+            match unwrapQuote e with
+            | :? ParameterExpression as p -> p = row
+            | :? MemberExpression as m -> not (isNull m.Expression) && readsMembersOf row m.Expression
+            | _ -> false
+        if call.Method.DeclaringType <> typeof<Queryable> || call.Method.Name <> "Where" || call.Arguments.Count <> 2 then
+            None
+        else
+            match unwrapQuote call.Arguments.[1], call.Arguments.[0] with
+            | (:? LambdaExpression as condition), (:? MethodCallExpression as select) when
+                condition.Parameters.Count = 1 && select.Method.DeclaringType = typeof<Queryable> && select.Method.Name = "Select" && select.Arguments.Count = 2
+                ->
+                match unwrapQuote select.Arguments.[1] with
+                | :? LambdaExpression as made when made.Parameters.Count = 1 ->
+                    match unwrapQuote made.Body with
+                    | :? NewExpression as ne when ne.Type.Name.StartsWith "AnonymousObject" ->
+                        let reads = extractMemberMap ne |> Map.filter (fun _ value -> readsMembersOf made.Parameters.[0] value)
+                        let replacer = ItemReplacer(condition.Parameters.[0], reads)
+                        let body = replacer.Visit condition.Body
+                        if replacer.OtherUse then
+                            None
+                        else
+                            let rowType = made.Parameters.[0].Type
+                            let where = Expression.Call(typeof<Queryable>, "Where", [| rowType |], select.Arguments.[0], Expression.Quote(Expression.Lambda(body, made.Parameters)))
+                            Some(Expression.Call(null, select.Method, where, select.Arguments.[1]) :> Expression)
+                    | _ -> None
+                | _ -> None
+            | _ -> None
 
     /// Replaces F#'s wrappers of one group parameter (<c>new Grouping(g.Key, g.Select(v => f v))</c>, or over <c>g</c>
     /// itself), wherever they stand, by a group whose elements are the converted ones already, and notes the conversion
@@ -1641,6 +1691,11 @@ module internal FSharpAst =
                 | None -> this.NormalizeVisitedCall visitedMc
 
         member private this.NormalizeVisitedCall(visitedMc: MethodCallExpression) : Expression =
+            match tryWhereBeforeLetRow visitedMc with
+            | Some moved -> this.Visit moved
+            | None -> this.NormalizeVisitedCallAt visitedMc
+
+        member private this.NormalizeVisitedCallAt(visitedMc: MethodCallExpression) : Expression =
             // Check if this method call is Queryable.Select or Enumerable.Select
             if (visitedMc.Method.DeclaringType = typeof<Queryable> || visitedMc.Method.DeclaringType = typeof<Enumerable>)
                && visitedMc.Method.Name = "Select"

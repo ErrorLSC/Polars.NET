@@ -978,7 +978,8 @@ public partial class LinqSemanticsRegressionTests
     private static (int, int) PairAlways(int k) => (k, k * 2);
 
     /// <summary>
-    /// Steps after a tuple a method returns (a callback's struct): `p != null`, `p.Value.Item2`, ordering by it, Min and Max
+    /// Steps after a tuple a method returns (a callback's struct): `p != null`, `p.Value.Item2`, `p.GetValueOrDefault().Item2`,
+    /// ordering by it, Min and Max
     /// of it, and a member of the call itself in a Where, read the struct in the engine; only the call runs in .NET. They were
     /// refused (Max threw InvalidCastException).
     /// </summary>
@@ -1004,6 +1005,9 @@ public partial class LinqSemanticsRegressionTests
         var inline = q.Where(x => PairAlways(x.K).Item1 > 1).Select(x => x.Id);
         NoClientStep(inline);
         Assert.Equal(Wides.Where(x => PairAlways(x.K).Item1 > 1).Select(x => x.Id).ToList(), inline.ToList());
+        var defaults = q.Select(x => PairOf(x.K)).Select(p => p.GetValueOrDefault().Item2);
+        NoClientStep(defaults);
+        Assert.Equal(Wides.Select(x => PairOf(x.K)).Select(p => p.GetValueOrDefault().Item2).ToList(), defaults.ToList());
         Assert.Equal(Wides.Max(x => PairOf(x.K)), q.Max(x => PairOf(x.K)));
         Assert.Equal(Wides.Min(x => PairOf(x.K)), q.Min(x => PairOf(x.K)));
         Assert.Equal(Wides.Max(x => TupleOf(x.K)), q.Max(x => TupleOf(x.K)));
