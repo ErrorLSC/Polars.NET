@@ -543,6 +543,26 @@ module internal FSharpAst =
     /// know; any other call as it is. The compiler calls most numeric ones through the implementation for their type
     /// (<c>Abs$W(x => Abs(x), value)</c>).
     /// </summary>
+    /// <summary>
+    /// Whether an option that a condition chooses is a Some, when each of its branches is a None (null) or a Some, or
+    /// another such condition: <c>IIF(c, None, Some v)</c> is <c>!c</c>.
+    /// </summary>
+    let private isOption (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<int option>
+
+    let rec private tryOptionCase (chosen: ConditionalExpression) : Expression option =
+        let rec isSome (e: Expression) : Expression option =
+            match e with
+            | :? ConstantExpression as c when isNull c.Value -> Some(Expression.Constant false :> Expression)
+            | :? MethodCallExpression as call when call.Method.Name = "Some" && isNull call.Object && isOption call.Method.DeclaringType ->
+                Some(Expression.Constant true :> Expression)
+            | :? ConditionalExpression as inner -> tryOptionCase inner
+            | _ -> None
+        match isSome chosen.IfTrue, isSome chosen.IfFalse with
+        | Some(:? ConstantExpression as a), Some(:? ConstantExpression as b) when (a.Value :?> bool) <> (b.Value :?> bool) ->
+            Some(if a.Value :?> bool then chosen.Test else Expression.Not chosen.Test :> Expression)
+        | Some a, Some b -> Some(Expression.Condition(chosen.Test, a, b) :> Expression)
+        | _ -> None
+
     let rec private asDotNetCall (mc: MethodCallExpression) : Expression =
         let args = List.ofSeq mc.Arguments
         let types = args |> List.map (fun a -> a.Type)
@@ -627,7 +647,23 @@ module internal FSharpAst =
                 | "ToNullable", [ option ] -> Some(ifSome option (Expression.Convert(valueOf option, mc.Type)) (Expression.Constant(null, mc.Type)))
                 | "OfNullable", [ value ] -> Some(condition (Expression.Property(value, "HasValue")) (some mc.Type (Expression.Property(value, "Value"))) (none mc.Type))
                 | "ToObj", [ option ] -> Some(ifSome option (valueOf option) (Expression.Constant(null, mc.Type)))
-                | "OfObj", [ value ] -> Some(condition (Expression.Equal(value, Expression.Constant(null, value.Type))) (none mc.Type) (some mc.Type value))
+                | "OfObj", [ value ] ->
+                    // `Option.ofObj (box k)` of a missing side tests k itself, as `isNull (box k)` does.
+                    let tested =
+                        match value with
+                        | :? MethodCallExpression as boxed when boxed.Method.Name = "Box" && isCoreMethod "Operators" boxed.Method && not boxed.Arguments.[0].Type.IsValueType ->
+                            boxed.Arguments.[0]
+                        | _ -> value
+                    Some(condition (Expression.Equal(tested, Expression.Constant(null, tested.Type))) (none mc.Type) (some mc.Type value))
+                | ("IsSome" | "IsNone"), [ :? ConditionalExpression as chosen ] ->
+                    tryOptionCase chosen |> Option.map (fun isSome -> if mc.Method.Name = "IsSome" then isSome else Expression.Not isSome :> Expression)
+                | _ -> None
+            // The case of an option one of two chooses (`match Option.ofObj (box k) with Some _ -> ..`): 1 for Some,
+            // 0 for None, of whichever the condition takes, when each branch is a None or a Some.
+            elif mc.Method.Name = "GetTag" && isOption mc.Method.DeclaringType then
+                match args with
+                | [ :? ConditionalExpression as chosen ] ->
+                    tryOptionCase chosen |> Option.map (fun isSome -> condition isSome (Expression.Constant 1) (Expression.Constant 0))
                 | _ -> None
             else
                 tryAsLinqMethod mc
@@ -1450,7 +1486,7 @@ module internal FSharpAst =
             |> Option.map (fun fused ->
                 let made = cut.Method.GetGenericMethodDefinition().MakeGenericMethod [| outer.ReturnType |]
                 Expression.Call(null, made, fused, cut.Arguments.[1]) :> Expression)
-        | _ -> tryFuseAnonymousObjectSelectAt source outer
+        | _ -> tryFuseAnonymousObjectSelectAt source outer |> Option.orElseWith (fun () -> tryDropUnreadSequences source outer)
 
     and private tryFuseAnonymousObjectSelectAt (source: Expression) (outer: LambdaExpression) : Expression option =
         // The selector, and the operator's types and arguments before and after it.
@@ -1477,6 +1513,69 @@ module internal FSharpAst =
                     let made = inner.Method.GetGenericMethodDefinition().MakeGenericMethod [| yield! Array.take (types.Length - 1) types; fused.ReturnType |]
                     let selector = if inner.Method.DeclaringType = typeof<Queryable> then Expression.Quote fused :> Expression else fused :> Expression
                     Some(Expression.Call(null, made, inner.Arguments |> Seq.mapi (fun i a -> if i = place then selector else a)) :> Expression)
+            | _ -> None
+        | _ -> None
+
+    /// <summary>
+    /// F#'s row beside each element of its sequence, with a value of its own (<c>for n in ns do let s = f n in select
+    /// (x.Id, s)</c>: <c>SelectMany(src, p => p.Item2, (p, n) => new AnonymousObject(p.Item1, p.Item2, n, f(n))).Select(t =>
+    /// (t.Item1.Id, t.Item4))</c>): the sequences in its items that the selection after it does not read (the group of a
+    /// join, which the engine cannot hold as a value) left out of it. Only where an item is computed: rows of member reads
+    /// alone the stages after them take apart as they are.
+    /// </summary>
+    and private tryDropUnreadSequences (source: Expression) (outer: LambdaExpression) : Expression option =
+        match source with
+        | :? MethodCallExpression as many when
+            many.Method.DeclaringType = typeof<Queryable> && many.Method.Name = "SelectMany" && many.Arguments.Count = 3 && outer.Parameters.Count = 1
+            ->
+            match unwrapQuote many.Arguments.[2] with
+            | :? LambdaExpression as result when result.Parameters.Count = 2 ->
+                match result.Body with
+                | :? NewExpression as made when made.Type.Name.StartsWith "AnonymousObject" && made.Arguments.Count > 1 ->
+                    let row = outer.Parameters.[0]
+                    let read = HashSet<string>()
+                    let mutable otherUse = false
+                    { new ExpressionVisitor() with
+                        override this.VisitMember(node: MemberExpression) =
+                            match node.Expression with
+                            | :? ParameterExpression as p when p = row -> read.Add node.Member.Name |> ignore; node :> Expression
+                            | _ -> base.VisitMember node
+                        override this.VisitParameter(node: ParameterExpression) =
+                            if node = row then otherUse <- true
+                            node :> Expression }.Visit outer.Body
+                    |> ignore
+                    let rec isRead (e: Expression) =
+                        match e with
+                        | :? ParameterExpression -> true
+                        | :? MemberExpression as m -> not (isNull m.Expression) && isRead m.Expression
+                        | _ -> false
+                    let isSequence (t: Type) = t <> typeof<string> && typeof<Collections.IEnumerable>.IsAssignableFrom t
+                    let items = made.Arguments |> Seq.mapi (fun i a -> $"Item{i + 1}", a) |> List.ofSeq
+                    let kept = items |> List.filter (fun (name, a) -> read.Contains name || not (isSequence a.Type))
+                    if otherUse || kept.Length = items.Length || kept.IsEmpty || items |> List.forall (snd >> isRead) then
+                        None
+                    else
+                        let keptType =
+                            made.Type.Assembly.GetType($"Microsoft.FSharp.Linq.RuntimeHelpers.AnonymousObject`{kept.Length}")
+                                .MakeGenericType [| for _, a in kept -> a.Type |]
+                        let members = [| for i in 1 .. kept.Length -> keptType.GetProperty $"Item{i}" :> MemberInfo |]
+                        let keptMade = Expression.New(keptType.GetConstructor [| for _, a in kept -> a.Type |], [ for _, a in kept -> a ], members)
+                        let types = many.Method.GetGenericArguments()
+                        let keptMany =
+                            Expression.Call(
+                                null,
+                                many.Method.GetGenericMethodDefinition().MakeGenericMethod [| types.[0]; types.[1]; keptType |],
+                                many.Arguments.[0],
+                                many.Arguments.[1],
+                                Expression.Quote(Expression.Lambda(keptMade, result.Parameters)))
+                        let keptRow = Expression.Parameter(keptType, row.Name)
+                        let places = kept |> List.mapi (fun i (name, _) -> name, Expression.Property(keptRow, $"Item{i + 1}") :> Expression) |> Map.ofList
+                        let body = ItemReplacer(row, places).Visit outer.Body
+                        let select =
+                            typeof<Queryable>.GetMethods()
+                            |> Array.find (fun m -> m.Name = "Select" && m.GetParameters().[1].ParameterType.GetGenericArguments().[0].GetGenericArguments().Length = 2)
+                        Some(Expression.Call(null, select.MakeGenericMethod(keptType, outer.ReturnType), keptMany, Expression.Quote(Expression.Lambda(body, keptRow))) :> Expression)
+                | _ -> None
             | _ -> None
         | _ -> None
 

@@ -15,6 +15,9 @@ type SaleRow = { Id: int; Shop: int; Item: string; Price: int; Rate: float; Leve
 type ShopRow = { No: int; City: string }
 type SaleTop = { Best: int; Count: int }
 
+/// A row that holds a tuple.
+type PairedSale = { Id: int; Pair: int * string }
+
 /// A record of members that differ in case alone.
 type Cased = { N: string; n: int }
 
@@ -255,3 +258,11 @@ module QueryGroupRowTests =
             select {| Shop = g.Key; Id = x.Id; Count = g.Count() |} })
         assertNative (fun sales _ ->
             sales.GroupBy(fun s -> s.Shop).SelectMany(fun g -> g.Where(fun x -> g.Count(fun z -> z.Price > x.Price) < 2)))
+
+    // A key that is a tuple the rows hold, whole in the selection, with steps after it.
+    [<Fact>]
+    let ``A key of a tuple column read whole`` () =
+        assertNative (fun sales _ ->
+            let paired = query { for s in sales do select { PairedSale.Id = s.Id; Pair = (s.Shop, s.Item) } }
+            let grouped = query { for x in paired do groupBy x.Pair into g; select { g.First() with Id = g.Count(); Pair = g.Key } }
+            query { for x in grouped do where (x.Id > 1 || fst x.Pair = 3); select (x.Pair, x.Id) })

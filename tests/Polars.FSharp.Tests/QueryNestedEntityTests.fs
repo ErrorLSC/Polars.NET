@@ -248,6 +248,29 @@ module QueryNestedEntityTests =
                         select (g.Key, g.Count())
             })
 
+    // A let after the join: its row carries the group too, which the selection after it does not read.
+    [<Fact>]
+    let ``Left outer join then a let of the missing side`` () =
+        assertMatches (fun eq dq fq ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        let floor = (if isNull (box d) then None else Some d.Floor)
+                        select (e.Name, floor, query { for f in fq do where (Some f.Floor = floor); select f.City; headOrDefault })
+            })
+
+    [<Fact>]
+    let ``Left outer join tested by a match of Option.ofObj`` () =
+        assertMatches (fun eq dq _ ->
+            query {
+                for e in eq do
+                    leftOuterJoin d in dq on (e.DeptId = d.DeptId) into ds
+                    for d in ds do
+                        where (e.Salary > 10 || Option.isSome (Option.ofObj (box d)))
+                        select (e.Name, (match Option.ofObj (box d) with Some _ -> d.Name | None -> "-"))
+            })
+
     [<Fact>]
     let ``Left outer join without DefaultIfEmpty grouped by the record`` () =
         assertMatches (fun eq dq _ ->

@@ -51,6 +51,11 @@ module internal GroupRows =
 
     let private isSequence (t: Type) = t <> typeof<string> && typeof<IEnumerable>.IsAssignableFrom t
 
+    /// A System.Tuple of up to 7 values, each a scalar.
+    let private isScalarTuple (t: Type) =
+        t.IsGenericType && not t.IsValueType && t.FullName.StartsWith "System.Tuple`" && t.GetGenericArguments().Length <= 7
+        && t.GetGenericArguments() |> Array.forall ClrTypeHelper.IsScalarType
+
     /// What a call or a member is of: the object, or the first argument of a static method.
     let private targetOf (e: Expression) : Expression option =
         match e with
@@ -163,6 +168,8 @@ module internal GroupRows =
                                 let values = values |> List.map part
                                 if isNull made.Members then Expression.New(made.Constructor, values) else Expression.New(made.Constructor, values, made.Members)
                             | (:? MethodCallExpression as made), Some values when buildsTuple made && made.Type = node.Type -> made.Update(null, values |> List.map part)
+                            // A tuple the rows hold (`groupBy x.G`, G an int * string): one part, its column.
+                            | _ when isScalarTuple node.Type -> part node
                             | _ ->
                                 failure <- Some $"The key {key.Body} is read whole."
                                 node
