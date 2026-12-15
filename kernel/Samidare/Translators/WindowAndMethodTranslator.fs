@@ -966,6 +966,7 @@ module internal WindowAndMethodTranslator =
             m.DeclaringType = typeof<DateTime>
             || m.DeclaringType = typeof<DateOnly>
             || m.DeclaringType = typeof<TimeOnly>
+            || m.DeclaringType = typeof<TimeSpan> && isNull target
             || not (isNull target) && ClrTypeHelper.IsTemporalType target.Type
         then
             translateTemporalMethod eval ctx m target args

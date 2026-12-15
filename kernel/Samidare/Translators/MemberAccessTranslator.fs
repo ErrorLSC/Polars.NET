@@ -153,6 +153,7 @@ module internal MemberAccessTranslator =
                         ScalarExpr.Cast(value, LogicalTypes.Int32, false))
 
                 match m.Name with
+                | "Ticks" -> t () |> Option.map TemporalConstruction.ticksOfSpan
                 | "TotalDays" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalDays, [ x ], LogicalTypes.Float64))
                 | "TotalHours" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalHours, [ x ], LogicalTypes.Float64))
                 | "TotalMinutes" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalMinutes, [ x ], LogicalTypes.Float64))

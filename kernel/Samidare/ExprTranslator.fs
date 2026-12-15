@@ -128,10 +128,23 @@ module internal ExprTranslator =
 
             // 5. Method Calls (Strings, DateTime, Math, Windows, Reductions, etc.)
             | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
+            // A char's text: the column holds it as text.
+            | MethodCall(m, target, args) when
+                m.Name = "ToString"
+                && (match target, args with
+                    | null, [ c ] -> (m.DeclaringType = typeof<char> || m.DeclaringType = typeof<Convert>) && c.Type = typeof<char>
+                    | target, [] -> not (isNull target) && target.Type = typeof<char>
+                    | _ -> false)
+                ->
+                eval ctx (if isNull target then args.Head else target)
             | MethodCall(m, target, args) ->
                 match WindowAndMethodTranslator.translateMethodCall eval ctx m target args with
                 | Some s -> Some s
-                | None -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
+                | None ->
+                    // A method that means an expression known here, as that expression.
+                    match BclAliases.tryRewrite m target args |> Option.bind (eval ctx) with
+                    | Some s -> Some s
+                    | None -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
 
             // 5a. A date or time from its parts
             | :? NewExpression as construction when Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsTemporalType construction.Type ->

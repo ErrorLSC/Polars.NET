@@ -1,0 +1,180 @@
+#nullable enable annotations
+using Polars.CSharp.Linq;
+using Kaminari.Samidare;
+
+namespace Polars.CSharp.Tests.Linq;
+
+/// <summary>
+/// Methods of .NET that ran as managed callbacks and run natively since 2026-12-16 (the fuzzer of .NET methods, each alone):
+/// each one is computed by the engine, with no callback and no step in .NET, and gives what LINQ to Objects gives.
+/// </summary>
+public partial class LinqSemanticsRegressionTests
+{
+    public record BclRow(int Id, int I, int? NI, long L, short Sh, byte By, double D, double? ND, decimal M, char C, string S, string? NS,
+        bool? NB, DateTime At, DateTime? NAt, TimeSpan Span, TimeOnly T);
+
+    private static readonly BclRow[] BclRows =
+    [
+        new(0, 7, null, long.MaxValue, short.MinValue, 0, 0.5, null, 100m, 'a', "", null, null, new(2024, 2, 29, 13, 45, 30), null, TimeSpan.Zero, new(0, 0)),
+        new(1, -1, 2, -3, 1, 255, -2.5, double.NaN, 0.125m, 'Z', "ab", "a", true, new(1999, 12, 31, 23, 59, 59), new(2024, 1, 1, 6, 0, 0), new(1, 30, 0), new(12, 30, 15)),
+        new(2, int.MinValue, -3, 0, short.MaxValue, 7, double.NaN, -1.0, -0.5m, '0', "b", "", false, new(1970, 1, 1), null, -new TimeSpan(2, 3, 0, 0), new(23, 59, 59, 999)),
+        new(3, 64, 0, 1L << 40, -1, 200, double.NegativeInfinity, 0.5, 12345.6789m, 'é', "Ab", "ab", null, new(2000, 3, 1, 12, 0, 0, 500), new(1999, 1, 1), TimeSpan.FromMilliseconds(-1), new(6, 7, 8, 123, 456)),
+        new(4, 0, 7, 1, 300, 1, -0.0, 2.5, -2.25m, ' ', "a", "a", true, new(1970, 1, 1), new(1970, 1, 1), TimeSpan.FromDays(1), new(1, 0)),
+    ];
+
+    /// <summary>The selection over the frame runs whole in the engine and gives what it gives over the records in memory.</summary>
+    private static void AssertNative<T>(System.Linq.Expressions.Expression<Func<BclRow, T>> selector)
+    {
+        using var frame = DataFrame.From(BclRows);
+        var native = frame.AsQueryable<BclRow>().Select(selector);
+        var plan = ((IQueryExplainable)native).InspectPlan(true);
+        Assert.False(plan.HasUdf, $"{selector}: {string.Join("; ", plan.UdfExpressions)}");
+        Assert.False(plan.HasClientProjection || plan.IsFullFallback, $"{selector} runs in .NET");
+        Assert.Equal(BclRows.AsQueryable().Select(selector).ToList(), native.ToList());
+    }
+
+    [Fact]
+    public void GetValueOrDefault_And_Nullable_Compare_Run_Natively()
+    {
+        AssertNative(x => x.NI.GetValueOrDefault());
+        AssertNative(x => x.NI.GetValueOrDefault(-1));
+        AssertNative(x => x.ND.GetValueOrDefault());
+        AssertNative(x => x.NB.GetValueOrDefault());
+        AssertNative(x => x.NAt.GetValueOrDefault(x.At));
+        AssertNative(x => x.NAt.GetValueOrDefault());
+        AssertNative(x => Nullable.Compare(x.NI, x.NI + 1));
+        AssertNative(x => Nullable.Compare(x.NI, (int?)null));
+        AssertNative(x => Nullable.Compare(x.ND, x.ND));
+        // Equals, not ==: NaN equals NaN.
+        AssertNative(x => Nullable.Equals(x.ND, x.ND));
+        AssertNative(x => Nullable.Equals(x.NI, (int?)2));
+        AssertNative(x => object.Equals(x.S, x.NS));
+    }
+
+    [Fact]
+    public void Generic_Math_Statics_Run_As_Math_Does()
+    {
+        AssertNative(x => int.Max(x.I, 3));
+        AssertNative(x => int.Sign(x.I));
+        AssertNative(x => int.IsNegative(x.I));
+        AssertNative(x => int.IsPositive(x.I));
+        AssertNative(x => int.IsEvenInteger(x.I));
+        AssertNative(x => long.IsOddInteger(x.L));
+        AssertNative(x => int.IsPow2(x.I));
+        AssertNative(x => long.IsPow2(x.L));
+        AssertNative(x => int.PopCount(x.I));
+        AssertNative(x => int.LeadingZeroCount(x.I));
+        AssertNative(x => long.TrailingZeroCount(x.L));
+        AssertNative(x => -int.TrailingZeroCount(x.I));
+        AssertNative(x => -System.Numerics.BitOperations.PopCount((uint)x.I));
+        AssertNative(x => double.Max(x.D, 0));
+        AssertNative(x => double.Clamp(x.D, -1, 1));
+        AssertNative(x => double.Floor(x.D));
+        AssertNative(x => double.Round(x.D));
+        AssertNative(x => decimal.IsNegative(x.M));
+        AssertNative(x => decimal.IsInteger(x.M));
+        AssertNative(x => decimal.Max(x.M, 1));
+        AssertNative(x => decimal.Add(x.M, 1.5m));
+        AssertNative(x => decimal.Multiply(x.M, x.M));
+        AssertNative(x => decimal.Negate(x.M));
+        AssertNative(x => decimal.Compare(x.M, 0.125m));
+        AssertNative(x => x.M == 0 ? 0 : decimal.Remainder(10m, x.M));
+        AssertNative(x => Math.BigMul(x.I, x.I));
+        AssertNative(x => Math.BigMul((uint)x.By, uint.MaxValue));
+    }
+
+    [Fact]
+    public void Rounding_Toward_An_Infinity_With_Digits_Runs_As_Math_Does()
+    {
+        AssertNative(x => Math.Round(x.D * 1.37, 1, MidpointRounding.ToNegativeInfinity));
+        AssertNative(x => Math.Round(x.D * 1.37, 2, MidpointRounding.ToPositiveInfinity));
+        AssertNative(x => Math.Round(x.M, 1, MidpointRounding.ToNegativeInfinity));
+        AssertNative(x => Math.Round(x.M, 2, MidpointRounding.ToPositiveInfinity));
+    }
+
+    [Fact]
+    public void Log_Of_A_Base_Is_NaN_Where_Math_Says_So()
+    {
+        // Math.Log(a, 1) is NaN, and so is a base of 0 or +Infinity unless a is 1; ln a / ln base gives infinities and zeros.
+        AssertNative(x => Math.Log(x.D, 1));
+        AssertNative(x => Math.Log(1.5, Math.Floor(x.D)));
+        AssertNative(x => Math.Log(x.D, double.PositiveInfinity));
+        AssertNative(x => Math.Log(1, Math.Floor(x.D) - Math.Floor(x.D)));
+    }
+
+    [Fact]
+    public void Differences_Of_Small_Integers_And_Characters_Run_Natively()
+    {
+        // CompareTo of a byte, a short or a char gives the difference of the values, not its sign.
+        AssertNative(x => x.By.CompareTo((byte)100));
+        AssertNative(x => x.Sh.CompareTo((short)-5));
+        AssertNative(x => Nullable.Compare((short?)x.Sh, (short?)2));
+    }
+
+    [Fact]
+    public void Spans_And_Dates_Of_Methods_Run_As_Their_Operators()
+    {
+        AssertNative(x => x.At.Add(x.Span));
+        AssertNative(x => x.At.Subtract(x.Span));
+        AssertNative(x => x.At.Subtract(new DateTime(2000, 1, 1)));
+        AssertNative(x => DateTime.Compare(x.At, new DateTime(2000, 1, 1)));
+        AssertNative(x => x.Span.Add(x.Span));
+        AssertNative(x => x.Span.Subtract(TimeSpan.FromHours(1)));
+        AssertNative(x => x.Span.Negate());
+        AssertNative(x => x.Span.Duration());
+        AssertNative(x => TimeSpan.Compare(x.Span, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void Text_Of_A_Char_Is_The_Char()
+    {
+        AssertNative(x => x.C.ToString());
+        AssertNative(x => char.ToString(x.C));
+        AssertNative(x => Convert.ToString(x.C));
+        AssertNative(x => x.C.ToString().ToUpper() + x.S);
+    }
+
+    [Fact]
+    public void Replace_With_A_Null_New_Value_Removes()
+    {
+        // String.Replace reads a null new value as "": the engine refused a null replacement.
+        AssertNative(x => x.S.Length == 0 ? x.S : x.S.Replace(x.S, x.NS));
+        AssertNative(x => x.S.Replace("a", x.NS));
+        AssertNative(x => x.S.Replace("a", x.NS, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Spans_And_Times_Of_A_Row_Run_Natively()
+    {
+        AssertNative(x => x.Span.Ticks);
+        AssertNative(x => TimeSpan.FromTicks(x.L % 100_000_000_000 * 10));
+        AssertNative(x => TimeSpan.FromMinutes(x.I % 1000));
+        AssertNative(x => TimeSpan.FromHours((double)x.Sh));
+        // NaN and the infinities throw in .NET (null here).
+        AssertNative(x => TimeSpan.FromSeconds(double.IsFinite(x.D) ? x.D * 1000 : 0));
+        AssertNative(x => TimeSpan.FromDays(x.I % 1000, x.Sh % 24));
+        AssertNative(x => TimeSpan.FromMilliseconds(x.L % 100_000_000));
+        AssertNative(x => x.T.ToTimeSpan());
+        AssertNative(x => TimeOnly.FromTimeSpan(x.Span.Duration() < TimeSpan.FromDays(1) ? x.Span.Duration() : TimeSpan.Zero));
+        AssertNative(x => x.T.Add(x.Span));
+        AssertNative(x => x.T.AddHours(x.I % 30));
+        AssertNative(x => x.T.AddMinutes(x.D));
+        AssertNative(x => x.T.IsBetween(new TimeOnly(6, 0), new TimeOnly(13, 0)));
+        AssertNative(x => x.T.IsBetween(new TimeOnly(13, 0), new TimeOnly(6, 0)));
+        AssertNative(x => x.At.AddTicks(x.I % 1000 * 10));
+        AssertNative(x => x.At.AddMicroseconds(x.Sh));
+        AssertNative(x => DateTime.DaysInMonth(x.At.Year, x.At.Month));
+        AssertNative(x => DateTime.DaysInMonth(2023, 1 + (x.By & 11)));
+    }
+
+    [Fact]
+    public void Text_Searched_From_Its_End_And_Inserted_Into_Runs_Natively()
+    {
+        AssertNative(x => x.S.LastIndexOf('a'));
+        AssertNative(x => x.S.LastIndexOf("b"));
+        AssertNative(x => (x.S + x.S).LastIndexOf(x.S));
+        AssertNative(x => x.S.LastIndexOf("A", StringComparison.OrdinalIgnoreCase));
+        AssertNative(x => x.S.Insert(0, "<"));
+        AssertNative(x => x.S.Insert(x.S.Length, x.NS ?? "-"));
+    }
+}

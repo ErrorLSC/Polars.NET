@@ -94,6 +94,84 @@ module internal TemporalConstruction =
         let wrapped = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.GtEq, nanos, number nanosPerDay), plus nanos (number -nanosPerDay), nanos)
         ScalarExpr.Cast(wrapped, LogicalTypes.Time, false)
 
+    /// A TimeOnly `ticks` later (or earlier), around midnight, the ticks a row's (an Int64): .NET's TimeOnly.AddTicks.
+    let internal timeLaterBy (time: ScalarExpr) (ticks: ScalarExpr) : ScalarExpr =
+        let mod' (e: ScalarExpr) (n: int64) = ScalarExpr.Binary(BinaryOp.Modulo, e, number n)
+        // Ticks of a day in nanoseconds: neither the product nor the sum leaves 64 bits.
+        let later = times 100L (mod' (asInt64 ticks) TimeSpan.TicksPerDay)
+        let nanos = mod' (plus (plus (asInt64 time) later) (number nanosPerDay)) nanosPerDay
+        ScalarExpr.Cast(nanos, LogicalTypes.Time, false)
+
+    /// TimeOnly.ToTimeSpan(): the microseconds since midnight (a TimeSpan here keeps microseconds).
+    let internal spanOfTime (time: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.FloorDivide, asInt64 time, number 1000L), LogicalTypes.Duration, false)
+
+    /// A TimeSpan's 100 ns ticks (it keeps microseconds).
+    let internal ticksOfSpan (span: ScalarExpr) : ScalarExpr = times 10L (asInt64 (ScalarExpr.Cast(span, LogicalTypes.Duration, false)))
+
+    /// TimeOnly.FromTimeSpan(span): the time `span` after midnight, null where .NET throws (a negative span, a day or more).
+    let internal timeOfSpan (span: ScalarExpr) : ScalarExpr =
+        let micros = asInt64 (ScalarExpr.Cast(span, LogicalTypes.Duration, false))
+        nullUnless [ micros, 0L, TimeOnly.MaxValue.Ticks / 10L ] LogicalTypes.Time (ScalarExpr.Cast(times 1000L micros, LogicalTypes.Time, false))
+
+    let private greatestSpanMicros = TimeSpan.MaxValue.Ticks / 10L
+
+    /// The microseconds of the unit a parameter of TimeSpan.FromDays(days, hours, minutes, seconds, milliseconds,
+    /// microseconds) and its kin (.NET 9) is named for.
+    let internal microsOfPart (name: string) : int64 option =
+        match name with
+        | "days" -> Some 86_400_000_000L
+        | "hours" -> Some 3_600_000_000L
+        | "minutes" -> Some 60_000_000L
+        | "seconds" -> Some 1_000_000L
+        | "milliseconds" -> Some 1000L
+        | "microseconds" -> Some 1L
+        | _ -> None
+
+    /// `TimeSpan.FromDays(days, hours, ...)` of integers: the sum of the parts, each in its unit, null where .NET throws (the
+    /// sum out of a TimeSpan's range). Each part is checked first: then neither its microseconds nor their sum leave 64 bits.
+    let internal spanOfParts (units: int64 list) (parts: ScalarExpr list) : ScalarExpr =
+        let parts = List.map asInt64 parts
+        let each = List.zip parts units |> List.map (fun (part, unit) -> part, -(greatestSpanMicros / unit), greatestSpanMicros / unit)
+        let micros = sumOf units parts
+        nullUnless each LogicalTypes.Duration (nullUnless [ micros, -greatestSpanMicros, greatestSpanMicros ] LogicalTypes.Duration (ScalarExpr.Cast(micros, LogicalTypes.Duration, false)))
+
+    /// `TimeSpan.FromDays(value)` and its kin of a double, as .NET computes it: the value times the unit's ticks, truncated
+    /// to a whole tick, null where .NET throws (NaN, out of range); kept to microseconds as a TimeSpan is here.
+    let internal spanOfReal (ticksPerUnit: int64) (value: ScalarExpr) : ScalarExpr =
+        let real (x: float) = ScalarExpr.Literal(LiteralValue.Float64 x)
+        let ticks = ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Cast(value, LogicalTypes.Float64, false), real (float ticksPerUnit))
+        // The doubles strictly inside the range of a long: the engine's cast of the bound itself would overflow.
+        let inRange =
+            ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Binary(BinaryOp.Gt, ticks, real -9.2233720368547758E18), ScalarExpr.Binary(BinaryOp.Lt, ticks, real 9.2233720368547758E18))
+        let micros = ScalarExpr.Binary(BinaryOp.TruncatedDivide, ScalarExpr.Cast(ticks, LogicalTypes.Int64, false), number 10L)
+        ScalarExpr.Conditional(inRange, ScalarExpr.Cast(micros, LogicalTypes.Duration, false), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Duration))
+
+    /// DateTime.DaysInMonth(year, month): null where .NET throws (a year outside 1 to 9999, a month outside 1 to 12).
+    let internal daysInMonth (year: ScalarExpr) (month: ScalarExpr) : ScalarExpr =
+        let year, month = asInt64 year, asInt64 month
+        let int32 (n: int) = ScalarExpr.Literal(LiteralValue.Int32 n)
+        let is (n: int64) = ScalarExpr.Binary(BinaryOp.Eq, month, number n)
+        let either a b = ScalarExpr.Binary(BinaryOp.Or, a, b)
+        let divides (n: int64) = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Binary(BinaryOp.Modulo, year, number n), number 0L)
+        let leap = either (ScalarExpr.Binary(BinaryOp.And, divides 4L, ScalarExpr.Unary(UnaryOp.Not, divides 100L))) (divides 400L)
+        let days =
+            ScalarExpr.Conditional(
+                is 2L,
+                ScalarExpr.Conditional(leap, int32 29, int32 28),
+                ScalarExpr.Conditional(either (either (is 4L) (is 6L)) (either (is 9L) (is 11L)), int32 30, int32 31))
+        nullUnless [ year, 1L, 9999L; month, 1L, 12L ] LogicalTypes.Int32 days
+
+    /// `dateTime.AddTicks(ticks)`: null where .NET throws (a result outside its range); `resultType` keeps microseconds, which
+    /// the sum is floored to.
+    let internal addTicks (resultType: LogicalType) (dateTime: ScalarExpr) (ticks: ScalarExpr) : ScalarExpr =
+        let epoch = unixEpochDays * microsPerDay
+        let since = asInt64 (ScalarExpr.Cast(dateTime, resultType, false))
+        let ticks = asInt64 ticks
+        let sum = plus since (ScalarExpr.Binary(BinaryOp.FloorDivide, ticks, number 10L))
+        // A count of ticks beyond every date's moves out of range (and its microseconds would wrap the sum).
+        nullUnless [ ticks, -DateTime.MaxValue.Ticks, DateTime.MaxValue.Ticks; sum, -epoch, DateTime.MaxValue.Ticks / 10L - epoch ] resultType (ScalarExpr.Cast(sum, resultType, false))
+
     /// `span / divisor`, the divisor a double (a TimeSpan, rounded to ticks as .NET does) or a TimeSpan (their ratio, a double).
     let internal dividedSpan (span: ScalarExpr) (divisorType: Type) (divisor: ScalarExpr) : ScalarExpr =
         let real (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Float64, false)
@@ -113,6 +191,7 @@ module internal TemporalConstruction =
         | "AddMinutes" -> Some TimeSpan.TicksPerMinute
         | "AddSeconds" -> Some TimeSpan.TicksPerSecond
         | "AddMilliseconds" -> Some TimeSpan.TicksPerMillisecond
+        | "AddMicroseconds" -> Some TimeSpan.TicksPerMicrosecond
         | _ -> None
 
     /// `dateTime.AddDays(amount)` and its kin, `amount` a double, as .NET computes it: whole units and the fraction are

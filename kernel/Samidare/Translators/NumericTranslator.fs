@@ -345,7 +345,19 @@ module internal NumericTranslator =
         | "Log", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a ], LogicalTypes.Float64))
         | "Log10", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 10.0) ], LogicalTypes.Float64))
         | "Log2", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 2.0) ], LogicalTypes.Float64))
-        | "Log", [ x; newBase ] -> t2 x newBase |> Option.map (fun (a, b) -> ScalarExpr.Function(ScalarFunction.Log, [ a; b ], LogicalTypes.Float64))
+        // Math.Log(a, newBase): NaN for a base of 1, and for a base of 0 or +Infinity unless a is 1 (where ln a / ln newBase
+        // is a number).
+        | "Log", [ x; newBase ] ->
+            t2 x newBase
+            |> Option.map (fun (a, b) ->
+                let number (v: float) = ScalarExpr.Literal(LiteralValue.Float64 v)
+                let is (e: ScalarExpr) (v: float) = ScalarExpr.Binary(BinaryOp.Eq, e, number v)
+                let noBase =
+                    ScalarExpr.Binary(
+                        BinaryOp.Or,
+                        is b 1.0,
+                        ScalarExpr.Binary(BinaryOp.And, ScalarExpr.Binary(BinaryOp.NotEq, a, number 1.0), ScalarExpr.Binary(BinaryOp.Or, is b 0.0, is b Double.PositiveInfinity)))
+                ScalarExpr.Conditional(noBase, number Double.NaN, ScalarExpr.Function(ScalarFunction.Log, [ a; b ], LogicalTypes.Float64)))
         | "Sin", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sin, [ a ], LogicalTypes.Float64))
         | "Cos", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cos, [ a ], LogicalTypes.Float64))
         | "Tan", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tan, [ a ], LogicalTypes.Float64))
@@ -357,9 +369,17 @@ module internal NumericTranslator =
         | "Cosh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cosh, [ a ], LogicalTypes.Float64))
         | "Tanh", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Tanh, [ a ], LogicalTypes.Float64))
         | "Pow", [ x; y ] -> t2 x y |> Option.map (fun (a, b) -> ScalarExpr.Binary(BinaryOp.Power, a, b))
-        | "PopCount", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.BitwiseCountOnes, [ a ], LogicalTypes.UInt32))
-        | "LeadingZeroCount", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.BitwiseLeadingZeros, [ a ], LogicalTypes.UInt32))
-        | "TrailingZeroCount", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.BitwiseTrailingZeros, [ a ], LogicalTypes.UInt32))
+        // The engine counts as UInt32; BitOperations gives an int.
+        | ("PopCount" | "LeadingZeroCount" | "TrailingZeroCount"), [ x ] ->
+            let count =
+                match m.Name with
+                | "PopCount" -> ScalarFunction.BitwiseCountOnes
+                | "LeadingZeroCount" -> ScalarFunction.BitwiseLeadingZeros
+                | _ -> ScalarFunction.BitwiseTrailingZeros
+            t1 x
+            |> Option.bind (fun a ->
+                let counted = ScalarExpr.Function(count, [ a ], LogicalTypes.UInt32)
+                if m.ReturnType = typeof<uint32> then Some counted else tryTranslateCast m.ReturnType counted)
         // decimal.ToInt32(d) and its kin are the explicit conversions (truncated, OverflowException out of range).
         | ("ToInt32" | "ToUInt32" | "ToInt64" | "ToUInt64" | "ToSingle" | "ToDouble" | "ToByte" | "ToSByte" | "ToInt16" | "ToUInt16"), [ x ]
             when x.Type = typeof<decimal> ->

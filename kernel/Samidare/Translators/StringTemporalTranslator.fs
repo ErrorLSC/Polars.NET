@@ -108,6 +108,13 @@ module internal StringTemporalTranslator =
         else ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, count, int32 0), int32 0, count)
 
     /// A width to pad to, null (and the padded text with it) where it is negative.
+    /// The new value of a String.Replace: text that may be null reads as "" (a char never is).
+    let private replacementText (newExpr: Expression) (replacement: ScalarExpr) : ScalarExpr =
+        match replacement with
+        | ScalarExpr.Literal(LiteralValue.String _) -> replacement
+        | _ when newExpr.Type = typeof<string> -> ScalarExpr.Coalesce [ replacement; ScalarExpr.Literal(LiteralValue.String "") ]
+        | _ -> replacement
+
     let private paddedWidth (width: ScalarExpr) : ScalarExpr =
         if isNotNegative width then width
         else ScalarExpr.Conditional(atLeastZero width, width, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32))
@@ -314,6 +321,25 @@ module internal StringTemporalTranslator =
                 | Some t, Some p, Some false -> Some(applyOp t p)
                 | _ -> None
 
+        // --- LastIndexOf(value[, comparison]) ---
+        // The first match in the reversed text is the last one: its start counted from the end, less the value's length.
+        | "LastIndexOf", arg :: rest when (arg.Type = typeof<string> || arg.Type = typeof<char>) && rest.Length <= 1 ->
+            let ignoreCase =
+                match rest with
+                | [] -> Some false
+                | [ comparison ] when comparison.Type = typeof<StringComparison> -> tryEvaluateCaseInsensitive comparison
+                | _ -> None
+            match ignoreCase, targetS (), eval ctx arg with
+            | Some folded, Some t, Some p ->
+                let lower e = ScalarExpr.Function(ScalarFunction.ToLower, [ e ], LogicalTypes.String)
+                let t, p = if folded then lower t, lower p else t, p
+                let reversed e = ScalarExpr.Function(ScalarFunction.Reverse, [ e ], LogicalTypes.String)
+                let length e = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ e ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
+                let found = ScalarExpr.Function(ScalarFunction.StrFind, [ reversed t; reversed p; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Int64)
+                let last = ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Binary(BinaryOp.Subtract, length t, length p), found)
+                Some(ScalarExpr.Function(ScalarFunction.FillNull, [ ScalarExpr.Cast(last, LogicalTypes.Int32, false); ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
+            | _ -> None
+
         // --- IndexOfAny ---
         | "IndexOfAny", anyOfExpr :: rest ->
             match tryExtractCharSet anyOfExpr with
@@ -370,13 +396,14 @@ module internal StringTemporalTranslator =
             | _ -> None
 
         // --- Replace ---
+        // A null new value removes what it replaces, as "" (String.Replace).
         | "Replace", [ oldExpr; newExpr ] ->
-            match targetS (), eval ctx oldExpr, eval ctx newExpr with
+            match targetS (), eval ctx oldExpr, eval ctx newExpr |> Option.map (replacementText newExpr) with
             | Some t, Some o, Some n -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ t; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
             | _ -> None
 
         | "Replace", [ oldExpr; newExpr; compExpr ] ->
-            match targetS (), eval ctx newExpr, tryEvaluateCaseInsensitive compExpr with
+            match targetS (), eval ctx newExpr |> Option.map (replacementText newExpr), tryEvaluateCaseInsensitive compExpr with
             | Some t, Some n, Some false ->
                 match eval ctx oldExpr with
                 | Some o -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ t; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
@@ -674,6 +701,32 @@ module internal StringTemporalTranslator =
             | Some t, Some culture, Some(:? string | null as format) -> tryFormattedDate culture target.Type (string format) t
             | _ -> None
 
+        // --- TimeSpan and TimeOnly of a row's values ---
+        | "FromTicks", [ ticks ] when m.DeclaringType = typeof<TimeSpan> ->
+            eval ctx ticks |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.TruncatedDivide, TemporalConstruction.asInt64 t, ScalarExpr.Literal(LiteralValue.Int64 10L)), LogicalTypes.Duration, false))
+        // TimeSpan.FromDays(double) and its kin.
+        | name, [ value ] when m.DeclaringType = typeof<TimeSpan> && name.StartsWith "From" && value.Type = typeof<float> ->
+            match (TemporalConstruction.microsOfPart (name.Substring(4).ToLowerInvariant())), eval ctx value with
+            | Some micros, Some v -> Some(TemporalConstruction.spanOfReal (micros * 10L) v)
+            | _ -> None
+        // TimeSpan.FromDays(int[, int, long...]) and its kin (.NET 9): parts in units named by the parameters.
+        | name, _ :: _ when
+            m.DeclaringType = typeof<TimeSpan>
+            && name.StartsWith "From"
+            && m.GetParameters() |> Array.forall (fun p -> (p.ParameterType = typeof<int> || p.ParameterType = typeof<int64>) && (TemporalConstruction.microsOfPart p.Name).IsSome)
+            ->
+            let units = m.GetParameters() |> Array.map (fun p -> (TemporalConstruction.microsOfPart p.Name).Value) |> List.ofArray
+            let parts = args |> List.choose (eval ctx)
+            if parts.Length = args.Length then Some(TemporalConstruction.spanOfParts units parts) else None
+        | "ToTimeSpan", [] when m.DeclaringType = typeof<TimeOnly> -> targetS () |> Option.map TemporalConstruction.spanOfTime
+        | "FromTimeSpan", [ span ] when m.DeclaringType = typeof<TimeOnly> -> eval ctx span |> Option.map TemporalConstruction.timeOfSpan
+        | "Add", [ span ] when m.DeclaringType = typeof<TimeOnly> && span.Type = typeof<TimeSpan> ->
+            Option.map2 (fun t s -> TemporalConstruction.timeLaterBy t (TemporalConstruction.ticksOfSpan s)) (targetS ()) (eval ctx span)
+        | "DaysInMonth", [ year; month ] when m.DeclaringType = typeof<DateTime> -> Option.map2 TemporalConstruction.daysInMonth (eval ctx year) (eval ctx month)
+        | "AddTicks", [ ticks ] when m.DeclaringType = typeof<DateTime> || m.DeclaringType = typeof<DateTimeOffset> ->
+            let resultType = if m.DeclaringType = typeof<DateTime> then LogicalTypes.Datetime else LogicalTypes.DatetimeUtc
+            Option.map2 (TemporalConstruction.addTicks resultType) (targetS ()) (eval ctx ticks)
+
         | "FromDayNumber", [ days ] when m.DeclaringType = typeof<DateOnly> -> eval ctx days |> Option.map (TemporalConstruction.asInt64 >> TemporalConstruction.dateOfDayNumber)
 
         | "FromDateTime", [ dateTime ] when m.DeclaringType = typeof<DateOnly> ->
@@ -701,7 +754,7 @@ module internal StringTemporalTranslator =
             (m.DeclaringType = typeof<DateTime> || m.DeclaringType = typeof<DateTimeOffset>)
             && amount.Type = typeof<float>
             && (TemporalConstruction.ticksOfUnit addMethod).IsSome
-            && (addMethod = "AddMilliseconds" || (PartialEvaluator.tryEvaluate amount).IsNone)
+            && (addMethod = "AddMilliseconds" || addMethod = "AddMicroseconds" || (PartialEvaluator.tryEvaluate amount).IsNone)
             ->
             let resultType = if m.DeclaringType = typeof<DateTime> then LogicalTypes.Datetime else LogicalTypes.DatetimeUtc
             targetS () |> Option.bind (fun t -> TemporalConstruction.addUnits eval ctx resultType (TemporalConstruction.ticksOfUnit addMethod).Value t amount)
@@ -710,6 +763,14 @@ module internal StringTemporalTranslator =
             match targetS (), PartialEvaluator.tryEvaluate amount with
             | Some time, Some(:? float as amount) ->
                 Some(TemporalConstruction.timeLater time (int64 (amount * float (TemporalConstruction.ticksOfUnit addMethod).Value)))
+            // A row's amount: AddTicks((long)(value * ticks of the unit)); (long)NaN is 0.
+            | Some time, None ->
+                eval ctx amount
+                |> Option.map (fun value ->
+                    let unit = ScalarExpr.Literal(LiteralValue.Float64(float (TemporalConstruction.ticksOfUnit addMethod).Value))
+                    let ticks = ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, value, unit), LogicalTypes.Int64, false)
+                    let ticks = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNan, value), ScalarExpr.Literal(LiteralValue.Int64 0L), ticks)
+                    TemporalConstruction.timeLaterBy time ticks)
             | _ -> None
 
         | "AddDays" | "AddHours" | "AddMinutes" | "AddSeconds" as addOp, [ offsetExpr ] ->

@@ -63,6 +63,7 @@
     <Compile Include="Translators/StringTemporalTranslator.fs" />
     <Compile Include="Translators/NumericTranslator.fs" />
     <Compile Include="Translators/RegexTranslator.fs" />
+    <Compile Include="Translators/BclAliases.fs" />
     <Compile Include="Translators/WindowAndMethodTranslator.fs" />
     <Compile Include="Translators/ListTranslator.fs" />
     <Compile Include="Translators/MapTranslator.fs" />
