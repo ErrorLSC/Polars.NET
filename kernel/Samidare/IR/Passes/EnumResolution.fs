@@ -280,8 +280,31 @@ module internal EnumResolution =
 
     /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`.
     let rec resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =
-        let resolve = resolveScalar schema
-        let typeOf = SchemaInference.inferScalarType schema
+        let types = SchemaInference.inferScalarTypeKnown (ref null) schema
+        resolveShared (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) types schema expr
+
+    /// resolveScalar, each node object resolved once: a subtree in several places (a value read twice) stays one
+    /// object, not a copy per path to it. `typeOf` is the type of an expression over `schema`.
+    and private resolveShared
+        (resolved: System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>)
+        (typeOf: ScalarExpr -> LogicalType)
+        (schema: LogicalSchema)
+        (expr: ScalarExpr)
+        : ScalarExpr =
+        match resolved.TryGetValue expr with
+        | true, done' -> done'
+        | _ ->
+            let result = resolveNode resolved typeOf schema expr
+            resolved.[expr] <- result
+            result
+
+    and private resolveNode
+        (resolved: System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>)
+        (typeOf: ScalarExpr -> LogicalType)
+        (schema: LogicalSchema)
+        (expr: ScalarExpr)
+        : ScalarExpr =
+        let resolve = resolveShared resolved typeOf schema
 
         /// Resolves an enum literal next to an already resolved sibling: an Enum literal beside an Enum, a name beside
         /// names, else its value.

@@ -105,6 +105,7 @@
     <Compile Include="IR/Passes/ProjectionPruning.fs" />
     <Compile Include="IR/Passes/GroupOrderRelaxation.fs" />
     <Compile Include="IR/Passes/JoinReordering.fs" />
+    <Compile Include="IR/Passes/CommonSubexpressions.fs" />
     <Compile Include="IR/Passes/CommonSubplanSharing.fs" />
     <Compile Include="IR/Passes/SemiJoinReduction.fs" />
     <Compile Include="IR/Passes/AntiJoinRecognition.fs" />

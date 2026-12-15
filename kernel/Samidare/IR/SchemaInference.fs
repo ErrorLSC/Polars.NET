@@ -34,7 +34,22 @@ module internal SchemaInference =
     // 1. Scalar Type Inference
     // =========================================================================
 
-    let rec inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType =
+    let rec inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType = inferShared (ref null) schema expr
+
+    /// The type of `expr` over `schema`, for a caller asking about many subtrees of one tree over `schema`: `known`
+    /// (from `typesOfShared`) keeps what was found for the next question.
+    and inferScalarTypeKnown (known: System.Collections.Generic.Dictionary<ScalarExpr, LogicalType> ref) (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType =
+        inferShared known schema expr
+
+    /// inferScalarType, the types of arithmetic (which reads both operands) found once per node object in `arithmetic`
+    /// (made when one is met): a value read twice at each of k levels is one object, but 2^k paths.
+    and private inferShared
+        (arithmetic: System.Collections.Generic.Dictionary<ScalarExpr, LogicalType> ref)
+        (schema: LogicalSchema)
+        (expr: ScalarExpr)
+        : LogicalType =
+        let inferScalarType (other: LogicalSchema) (e: ScalarExpr) =
+            if obj.ReferenceEquals(other, schema) then inferShared arithmetic other e else inferScalarType other e
         match expr with
         | ScalarExpr.Column name ->
             match schema.TryFindField name with
@@ -83,21 +98,28 @@ module internal SchemaInference =
             | BinaryOp.TruncatedDivide
             | BinaryOp.FloorDivide
             | BinaryOp.Power ->
-                let leftType = inferScalarType schema left
-                let rightType = inferScalarType schema right
-
-                if leftType = LogicalTypes.Float64 || rightType = LogicalTypes.Float64 then
-                    LogicalTypes.Float64
-                elif leftType = LogicalTypes.Float32 || rightType = LogicalTypes.Float32 then
-                    LogicalTypes.Float32
-                elif leftType = LogicalTypes.Int64 || rightType = LogicalTypes.Int64 then
-                    LogicalTypes.Int64
-                elif leftType = LogicalTypes.Int32 || rightType = LogicalTypes.Int32 then
-                    LogicalTypes.Int32
-                elif leftType <> LogicalType.Unknown then
-                    leftType
-                else
-                    rightType
+                if isNull arithmetic.Value then
+                    arithmetic.Value <- System.Collections.Generic.Dictionary<ScalarExpr, LogicalType>(HashIdentity.Reference)
+                match arithmetic.Value.TryGetValue expr with
+                | true, known -> known
+                | _ ->
+                    let leftType = inferScalarType schema left
+                    let rightType = inferScalarType schema right
+                    let t =
+                        if leftType = LogicalTypes.Float64 || rightType = LogicalTypes.Float64 then
+                            LogicalTypes.Float64
+                        elif leftType = LogicalTypes.Float32 || rightType = LogicalTypes.Float32 then
+                            LogicalTypes.Float32
+                        elif leftType = LogicalTypes.Int64 || rightType = LogicalTypes.Int64 then
+                            LogicalTypes.Int64
+                        elif leftType = LogicalTypes.Int32 || rightType = LogicalTypes.Int32 then
+                            LogicalTypes.Int32
+                        elif leftType <> LogicalType.Unknown then
+                            leftType
+                        else
+                            rightType
+                    arithmetic.Value.[expr] <- t
+                    t
 
         | ScalarExpr.Function(fn, args, returnType) ->
             if returnType <> LogicalType.Unknown then

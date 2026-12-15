@@ -167,6 +167,7 @@ type QueryCompiler =
                                         resolved
                                     else
                                         resolved
+                                        |> CommonSubexpressions.apply
                                         |> CommonSubplanSharing.apply scope.Backend compiled.Sources
                                         |> LogicalOptimizer.optimizeComplete
                                             Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
@@ -310,6 +311,7 @@ type SqlFrontend =
         let optimized =
             EnumResolution.resolvePlan sql.Plan
             |> RaisingGuards.ofPlan
+            |> CommonSubexpressions.apply
             |> FilterNullSimplification.apply
             |> PredicatePushdown.apply
             |> ConstantFilterFolding.apply

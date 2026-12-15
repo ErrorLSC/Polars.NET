@@ -30,4 +30,5 @@ module internal LogicalOptimizer =
             |> UnionAggregateFlattening.apply
             |> GroupingSetsCascade.apply
             |> GroupOrderRelaxation.applyCollectingUnorderedJoins allowUnstableSort columnStatistics
-        JoinReordering.apply sources unorderedJoins relaxed |> SemiJoinReduction.apply sources
+        // Repeats the passes' substitutions made (chained projections collapsed into one).
+        JoinReordering.apply sources unorderedJoins relaxed |> SemiJoinReduction.apply sources |> CommonSubexpressions.apply

@@ -48,10 +48,31 @@ module RaisingGuards =
         | ScalarExpr.Subquery _ -> condition
         | _ -> ScalarExprOps.mapChildren disarmed condition
 
-    /// `reached`: the conditions (outermost first) under which `expr` is evaluated.
-    let rec private guard (reached: ScalarExpr list) (expr: ScalarExpr) : ScalarExpr =
+    /// Whether a subtree holds a raising node or a subquery (whose plan is guarded): what `guard` changes. Each node
+    /// object is looked at once, so a subtree in several places costs once.
+    let private changesUnder () : ScalarExpr -> bool =
+        let known = System.Collections.Generic.Dictionary<ScalarExpr, bool>(HashIdentity.Reference)
+        let rec changes (expr: ScalarExpr) =
+            match known.TryGetValue expr with
+            | true, answer -> answer
+            | _ ->
+                let answer =
+                    match expr with
+                    | ScalarExpr.Function(fn, _ :: _, _) when isRaising fn -> true
+                    | ScalarExpr.Subquery _ -> true
+                    | _ -> ScalarExprOps.children expr |> List.exists changes
+                known.[expr] <- answer
+                answer
+        changes
+
+    /// `reached`: the conditions (outermost first) under which `expr` is evaluated. `changes` (changesUnder) tells the
+    /// subtrees it leaves as they are, the same objects: a value read in several places stays one.
+    let rec private guard (changes: ScalarExpr -> bool) (reached: ScalarExpr list) (expr: ScalarExpr) : ScalarExpr =
+        let guard = guard changes
+        let guardFallbacks = guardFallbacks changes
         let under extra e = guard (reached @ [ disarmed extra ]) e
         match expr with
+        | _ when not (changes expr) -> expr
         | ScalarExpr.Function(fn, args, t) when isRaising fn && not args.IsEmpty ->
             let args = args |> List.map (guard reached)
             let operands, own = List.splitAt (args.Length - 1) args
@@ -83,7 +104,8 @@ module RaisingGuards =
         | _ -> ScalarExprOps.mapChildren (guard reached) expr
 
     /// Each argument after the first is evaluated only where every earlier one is null.
-    and private guardFallbacks (reached: ScalarExpr list) (exprs: ScalarExpr list) : ScalarExpr list =
+    and private guardFallbacks (changes: ScalarExpr -> bool) (reached: ScalarExpr list) (exprs: ScalarExpr list) : ScalarExpr list =
+        let guard = guard changes
         let folded, _ =
             exprs
             |> List.fold
@@ -95,7 +117,7 @@ module RaisingGuards =
 
     /// Every expression of the plan (subqueries' plans included) with its raising nodes guarded.
     and ofPlan (plan: LogicalPlan) : LogicalPlan =
-        plan |> LogicalPlanOps.mapInputs ofPlan |> LogicalPlanOps.mapExpressions (guard [])
+        plan |> LogicalPlanOps.mapInputs ofPlan |> LogicalPlanOps.mapExpressions (guard (changesUnder ()) [])
 
     /// The expression with its raising nodes guarded.
-    let ofExpr (expr: ScalarExpr) : ScalarExpr = guard [] expr
+    let ofExpr (expr: ScalarExpr) : ScalarExpr = guard (changesUnder ()) [] expr
