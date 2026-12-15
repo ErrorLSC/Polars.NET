@@ -104,4 +104,33 @@ internal static class DecimalScaling
         scaled = bits[3] < 0 ? -(Int128)mantissa : (Int128)mantissa;
         return true;
     }
+
+    private static readonly UInt128 DecimalMantissaLimit = ((UInt128)1 << 96) - 1;
+
+    /// <summary>
+    /// The .NET decimal of <paramref name="unscaled"/> × 10^-<paramref name="scale"/>: where its digits are more than a
+    /// decimal's 96 bits hold, the fraction keeps as many as fit, rounded half to even as .NET's decimal arithmetic rounds
+    /// a result (once, from all the dropped digits). False when the whole part does not fit, or the scale is beyond 28.
+    /// </summary>
+    public static bool TryUnscale(Int128 unscaled, int scale, out decimal value)
+    {
+        value = default;
+        bool negative = unscaled < 0;
+        UInt128 magnitude = negative ? unchecked((UInt128)(-unscaled)) : (UInt128)unscaled;
+        for (int dropped = 0; dropped <= scale; dropped++)
+        {
+            UInt128 kept = magnitude;
+            if (dropped > 0)
+            {
+                UInt128 unit = (UInt128)Kernels.PowersOfTen.Int128s[dropped];
+                (kept, UInt128 rest) = UInt128.DivRem(magnitude, unit);
+                UInt128 half = unit / 2;
+                if (rest > half || rest == half && (kept & 1) == 1) kept++;
+            }
+            if (kept > DecimalMantissaLimit || scale - dropped > 28) continue;
+            value = new decimal((int)(uint)kept, (int)(uint)(kept >> 32), (int)(uint)(kept >> 64), negative, (byte)(scale - dropped));
+            return true;
+        }
+        return false;
+    }
 }

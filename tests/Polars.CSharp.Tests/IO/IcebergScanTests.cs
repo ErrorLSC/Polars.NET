@@ -251,12 +251,23 @@ public sealed class IcebergScanTests
     {
         try
         {
-            return [.. Enumerable.Range(0, (int)all.Height).Select(r => all[r, column]).OfType<object>().Where(v => v is not (double.NaN or float.NaN))];
+            List<object> values = [.. Enumerable.Range(0, (int)all.Height).Select(r => all[r, column]).OfType<object>().Where(v => v is not (double.NaN or float.NaN))];
+            // A decimal of more digits than System.Decimal holds is read rounded to 28 or 29 of them: no value of the
+            // column to compare with.
+            return values.Any(v => v is decimal d && Mantissa(d) >= 1e27m) ? null : values;
         }
         catch (OverflowException)
         {
             return null;
         }
+    }
+
+    /// <summary>The digits of a decimal as a whole number.</summary>
+    private static decimal Mantissa(decimal d)
+    {
+        Span<int> bits = stackalloc int[4];
+        decimal.GetBits(d, bits);
+        return new decimal(bits[0], bits[1], bits[2], false, 0);
     }
 
     /// <summary>A value of a column as a literal of the column's type; null for a type with no literal here.</summary>

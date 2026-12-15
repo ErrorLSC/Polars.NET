@@ -924,7 +924,7 @@ pub extern "C" fn pl_expr_bit_shl(expr_ptr: *mut ExprContext, n: i32) -> *mut Ex
             Ok(Column::from(res_series))
         };
 
-        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(input_field.clone());
+        let output_map = |_input_schema: &Schema, input_field: &Field| crate::utils::known_field(input_field);
 
         let new_expr = ctx.inner.map(function, output_map);
         
@@ -945,7 +945,7 @@ pub extern "C" fn pl_expr_bit_shr(expr_ptr: *mut ExprContext, n: i32) -> *mut Ex
             Ok(Column::from(res_series))
         };
 
-        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(input_field.clone());
+        let output_map = |_input_schema: &Schema, input_field: &Field| crate::utils::known_field(input_field);
 
         let new_expr = ctx.inner.map(function, output_map);
         
@@ -2516,7 +2516,7 @@ pub extern "C" fn pl_expr_inspect(
             unsafe { CStr::from_ptr(fmt_ptr).to_string_lossy().into_owned() } 
         };
 
-        let output_type = |_: &Schema, f: &Field| Ok(f.clone());
+        let output_type = |_: &Schema, f: &Field| crate::utils::known_field(f);
 
         let new_expr = ctx.inner.clone().map_with_fmt_str(
             move |col: Column| {
@@ -2585,7 +2585,7 @@ pub extern "C" fn pl_expr_require_listed_ints(
             Ok(c)
         };
 
-        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(input_field.clone());
+        let output_map = |_input_schema: &Schema, input_field: &Field| crate::utils::known_field(input_field);
 
         let new_expr = ctx.inner.map(function, output_map);
 

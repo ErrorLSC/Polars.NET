@@ -108,7 +108,6 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
     ITypedAccessor<decimal?>, ITypedAccessor<double?>, ITypedAccessor<float?>, ITypedAccessor<long?>, ITypedAccessor<int?>
 {
     private const int MaxDotNetDecimalScale = 28;
-    private static readonly UInt128 MaxDecimalBits = unchecked(((UInt128)1 << 96) - 1);
 
     private Decimal128Array? _array128;
     private Decimal256Array? _array256;
@@ -164,21 +163,9 @@ internal sealed unsafe class DecimalAccessor : TypedColumnAccessor<decimal>,
                 ulong u64 = (ulong)uval;
                 return new decimal((int)u64, (int)(u64 >> 32), 0, isNegative, (byte)_scale);
             }
-            // Beyond 96 bits at the column's scale, trailing zeros of the fraction are dropped (a decimal(38, 18) of
-            // twenty integer digits holds them): the value is the same at a smaller scale.
-            int scale = _scale;
-            while (uval > MaxDecimalBits && scale > 0 && uval % 10 == 0)
-            {
-                uval /= 10;
-                scale--;
-            }
-            if (uval <= MaxDecimalBits)
-            {
-                int low = (int)(uval & 0xFFFF_FFFF);
-                int mid = (int)((uval >> 32) & 0xFFFF_FFFF);
-                int high = (int)((uval >> 64) & 0xFFFF_FFFF);
-                return new decimal(low, mid, high, isNegative, (byte)scale);
-            }
+            // Beyond 96 bits at the column's scale (a decimal(38, 18) of twenty integer digits), the fraction keeps the
+            // digits that fit, rounded as .NET rounds a decimal result.
+            if (Building.DecimalScaling.TryUnscale(val, _scale, out decimal fitted)) return fitted;
 
             throw new OverflowException($"Decimal value with precision {_precision} exceeds the 96-bit capacity of .NET decimal.");
         }

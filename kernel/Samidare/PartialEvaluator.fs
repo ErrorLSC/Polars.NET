@@ -54,10 +54,16 @@ module internal PartialEvaluator =
                 try
                     if targetType.IsEnum then
                         Some(Enum.ToObject(targetType, v))
+                    // A number to another as C# converts it (truncated, wrapped or checked), not as Convert rounds:
+                    // (long)1.5 is 1.
+                    elif ue.Operand.Type.IsPrimitive && targetType.IsPrimitive then
+                        let converted = Expression.MakeUnary(ue.NodeType, Expression.Constant(v, ue.Operand.Type), targetType)
+                        Some(Expression.Lambda<Func<obj>>(Expression.Convert(converted, typeof<obj>)).Compile(true).Invoke())
                     else
                         Some(Convert.ChangeType(v, targetType))
                 with
                 | :? InvalidCastException
+                | :? InvalidOperationException
                 | :? FormatException
                 | :? OverflowException
                 | :? ArgumentException -> None
@@ -113,6 +119,13 @@ module internal PartialEvaluator =
             | Some v -> Some v
             | None ->
                 match expr with
+                // A number the fast path did not convert (a checked conversion that overflows) is no value: its operand
+                // is another number.
+                | :? UnaryExpression as ue when
+                    (ue.NodeType = ExpressionType.Convert || ue.NodeType = ExpressionType.ConvertChecked)
+                    && ue.Operand.Type.IsPrimitive
+                    && (Nullable.GetUnderlyingType ue.Type |> Option.ofObj |> Option.defaultValue ue.Type).IsPrimitive ->
+                    None
                 | :? UnaryExpression as ue when
                     ue.NodeType = ExpressionType.Convert
                     || ue.NodeType = ExpressionType.ConvertChecked

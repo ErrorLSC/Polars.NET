@@ -535,7 +535,11 @@ module internal StringTemporalTranslator =
             | Some t, Some o ->
                 let gtCond = ScalarExpr.Binary(BinaryOp.Gt, t, o)
                 let ltCond = ScalarExpr.Binary(BinaryOp.Lt, t, o)
-                Some(ScalarExpr.Conditional(gtCond, ScalarExpr.Literal(LiteralValue.Int32 1), ScalarExpr.Conditional(ltCond, ScalarExpr.Literal(LiteralValue.Int32 -1), ScalarExpr.Literal(LiteralValue.Int32 0))))
+                let compared = ScalarExpr.Conditional(gtCond, ScalarExpr.Literal(LiteralValue.Int32 1), ScalarExpr.Conditional(ltCond, ScalarExpr.Literal(LiteralValue.Int32 -1), ScalarExpr.Literal(LiteralValue.Int32 0)))
+                // Every string follows null.
+                match o with
+                | ScalarExpr.Literal(LiteralValue.String _) -> Some compared
+                | _ -> Some(ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, o), ScalarExpr.Literal(LiteralValue.Int32 1), compared))
             | _ -> None
 
         // --- Remove ---

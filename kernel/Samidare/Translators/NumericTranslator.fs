@@ -293,7 +293,8 @@ module internal NumericTranslator =
         | "Ceiling", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Ceil, [ a ], LogicalType.Unknown))
         | "Floor", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Floor, [ a ], LogicalType.Unknown))
         | "Truncate", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Truncate, [ a ], LogicalType.Unknown))
-        | "Sign", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Sign, [ a ], LogicalType.Unknown))
+        // An int whatever the number's type (the engine's sign of a float is a float).
+        | "Sign", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.Sign, [ a ], LogicalType.Unknown), LogicalTypes.Int32, false))
         | "Round", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfToEven, [ a ], LogicalType.Unknown))
         | "Round", [ x; mode ] when (match PartialEvaluator.tryEvaluate mode with
                                      | Some(:? MidpointRounding as m) -> m = MidpointRounding.ToNegativeInfinity || m = MidpointRounding.ToPositiveInfinity

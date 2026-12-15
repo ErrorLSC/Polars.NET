@@ -96,7 +96,7 @@ pub extern "C" fn pl_expr_map(
         let output_map = move |_input_schema: &Schema, input_field: &Field| -> PolarsResult<Field> {
             match &target_dtype_owned {
                 // Unknown means keep Identity
-                DataType::Unknown(_) => Ok(input_field.clone()),
+                DataType::Unknown(_) => crate::utils::known_field(input_field),
                 
                 known_dtype => Ok(Field::new(input_field.name().clone(), known_dtype.clone())),
             }
@@ -142,7 +142,7 @@ pub extern "C" fn pl_expr_apply(
         let output_map = move |_input_schema: &Schema, input_field: &Field| -> PolarsResult<Field> {
             match &target_dtype_owned {
                 // Unknown means keep Identity
-                DataType::Unknown(_) => Ok(input_field.clone()),
+                DataType::Unknown(_) => crate::utils::known_field(input_field),
                 
                 known_dtype => Ok(Field::new(input_field.name().clone(), known_dtype.clone())),
             }

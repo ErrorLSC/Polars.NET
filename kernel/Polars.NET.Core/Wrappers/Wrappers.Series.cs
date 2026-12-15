@@ -1106,8 +1106,6 @@ public readonly partial struct PolarsWrapper
     // Maximum scale supported natively by System.Decimal
     private const int MaxDotNetDecimalScale = 28;
 
-    // Max absolute value that can fit into a 96-bit System.Decimal mantissa (2^96 - 1)
-    private static readonly UInt128 MaxDecimalBits = unchecked(((UInt128)1 << 96) - 1);
     /// <summary>
     /// Reads a decimal physical value directly and reconstructs it into a .NET decimal.
     /// Bypasses string conversion and arithmetic division for maximum throughput.
@@ -1129,21 +1127,10 @@ public readonly partial struct PolarsWrapper
             throw new OverflowException($"Decimal scale {scale} exceeds the maximum supported .NET decimal scale (28).");
         }
 
-        bool isNegative = val < 0;
-        UInt128 uval = isNegative ? unchecked((UInt128)(-val)) : unchecked((UInt128)val);
-
-        // 2. Precision & 96-bit mantissa range check
-        if (uval > MaxDecimalBits)
-        {
-            throw new OverflowException($"Decimal value with precision {precision} exceeds the 96-bit capacity of .NET decimal.");
-        }
-
-        // 3. Direct zero-division bit decomposition into low, mid, and high 32-bit words
-        int low = (int)(uval & 0xFFFF_FFFF);
-        int mid = (int)((uval >> 32) & 0xFFFF_FFFF);
-        int high = (int)((uval >> 64) & 0xFFFF_FFFF);
-
-        return new decimal(low, mid, high, isNegative, (byte)scale);
+        // 2. Digits beyond a decimal's 96 bits: the fraction keeps those that fit, rounded as .NET rounds a decimal result.
+        return Kaminari.Sazanami.Data.Building.DecimalScaling.TryUnscale(val, scale, out decimal value)
+            ? value
+            : throw new OverflowException($"Decimal value with precision {precision} exceeds the 96-bit capacity of .NET decimal.");
     }
     // Date: Days since 1970-01-01
     public static DateOnly SeriesGetDateFast(SeriesHandle s, long idx)

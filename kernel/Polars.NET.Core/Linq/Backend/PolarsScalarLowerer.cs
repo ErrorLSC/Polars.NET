@@ -764,6 +764,13 @@ internal static class PolarsScalarLowerer
             // The engine's calendar offset clamps the day to the month's last.
             case ({ IsDtOffsetMonths: true }, [var e, ScalarExpr.Literal { value: LiteralValue.Int32 months }]):
                 return PolarsWrapper.DtOffsetBy(L(e), PolarsWrapper.Lit($"{months.Item}mo"));
+            // Each row's months, as the offset's text: null months are a null offset (a concatenation in .NET's way reads them as "").
+            case ({ IsDtOffsetMonths: true }, [var e, var months]):
+            {
+                using var text = PolarsVocabulary.ToDataTypeHandle(LogicalTypes.String);
+                var count = PolarsWrapper.ExprCast(L(months), PolarsWrapper.DataTypeExprFromDataType(text), strict: false, wrapNumerical: false);
+                return PolarsWrapper.DtOffsetBy(L(e), PolarsWrapper.ConcatString([count, PolarsWrapper.Lit("mo")], "", ignoreNulls: false));
+            }
             // The instant's wall clock in the zone, the zone then dropped.
             case (ScalarFunction.DtInZone zone, [var e]):
                 return PolarsWrapper.DtReplaceTimeZone(PolarsWrapper.DtConvertTimeZone(L(e), zone.zone), null, PolarsWrapper.Lit("raise"), PlNonExistent.Raise);

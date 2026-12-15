@@ -721,7 +721,9 @@ For `double`, `float` and `Half`:
   `(byte)300.5 == 255`. On .NET 10 and earlier, LINQ to Objects wraps for targets narrower than `int`
   (`(byte)-2.7 == 254`); the provider deliberately follows .NET 11 on every runtime.
 * `decimal` values are fixed-point in Polars. A decimal division keeps 18 fractional digits (C# keeps up to 28
-  significant digits), and a value carries its column's scale, so `ToString()` may print `2.500` for `2.5m`.
+  significant digits), and a value carries its column's scale, so `ToString()` may print `2.500` for `2.5m`. A value
+  with more digits than `System.Decimal` holds (twenty integer digits and eighteen places) is read with the places
+  that fit, rounded half to even, as .NET rounds a decimal result.
 * Conversions between `decimal` and `double` / `float` follow .NET 11 on every runtime. `(double)m` and `(float)m`
   give the nearest value, rounded once. `(decimal)x` converts the exact binary value of `x` (`(decimal)0.1f` is
   `0.100000001490116119`, where .NET 10 gave `0.1`) and keeps 18 fractional digits, rounded as

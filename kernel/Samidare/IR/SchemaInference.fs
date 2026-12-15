@@ -116,7 +116,13 @@ module internal SchemaInference =
                 | ScalarFunction.ForwardFill
                 | ScalarFunction.MinBy
                 | ScalarFunction.MaxBy
-                | ScalarFunction.Filter ->
+                | ScalarFunction.Filter
+                // A number rounded or made positive keeps its type: a decimal stays a decimal (its Average too).
+                | ScalarFunction.Abs
+                | ScalarFunction.Round _
+                | ScalarFunction.Floor
+                | ScalarFunction.Ceil
+                | ScalarFunction.Truncate ->
                     match args with
                     | left :: _ -> inferScalarType schema left
                     | [] -> LogicalType.Unknown

@@ -252,7 +252,7 @@ module internal EnumResolution =
     /// Whether a long expression only takes the values of literals below 2^31 in magnitude (`test ? 1L : 0L`).
     let rec private isSmallLongLiterals (expr: ScalarExpr) =
         match expr with
-        | ScalarExpr.Literal(LiteralValue.Int64 value) -> abs value < (1L <<< 31)
+        | ScalarExpr.Literal(LiteralValue.Int64 value) -> -(1L <<< 31) < value && value < (1L <<< 31)
         | ScalarExpr.Conditional(_, whenTrue, whenFalse) -> isSmallLongLiterals whenTrue && isSmallLongLiterals whenFalse
         | ScalarExpr.Alias(inner, _) -> isSmallLongLiterals inner
         | _ -> false
@@ -487,6 +487,14 @@ module internal EnumResolution =
         // A checked sum resolved before (a plan resolved again under a scalar terminal).
         | ScalarExpr.Function(ScalarFunction.AssertCount check, _, _) when check.TooMany = overflow -> expr
         | ScalarExpr.Function(fn, args, t) -> ScalarExpr.Function(fn, args |> List.map resolve, t)
+        // .NET sums and averages floats in a double, made a float at the end; the engine adds them as floats.
+        | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull | AggKind.Mean) as kind, Some inner, distinct) when
+            (match typeOf inner with
+             | LogicalType.Arrow(:? Apache.Arrow.Types.FloatType) -> true
+             | _ -> false)
+            ->
+            let wide = ScalarExpr.Aggregation(kind, Some(ScalarExpr.Cast(resolve inner, LogicalTypes.Float64, false)), distinct)
+            ScalarExpr.Cast(wide, LogicalTypes.Float32, false)
         // .NET Average of decimals is a decimal; the engine's mean of decimals is a float. Sum / count keeps it
         // decimal (18 fractional digits), and no values divide by a null count rather than by zero.
         | ScalarExpr.Aggregation(AggKind.Mean, Some inner, false) when

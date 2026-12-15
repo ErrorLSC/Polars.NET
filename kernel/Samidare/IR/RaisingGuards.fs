@@ -32,9 +32,25 @@ module RaisingGuards =
         | [] -> ScalarExprOps.unguarded
         | first :: rest -> rest |> List.fold (fun acc c -> ScalarExpr.Binary(BinaryOp.And, acc, c)) first
 
+    /// A condition as a guard computes it: its raising nodes as the values they give where they do not raise, as
+    /// they are checked where the condition itself is evaluated (a row they fail fails there). A copy of a guarded
+    /// condition would carry its guards, and those theirs, into each node below it: twice the size for each level of
+    /// conditions over a repeated value.
+    let rec private disarmed (condition: ScalarExpr) : ScalarExpr =
+        match condition with
+        | ScalarExpr.Function((ScalarFunction.CheckedNarrow | ScalarFunction.CheckedRescale | ScalarFunction.CheckedCast), [ value; _ ], t) when t <> LogicalType.Unknown ->
+            ScalarExpr.Cast(disarmed value, t, false)
+        | ScalarExpr.Function(ScalarFunction.RequireListed _, [ value; _ ], _) -> disarmed value
+        | ScalarExpr.Function(ScalarFunction.AssertCount _, [ _; value; _ ], _) -> disarmed value
+        | ScalarExpr.Aggregation _
+        | ScalarExpr.Window _
+        | ScalarExpr.SortBy _
+        | ScalarExpr.Subquery _ -> condition
+        | _ -> ScalarExprOps.mapChildren disarmed condition
+
     /// `reached`: the conditions (outermost first) under which `expr` is evaluated.
     let rec private guard (reached: ScalarExpr list) (expr: ScalarExpr) : ScalarExpr =
-        let under extra e = guard (reached @ [ extra ]) e
+        let under extra e = guard (reached @ [ disarmed extra ]) e
         match expr with
         | ScalarExpr.Function(fn, args, t) when isRaising fn && not args.IsEmpty ->
             let args = args |> List.map (guard reached)
@@ -73,7 +89,7 @@ module RaisingGuards =
             |> List.fold
                 (fun (acc, earlier) e ->
                     let e = guard (reached @ earlier) e
-                    e :: acc, earlier @ [ ScalarExpr.Unary(UnaryOp.IsNull, e) ])
+                    e :: acc, earlier @ [ ScalarExpr.Unary(UnaryOp.IsNull, disarmed e) ])
                 ([], [])
         List.rev folded
 

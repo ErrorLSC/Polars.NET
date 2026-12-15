@@ -276,3 +276,9 @@ impl Drop for GcHandleGuard {
         }
     }
 }
+
+/// The input's field as the output of a function that keeps its type, a literal's dynamic type made concrete:
+/// the planner refuses an anonymous function whose output type is unknown (`when(c).then(1).otherwise(-1)` << 3).
+pub fn known_field(field: &polars::prelude::Field) -> polars::prelude::PolarsResult<polars::prelude::Field> {
+    Ok(polars::prelude::Field::new(field.name().clone(), field.dtype().clone().materialize_unknown(true)?))
+}
