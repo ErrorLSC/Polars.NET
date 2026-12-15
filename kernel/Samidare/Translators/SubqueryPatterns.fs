@@ -103,6 +103,19 @@ module internal SubqueryPatterns =
                 TranslationContext.Scalar(paramName, colNames.[0])
             else
                 TranslationContext.EntityWithCols(paramName, colNames)
+        // A pair whose objects are each held in a column of its member's name (rows a Concat or Union packed): its
+        // members are columns, not the two sides of a join laid out flat.
+        elif
+            elemType.IsGenericType
+            && (elemType.Name.StartsWith "ValueTuple`2" || elemType.Name.StartsWith "Tuple`2")
+            && (let members =
+                    Array.append
+                        (ClrTypeHelper.GetModelProperties elemType |> Array.map (fun p -> p.Name, p.PropertyType))
+                        (elemType.GetFields(BindingFlags.Public ||| BindingFlags.Instance) |> Array.map (fun f -> f.Name, f.FieldType))
+                let objects = members |> Array.filter (fun (_, t) -> not (ClrTypeHelper.IsScalarType t))
+                objects.Length > 0 && objects |> Array.forall (fun (name, _) -> List.contains name colNames))
+        then
+            TranslationContext.EntityWithCols(paramName, colNames)
         elif
             elemType.IsGenericType
             && (elemType.Name.StartsWith "ValueTuple`2"
