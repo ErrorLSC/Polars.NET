@@ -127,4 +127,12 @@ let ends: End[] =
         R.T(fun m t y -> m.Select(fun x -> x.O).Concat(t.Select(fun x -> x.O)))
         R.T(fun m t y -> m.Select(fun x -> x.P).Except(t.Select(fun x -> x.P)))
         R.T(fun m t y -> query { for x in m do select (if x.P.X > 1 then Ok x.Id else Error x.P.Y) })
+        // Leftovers, 2026-12-15: an option of an option, DistinctBy and Zip after any maker, lists of records, struct keys.
+        R.T(fun m t y -> query { for x in m do groupBy x.O into g; select (g.Key |> Option.map (fun p -> p.Y), g.Count()) })
+        R.T(fun m t y -> query { for x in m do select (x.Id, x.O |> Option.map (fun p -> p.Y)) })
+        R.T(fun m t y -> m.DistinctBy(fun x -> x.L))
+        R.T(fun m t y -> m.DistinctBy(fun x -> x.P).Select(fun x -> x.Id))
+        R.T(fun m t y -> m.Zip(t, fun a b -> (a.Id, b.L, a.P = b.P)))
+        R.T(fun m t y -> query { for x in m do groupBy (struct (x.P.X, x.L)) into g; select (g.Key, g.Count()) })
+        R.T(fun m t y -> query { for x in m do select (x.Id, [ x.P; { X = 0; Y = x.L } ]) })
     |]

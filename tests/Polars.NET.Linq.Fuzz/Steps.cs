@@ -95,6 +95,11 @@ public static class Steps
             G(g => from h in g from x in h select new { x.Id, R = h.Count(z => z.D > x.D), P = h.Where(z => z.Id < x.Id).Max(z => (int?)z.K) }), G(g => from h in g from x in h where h.Count(z => z.K > x.K) < 2 orderby x.Id select new { x.Id, h.Key }), G(g => g.SelectMany(h => h.Where(x => !h.Any(z => z.Id > x.Id)))), G(g => g.SelectMany(h => h.OrderBy(x => x.T).ThenBy(x => x.Id).Take(2), (h, x) => new { h.Key, x.T })), G(g => g.SelectMany(h => h.Select(x => new { x.Id, N = h.Count() }))), G(g => g.SelectMany(h => h.TakeLast(1)).Count()), G(g => g.SelectMany(h => h.Skip(1)).OrderBy(x => x.Id).Select(x => x.Id)),
             G(g => g.Select(h => new { h.Key, Of = new { N = h.Count(), T = h.Max(x => x.T) } }).OrderBy(p => p.Of.N).ThenBy(p => p.Of.T)), G(g => g.Select(h => new { h.Key, P = h.Count() > 1 ? new Pair(h.Count(), h.Min(x => x.S)) : null }).Where(p => p.P == null || p.P.A > 2)), G(g => g.Select(h => h.Count() > 1 ? h.OrderBy(x => x.D).ThenBy(x => x.Id).First() : null)), G(g => g.Select(h => h.Where(x => x.K > 2).FirstOrDefault())), G(g => g.Select(h => h.Where(x => x.K > 2).FirstOrDefault() ?? h.First())), G(g => g.Select(h => new { h.Key, N = h.Count() }).GroupBy(p => p.N).Select(h => new { h.Key, C = h.Count() })),
             G(g => g.Select(h => new { h.Key, G = h.GroupBy(x => x.B).Count(), C = h.CountBy(x => x.S).Count() })), G(g => g.Select(h => new { h, N = h.Count() }).Where(p => p.N > 1).Select(p => new { p.h.Key, p.N })), G(g => g.Select(h => new { h, N = h.Count() })), G(g => g.Select(h => new { h.Key, N = h.Count() }).Concat(g.Select(h => new { h.Key, N = -1 }))), G(g => g.Select(h => new { h.Key, N = h.Count() }).Distinct()), G(g => g.Select(h => new { h.Key, N = h.Count() }).Contains(null!)),
+            // Leftovers, 2026-12-15: a group's own elements, pairs, and orders by a count within the group.
+            G(g => g.Select(h => new { h.Key, C = h.Contains(h.First()), M = h.Contains(new Sale(-1, 0, null, 0, null, "", null, Level.Low, false, default)) })),
+            G(g => g.SelectMany(h => h.SelectMany(a => h), (h, b) => new { h.Key, b.Id })),
+            G(g => g.Select(h => new { h.Key, Ids = h.OrderBy(x => h.Count(z => z.K > x.K)).ThenBy(x => x.Id).Select(x => x.Id).ToList() })),
+            G(g => from h in g from x in h orderby h.Count(z => z.D > x.D), x.Id select new { h.Key, x.Id }),
         ];
     }
 
@@ -107,6 +112,13 @@ public static class Steps
             J(j => j), J(j => j.Where(p => p.B == null).Select(p => p.A.Id)), J(j => j.Select(p => p.B)), J(j => j.Select(p => p.B).Distinct()), J(j => j.Select(p => new { p.A.Id, N = p.B == null ? null : new Pair(p.B.Id, p.B.Name) })), J(j => j.Select(p => new { p.A.Id, S = p.B ?? new Shop(0, "-", null) })), J(j => j.Select(p => (p.B ?? new Shop(0, "-", null)).Name)), J(j => j.OrderBy(p => p.B == null).ThenByDescending(p => p.A.Id).Select(p => new { p.A.Id, p.B })),
             J(j => j.GroupBy(p => p.B)), J(j => j.GroupBy(p => p.B).Select(g => new { g.Key, N = g.Count() })), J(j => j.GroupBy(p => p.B).Where(g => g.Key != null).Select(g => new { g.Key!.Name, M = g.Max(p => p.A.Id) })), J(j => j.GroupBy(p => new { p.B, Own = p.A.B }).Select(g => new { g.Key, N = g.Count() })), J(j => j.GroupBy(p => p.B, p => p.A.Id).Select(g => new { W = g.Key == null ? -1 : g.Key.Id, S = g.Sum() })), J(j => from g in j.GroupBy(p => p.B) from a in g from b in g where a.A.Id < b.A.Id select new { g.Key, A = a.A.Id, B = b.A.Id }),
             J(j => j.GroupBy(p => p.A.N).Select(g => new { g.Key, C = g.Count(p => p.B != null), F = g.OrderBy(p => p.A.Id).First().B })), J(j => j.DistinctBy(p => p.B).Select(p => p.A.Id)), J(j => j.DistinctBy(p => new { p.B, Own = p.A.B }).Select(p => p.A.Id)), J(j => j.CountBy(p => p.B == null).OrderBy(p => p.Key)), J(j => j.Count(p => p.B == null)), J(j => j.First(p => p.B == null).A), J(j => j.Any(p => p.B != null && p.B.W == null)), J(j => j.Skip(1).Take(5).Reverse()), J(j => j.Select((p, i) => new { i, p.B })), J(j => j.MaxBy(p => p.A.Id)),
+            // Leftovers, 2026-12-15: an object a coalesce makes, joins on a shop that may be missing, rows grouped by themselves.
+            J(j => from p in j let m = p.B ?? new Shop(-1, "none", null) select new { p.A.Id, m.Name, m.W }),
+            J(j => from p in j let m = p.B ?? new Shop(p.A.K, "made", p.A.N) where m.W != null select new { p.A.Id, m }),
+            J(j => from a in j join b in j on a.B equals b.B select new { A = a.A.Id, B = b.A.Id }),
+            // A composite key with a null never matches (docs, linq.md): only rows with a shop.
+            J(j => from a in j where a.B != null join b in j on new { a.B, a.A.K } equals new { b.B, b.A.K } select new { A = a.A.Id, B = b.A.Id }),
+            J(j => j.Where(p => p.B != null && p.A.K > 1).GroupBy(p => p).Select(g => new { g.Key.A.Id, N = g.Count() })),
         ];
     }
 

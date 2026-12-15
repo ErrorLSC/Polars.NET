@@ -22,6 +22,10 @@ type Shop = { Id: int; Name: string; W: int option }
 
 type Pair = { X: int; Y: string option }
 
+/// A key made of values, held in place.
+[<Struct>]
+type Key2 = { SK: int; SB: bool }
+
 /// Rows made by queries.
 type Made = { Id: int; A: int option; L: string option; C: float; P: Pair; O: Pair option; G: int * string }
 

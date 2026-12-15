@@ -93,4 +93,9 @@ let ends: End[] =
         L.T(fun i y -> query { for x in i do maxBy x.At.Y })
         L.T(fun i y -> query { for x in i do select (x.Id, query { for k in y do where (List.contains k.Name x.Tags); count }) })
         L.T(fun i y -> query { for x in i do select (x.Id, query { for k in y do where (Array.contains k.Id x.Nums); select k.Name } |> Seq.toList) })
+        // Leftovers, 2026-12-15: sets and maps of a row's lists, lists of records, struct keys holding records.
+        L.T(fun i y -> query { for x in i do select (x.Id, Set.ofList x.Tags) })
+        L.T(fun i y -> query { for x in i do select (x.Id, x.Tags |> List.map (fun t -> t, x.K) |> Map.ofList) })
+        L.T(fun i y -> query { for x in i do select (x.Id, [ x.At ] @ Option.toList x.Maybe) })
+        L.T(fun i y -> query { for x in i do groupBy (struct (x.K, x.At)) into g; select (g.Key, g.Count()) })
     |]
