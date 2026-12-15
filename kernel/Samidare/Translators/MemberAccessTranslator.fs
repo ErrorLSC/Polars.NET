@@ -141,36 +141,41 @@ module internal MemberAccessTranslator =
             | MemberAccess(target, m) when not (isNull target) && not (isNullableHasValue m) && target.Type = typeof<TimeSpan> ->
                 let t () = eval ctx target
 
-                // A TimeSpan component is its whole count of the unit, truncated, with the carry into the next unit removed.
-                let part (total: ScalarFunction) (unitsPerNext: int64 option) =
-                    t ()
+                // As .NET has them, of the span's ticks: a component is its whole count of the unit, truncated, with the
+                // carry into the next unit removed; a total is the ticks as a double over the unit's (the engine's totals of
+                // microseconds were a unit in the last place off).
+                let ticks () = t () |> Option.map TemporalConstruction.ticksOfSpan
+                let int64 (n: int64) = ScalarExpr.Literal(LiteralValue.Int64 n)
+                let part (ticksPerUnit: int64) (unitsPerNext: int64 option) =
+                    ticks ()
                     |> Option.map (fun x ->
-                        let whole = ScalarExpr.Cast(ScalarExpr.Function(total, [ x ], LogicalTypes.Float64), LogicalTypes.Int64, false)
+                        let whole = ScalarExpr.Binary(BinaryOp.TruncatedDivide, x, int64 ticksPerUnit)
                         let value =
                             match unitsPerNext with
-                            | Some n -> ScalarExpr.Binary(BinaryOp.Modulo, whole, ScalarExpr.Literal(LiteralValue.Int64 n))
+                            | Some n -> ScalarExpr.Binary(BinaryOp.Modulo, whole, int64 n)
                             | None -> whole
                         ScalarExpr.Cast(value, LogicalTypes.Int32, false))
+                let total (op: BinaryOp) (factor: float) =
+                    ticks ()
+                    |> Option.map (fun x -> ScalarExpr.Binary(op, ScalarExpr.Cast(x, LogicalTypes.Float64, false), ScalarExpr.Literal(LiteralValue.Float64 factor)))
+                let over (ticksPerUnit: int64) = total BinaryOp.Divide (float ticksPerUnit)
 
                 match m.Name with
-                | "Ticks" -> t () |> Option.map TemporalConstruction.ticksOfSpan
-                | "TotalDays" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalDays, [ x ], LogicalTypes.Float64))
-                | "TotalHours" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalHours, [ x ], LogicalTypes.Float64))
-                | "TotalMinutes" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalMinutes, [ x ], LogicalTypes.Float64))
-                | "TotalSeconds" -> t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalSeconds, [ x ], LogicalTypes.Float64))
-                | "TotalMilliseconds" ->
-                    t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalMilliseconds, [ x ], LogicalTypes.Float64))
-                | "TotalMicroseconds" ->
-                    t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalMicroseconds, [ x ], LogicalTypes.Float64))
-                | "TotalNanoseconds" ->
-                    t () |> Option.map (fun x -> ScalarExpr.Function(ScalarFunction.DtTotalNanoseconds, [ x ], LogicalTypes.Float64))
-                | "Days" -> part ScalarFunction.DtTotalDays None
-                | "Hours" -> part ScalarFunction.DtTotalHours (Some 24L)
-                | "Minutes" -> part ScalarFunction.DtTotalMinutes (Some 60L)
-                | "Seconds" -> part ScalarFunction.DtTotalSeconds (Some 60L)
-                | "Milliseconds" -> part ScalarFunction.DtTotalMilliseconds (Some 1000L)
-                | "Microseconds" -> part ScalarFunction.DtTotalMicroseconds (Some 1000L)
-                | "Nanoseconds" -> part ScalarFunction.DtTotalNanoseconds (Some 1000L)
+                | "Ticks" -> ticks ()
+                | "TotalDays" -> over TimeSpan.TicksPerDay
+                | "TotalHours" -> over TimeSpan.TicksPerHour
+                | "TotalMinutes" -> over TimeSpan.TicksPerMinute
+                | "TotalSeconds" -> over TimeSpan.TicksPerSecond
+                | "TotalMilliseconds" -> over TimeSpan.TicksPerMillisecond
+                | "TotalMicroseconds" -> over TimeSpan.TicksPerMicrosecond
+                | "TotalNanoseconds" -> total BinaryOp.Multiply 100.0
+                | "Days" -> part TimeSpan.TicksPerDay None
+                | "Hours" -> part TimeSpan.TicksPerHour (Some 24L)
+                | "Minutes" -> part TimeSpan.TicksPerMinute (Some 60L)
+                | "Seconds" -> part TimeSpan.TicksPerSecond (Some 60L)
+                | "Milliseconds" -> part TimeSpan.TicksPerMillisecond (Some 1000L)
+                | "Microseconds" -> part TimeSpan.TicksPerMicrosecond (Some 1000L)
+                | "Nanoseconds" -> ticks () |> Option.map (fun x -> ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Binary(BinaryOp.Modulo, x, int64 10L), int64 100L), LogicalTypes.Int32, false))
                 | _ -> None
 
             // Translate Nullable<T>.HasValue directly to is_not_null()

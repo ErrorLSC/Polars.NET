@@ -535,6 +535,9 @@ type ScalarFunction =
     /// eight of which .NET stores group by group from the last, have another. Its own inverse: the key of a key is the
     /// Guid. Null for null.
     | GuidOrderKey
+    /// `[value]` over Guids: .NET's text of each, `value.ToString(format)`, `format` one of 'D', 'N', 'B', 'P' (hex digits in
+    /// lower case). Null for null.
+    | GuidText of format: char
     /// `[value; guard]`: the value when it is null or one of `values`; otherwise the query fails with `message`, its
     /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
     /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
@@ -756,6 +759,7 @@ type ScalarFunction =
         | ScalarFunction.RequireListed _ -> "require_listed"
         | ScalarFunction.FloatOrderKey -> "float_order_key"
         | ScalarFunction.GuidOrderKey -> "guid_order_key"
+        | ScalarFunction.GuidText _ -> "guid_text"
         | ScalarFunction.Custom name -> name
 
     static member FromString(str: string) : ScalarFunction =

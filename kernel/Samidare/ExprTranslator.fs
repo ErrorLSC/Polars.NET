@@ -137,6 +137,29 @@ module internal ExprTranslator =
                     | _ -> false)
                 ->
                 eval ctx (if isNull target then args.Head else target)
+            // A Guid's text in a standard format (D, N, B, P; "" and null are D).
+            | MethodCall(m, target, args) when m.Name = "ToString" && not (isNull target) && target.Type = typeof<Guid> && args.Length <= 2 ->
+                let format =
+                    match args with
+                    | [] -> Some 'D'
+                    | format :: _ when format.Type = typeof<string> ->
+                        match PartialEvaluator.tryEvaluate format with
+                        | Some null -> Some 'D'
+                        | Some(:? string as f) when f = "" -> Some 'D'
+                        | Some(:? string as f) when f.Length = 1 && "DNBPdnbp".Contains f -> Some(Char.ToUpperInvariant f[0])
+                        | _ -> None
+                    | _ -> None
+                match format, eval ctx target with
+                | Some f, Some g -> Some(ScalarExpr.Function(ScalarFunction.GuidText f, [ g ], LogicalTypes.String))
+                | _ -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
+            // Guid.CompareTo: -1, 0 or 1 by their order keys.
+            | MethodCall(m, target, [ other ]) when m.Name = "CompareTo" && not (isNull target) && target.Type = typeof<Guid> && other.Type = typeof<Guid> ->
+                match eval ctx target, eval ctx other with
+                | Some a, Some b ->
+                    let a, b = ScalarExprOps.guidOrderKey a, ScalarExprOps.guidOrderKey b
+                    let number (n: int) = ScalarExpr.Literal(LiteralValue.Int32 n)
+                    Some(ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, a, b), number 1, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, a, b), number -1, number 0)))
+                | _ -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
             | MethodCall(m, target, args) ->
                 match WindowAndMethodTranslator.translateMethodCall eval ctx m target args with
                 | Some s -> Some s

@@ -17,7 +17,9 @@ public record Val(
 public record Out<T>(int Id, T V);
 
 // Left out, as documented differences (linq.md): the text of a decimal (its column's scale), a capital of several characters
-// (ß is SS), the value of a culture's CompareTo beyond its sign; decimals are compared to 15 places (a division keeps 18).
+// (ß is SS), the value of a culture's CompareTo beyond its sign; decimals are compared to 14 places (a division keeps 18,
+// and a remainder of a quotient moves the error up); a TimeSpan whole milliseconds or seconds where a template makes one of
+// ticks or of a double (a duration column keeps microseconds).
 
 /// <summary>
 /// Expressions over values of every kind (numbers of each size, decimals, text, characters, enums, dates, times, spans, Guids,
@@ -239,8 +241,8 @@ public static class Scalars
         F((TimeOnly a, TimeOnly b) => a.CompareTo(b)), F((TimeOnly t) => t.ToString("HH:mm")), F((long l) => new TimeOnly(Math.Abs(l % (TimeSpan.TicksPerDay / 10)) * 10)), F((TimeOnly t) => t.ToTimeSpan().TotalSeconds),
         F((TimeSpan s) => s.Ticks / 10), F((TimeSpan s) => s.Negate()), F((TimeSpan a, TimeSpan b) => a.Add(b)), F((TimeSpan a, TimeSpan b) => a.Subtract(b)), F((TimeSpan a, TimeSpan b) => a.CompareTo(b)),
         F((TimeSpan a, TimeSpan b) => TimeSpan.Compare(a, b)), F((TimeSpan s) => s.Seconds), F((TimeSpan s) => s.Milliseconds), F((TimeSpan s) => s.TotalMilliseconds), F((TimeSpan s) => s * 1.5),
-        F((TimeSpan a, TimeSpan b) => b == TimeSpan.Zero ? 0 : a / b), F((int a) => TimeSpan.FromHours(a % 100)), F((int a) => TimeSpan.FromSeconds(a % 100000)), F((double d) => TimeSpan.FromSeconds(Math.Clamp(d, -1e6, 1e6))),
-        F((int a) => TimeSpan.FromMilliseconds(a % 100000)), F((long l) => TimeSpan.FromTicks(l % 100_000_000_000 * 10)), F((int a) => TimeSpan.FromDays(a % 1000, a % 24)), F((long l) => new TimeSpan(l % 100_000_000_000 * 10)),
+        F((TimeSpan a, TimeSpan b) => b == TimeSpan.Zero ? 0 : a / b), F((int a) => TimeSpan.FromHours(a % 100)), F((int a) => TimeSpan.FromSeconds(a % 100000)), F((double d) => TimeSpan.FromSeconds(Math.Round(Math.Clamp(d, -1e6, 1e6), 3))),
+        F((int a) => TimeSpan.FromMilliseconds(a % 100000)), F((long l) => TimeSpan.FromTicks(l % 1_000_000_000 * 10_000)), F((int a) => TimeSpan.FromDays(a % 1000, a % 24)), F((long l) => new TimeSpan(l % 1_000_000_000 * 10_000)),
         F((TimeSpan s) => s.ToString("c")), F((TimeSpan s) => s.ToString(@"hh\:mm")), F((TimeSpan s) => s.Duration().TotalHours), F((TimeSpan s) => s == TimeSpan.Zero),
         // Guid, nullable, enum
         F((Guid g) => g.ToString("N")), F((Guid g) => g.ToString("D")), F((Guid a, Guid b) => a.Equals(b)), F((Guid g) => g == Guid.Empty), F((Guid g) => g.ToString().ToUpper()), F((Guid a, Guid b) => a.CompareTo(b) < 0),

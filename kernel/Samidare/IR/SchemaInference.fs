@@ -158,6 +158,7 @@ module internal SchemaInference =
                     if fields |> List.forall Option.isSome then LogicalType.StructOf(fields |> List.map Option.get) else LogicalType.Unknown
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
+                | ScalarFunction.GuidText _ -> LogicalTypes.String
                 | ScalarFunction.AssertCount _ ->
                     match args with
                     | _ :: value :: _ -> inferScalarType schema value

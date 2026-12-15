@@ -696,12 +696,21 @@ module internal StringTemporalTranslator =
                 ScalarExpr.Function(ScalarFunction.DtIsLeapYear, [ dtExpr ], LogicalTypes.Boolean))
 
         // A format the engine does not write as .NET does leaves the call to a callback.
-        | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 ->
+        | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 && target.Type <> typeof<TimeSpan> ->
             match targetS (), cultureOf provider, PartialEvaluator.tryEvaluate formatExpr with
             | Some t, Some culture, Some(:? string | null as format) -> tryFormattedDate culture target.Type (string format) t
             | _ -> None
 
         // --- TimeSpan and TimeOnly of a row's values ---
+        // Its constant ("c") text, which "t" and "T" are too, and ToString() is.
+        | "ToString", rest when not (isNull target) && target.Type = typeof<TimeSpan> && rest.Length <= 2
+                                && (match rest with
+                                    | [] -> true
+                                    | format :: _ -> format.Type = typeof<string> && (match PartialEvaluator.tryEvaluate format with
+                                                                                       | Some(:? string as f) -> f = "c" || f = "t" || f = "T"
+                                                                                       | Some null -> true
+                                                                                       | _ -> false)) ->
+            targetS () |> Option.map TemporalConstruction.spanText
         | "FromTicks", [ ticks ] when m.DeclaringType = typeof<TimeSpan> ->
             eval ctx ticks |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.TruncatedDivide, TemporalConstruction.asInt64 t, ScalarExpr.Literal(LiteralValue.Int64 10L)), LogicalTypes.Duration, false))
         // TimeSpan.FromDays(double) and its kin.

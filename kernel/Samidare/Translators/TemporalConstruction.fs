@@ -172,6 +172,31 @@ module internal TemporalConstruction =
         // A count of ticks beyond every date's moves out of range (and its microseconds would wrap the sum).
         nullUnless [ ticks, -DateTime.MaxValue.Ticks, DateTime.MaxValue.Ticks; sum, -epoch, DateTime.MaxValue.Ticks / 10L - epoch ] resultType (ScalarExpr.Cast(sum, resultType, false))
 
+    /// TimeSpan.ToString() (the "c" format): [-][d.]hh:mm:ss[.fffffff], the fraction only where there is one.
+    let internal spanText (span: ScalarExpr) : ScalarExpr =
+        let text (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.String, false)
+        let literal (t: string) = ScalarExpr.Literal(LiteralValue.String t)
+        let padded (width: int) (e: ScalarExpr) =
+            ScalarExpr.Function(ScalarFunction.PadStart, [ text e; ScalarExpr.Literal(LiteralValue.Int32 width); literal "0" ], LogicalTypes.String)
+        let over (n: int64) (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.TruncatedDivide, e, number n)
+        let rest (n: int64) (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Modulo, e, number n)
+        let micros = asInt64 (ScalarExpr.Cast(span, LogicalTypes.Duration, false))
+        let negative = ScalarExpr.Binary(BinaryOp.Lt, micros, number 0L)
+        // The least TimeSpan here (microseconds) still has an opposite.
+        let size = ScalarExpr.Conditional(negative, ScalarExpr.Unary(UnaryOp.Negate, micros), micros)
+        let days = over microsPerDay size
+        let fraction = times 10L (rest 1_000_000L size)
+        let parts =
+            [ ScalarExpr.Conditional(negative, literal "-", literal "")
+              ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, days, number 0L), ScalarExpr.Binary(BinaryOp.StringConcat, text days, literal "."), literal "")
+              padded 2 (rest 24L (over 3_600_000_000L size))
+              literal ":"
+              padded 2 (rest 60L (over 60_000_000L size))
+              literal ":"
+              padded 2 (rest 60L (over 1_000_000L size))
+              ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, fraction, number 0L), ScalarExpr.Binary(BinaryOp.StringConcat, literal ".", padded 7 fraction), literal "") ]
+        ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: parts, LogicalTypes.String)
+
     /// `span / divisor`, the divisor a double (a TimeSpan, rounded to ticks as .NET does) or a TimeSpan (their ratio, a double).
     let internal dividedSpan (span: ScalarExpr) (divisorType: Type) (divisor: ScalarExpr) : ScalarExpr =
         let real (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Float64, false)

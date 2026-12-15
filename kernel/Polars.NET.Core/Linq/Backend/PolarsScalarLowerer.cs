@@ -894,6 +894,21 @@ internal static class PolarsScalarLowerer
             case ({ IsSeriesGet: true }, [var a, var index]): return PolarsWrapper.Get(LowerPerRow(a), L(index), nullOnOob: true);
             case ({ IsFloatOrderKey: true }, [var value]): return PolarsWrapper.DotNetFloatOrderKey(L(value));
             case ({ IsGuidOrderKey: true }, [var value]): return PolarsWrapper.Map(L(value), GuidOrder.Keys, NativeDataTypeResolver.GetDataTypeHandle(typeof(Guid)));
+            // The order key holds the bytes in the order of the text: its hex digits, grouped 8-4-4-4-12.
+            case (ScalarFunction.GuidText text, [var value]):
+            {
+                var hex = PolarsWrapper.BinHexEncode(PolarsWrapper.Map(L(value), GuidOrder.Keys, NativeDataTypeResolver.GetDataTypeHandle(typeof(Guid))));
+                if (text.format is 'N') return hex;
+                ExprHandle Part(long start, long length) => PolarsWrapper.StrSlice(PolarsWrapper.CloneExpr(hex), PolarsWrapper.Lit(start), PolarsWrapper.Lit(length));
+                var dashed = PolarsWrapper.ConcatString([Part(0, 8), Part(8, 4), Part(12, 4), Part(16, 4), Part(20, 12)], "-", ignoreNulls: false);
+                hex.Dispose();
+                return text.format switch
+                {
+                    'B' => PolarsWrapper.ConcatString([PolarsWrapper.Lit("{"), dashed, PolarsWrapper.Lit("}")], "", ignoreNulls: false),
+                    'P' => PolarsWrapper.ConcatString([PolarsWrapper.Lit("("), dashed, PolarsWrapper.Lit(")")], "", ignoreNulls: false),
+                    _ => dashed,
+                };
+            }
             // Off the guard's rows the value is null, which is always listed (SEMANTICS.md, Guards).
             case (ScalarFunction.RequireListed listed, [var value, var guard]):
             {

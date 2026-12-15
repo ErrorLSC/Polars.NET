@@ -177,4 +177,45 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => x.S.Insert(0, "<"));
         AssertNative(x => x.S.Insert(x.S.Length, x.NS ?? "-"));
     }
+
+    private record GuidRow(int Id, Guid G);
+
+    [Fact]
+    public void Text_And_Order_Of_A_Guid_Run_Natively()
+    {
+        GuidRow[] rows =
+        [
+            new(0, Guid.Empty), new(1, new("00000000-0000-0000-0000-000000000001")), new(2, new("ffffffff-0000-0000-0000-000000000000")),
+            new(3, new("12345678-9abc-def0-1234-56789abcdef0")), new(4, new("0000ff00-00ff-ff00-8000-000000000000")),
+        ];
+        using var frame = DataFrame.From(rows);
+        void Same<T>(System.Linq.Expressions.Expression<Func<GuidRow, T>> selector)
+        {
+            var native = frame.AsQueryable<GuidRow>().Select(selector);
+            var plan = ((IQueryExplainable)native).InspectPlan(true);
+            Assert.False(plan.HasUdf || plan.HasClientProjection || plan.IsFullFallback, $"{selector} does not run in the engine");
+            Assert.Equal(rows.AsQueryable().Select(selector).ToList(), native.ToList());
+        }
+        Same(x => x.G.ToString());
+        Same(x => x.G.ToString("N"));
+        Same(x => x.G.ToString("B").ToUpper());
+        Same(x => x.G.ToString("p"));
+        Same(x => x.G.CompareTo(rows[3].G));
+        Same(x => x.G.CompareTo(new Guid("0000ff00-00ff-ff00-8000-000000000000")) < 0);
+    }
+
+    [Fact]
+    public void Text_And_Totals_Of_A_TimeSpan_Are_Those_Of_DotNet()
+    {
+        AssertNative(x => x.Span.ToString());
+        AssertNative(x => x.Span.ToString("c"));
+        AssertNative(x => (x.Span * 3.7).ToString());
+        AssertNative(x => (x.At - new DateTime(1900, 1, 1)).ToString());
+        // A total is the ticks over the unit's, as a double: the engine's was a unit in the last place off.
+        AssertNative(x => x.T.ToTimeSpan().TotalSeconds);
+        AssertNative(x => TimeSpan.FromSeconds(x.T.ToTimeSpan().TotalSeconds));
+        AssertNative(x => (x.At - new DateTime(1900, 1, 1)).TotalDays);
+        AssertNative(x => x.Span.TotalMilliseconds + x.Span.TotalMicroseconds + x.Span.TotalNanoseconds);
+        AssertNative(x => x.Span.Days * 1000 + x.Span.Hours * 100 + x.Span.Minutes + x.Span.Seconds + x.Span.Milliseconds + x.Span.Microseconds + x.Span.Nanoseconds);
+    }
 }
