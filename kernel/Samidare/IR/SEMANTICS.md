@@ -95,6 +95,12 @@ string form carries that scale (2.500, not 2.5), while its value is the same.
 raises). The frontend guards a decimal divisor, because the engine raises. Integer overflow wraps, as unchecked
 .NET arithmetic does: `MinValue / -1` is `MinValue` and `MinValue % -1` is 0 (.NET raises for both).
 
+**Power.** `Power` is the C library's `pow` (IEEE 754, C99 Annex F) for every pair of values, as .NET's `Math.Pow`: a
+constant exponent is no special case, so `(-inf) ** 0.5` is +inf and `(-0) ** 0.5` is +0 (a square root gives NaN and
+-0), and `x ** 3` is rounded once (repeated products round at every step). Over two `Float32` operands it is computed in
+`Float32` (`MathF.Pow`), otherwise in `Float64`. Standard SQL has no infinities: what `POWER` and `SQRT` give for them is
+each engine's own.
+
 **Operands of one type.** The two operands of `Add`, `Subtract`, `Multiply`, `Divide`, `TruncatedDivide` and
 `Modulo` have one type, which is the result's: the frontend makes C#'s promotions explicit casts (`short * 2` is
 `Cast(s, Int32) * 2`, `int * 1.5` is `Cast(i, Float64) * 1.5`). Float32 arithmetic is computed in Float32. Mixed
@@ -154,6 +160,14 @@ least or greatest key to have the Guid back. A backend compares binary values by
 **Text counts code points.** Lengths, positions and counts of characters (`Length`, `IndexOf`, `Substring`, `Remove`,
 padding, indexers) are in code points, neither UTF-8 bytes nor .NET's UTF-16 units: a character beyond U+FFFF
 counts once, where .NET counts it twice. Callbacks and client steps see .NET strings, and count as .NET does.
+The characters of a text taken by `Take`, `TakeLast` or `Reverse` stay text, and `Count` / `Any` of them count its
+code points; other operators over characters (`Skip`, `Where`) make a list of them, and operators read the form they
+are given.
+
+**Membership of objects.** LINQ's `Contains` compares elements with their type's `Equals`. A class that keeps
+`object.Equals` (a plain class, an array) compares references, which the new objects of a query never match: the
+frontend refuses such a `Contains` without a comparer, naming the fix (compare members, a record, a comparer).
+Records, anonymous types and values compare by value.
 
 **The `nullsEqual` flag.** `InList`, `ListContains` and `IsIn` carry `nullsEqual`.
 
@@ -183,8 +197,11 @@ Strict materialization then reports a null that reaches a non-nullable member.
 `CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts) and `CheckedDivide` (see Checked
 division). `AssertCount` yields the value when the count (any 64-bit integer: a
 row count, an overflow flag) lies in range. Otherwise the query fails with the check's `QueryError`, which the
-backend surfaces as the matching .NET exception. It has an effect, so it must be evaluated wherever its
-value is used, and never constant-folded. A backend that cannot raise answers
+backend surfaces as the matching .NET exception (`QueryErrorKind`: InvalidOperation, ArgumentOutOfRange, Overflow,
+DivideByZero, InvalidCast, and ArgumentNull, whose message is the parameter's name). It has an effect, so it must be
+evaluated wherever its value is used, and never constant-folded. Where nothing reads its value it is not evaluated: a
+projection that leaves its column out leaves the check out (`CountBy(..).Count()` reads no key, so no key is checked,
+where LINQ to Objects, building its dictionary, throws for a null one). A backend that cannot raise answers
 `IBackendCapabilities.SupportsAssertions = false`. The frontend then evaluates such subqueries at compile
 time and marks the compilation so its plan is not cached.
 
@@ -277,6 +294,12 @@ skipped.
 that computes them. A `Filter` above that node never changes their values, so predicate pushdown must not
 move a filter below it.
 
+**Order within a window.** A window's `orderBy` orders each partition; rows tied on it come in an order the backend
+chooses (an engine's sort within a window need not be stable), so a frontend that needs their input order among ties
+makes the row number the last key. Likewise `Rank` with `Ordinal` numbers tied rows in an order the backend chooses,
+and `Random` at random. `Rank` with `Average`, `Min`, `Max` or `Dense` gives tied rows one rank, so its value does not
+depend on the input's order: a window of it reads no order (`GroupOrderRelaxation` frees the order beneath it).
+
 **Frames.** `RollingWindow(offset, length)` aggregates, for each row, the rows of its window partition whose index
 (an Int64 column ascending in the window's order) lies in `(index + offset, index + offset + length]`: rows with
 equal indexes share their frames (SQL's RANGE peers), and a frame reaching past the partition's ends holds the
@@ -361,6 +384,14 @@ uses (`EqualityComparer<T>.Default`, anonymous-type keys component by component)
 - **Floating keys** follow .NET `Equals`: every NaN is one value, whatever its payload or sign, and -0.0 equals 0.0.
 - **Strings** are equal when their bytes are (ordinal); **decimals** by value; **date and time values** by the
   instant or count they store.
+
+- **Keys LINQ takes no null for.** `CountBy`, as a dictionary, throws `ArgumentNullException` for a null key: the
+  frontend checks a key of text or of a nullable value (`ScalarExprOps.nonNull`, an `AssertCount` of
+  `QueryErrorKind.ArgumentNull`). An object the query makes is never null; a missing entity of an outer join stays a
+  null key, as its members are null (see Null propagation). `GroupBy` takes a null key as one group.
+- **A key's parts are its members the key is made of.** A property the key's type computes from them (`B => A * 2`)
+  is no part of it and has no column: a group that reads it (`g.Key.B`) is refused, with the fix (compute it from the
+  parts, or read it after the query).
 
 Joins differ: there the join's `nullsEqual` decides whether null keys match (see Joins and keys).
 
