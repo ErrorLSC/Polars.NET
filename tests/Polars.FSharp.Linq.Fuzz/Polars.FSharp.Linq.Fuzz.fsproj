@@ -15,9 +15,10 @@
     <Compile Include="Rows.fs" />
     <Compile Include="Records.fs" />
     <Compile Include="Items.fs" />
+    <Compile Include="Joins.fs" />
     <Compile Include="Program.fs" />
     <!-- A shape is named by the text of its line. -->
-    <EmbeddedResource Include="Rows.fs;Records.fs;Items.fs" LogicalName="%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Rows.fs;Records.fs;Items.fs;Joins.fs" LogicalName="%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

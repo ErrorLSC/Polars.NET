@@ -32,9 +32,12 @@ type Made = { Id: int; A: int option; L: string option; C: float; P: Pair; O: Pa
 /// Rows with lists and objects in their columns.
 type Item = { Id: int; K: int; Tags: string list; Nums: int[]; Opts: int option list; At: Pair; Maybe: Pair option }
 
-type Data = { Rows: Row[]; Others: Row[]; Shops: Shop[]; Items: Item[] }
+/// Lines of sales: a fourth table for joins, whose keys point at rows and shops, or at none.
+type Line = { Id: int; SaleId: int; ShopId: int option; Amount: float; Note: string option }
 
-type Sources = { Q: IQueryable<Row>; O: IQueryable<Row>; Y: IQueryable<Shop>; I: IQueryable<Item> }
+type Data = { Rows: Row[]; Others: Row[]; Shops: Shop[]; Items: Item[]; Lines: Line[] }
+
+type Sources = { Q: IQueryable<Row>; O: IQueryable<Row>; Y: IQueryable<Shop>; I: IQueryable<Item>; L: IQueryable<Line> }
 
 module Text =
 
