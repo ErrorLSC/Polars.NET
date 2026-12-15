@@ -100,6 +100,9 @@ public static class Steps
             G(g => g.SelectMany(h => h.SelectMany(a => h), (h, b) => new { h.Key, b.Id })),
             G(g => g.Select(h => new { h.Key, Ids = h.OrderBy(x => h.Count(z => z.K > x.K)).ThenBy(x => x.Id).Select(x => x.Id).ToList() })),
             G(g => from h in g from x in h orderby h.Count(z => z.D > x.D), x.Id select new { h.Key, x.Id }),
+            G(g => g.Select(h => new { h.Key, Ids = h.Where(x => x.D > h.Average(z => z.D)).Select(x => x.Id).ToList() })),
+            G(g => g.Select(h => new { h.Key, F = h.Where(x => x.K == h.Max(z => z.K)).OrderBy(x => x.Id).First().Id, O = h.OrderBy(x => x.K - h.Min(z => z.K)).ThenBy(x => x.Id).Select(x => x.Id).ToList() })),
+            G(g => g.SelectMany(h => h.SelectMany(a => h.Where(b => b.K > a.K), (a, b) => new { A = a.Id, B = b.Id }))),
         ];
     }
 
@@ -119,6 +122,7 @@ public static class Steps
             // A composite key with a null never matches (docs, linq.md): only rows with a shop.
             J(j => from a in j where a.B != null join b in j on new { a.B, a.A.K } equals new { b.B, b.A.K } select new { A = a.A.Id, B = b.A.Id }),
             J(j => j.Where(p => p.B != null && p.A.K > 1).GroupBy(p => p).Select(g => new { g.Key.A.Id, N = g.Count() })),
+            J(j => j.Select(p => new { p.A.K, p.B }).GroupBy(p => p).Select(g => new { g.Key.K, g.Key.B, N = g.Count() })),
         ];
     }
 

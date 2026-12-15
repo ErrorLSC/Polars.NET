@@ -319,4 +319,6 @@ let ends: End[] =
         Q.T(fun q o y -> query { for x in q do join z in o on (struct (x.K, x.B) = struct (z.K, z.B)); select (x.Id, z.Id) })
         Q.T(fun q o y -> query { for x in q do select struct (x.Id, x.N) })
         Q.T(fun q o y -> query { for x in q do select { SK = x.K; SB = x.B }; distinct })
+        Q.T(fun q o y -> query { for x in q do groupBy x.K into g; select (g.Key, g.Where(fun x -> x.D > g.Average(fun z -> z.D)).Select(fun x -> x.Id).ToList() |> List.ofSeq) })
+        Q.T(fun q o y -> query { for x in q do groupBy x.B into g; for a in g do for b in g do where (a.Id < b.Id); select (g.Key, a.Id, b.Id) })
     |]
