@@ -278,10 +278,9 @@ module internal EnumResolution =
                 ScalarExpr.Cast(literal, LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, timestamp.Timezone)), true)
         | _ -> literal
 
-    /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`. With `grouped`, the expression's
-    /// aggregations are computed per group (a GroupBy's aggregations, a window), otherwise over all the rows.
-    let rec resolveScalarIn (grouped: bool) (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =
-        let resolve = resolveScalarIn grouped schema
+    /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`.
+    let rec resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =
+        let resolve = resolveScalar schema
         let typeOf = SchemaInference.inferScalarType schema
 
         /// Resolves an enum literal next to an already resolved sibling: an Enum literal beside an Enum, a name beside
@@ -527,11 +526,14 @@ module internal EnumResolution =
             let summedType = typeOf inner'
             let wide, min, max = (checkedSumOf summedType).Value
             let assertions = CompilationScope.TryCurrent |> Option.forall (fun scope -> scope.Backend.SupportsAssertions)
-            // Per group: one exact sum in the wider type, narrowed back to the summed type with the overflow check.
-            // One aggregation: an engine evaluates the aggregations of a group-by apart (no common ones), so a check
-            // beside the value would sum twice. A long operand is cast to Int64 first (its inferred type is the CLR
-            // type's, which the engine's may not be: a count, a narrower integer), which also marks the sum as one of
-            // integers for a backend that sums them in a native 128-bit type.
+            // One exact sum in the wider type, narrowed back to the summed type with the overflow check, over all the
+            // rows or per group alike: the sum is the engine's own aggregation, which runs wherever its aggregations
+            // do (a custom one may not: a streaming engine may run none), and the check reads its one value. One
+            // aggregation: an engine evaluates the aggregations of a group-by apart (no common ones), so a check beside
+            // the value would sum twice. CheckedNarrow raises without a callback (as for a checked conversion), so it
+            // does not wait for assertions. A long operand is cast to Int64 first (its inferred type is the CLR type's,
+            // which the engine's may not be: a count, a narrower integer), which also marks the sum as one of integers
+            // for a backend that sums them in a native 128-bit type.
             let narrowedSum () =
                 let operand =
                     match summedType with
@@ -539,16 +541,7 @@ module internal EnumResolution =
                         ScalarExpr.Cast(ScalarExpr.Cast(inner', LogicalTypes.Int64, false), wide, false)
                     | _ -> ScalarExpr.Cast(inner', wide, false)
                 ScalarExprOps.checkedNarrow summedType ScalarExprOps.unguarded (ScalarExpr.Aggregation(AggKind.Sum, Some operand, distinct))
-            // Over all the rows, the checked sum is one aggregation (a single-pass backend kernel); per group it is the
-            // narrowed exact sum, which the engine computes for all the groups at once.
-            // The operand is cast to its inferred type, which the engine's may not be (a count, a narrower column).
-            let checkedSum () =
-                if grouped then narrowedSum ()
-                else ScalarExpr.Aggregation(AggKind.CheckedSum, Some(ScalarExpr.Cast(inner', summedType, false)), distinct)
             match kind with
-            | AggKind.Sum when not grouped -> checkedSum ()
-            | AggKind.Sum when not assertions ->
-                ScalarExpr.Cast(ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(inner', wide, false)), distinct), summedType, true)
             | AggKind.Sum -> narrowedSum ()
             | _ when not assertions -> ScalarExpr.Aggregation(kind, Some inner', distinct)
             // Average of long, as .NET: the checked long sum, as a double, over the count of values (no values: null).
@@ -559,7 +552,7 @@ module internal EnumResolution =
                         ScalarExpr.Binary(BinaryOp.Eq, count, ScalarExpr.Literal(LiteralValue.UInt32 0u)),
                         ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Float64),
                         ScalarExpr.Cast(count, LogicalTypes.Float64, false))
-                ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(checkedSum (), LogicalTypes.Float64, false), nullIfZero)
+                ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(narrowedSum (), LogicalTypes.Float64, false), nullIfZero)
             // Average of distinct longs: the engine's mean, its exact sum checked beside it (an engine's count of
             // distinct values counts null as one).
             | _ ->
@@ -590,7 +583,7 @@ module internal EnumResolution =
         | ScalarExpr.Aggregation(kind, inner, distinct) -> ScalarExpr.Aggregation(kind, inner |> Option.map resolve, distinct)
         | ScalarExpr.Window(inner, partitionBy, orderBy) ->
             ScalarExpr.Window(
-                resolveScalarIn true schema inner,
+                resolve inner,
                 partitionBy |> List.map resolve,
                 orderBy |> List.map (fun o -> { o with Expr = resolve o.Expr })
             )
@@ -610,9 +603,6 @@ module internal EnumResolution =
 
     /// Resolves `expr`, whose value is stored into a column of `columnType` (an assignment), against `schema`: an
     /// enum constant takes the column's representation, its category for an Enum column, else its value.
-    /// Resolves `expr` as resolveScalarIn, its aggregations taken per group: the form valid in any context.
-    and resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr = resolveScalarIn true schema expr
-
     and resolveAssignment (schema: LogicalSchema) (columnType: LogicalType) (expr: ScalarExpr) : ScalarExpr =
         match expr with
         | EnumLiteral(literal, mapping) ->
@@ -657,10 +647,4 @@ module internal EnumResolution =
                 match LogicalPlanOps.getInputs plan' with
                 | [] -> LogicalSchema.Empty
                 | first :: rest -> rest |> List.fold (fun (acc: LogicalSchema) p -> acc.Merge(schemaOf p)) (schemaOf first)
-            // A GroupBy's and a GroupingSets' expressions aggregate per group; any other node's, over its rows.
-            let grouped =
-                match plan' with
-                | LogicalPlan.GroupBy _
-                | LogicalPlan.GroupingSets _ -> true
-                | _ -> false
-            LogicalPlanOps.mapExpressions (resolveScalarIn grouped inputSchema) plan'
+            LogicalPlanOps.mapExpressions (resolveScalar inputSchema) plan'

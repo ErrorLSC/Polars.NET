@@ -525,7 +525,6 @@ internal static class PolarsScalarLowerer
         return kind.Tag switch
         {
             AggKind.Tags.Sum => PolarsWrapper.Sum(input),
-            AggKind.Tags.CheckedSum => PolarsWrapper.DotNetCheckedSum(input),
             // The engine sums no values to 0: null unless a value is counted (distinct or not, the same test).
             AggKind.Tags.SumOrNull => PolarsWrapper.IfElse(
                 PolarsWrapper.Gt(Lower(ScalarExpr.NewAggregation(AggKind.Count, argument, false)), LowerLiteral(LiteralValue.NewUInt32(0u))),

@@ -23,7 +23,6 @@ open Kaminari.Samidare.IR
 /// - Min and Max (of either NaN order), Count and Len.
 /// - The mean of integers read as doubles, from a partial sum and count.
 /// - A sum guarded by a test on dimension columns (see `decompose`).
-/// - Not CheckedSum: a partial total can leave the type's range when the full total does not.
 /// - Nothing that may fail the query (ScalarExprOps.raises): it would see fact rows the joins remove.
 ///
 /// When two dimensions supply the grouping columns, the fact table can still be aggregated before the unfiltered one, on

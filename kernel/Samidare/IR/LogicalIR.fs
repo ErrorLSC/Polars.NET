@@ -171,12 +171,8 @@ type UnaryOp =
 [<RequireQualifiedAccess>]
 type AggKind =
     | Sum
-    /// .NET's checked integer sum (Enumerable.Sum of int / long): the exact total of the non-null values (0 for
-    /// none) in the summed type (`Int32`, otherwise `Int64`); the query fails with `QueryErrorKind.Overflow` when the
-    /// total leaves that type's range. It has an effect, as AssertCount.
-    | CheckedSum
     /// SQL's SUM: the total of the non-null values, null when there are none (where Sum gives 0). The IR holds each
-    /// frontend's meaning (SEMANTICS.md, "Frontends"): SQL sums with it, LINQ with Sum and CheckedSum.
+    /// frontend's meaning (SEMANTICS.md, "Frontends"): SQL sums with it, LINQ with Sum (checked: see "Checked sums").
     | SumOrNull
     | Mean
     /// .NET Min: over floating values, NaN as soon as one value is NaN (Max skips NaN unless every value is NaN).

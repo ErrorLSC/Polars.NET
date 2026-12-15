@@ -461,13 +461,6 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle DotNetFloatOrderKey(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_float_order_key, expr);
 
     /// <summary>
-    /// The .NET checked sum of an integer expression (Enumerable.Sum of int / long), as an aggregation: the exact
-    /// total in the expression's type (Int32, otherwise Int64), or an <see cref="OverflowException"/> when it leaves
-    /// that type's range. One pass, without a widened copy of the column.
-    /// </summary>
-    public static ExprHandle DotNetCheckedSum(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_checked_sum, expr);
-
-    /// <summary>
     /// ANSI SQL's checked division of <paramref name="left"/> by <paramref name="right"/>, element by element: null where
     /// an operand is null; a zero divisor (0, -0.0) of a non-null dividend fails with a
     /// <see cref="DivideByZeroException"/>, a result out of range (MinValue div -1, a decimal beyond its precision) with

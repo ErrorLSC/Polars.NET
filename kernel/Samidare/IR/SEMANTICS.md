@@ -13,7 +13,7 @@ the suite by implementing `IIrEngine`. When a rule changes, change this file, th
 ## Frontends
 
 A plan means what its frontend's language means. Where languages differ, the IR has a node for each meaning and a
-frontend emits its own: LINQ sums with `Sum` (no values: 0) and `CheckedSum`, SQL with `SumOrNull` (no values:
+frontend emits its own: LINQ sums with `Sum` (no values: 0), checked by `CheckedNarrow` (see Checked sums), SQL with `SumOrNull` (no values:
 null). Backends and passes read the nodes alone and never ask which frontend built a plan. Spark's expressions (Delta
 constraints, generated columns, defaults) fail where Spark's ANSI mode fails: they bind integer arithmetic, narrowing
 casts and division to `CheckedNarrow`, `CheckedRescale` and `CheckedDivide`.
@@ -104,15 +104,13 @@ both would), and Float32 against Float64 compares the Float32 value widened; oth
 integers against floating values) are left to the engine.
 
 **Checked sums.** .NET's `Sum` of `int` / `long`, and the `long` sum behind `Average` of `long`, are checked.
-Over all the rows, the frontend emits `AggKind.CheckedSum`: the exact total in the summed type, failing with
-`QueryErrorKind.Overflow` (a backend may compute it in one pass). Per group (a GroupBy's
-aggregations, a window), it composes plain aggregations, which the engine computes for every group at once, and
-asserts the range with an `AssertCount` over an overflow flag. An `int` sum is taken in `Int64`. A `long` total is
-checked from the sums of each value's 32-bit halves (`hi = x // 2^32`, `lo = x - hi * 2^32`, neither sum can
-overflow): it fits when `sum(hi) + sum(lo) // 2^32` fits an `int`, and the engine's wrapping sum is then exact. A
-distinct grouped `long` sum, whose halves cannot be deduplicated apart, is taken in `Decimal(38, 0)`. Either way the
+Over all the rows and per group (a GroupBy's aggregations, a window) alike, the frontend emits one plain `Sum`
+of the values widened so that it cannot overflow, narrowed back to the summed type by `CheckedNarrow`, which fails
+with `QueryErrorKind.Overflow` when the total leaves its range: an `int` sum is taken in `Int64`, a `long` sum in
+`Decimal(38, 0)` (a `Cast` to `Int64` first marks it as a sum of integers, which a backend may take in a 128-bit
+integer type). The sum is the engine's own aggregation, so it runs wherever the engine's aggregations run. The
 check is on the total, not on each partial sum, so `[int.MaxValue, 1, -1]` sums to `int.MaxValue` here, where LINQ
-to Objects throws. Without assertions, a grouped sum is narrowed with a strict cast instead (the engine's error).
+to Objects throws. `CheckedNarrow` raises without assertions too, as for a checked conversion.
 A decimal sum is not checked.
 
 **Casts.** A strict `Cast` is one its frontend knows cannot fail (a widening, a decimal result its type holds, an
@@ -182,8 +180,8 @@ entry order: `{a: 1, b: 2}` and `{b: 2, a: 1}` are two values.
 Strict materialization then reports a null that reaches a non-nullable member.
 
 **`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
-`CheckedNarrow`, `CheckedRescale`, `CheckedCast` (see Casts), `CheckedDivide` (see Checked division) and
-`AggKind.CheckedSum` (see Checked sums). `AssertCount` yields the value when the count (any 64-bit integer: a
+`CheckedNarrow` (see Checked sums), `CheckedRescale`, `CheckedCast` (see Casts) and `CheckedDivide` (see Checked
+division). `AssertCount` yields the value when the count (any 64-bit integer: a
 row count, an overflow flag) lies in range. Otherwise the query fails with the check's `QueryError`, which the
 backend surfaces as the matching .NET exception. It has an effect, so it must be evaluated wherever its
 value is used, and never constant-folded. A backend that cannot raise answers
@@ -217,7 +215,7 @@ expressions alike.
 an aggregate) is not evaluated on only the rows the other conjuncts keep.
 
 **Rows a raising expression sees.** An expression that may fail the query (`ScalarExprOps.raises`: the raising
-functions, `CheckedSum`, and user functions, which may throw) is evaluated only on rows its plan position reaches,
+functions and user functions, which may throw) is evaluated only on rows its plan position reaches,
 never on rows a filter or a join beneath it removes. Passes keep it there: predicate pushdown does not move such a
 predicate below a filter or a join (one that reads such a projected value or grouping key stops right beneath the
 projection or grouping), join reordering does not move such a
@@ -293,7 +291,7 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
 
 **Aggregates skip nulls.**
 
-- `Sum` and `CheckedSum` over no values are 0; `SumOrNull` (SQL's `SUM`) is null.
+- `Sum` over no values is 0; `SumOrNull` (SQL's `SUM`) is null.
 - `Mean`, `Min`, `Max`, `First`, `Last` and `Median` over no values are null.
 - `Count` counts non-null values. `Len` counts rows.
 - `First` and `Last` take the first and the last row's value, null or not; `FirstNonNull` and `LastNonNull` (SQL's
@@ -408,7 +406,7 @@ subquery's row (multi-level correlation).
   `plan` yields a row and `target` or a value is null, false otherwise.
 - **Negation** is `Unary Not` around the subquery: `NOT EXISTS` is two-valued, and `Not(In(.., false))` is SQL
   `NOT IN` (null when the set holds a null and nothing matched).
-- **Aggregates over no rows** keep their rules (see Rows and order: `Sum`, `CheckedSum`, `Count` and `Len` 0, the
+- **Aggregates over no rows** keep their rules (see Rows and order: `Sum`, `Count` and `Len` 0, the
   rest null, `SumOrNull` too); a `List`
   aggregate over no rows is an empty list (`LiteralValue.EmptyList`), never null.
 - **Correlation** is whatever predicate `plan` states over its rows and the OuterColumns: `Eq` does not match a

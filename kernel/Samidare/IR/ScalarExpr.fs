@@ -419,7 +419,6 @@ module ScalarExprOps =
                               | ScalarFunction.AssertCount _),
                               _,
                               _)
-        | ScalarExpr.Aggregation(AggKind.CheckedSum, _, _)
         | ScalarExpr.Udf _ -> true
         | _ -> children expr |> List.exists raises
 

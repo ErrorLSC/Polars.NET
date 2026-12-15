@@ -97,32 +97,35 @@ let ``FirstNonNull and LastNonNull skip nulls, First and Last do not`` () =
 
 type KI = { K: int64; I: Nullable<int> }
 
-/// CheckedSum is .NET's checked integer sum: the exact total in the summed type (Int32 stays Int32), nulls skipped
-/// and 0 for no values; the total decides, so partial sums may leave the range.
-[<Fact>]
-let ``CheckedSum is the exact total of the summed type`` () =
-    let t = Tables()
-    let longs = [| { K = 1L; V = n Int64.MaxValue }; { K = 1L; V = n 1L }; { K = 1L; V = nul }; { K = 1L; V = n -1L } |]
-    Conformance.rowsInOrder t (project (t.Scan longs) [ "s", agg AggKind.CheckedSum (col "V") ]) [ [ Int64.MaxValue ] ]
-    let ints = [| { K = 1L; I = Nullable Int32.MinValue }; { K = 1L; I = Nullable -1 }; { K = 1L; I = Nullable 1 } |]
-    Conformance.rowsInOrder t (project (t.Scan ints) [ "s", agg AggKind.CheckedSum (col "I") ]) [ [ Int32.MinValue ] ]
-    let none = filter (t.Scan longs) (bin BinaryOp.Gt (col "K") (i64 5L))
-    Conformance.rowsInOrder t (project none [ "s", agg AggKind.CheckedSum (col "V") ]) [ [ 0L ] ]
-
-[<Fact>]
-let ``CheckedSum fails with Overflow when the total leaves the range`` () =
-    let t = Tables()
-    let longs = [| { K = 1L; V = n Int64.MaxValue }; { K = 1L; V = n Int64.MaxValue } |]
-    Conformance.raises<OverflowException> t (project (t.Scan longs) [ "s", agg AggKind.CheckedSum (col "V") ]) "Arithmetic operation resulted in an overflow."
-    let ints = [| { K = 1L; I = Nullable Int32.MinValue }; { K = 1L; I = Nullable -1 } |]
-    Conformance.raises<OverflowException> t (project (t.Scan ints) [ "s", agg AggKind.CheckedSum (col "I") ]) "Arithmetic operation resulted in an overflow."
-
 /// A value as an integer type, checked (the function's result type).
 let private narrow (target: Apache.Arrow.Types.IArrowType) e = ScalarExprOps.checkedNarrow (LogicalType.Arrow target) ScalarExprOps.unguarded e
 
 /// A long column's exact sum: widened to Decimal(38, 0) (cast to Int64 first, as the checked sum per group is built).
 let private exactSum e =
     agg AggKind.Sum (ScalarExpr.Cast(ScalarExpr.Cast(e, LogicalTypes.Int64, false), LogicalTypes.decimalOf 38 0, false))
+
+/// An int column's exact sum: widened to Int64.
+let private exactIntSum e = agg AggKind.Sum (ScalarExpr.Cast(e, LogicalTypes.Int64, false))
+
+/// .NET's checked integer sum over all the rows, as LINQ builds it: the exact sum narrowed back to the summed type
+/// (Int32 stays Int32), nulls skipped and 0 for no values; the total decides, so partial sums may leave the range.
+[<Fact>]
+let ``CheckedNarrow takes an exact sum of all the rows back to the summed type`` () =
+    let t = Tables()
+    let longs = [| { K = 1L; V = n Int64.MaxValue }; { K = 1L; V = n 1L }; { K = 1L; V = nul }; { K = 1L; V = n -1L } |]
+    Conformance.rowsInOrder t (project (t.Scan longs) [ "s", narrow Apache.Arrow.Types.Int64Type.Default (exactSum (col "V")) ]) [ [ Int64.MaxValue ] ]
+    let ints = [| { K = 1L; I = Nullable Int32.MinValue }; { K = 1L; I = Nullable -1 }; { K = 1L; I = Nullable 1 } |]
+    Conformance.rowsInOrder t (project (t.Scan ints) [ "s", narrow Apache.Arrow.Types.Int32Type.Default (exactIntSum (col "I")) ]) [ [ Int32.MinValue ] ]
+    let none = filter (t.Scan longs) (bin BinaryOp.Gt (col "K") (i64 5L))
+    Conformance.rowsInOrder t (project none [ "s", narrow Apache.Arrow.Types.Int64Type.Default (exactSum (col "V")) ]) [ [ 0L ] ]
+
+[<Fact>]
+let ``CheckedNarrow of an exact sum of all the rows fails with Overflow when the total leaves the range`` () =
+    let t = Tables()
+    let longs = [| { K = 1L; V = n Int64.MaxValue }; { K = 1L; V = n Int64.MaxValue } |]
+    Conformance.raises<OverflowException> t (project (t.Scan longs) [ "s", narrow Apache.Arrow.Types.Int64Type.Default (exactSum (col "V")) ]) "Arithmetic operation resulted in an overflow."
+    let ints = [| { K = 1L; I = Nullable Int32.MinValue }; { K = 1L; I = Nullable -1 } |]
+    Conformance.raises<OverflowException> t (project (t.Scan ints) [ "s", narrow Apache.Arrow.Types.Int32Type.Default (exactIntSum (col "I")) ]) "Arithmetic operation resulted in an overflow."
 
 [<Fact>]
 let ``CheckedNarrow takes an exact sum back per group`` () =

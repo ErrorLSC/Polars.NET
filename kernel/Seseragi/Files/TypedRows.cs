@@ -77,7 +77,7 @@ internal static class TypedRows
         {
             FSharpOption<ScalarExpr> translated = ExprTranslator.tryTranslateToScalar(context, conjunct);
             if (FSharpOption<ScalarExpr>.get_IsSome(translated))
-                translated = EnumResolution.resolveScalarIn(false, columnTypes, translated.Value);
+                translated = EnumResolution.resolveScalar(columnTypes, translated.Value);
             if (FSharpOption<ScalarExpr>.get_IsSome(translated) && uncast.Count > 0 && FilterArithmetic.Columns(translated.Value).Overlaps(uncast))
                 translated = FSharpOption<ScalarExpr>.None; // computed in a type the reader does not know: on the rows
             if (memberTypes.Count > 0 && FSharpOption<ScalarExpr>.get_IsSome(translated))

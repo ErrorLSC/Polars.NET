@@ -113,7 +113,7 @@ module EagerAggregationTests =
     [<Fact>]
     let ``A checked sum, a mean and a distinct count are left alone`` () =
         for aggregate in
-            [ agg AggKind.CheckedSum "f_v"
+            [ ScalarExprOps.checkedNarrow LogicalTypes.Int32 ScalarExprOps.unguarded (agg AggKind.Sum "f_v")
               agg AggKind.Mean "f_v"
               ScalarExpr.Aggregation(AggKind.Count, Some(col "f_v"), true) ] do
             assertUnchanged (LogicalPlan.GroupBy(inner facts dims "f_k" "d_k", [ col "d_a" ], [ "total", aggregate ], None, true))

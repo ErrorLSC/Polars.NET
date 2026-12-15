@@ -44,7 +44,7 @@ module GroupingSetsCascadeTests =
     let ``One aggregate that cannot merge leaves every level on the input`` () =
         for aggregate in
             [ agg AggKind.Sum "x"
-              agg AggKind.CheckedSum "v"
+              ScalarExprOps.checkedNarrow LogicalTypes.Int32 ScalarExprOps.unguarded (agg AggKind.Sum "v")
               agg AggKind.Mean "v"
               ScalarExpr.Aggregation(AggKind.Sum, Some(col "v"), true)
               ScalarExpr.Binary(BinaryOp.Add, agg AggKind.Sum "v", agg AggKind.Sum "v") ] do

@@ -142,7 +142,7 @@ module internal Decorrelation =
     let private emptyValue (aggregation: ScalarExpr) (aggregateType: LogicalType) : ScalarExpr option =
         match aggregation with
         | ScalarExpr.Aggregation((AggKind.Len | AggKind.Count), _, _) -> Some(ScalarExpr.Literal(LiteralValue.UInt32 0u))
-        | ScalarExpr.Aggregation((AggKind.Sum | AggKind.CheckedSum), _, _) -> Some(zeroOf aggregateType)
+        | ScalarExpr.Aggregation(AggKind.Sum, _, _) -> Some(zeroOf aggregateType)
         | ScalarExpr.Aggregation(AggKind.List, _, _) ->
             let element =
                 match aggregateType with
