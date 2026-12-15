@@ -654,8 +654,10 @@ As with EF Core's default, comparisons use C# semantics, not SQL three-valued lo
 | `x.V > 5` with `V` null, in a `Select` | `false` | null |
 | `ids.Contains(x.Id)` with `Id` null and null in `ids` | `true` | null |
 | `others.Any(y => y.K == x.K)` with both keys null | matches | no match |
+| F#: `x.N < Some 2` with `N` `None` | `true` (`None` is the least) | null (row dropped) |
 
-An explicit `join ... on a equals b` never matches null keys, exactly like `Enumerable.Join`. A composite key
+An explicit `join ... on a equals b` never matches null keys, exactly like `Enumerable.Join`. An F#
+`ValueNone` is a null key too. A composite key
 (`on new { a.X, a.Y } equals new { b.X, b.Y }`) matches only when every component matches, so a null component never
 matches, as in EF Core. LINQ to Objects compares the anonymous objects and matches null with null there.
 

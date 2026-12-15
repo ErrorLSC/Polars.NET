@@ -281,7 +281,7 @@ type QueryPlanCache private () =
         visitor.Visit expression
 
     /// The inline queryable constants (query roots) of the expression in traversal order, and whether any of
-    /// them occurs inside a lambda.
+    /// them occurs inside a lambda, or comes to: a GroupJoin's groups are its inner sequence filtered, in the result selector.
     static member private CollectRoots(expression: Expression) : System.Linq.IQueryable list * bool =
         let roots = ResizeArray<System.Linq.IQueryable>()
         let mutable lambdaDepth = 0
@@ -294,6 +294,16 @@ type QueryPlanCache private () =
                     let visited = base.VisitLambda node
                     lambdaDepth <- lambdaDepth - 1
                     visited
+
+                override this.VisitMethodCall(node: MethodCallExpression) =
+                    if node.Method.Name = "GroupJoin" && isNull node.Object then
+                        for i in 0 .. node.Arguments.Count - 1 do
+                            if i = 1 then lambdaDepth <- lambdaDepth + 1
+                            this.Visit node.Arguments.[i] |> ignore
+                            if i = 1 then lambdaDepth <- lambdaDepth - 1
+                        node
+                    else
+                        base.VisitMethodCall node
 
                 override _.VisitConstant(node: ConstantExpression) =
                     match node.Value with
@@ -399,8 +409,8 @@ type QueryPlanCache private () =
 
     /// Offers a pipeline compiled for the probe's expression. It is cacheable when every source slot reads
     /// the table of one of the expression's roots, so a later hit can bind the slots to its own roots; and,
-    /// when a root occurs inside a lambda, when no delegate compiled from the expression runs at execution
-    /// (a fully native plan whose rows are materialized directly).
+    /// when a root occurs inside a lambda or the plan does not read one, when no delegate compiled from the expression
+    /// runs at execution (a fully native plan whose rows are materialized directly): the delegate would read the old table.
     static member internal Offer(probe: QueryCacheProbe, pipeline: CompiledPipeline, isGrouping: bool) : unit =
         let compiled = pipeline.Compiled
 
@@ -412,12 +422,17 @@ type QueryPlanCache private () =
 
         let runsCompiledDelegates =
             compiled.Residual <> ClientResidual.None
+            // A callback given a query of the expression holds it.
+            || not pipeline.Udfs.IsEmpty
             || isGrouping
             || pipeline.Stages |> List.exists LinqStageTraits.isPostCollect
 
+        let readByPlan (table: ILogicalTableSource) =
+            compiled.Sources |> Array.exists (function SourceBinding.Table read -> obj.ReferenceEquals(read, table) | _ -> false)
+
         if
             slotRoots |> Array.forall Option.isSome
-            && not (probe.RootsInLambdas && runsCompiledDelegates)
+            && not (runsCompiledDelegates && (probe.RootsInLambdas || probe.RootTables |> Array.exists (fun table -> not (readByPlan table))))
             && not pipeline.EvaluatedAtCompile
         then
             QueryPlanCache.Admit

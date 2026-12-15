@@ -58,7 +58,7 @@ public static class ArrowUdfBatchAdapter
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
         Type outputType)
     {
-        bool isValueType = inputType.IsValueType && Nullable.GetUnderlyingType(inputType) == null;
+        bool isValueType = !ClrTypeHelper.AcceptsNull(inputType);
 
         return inputArray =>
         {
@@ -97,7 +97,7 @@ public static class ArrowUdfBatchAdapter
         var isValueType = new bool[colCount];
         for (int c = 0; c < colCount; c++)
         {
-            isValueType[c] = inputTypes[c].IsValueType && Nullable.GetUnderlyingType(inputTypes[c]) == null;
+            isValueType[c] = !ClrTypeHelper.AcceptsNull(inputTypes[c]);
         }
 
         return arrays =>

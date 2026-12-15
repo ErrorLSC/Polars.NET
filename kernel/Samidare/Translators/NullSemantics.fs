@@ -5,6 +5,7 @@ open Kaminari.Samidare.IR
 open System
 open System.Linq.Expressions
 open Kaminari.Samidare.Config
+open Kaminari.Sazanami.Marshalling
 
 /// How comparisons treat null, as EF Core does: C# semantics by default, compensating for the three-valued
 /// logic of the engine, or relational (SQL) semantics when SamidareConfig.UseRelationalNulls is set.
@@ -12,6 +13,7 @@ open Kaminari.Samidare.Config
 /// C# semantics, which the translations below produce:
 /// - `a == b` / `a != b` are two-valued: null equals null and differs from every value (eq_missing / ne_missing).
 /// - A lifted ordering comparison (`a &lt; b` over Nullable operands) is false when either operand is null.
+/// - Of F# options, None is less than every Some (`None &lt; Some 1` is true).
 ///
 /// A filter treats null as false, so in a filter's positive positions the compensation is redundant for
 /// equality with a non-null literal and for lifted orderings; FilterNullSimplification removes it there, which
@@ -76,6 +78,36 @@ module internal NullSemantics =
 
         ScalarExpr.Binary(op, l, r)
 
+    /// An F# option or value option, whose None is a value: less than every Some, as F#'s comparison orders the cases.
+    let isFSharpOptional (t: Type) =
+        let struct (_, kind) = ClrTypeHelper.GetOptionalInfo t in kind = OptionalKind.FSharpOption || kind = OptionalKind.FSharpValueOption
+
+    /// An ordering comparison of F# options: `comparison`, that of their values, where both are Some, else by the cases.
+    let optionComparison (op: ExpressionType) (l: ScalarExpr) (r: ScalarExpr) (comparison: ScalarExpr) : ScalarExpr =
+        let isNull x =
+            match x with
+            | ScalarExpr.Literal(LiteralValue.Null _) -> ScalarExpr.Literal(LiteralValue.Bool true)
+            | _ when isLiteralScalar x -> ScalarExpr.Literal(LiteralValue.Bool false)
+            | _ -> ScalarExpr.Unary(UnaryOp.IsNull, x)
+        let isPresent x =
+            match isNull x with
+            | ScalarExpr.Literal(LiteralValue.Bool missing) -> ScalarExpr.Literal(LiteralValue.Bool(not missing))
+            | _ -> ScalarExpr.Unary(UnaryOp.IsNotNull, x)
+        // Of two that are not both Some: None < Some, None <= anything.
+        let byCases =
+            match op with
+            | ExpressionType.LessThan -> isPresent r
+            | ExpressionType.LessThanOrEqual -> isNull l
+            | ExpressionType.GreaterThan -> isPresent l
+            | _ -> isNull r
+        match isNull l, isNull r with
+        | ScalarExpr.Literal(LiteralValue.Bool true), _
+        | _, ScalarExpr.Literal(LiteralValue.Bool true) -> byCases
+        // A comparison with a constant is null where the other side is None.
+        | _, ScalarExpr.Literal _
+        | ScalarExpr.Literal _, _ -> ScalarExpr.Coalesce [ comparison; byCases ]
+        | leftMissing, rightMissing -> ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Or, leftMissing, rightMissing), byCases, comparison)
+
     /// A lifted ordering comparison (`comparison` over the given operands) with a non-nullable bool result:
     /// false, not null, when an operand is null.
     let liftedComparison (resultType: Type) (operands: (Type * ScalarExpr) list) (comparison: ScalarExpr) : ScalarExpr =
@@ -90,7 +122,7 @@ module internal NullSemantics =
 module internal NaNSemantics =
 
     let isFloatingClrType (t: Type) =
-        let core = match Nullable.GetUnderlyingType t with null -> t | u -> u
+        let core = ClrTypeHelper.UnwrapCoreType t
         core = typeof<double> || core = typeof<float32> || core = typeof<Half>
 
     let rec private isNonNaNLiteral (s: ScalarExpr) =
@@ -115,7 +147,7 @@ module internal NaNSemantics =
     /// `x <= +inf` in x's floating type: false for NaN (the engine orders NaN above +inf), true for a number,
     /// null for null. One plain comparison, which predicate pushdown and statistics also understand.
     let private notNaNOrdered (clrType: Type) (x: ScalarExpr) =
-        let core = match Nullable.GetUnderlyingType clrType with null -> clrType | u -> u
+        let core = ClrTypeHelper.UnwrapCoreType clrType
         let infinity =
             if core = typeof<float32> then LiteralValue.Float32 Single.PositiveInfinity
             elif core = typeof<Half> then LiteralValue.Float16 Half.PositiveInfinity

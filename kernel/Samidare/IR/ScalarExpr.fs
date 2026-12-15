@@ -210,9 +210,19 @@ module ScalarExprOps =
         | ScalarExpr.Function(ScalarFunction.GuidOrderKey, [ guid ], _) -> guid
         | _ -> ScalarExpr.Function(ScalarFunction.GuidOrderKey, [ value ], LogicalTypes.Binary)
 
-    /// `aggregate` (a Min or Max) of values of type `t`, in .NET's order: Guids by their order keys.
-    let extremumOf (t: Type) (aggregate: ScalarExpr -> ScalarExpr) (operand: ScalarExpr) : ScalarExpr =
-        if isGuid t then guidOrderKey (aggregate (guidOrderKey operand)) else aggregate operand
+    /// Whether a missing value of type `t` is the least there is, not one Min and MinBy pass over: F#'s ValueNone, a value
+    /// type's value, where a None is a null reference.
+    let missingIsLeast (t: Type) = let struct (_, kind) = ClrTypeHelper.GetOptionalInfo t in kind = OptionalKind.FSharpValueOption
+
+    /// The Min or Max (`kind`) of values of type `t`, in .NET's order: Guids by their order keys.
+    let extremumOf (t: Type) (kind: AggKind) (operand: ScalarExpr) : ScalarExpr =
+        let aggregate values = ScalarExpr.Aggregation(kind, Some values, false)
+        let extremum = if isGuid t then guidOrderKey (aggregate (guidOrderKey operand)) else aggregate operand
+        if kind = AggKind.Min && missingIsLeast t then
+            let values, all = ScalarExpr.Aggregation(AggKind.Count, Some operand, false), ScalarExpr.Aggregation(AggKind.Len, None, false)
+            ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, values, all), extremum, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+        else
+            extremum
 
     /// The operand of the reduction `m`: an enum's, for Min / Max, ordered as its underlying values.
     let reductionOperand (m: System.Reflection.MethodInfo) (operand: ScalarExpr) : ScalarExpr =
@@ -224,9 +234,8 @@ module ScalarExprOps =
     /// (EnumConversion.Ordered).
     let translateReduction (m: System.Reflection.MethodInfo) (targetColExpr: ScalarExpr) : ScalarExpr option =
         match m.Name with
-        | "Min" | "Max" when isGuid m.ReturnType ->
-            let kind = if m.Name = "Min" then AggKind.Min else AggKind.Max
-            Some(extremumOf m.ReturnType (fun keys -> ScalarExpr.Aggregation(kind, Some keys, false)) targetColExpr)
+        | "Min" | "Max" when isGuid m.ReturnType || missingIsLeast m.ReturnType ->
+            Some(extremumOf m.ReturnType (if m.Name = "Min" then AggKind.Min else AggKind.Max) (reductionOperand m targetColExpr))
         | _ -> translateReductionOp m.Name (reductionOperand m targetColExpr)
 
     /// Pure symbolic translation of statistical dispersion reduction operations.

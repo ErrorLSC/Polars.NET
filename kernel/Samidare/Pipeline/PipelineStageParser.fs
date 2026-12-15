@@ -172,14 +172,14 @@ module internal PipelineStageParser =
                 let someMethod = targetType.GetMethod "Some"
 
                 let converted =
-                    changeType rawScalar (ClrTypeHelper.GetUnderlyingOrSelf targetType)
+                    changeType rawScalar (ClrTypeHelper.UnwrapCoreType targetType)
 
                 someMethod.Invoke(null, [| converted |]) :?> 'TResult
             | OptionalKind.FSharpValueOption ->
                 let vSomeMethod = targetType.GetMethod "NewValueSome"
 
                 let converted =
-                    changeType rawScalar (ClrTypeHelper.GetUnderlyingOrSelf targetType)
+                    changeType rawScalar (ClrTypeHelper.UnwrapCoreType targetType)
 
                 vSomeMethod.Invoke(null, [| converted |]) :?> 'TResult
             | OptionalKind.Nullable ->

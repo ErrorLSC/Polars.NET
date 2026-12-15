@@ -343,10 +343,10 @@ module internal SubqueryTranslator =
                             | "Count" | "LongCount" -> Some(ScalarExpr.Aggregation(AggKind.Len, None, false))
                             | "Sum" -> over AggKind.Sum
                             | "Average" | "Mean" -> over AggKind.Mean
-                            | "Min" | "Max" when ScalarExprOps.isGuid expr.Type ->
+                            | "Min" | "Max" when ScalarExprOps.isGuid expr.Type || ScalarExprOps.missingIsLeast expr.Type ->
                                 let kind = if agg.MethodName = "Min" then AggKind.Min else AggKind.Max
                                 valueOf eval ctx scopeId plan agg.SelectorLambdaOpt
-                                |> Option.map (ScalarExprOps.extremumOf expr.Type (fun keys -> ScalarExpr.Aggregation(kind, Some keys, false)))
+                                |> Option.map (ScalarExprOps.extremumOf expr.Type kind)
                             | "Min" -> over AggKind.Min
                             | "Max" -> over AggKind.Max
                             | "Median" -> over AggKind.Median

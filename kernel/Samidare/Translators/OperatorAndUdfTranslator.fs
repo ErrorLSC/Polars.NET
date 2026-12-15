@@ -132,7 +132,11 @@ module internal OperatorAndUdfTranslator =
                 let l, r = if ScalarExprOps.isGuid leftType then ScalarExprOps.guidOrderKey l, ScalarExprOps.guidOrderKey r else l, r
                 tryTranslateBinary op l r
                 |> Option.map (NaNSemantics.comparison op (leftNaNType, l) (rightNaNType, r))
-                |> Option.map (NullSemantics.liftedComparison resultType [ leftType, l; rightType, r ])
+                |> Option.map (
+                    if NullSemantics.isFSharpOptional leftType && not (NullSemantics.useRelationalNulls ()) then
+                        NullSemantics.optionComparison op l r
+                    else
+                        NullSemantics.liftedComparison resultType [ leftType, l; rightType, r ])
             // .NET integer division truncates toward zero.
             | Some l, Some r when op = ExpressionType.Divide && isIntegralClrType leftType && isIntegralClrType rightType ->
                 Some(ScalarExpr.Binary(BinaryOp.TruncatedDivide, l, r))
@@ -454,9 +458,14 @@ module internal OperatorAndUdfTranslator =
             m.DeclaringType = typeof<System.Linq.Queryable>
             || isEngineMethod m
 
-    /// A sequence a callback gives (`IEnumerable<T>`, lazy and of any class) as an array; any other value as it is.
+    /// What a callback gives as a column takes it: a sequence (`IEnumerable<T>`, lazy and of any class) as an array, an F#
+    /// option as its value or null, any other value as it is.
     let internal listed (expr: Expression) : Expression =
-        if expr.Type.IsGenericType && expr.Type.IsInterface && typeof<System.Collections.IEnumerable>.IsAssignableFrom expr.Type then
+        if NullSemantics.isFSharpOptional expr.Type then
+            let result = Expression.Variable(expr.Type, "result")
+            let target = ClrTypeHelper.EnsureNullable(ClrTypeHelper.UnwrapCoreType expr.Type)
+            Expression.Block([ result ], Expression.Assign(result, expr), ClrTypeHelper.BuildUnwrapExpression(result, expr.Type, target))
+        elif expr.Type.IsGenericType && expr.Type.IsInterface && typeof<System.Collections.IEnumerable>.IsAssignableFrom expr.Type then
             match expr.Type.GetGenericTypeDefinition() with
             | t when t = typedefof<System.Collections.Generic.IEnumerable<_>> || t = typedefof<System.Linq.IOrderedEnumerable<_>> ->
                 Expression.Call(typeof<System.Linq.Enumerable>, "ToArray", expr.Type.GetGenericArguments(), expr)

@@ -21,13 +21,23 @@ module internal ScopeNavigation =
     let internal isGroupingType (t: Type) : bool =
         not (isNull t) && t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<System.Linq.IGrouping<_, _>>
 
-    /// Checks if a member access is for Nullable<T>.Value or F# option.Value
+    /// Checks if a member access is for Nullable<T>.Value or the value of an F# option (a value option's pattern reads Item)
     let internal isNullableValue (m: MemberInfo) : bool =
         not (isNull m)
-        && m.Name = "Value"
         && not (isNull m.DeclaringType)
-        && (Nullable.GetUnderlyingType m.DeclaringType <> null
-            || let struct (_, kind) = ClrTypeHelper.GetOptionalInfo m.DeclaringType in kind <> OptionalKind.None)
+        && (m.Name = "Value" || m.Name = "Item")
+        && (let struct (_, kind) = ClrTypeHelper.GetOptionalInfo m.DeclaringType
+            if m.Name = "Value" then kind <> OptionalKind.None else kind = OptionalKind.FSharpValueOption)
+
+    /// What a member of an F# option or value option tells of its case: Some true for IsSome, Some false for IsNone.
+    let internal optionCaseTest (m: MemberInfo) : bool option =
+        if isNull m || isNull m.DeclaringType then
+            None
+        else
+            match ClrTypeHelper.GetOptionalInfo m.DeclaringType, m.Name with
+            | struct (_, (OptionalKind.FSharpOption | OptionalKind.FSharpValueOption)), ("IsSome" | "IsValueSome") -> Some true
+            | struct (_, (OptionalKind.FSharpOption | OptionalKind.FSharpValueOption)), ("IsNone" | "IsValueNone") -> Some false
+            | _ -> None
 
     /// Checks if a member access is for Nullable<T>.HasValue
     let internal isNullableHasValue (m: MemberInfo) : bool =

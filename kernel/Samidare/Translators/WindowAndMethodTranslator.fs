@@ -799,7 +799,7 @@ module internal WindowAndMethodTranslator =
             eval ctx args.Head
             |> Option.map (fun s -> ScalarExpr.Unary((if (optionTest m).Value then UnaryOp.IsNotNull else UnaryOp.IsNull), s))
         // Some x: the option's column holds x itself.
-        elif args.Length = 1 && m.Name = "Some" && isOptionType m.DeclaringType then
+        elif args.Length = 1 && (m.Name = "Some" || m.Name = "NewValueSome") && isOptionType m.DeclaringType then
             eval ctx args.Head
         elif isIntegerPower m then
             match args[args.Length - 2], PartialEvaluator.tryEvaluate args[args.Length - 1] with

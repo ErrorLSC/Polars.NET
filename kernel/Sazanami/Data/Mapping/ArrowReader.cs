@@ -122,6 +122,15 @@ public static class ArrowReader
             return (Func<int, object?>)method.Invoke(null, [array])!;
         }
 
+        if (targetType.IsGenericType && targetType.GetGenericTypeDefinition() == typeof(FSharpValueOption<>))
+        {
+            var method = typeof(ArrowReader)
+                .GetMethod(nameof(CreateFSharpValueOptionAccessor), BindingFlags.NonPublic | BindingFlags.Static)!
+                .MakeGenericMethod(targetType.GetGenericArguments()[0]);
+
+            return (Func<int, object?>)method.Invoke(null, [array])!;
+        }
+
         Type underlyingType = Nullable.GetUnderlyingType(targetType) ?? targetType;
         return CreateCoreAccessor(array, underlyingType);
     }
@@ -149,6 +158,15 @@ public static class ArrowReader
             return val == null ? FSharpOption<U>.None : FSharpOption<U>.Some((U)val);
         };
     }
+
+    private static Func<int, object?> CreateFSharpValueOptionAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] U>(IArrowArray array)
+    {
+        var innerAccessor = CreateCoreAccessor(array, typeof(U));
+        // ValueNone is a value, which no null stands for.
+        object none = FSharpValueOption<U>.ValueNone;
+        return idx => innerAccessor(idx) is { } value ? FSharpValueOption<U>.NewValueSome((U)value) : none;
+    }
+
     private static Func<int, object?> CreateCoreAccessor(IArrowArray array, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type)
     {
         if (array is DictionaryArray dictArray)
@@ -567,7 +585,7 @@ public static class ArrowReader
     private static bool IsScalarType(Type t)
     {
         var underlying = Nullable.GetUnderlyingType(t) ?? t;
-        if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(FSharpOption<>)) return true;
+        if (ClrTypeHelper.GetOptionalInfo(t).Kind is OptionalKind.FSharpOption or OptionalKind.FSharpValueOption) return true;
 
         return underlying.IsPrimitive
             || underlying == typeof(string)

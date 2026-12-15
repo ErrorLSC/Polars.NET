@@ -79,12 +79,8 @@ public static class ArrowTypeResolver
         bool strict,
         Stack<Type> enclosing)
     {
-        // Handle Nullable<T> and F# Option
-        bool isFSharpOption = type.IsGenericType && type.GetGenericTypeDefinition() == typeof(FSharpOption<>);
-        Type coreType;
-
-        if (isFSharpOption) coreType = type.GetGenericArguments()[0];
-        else coreType = Nullable.GetUnderlyingType(type) ?? type;
+        // Nullable<T>, F# option and value option are stored as their value, or null.
+        Type coreType = ClrTypeHelper.UnwrapCoreType(type);
 
         // 1. Primitives
         if (coreType == typeof(sbyte)) return Int8Type.Default;

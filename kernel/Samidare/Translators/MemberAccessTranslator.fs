@@ -17,7 +17,7 @@ module internal MemberAccessTranslator =
         | None ->
             let held =
                 match memberExpr with
-                | MemberAccess(inner, m) when not (isNull inner) && not (isNullableValue m) && not (isNullableHasValue m) ->
+                | MemberAccess(inner, m) when not (isNull inner) && not (isNullableValue m) && not (isNullableHasValue m) && not (NullSemantics.isFSharpOptional inner.Type) ->
                     tryHeldEntity ctx memberExpr
                     |> Option.orElseWith (fun () ->
                         tryHeldEntity ctx inner
@@ -29,6 +29,15 @@ module internal MemberAccessTranslator =
             | _ when held.IsSome -> held
             | MemberAccess(inner, m) when isNullableValue m ->
                 eval ctx inner
+
+            | MemberAccess(inner, m) when not (isNull inner) && (optionCaseTest m).IsSome ->
+                eval ctx inner |> Option.map (fun x -> ScalarExpr.Unary((if (optionCaseTest m).Value then UnaryOp.IsNotNull else UnaryOp.IsNull), x))
+
+            // The case of a value option, which its patterns test: 0 for ValueNone, 1 for ValueSome.
+            | MemberAccess(inner, m) when not (isNull inner) && m.Name = "Tag" && NullSemantics.isFSharpOptional inner.Type ->
+                eval ctx inner
+                |> Option.map (fun x ->
+                    ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, x), ScalarExpr.Literal(LiteralValue.Int32 0), ScalarExpr.Literal(LiteralValue.Int32 1)))
 
             | MemberAccess(null, m) when m.DeclaringType = typeof<Math> || m.DeclaringType = typeof<MathF> ->
                 match m.Name with

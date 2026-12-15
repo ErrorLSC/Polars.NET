@@ -202,12 +202,11 @@ public static class ClrTypeHelper
                 );
 
             case OptionalKind.FSharpOption:
-                // FSharpOption<T>.get_IsSome(prop) ? (Target)prop.Value : default(Target)
-                var isSomeMethod = propertyType.GetProperty("IsSome", BindingFlags.Public | BindingFlags.Instance)!;
+                // prop != null ? (Target)prop.Value : default(Target): None is null, and IsSome a static member.
                 var valueProp = propertyType.GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)!;
 
                 return Expression.Condition(
-                    Expression.Property(propertyAccess, isSomeMethod),
+                    Expression.ReferenceNotEqual(propertyAccess, Expression.Constant(null, propertyType)),
                     Expression.Convert(Expression.Property(propertyAccess, valueProp), targetType),
                     Expression.Default(targetType)
                 );
@@ -299,7 +298,8 @@ public static class ClrTypeHelper
     {
         if (type == null) return false;
 
-        Type underlying = GetUnderlyingOrSelf(type);
+        // An F# option of a value is one column, as a Nullable is.
+        Type underlying = UnwrapCoreType(type);
 
         return underlying.IsPrimitive
             || underlying.IsEnum

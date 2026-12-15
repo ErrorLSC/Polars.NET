@@ -421,7 +421,7 @@ module internal FSharpAst =
 
     /// LINQ's methods that F#'s Seq functions are rewritten to, by name.
     let private linqMethods =
-        let names = set [ "Where"; "Select"; "Any"; "All"; "Sum"; "Average"; "Count"; "Distinct" ]
+        let names = set [ "Where"; "Select"; "Any"; "All"; "Sum"; "Average"; "Count"; "Distinct"; "First"; "Last"; "Max"; "Min"; "MaxBy"; "MinBy"; "OrderBy"; "OrderByDescending"; "Take"; "Reverse" ]
         typeof<Enumerable>.GetMethods() |> Array.filter (fun m -> names.Contains m.Name) |> Array.groupBy _.Name |> dict
 
     /// <summary>
@@ -430,7 +430,10 @@ module internal FSharpAst =
     /// value stays the call it is. Sums and averages of single values add up in double precision, as LINQ's.
     /// </summary>
     let private tryAsLinqMethod (mc: MethodCallExpression) : Expression option =
-        if isNull mc.Method.DeclaringType || mc.Method.DeclaringType.FullName <> "Microsoft.FSharp.Collections.SeqModule" then
+        let isOf (modules: string list) =
+            not (isNull mc.Method.DeclaringType)
+            && modules |> List.exists (fun name -> mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections." + name)
+        if not (isOf [ "SeqModule" ] || isOf [ "ListModule"; "ArrayModule" ] && (mc.Method.Name = "Exists" || mc.Method.Name = "ForAll")) then
             None
         else
             // The inlined ones pass the operations of their type first.
@@ -468,9 +471,11 @@ module internal FSharpAst =
                         match e with
                         | FunctionLambda f when f.Parameters.[0].Type = element -> Some f
                         | _ -> None
-                    let isFloating (t: Type) =
-                        let t = t |> Nullable.GetUnderlyingType |> Option.ofObj |> Option.defaultValue t
-                        t = typeof<float> || t = typeof<float32> || t = typeof<Half>
+                    // Values F# and LINQ order alike: not floating ones, where NaN differs, nor options, whose None is
+                    // the least to F# and passed over by LINQ.
+                    let isFloating = NaNSemantics.isFloatingClrType
+                    let isOrderedAlike (t: Type) =
+                        Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType t && not (isFloating t) && not (Kaminari.Sazanami.Marshalling.ClrTypeHelper.AcceptsNull t && t <> typeof<string>)
                     match name, args with
                     | "Filter", [ RowFunction f; _ ] -> call "Where" [ element ] [ source; lambda f ]
                     | "Map", [ RowFunction f; _ ] -> call "Select" [ element; f.ReturnType ] [ source; lambda f ]
@@ -482,6 +487,15 @@ module internal FSharpAst =
                     | "IsEmpty", [ _ ] -> call "Any" [ element ] [ source ] |> Option.map (fun any -> Expression.Not any :> Expression)
                     // F# tells every NaN from another and compares arrays by their items: LINQ does neither.
                     | "Distinct", [ _ ] when Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType element && not (isFloating element) -> call "Distinct" [ element ] [ source ]
+                    | ("MaxBy" | "MinBy" as name), [ RowFunction f; _ ] when isOrderedAlike f.ReturnType && f.ReturnType <> typeof<string> ->
+                        call name [ element; f.ReturnType ] [ source; lambda f ]
+                    | ("Max" | "Min" as name), [ _ ] when isOrderedAlike element && element <> typeof<string> -> call name [ element ] [ source ]
+                    | "SortBy", [ RowFunction f; _ ] when isOrderedAlike f.ReturnType -> call "OrderBy" [ element; f.ReturnType ] [ source; lambda f ]
+                    | "SortByDescending", [ RowFunction f; _ ] when isOrderedAlike f.ReturnType -> call "OrderByDescending" [ element; f.ReturnType ] [ source; lambda f ]
+                    | "Truncate", [ count; _ ] -> call "Take" [ element ] [ source; count ]
+                    | "Reverse", [ _ ] -> call "Reverse" [ element ] [ source ]
+                    | "Head", [ _ ] -> call "First" [ element ] [ source ]
+                    | "Last", [ _ ] -> call "Last" [ element ] [ source ]
                     | "Sum", [ _ ] -> call "Sum" [] [ source ]
                     | "Average", [ _ ] -> call "Average" [] [ source ]
                     | _ -> None)
@@ -590,14 +604,27 @@ module internal FSharpAst =
                 | _ -> None
             elif (mc.Method.DeclaringType = typeof<float> || mc.Method.DeclaringType = typeof<float32>) && mc.Method.Name = "Pow" then
                 math "Pow"
-            elif isCoreMethod "OptionModule" mc.Method then
+            elif isCoreMethod "OptionModule" mc.Method || isCoreMethod "ValueOption" mc.Method then
+                // None is null; ValueNone is a value of its own.
+                let isNone (option: Expression) =
+                    if option.Type.IsValueType then Expression.Property(option, "IsNone") :> Expression
+                    else Expression.Equal(option, Expression.Constant(null, option.Type))
+                let valueOf (option: Expression) = Expression.Property(option, "Value") :> Expression
+                let none (t: Type) = Expression.Constant((if t.IsValueType then Activator.CreateInstance t else null), t) :> Expression
+                let some (t: Type) (value: Expression) =
+                    Expression.Call(t.GetMethod(if t.IsValueType then "NewValueSome" else "Some"), value) :> Expression
+                let ifSome (option: Expression) (present: Expression) (missing: Expression) = condition (isNone option) missing present
                 match mc.Method.Name, args with
-                // None is null.
-                | ("Map" | "Bind" as name), [ FunctionLambda f; option ] ->
-                    let body = applyLambda f (Expression.Property(option, "Value"))
-                    let some = if name = "Map" then Expression.Call(mc.Type.GetMethod "Some", body) :> Expression else body
-                    let none = Expression.Constant(null, mc.Type)
-                    Some(condition (Expression.Equal(option, Expression.Constant(null, option.Type))) none some)
+                | "Map", [ FunctionLambda f; option ] -> Some(ifSome option (some mc.Type (applyLambda f (valueOf option))) (none mc.Type))
+                | "Bind", [ FunctionLambda f; option ] -> Some(ifSome option (applyLambda f (valueOf option)) (none mc.Type))
+                | "Filter", [ FunctionLambda f; option ] -> Some(ifSome option (condition (applyLambda f (valueOf option)) option (none mc.Type)) (none mc.Type))
+                | "Exists", [ FunctionLambda f; option ] -> Some(ifSome option (applyLambda f (valueOf option)) (Expression.Constant false))
+                | "ForAll", [ FunctionLambda f; option ] -> Some(ifSome option (applyLambda f (valueOf option)) (Expression.Constant true))
+                | "OrElse", [ ifNone; option ] -> Some(ifSome option option ifNone)
+                | "ToNullable", [ option ] -> Some(ifSome option (Expression.Convert(valueOf option, mc.Type)) (Expression.Constant(null, mc.Type)))
+                | "OfNullable", [ value ] -> Some(condition (Expression.Property(value, "HasValue")) (some mc.Type (Expression.Property(value, "Value"))) (none mc.Type))
+                | "ToObj", [ option ] -> Some(ifSome option (valueOf option) (Expression.Constant(null, mc.Type)))
+                | "OfObj", [ value ] -> Some(condition (Expression.Equal(value, Expression.Constant(null, value.Type))) (none mc.Type) (some mc.Type value))
                 | _ -> None
             else
                 tryAsLinqMethod mc
@@ -612,6 +639,60 @@ module internal FSharpAst =
             | _ -> None
         else
             None
+
+    /// <summary>
+    /// F#'s comparison of two tuples (<c>(x.K, x.S) = (1, "a")</c>, <c>(x.K, x.S) &lt; (y.K, y.S)</c>) as one of their
+    /// items, each by the same operator: all of them equal, or the first pair that differs in order.
+    /// </summary>
+    let rec private tryCompareItems (op: ExpressionType) (left: Expression) (right: Expression) (method: MethodInfo) : Expression option =
+        let isTuple = Microsoft.FSharp.Reflection.FSharpType.IsTuple left.Type && left.Type = right.Type
+        if not isTuple || isNull method || not method.IsGenericMethod || not (isCoreMethod "Operators" method) then
+            None
+        else
+            let types = Microsoft.FSharp.Reflection.FSharpType.GetTupleElements left.Type
+            let items (tuple: Expression) : Expression list option =
+                match tuple with
+                | :? NewExpression as made when made.Arguments.Count = types.Length -> Some(List.ofSeq made.Arguments)
+                | _ when types.Length > 7 -> None
+                | _ when readsRows tuple -> Some [ for i in 1 .. types.Length -> Expression.PropertyOrField(tuple, $"Item{i}") ]
+                | _ ->
+                    match PartialEvaluator.tryEvaluate tuple with
+                    | Some value when not (isNull value) ->
+                        Some [ for t, item in Array.zip types (Microsoft.FSharp.Reflection.FSharpValue.GetTupleFields value) -> Expression.Constant(item, t) ]
+                    | _ -> None
+            let compare (op: ExpressionType) (l: Expression) (r: Expression) : Expression =
+                let name =
+                    match op with
+                    | ExpressionType.Equal -> "op_Equality"
+                    | ExpressionType.LessThan -> "op_LessThan"
+                    | ExpressionType.LessThanOrEqual -> "op_LessThanOrEqual"
+                    | ExpressionType.GreaterThan -> "op_GreaterThan"
+                    | _ -> "op_GreaterThanOrEqual"
+                let ofItem = method.DeclaringType.GetMethod(name).MakeGenericMethod l.Type
+                tryCompareItems op l r ofItem |> Option.defaultWith (fun () -> Expression.MakeBinary(op, l, r, false, ofItem))
+            let equal (l, r) = compare ExpressionType.Equal l r
+            let both a b = Expression.AndAlso(a, b) :> Expression
+            match items left, items right with
+            | Some ls, Some rs ->
+                let pairs = List.zip ls rs
+                match op with
+                | ExpressionType.Equal -> Some(pairs |> List.map equal |> List.reduce both)
+                | ExpressionType.NotEqual -> Some(Expression.Not(pairs |> List.map equal |> List.reduce both))
+                | ExpressionType.LessThan | ExpressionType.LessThanOrEqual
+                | ExpressionType.GreaterThan | ExpressionType.GreaterThanOrEqual ->
+                    // Only the last items may be equal, for <= and >=.
+                    let strict =
+                        match op with
+                        | ExpressionType.LessThan | ExpressionType.LessThanOrEqual -> ExpressionType.LessThan
+                        | _ -> ExpressionType.GreaterThan
+                    let rec from pairs : Expression =
+                        match pairs with
+                        | [ l, r ] -> compare op l r
+                        | (l, r) :: rest -> Expression.OrElse(compare strict l r, both (compare ExpressionType.Equal l r) (from rest))
+                        | [] -> Expression.Constant true
+                    Some(from pairs)
+                | _ -> None
+            | _ -> None
 
     /// 1. Beta-reduction: reduce curried F# closure .Invoke(...), tuple operators, and structural expressions
     let rec betaReduce (expr: Expression) : Expression =
@@ -712,10 +793,10 @@ module internal FSharpAst =
             let newLeft = betaReduce b.Left
             let newRight = betaReduce b.Right
 
-            if newLeft = b.Left && newRight = b.Right then
-                b :> Expression
-            else
-                Expression.MakeBinary(b.NodeType, newLeft, newRight, b.IsLiftedToNull, b.Method) :> Expression
+            match tryCompareItems b.NodeType newLeft newRight b.Method with
+            | Some items -> items
+            | None when newLeft = b.Left && newRight = b.Right -> b :> Expression
+            | None -> Expression.MakeBinary(b.NodeType, newLeft, newRight, b.IsLiftedToNull, b.Method) :> Expression
 
         | :? ConditionalExpression as cond ->
             let newTest = betaReduce cond.Test
@@ -967,7 +1048,15 @@ module internal FSharpAst =
 
                 match ops with
                 | [] -> None
-                | first :: rest when rest |> List.forall (fun op -> op.Arguments |> Seq.skip 1 |> Seq.forall (fun arg -> not (referencesParameter a arg))) ->
+                // Filters keep the pairs, which the operator after them still reads.
+                | first :: _ when
+                    ops
+                    |> List.skipWhile (fun op -> op.Method.Name = "Where")
+                    |> function [] -> true | _ :: rest -> rest |> List.forall (fun op -> op.Arguments |> Seq.skip 1 |> Seq.forall (fun arg -> not (referencesParameter a arg)))
+                    ->
+                    let filters = ops |> List.takeWhile (fun op -> op.Method.Name = "Where")
+                    let turning = ops |> List.skip filters.Length |> List.tryHead
+                    let rest = ops |> List.skip (filters.Length + Option.count turning)
                     let elemType = (first.Method.GetGenericArguments()).[0]
                     let pairDef = typedefof<Microsoft.FSharp.Linq.RuntimeHelpers.AnonymousObject<_, _>>
                     let pairType = pairDef.MakeGenericType(a.Type, elemType)
@@ -1009,12 +1098,12 @@ module internal FSharpAst =
                                 |> Seq.toArray
                             Expression.Call(m, args) :> Expression)
 
-                    // In the first operator, the lambdas over the element (all but a join's inner key) take the
-                    // pair instead: the element is pair.Item2 and the outer row pair.Item1.
-                    let isJoin = first.Method.Name = "Join" || first.Method.Name = "GroupJoin"
+                    // In the filters and the operator after them, the lambdas over the element (all but a join's inner key)
+                    // take the pair instead: the element is pair.Item2 and the outer row pair.Item1.
+                    let isJoin = turning |> Option.exists (fun op -> op.Method.Name = "Join" || op.Method.Name = "GroupJoin")
                     let p = Expression.Parameter(pairType, "pair")
                     let overPair (i: int) (l: LambdaExpression) =
-                        if isJoin && i = 3 then
+                        if i = 3 then
                             l
                         else
                             let map = Dictionary<ParameterExpression, Expression>(HashIdentity.Reference)
@@ -1024,7 +1113,7 @@ module internal FSharpAst =
                             Expression.Lambda(body, Seq.append [ p ] (Seq.skip 1 l.Parameters))
 
                     let joinInnerKeyReadsRow =
-                        isJoin && (match unwrapQuote first.Arguments.[3] with :? LambdaExpression as l -> referencesParameter a l | _ -> false)
+                        isJoin && (match unwrapQuote turning.Value.Arguments.[3] with :? LambdaExpression as l -> referencesParameter a l | _ -> false)
 
                     if joinInnerKeyReadsRow then
                         None
@@ -1034,7 +1123,7 @@ module internal FSharpAst =
                         // A result selector reading only the inner element becomes a trailing Select.
                         let applyResultSelector (chain: Expression) =
                             let x = resSel.Parameters.[1]
-                            if obj.ReferenceEquals(resSel.Body, x) then
+                            if obj.ReferenceEquals(resSel.Body, x) && turning.IsSome then
                                 Some chain
                             else
                                 let selectDef =
@@ -1043,15 +1132,19 @@ module internal FSharpAst =
                                         m.Name = "Select"
                                         && (m.GetParameters().[1].ParameterType.GetGenericArguments().[0]).GetGenericTypeDefinition() = typedefof<Func<_, _>>)
                                 let select = selectDef.MakeGenericMethod(elementOf chain, resSel.ReturnType)
-                                Some(Expression.Call(select, chain, Expression.Quote(Expression.Lambda(resSel.Body, x))) :> Expression)
+                                let result =
+                                    if turning.IsSome then
+                                        Expression.Lambda(resSel.Body, x)
+                                    else
+                                        let ofPair = Dictionary<ParameterExpression, Expression>(HashIdentity.Reference)
+                                        ofPair.[x] <- Expression.Property(p, item2)
+                                        Expression.Lambda(ParameterReplacer(ofPair).Visit resSel.Body, p)
+                                Some(Expression.Call(select, chain, Expression.Quote result) :> Expression)
 
-                        flatSource
-                        |> Option.bind (fun src -> rebuild first src pairType overPair)
-                        |> Option.bind (fun firstCall ->
-                            rest
-                            |> List.fold
-                                (fun acc op -> acc |> Option.bind (fun (src: Expression) -> rebuild op src (elementOf src) (fun _ l -> l)))
-                                (Some firstCall))
+                        let overPairs = filters @ Option.toList turning
+                        let chained elementType rewriteLambda acc op = acc |> Option.bind (fun (src: Expression) -> rebuild op src (elementType src) rewriteLambda)
+                        rest
+                        |> List.fold (chained elementOf (fun _ l -> l)) (overPairs |> List.fold (chained (fun _ -> pairType) overPair) flatSource)
                         |> Option.bind applyResultSelector
                 | _ -> None
             | _ -> None
@@ -1312,24 +1405,30 @@ module internal FSharpAst =
     /// result uses the AnonymousObject only through its items.
     /// </summary>
     let private tryFuseAnonymousObjectSelect (source: Expression) (outer: LambdaExpression) : Expression option =
-        let isSelect (m: MethodInfo) =
-            (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>) && m.Name = "Select"
-        match source with
-        | :? MethodCallExpression as inner when isSelect inner.Method && inner.Arguments.Count = 2 && outer.Parameters.Count = 1 ->
-            match unwrapQuote inner.Arguments.[1] with
-            | :? LambdaExpression as innerLambda when innerLambda.Parameters.Count = 1 ->
-                match unwrapQuote innerLambda.Body with
-                | :? NewExpression as ne when ne.Type.Name.StartsWith "AnonymousObject" ->
-                    let replacer = ItemReplacer(outer.Parameters.[0], extractMemberMap ne)
-                    let body = replacer.Visit outer.Body
-                    if replacer.OtherUse then
-                        None
-                    else
-                        let fused = Expression.Lambda(betaReduce body, innerLambda.Parameters)
-                        let select = inner.Method.GetGenericMethodDefinition().MakeGenericMethod(innerLambda.Parameters.[0].Type, fused.ReturnType)
-                        let selector = if inner.Method.DeclaringType = typeof<Queryable> then Expression.Quote fused :> Expression else fused :> Expression
-                        Some(Expression.Call(null, select, inner.Arguments.[0], selector) :> Expression)
+        // The selector, and the operator's types and arguments before and after it.
+        let maker =
+            match source with
+            | :? MethodCallExpression as inner when (inner.Method.DeclaringType = typeof<Queryable> || inner.Method.DeclaringType = typeof<Enumerable>) && outer.Parameters.Count = 1 ->
+                match inner.Method.Name, inner.Arguments.Count with
+                | "Select", 2 -> Some(inner, 1)
+                // The pairs of a row and its group, made into the items already.
+                | "GroupJoin", (5 | 6) -> Some(inner, 4)
                 | _ -> None
+            | _ -> None
+        match maker |> Option.map (fun (inner, place) -> inner, place, unwrapQuote inner.Arguments.[place]) with
+        | Some(inner, place, (:? LambdaExpression as innerLambda)) when innerLambda.Parameters.Count = (if place = 1 then 1 else 2) ->
+            match unwrapQuote innerLambda.Body with
+            | :? NewExpression as ne when ne.Type.Name.StartsWith "AnonymousObject" ->
+                let replacer = ItemReplacer(outer.Parameters.[0], extractMemberMap ne)
+                let body = replacer.Visit outer.Body
+                if replacer.OtherUse then
+                    None
+                else
+                    let fused = Expression.Lambda(betaReduce body, innerLambda.Parameters)
+                    let types = inner.Method.GetGenericArguments()
+                    let made = inner.Method.GetGenericMethodDefinition().MakeGenericMethod [| yield! Array.take (types.Length - 1) types; fused.ReturnType |]
+                    let selector = if inner.Method.DeclaringType = typeof<Queryable> then Expression.Quote fused :> Expression else fused :> Expression
+                    Some(Expression.Call(null, made, inner.Arguments |> Seq.mapi (fun i a -> if i = place then selector else a)) :> Expression)
             | _ -> None
         | _ -> None
 
@@ -1765,14 +1864,16 @@ module internal FSharpAst =
                || isFSharpContains mc.Method
                || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.SeqModule"
                || ReflectedMembers.isExpandable mc.Method
-               || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.Operators"
+               || isCoreMethod "Operators" mc.Method
+               || isCoreMethod "OptionModule" mc.Method
+               || isCoreMethod "ValueOption" mc.Method
                || mc.Method.Name = "GroupBy" && mc.Method.GetGenericArguments().Length = 3 then
                 true
             else
                 not (isNull mc.Object) && needsRewrite mc.Object
                 || mc.Arguments |> Seq.exists needsRewrite
         | :? MemberExpression as me ->
-            if me.Member.Name = "Item8" || me.Member.Name = "Rest" then
+            if me.Member.Name = "Item8" || me.Member.Name = "Rest" || (me.Expression :? NewExpression && isTupleOrAnon me.Expression.Type) then
                 true
             elif (match me.Member with
                   | :? PropertyInfo as p when not (isNull me.Expression) && p.CanRead -> ReflectedMembers.isExpandable p.GetMethod
@@ -1781,7 +1882,8 @@ module internal FSharpAst =
             else
                 not (isNull me.Expression) && needsRewrite me.Expression
         | :? NewExpression as ne ->
-            if ne.Arguments.Count >= 8 || (anonymousRecordMembers ne).IsSome then
+            // The rows of an F# query, whose result the compiler makes of them in a selection of its own.
+            if ne.Arguments.Count >= 8 || ne.Type.Name.StartsWith "AnonymousObject" || (anonymousRecordMembers ne).IsSome then
                 true
             else
                 ne.Arguments |> Seq.exists needsRewrite
@@ -1790,7 +1892,7 @@ module internal FSharpAst =
         | :? UnaryExpression as ue ->
             needsRewrite ue.Operand
         | :? BinaryExpression as be ->
-            needsRewrite be.Left || needsRewrite be.Right
+            Microsoft.FSharp.Reflection.FSharpType.IsTuple be.Left.Type || needsRewrite be.Left || needsRewrite be.Right
         | :? ConditionalExpression as ce ->
             needsRewrite ce.Test || needsRewrite ce.IfTrue || needsRewrite ce.IfFalse
         | :? InvocationExpression

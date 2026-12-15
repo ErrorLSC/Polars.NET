@@ -171,8 +171,6 @@ module internal ScalarPlanner =
     /// Maps standard reduction method names to symbolic aggregate expressions.
     let private resolveScalarAggExpr (methodName: string) (colExpr: ScalarExpr) : ScalarExpr =
         match methodName with
-        | "Max" -> ScalarExpr.Aggregation(AggKind.Max, Some colExpr, false)
-        | "Min" -> ScalarExpr.Aggregation(AggKind.Min, Some colExpr, false)
         | "Sum" -> ScalarExpr.Aggregation(AggKind.Sum, Some colExpr, false)
         | "Average" -> ScalarExpr.Aggregation(AggKind.Mean, Some colExpr, false)
         | _ -> ScalarExpr.Aggregation(AggKind.Len, None, false)
@@ -221,6 +219,9 @@ module internal ScalarPlanner =
         | [ comparerExpr ] -> PartialEvaluator.tryEvaluate comparerExpr |> Option.toObj
         | _ -> null
 
+    /// A result as its type. A null is one of any class: the cast of F# refuses it for a record.
+    let private asResult<'T> (value: obj) : 'T = if isNull value && not typeof<'T>.IsValueType then Unchecked.defaultof<'T> else value :?> 'T
+
     /// The result of a fetched row: through the client projection, where there is one, with the default for no row.
     let private projectClientResult<'T>
         (clientProjOpt: (Type * Func<obj, obj>) option)
@@ -228,10 +229,10 @@ module internal ScalarPlanner =
         (rawEntity: obj)
         : 'T =
         match clientProjOpt with
-        | Some _ when isNull rawEntity -> defaultVal :?> 'T
-        | Some(_, projFunc) -> projFunc.Invoke rawEntity :?> 'T
+        | Some _ when isNull rawEntity -> asResult<'T> defaultVal
+        | Some(_, projFunc) -> asResult<'T> (projFunc.Invoke rawEntity)
         // The row as it was read: a null is the element's, the default for want of one was given to the fetch.
-        | None -> rawEntity :?> 'T
+        | None -> asResult<'T> rawEntity
 
     /// Composes a client-side projection Func<obj, obj> with a downstream typed LambdaExpression selector,
     /// producing a single compiled Delegate of type Func<TSource, TReturn>.
@@ -255,7 +256,7 @@ module internal ScalarPlanner =
         | ScalarOutcome.Value v -> v
         | ScalarOutcome.NoRows -> null
 
-    let private castFinish<'T> : ScalarOutcome -> 'T = fun outcome -> valueOf outcome :?> 'T
+    let private castFinish<'T> : ScalarOutcome -> 'T = fun outcome -> asResult<'T> (valueOf outcome)
 
     /// Plans First / Last / Single (and their OrDefault variants) over a compiled source.
     let private planRowFetch<'TResult>
@@ -580,7 +581,8 @@ module internal ScalarPlanner =
             | Some colExpr ->
                 let aggregate =
                     match m.Name with
-                    | "Min" | "Max" -> ScalarExprOps.extremumOf targetType (resolveScalarAggExpr m.Name) (ScalarExprOps.reductionOperand m colExpr)
+                    | "Min" | "Max" ->
+                        ScalarExprOps.extremumOf targetType (if m.Name = "Min" then AggKind.Min else AggKind.Max) (ScalarExprOps.reductionOperand m colExpr)
                     | _ -> resolveScalarAggExpr m.Name (ScalarExprOps.reductionOperand m colExpr)
                 let aggPlan = LogicalPlan.Project(src.Plan, [ (m.Name, aggregate) ])
                 {
@@ -741,9 +743,9 @@ module internal ScalarPlanner =
 
             match nativeSortKeyOpt with
             | Some keyExpr ->
-                // MinBy / MaxBy skip null keys (sorted last); a NaN key is the least (NaNSemantics.sortOrders).
+                // MinBy / MaxBy skip null keys (sorted last); a NaN key is the least (NaNSemantics.sortOrders), a ValueNone before it.
                 let sortedPlan =
-                    LogicalPlan.Sort(src.Plan, NaNSemantics.sortOrders keyType { Expr = keyExpr; Descending = isMax; NullsLast = true })
+                    LogicalPlan.Sort(src.Plan, NaNSemantics.sortOrders keyType { Expr = keyExpr; Descending = isMax; NullsLast = isMax || not (ScalarExprOps.missingIsLeast keyType) })
                 {
                     Terminal = ScalarTerminal.Rows(firstRowOf sortedPlan, RowsOp.FirstRow elemType)
                     Finish =
@@ -751,10 +753,10 @@ module internal ScalarPlanner =
                             match outcome with
                             | ScalarOutcome.NoRows ->
                                 if ClrTypeHelper.AcceptsNull elemType then
-                                    LinqReflectionCache.GetEmptyOptionalValue elemType :?> 'TResult
+                                    asResult<'TResult> (LinqReflectionCache.GetEmptyOptionalValue elemType)
                                 else
                                     raise (InvalidOperationException "Sequence contains no elements")
-                            | ScalarOutcome.Value winner -> winner :?> 'TResult
+                            | ScalarOutcome.Value winner -> asResult<'TResult> winner
                 }
 
             | None ->

@@ -1,0 +1,120 @@
+namespace Polars.FSharp.Tests
+
+open System
+open System.Linq
+open Xunit
+open Polars.FSharp
+open Polars.FSharp.Query
+
+type QshRow = { Id: int; K: int; N: int option; F: float option; T: string option; V: int voption; D: float }
+
+type QshShop = { Id: int; Name: string; W: int option }
+
+/// Shapes of F# queries the fuzzer (Polars.FSharp.Linq.Fuzz) found wrong or refused, against the same query in memory.
+module QueryShapeTests =
+
+    let private rows =
+        [| { Id = 0; K = 2; N = None; F = None; T = Some "a"; V = ValueNone; D = 1.0 }
+           { Id = 1; K = 1; N = Some 1; F = Some nan; T = None; V = ValueSome 0; D = nan }
+           { Id = 2; K = 3; N = Some 2; F = Some 1.5; T = Some "b"; V = ValueSome 4; D = 1.5 }
+           { Id = 3; K = 1; N = Some 7; F = Some 0.5; T = Some ""; V = ValueNone; D = 2.0 }
+           { Id = 4; K = 2; N = None; F = Some 2.5; T = Some "a"; V = ValueSome 1; D = 0.5 } |]
+
+    let private shops =
+        [| { QshShop.Id = 1; Name = "one"; W = Some 2 }
+           { Id = 2; Name = "two"; W = None }
+           { Id = 3; Name = "three"; W = Some 2 } |]
+
+    let private shown (query: IQueryable<'T>) = query |> Seq.map (sprintf "%A") |> List.ofSeq
+
+    let private check (query: IQueryable<QshRow> -> IQueryable<QshShop> -> IQueryable<'T>) =
+        use left = DataFrame.ofRecords rows
+        use right = DataFrame.ofRecords shops
+        Assert.Equal<string list>(shown (query (rows.AsQueryable()) (shops.AsQueryable())), shown (query (left.AsQueryable<QshRow>()) (right.AsQueryable<QshShop>())))
+
+    let private checkValue (query: IQueryable<QshRow> -> 'T) =
+        use frame = DataFrame.ofRecords rows
+        Assert.Equal<'T>(query (rows.AsQueryable()), query (frame.AsQueryable<QshRow>()))
+
+    [<Fact>]
+    let ``None is less than every Some`` () =
+        check (fun s _ -> query { for x in s do where (x.N < Some 2); select x.Id })
+        check (fun s _ -> query { for x in s do where (x.N <= Some 2); select x.Id })
+        check (fun s _ -> query { for x in s do where (x.N > None); select x.Id })
+        check (fun s _ -> query { for x in s do where (not (x.N > Some 1)); select x.Id })
+        check (fun s _ -> query { for x in s do where (x.V < ValueSome 1); select x.Id })
+        check (fun s _ -> query { for x in s do select (x.N < Some x.K, x.N <= Some x.K, x.N > Some x.K, x.N >= Some x.K, x.T < Some "b") })
+
+    [<Fact>]
+    let ``NaN in an option compares as in F# and is the least Some in an order`` () =
+        check (fun s _ -> query { for x in s do select (x.F > Some 0.5, x.F = Some x.D, x.F <> Some x.D, x.F < Some x.D, x.F >= Some x.D) })
+        check (fun s _ -> query { for x in s do sortBy x.F; select x.Id })
+        check (fun s _ -> query { for x in s do sortByDescending x.F; select x.Id })
+
+    [<Fact>]
+    let ``Value options are tested, matched and made`` () =
+        check (fun s _ -> query { for x in s do where (x.V = ValueSome 1 || x.V.IsNone); select x.Id })
+        check (fun s _ -> query { for x in s do where (match x.V with ValueSome v when v > 0 -> true | _ -> false); select x.Id })
+        check (fun s _ -> query { for x in s do select (if x.K > 1 then ValueSome x.K else x.V) })
+        check (fun s _ -> query { for x in s do select (ValueOption.defaultValue 7 x.V, ValueOption.map (fun v -> v + 1) x.V, x.V.IsSome) })
+        check (fun s _ -> query { for x in s do select (match x.N, x.V with Some a, ValueSome b -> a + b | Some a, ValueNone -> a | None, ValueSome b -> -b | None, ValueNone -> 0) })
+
+    [<Fact>]
+    let ``Functions of the Option module`` () =
+        check (fun s _ -> query { for x in s do select (Option.filter (fun n -> n > 1) x.N, Option.orElse (Some "z") x.T, Option.map2 (+) x.N (Some x.K)) })
+        check (fun s _ -> query { for x in s do select (Option.exists (fun n -> n > 1) x.N, Option.forall (fun n -> n > 1) x.N, Option.toNullable x.N, Option.toObj x.T) })
+        check (fun s _ -> query { for x in s do select (Option.ofNullable (Option.toNullable x.N), Option.ofObj (Option.toObj x.T)) })
+
+    let private tryTwice (n: int) = if n > 1 then Some(n * 2) else None
+    let private tryText (n: int) = if n > 1 then ValueSome(string n) else ValueNone
+
+    [<Fact>]
+    let ``A function of the user's that returns an option runs as a callback`` () =
+        check (fun s _ -> query { for x in s do select (x.Id, tryTwice x.K, tryText x.K) })
+        check (fun s _ -> query { for x in s do where (tryTwice x.K = Some 4); select x.Id })
+        use frame = DataFrame.ofRecords rows
+        let report = (frame.AsQueryable<QshRow>().Select(fun x -> tryTwice x.K) :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.True(report.HasUdf && not report.HasClientProjection, report.FormatReport())
+
+    [<Fact>]
+    let ``Tuples compare item by item`` () =
+        check (fun s _ -> query { for x in s do where ((x.K, x.T) = (2, Some "a")); select x.Id })
+        check (fun s _ -> query { for x in s do where ((x.K, x.N) <> (2, None)); select x.Id })
+        check (fun s _ -> query { for x in s do select ((x.K, x.N) < (2, Some 1), (x.K, x.N) >= (2, None), (x.K, (x.D, x.Id)) <= (1, (2.0, 3))) })
+        check (fun s _ -> query { for x in s do let (a, b) = (x.K, x.N) in where (a > 1 || b.IsNone); select x.Id })
+
+    [<Fact>]
+    let ``Least and greatest options`` () =
+        checkValue (fun s -> query { for x in s do maxBy x.N })
+        checkValue (fun s -> query { for x in s do minBy x.N })
+        checkValue (fun s -> query { for x in s do maxBy x.T })
+        // ValueNone is a value, the least one; None is a null, which LINQ passes over.
+        checkValue (fun s -> query { for x in s do minBy x.V })
+        checkValue (fun s -> query { for x in s do maxBy x.V })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g.Min(fun x -> x.V), g.Min(fun x -> x.N)) })
+
+    [<Fact>]
+    let ``An option as the key of a group`` () =
+        check (fun s _ -> query { for x in s do groupBy x.N into g; sortBy g.Key; select (g.Key, g.Count()) })
+        check (fun s _ -> query { for x in s do groupBy x.N into g; where g.Key.IsSome; select (g.Key.Value, g.Count()) })
+        check (fun s _ -> query { for x in s do groupBy x.V into g; select (match g.Key with ValueSome v -> v | ValueNone -> -1) })
+
+    [<Fact>]
+    let ``No row gives a null record`` () =
+        use frame = DataFrame.ofRecords rows
+        Assert.True(isNull (box (query { for x in frame.AsQueryable<QshRow>() do where (x.Id = 99); exactlyOneOrDefault })))
+        Assert.True(isNull (box (query { for x in frame.AsQueryable<QshRow>() do where (x.Id = 99); headOrDefault })))
+
+    [<Fact>]
+    let ``Seq functions over a group, and lists of one`` () =
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (Seq.head g) })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (g |> Seq.maxBy (fun x -> x.Id)) into x; where (x.Id > 2); select x.T })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g |> Seq.sortByDescending (fun x -> x.Id) |> Seq.truncate 1 |> Seq.map (fun x -> x.Id) |> Seq.toList) })
+        check (fun s y -> query { for x in s do groupJoin k in y on (x.N = k.W) into ks; select (x.Id, ks |> Seq.map (fun k -> k.Name) |> Seq.toList) })
+        check (fun s y -> query { for x in s do groupJoin k in y on (x.N = k.W) into ks; select (x.Id, String.Join(",", ks.Select(fun k -> k.Name))) })
+        check (fun s _ -> query { for x in s do where ([ 1; 3 ] |> List.exists (fun k -> k = x.K)); select x.Id })
+
+    [<Fact>]
+    let ``A filtered subquery yielded for every row`` () =
+        check (fun s y -> query { for x in s do yield! query { for k in y do where (k.Id = x.K); select k.Name } })
+        check (fun s y -> query { for x in s do for k in query { for k in y do where (k.Id >= x.K); where (k.Id <= x.Id) } do select k.Name })
