@@ -78,8 +78,9 @@ module internal GroupSource =
                         let argument (i: int) (e: Expression) =
                             if i = 0 && isNull node.Object && isGroup e then
                                 match rowsLike groups.Source key row with
-                                | Some rows -> rows
-                                | None ->
+                                // Not for a parameter that takes the group itself (`ValueTuple.Create(g, x)`, a method of the user's).
+                                | Some rows when node.Method.GetParameters().[0].ParameterType.IsAssignableFrom rows.Type -> rows
+                                | _ ->
                                     isKnown <- false
                                     e
                             else

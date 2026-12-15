@@ -585,6 +585,10 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * **F#: an option of an option was read as one option, silently**: `select (x.Maybe |> Option.map (fun p -> p.Y))` gave `None` for `Some None`. A query whose result or key holds one is refused, naming the type; inside a condition it runs in .NET or is refused.
 * F#: a `Set` made in a query (`Set.ofList x.Tags`, `g |> Seq.map (fun x -> x.T) |> Set.ofSeq`) is read as a set; it failed while reading the rows. `Option.toList` of a record option (`[ x.At ] @ Option.toList x.Maybe`) failed in the engine.
 * A managed callback over a group that reads an element (`g.Contains(g.First())`) failed with "Sequence contains no elements" over no rows: the engine called it once for no group at all.
+* A `SelectMany` within that of a group (`g.SelectMany(a => g, (a, b) => ..)`, `g.SelectMany(a => g.Where(b => b.V > a.V))`) runs in the engine, as the pairs of `from a in g from b in g` do. It was refused.
+* A value of the whole group in a step within it (`g.Where(x => x.V > g.Average(z => z.V))`, `g.OrderBy(x => x.V - g.Min(z => z.V))`) is computed by the engine. It was refused; a `Count` with such a condition ran as a managed callback.
+* A row that holds entities is a key itself (`GroupBy(p => p)` of `new { x.K, Shop = k }` after a join, the shop possibly missing). It failed.
+* `ValueTuple.Create(g, x)` with a group failed with an `ArgumentException` of the compiler; it is read as its constructor. A method of your own that takes the group is refused.
 
 ## Rows as objects
 

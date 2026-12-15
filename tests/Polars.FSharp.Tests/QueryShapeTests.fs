@@ -230,3 +230,11 @@ module QueryShapeTests =
         Assert.Empty(first (none.AsQueryable<QshRow>()) |> List.ofSeq)
         check (fun s y -> query { for x in s do groupJoin k in y on (x.K = k.Id) into ks; select (x.Id, sizeOf ks) })
         check (fun s y -> query { for x in s do where (x.K > 5); groupJoin k in y on (x.K = k.Id) into ks; select (x.Id, sizeOf ks) })
+
+    [<Fact>]
+    let ``Pairs within a group, values of the whole group in its steps, rows of records as keys`` () =
+        check (fun s _ -> query { for x in s do groupBy x.K into g; for a in g do for b in g do select (g.Key, a.Id, b.Id) })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g.Where(fun x -> x.Id > g.Min(fun z -> z.Id)).Select(fun x -> x.Id).ToList() |> List.ofSeq) })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g |> Seq.filter (fun x -> x.Id * 2 > g.Sum(fun z -> z.Id)) |> Seq.map (fun x -> x.Id) |> List.ofSeq) })
+        sameOrRefusedItems (fun s -> query { for x in s do groupBy { X = x.K; Y = x.At.Y } into g; select (g.Key, g.Count()) })
+        sameOrRefusedItems (fun s -> query { for x in s do groupBy (x.At, x.Maybe) into g; select (g.Key, g.Count()) })

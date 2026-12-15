@@ -156,23 +156,56 @@ module AggTranslator =
 
     /// What the translation of a group's elements reads: the column of elements that are one value, the elements as one value
     /// (a struct, or a computed value), and the shape of their rows.
-    type private GroupElements = { Scalar: string option; Whole: ScalarExpr option; RowShape: RowShape }
+    type private GroupElements =
+        {
+            Scalar: string option
+            Whole: ScalarExpr option
+            RowShape: RowShape
+            /// The group's parameter, and the value over the whole group of an expression over it (`g.Average(x => x.V)`).
+            Group: string
+            OfGroup: Expression -> ScalarExpr option
+        }
 
     [<Literal>]
     let private ElementColumn = "<>element"
 
+    /// `lambda` with the values over the whole group it reads (`x => x.V > g.Average(z => z.V)`, not of the element) as
+    /// columns named apart, and these values: within the aggregation of a group, a value of the group is one for each row.
+    let private withGroupValues (elements: GroupElements) (lambda: LambdaExpression) : LambdaExpression * (string * ScalarExpr) list =
+        let values = Collections.Generic.List<string * ScalarExpr>()
+        let isOfGroup (e: Expression) =
+            ClrTypeHelper.IsScalarType e.Type
+            && OperatorAndUdfTranslator.exprDependsOnParam elements.Group e
+            && not (OperatorAndUdfTranslator.exprDependsOnParam lambda.Parameters.[0].Name e)
+            && (match e with MemberAccess(target, m) -> not (m.Name = "Key" && (match unwrap target with :? ParameterExpression as p -> p.Name = elements.Group | _ -> false)) | _ -> true)
+        let body =
+            { new ExpressionVisitor() with
+                override this.Visit node =
+                    match node with
+                    | :? MethodCallExpression when isOfGroup node ->
+                        match elements.OfGroup node with
+                        | Some value ->
+                            let name = $"<>group_value_{values.Count}"
+                            values.Add((name, value))
+                            Expression.Parameter(node.Type, "__key_col_" + name) :> Expression
+                        | None -> base.Visit node
+                    | _ -> base.Visit node }.Visit lambda.Body
+        Expression.Lambda(body, lambda.Parameters), List.ofSeq values
+
     /// A lambda over the group's own elements.
     let private translateOverElement (elements: GroupElements) (asColumn: bool) (lambda: LambdaExpression) : ScalarExpr option =
+        let lambda, groupValues = withGroupValues elements lambda
         let translate (scalar: string option) =
             if asColumn then
                 resolveLambda scalar elements.RowShape lambda
             else
                 tryTranslateToScalar (getParamContext scalar elements.RowShape lambda.Parameters.[0]) lambda.Body
+        let ofGroup = ScalarExprOps.substitute (fun c -> groupValues |> List.tryPick (fun (name, value) -> if name = c then Some value else None))
         match elements.Scalar, elements.Whole with
         | None, Some value when ClrTypeHelper.IsScalarType lambda.Parameters.[0].Type ->
             // The element is computed (`GroupBy(x => x.Key, x => x.V * 2)`).
-            translate (Some ElementColumn) |> Option.map (ScalarExprOps.substitute (fun c -> if c = ElementColumn then Some value else None))
-        | scalar, _ -> translate (scalar |> Option.filter (String.IsNullOrEmpty >> not))
+            translate (Some ElementColumn) |> Option.map (ScalarExprOps.substitute (fun c -> if c = ElementColumn then Some value else None) >> ofGroup)
+        | scalar, _ -> translate (scalar |> Option.filter (String.IsNullOrEmpty >> not)) |> Option.map ofGroup
 
     /// The whole of the group's own element.
     let private wholeElement (elements: GroupElements) : ScalarExpr option =
@@ -413,7 +446,9 @@ module AggTranslator =
         : ScalarExpr option =
 
         let (StripQuotes cleanExpr) = expr
-        let elements = { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape }
+        let elements =
+            { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape; Group = groupParamName
+              OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape }
 
         match cleanExpr with
         | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
@@ -680,7 +715,9 @@ module AggTranslator =
         (rowShape: RowShape)
         (expr: Expression)
         : ScalarExpr option =
-        let elements = { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape }
+        let elements =
+            { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape; Group = groupParamName
+              OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape }
         try
             if SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
                 None

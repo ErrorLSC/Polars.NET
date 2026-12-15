@@ -63,6 +63,18 @@ public class LinqMissingKeyTests
         return Outcome(query, rows.AsQueryable<X>(), names.AsQueryable<Y>());
     }
 
+    private record Side(X A, Y B);
+
+    /// <summary>A row that holds entities, the other side of a join among them, is a key itself (<c>GroupBy(p => p)</c>).</summary>
+    [Fact]
+    public void A_row_holding_entities_is_a_key()
+    {
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.K, B = k }).GroupBy(p => p).Select(g => new { g.Key.K, g.Key.B, N = g.Count() }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new Side(x, k)).GroupBy(p => p).Select(g => new { g.Key, N = g.Count() }).ToList());
+        Same((q, y) => (from x in q join k in y on x.K equals k.Id select new { x.N, x.V, B = k }).Where(p => p.V > 2).GroupBy(p => p).Select(g => new { g.Key.N, g.Key.B.Name, Count = g.Count() }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.N, B = k }).Where(p => p.B != null).GroupBy(p => p).Select(g => new { g.Key.N, g.Key.B.Name, Count = g.Count() }).ToList());
+    }
+
     /// <summary>One group of the rows without a match, whose key is null.</summary>
     [Fact]
     public void A_missing_entity_is_a_key()

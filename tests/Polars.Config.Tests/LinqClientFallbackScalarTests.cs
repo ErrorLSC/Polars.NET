@@ -87,10 +87,16 @@ public class LinqClientFallbackScalarTests
     public void A_callback_over_a_group_is_refused_where_they_are_disallowed()
     {
         using var df = DataFrame.FromRows(Rows);
-        var query = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary)));
-        Assert.Equal(Rows.GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary))).Order(), query.ToList().Order());
+        // A value of each element over the others of its group needs a callback.
+        var query = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => g.Count(e => g.Count(x => x.Salary > e.Salary) < 1));
+        Assert.Equal(Rows.GroupBy(e => e.Name).Select(g => g.Count(e => g.Count(x => x.Salary > e.Salary) < 1)).Order(), query.ToList().Order());
+        // One of the whole group does not: the engine computes it.
+        var native = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary)));
         using (Pl.Config.SetDisallowUdfPushdown(true).BeginScope())
         using (Pl.Config.SetClientEvaluationPolicy(ClientEvaluationPolicy.Strict).BeginScope())
+        {
             Assert.Throws<PolarsPushdownException>(() => query.ToList());
+            Assert.Equal(Rows.GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary))).Order(), native.ToList().Order());
+        }
     }
 }

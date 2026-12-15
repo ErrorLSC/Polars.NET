@@ -164,8 +164,9 @@ public class LinqGroupPairTests
     [Fact]
     public void What_needs_the_group_as_a_list_is_refused()
     {
-        Refused((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g, (a, b) => new { A = a.Id, B = b.Id })));
         Refused((q, y) => from g in q.GroupBy(x => x.K) from x in g where g.Contains(x) select x.Id);
+        // A method of the user's that takes the group itself.
+        Refused((q, y) => q.GroupBy(x => x.K).SelectMany(g => g, (g, x) => Both(g, x)).Select(p => p.Item2.Id));
         Refused((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.OrderBy(x => g.Count(z => z.V > x.V)).Take(1), (g, x) => new { g.Key, x.Id }));
         Refused((q, y) => from a in q from g in q.Where(b => b.K == a.K).GroupBy(b => b.N) from x in g where g.Count(z => z.V > x.V) == 0 select new { a.Id, B = x.Id });
         // The rows of another group each time they are read.
@@ -173,4 +174,31 @@ public class LinqGroupPairTests
     }
 
     private static void Refused(Func<IQueryable<X>, IQueryable<Y>, object> query) => Assert.Throws<PolarsPushdownException>(() => InEngine(query));
+
+    private static (IGrouping<int, X>, X) Both(IGrouping<int, X> group, X element) => (group, element);
+
+    /// <summary>A SelectMany within that of a group is the SelectMany of the pairs of the group and its elements.</summary>
+    [Fact]
+    public void A_SelectMany_within_a_group_is_one_of_pairs()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g), (g, b) => new { g.Key, b.Id }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g, (a, b) => new { A = a.Id, B = b.Id })).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g.Where(b => b.V > a.V), (a, b) => new { g.Key, A = a.Id, B = b.Id })).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Where(a => a.V > 2).SelectMany(a => g, (a, b) => new { A = a.Id, B = b.Id }), (g, p) => new { g.Key, p.A, p.B }).ToList());
+        Same((q, y) => q.Chunk(3).SelectMany(c => c.SelectMany(a => c), (c, b) => b.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g), (g, b) => b.Id).Concat(q.GroupBy(x => x.N).SelectMany(g => g.SelectMany(a => g), (g, b) => b.Id)).ToList());
+        // Pairs made by ValueTuple.Create, as by its constructor.
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g, (g, a) => ValueTuple.Create(g, a)).SelectMany(t => t.Item1, (t, b) => new { t.Item1.Key, A = t.Item2.Id, B = b.Id }).ToList());
+    }
+
+    /// <summary>A value of the whole group in the steps within it (<c>g.Where(x => x.V > g.Average(z => z.V))</c>), not of the element.</summary>
+    [Fact]
+    public void Values_of_the_whole_group_in_its_steps()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, Ids = g.Where(x => x.V > g.Average(z => z.V)).Select(x => x.Id).ToList() }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, Ids = g.OrderBy(x => x.V - g.Min(z => z.V)).ThenBy(x => x.Id).Select(x => x.Id).ToList() }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, F = g.Where(x => x.V == g.Max(z => z.V)).OrderBy(x => x.Id).First().Id }).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).Select(g => new { g.Key, N = g.Count(x => x.V >= g.Max(z => z.V)), S = g.Where(x => x.D < g.Max(z => z.D)).Sum(x => x.V) }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, Above = g.Where(x => x.V * 2 > g.Sum(z => z.V)).Select(x => x.N).ToList(), Diffs = g.Select(x => x.V - g.Min(z => z.V)).ToList() }).ToList());
+    }
 }

@@ -201,10 +201,17 @@ module internal EntityKeys =
     /// a joined one, may be missing, or is asked whether it is.
     let private isNeeded (mayBeMissing: Expression -> bool) (key: LambdaExpression) (stages: LinqStage list) : bool =
         let body = ExpressionPatterns.unwrap key.Body
+        // A row itself, or one of its members, that holds objects (`GroupBy(p => p)` of `new Side(x, k)`).
+        let holdsObjects (t: Type) =
+            isNull (ClrTypeHelper.TryGetEnumerableElementType t)
+            && ClrTypeHelper.GetModelProperties t |> Array.exists (fun p -> not (ClrTypeHelper.IsScalarType p.PropertyType))
         not (ClrTypeHelper.IsScalarType body.Type)
         && ((match tryExtractMemberBindings body with
              | Some members -> members |> List.exists (fun (_, value) -> not (ClrTypeHelper.IsScalarType value.Type))
-             | None -> body :? MemberExpression && EntityPacking.isAnonymousType body.Type || mayBeMissing body)
+             | None ->
+                 body :? MemberExpression && EntityPacking.isAnonymousType body.Type
+                 || (body :? ParameterExpression || body :? MemberExpression) && holdsObjects body.Type
+                 || mayBeMissing body)
             || testsKey key.ReturnType stages)
 
     /// The stages with the groupings by such keys written over their values, where what comes after the groups no longer holds

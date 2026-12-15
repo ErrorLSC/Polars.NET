@@ -830,6 +830,90 @@ module internal PipelineStageParser =
                 | visited -> visited
         }.Visit expr
 
+    /// The query with each `ValueTuple.Create(a, b)` and `Tuple.Create(a, b)` written as the constructor it calls,
+    /// `new ValueTuple<A, B>(a, b)`: the form the steps over rows and groups read as a row of its parts.
+    let tupleCreationsAsNew (expr: Expression) : Expression =
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                match base.VisitMethodCall node with
+                | :? MethodCallExpression as call when
+                    isNull call.Object && call.Method.Name = "Create" && call.Arguments.Count > 0 && call.Arguments.Count < 8
+                    && (call.Method.DeclaringType = typeof<ValueTuple> || call.Method.DeclaringType = typeof<Tuple>)
+                    ->
+                    match call.Type.GetConstructor [| for a in call.Method.GetParameters() -> a.ParameterType |] with
+                    | null -> call :> Expression
+                    | constructor' -> Expression.New(constructor', call.Arguments) :> Expression
+                | visited -> visited
+        }.Visit expr
+
+    /// The query with `rows.SelectMany(h => h.Steps.SelectMany(a => more, (a, b) => r), (h, x) => result)`, a SelectMany within the
+    /// sequence of another that a row holds (the elements of a group, a list of the row), written as the form of
+    /// `from h in rows from a in h.Steps from b in more`: the SelectMany of the pairs (h, a), then that of `more`. The two give
+    /// the same rows in the same order.
+    let nestedSelectManyFlattened (expr: Expression) : Expression =
+        let replaced (map: (ParameterExpression * Expression) list) (body: Expression) =
+            { new ExpressionVisitor() with
+                override _.VisitParameter p =
+                    match map |> List.tryFind (fun (from, _) -> obj.ReferenceEquals(from, p)) with
+                    | Some(_, value) -> value
+                    | None -> p :> Expression }.Visit body
+        let selectMany (source: Type) (collection: Type) (result: Type) =
+            typeof<System.Linq.Queryable>.GetMethods()
+            |> Array.find (fun m ->
+                m.Name = "SelectMany" && m.GetGenericArguments().Length = 3
+                && (let selector = m.GetParameters().[1].ParameterType.GetGenericArguments().[0] in selector.GetGenericArguments().Length = 2))
+            |> fun m -> m.MakeGenericMethod(source, collection, result)
+        let singleLambda (arguments: Expression list) =
+            match arguments with
+            | [] -> Some None
+            | [ CleanLambda l ] when l.Parameters.Count = 2 -> Some(Some l)
+            | _ -> None
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                match base.VisitMethodCall node with
+                | MethodCall(m, null, source :: CleanLambda outer :: outerResult) as visited when
+                    m.DeclaringType = typeof<System.Linq.Queryable> && m.Name = "SelectMany" && outer.Parameters.Count = 1
+                    ->
+                    let row = outer.Parameters.[0]
+                    match ExpressionPatterns.unwrap outer.Body, singleLambda outerResult with
+                    | MethodCall(inner, null, items :: CleanLambda more :: innerResult), Some result when
+                        inner.DeclaringType = typeof<Enumerable> && inner.Name = "SelectMany" && more.Parameters.Count = 1
+                        && (match sequenceRoot items with :? ParameterExpression as p -> obj.ReferenceEquals(p, row) | _ -> false)
+                        && (singleLambda innerResult).IsSome
+                        ->
+                        let itemType = ClrTypeHelper.TryGetEnumerableElementType items.Type
+                        let moreType = ClrTypeHelper.TryGetEnumerableElementType more.Body.Type
+                        let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(row.Type, itemType)
+                        // The pairs of the row and each of its items.
+                        let item = Expression.Parameter(itemType, more.Parameters.[0].Name)
+                        let paired =
+                            Expression.Call(
+                                selectMany row.Type itemType pairType,
+                                source,
+                                Expression.Quote(Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(row.Type, typedefof<IEnumerable<_>>.MakeGenericType itemType), items, row)),
+                                Expression.Quote(Expression.Lambda(Expression.New(pairType.GetConstructor [| row.Type; itemType |], row, item), row, item)))
+                        // Then the sequence of each pair, and the result of each of its elements.
+                        let pair = Expression.Parameter(pairType, "__pair")
+                        let ofPair = [ row, Expression.Field(pair, "Item1") :> Expression; more.Parameters.[0], Expression.Field(pair, "Item2") :> Expression ]
+                        let element = Expression.Parameter(moreType, "__element")
+                        let innerValue =
+                            match singleLambda innerResult |> Option.flatten with
+                            | Some r -> replaced ((r.Parameters.[0], Expression.Field(pair, "Item2") :> Expression) :: (r.Parameters.[1], element :> Expression) :: ofPair) r.Body
+                            | None -> element :> Expression
+                        let value =
+                            match result with
+                            | Some r -> replaced [ r.Parameters.[0], Expression.Field(pair, "Item1") :> Expression; r.Parameters.[1], innerValue ] r.Body
+                            | None -> innerValue
+                        Expression.Call(
+                            selectMany pairType moreType value.Type,
+                            paired,
+                            Expression.Quote(Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(pairType, typedefof<IEnumerable<_>>.MakeGenericType moreType), replaced ofPair more.Body, pair)),
+                            Expression.Quote(Expression.Lambda(value, pair, element)))
+                        :> Expression
+                    | _ -> visited
+                | visited -> visited
+        }.Visit expr
+
     /// The sequence of a SelectMany when it is a query of its own whose operators read the outer row (its root does not:
     /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, whether there was one, and its value.
     let tryLateral (collection: LambdaExpression) : (LambdaExpression * bool * Expression option) option =
