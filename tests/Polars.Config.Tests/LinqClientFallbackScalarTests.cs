@@ -87,10 +87,10 @@ public class LinqClientFallbackScalarTests
     public void A_callback_over_a_group_is_refused_where_they_are_disallowed()
     {
         using var df = DataFrame.FromRows(Rows);
-        // A value of each element over the others of its group needs a callback.
-        var query = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => g.Count(e => g.Count(x => x.Salary > e.Salary) < 1));
-        Assert.Equal(Rows.GroupBy(e => e.Name).Select(g => g.Count(e => g.Count(x => x.Salary > e.Salary) < 1)).Order(), query.ToList().Order());
-        // One of the whole group does not: the engine computes it.
+        // A method of the user's over the values of a group is a callback.
+        var query = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => TestUdfMethods.CalculateRange(g.Select(e => e.Salary)));
+        Assert.Equal(Rows.GroupBy(e => e.Name).Select(g => TestUdfMethods.CalculateRange(g.Select(e => e.Salary))).Order(), query.ToList().Order());
+        // A value of the whole group in a condition is not: the engine computes it.
         var native = df.AsQueryable<UdfEmployee>().GroupBy(e => e.Name).Select(g => g.Count(e => e.Salary > g.Average(x => x.Salary)));
         using (Pl.Config.SetDisallowUdfPushdown(true).BeginScope())
         using (Pl.Config.SetClientEvaluationPolicy(ClientEvaluationPolicy.Strict).BeginScope())

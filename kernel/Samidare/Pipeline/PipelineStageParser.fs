@@ -914,6 +914,152 @@ module internal PipelineStageParser =
                 | visited -> visited
         }.Visit expr
 
+    /// The query with `src.GroupBy(k).Select(h => R)`, where a step within a group reads a value of the group for each of its
+    /// elements (`h.OrderBy(x => h.Count(z => z.V > x.V))`), written as those values computed beside the elements first, and
+    /// the groups made again of them: `src.GroupBy(k).SelectMany(h => h, (h, x) => (h.Key, x, F1(h, x), ..)).GroupBy(t =>
+    /// t.Item1).Select(h2 => R')`, R' reading `t.Item2` for the element and `t.Item3..` for the values. The groups keep their
+    /// order and their elements theirs. As written where R reads the group in another way than these forms translate.
+    let correlatedGroupStepsAsPairs (expr: Expression) : Expression =
+        let enumerable = typeof<Enumerable>
+        let isOver (group: ParameterExpression) (e: Expression) =
+            match sequenceRoot e with
+            | :? ParameterExpression as p -> obj.ReferenceEquals(p, group)
+            | _ -> false
+        let references (p: ParameterExpression) (e: Expression) = FSharpAst.referencesParameter p e
+        /// The values of the group for each element in the lambdas of the steps within the group, each with its lambda's parameter.
+        let correlatedValues (group: ParameterExpression) (body: Expression) =
+            let found = ResizeArray<Expression * ParameterExpression>()
+            let rec visitLambda (l: LambdaExpression) =
+                if l.Parameters.Count = 1 then
+                    let element = l.Parameters.[0]
+                    { new ExpressionVisitor() with
+                        override this.VisitMethodCall node =
+                            if isNull node.Object && node.Arguments.Count > 0 && isOver group node.Arguments.[0] && references element node then
+                                found.Add((node :> Expression, element))
+                                node :> Expression
+                            else
+                                base.VisitMethodCall node }.Visit l.Body |> ignore
+            { new ExpressionVisitor() with
+                override this.VisitMethodCall node =
+                    if isNull node.Object && node.Method.DeclaringType = enumerable && node.Arguments.Count > 1 && isOver group node.Arguments.[0] then
+                        for a in Seq.skip 1 node.Arguments do
+                            match a with
+                            | CleanLambda l -> visitLambda l
+                            | _ -> ()
+                    base.VisitMethodCall node }.Visit body |> ignore
+            List.ofSeq found
+        let steps = set [ "Where"; "OrderBy"; "OrderByDescending"; "ThenBy"; "ThenByDescending"; "Take"; "Skip"; "TakeLast"; "SkipLast"; "Reverse"; "TakeWhile"; "SkipWhile" ]
+        let reductions = set [ "Select"; "Count"; "LongCount"; "Sum"; "Average"; "Min"; "Max"; "Any"; "All" ]
+        let rewrite (source: Expression) (key: LambdaExpression) (selector: LambdaExpression) : Expression option =
+            let group = selector.Parameters.[0]
+            match correlatedValues group selector.Body with
+            | [] -> None
+            | values when values.Length > 5 -> None
+            | values ->
+                let keyType, elementType = key.ReturnType, key.Parameters.[0].Type
+                let element = Expression.Parameter(elementType, "__element")
+                let valueOf (e: Expression, p: ParameterExpression) =
+                    { new ExpressionVisitor() with
+                        override _.VisitParameter q = if obj.ReferenceEquals(q, p) then element :> Expression else q :> Expression }.Visit e
+                let made = values |> List.map valueOf
+                let types = [| yield keyType; yield elementType; for v in made -> v.Type |]
+                let tupleType = Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+                let groupingOf (t: Type) = typedefof<IGrouping<_, _>>.MakeGenericType(keyType, t)
+                // The pairs of each group and its elements, with the values.
+                let groups = Expression.Call(typeof<Queryable>, "GroupBy", [| elementType; keyType |], source, Expression.Quote key)
+                let groupParameter = Expression.Parameter(groupingOf elementType, group.Name)
+                let ofGroup (e: Expression) =
+                    { new ExpressionVisitor() with
+                        override _.VisitParameter q = if obj.ReferenceEquals(q, group) then groupParameter :> Expression else q :> Expression }.Visit e
+                let pairs =
+                    Expression.Call(
+                        typeof<Queryable>, "SelectMany", [| groupingOf elementType; elementType; tupleType |], groups,
+                        Expression.Quote(Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(groupingOf elementType, typedefof<IEnumerable<_>>.MakeGenericType elementType), groupParameter, groupParameter)),
+                        Expression.Quote(
+                            Expression.Lambda(
+                                Expression.New(tupleType.GetConstructor types, [| yield Expression.Property(groupParameter, "Key") :> Expression; yield element :> Expression; for v in made -> ofGroup v |]),
+                                groupParameter, element)))
+                let pair = Expression.Parameter(tupleType, "__pair")
+                let regrouped = Expression.Call(typeof<Queryable>, "GroupBy", [| tupleType; keyType |], pairs, Expression.Quote(Expression.Lambda(Expression.Field(pair, "Item1"), pair)))
+                let again = Expression.Parameter(groupingOf tupleType, group.Name)
+                // Named apart from the lambdas over a tuple: what reads a value of the whole group reads no element.
+                let elementsOf (tuples: Expression) =
+                    let t = Expression.Parameter(tupleType, "__member")
+                    Expression.Call(enumerable, "Select", [| tupleType; elementType |], tuples, Expression.Lambda(Expression.Field(t, "Item2"), t)) :> Expression
+                let field (t: Expression) (i: int) = Expression.Field(t, $"Item{i}") :> Expression
+                /// The body over the groups made again: `tuple` the element's tuple where a lambda over one is rewritten.
+                let rec over (tuple: (ParameterExpression * Expression) option) (body: Expression) : Expression =
+                    { new ExpressionVisitor() with
+                        override this.Visit node =
+                            match node, tuple with
+                            | null, _ -> null
+                            | _, Some(p, t) when (values |> List.tryFindIndex (fun (v, q) -> obj.ReferenceEquals(v, node) && obj.ReferenceEquals(q, p))).IsSome ->
+                                let i = values |> List.findIndex (fun (v, q) -> obj.ReferenceEquals(v, node) && obj.ReferenceEquals(q, p))
+                                field t (i + 3)
+                            | _ -> base.Visit node
+                        override this.VisitParameter q =
+                            match tuple with
+                            | Some(p, t) when obj.ReferenceEquals(q, p) -> field t 2
+                            | _ when obj.ReferenceEquals(q, group) -> elementsOf again
+                            | _ -> q :> Expression
+                        override this.VisitMember node =
+                            if node.Member.Name = "Key" && obj.ReferenceEquals(ExpressionPatterns.unwrap node.Expression, group) then Expression.Property(again, "Key") :> Expression
+                            else base.VisitMember node
+                        override this.VisitMethodCall node =
+                            if isNull node.Object && node.Method.DeclaringType = enumerable && node.Method.IsGenericMethod && node.Arguments.Count > 0 && isOver group node.Arguments.[0] then
+                                match chain node with
+                                | Some(e, _) -> e
+                                | None -> failwith "a step over the group that is not written out"
+                            else
+                                base.VisitMethodCall node }.Visit body
+                /// A chain of steps over the group: over the tuples while they are its elements (true), then over the elements.
+                and chain (call: MethodCallExpression) : (Expression * bool) option =
+                    let source =
+                        match ExpressionPatterns.unwrap call.Arguments.[0] with
+                        | :? ParameterExpression as p when obj.ReferenceEquals(p, group) -> Some(again :> Expression, true)
+                        | :? MethodCallExpression as inner when isNull inner.Object && inner.Method.DeclaringType = enumerable && inner.Method.IsGenericMethod && inner.Arguments.Count > 0 -> chain inner
+                        | _ -> None
+                    source
+                    |> Option.map (fun (source, isTuples) ->
+                        let rest = List.ofSeq (Seq.skip 1 call.Arguments)
+                        let definition = call.Method.GetGenericMethodDefinition()
+                        let arguments = call.Method.GetGenericArguments()
+                        let overTuples () =
+                            let lambdas =
+                                rest
+                                |> List.map (fun a ->
+                                    match a with
+                                    | CleanLambda l when l.Parameters.Count = 1 && l.Parameters.[0].Type = elementType ->
+                                        let t = Expression.Parameter(tupleType, "__t")
+                                        Expression.Lambda(over (Some(l.Parameters.[0], t :> Expression)) l.Body, t) :> Expression
+                                    | other -> over None other)
+                            let generic = Array.copy arguments
+                            generic.[0] <- tupleType
+                            Expression.Call(definition.MakeGenericMethod generic, source :: lambdas) :> Expression
+                        match isTuples with
+                        | true when steps.Contains call.Method.Name -> overTuples (), true
+                        | true when reductions.Contains call.Method.Name && rest |> List.exists (function CleanLambda _ -> true | _ -> false) -> overTuples (), false
+                        | true -> Expression.Call(call.Method, elementsOf source :: List.map (over None) rest) :> Expression, false
+                        | false -> Expression.Call(call.Method, source :: List.map (over None) rest) :> Expression, false)
+                try
+                    let body = over None selector.Body
+                    if FSharpAst.referencesParameter group body then None
+                    else
+                        Some(
+                            Expression.Call(typeof<Queryable>, "Select", [| groupingOf tupleType; body.Type |], regrouped, Expression.Quote(Expression.Lambda(body, again)))
+                            :> Expression)
+                with _ -> None
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                match base.VisitMethodCall node with
+                | MethodCall(m, null, [ MethodCall(g, null, [ source; CleanLambda key ]); CleanLambda selector ]) as visited when
+                    m.DeclaringType = typeof<System.Linq.Queryable> && m.Name = "Select" && selector.Parameters.Count = 1
+                    && g.DeclaringType = typeof<System.Linq.Queryable> && g.Name = "GroupBy"
+                    ->
+                    rewrite source key selector |> Option.defaultValue visited
+                | visited -> visited
+        }.Visit expr
+
     /// The sequence of a SelectMany when it is a query of its own whose operators read the outer row (its root does not:
     /// that is a list in the row, or a group), without a trailing DefaultIfEmpty, whether there was one, and its value.
     let tryLateral (collection: LambdaExpression) : (LambdaExpression * bool * Expression option) option =

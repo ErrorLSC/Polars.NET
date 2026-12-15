@@ -229,4 +229,24 @@ public class LinqGroupPairTests
         Assert.Contains("rank", plan.NativePlan);
         Assert.DoesNotContain("JOIN", plan.NativePlan);
     }
+
+    /// <summary>A step within a group by a value of the group for each element (<c>g.OrderBy(x => g.Count(z => z.V > x.V))</c>).</summary>
+    [Fact]
+    public void Steps_within_a_group_by_a_value_for_each_element()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, Ids = g.OrderBy(x => g.Count(z => z.V > x.V)).ThenBy(x => x.Id).Select(x => x.Id).ToList() }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, F = g.OrderBy(x => g.Count(z => z.D > x.D)).ThenBy(x => x.Id).First().Id }).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).Select(g => new { g.Key, Ids = g.Where(x => g.Count(z => z.V > x.V) < 2).Select(x => x.Id).ToList(), N = g.Count() }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, S = g.Sum(x => g.Count(z => z.V < x.V)), Top = g.Count(x => g.Count(z => z.V > x.V) == 0) }).ToList());
+        Same((q, y) => q.GroupBy(x => x.O).Select(g => new { g.Key, Ids = g.Where(x => g.Count(z => z.V >= x.V) * 2 > g.Count()).OrderBy(x => x.Id).Select(x => x.Id).ToList() }).ToList());
+    }
+
+    [Fact]
+    public void Steps_by_a_value_for_each_element_run_in_the_engine()
+    {
+        using var rows = DataFrame.From<X>(Rows);
+        var ranked = rows.AsQueryable<X>().GroupBy(x => x.K).Select(g => new { g.Key, Ids = g.OrderBy(x => g.Count(z => z.V > x.V)).ThenBy(x => x.Id).Select(x => x.Id).ToList() });
+        var plan = ((Kaminari.Samidare.IQueryExplainable)ranked).InspectPlan(true);
+        Assert.False(plan.IsFullFallback || plan.HasClientPredicates || plan.HasClientProjection || plan.HasUdf, plan.FormatReport());
+    }
 }
