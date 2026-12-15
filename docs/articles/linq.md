@@ -278,6 +278,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `string.IsNullOrEmpty`, `string.IsNullOrWhiteSpace` | |
 | `a + b`, `string.Concat(a, b, ...)`, interpolation, `string.Format(constantFormat, ...)`, `string.Join(constantSep, items)` | A null operand reads as `""`; values are written as .NET writes them (see *Strings*). A format with an alignment or specifier (`{0,8}`, `{0:F2}`) or escaped braces runs as a managed UDF |
 | `decimal.ToString("F2")` (a constant format of `F` and up to 18 digits; a culture) | Other numeric formats run as a managed UDF |
+| `x.ToString("D")`, `x.ToString("D8")` of an integer (also with a culture) | The culture's negative sign; other integer formats (`X`, `N0`, custom ones) run as a managed UDF |
 | `x.ToString()`, `x.ToString(culture)` and `Convert.ToString(x)` of numbers, `bool`, `DateTime`, `DateOnly`, `TimeOnly` | As .NET writes them under the current culture or the one given (see *Strings*) |
 | `char.ToUpper(c)`, `char.ToLower(c)` and the invariant forms | |
 | `Encoding.UTF8.GetByteCount(s)` | Any other `Encoding` runs as a managed UDF |

@@ -1003,6 +1003,36 @@ module internal WindowAndMethodTranslator =
         elif not (isNull target) && (enumReceiver target).IsSome then
             translateEnumMethod eval ctx m (enumReceiver target).Value args
 
+        // x.ToString("D") and "D<n>" of an integer: its digits padded with zeros to n, after the culture's negative sign.
+        elif
+            not (isNull target)
+            && m.Name = "ToString"
+            && List.contains target.Type [ typeof<sbyte>; typeof<byte>; typeof<int16>; typeof<uint16>; typeof<int>; typeof<uint32>; typeof<int64>; typeof<uint64> ]
+            && (match args with
+                | format :: provider -> format.Type = typeof<string> && provider.Length <= 1
+                | [] -> false)
+        then
+            let culture = match args.Tail with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
+            let width =
+                match PartialEvaluator.tryEvaluate args.Head with
+                | Some(:? string as f) when f.Length >= 1 && (f.[0] = 'D' || f.[0] = 'd') ->
+                    if f.Length = 1 then Some 0
+                    else
+                        match Int32.TryParse(f.AsSpan 1, NumberStyles.None, CultureInfo.InvariantCulture) with
+                        | true, n when n <= 64 -> Some n
+                        | _ -> None
+                | _ -> None
+            match eval ctx target, culture, width with
+            | Some v, Some culture, Some width ->
+                let text = ScalarExpr.Cast(v, LogicalTypes.String, false)
+                let negative = ScalarExpr.Binary(BinaryOp.StartsWith, text, ScalarExpr.Literal(LiteralValue.String "-"))
+                let digits = ScalarExpr.Conditional(negative, ScalarExpr.Function(ScalarFunction.Slice, [ text; ScalarExpr.Literal(LiteralValue.Int64 1L); ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64) ], LogicalTypes.String), text)
+                let padded =
+                    if width <= 1 then digits
+                    else ScalarExpr.Function(ScalarFunction.PadStart, [ digits; ScalarExpr.Literal(LiteralValue.Int32 width); ScalarExpr.Literal(LiteralValue.String "0") ], LogicalTypes.String)
+                Some(ScalarExpr.Conditional(negative, ScalarExpr.Binary(BinaryOp.StringConcat, ScalarExpr.Literal(LiteralValue.String culture.NumberFormat.NegativeSign), padded), padded))
+            | _ -> None
+
         elif not (isNull target) && target.Type = typeof<decimal> then
             match m.Name, args with
             | "ToString", [] ->

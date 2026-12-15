@@ -280,4 +280,24 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => Math.Acosh(x.D + 3));
         AssertNative(x => Math.Atanh(x.D / 3));
     }
+
+    [Fact]
+    public void Decimal_Digits_Of_An_Integer_Run_Natively()
+    {
+        AssertNative(x => x.I.ToString("D"));
+        AssertNative(x => x.I.ToString("D4"));
+        AssertNative(x => x.L.ToString("d20"));
+        AssertNative(x => x.Sh.ToString("D3") + x.By.ToString("D5"));
+        AssertNative(x => ((uint)x.I).ToString("D12", System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public void Dates_Of_Parts_Of_Dates_Stay_Small()
+    {
+        // new DateOnly(y, m, d) wrote each part out a dozen times: two levels of dates of a date's parts took minutes.
+        AssertNative(x => new DateOnly(new DateOnly(2024, 1 + (x.I & 7), 1 + (x.By & 15)).Year, new DateOnly(2024, 1 + (x.I & 7), 1 + (x.By & 15)).Month, 1).AddDays(1 - new DateOnly(new DateOnly(2024, 1 + (x.I & 7), 1 + (x.By & 15)).Year, new DateOnly(2024, 1 + (x.I & 7), 1 + (x.By & 15)).Month, 1).Day));
+        // Null where .NET throws: February 30, month 13, year 0.
+        AssertNative(x => x.I > 0 && x.I < 32 ? new DateOnly(2024, 2, x.I) : DateOnly.MinValue);
+        AssertNative(x => new DateTime(2023 + (x.By & 1), 2, 28 + (x.By & 1)));
+    }
 }

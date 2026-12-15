@@ -490,6 +490,16 @@ public readonly partial struct PolarsWrapper
     /// <summary>String.CompareOrdinal of two texts (Int32), null before any text.</summary>
     public static ExprHandle DotNetCompareOrdinal(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_compare_ordinal, left, right);
 
+    /// <summary>The date of each year, month and day (integers), null where .NET's DateOnly constructor throws.</summary>
+    public static ExprHandle DotNetDateFromParts(ExprHandle year, ExprHandle month, ExprHandle day)
+    {
+        var h = NativeBindings.pl_expr_dotnet_date_from_parts(year, month, day);
+        year.TransferOwnership();
+        month.TransferOwnership();
+        day.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
     /// <summary>Whether the sign bit of a floating value is set (double.IsNegative).</summary>
     public static ExprHandle DotNetSignBit(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_sign_bit, expr);
 

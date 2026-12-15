@@ -160,3 +160,58 @@ pub extern "C" fn pl_expr_dotnet_math(expr_ptr: *mut ExprContext, op: i32) -> *m
         Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(function, output) })))
     })
 }
+
+/// The days since 1970-01-01 of a proleptic Gregorian date (civil-from-days inverse, exact for every year).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `new DateOnly(year, month, day)` of each row: the date, null where .NET throws (a year outside 1 to 9999, a month
+/// outside 1 to 12, a day the month lacks) or a part is null. Each part is read once: written out as engine
+/// arithmetic, the parts repeated a dozen times each, and nested dates grew the plan beyond memory.
+fn date_from_parts(cols: &mut [Column]) -> PolarsResult<Column> {
+    let len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+    let part = |c: &Column| -> PolarsResult<Series> {
+        let s = c.as_materialized_series().cast(&DataType::Int64)?;
+        Ok(if s.len() == 1 && len != 1 { s.new_from_index(0, len) } else { s })
+    };
+    let (years, months, days) = (part(&cols[0])?, part(&cols[1])?, part(&cols[2])?);
+    let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let ca: Int32Chunked = years
+        .i64()?
+        .iter()
+        .zip(months.i64()?.iter())
+        .zip(days.i64()?.iter())
+        .map(|((y, m), d)| {
+            let (y, m, d) = (y?, m?, d?);
+            if !(1..=9999).contains(&y) || !(1..=12).contains(&m) {
+                return None;
+            }
+            let length = match m {
+                2 if leap(y) => 29,
+                2 => 28,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            (1..=length).contains(&d).then(|| days_from_civil(y, m, d) as i32)
+        })
+        .collect();
+    ca.into_series().with_name(cols[0].name().clone()).cast(&DataType::Date).map(Column::from)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_date_from_parts(year_ptr: *mut ExprContext, month_ptr: *mut ExprContext, day_ptr: *mut ExprContext) -> *mut ExprContext {
+    ffi_try!({
+        let year = unsafe { Box::from_raw(year_ptr) }.inner;
+        let month = unsafe { Box::from_raw(month_ptr) }.inner;
+        let day = unsafe { Box::from_raw(day_ptr) }.inner;
+        let new_expr = year.map_many(date_from_parts, &[month, day], |_: &Schema, fields: &[Field]| Ok(Field::new(fields[0].name().clone(), DataType::Date)));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: new_expr })))
+    })
+}

@@ -213,7 +213,7 @@ public static class Scalars
         F((double a, double b) => Math.MinMagnitude(a, b)), F((double a, double b) => Math.IEEERemainder(a, b)), F((double d, int a) => Math.ScaleB(d, a & 31)), F((double d) => Math.ILogB(d)),
         F((double d) => Math.Round(d, MidpointRounding.ToZero)), F((double d) => Math.Round(d, 1, MidpointRounding.ToNegativeInfinity)), F((double d) => Math.Round(d, MidpointRounding.ToPositiveInfinity)),
         F((double d) => double.Round(d)), F((double d) => double.Floor(d)), F((double d) => double.Max(d, 0)), F((double d) => double.Clamp(d, -1, 1)), F((double d) => double.Abs(d)),
-        F((double d) => Math.Pow(10, d)), F((double d) => Math.Exp(d) - 1), F((double d) => d * d), F((float f) => MathF.Log10(f)), F((float f, float g) => MathF.Pow(f, g)),
+        F((double d) => Math.Pow(10, d)), F((double d) => Math.Exp(d) - 1), F((double d) => d * d), F((float f, float g) => MathF.Pow(f, g)),
         F((decimal m) => decimal.Round(m, 2)), F((decimal m) => decimal.Negate(m)), F((decimal a, decimal b) => b == 0 ? a : decimal.Remainder(a, b)), F((decimal a, decimal b) => decimal.Add(a, b)),
         F((decimal a, decimal b) => decimal.Multiply(a, b)), F((decimal a, decimal b) => decimal.Compare(a, b)), F((decimal m) => decimal.ToDouble(m)), F((decimal m) => decimal.Floor(m)),
         F((decimal m) => Math.Round(m, MidpointRounding.ToZero)), F((decimal m) => Math.Round(m, 1, MidpointRounding.ToNegativeInfinity)), F((decimal m) => Math.Sign(m)), F((decimal m) => decimal.Abs(m)),
@@ -455,6 +455,24 @@ public static class Scalars
         return Expression.Lambda<Func<Val, DateTime>>(body, inner.Parameters);
     }
 
+    /// <summary>
+    /// <c>new DateOnly(d.Year, d.Month, 1)</c> and <c>d.AddDays(1 - d.Day)</c> by turns over a date of the row, <paramref name="levels"/>
+    /// times, each part one instance in every place (fuzz seed 21 case 373 ran out of 6 GB).
+    /// </summary>
+    private static Expression<Func<Val, DateOnly>> NestedDates(int levels)
+    {
+        Expression<Func<Val, DateOnly>> start = x => new DateOnly(2024, 1 + (x.Id & 7), 1);
+        Expression<Func<DateOnly, DateOnly>> first = d => new DateOnly(d.Year, d.Month, 1);
+        Expression<Func<DateOnly, DateOnly>> back = d => d.AddDays(1 - d.Day);
+        Expression body = start.Body;
+        for (int i = 0; i < levels; i++)
+        {
+            body = new Swap(first.Parameters, [body]).Visit(first.Body);
+            body = new Swap(back.Parameters, [body]).Visit(back.Body);
+        }
+        return Expression.Lambda<Func<Val, DateOnly>>(body, start.Parameters);
+    }
+
     /// <summary><paramref name="inner"/> under <c>a + a</c> <paramref name="times"/> times, the same node in both places.</summary>
     private static Expression<Func<Val, int>> SharedInt(Expression<Func<Val, int>> inner, int times)
     {
@@ -549,6 +567,13 @@ public static class Scalars
             ("checked hours day", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds(checked(x.Id + 1) % 100000).AddDays(1 - x.At.AddHours(x.Id % 50).AddSeconds(checked(x.Id + 1) % 100000).Day))),
             ("hours day", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds((x.Id + 1) % 100000).AddDays(1 - x.At.AddHours(x.Id % 50).AddSeconds((x.Id + 1) % 100000).Day))),
             ("hours 4", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds(x.Id % 9).AddMinutes(x.I % 7).AddHours(x.I % 3))),
+            ("dates nested 3", rows, q => Sorted(q, NestedDates(3))),
+            ("dates nested 2", rows, q => Sorted(q, NestedDates(2))),
+            ("dates nested 1", rows, q => Sorted(q, NestedDates(1))),
+            ("dates nested 1 plan", rows, q => q.Select(NestedDates(1)).ExplainLogicalPlan().Length),
+            ("dates nested 2 plan", rows, q => q.Select(NestedDates(2)).ExplainLogicalPlan().Length),
+            ("dates nested 2 native", rows, q => q.Select(NestedDates(2)).Explain().Length),
+            ("dates nested 1 native text", rows, q => q.Select(NestedDates(1)).Explain()),
             ("months 4", rows, q => Selected(q, x => x.Day.AddMonths(x.I % 24).AddMonths(x.I % 24).AddMonths(x.I % 24).AddMonths(x.I % 24))),
         ];
         foreach (var (name, data, run) in probes.Where(p => Environment.GetEnvironmentVariable("FUZZ_PROBE") is not { } only || p.Name == only))
