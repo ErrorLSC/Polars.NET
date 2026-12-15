@@ -19,6 +19,7 @@ using Polars.Tpcds;
 //   ... -- sql --out <dir> [--rounds 5] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-plans --out <dir> [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-probe --out <dir> --queries Q1,Q2 [--data <dir>] [--texts <dir>]
+//   ... -- linq-translate --out <dir> [--rounds 30] [--queries Q1,Q2] [--data <dir>]
 //   ... -- sql-translate --out <dir> [--rounds 50] [--queries Q1,Q2] [--data <dir>] [--texts <dir>] [--execute no]
 //
 // `run` first compares each query's rows with DuckDB, then times it end to end (parquet to rows, plan cache on),
@@ -30,9 +31,9 @@ using Polars.Tpcds;
 // and the LINQ version's, as IR (Qn.linq.ir.txt) and the engine's (Qn.linq.txt). `sql-translate` times the SQL
 // frontend's translation (with the bytes it allocates) and the execution of its plan apart.
 
-if (args.Length == 0 || args[0] is not ("run" or "plans" or "sql" or "sql-plans" or "sql-probe" or "sql-translate"))
+if (args.Length == 0 || args[0] is not ("run" or "plans" or "sql" or "sql-plans" or "sql-probe" or "sql-translate" or "linq-translate"))
 {
-    Console.Error.WriteLine("usage: run|plans|sql|sql-plans|sql-probe|sql-translate --out <dir> [--rounds n] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]");
+    Console.Error.WriteLine("usage: run|plans|sql|sql-plans|sql-probe|sql-translate|linq-translate --out <dir> [--rounds n] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]");
     return 2;
 }
 
@@ -67,6 +68,34 @@ if (args[0] == "sql-plans")
         File.WriteAllText(Path.Combine(output, query.Name + ".linq.ir.txt"), Normalize(query.ExplainLogicalPlan()));
     }
     Console.WriteLine($"{selected.Count} plan pairs written to {output}");
+    return 0;
+}
+
+if (args[0] == "linq-translate")
+{
+    // The LINQ versions' compilation (expression to optimized IR) timed with the bytes it allocates, the plan cache
+    // off, after a warm-up: for A/B of the compiler. No native op runs.
+    Kaminari.Samidare.Config.SamidareConfig.QueryCacheEnabled = false;
+    int repeats = options.TryGetValue("rounds", out var lr) ? int.Parse(lr, CultureInfo.InvariantCulture) : 30;
+    static void Compile(TpcdsCase query) => ((Kaminari.Samidare.IR.IInternalQueryExplainable)query.CreateQuery()).CompileLogicalQuery();
+    for (var warm = Stopwatch.StartNew(); warm.Elapsed < TimeSpan.FromSeconds(4);)
+        foreach (var query in selected)
+            Compile(query);
+    foreach (var query in selected)
+    {
+        var times = new List<double>();
+        long bytes = 0;
+        for (int i = 0; i < repeats; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            var watch = Stopwatch.StartNew();
+            Compile(query);
+            times.Add(watch.Elapsed.TotalMilliseconds);
+            bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        times.Sort();
+        Console.WriteLine($"{query.Name,-4} translate median {times[times.Count / 2],6:F2} min {times[0],6:F2} ms, {bytes / 1024.0:F0} KiB");
+    }
     return 0;
 }
 
