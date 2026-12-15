@@ -975,6 +975,41 @@ public partial class LinqSemanticsRegressionTests
             missing.ToList().Select(g => new { g.Key, Ys = Shown(g.Ys, InnerText) }).ToList());
     }
 
+    private static (int, int) PairAlways(int k) => (k, k * 2);
+
+    /// <summary>
+    /// Steps after a tuple a method returns (a callback's struct): `p != null`, `p.Value.Item2`, ordering by it, Min and Max
+    /// of it, and a member of the call itself in a Where, read the struct in the engine; only the call runs in .NET. They were
+    /// refused (Max threw InvalidCastException).
+    /// </summary>
+    [Fact]
+    public void Steps_After_A_Tuple_A_Method_Returns_Read_Its_Struct()
+    {
+        using var df = DataFrame.From(Wides);
+        var q = df.AsQueryable<Wide>();
+        static void NoClientStep(IQueryable query)
+        {
+            var report = ((IQueryExplainable)query).InspectPlan(true);
+            Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection, report.FormatReport());
+        }
+        var present = q.Select(x => PairOf(x.K)).Where(p => p != null).Select(p => p.Value.Item2);
+        NoClientStep(present);
+        Assert.Equal(Wides.Select(x => PairOf(x.K)).Where(p => p != null).Select(p => p.Value.Item2).ToList(), present.ToList());
+        var ordered = q.Select(x => PairOf(x.K)).Where(p => p.HasValue).OrderByDescending(p => p.Value).Select(p => p.Value.Item1);
+        NoClientStep(ordered);
+        Assert.Equal(Wides.Select(x => PairOf(x.K)).Where(p => p.HasValue).OrderByDescending(p => p.Value).Select(p => p.Value.Item1).ToList(), ordered.ToList());
+        var tuples = q.Select(x => TupleOf(x.K)).Where(t => t != null).Select(t => t.Item1 * 10);
+        NoClientStep(tuples);
+        Assert.Equal(Wides.Select(x => TupleOf(x.K)).Where(t => t != null).Select(t => t.Item1 * 10).ToList(), tuples.ToList());
+        var inline = q.Where(x => PairAlways(x.K).Item1 > 1).Select(x => x.Id);
+        NoClientStep(inline);
+        Assert.Equal(Wides.Where(x => PairAlways(x.K).Item1 > 1).Select(x => x.Id).ToList(), inline.ToList());
+        Assert.Equal(Wides.Max(x => PairOf(x.K)), q.Max(x => PairOf(x.K)));
+        Assert.Equal(Wides.Min(x => PairOf(x.K)), q.Min(x => PairOf(x.K)));
+        Assert.Equal(Wides.Max(x => TupleOf(x.K)), q.Max(x => TupleOf(x.K)));
+        Assert.Null(q.Where(x => x.Id > 99).Max(x => PairOf(x.K)));
+    }
+
     /// <summary>First, Last and the least or greatest value tuple of no rows throw .NET's message.</summary>
     [Fact]
     public void No_Rows_Throw_The_Message_Of_Linq()

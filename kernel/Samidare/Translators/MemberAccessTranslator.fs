@@ -25,8 +25,25 @@ module internal MemberAccessTranslator =
                             let fieldType = LogicalTypes.tryOfClrType memberExpr.Type |> Option.defaultValue LogicalType.Unknown
                             ScalarExpr.Function(ScalarFunction.StructFieldByName, [ parent; ScalarExpr.Literal(LiteralValue.String m.Name) ], fieldType)))
                 | _ -> None
+            // A member of an object a method returns (`Pair(x.K).Item1`), which a callback gives as one struct: its field.
+            let ofCallback =
+                match memberExpr with
+                | MemberAccess(inner, m) when
+                    held.IsNone && not (isNull inner)
+                    && (match unwrap inner with
+                        | :? MethodCallExpression as call -> call.Method.DeclaringType <> typeof<System.Linq.Queryable> && call.Method.DeclaringType <> typeof<System.Linq.Enumerable>
+                        | _ -> false)
+                    && not (ClrTypeHelper.IsScalarType inner.Type) && not (typeof<System.Collections.IEnumerable>.IsAssignableFrom inner.Type)
+                    ->
+                    match eval ctx inner with
+                    | Some(ScalarExpr.Udf _ as udf) ->
+                        let fieldType = LogicalTypes.tryOfClrType memberExpr.Type |> Option.defaultValue LogicalType.Unknown
+                        Some(ScalarExpr.Function(ScalarFunction.StructFieldByName, [ udf; ScalarExpr.Literal(LiteralValue.String m.Name) ], fieldType))
+                    | _ -> None
+                | _ -> None
             match memberExpr with
             | _ when held.IsSome -> held
+            | _ when ofCallback.IsSome -> ofCallback
             | MemberAccess(inner, m) when isNullableValue m ->
                 eval ctx inner
 

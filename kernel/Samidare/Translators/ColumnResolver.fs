@@ -79,11 +79,23 @@ module internal ColumnResolver =
     let private isHeldType (t: Type) =
         not (ClrTypeHelper.IsScalarType t) && not (typeof<System.Collections.IEnumerable>.IsAssignableFrom t)
 
+    /// A row held whole in the one column of its plan, a struct named `value` (a tuple, or a Nullable of a struct, a method
+    /// returns and the rows keep as one value, `(int, int)?`): the row's parameter is that column. Not a row of the object's
+    /// own columns, which are named as its members.
+    let internal tryRowHeldWhole (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
+        match ctx, unwrap expr with
+        | TranslationContext.EntityWithCols(row, [ "value" ]), (:? ParameterExpression as p) when p.Name = row && isHeldType p.Type ->
+            let t = match Nullable.GetUnderlyingType p.Type with null -> p.Type | u -> u
+            let isTuple = t.IsGenericType && typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom t && t.Namespace = "System"
+            if (isTuple || t <> p.Type) && t.GetMember("value", BindingFlags.Public ||| BindingFlags.Instance).Length = 0 then Some(ScalarExpr.Column "value") else None
+        | _ -> None
+
     /// An entity a row holds in a struct column (`x.o` of `new { o, Week = 9 }` rows read as a table: a join's other side, a
     /// subquery's source), or one inside such an entity. Its members are the struct's fields: looked up by name, `x.o.Week`
     /// would be the row's own `Week`.
     let rec internal tryHeldEntity (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         match unwrap expr with
+        | :? ParameterExpression when (tryRowHeldWhole ctx expr).IsSome -> tryRowHeldWhole ctx expr
         // The value of an F# option of an object is the object, held in the same column.
         | MemberAccess(target, m) when not (isNull target) && isNullableValue m && isHeldType target.Type -> tryHeldEntity ctx target
         | MemberAccess(target, m) as e when not (isNull target) && isHeldType e.Type ->
@@ -344,20 +356,26 @@ module internal ColumnResolver =
             match ctx, cleanE with
             | TranslationContext.Entity name, (:? ParameterExpression as p) when p.Name = name -> Some None
             | TranslationContext.EntityWithCols(name, cols), (:? ParameterExpression as p) when p.Name = name -> Some(Some(Set.ofList cols))
+            // A row of a tuple's members (a Tuple a method returns): its columns are named as them.
+            | TranslationContext.TupleJoin(name, cols, _), (:? ParameterExpression as p) when p.Name = name -> Some(Some cols)
             | _ -> None
-        match rowParamCols with
-        | Some cols ->
-            let t = match Nullable.GetUnderlyingType cleanE.Type with null -> cleanE.Type | u -> u
-            if ClrTypeHelper.IsScalarType t then
-                None
-            else
-                t.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
-                |> Array.tryFind (fun prop ->
-                    prop.PropertyType.IsValueType
-                    && isNull (Nullable.GetUnderlyingType prop.PropertyType)
-                    && (cols |> Option.forall (fun c -> c.Contains prop.Name)))
-                |> Option.map (fun prop -> ScalarExpr.Column prop.Name)
-        | None -> None
+        match tryRowHeldWhole ctx cleanE with
+        // A row held whole in one struct column is there where the struct is.
+        | Some whole -> Some whole
+        | None ->
+            match rowParamCols with
+            | Some cols ->
+                let t = match Nullable.GetUnderlyingType cleanE.Type with null -> cleanE.Type | u -> u
+                if ClrTypeHelper.IsScalarType t then
+                    None
+                else
+                    t.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
+                    |> Array.tryFind (fun prop ->
+                        prop.PropertyType.IsValueType
+                        && isNull (Nullable.GetUnderlyingType prop.PropertyType)
+                        && (cols |> Option.forall (fun c -> c.Contains prop.Name)))
+                    |> Option.map (fun prop -> ScalarExpr.Column prop.Name)
+            | None -> None
 
     let internal tryResolveEntityNullTarget (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         let cleanE = unwrap expr
