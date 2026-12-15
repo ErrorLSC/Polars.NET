@@ -831,18 +831,29 @@ module internal PipelineStageParser =
         }.Visit expr
 
     /// The query with each `ValueTuple.Create(a, b)` and `Tuple.Create(a, b)` written as the constructor it calls,
-    /// `new ValueTuple<A, B>(a, b)`: the form the steps over rows and groups read as a row of its parts.
+    /// `new ValueTuple<A, B>(a, b)`: the form the steps over rows and groups read as a row of its parts. Of eight parts the
+    /// eighth is held in the tuple's `Rest`, a tuple of one (`t.Item8` is `t.Rest.Item1`), as the constructor takes it.
     let tupleCreationsAsNew (expr: Expression) : Expression =
         { new ExpressionVisitor() with
             override _.VisitMethodCall node =
                 match base.VisitMethodCall node with
                 | :? MethodCallExpression as call when
-                    isNull call.Object && call.Method.Name = "Create" && call.Arguments.Count > 0 && call.Arguments.Count < 8
+                    isNull call.Object && call.Method.Name = "Create" && call.Arguments.Count > 0
                     && (call.Method.DeclaringType = typeof<ValueTuple> || call.Method.DeclaringType = typeof<Tuple>)
                     ->
-                    match call.Type.GetConstructor [| for a in call.Method.GetParameters() -> a.ParameterType |] with
-                    | null -> call :> Expression
-                    | constructor' -> Expression.New(constructor', call.Arguments) :> Expression
+                    let parts =
+                        if call.Arguments.Count < 8 then Some [ yield! call.Arguments ]
+                        else
+                            let rest = call.Type.GetGenericArguments().[7]
+                            match rest.GetConstructor [| call.Arguments.[7].Type |] with
+                            | null -> None
+                            | restConstructor -> Some [ yield! Seq.take 7 call.Arguments; Expression.New(restConstructor, call.Arguments.[7]) ]
+                    match parts with
+                    | Some parts ->
+                        match call.Type.GetConstructor [| for a in parts -> a.Type |] with
+                        | null -> call :> Expression
+                        | constructor' -> Expression.New(constructor', parts) :> Expression
+                    | None -> call :> Expression
                 | visited -> visited
         }.Visit expr
 

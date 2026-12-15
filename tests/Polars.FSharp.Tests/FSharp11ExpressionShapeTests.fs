@@ -323,3 +323,31 @@ module GroupConditionShapeTests =
         Assert.DoesNotContain(outside, Enumerable.Select(frame.AsQueryable<ShapeRow>(), fun r -> r.Name).AsQueryable().Explain())
         let array = shapeRows.AsQueryable().Select(fun (r: ShapeRow) -> AnonymousObject<string>(r.Name))
         Assert.DoesNotContain(outside, Enumerable.Select(array, fun (row: AnonymousObject<string>) -> row.Item1).AsQueryable().Explain())
+
+/// <summary>
+/// F# tuples of more than seven elements (System.Tuple nesting the eighth on in its Rest) as rows, and the least and greatest
+/// tuple (minBy / maxBy). Each agrees with LINQ to Objects.
+/// </summary>
+module TupleShapeTests =
+
+    let private rows =
+        [| { Key = "a"; Day = 1; Value = 1.0 }; { Key = "b"; Day = 2; Value = 3.0 }; { Key = "a"; Day = 3; Value = 5.0 }
+           { Key = "c"; Day = 0; Value = 7.0 }; { Key = "b"; Day = 1; Value = 4.0 } |]
+
+    let private assertSame (query: IQueryable<GroupRow> -> 'T) =
+        use frame = DataFrame.ofRecords rows
+        Assert.Equal(sprintf "%A" (query (rows.AsQueryable())), sprintf "%A" (query (frame.AsQueryable<GroupRow>())))
+
+    let private assertRows (query: IQueryable<GroupRow> -> IQueryable<'T>) = assertSame (query >> List.ofSeq)
+
+    [<Fact>]
+    let ``Rows of nine elements`` () =
+        assertRows (fun source -> query {
+            for r in source do
+            select (r.Key, r.Day, r.Value, r.Day + 1, r.Day + 2, r.Day + 3, r.Day + 4, r.Value * 2.0, r.Key + "!") })
+
+    [<Fact>]
+    let ``The least and greatest tuple`` () =
+        assertSame (fun source -> query { for r in source do maxBy (r.Key, r.Day) })
+        assertSame (fun source -> query { for r in source do minBy (r.Day, r.Value) })
+        assertSame (fun source -> query { for r in source do minBy (r.Key, r.Day, r.Value, r.Day, r.Day, r.Day, r.Day, -r.Value) })

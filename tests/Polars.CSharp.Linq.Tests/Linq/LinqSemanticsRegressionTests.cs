@@ -763,6 +763,104 @@ public partial class LinqSemanticsRegressionTests
             q.GroupBy(x => new KeyWithComputed(x.Id % 2)).Select(g => g.Key).ToList().Select(k => k.Twice).ToList());
     }
 
+    public record Wide(int Id, int K, string S, Guid G, int? O);
+
+    private static readonly Wide[] Wides =
+    [
+        new(1, 1, "abc", new("11111111-2222-3333-4444-555555555555"), null),
+        new(2, 1, "de", new("21111111-2222-3333-4444-555555555555"), 3),
+        new(3, 2, "", new("31111111-2222-3333-4444-555555555555"), 1),
+        new(4, 2, "fghij", new("41111111-2222-3333-4444-555555555555"), null),
+        new(5, 3, "k", new("51111111-2222-3333-4444-555555555555"), 2),
+    ];
+
+    /// <summary>
+    /// A tuple of more than seven elements holds the eighth on in its Rest, a tuple (`t.Item8` is `t.Rest.Item1`).
+    /// ValueTuple.Create and Tuple.Create of eight read Rest.Item1 as Item1 (the wrong rows) and their rows failed to build;
+    /// a nested `new ValueTuple<..., ValueTuple<...>>` failed to build its rows.
+    /// </summary>
+    [Fact]
+    public void Tuples_Of_More_Than_Seven_Elements_Keep_The_Rest()
+    {
+        using var df = DataFrame.From(Wides);
+        var q = df.AsQueryable<Wide>();
+        Assert.Equal(
+            Wides.Select(x => ValueTuple.Create(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, x.K)).ToList(),
+            q.Select(x => ValueTuple.Create(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, x.K)).ToList());
+        Assert.Equal(
+            Wides.Select(x => Tuple.Create(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, x.K)).ToList(),
+            q.Select(x => Tuple.Create(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, x.K)).ToList());
+        Assert.Equal(
+            Wides.Select(x => ValueTuple.Create(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, x.K)).Where(t => t.Rest.Item1 > 1).Select(t => t.Item8 * 10 + t.Item1).ToList(),
+            q.Select(x => ValueTuple.Create(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, x.K)).Where(t => t.Rest.Item1 > 1).Select(t => t.Item8 * 10 + t.Item1).ToList());
+        Assert.Equal(
+            Wides.Select(x => new ValueTuple<int, int, string, int, int, string, int, ValueTuple<int, string>>(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, new ValueTuple<int, string>(x.K, x.S))).ToList(),
+            q.Select(x => new ValueTuple<int, int, string, int, int, string, int, ValueTuple<int, string>>(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, new ValueTuple<int, string>(x.K, x.S))).ToList());
+        Assert.Equal(
+            Wides.Select(x => new ValueTuple<int, int, string, int, int, string, int, ValueTuple<int, string>>(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, new ValueTuple<int, string>(x.K, x.S))).Where(t => t.Item8 > 1).Select(t => t.Item9).ToList(),
+            q.Select(x => new ValueTuple<int, int, string, int, int, string, int, ValueTuple<int, string>>(x.Id, x.K, x.S, x.Id, x.K, x.S, x.Id, new ValueTuple<int, string>(x.K, x.S))).Where(t => t.Item8 > 1).Select(t => t.Item9).ToList());
+    }
+
+    /// <summary>
+    /// Rows of a tuple of nine read from its flat columns, Item8 and Item9 after the seventh: the Rest is built of them.
+    /// </summary>
+    [Fact]
+    public void A_Tuple_Of_Nine_Reads_Its_Rest_From_The_Columns_After_The_Seventh()
+    {
+        using var df = DataFrame.From<NineColumns>([new(1, 2, 3, 4, 5, 6, 7, 8, 9), new(9, 8, 7, 6, 5, 4, 3, 2, 1)]);
+        var rows = df.AsEnumerable<ValueTuple<int, int, int, int, int, int, int, ValueTuple<int, int>>>().ToList();
+        Assert.Equal(2, rows.Count);
+        Assert.Equal((1, 2, 3, 4, 5, 6, 7, 8, 9), rows[0]);
+        Assert.Equal((9, 8, 7, 6, 5, 4, 3, 2, 1), rows[1]);
+    }
+
+    public record NineColumns(int Item1, int Item2, int Item3, int Item4, int Item5, int Item6, int Item7, int Item8, int Item9);
+
+    /// <summary>
+    /// Min and Max of tuples are the first of the tuples sorted by their members, as Comparer&lt;T&gt;.Default orders them:
+    /// value tuples (none throws), reference tuples (none is null), nulls in an element (least), texts, eight elements, and
+    /// Max() of a sequence of tuples. They failed converting the engine's value.
+    /// </summary>
+    [Fact]
+    public void Min_And_Max_Of_Tuples_Are_Those_Of_Linq_To_Objects()
+    {
+        using var df = DataFrame.From(Wides);
+        var q = df.AsQueryable<Wide>();
+        Assert.Equal(Wides.Max(x => ValueTuple.Create(x.K, x.Id)), q.Max(x => ValueTuple.Create(x.K, x.Id)));
+        Assert.Equal(Wides.Min(x => ValueTuple.Create(x.K, x.S)), q.Min(x => ValueTuple.Create(x.K, x.S)));
+        Assert.Equal(Wides.Min(x => ValueTuple.Create(x.S, x.Id)), q.Min(x => ValueTuple.Create(x.S, x.Id)));
+        Assert.Equal(Wides.Min(x => ValueTuple.Create(x.O, x.Id)), q.Min(x => ValueTuple.Create(x.O, x.Id)));
+        Assert.Equal(Wides.Max(x => ValueTuple.Create(x.O, x.Id)), q.Max(x => ValueTuple.Create(x.O, x.Id)));
+        Assert.Equal(Wides.Max(x => Tuple.Create(x.K, x.S)), q.Max(x => Tuple.Create(x.K, x.S)));
+        Assert.Equal(Wides.Select(x => ValueTuple.Create(x.K, x.S)).Max(), q.Select(x => ValueTuple.Create(x.K, x.S)).Max());
+        Assert.Equal(
+            Wides.Min(x => ValueTuple.Create(x.K, x.S, x.Id, x.K, x.K, x.K, x.K, -x.Id)),
+            q.Min(x => ValueTuple.Create(x.K, x.S, x.Id, x.K, x.K, x.K, x.K, -x.Id)));
+        Assert.Null(q.Where(x => x.Id > 99).Max(x => Tuple.Create(x.K, x.S)));
+        Assert.Throws<InvalidOperationException>(() => q.Where(x => x.Id > 99).Max(x => ValueTuple.Create(x.K, x.Id)));
+    }
+
+    private static (int, int)? PairOf(int k) => k > 1 ? (k, k * 2) : null;
+
+    private static Tuple<int, string> TupleOf(int k) => k > 1 ? Tuple.Create(k, "s") : null;
+
+    /// <summary>
+    /// A whole row that is bytes, or a tuple that may be missing (a method's `(int, int)?` or `Tuple&lt;int, string&gt;`, a
+    /// conditional `(int, int)?`): the rows failed to build, finding no member named as the one column.
+    /// </summary>
+    [Fact]
+    public void A_Whole_Row_Of_Bytes_Or_Of_A_Missing_Tuple_Is_Read()
+    {
+        using var df = DataFrame.From(Wides);
+        var q = df.AsQueryable<Wide>();
+        Assert.Equal(Wides.Select(x => x.G.ToByteArray()).ToList(), q.Select(x => x.G.ToByteArray()).ToList());
+        Assert.Equal(Wides.Select(x => PairOf(x.K)).ToList(), q.Select(x => PairOf(x.K)).ToList());
+        Assert.Equal(Wides.Select(x => TupleOf(x.K)).ToList(), q.Select(x => TupleOf(x.K)).ToList());
+        Assert.Equal(
+            Wides.Select(x => x.O == null ? (ValueTuple<int, int>?)null : new ValueTuple<int, int>(x.Id, x.O.Value)).ToList(),
+            q.Select(x => x.O == null ? (ValueTuple<int, int>?)null : new ValueTuple<int, int>(x.Id, x.O.Value)).ToList());
+    }
+
     public class PlainPoint { public int A { get; set; } }
 
     public record PointRecord(int A);

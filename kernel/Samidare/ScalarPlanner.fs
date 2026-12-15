@@ -441,6 +441,33 @@ module internal ScalarPlanner =
             let any = Expression.Call(typeof<Queryable>, "Any", [| getSequenceElementType source.Type |], source, failing)
             { Terminal = ScalarTerminal.Deferred(fun () -> box (not (provider.Execute<bool> any))); Finish = castFinish<'TResult> }
 
+        // The least or greatest tuple is the first of the tuples sorted by their members, the order of Comparer<T>.Default.
+        // Missing tuples (null, a Nullable's none) are skipped (none when the selector builds the tuple), and of none the
+        // result is missing; of value tuples none throws, as First does.
+        | MethodCall(m, null, source :: selector) when
+            (m.Name = "Min" || m.Name = "Max") && m.DeclaringType = typeof<Queryable>
+            && (let t = ClrTypeHelper.GetUnderlyingOrSelf targetType in t.Namespace = "System" && typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom t)
+            && (match selector with [] -> true | [ CleanLambda _ ] -> true | _ -> false)
+            ->
+            let call (name: string) (typeArgs: Type array) (args: Expression list) = Expression.Call(typeof<Queryable>, name, typeArgs, Array.ofList args) :> Expression
+            let tuples =
+                match selector with
+                | [ s ] -> call "Select" [| getSequenceElementType source.Type; targetType |] [ source; s ]
+                | _ -> source
+            let lambda (keyType: Type) (body: ParameterExpression -> Expression) =
+                let t = Expression.Parameter(targetType, "t")
+                Expression.Quote(Expression.Lambda(Expression.GetFuncType(targetType, keyType), body t, [ t ])) :> Expression
+            let tuple = ClrTypeHelper.GetUnderlyingOrSelf targetType
+            let mayMiss = not targetType.IsValueType || tuple <> targetType
+            let built = match selector with [ CleanLambda l ] -> RowExpressions.buildsTuple l.Body | _ -> false
+            let present =
+                if not mayMiss || built then tuples
+                else call "Where" [| targetType |] [ tuples; lambda typeof<bool> (fun t -> Expression.NotEqual(t, Expression.Constant(null, targetType))) ]
+            let key = lambda tuple (fun t -> if tuple <> targetType then Expression.Property(t, "Value") else t)
+            let sorted = call (if m.Name = "Min" then "OrderBy" else "OrderByDescending") [| targetType; tuple |] [ present; key ]
+            let first = call (if mayMiss then "FirstOrDefault" else "First") [| targetType |] [ sorted ]
+            { Terminal = ScalarTerminal.Deferred(fun () -> box (provider.Execute<'TResult> first)); Finish = castFinish<'TResult> }
+
         // The number of chunks follows from the number of rows.
         | MethodCall(m, null, [ source ]) when
             (m.Name = "Count" || m.Name = "LongCount" || m.Name = "Any")

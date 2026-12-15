@@ -72,6 +72,8 @@ This is a single key, as `Comparer<T>.Default` orders.
 is NaN, `Max` skips NaN unless every value is NaN. `MinNanLargest` and `MaxNanLargest` (SQL's `MIN` and `MAX`) follow
 the engine's total order, NaN above every number: `MinNanLargest` skips NaN unless every value is NaN,
 `MaxNanLargest` is NaN as soon as one value is. A partial Min or Max of either order merges exactly.
+`Min` and `Max` of tuples are no aggregate: the frontend takes the first of the tuples sorted by their elements
+(`Comparer<T>.Default`'s order, the sort keys' rules above, strings ordinal), skipping null reference tuples.
 
 **Grouping.** Floating grouping keys follow .NET `Equals` (see Grouping keys).
 

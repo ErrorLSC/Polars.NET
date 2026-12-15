@@ -347,14 +347,24 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
     private static bool IsFSharpOption(Type t)
         => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(FSharpOption<>);
 
-    private static bool IsOptionHeldInOneStruct(Type t, Schema schema)
+    /// <summary>
+    /// Whether the rows are objects that may be missing, each held whole in the one struct column, whose null is the missing
+    /// object: an F# option, a Nullable struct or a tuple (`select x.Address` of an `Address option`, a method's `(int, int)?`).
+    /// </summary>
+    private static bool IsObjectHeldInOneStruct(Type t, Schema schema)
     {
-        if (!(IsFSharpOption(t) || IsFSharpValueOption(t)) || schema.FieldsList.Count != 1 || schema.GetFieldByIndex(0).DataType is not Apache.Arrow.Types.StructType)
+        var held = IsFSharpOption(t) || IsFSharpValueOption(t) ? t.GetGenericArguments()[0] : Nullable.GetUnderlyingType(t) ?? (IsSystemTuple(t) ? t : null);
+        if (held is null || schema.FieldsList.Count != 1 || schema.GetFieldByIndex(0).DataType is not Apache.Arrow.Types.StructType)
             return false;
-        // Not a frame of the object's own columns, of which there is one.
+        // Not a frame of the object's own columns, of which there is one (a tuple's members are fields: Item1 of a ValueTuple).
         var only = schema.GetFieldByIndex(0).Name;
-        return !ClrTypeHelper.GetModelProperties(t.GetGenericArguments()[0]).Any(p => p.Name == only);
+        return !ClrTypeHelper.GetModelProperties(held).Any(p => p.Name == only) && held.GetField(only) is null;
     }
+
+    /// <summary>System.Tuple and System.ValueTuple of any arity, F# tuples among them; Rest holds the elements past seven.</summary>
+    private static bool IsSystemTuple(Type t)
+        => t.IsGenericType && t.FullName is { } name
+           && (name.StartsWith("System.ValueTuple`", StringComparison.Ordinal) || name.StartsWith("System.Tuple`", StringComparison.Ordinal));
 
     private static bool IsFSharpValueOption(Type t)
         => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(FSharpValueOption<>);
@@ -965,11 +975,31 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             return BuildSingleObjectExpr(subType, tupleIdx, foldNulls);
         }
 
+        // A tuple whose elements are the columns from `offset` on. Past seven elements the eighth is the tuple's Rest, a tuple of
+        // the others (`t.Item8` is `t.Rest.Item1`): read whole from a struct column named Rest (as a query builds it), or from
+        // the columns after the seventh, Item8, Item9 and on.
+        Expression BuildTupleExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type tupleType, int offset)
+        {
+            var elemTypes = tupleType.GetGenericArguments();
+            var tupleCtor = tupleType.GetConstructor(elemTypes)
+                ?? throw new NotSupportedException($"Tuple constructor matching arguments could not be resolved for '{tupleType.FullName}'.");
+            var tupleArgs = new Expression[elemTypes.Length];
+            for (int i = 0; i < elemTypes.Length; i++)
+            {
+                tupleArgs[i] = i == 7 && IsSystemTuple(elemTypes[i])
+                    ? offset == 0 && TryGetCol("Rest", out int restIdx) && schema.GetFieldByIndex(restIdx).DataType is Apache.Arrow.Types.StructType
+                        ? CreateReadExpr(restIdx, elemTypes[i], "Rest", strictNonOptionNullCheck: false)
+                        : BuildTupleExpr(elemTypes[i], offset + 7)
+                    : BuildTupleElementExpr(elemTypes[i], offset + i);
+            }
+            return Expression.New(tupleCtor, tupleArgs);
+        }
+
         Expression rootExpr;
 
-        // Branch 0: Target is a scalar/enum/option-scalar/collection read from column 0, or an F# option of an object held
-        // whole in one struct column (a query's `select x.Address` of an `Address option`), whose None is the column's null.
-        if (IsScalarLike(targetType) || IsCollectionLike(targetType) || IsOptionHeldInOneStruct(targetType, schema))
+        // Branch 0: Target is a scalar/enum/option-scalar/collection/bytes read from column 0, or an object that may be missing
+        // held whole in one struct column (IsObjectHeldInOneStruct), whose missing value is the column's null.
+        if (IsScalarLike(targetType) || IsCollectionLike(targetType) || targetType == typeof(byte[]) || IsObjectHeldInOneStruct(targetType, schema))
         {
             if (fieldCount > 0)
             {
@@ -981,26 +1011,16 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             }
         }
         // Branch 1: Tuple composite mapping (F# Tuple, System.ValueTuple, System.Tuple)
-        else if (FSharpType.IsTuple(targetType) ||
-                 (targetType.FullName != null &&
-                  (targetType.FullName.StartsWith("System.ValueTuple`", StringComparison.Ordinal) ||
-                   targetType.FullName.StartsWith("System.Tuple`", StringComparison.Ordinal))))
+        else if (IsSystemTuple(targetType))
         {
-            var elemTypes = FSharpType.IsTuple(targetType)
-                ? FSharpType.GetTupleElements(targetType)
-                : targetType.GetGenericArguments();
-
-            var tupleCtor = targetType.GetConstructor(elemTypes)
-                ?? targetType.GetConstructors(BindingFlags.Public | BindingFlags.Instance).FirstOrDefault()
-                ?? throw new NotSupportedException($"Tuple constructor matching arguments could not be resolved for '{targetType.FullName}'.");
-
-            var tupleArgs = new Expression[elemTypes.Length];
-            for (int i = 0; i < elemTypes.Length; i++)
+            rootExpr = BuildTupleExpr(targetType, 0);
+            // Rows that may be missing (a method's Tuple<int, string> that may return null): a reference tuple of nulls
+            // alone is a missing one, as an object of other rows is (BuildSingleObjectExpr).
+            if (folding == NullFolding.All && !targetType.IsValueType && firstSlotByCol.Count > 0)
             {
-                tupleArgs[i] = BuildTupleElementExpr(elemTypes[i], i);
+                var allNull = firstSlotByCol.Keys.Order().Select(CreateIsNullExpr).Aggregate(Expression.AndAlso);
+                rootExpr = Expression.Condition(allNull, Expression.Constant(null, targetType), rootExpr);
             }
-
-            rootExpr = Expression.New(tupleCtor, tupleArgs);
         }
         // Branch 2: F# AnonymousObject
         else if (IsFSharpAnonymousObject(targetType))
