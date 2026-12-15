@@ -39,21 +39,19 @@ public static class Scalars
     /// <summary>A part of an expression: a method over parts, a column, or a constant.</summary>
     private sealed record Node(Type Type, Tmpl Of = null, Node[] Kids = null, string Column = null, object Value = null)
     {
-        // Each use of a parameter gets its own nodes, as the C# compiler makes them (an instance in two places, as
-        // expression builders make, is parked: its translation grows by the paths through it, 2026-12-15).
+        // A part is built once and is one instance in every place its method reads it, as expression builders make it:
+        // written out, the tree has a copy per path (CommonSubexpressions computes each once).
         public Expression Build(ParameterExpression x) =>
-            Of is not null ? new Swap(Of.Body.Parameters, [.. Kids.Select(k => (Func<Expression>)(() => k.Build(x)))]).Visit(Of.Body.Body)
+            Of is not null ? new Swap(Of.Body.Parameters, [.. Kids.Select(k => k.Build(x))]).Visit(Of.Body.Body)
             : Column is not null ? Expression.Property(x, Column)
             : Expression.Constant(Value, Type);
 
         public IEnumerable<Node> All() => Kids is null ? [this] : [this, .. Kids.SelectMany(k => k.All())];
     }
 
-    private sealed class Swap(System.Collections.ObjectModel.ReadOnlyCollection<ParameterExpression> from, Func<Expression>[] to) : ExpressionVisitor
+    private sealed class Swap(System.Collections.ObjectModel.ReadOnlyCollection<ParameterExpression> from, Expression[] to) : ExpressionVisitor
     {
-        public Swap(System.Collections.ObjectModel.ReadOnlyCollection<ParameterExpression> from, Expression[] to) : this(from, [.. to.Select(e => (Func<Expression>)(() => e))]) { }
-
-        protected override Expression VisitParameter(ParameterExpression node) => from.IndexOf(node) is var i and >= 0 ? to[i]() : node;
+        protected override Expression VisitParameter(ParameterExpression node) => from.IndexOf(node) is var i and >= 0 ? to[i] : node;
     }
 
     private static Tmpl F<A, R>(Expression<Func<A, R>> e, [CallerArgumentExpression(nameof(e))] string name = "") => new(name, e);
@@ -454,9 +452,10 @@ public static class Scalars
     }
 
     /// <summary>
-    /// Hand-written cases, each over the engine and in memory, with how long it took: <c>scalars-probe</c>. Kept for what is
-    /// open (2026-12-15): an expression instance used in two places (as expression builders make) grows its translation
-    /// by the paths through it (shared 4: 14 s), and checked arithmetic under repeated values still costs seconds.
+    /// Hand-written cases, each over the engine and in memory, with how long it took: <c>scalars-probe</c>
+    /// (<c>FUZZ_PROBE=name</c> runs one). An expression instance used in two places (as expression builders make) is
+    /// written out once per path to it: shared 4 took 14 s before its repeats were computed once (19 ms, 2026-12-15);
+    /// the translation still makes an object per path (shared int 16: 0.8 s).
     /// </summary>
     public static void Probe()
     {
@@ -470,13 +469,15 @@ public static class Scalars
             ("shared 4", rows, q => Selected(q, Shared(x => x.At.AddHours(x.Id % 50), 4))),
             ("shared plain 4", rows, q => Selected(q, Shared(x => x.At, 4))),
             ("shared int 6", rows, q => Selected(q, SharedInt(x => x.I, 6))),
+            ("shared 8", rows, q => Selected(q, Shared(x => x.At.AddHours(x.Id % 50), 8))),
+            ("shared int 16", rows, q => Selected(q, SharedInt(x => x.I, 16))),
             ("checked day", rows, q => Selected(q, x => x.At.AddSeconds(checked(x.Id + 1) % 100000).AddDays(1 - x.At.AddSeconds(checked(x.Id + 1) % 100000).Day))),
             ("checked hours day", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds(checked(x.Id + 1) % 100000).AddDays(1 - x.At.AddHours(x.Id % 50).AddSeconds(checked(x.Id + 1) % 100000).Day))),
             ("hours day", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds((x.Id + 1) % 100000).AddDays(1 - x.At.AddHours(x.Id % 50).AddSeconds((x.Id + 1) % 100000).Day))),
             ("hours 4", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds(x.Id % 9).AddMinutes(x.I % 7).AddHours(x.I % 3))),
             ("months 4", rows, q => Selected(q, x => x.Day.AddMonths(x.I % 24).AddMonths(x.I % 24).AddMonths(x.I % 24).AddMonths(x.I % 24))),
         ];
-        foreach (var (name, data, run) in probes)
+        foreach (var (name, data, run) in probes.Where(p => Environment.GetEnvironmentVariable("FUZZ_PROBE") is not { } only || p.Name == only))
         {
             using var frame = DataFrame.From<Val>(data);
             var watch = System.Diagnostics.Stopwatch.StartNew();
