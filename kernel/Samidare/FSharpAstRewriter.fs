@@ -621,6 +621,9 @@ module internal FSharpAst =
                 | "Exists", [ FunctionLambda f; option ] -> Some(ifSome option (applyLambda f (valueOf option)) (Expression.Constant false))
                 | "ForAll", [ FunctionLambda f; option ] -> Some(ifSome option (applyLambda f (valueOf option)) (Expression.Constant true))
                 | "OrElse", [ ifNone; option ] -> Some(ifSome option option ifNone)
+                // Of an object: one of two objects, which a condition chooses (the value of a scalar's is a column's own).
+                | "DefaultValue", [ value; option ] when not (Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType value.Type) ->
+                    Some(ifSome option (valueOf option) value)
                 | "ToNullable", [ option ] -> Some(ifSome option (Expression.Convert(valueOf option, mc.Type)) (Expression.Constant(null, mc.Type)))
                 | "OfNullable", [ value ] -> Some(condition (Expression.Property(value, "HasValue")) (some mc.Type (Expression.Property(value, "Value"))) (none mc.Type))
                 | "ToObj", [ option ] -> Some(ifSome option (valueOf option) (Expression.Constant(null, mc.Type)))
@@ -646,19 +649,29 @@ module internal FSharpAst =
     /// </summary>
     let rec private tryCompareItems (op: ExpressionType) (left: Expression) (right: Expression) (method: MethodInfo) : Expression option =
         let isTuple = Microsoft.FSharp.Reflection.FSharpType.IsTuple left.Type && left.Type = right.Type
-        if not isTuple || isNull method || not method.IsGenericMethod || not (isCoreMethod "Operators" method) then
+        // A record compares as F# compares it: field by field, in their order.
+        let isRecord = Microsoft.FSharp.Reflection.FSharpType.IsRecord left.Type && left.Type = right.Type && not left.Type.IsValueType
+        if not (isTuple || isRecord) || isNull method || not method.IsGenericMethod || not (isCoreMethod "Operators" method) then
             None
         else
-            let types = Microsoft.FSharp.Reflection.FSharpType.GetTupleElements left.Type
+            let fields = if isRecord then Microsoft.FSharp.Reflection.FSharpType.GetRecordFields left.Type else [||]
+            let types = if isRecord then fields |> Array.map _.PropertyType else Microsoft.FSharp.Reflection.FSharpType.GetTupleElements left.Type
             let items (tuple: Expression) : Expression list option =
                 match tuple with
                 | :? NewExpression as made when made.Arguments.Count = types.Length -> Some(List.ofSeq made.Arguments)
-                | _ when types.Length > 7 -> None
-                | _ when readsRows tuple -> Some [ for i in 1 .. types.Length -> Expression.PropertyOrField(tuple, $"Item{i}") ]
+                | _ when types.Length > 7 && not isRecord -> None
+                // A record that may be null (a missing side, a None) is not taken apart.
+                | _ when readsRows tuple ->
+                    Some [ for i in 1 .. types.Length -> Expression.PropertyOrField(tuple, (if isRecord then fields.[i - 1].Name else $"Item{i}")) ]
                 | _ ->
-                    match PartialEvaluator.tryEvaluate tuple with
+                    // A value the query was given; a function of the user's that makes it is called once, here.
+                    let evaluated =
+                        PartialEvaluator.tryEvaluate tuple
+                        |> Option.orElseWith (fun () -> try Some(Expression.Lambda<Func<obj>>(Expression.Convert(tuple, typeof<obj>)).Compile().Invoke()) with _ -> None)
+                    match evaluated with
                     | Some value when not (isNull value) ->
-                        Some [ for t, item in Array.zip types (Microsoft.FSharp.Reflection.FSharpValue.GetTupleFields value) -> Expression.Constant(item, t) ]
+                        let values = if isRecord then Microsoft.FSharp.Reflection.FSharpValue.GetRecordFields value else Microsoft.FSharp.Reflection.FSharpValue.GetTupleFields value
+                        Some [ for t, item in Array.zip types values -> Expression.Constant(item, t) ]
                     | _ -> None
             let compare (op: ExpressionType) (l: Expression) (r: Expression) : Expression =
                 let name =
@@ -672,12 +685,15 @@ module internal FSharpAst =
                 tryCompareItems op l r ofItem |> Option.defaultWith (fun () -> Expression.MakeBinary(op, l, r, false, ofItem))
             let equal (l, r) = compare ExpressionType.Equal l r
             let both a b = Expression.AndAlso(a, b) :> Expression
+            // An F# record is never null as a value of its type (a missing side of a join is tested with `isNull (box k)`).
+            let whenPresent (e: Expression) = e
             match items left, items right with
+            | Some _, Some _ when isRecord && readsRows left && readsRows right -> None
             | Some ls, Some rs ->
                 let pairs = List.zip ls rs
                 match op with
-                | ExpressionType.Equal -> Some(pairs |> List.map equal |> List.reduce both)
-                | ExpressionType.NotEqual -> Some(Expression.Not(pairs |> List.map equal |> List.reduce both))
+                | ExpressionType.Equal -> Some(pairs |> List.map equal |> List.reduce both |> whenPresent)
+                | ExpressionType.NotEqual -> Some(Expression.Not(pairs |> List.map equal |> List.reduce both |> whenPresent))
                 | ExpressionType.LessThan | ExpressionType.LessThanOrEqual
                 | ExpressionType.GreaterThan | ExpressionType.GreaterThanOrEqual ->
                     // Only the last items may be equal, for <= and >=.
@@ -706,6 +722,11 @@ module internal FSharpAst =
                 let assign = e :?> BinaryExpression
                 bound.[assign.Left :?> ParameterExpression] <- ParameterReplacer(bound).Visit(betaReduce assign.Right)
             betaReduce (ParameterReplacer(bound).Visit block.Expressions.[block.Expressions.Count - 1])
+        // F#'s None of an option: a null (not of a value option, whose ValueNone is a value).
+        | :? MemberExpression as me when isNull me.Expression && me.Member.Name = "None" && me.Type.IsGenericType && me.Type.GetGenericTypeDefinition() = typedefof<option<_>> ->
+            Expression.Constant(null, me.Type) :> Expression
+        | :? MethodCallExpression as mc when isNull mc.Object && mc.Method.Name = "get_None" && mc.Arguments.Count = 0 && mc.Type.IsGenericType && mc.Type.GetGenericTypeDefinition() = typedefof<option<_>> ->
+            Expression.Constant(null, mc.Type) :> Expression
         | :? MethodCallExpression as mc when mc.Method.Name = "Invoke" && not (isNull mc.Object) ->
             let reducedObj = betaReduce mc.Object
             let reducedArgs = mc.Arguments |> Seq.map betaReduce |> Seq.toList
@@ -813,7 +834,20 @@ module internal FSharpAst =
                 match me.Member with
                 | :? PropertyInfo as p when not (isNull newTarget) && p.CanRead -> tryExpandReflected p.GetMethod [ newTarget ]
                 | _ -> None
+            // The members of an F# list as LINQ's of a sequence.
+            let ofList =
+                if isNull newTarget || not newTarget.Type.IsGenericType || newTarget.Type.GetGenericTypeDefinition() <> typedefof<list<_>> then
+                    None
+                else
+                    let element = newTarget.Type.GetGenericArguments().[0]
+                    let call name = Expression.Call(typeof<Enumerable>, name, [| element |], newTarget) :> Expression
+                    match me.Member.Name with
+                    | "Length" -> Some(call "Count")
+                    | "IsEmpty" -> Some(Expression.Not(call "Any") :> Expression)
+                    | "Head" -> Some(call "First")
+                    | _ -> None
             if expanded.IsSome then betaReduce expanded.Value
+            elif ofList.IsSome then ofList.Value
             elif newTarget = me.Expression then me :> Expression
             else Expression.MakeMemberAccess(newTarget, me.Member) :> Expression
 
@@ -1873,7 +1907,8 @@ module internal FSharpAst =
                 not (isNull mc.Object) && needsRewrite mc.Object
                 || mc.Arguments |> Seq.exists needsRewrite
         | :? MemberExpression as me ->
-            if me.Member.Name = "Item8" || me.Member.Name = "Rest" || (me.Expression :? NewExpression && isTupleOrAnon me.Expression.Type) then
+            if me.Member.Name = "Item8" || me.Member.Name = "Rest" || (me.Expression :? NewExpression && isTupleOrAnon me.Expression.Type)
+               || not (isNull me.Expression) && me.Expression.Type.IsGenericType && me.Expression.Type.GetGenericTypeDefinition() = typedefof<list<_>> then
                 true
             elif (match me.Member with
                   | :? PropertyInfo as p when not (isNull me.Expression) && p.CanRead -> ReflectedMembers.isExpandable p.GetMethod
@@ -1892,7 +1927,9 @@ module internal FSharpAst =
         | :? UnaryExpression as ue ->
             needsRewrite ue.Operand
         | :? BinaryExpression as be ->
-            Microsoft.FSharp.Reflection.FSharpType.IsTuple be.Left.Type || needsRewrite be.Left || needsRewrite be.Right
+            Microsoft.FSharp.Reflection.FSharpType.IsTuple be.Left.Type
+            || not (isNull be.Method) && Microsoft.FSharp.Reflection.FSharpType.IsRecord be.Left.Type
+            || needsRewrite be.Left || needsRewrite be.Right
         | :? ConditionalExpression as ce ->
             needsRewrite ce.Test || needsRewrite ce.IfTrue || needsRewrite ce.IfFalse
         | :? InvocationExpression

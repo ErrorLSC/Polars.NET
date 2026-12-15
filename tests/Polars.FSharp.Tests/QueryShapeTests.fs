@@ -10,6 +10,12 @@ type QshRow = { Id: int; K: int; N: int option; F: float option; T: string optio
 
 type QshShop = { Id: int; Name: string; W: int option }
 
+type QshPair = { X: int; Y: string option }
+
+type QshItem = { Id: int; K: int; Tags: string list; Nums: int list; At: QshPair; Maybe: QshPair option }
+
+type QshMade = { Id: int; P: QshPair; O: QshPair option; G: int * string }
+
 /// Shapes of F# queries the fuzzer (Polars.FSharp.Linq.Fuzz) found wrong or refused, against the same query in memory.
 module QueryShapeTests =
 
@@ -118,3 +124,46 @@ module QueryShapeTests =
     let ``A filtered subquery yielded for every row`` () =
         check (fun s y -> query { for x in s do yield! query { for k in y do where (k.Id = x.K); select k.Name } })
         check (fun s y -> query { for x in s do for k in query { for k in y do where (k.Id >= x.K); where (k.Id <= x.Id) } do select k.Name })
+
+    let private items =
+        [| { Id = 1; K = 1; Tags = [ "a"; "b" ]; Nums = [ 1; 2 ]; At = { X = 1; Y = None }; Maybe = Some { X = 1; Y = Some "a" } }
+           { Id = 2; K = 2; Tags = []; Nums = [ 3 ]; At = { X = 2; Y = Some "b" }; Maybe = None }
+           { Id = 3; K = 1; Tags = [ "c" ]; Nums = []; At = { X = 1; Y = None }; Maybe = Some { X = 3; Y = None } } |]
+
+    let private checkItems (query: IQueryable<QshItem> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords items
+        let native = query (frame.AsQueryable<QshItem>())
+        let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        Assert.Equal<string list>(shown (query (items.AsQueryable())), shown native)
+
+    [<Fact>]
+    let ``An option of a record is read, tested and matched in the engine`` () =
+        // A whole option of a record as the result was read wrong, silently: its first field from the struct, nulls for the others.
+        checkItems (fun s -> query { for x in s do select x.Maybe })
+        checkItems (fun s -> query { for x in s do where x.Maybe.IsSome; select x.Id })
+        checkItems (fun s -> query { for x in s do where (match x.Maybe with Some p -> p.X = x.K | None -> true); select x.Id })
+        checkItems (fun s -> query { for x in s do select (x.Maybe |> Option.map (fun p -> p.X), x.Maybe |> Option.bind (fun p -> p.Y)) })
+        checkItems (fun s -> query { for x in s do select (Option.defaultValue x.At x.Maybe) })
+        // The key lost the values of an option within it, silently.
+        checkItems (fun s -> query { for x in s do groupBy x.Maybe into g; select (g.Key, g.Count()) })
+
+    [<Fact>]
+    let ``Options of records are made in a selection`` () =
+        checkItems (fun s -> query { for x in s do select (if x.K > 1 then Some { X = x.K; Y = Some "k" } else None) })
+        checkItems (fun s -> query { for x in s do select { Id = x.Id; P = x.At; O = (match x.Maybe with Some p -> Some { p with X = p.X + 1 } | None -> None); G = (0, "") } })
+        checkItems (fun s ->
+            let made = query { for x in s do select { Id = x.Id; P = x.At; O = (if x.K = 1 then Some x.At else None); G = (x.K, "g") } }
+            query { for m in made do where (m.O.IsSome && m.P <> { X = 2; Y = None }); select (m.Id, m.O, m.G) })
+
+    [<Fact>]
+    let ``Records and lists of a row`` () =
+        checkItems (fun s -> query { for x in s do where (x.At = { X = 1; Y = None }); select x.Id })
+        checkItems (fun s -> query { for x in s do where (x.Tags.Length > 1 || x.Tags.IsEmpty); select (x.Id, x.Tags.Length) })
+        checkItems (fun s -> query { for x in s do where (not x.Nums.IsEmpty); select x.Nums.Head })
+
+    [<Fact>]
+    let ``A list of the first row of each group`` () =
+        use frame = DataFrame.ofRecords items
+        let rows (s: IQueryable<QshItem>) = query { for x in (query { for x in s do groupBy x.K into g; select (g.First()) }) do for n in x.Nums do select (x.K, n) }
+        Assert.Equal<string list>(shown (rows (items.AsQueryable())), shown (rows (frame.AsQueryable<QshItem>())))

@@ -109,11 +109,23 @@ module internal ExpressionPatterns =
         source <> target && source.IsValueType && target.IsValueType
 
     /// The expression without the quotes and the conversions around it that leave its value as it is.
+    /// `Some x` of an F# option of a class (a record): at run time the object itself, as None is a null.
+    let internal isFSharpSomeOfObject (call: MethodCallExpression) =
+        call.Method.Name = "Some"
+        && isNull call.Object
+        && call.Arguments.Count = 1
+        && call.Type.IsGenericType
+        && call.Type.GetGenericTypeDefinition() = typedefof<option<_>>
+        && not call.Arguments.[0].Type.IsValueType
+        && not (Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType call.Arguments.[0].Type)
+
     let rec internal unwrap (expr: Expression) : Expression =
         match expr with
         | null -> null
         | :? UnaryExpression as u when u.NodeType = ExpressionType.Quote -> unwrap u.Operand
         | :? UnaryExpression as u when (u.NodeType = ExpressionType.Convert || u.NodeType = ExpressionType.ConvertChecked) && not (changesValue u) -> unwrap u.Operand
+        // F#'s `Some x` of an object: the object, whose None is a null.
+        | :? MethodCallExpression as some when isFSharpSomeOfObject some -> unwrap some.Arguments.[0]
         | other -> other
 
     /// Checks if an expression represents a null literal (or wrapped null constant).

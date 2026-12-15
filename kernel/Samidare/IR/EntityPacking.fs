@@ -388,6 +388,15 @@ module internal EntityPacking =
                                 ExprTranslator.tryTranslateToScalar ctx (Expression.Constant((value.Member :?> System.Reflection.PropertyInfo).GetValue c.Value, value.Type))
                                 |> Option.map (fun s -> ScalarExpr.Alias(s, name)))
                         if fields |> List.forall Option.isSome then Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true) else None)
+                // A tuple the query was given (`G = (0, "")`, evaluated before): a struct of its items.
+                | :? ConstantExpression as c when not (isNull c.Value) && isSystemTuple c.Type && (c.Value :? System.Runtime.CompilerServices.ITuple) ->
+                    let items = c.Value :?> System.Runtime.CompilerServices.ITuple
+                    let types = c.Type.GetGenericArguments()
+                    let fields =
+                        [ for i in 0 .. items.Length - 1 ->
+                              ExprTranslator.tryTranslateToScalar ctx (Expression.Constant(items.[i], types.[i]))
+                              |> Option.map (fun s -> ScalarExpr.Alias(s, $"Item{i + 1}")) ]
+                    if fields |> List.forall Option.isSome then Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true) else None
                 | _ -> ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> s, false)
 
     /// One of two objects, each a struct or null.

@@ -53,12 +53,19 @@ module internal EntityKeys =
                     let members = constructor'.GetParameters() |> Array.map (fun p -> row.Type.GetProperty p.Name)
                     all (members |> Seq.map (fun m -> Expression.Property(row, m))) (fun values -> Expression.New(constructor', values, members |> Seq.map (fun m -> m :> MemberInfo)))
                     |> optional isOptional row
+                // An F# option of an object: the object's values, and None where they say it is missing.
+                | :? ParameterExpression | :? MemberExpression as entity when entity.Type.IsGenericType && entity.Type.GetGenericTypeDefinition() = typedefof<option<_>> && not (isValue entity) ->
+                    let some = entity.Type.GetMethod "Some"
+                    let missingWhere (takeAll: bool -> (Expression -> Expression) option) = optionalOf true true entity takeAll
+                    missingWhere (fun isOptional -> take isOptional (Expression.Property(entity, "Value")) |> Option.map (fun rebuild made -> Expression.Call(some, rebuild made) :> Expression))
                 | :? ParameterExpression | :? MemberExpression as entity when isNull (ClrTypeHelper.TryGetEnumerableElementType entity.Type) && not (isTupleOrAnonType entity.Type) ->
                     (fun isOptional -> PipelineStageParser.spelledEntity entity |> Option.bind (take isOptional)) |> optional isOptional entity
                 | _ -> None
         /// An object of several values, null where the entity it stands for is missing.
         and optional (isOptional: bool) (entity: Expression) (takeAll: bool -> (Expression -> Expression) option) =
-            if acceptsNull entity.Type && mayBeMissing entity then
+            optionalOf (mayBeMissing entity) isOptional entity takeAll
+        and optionalOf (missing: bool) (isOptional: bool) (entity: Expression) (takeAll: bool -> (Expression -> Expression) option) =
+            if acceptsNull entity.Type && missing then
                 let first = parts.Count
                 takeAll true
                 |> Option.map (fun rebuild ->

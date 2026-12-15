@@ -105,11 +105,22 @@ public static class ArrowUdfBatchAdapter
             if (arrays.Count == 0)
                 throw new ArgumentException("At least one input array is required for multi-column UDF.", nameof(arrays));
 
-            int length = arrays[0].Length;
+            // An input the plan knows to be one value (a constant, or one folded into one) comes as a single row beside the
+            // others: it is that value in every row.
+            int length = 0;
+            for (int c = 0; c < arrays.Count; c++)
+            {
+                length = Math.Max(length, arrays[c].Length);
+            }
+
             var accessors = new Func<int, object?>[colCount];
+            var places = new int[colCount];
             for (int c = 0; c < colCount; c++)
             {
+                if (arrays[c].Length != length && arrays[c].Length != 1)
+                    throw new ArgumentException($"The inputs of a multi-column UDF have {arrays[c].Length} and {length} rows.", nameof(arrays));
                 accessors[c] = ArrowReader.CreateAccessor(arrays[c], inputTypes[c]);
+                places[c] = arrays[c].Length == 1 && length != 1 ? 0 : -1;
             }
 
             var buffer = ArrowColumnBufferFactory.Create(outputType, length);
@@ -120,12 +131,13 @@ public static class ArrowUdfBatchAdapter
                 bool hasNullValueType = false;
                 for (int c = 0; c < colCount; c++)
                 {
-                    if (isValueType[c] && arrays[c].IsNull(i))
+                    int at = places[c] == 0 ? 0 : i;
+                    if (isValueType[c] && arrays[c].IsNull(at))
                     {
                         hasNullValueType = true;
                         break;
                     }
-                    rowArgs[c] = accessors[c](i);
+                    rowArgs[c] = accessors[c](at);
                 }
 
                 if (hasNullValueType)

@@ -1537,6 +1537,10 @@ module internal PipelineStageParser =
 
     /// Steps over the groups of a GroupBy with a selection that keeps the group among them (`let m = g.Max(..) where m > 3`):
     /// the same steps over the groups themselves, a group, and the row the selections make of it.
+    /// Whether rows of type `t` hold a group of type `group`, also within the rows of an earlier `let` they hold.
+    and private holdsGroup (group: Type) (t: Type) : bool =
+        isTupleOrAnonType t && t.GetProperties() |> Array.exists (fun p -> p.PropertyType = group || holdsGroup group p.PropertyType)
+
     and private groupsUnderLets (rows: Expression) : (Expression * ParameterExpression * Expression) option =
         match rows with
         | MethodCall(m, null, _) when m.DeclaringType = typeof<System.Linq.Queryable> && isGroupingType (getSequenceElementType rows.Type) ->
@@ -1548,7 +1552,8 @@ module internal PipelineStageParser =
             |> Option.bind (fun (groups, group, row) ->
                 let body = inlineRows [ row ] l
                 match m.Name with
-                | "Select" -> Some(groups, group, body)
+                // A `let` beside the group: rows that still hold it (`new { g, m = g.Max(..) }`), not values of it (`g.First()`).
+                | "Select" when holdsGroup group.Type body.Type -> Some(groups, group, body)
                 | "Where" | "OrderBy" | "OrderByDescending" | "ThenBy" | "ThenByDescending" | "TakeWhile" | "SkipWhile" | "DistinctBy" ->
                     let types = m.GetGenericArguments()
                     types.[0] <- group.Type

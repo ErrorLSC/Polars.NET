@@ -225,4 +225,12 @@ public class LinqStepChainTests
         Same((q, y) => q.GroupBy(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).Select(g => new { g.Key, N = g.Count() }));
         Same((q, y) => q.OrderByDescending(x => new DateTime(2024, 1, 5).AddDays(x.K).DayOfWeek).ThenBy(x => x.Id));
     }
+
+    /// <summary>The list of the first row of each group: the rows of each group were taken for its elements, and the query failed.</summary>
+    [Fact]
+    public void A_list_of_the_first_row_of_each_group()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => g.First()).SelectMany(x => x.L, (x, n) => new { x.K, n }));
+        Same((q, y) => q.GroupBy(x => x.N).Select(g => g.OrderBy(x => x.Id).Last()).SelectMany(x => x.L.Where(n => n > 1), (x, n) => new { x.Id, n }));
+    }
 }

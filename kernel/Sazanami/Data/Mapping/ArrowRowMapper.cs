@@ -347,6 +347,15 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
     private static bool IsFSharpOption(Type t)
         => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(FSharpOption<>);
 
+    private static bool IsOptionHeldInOneStruct(Type t, Schema schema)
+    {
+        if (!(IsFSharpOption(t) || IsFSharpValueOption(t)) || schema.FieldsList.Count != 1 || schema.GetFieldByIndex(0).DataType is not Apache.Arrow.Types.StructType)
+            return false;
+        // Not a frame of the object's own columns, of which there is one.
+        var only = schema.GetFieldByIndex(0).Name;
+        return !ClrTypeHelper.GetModelProperties(t.GetGenericArguments()[0]).Any(p => p.Name == only);
+    }
+
     private static bool IsFSharpValueOption(Type t)
         => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(FSharpValueOption<>);
 
@@ -957,8 +966,9 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
 
         Expression rootExpr;
 
-        // Branch 0: Target is a scalar/enum/option-scalar/collection read from column 0
-        if (IsScalarLike(targetType) || IsCollectionLike(targetType))
+        // Branch 0: Target is a scalar/enum/option-scalar/collection read from column 0, or an F# option of an object held
+        // whole in one struct column (a query's `select x.Address` of an `Address option`), whose None is the column's null.
+        if (IsScalarLike(targetType) || IsCollectionLike(targetType) || IsOptionHeldInOneStruct(targetType, schema))
         {
             if (fieldCount > 0)
             {

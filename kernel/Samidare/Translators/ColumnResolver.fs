@@ -84,6 +84,8 @@ module internal ColumnResolver =
     /// would be the row's own `Week`.
     let rec internal tryHeldEntity (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         match unwrap expr with
+        // The value of an F# option of an object is the object, held in the same column.
+        | MemberAccess(target, m) when not (isNull target) && isNullableValue m && isHeldType target.Type -> tryHeldEntity ctx target
         | MemberAccess(target, m) as e when not (isNull target) && isHeldType e.Type ->
             match tryHeldEntity ctx target with
             | Some parent ->

@@ -797,7 +797,14 @@ module internal WindowAndMethodTranslator =
             |> Option.map (fun s -> ScalarExpr.Unary(UnaryOp.IsNull, s))
         elif args.Length = 1 && (optionTest m).IsSome then
             eval ctx args.Head
+            |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
             |> Option.map (fun s -> ScalarExpr.Unary((if (optionTest m).Value then UnaryOp.IsNotNull else UnaryOp.IsNull), s))
+        // The case of an option, which its patterns test: 0 for None, 1 for Some.
+        elif args.Length = 1 && m.Name = "GetTag" && isOptionType m.DeclaringType then
+            eval ctx args.Head
+            |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
+            |> Option.map (fun x ->
+                ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, x), ScalarExpr.Literal(LiteralValue.Int32 0), ScalarExpr.Literal(LiteralValue.Int32 1)))
         // Some x: the option's column holds x itself.
         elif args.Length = 1 && (m.Name = "Some" || m.Name = "NewValueSome") && isOptionType m.DeclaringType then
             eval ctx args.Head

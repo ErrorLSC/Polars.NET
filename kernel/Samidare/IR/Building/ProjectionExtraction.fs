@@ -58,6 +58,9 @@ module internal ProjectionExtraction =
     let isSubqueryElement (body: Expression) =
         EntityPacking.holdsEntities body && SubqueryPatterns.containsSubquery body && (tryExtractMemberBindings (ExpressionPatterns.unwrap body)).IsNone
 
+    let private isOptionOfObject (t: Type) =
+        t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<option<_>> && not (ClrTypeHelper.IsScalarType t)
+
     /// Extracts projection bindings (name * ScalarExpr) from a projection LambdaExpression.
     /// Whole entities among the members (a join scope, or the row parameter itself) become struct columns.
     let extractProjections (ctx: TranslationContext) (plan: LogicalPlan) (body: Expression) : (string * ScalarExpr) list option =
@@ -124,6 +127,10 @@ module internal ProjectionExtraction =
             | _ when isEntity && EntityPacking.isChoice unwrappedBody ->
                 let held = EntityPacking.tryTranslateMember ctx plan unwrappedBody
                 if EntityPacking.isToldByNulls unwrappedBody then held |> Option.map membersOf else None
+            // An F# option of an object (`if .. then Some { .. } else None`): one struct column, null for None, which the rows are
+            // read from whole.
+            | _ when isOptionOfObject unwrappedBody.Type ->
+                EntityPacking.tryTranslateMember ctx plan unwrappedBody |> Option.map (fun s -> [ "value", s ])
             | _ ->
                 // The body itself, not its unwrapped form: a conversion such as (int)e is part of the value.
                 ExprTranslator.tryTranslateToScalar ctx body
