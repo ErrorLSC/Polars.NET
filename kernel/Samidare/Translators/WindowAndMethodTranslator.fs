@@ -930,17 +930,17 @@ module internal WindowAndMethodTranslator =
 
         elif m.DeclaringType = typeof<Enumerable> && isNull target then
             match m.Name, args with
-            | "Take", [ strExpr; countExpr ] when strExpr.Type = typeof<string> ->
+            | "Take", [ strExpr; countExpr ] when countExpr.Type = typeof<int> && isTextChars strExpr ->
                 match eval ctx strExpr, eval ctx countExpr with
                 | Some strS, Some countS -> Some(ScalarExpr.Function(ScalarFunction.Head, [ strS; elementCount countS ], LogicalTypes.String))
                 | _ -> None
 
-            | "TakeLast", [ strExpr; countExpr ] when strExpr.Type = typeof<string> ->
+            | "TakeLast", [ strExpr; countExpr ] when countExpr.Type = typeof<int> && isTextChars strExpr ->
                 match eval ctx strExpr, eval ctx countExpr with
                 | Some strS, Some countS -> Some(ScalarExpr.Function(ScalarFunction.Tail, [ strS; elementCount countS ], LogicalTypes.String))
                 | _ -> None
 
-            | "Reverse", [ strExpr ] when strExpr.Type = typeof<string> ->
+            | "Reverse", [ strExpr ] when isTextChars strExpr ->
                 eval ctx strExpr |> Option.map (fun s -> ScalarExpr.Function(ScalarFunction.Reverse, [ s ], LogicalTypes.String))
 
             | _ -> None

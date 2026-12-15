@@ -60,6 +60,18 @@ module internal StringTemporalTranslator =
         sprintf "(%s)" (String.concat "|" escaped)
 
 
+    /// Characters of a text that the engine keeps as text: the text, or Take / TakeLast / Reverse of such characters
+    /// (translated as text functions). Other operators over characters (Skip, Where) make a list of them.
+    let rec internal isTextChars (e: Expression) =
+        e.Type = typeof<string>
+        || (match e with
+            | MethodCall(m, null, [ source; count ]) when
+                m.DeclaringType = typeof<System.Linq.Enumerable> && (m.Name = "Take" || m.Name = "TakeLast") && count.Type = typeof<int>
+                ->
+                isTextChars source
+            | MethodCall(m, null, [ source ]) when m.DeclaringType = typeof<System.Linq.Enumerable> && m.Name = "Reverse" -> isTextChars source
+            | _ -> false)
+
     /// The largest `Split` count compiled natively.
     [<Literal>]
     let private maxNativeSplitPieces = 32

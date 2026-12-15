@@ -210,7 +210,22 @@ module internal ListTranslator =
             | Some l, Some r -> Some(l, r)
             | _ -> None
 
+        let targetOf =
+            function
+            | ListLen t | ListContains(t, _) | ListGet(t, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
+            | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
+            | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
+            | ListAll(t, _) | ListSelect(t, _) -> t
+        // Characters the engine keeps as text (`s.Take(2)`): counted by their characters; any other list operation is not one
+        // of text, so the expression is left to a callback.
+        let lengthOfText (target: Expression) =
+            t1 target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
+
         match invocation with
+        | ListLen target when StringTemporalTranslator.isTextChars target -> lengthOfText target
+        | ListAny(target, None) when StringTemporalTranslator.isTextChars target ->
+            lengthOfText target |> Option.map (fun n -> ScalarExpr.Binary(BinaryOp.Gt, n, ScalarExpr.Literal(LiteralValue.Int32 0)))
+        | other when StringTemporalTranslator.isTextChars (targetOf other) -> None
         // C# Length / Count are ints (the engine counts in u32, which cannot be negated).
         | ListLen target ->
             t1 target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))

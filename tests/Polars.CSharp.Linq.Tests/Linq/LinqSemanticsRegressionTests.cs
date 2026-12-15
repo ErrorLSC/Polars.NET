@@ -713,6 +713,56 @@ public partial class LinqSemanticsRegressionTests
         Assert.Equal(Powers.CountBy(x => x.N ?? 0).ToList(), q.CountBy(x => x.N ?? 0).ToList());
     }
 
+    public record Tx(int Id, string S);
+
+    private static readonly Tx[] Texts = [new(1, "abc"), new(2, "de"), new(3, ""), new(4, "fghij"), new(5, "k")];
+
+    /// <summary>
+    /// Characters of a text: Take, TakeLast and Reverse keep them text (counted by its characters), Skip and Where make a
+    /// list of them; each operator after them reads the form it has. Take(n).Count() read the text as a list and failed.
+    /// </summary>
+    [Fact]
+    public void Characters_Of_A_Text_Are_Read_In_Their_Form()
+    {
+        using var df = DataFrame.From(Texts);
+        var q = df.AsQueryable<Tx>();
+        Assert.Equal(Texts.Select(x => x.S.Take(2).Count()).ToList(), q.Select(x => x.S.Take(2).Count()).ToList());
+        Assert.Equal(Texts.Select(x => x.S.Take(3).Take(2).Count()).ToList(), q.Select(x => x.S.Take(3).Take(2).Count()).ToList());
+        Assert.Equal(Texts.Select(x => x.S.TakeLast(2).Any()).ToList(), q.Select(x => x.S.TakeLast(2).Any()).ToList());
+        Assert.Equal(Texts.Select(x => x.S.Skip(1).Take(2).Count()).ToList(), q.Select(x => x.S.Skip(1).Take(2).Count()).ToList());
+        Assert.Equal(Texts.Select(x => x.S.Where(c => c != 'a').Count()).ToList(), q.Select(x => x.S.Where(c => c != 'a').Count()).ToList());
+        Assert.Equal(Texts.Select(x => x.S.Take(2).Contains('e')).ToList(), q.Select(x => x.S.Take(2).Contains('e')).ToList());
+        Assert.Equal(Texts.Where(x => x.S.Length > 0).Select(x => x.S.Take(3).Last()).ToList(), q.Where(x => x.S.Length > 0).Select(x => x.S.Take(3).Last()).ToList());
+        Assert.Equal(Texts.Select(x => new string(x.S.Reverse().Take(2).ToArray())).ToList(), q.Select(x => new string(x.S.Reverse().Take(2).ToArray())).ToList());
+        Assert.Equal(Texts.Select(x => x.S.Skip(1).Count()).ToList(), q.Select(x => x.S.Skip(1).Count()).ToList());
+        Assert.Equal(Texts.Select(x => x.S.Skip(1).Contains('e')).ToList(), q.Select(x => x.S.Skip(1).Contains('e')).ToList());
+        // Text kept as text is counted in the engine, without a callback.
+        string plan = ((IQueryExplainable)q.Select(x => x.S.Take(2).Count())).Explain(true);
+        Assert.Contains("len_chars", plan);
+        Assert.DoesNotContain(".map(", plan);
+    }
+
+    public record KeyWithComputed(int A) { public int Twice => A * 2; }
+
+    /// <summary>
+    /// A property a key's record computes is no part of the key: a group reading it is refused with the fix (it read a column
+    /// of the property's name and failed in the engine); the key's own parts, and the key whole, read as before.
+    /// </summary>
+    [Fact]
+    public void A_Computed_Property_Of_A_Key_Is_Refused()
+    {
+        using var df = DataFrame.From(Texts);
+        var q = df.AsQueryable<Tx>();
+        var refusal = Assert.Throws<PolarsPushdownException>(() => q.GroupBy(x => new KeyWithComputed(x.Id % 2)).Select(g => new { g.Key.Twice, N = g.Count() }).ToList());
+        Assert.Contains("g.Key.Twice is a property KeyWithComputed computes", refusal.Message);
+        Assert.Equal(
+            Texts.GroupBy(x => new KeyWithComputed(x.Id % 2)).Select(g => new { g.Key.A, N = g.Count() }).ToList(),
+            q.GroupBy(x => new KeyWithComputed(x.Id % 2)).Select(g => new { g.Key.A, N = g.Count() }).ToList());
+        Assert.Equal(
+            Texts.GroupBy(x => new KeyWithComputed(x.Id % 2)).Select(g => g.Key.Twice).ToList(),
+            q.GroupBy(x => new KeyWithComputed(x.Id % 2)).Select(g => g.Key).ToList().Select(k => k.Twice).ToList());
+    }
+
     public class PlainPoint { public int A { get; set; } }
 
     public record PointRecord(int A);

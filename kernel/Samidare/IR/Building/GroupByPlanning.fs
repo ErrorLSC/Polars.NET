@@ -294,6 +294,11 @@ module internal GroupByPlanning =
                 | MemberAccess(inner, _) when not (isNull inner) -> isMemberOfRow inner
                 | _ -> false
 
+            // A part of a composite key, by its name or its position; a property the key's type computes is none.
+            let isKeyPartName (name: string) =
+                keyDefs |> List.exists (fun (keyName, _) -> keyName = name)
+                || name = "Fst" || name = "Snd"
+                || (name.StartsWith "Item" && fst (Int32.TryParse(name.Substring 4)))
             let isKeyExpression (e: Expression) : bool =
                 let cleanE = ExpressionPatterns.unwrap e
                 if isKeyArg cleanE then
@@ -303,14 +308,35 @@ module internal GroupByPlanning =
                     false
                 else
                     match cleanE with
-                    | MemberAccess(target, _) when isKeyArg target -> true
-                    | MemberAccess(MemberAccess(p, keyProp), _) when
+                    | MemberAccess(target, m) when isKeyArg target -> isKeyPartName m.Name
+                    | MemberAccess(MemberAccess(p, keyProp), m) when
                         not (isNull p) && p.NodeType = ExpressionType.Parameter && keyProp.Name = "Key" && isThisGroup p
                         ->
-                        true
+                        isKeyPartName m.Name
                     | _ -> false
 
+            // A property the key's type computes (`g.Key.B` where B => A * 2) has no column and no expression to translate.
+            let readsComputedKeyMember =
+                let mutable found = None
+                { new ExpressionVisitor() with
+                    override _.VisitMember(node: MemberExpression) =
+                        match node with
+                        | MemberAccess(MemberAccess(owner, k), m) when
+                            keyIsComposite && k.Name = "Key" && isThisGroup owner && not (isKeyPartName m.Name) && found.IsNone
+                            ->
+                            found <- Some(m.DeclaringType.Name, m.Name)
+                        | _ -> ()
+                        base.VisitMember node }.Visit projBody |> ignore
+                match found with
+                | Some(keyType, memberName) ->
+                    let parts = keyDefs |> List.map (fun (name, _) -> $"g.Key.{name}") |> String.concat ", "
+                    CompilationScope.Current.FallbackReason <-
+                        Some $"g.Key.{memberName} is a property {keyType} computes, not a part of the key ({parts}): compute it from the parts in the query, or select g.Key and read {memberName} after it."
+                    true
+                | None -> false
+
             let memberBindingsOpt =
+                if readsComputedKeyMember then None else
                 match tryExtractMemberBindings projBody with
                 | Some bindings -> Some bindings
                 | None ->
@@ -402,8 +428,8 @@ module internal GroupByPlanning =
                         match idxOpt with
                         | Some idx when idx >= 0 && idx < keyDefs.Length ->
                             Some keyNameToOutputAliasMap.[fst keyDefs.[idx]]
-                        | _ ->
-                            keyNameToOutputAliasMap.TryFind m.Name |> Option.orElse (Some m.Name)
+                        // A member that is no part of the key (a property the key's type computes) has no column.
+                        | _ -> keyNameToOutputAliasMap.TryFind m.Name
                     | MemberAccess(p, m) when keyIsComposite && isKeyArg p ->
                         let idxOpt =
                             if m.Name = "Item1" || m.Name = "Fst" then Some 0
@@ -416,8 +442,8 @@ module internal GroupByPlanning =
                         match idxOpt with
                         | Some idx when idx >= 0 && idx < keyDefs.Length ->
                             Some keyNameToOutputAliasMap.[fst keyDefs.[idx]]
-                        | _ ->
-                            keyNameToOutputAliasMap.TryFind m.Name |> Option.orElse (Some m.Name)
+                        // A member that is no part of the key (a property the key's type computes) has no column.
+                        | _ -> keyNameToOutputAliasMap.TryFind m.Name
                     | _ when isKeyArg cleanE && not keyIsComposite ->
                         Some keyNameToOutputAliasMap.[fst keyDefs.[0]]
                     | _ -> None
