@@ -218,7 +218,7 @@ public static class Steps
         return new(rows, others, [.. Enumerable.Range(0, r.Next(0, 5)).Select(i => new Shop(i, Pick(["one", "two", "three"]), Pick<int?>([null, 1, 2, 3])))]);
     }
 
-    private static string Text(object? value) => value switch
+    internal static string Text(object? value) => value switch
     {
         null => "null",
         string s => $"\"{s}\"",
@@ -233,9 +233,9 @@ public static class Steps
         _ => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)!,
     };
 
-    private static string List(IEnumerable values) => $"[{string.Join("; ", values.Cast<object?>().Select(Text))}]";
+    internal static string List(IEnumerable values) => $"[{string.Join("; ", values.Cast<object?>().Select(Text))}]";
 
-    private static Exception Cause(Exception e) => e is AggregateException or System.Reflection.TargetInvocationException && e.InnerException is { } inner ? Cause(inner) : e;
+    internal static Exception Cause(Exception e) => e is AggregateException or System.Reflection.TargetInvocationException && e.InnerException is { } inner ? Cause(inner) : e;
 
     private enum Kind { Same, Refused, Throws, Order, Differs, RefThrows }
 

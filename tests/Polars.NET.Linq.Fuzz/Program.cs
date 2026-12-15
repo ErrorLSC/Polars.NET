@@ -44,6 +44,7 @@ public static class Program
     public static int Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "probe") { Probe.Run(); return 0; }
+        if (args.Length > 2 && args[0] is "joins" or "joins-each") { Joins.Run(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3, args[0] == "joins-each"); return 0; }
         if (args.Length > 2 && args[0] is "steps" or "steps-each") { Steps.Run(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3, args[0] == "steps-each"); return 0; }
         if (args.Length > 2 && args[0] == "case") { Bisect(long.Parse(args[1]), int.Parse(args[2]), args.Length > 3 ? int.Parse(args[3]) : 20, args.Length > 4); return 0; }
         long seed = args.Length > 0 ? long.Parse(args[0]) : 1;
