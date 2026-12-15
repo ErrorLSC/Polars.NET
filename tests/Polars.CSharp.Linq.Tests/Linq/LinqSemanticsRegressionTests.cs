@@ -861,6 +861,130 @@ public partial class LinqSemanticsRegressionTests
             q.Select(x => x.O == null ? (ValueTuple<int, int>?)null : new ValueTuple<int, int>(x.Id, x.O.Value)).ToList());
     }
 
+    private static void AssertInEngine(IQueryable query)
+    {
+        var report = ((IQueryExplainable)query).InspectPlan(true);
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport());
+    }
+
+    public record Moment(int Id, DateTime At, DateTimeOffset Instant, TimeOnly Time);
+
+    private static readonly Moment[] Moments =
+    [
+        new(1, new(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc), new(2024, 1, 2, 3, 4, 5, TimeSpan.Zero), new(3, 4, 5, 6)),
+        new(2, new DateTime(1969, 12, 31, 23, 59, 59, 999, DateTimeKind.Utc).AddTicks(9990), new(1024, 7, 8, 9, 10, 11, TimeSpan.Zero), new(23, 59, 59, 999)),
+        new(3, new(1, 1, 1, 0, 0, 0, DateTimeKind.Utc), new(9999, 12, 31, 23, 59, 59, TimeSpan.Zero), TimeOnly.MinValue),
+        new(4, new(9999, 12, 31, 23, 59, 59, 999, DateTimeKind.Utc), new(1970, 1, 1, 0, 0, 0, TimeSpan.Zero), new(12, 0)),
+    ];
+
+    /// <summary>
+    /// Ticks of a DateTime, a DateTimeOffset (its UTC ticks) and a TimeOnly, and a DateTimeOffset's DateTime, UtcDateTime
+    /// and Offset (a UTC instant: its UTC clock, an offset of zero) run in the engine, before 1970 and at the ends of the
+    /// range too. A Where reading them was refused; a Select computed them in .NET.
+    /// </summary>
+    [Fact]
+    public void Ticks_And_The_Clock_Of_An_Instant_Run_In_The_Engine()
+    {
+        using var df = DataFrame.From(Moments);
+        var q = df.AsQueryable<Moment>();
+        var ticks = q.Select(x => new { x.Id, x.At.Ticks, Instant = x.Instant.Ticks, x.Instant.UtcTicks, Time = x.Time.Ticks });
+        AssertInEngine(ticks);
+        Assert.Equal(Moments.Select(x => new { x.Id, x.At.Ticks, Instant = x.Instant.Ticks, x.Instant.UtcTicks, Time = x.Time.Ticks }).ToList(), ticks.ToList());
+        var clock = q.Select(x => new { x.Id, x.Instant.DateTime, x.Instant.UtcDateTime, x.Instant.Offset });
+        AssertInEngine(clock);
+        Assert.Equal(Moments.Select(x => new { x.Id, x.Instant.DateTime, x.Instant.UtcDateTime, x.Instant.Offset }).ToList(), clock.ToList());
+        long epoch = DateTime.UnixEpoch.Ticks;
+        Assert.Equal(Moments.Where(x => x.At.Ticks < epoch).Select(x => x.Id).ToList(), q.Where(x => x.At.Ticks < epoch).Select(x => x.Id).ToList());
+        var noon = new DateTime(2000, 1, 1, 12, 0, 0);
+        Assert.Equal(Moments.Where(x => x.Instant.DateTime > noon).Select(x => x.Id).ToList(), q.Where(x => x.Instant.DateTime > noon).Select(x => x.Id).ToList());
+        Assert.Equal(Moments.Where(x => x.Instant.Offset == TimeSpan.Zero).Select(x => x.Id).ToList(), q.Where(x => x.Instant.Offset == TimeSpan.Zero).Select(x => x.Id).ToList());
+    }
+
+    public record Counts(int Id, int N, long L, uint U);
+
+    private static readonly Counts[] Numbers = [new(1, 1, 1, 1), new(2, -5, 4_000_000_000L, 2), new(3, int.MaxValue - 1, -3, 7), new(4, 0, long.MinValue / 2, 0)];
+
+    /// <summary>
+    /// Checked integer arithmetic (`checked(x + 1)`, `-`, `*`, negation) of int, long and uint runs in the engine, computed
+    /// wide and narrowed back: OverflowException where .NET throws, in a Where too, and not on a row a condition does not
+    /// reach. It was refused in a Where and computed in .NET in a Select.
+    /// </summary>
+    [Fact]
+    public void Checked_Arithmetic_Throws_Where_Net_Does()
+    {
+        using var df = DataFrame.From(Numbers);
+        var q = df.AsQueryable<Counts>();
+        var values = q.Select(x => new { A = checked(x.N + 1), B = checked(x.L * 2), C = checked(-x.N), D = checked(x.L - 5) });
+        AssertInEngine(values);
+        Assert.Equal(Numbers.Select(x => new { A = checked(x.N + 1), B = checked(x.L * 2), C = checked(-x.N), D = checked(x.L - 5) }).ToList(), values.ToList());
+        Assert.Equal(Numbers.Where(x => x.N < 100 && checked(x.N * 2) > 0).Select(x => x.Id).ToList(), q.Where(x => x.N < 100 && checked(x.N * 2) > 0).Select(x => x.Id).ToList());
+        Assert.Throws<OverflowException>(() => q.Where(x => checked(x.N + 2) > 0).Select(x => x.Id).ToList());
+        Assert.Throws<OverflowException>(() => q.Select(x => checked(x.L * 3)).ToList());
+        Assert.Throws<OverflowException>(() => q.Select(x => checked(x.U - 1)).ToList());
+        Assert.Throws<OverflowException>(() => q.Select(x => checked(-(x.N - int.MaxValue - 2))).ToList());
+        // The overflowing branch is not reached: nothing throws.
+        Assert.Equal(
+            Numbers.Where(x => (x.N > int.MaxValue - 1 ? checked(x.N + 2) : 0) == 0).Select(x => x.Id).ToList(),
+            q.Where(x => (x.N > int.MaxValue - 1 ? checked(x.N + 2) : 0) == 0).Select(x => x.Id).ToList());
+    }
+
+    /// <summary>
+    /// DistinctBy and GroupBy by a key that holds a subquery run over rows holding the key beside them, the form of a
+    /// projection's subquery; they fell back to LINQ to Objects.
+    /// </summary>
+    [Fact]
+    public void Distinct_And_Groups_By_A_Subquery_Key()
+    {
+        using var lo = DataFrame.From(COuter);
+        using var li = DataFrame.From(CInner);
+        var o = lo.AsQueryable<CorrOuter>();
+        var i = li.AsQueryable<CorrInner>();
+        var distinct = o.DistinctBy(x => i.Count(y => y.K == x.K)).OrderBy(x => x.N).Select(x => x.N);
+        AssertInEngine(distinct);
+        Assert.Equal(COuter.DistinctBy(x => CInner.Count(y => y.K == x.K)).OrderBy(x => x.N).Select(x => x.N).ToList(), distinct.ToList());
+        var groups = o.GroupBy(x => i.Count(y => y.K == x.K)).Select(g => new { g.Key, N = g.Count(), M = g.Max(x => x.N) }).OrderBy(g => g.Key);
+        AssertInEngine(groups);
+        Assert.Equal(COuter.GroupBy(x => CInner.Count(y => y.K == x.K)).Select(g => new { g.Key, N = g.Count(), M = g.Max(x => x.N) }).OrderBy(g => g.Key).ToList(), groups.ToList());
+        Assert.Equal(
+            COuter.GroupBy(x => CInner.Any(y => y.K == x.K), x => x.N).Select(g => new { g.Key, S = g.Sum() }).OrderBy(g => g.Key).ToList(),
+            o.GroupBy(x => i.Any(y => y.K == x.K), x => x.N).Select(g => new { g.Key, S = g.Sum() }).OrderBy(g => g.Key).ToList());
+    }
+
+    /// <summary>
+    /// Whole entities of joined rows listed per group (`g.Select(t => t.x).ToList()`), of either side, missing ones of a
+    /// left join as null: each a struct of the entity, imploded. They fell back to LINQ to Objects.
+    /// </summary>
+    [Fact]
+    public void Whole_Entities_Of_Joined_Rows_Are_Listed_Per_Group()
+    {
+        using var lo = DataFrame.From(COuter);
+        using var li = DataFrame.From(CInner);
+        var o = lo.AsQueryable<CorrOuter>();
+        var i = li.AsQueryable<CorrInner>();
+        static string Shown<T>(IEnumerable<T> rows, Func<T, string> text) => string.Join(";", rows.Select(r => r is null ? "null" : text(r)));
+        static string OuterText(CorrOuter x) => $"{x.K}/{x.V}/{x.D}/{x.N}";
+        static string InnerText(CorrInner y) => $"{y.K}/{y.V}/{y.D}";
+        var outer = (from x in o join y in i on x.K equals y.K select new { x, y }).GroupBy(t => t.y.K).Select(g => new { g.Key, Xs = g.Select(t => t.x).ToList() }).OrderBy(g => g.Key);
+        AssertInEngine(outer);
+        Assert.Equal(
+            (from x in COuter join y in CInner on x.K equals y.K select new { x, y }).GroupBy(t => t.y.K).Select(g => new { g.Key, Xs = Shown(g.Select(t => t.x), OuterText) }).OrderBy(g => g.Key).ToList(),
+            outer.ToList().Select(g => new { g.Key, Xs = Shown(g.Xs, OuterText) }).ToList());
+        var missing = (from x in o join y in i on x.K equals y.K into ys from y in ys.DefaultIfEmpty() select new { x, y }).GroupBy(t => t.x.K).Select(g => new { g.Key, Ys = g.Select(t => t.y).ToArray() }).OrderBy(g => g.Key);
+        Assert.Equal(
+            (from x in COuter join y in CInner on x.K equals y.K into ys from y in ys.DefaultIfEmpty() select new { x, y }).GroupBy(t => t.x.K).Select(g => new { g.Key, Ys = Shown(g.Select(t => t.y), InnerText) }).OrderBy(g => g.Key).ToList(),
+            missing.ToList().Select(g => new { g.Key, Ys = Shown(g.Ys, InnerText) }).ToList());
+    }
+
+    /// <summary>First, Last and the least or greatest value tuple of no rows throw .NET's message.</summary>
+    [Fact]
+    public void No_Rows_Throw_The_Message_Of_Linq()
+    {
+        using var df = DataFrame.From(Numbers);
+        var none = df.AsQueryable<Counts>().Where(x => x.Id > 99);
+        Assert.Equal("Sequence contains no elements", Assert.Throws<InvalidOperationException>(() => none.First()).Message);
+        Assert.Equal("Sequence contains no elements", Assert.Throws<InvalidOperationException>(() => none.Max(x => ValueTuple.Create(x.N, x.Id))).Message);
+    }
+
     public class PlainPoint { public int A { get; set; } }
 
     public record PointRecord(int A);

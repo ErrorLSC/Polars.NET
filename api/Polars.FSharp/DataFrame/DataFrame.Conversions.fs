@@ -114,7 +114,7 @@ type RowEnumerator<'T> =
     /// </summary>
     member this.First() : 'T =
         if this._height = 0L then
-            invalidOp "The DataFrame sequence contains no elements."
+            invalidOp "Sequence contains no elements"
 
         this._cursor.ReadRow 0
 
@@ -142,7 +142,7 @@ type RowEnumerator<'T> =
     /// </summary>
     member this.Last() : 'T =
         if this._height = 0L then
-            invalidOp "The DataFrame sequence contains no elements."
+            invalidOp "Sequence contains no elements"
 
         this._cursor.ReadRow(int (this._height - 1L))
 
@@ -758,7 +758,7 @@ type FSharpRowCursorMaterializer internal (folding: NullFolding) =
         if ClrTypeHelper.AcceptsNull t then
             Unchecked.defaultof<'TSource>
         else
-            invalidOp "Sequence contains no elements."
+            invalidOp "Sequence contains no elements"
 
     interface IDataFrameMaterializer with
         member _.WithRows(mayBeMissing: bool) : IDataFrameMaterializer = if mayBeMissing then mayMiss else rowsPresent
@@ -1024,7 +1024,7 @@ type FSharpRowCursorMaterializer internal (folding: NullFolding) =
 
             if isNull (box predicate) then
                 if height = 0L then
-                    invalidOp "Sequence contains no elements."
+                    invalidOp "Sequence contains no elements"
                 elif height > 1L then
                     invalidOp "Sequence contains more than one element."
                 else

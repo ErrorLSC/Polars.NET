@@ -857,6 +857,63 @@ module internal PipelineStageParser =
                 | visited -> visited
         }.Visit expr
 
+    /// The query with DistinctBy and GroupBy by a key that holds a subquery (`DistinctBy(x => lines.Count(l => l.Id == x.Id))`)
+    /// written over rows that hold the key beside the row, `Select(x => (x, key)).DistinctBy(t => t.Item2).Select(t => t.Item1)`
+    /// (GroupBy: by `t.Item2`, of the elements `t.Item1`): the subquery is then one of a projection, which is decorrelated.
+    let subqueryKeysAsColumns (expr: Expression) : Expression =
+        let lambdaOf (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? LambdaExpression as l when l.Parameters.Count = 1 -> Some l
+            | _ -> None
+        // A query of a table (not an aggregate of the row's own group, `g.Count()`).
+        let readsTable (body: Expression) =
+            let found = ref false
+            { new ExpressionVisitor() with
+                override this.Visit(node: Expression) =
+                    if not (isNull node) && typeof<IQueryable>.IsAssignableFrom node.Type then
+                        found.Value <- true
+                        node
+                    else base.Visit node }.Visit body |> ignore
+            found.Value
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                match base.VisitMethodCall node with
+                | :? MethodCallExpression as call when
+                    call.Method.DeclaringType = typeof<Queryable> && (call.Method.Name = "DistinctBy" || call.Method.Name = "GroupBy")
+                    ->
+                    let args = List.ofSeq call.Arguments
+                    let keyed =
+                        match call.Method.Name, args with
+                        | "DistinctBy", [ source; key ] -> lambdaOf key |> Option.map (fun key -> source, key, None)
+                        | "GroupBy", [ source; key ] -> lambdaOf key |> Option.map (fun key -> source, key, None)
+                        | "GroupBy", [ source; key; element ] ->
+                            Option.map2 (fun key element -> source, key, Some element) (lambdaOf key) (lambdaOf element)
+                        | _ -> None
+                    match keyed with
+                    | Some(source, key, element) when readsTable key.Body && not (isGroupingType (getSequenceElementType source.Type)) ->
+                        let rowType = getSequenceElementType source.Type
+                        let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(rowType, key.ReturnType)
+                        let x = key.Parameters.[0]
+                        let paired =
+                            Expression.Call(
+                                typeof<Queryable>, "Select", [| rowType; pairType |], source,
+                                Expression.Quote(Expression.Lambda(Expression.New(pairType.GetConstructor [| rowType; key.ReturnType |], x, key.Body), x)))
+                        let t = Expression.Parameter(pairType, "t")
+                        let ofPair (body: Expression) = Expression.Quote(Expression.Lambda(body, t)) :> Expression
+                        let row = Expression.Field(t, "Item1") :> Expression
+                        let byKey = ofPair (Expression.Field(t, "Item2"))
+                        let queryable (name: string) (typeArgs: Type array) (args: Expression list) =
+                            Expression.Call(typeof<Queryable>, name, typeArgs, Array.ofList args) :> Expression
+                        if call.Method.Name = "DistinctBy" then
+                            let distinct = queryable "DistinctBy" [| pairType; key.ReturnType |] [ paired; byKey ]
+                            queryable "Select" [| pairType; rowType |] [ distinct; ofPair row ]
+                        else
+                            let elementBody = match element with Some e -> inlineRows [ row ] e | None -> row
+                            queryable "GroupBy" [| pairType; key.ReturnType; elementBody.Type |] [ paired; byKey; ofPair elementBody ]
+                    | _ -> call :> Expression
+                | visited -> visited
+        }.Visit expr
+
     /// The query with `rows.SelectMany(h => h.Steps.SelectMany(a => more, (a, b) => r), (h, x) => result)`, a SelectMany within the
     /// sequence of another that a row holds (the elements of a group, a list of the row), written as the form of
     /// `from h in rows from a in h.Steps from b in more`: the SelectMany of the pairs (h, a), then that of `more`. The two give

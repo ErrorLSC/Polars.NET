@@ -289,7 +289,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `double.IsNaN`, `IsInfinity`, `IsPositiveInfinity`, `IsNegativeInfinity`, `IsFinite`, `IsRealNumber`, `IsNormal`, `IsSubnormal`, `IsInteger`, `IsEvenInteger`, `IsOddInteger`, and the same on `float` and `Half` | `IsNegative`, `IsPositive` and `IsPow2` run as a managed UDF |
 | `char.IsDigit`, `IsNumber`, `IsLetter`, `IsLetterOrDigit`, `IsUpper`, `IsLower`, `IsPunctuation`, `IsSymbol`, `IsSeparator`, `IsControl`, `IsWhiteSpace` (also `(s, index)`), `IsAscii`, `IsAsciiDigit`, `IsAsciiLetter` and the other `IsAsciiXxx` | Unicode categories as .NET classifies them, for every char a string can hold |
 | Numeric casts `(int)x`, `(double)x`, ... | Follow `Query Semantics` (wrap or saturate). A `decimal` cast to an integer truncates, as in .NET; out of range (where .NET throws, checked or not) it gives null |
-| `DateTime`, `DateOnly`, `TimeOnly`, `DateTimeOffset`: `Year`, `Month`, `Day`, `DayOfYear`, `DayOfWeek`, `Hour`, `Minute`, `Second`, `Millisecond`, `Microsecond`, `Nanosecond`, `Date`, `TimeOfDay` | `Date` is a `DateTime` at midnight (a `Datetime` column) and `TimeOfDay` a `TimeSpan`; `DateOnly.FromDateTime(x)` and `TimeOnly.FromDateTime(x)` give the engine's `Date` and `Time` |
+| `DateTime`, `DateOnly`, `TimeOnly`, `DateTimeOffset`: `Year`, `Month`, `Day`, `DayOfYear`, `DayOfWeek`, `Hour`, `Minute`, `Second`, `Millisecond`, `Microsecond`, `Nanosecond`, `Date`, `TimeOfDay`, `Ticks`; `DateTimeOffset`: `UtcTicks`, `DateTime`, `UtcDateTime`, `Offset` | `Date` is a `DateTime` at midnight (a `Datetime` column) and `TimeOfDay` a `TimeSpan`; a `DateTimeOffset` reads as UTC (see *Dates and times*); `DateOnly.FromDateTime(x)` and `TimeOnly.FromDateTime(x)` give the engine's `Date` and `Time` |
 | `AddDays`, `AddHours`, `AddMinutes`, `AddSeconds`, `AddMilliseconds` of a `DateTime` or `DateTimeOffset` | The amount may be a column, whole or fractional. An amount or a result out of range gives null |
 | `AddMonths`, `AddYears` of a `DateTime`, `DateTimeOffset` or `DateOnly` | The amount may be a column. A day the month lacks becomes its last, as in .NET; a result out of range gives null |
 | `new DateOnly(y, m, d)`; `new DateTime(y, m, d[, h, min, s[, ms[, us]]])`, `new DateTime(date, time)`, `new DateTime(ticks)`; `new TimeOnly(h, min[, s[, ms[, us]]])`, `new TimeOnly(ticks)`; `new TimeSpan(h, min, s)`, `new TimeSpan(d, h, min, s[, ms[, us]])`, `new TimeSpan(ticks)` | Numbers that make no date or time (February 30) give null (see *Where .NET would throw*). A constructor with a `DateTimeKind` or a `Calendar` is not translated |
@@ -712,6 +712,9 @@ For `double`, `float` and `Half`:
   fits (`[int.MaxValue, 1, -1]`) returns the total. `decimal` sums are not checked.
 * F#'s `pown` of an integer (a constant exponent up to 32) is checked, as in F#: `OverflowException` where the type
   does not hold the power, on the rows a `where` or a condition lets through.
+* Checked integer arithmetic (`checked(x + 1)`, `-`, `*`, negation) of `int`, `long` and `uint` is checked, as in
+  .NET: `OverflowException` where the result leaves the type, on the rows a `Where` or a condition lets through.
+  A `ulong` product is computed in .NET.
 * Other integer overflow wraps around, as in unchecked C#, and so does a narrowing cast (`(byte)300 == 44`). A
   floating value cast to an integer saturates to the target's range for every integer type, following
   .NET 11: `(int)double.NaN == 0`, `(int)double.PositiveInfinity == int.MaxValue`, `(byte)-2.7 == 0` and

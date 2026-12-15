@@ -63,6 +63,22 @@ module internal OperatorAndUdfTranslator =
             | TypeCode.Int32 | TypeCode.UInt32 | TypeCode.Int64 | TypeCode.UInt64 -> true
             | _ -> false)
 
+    /// Checked integer arithmetic (`checked(x + 1)`, `checked(-x)`) of type `resultType`: computed in a type that holds every
+    /// result (Int64 for int, DECIMAL(38,0) for uint and long, and ulong but for a product, which it does not hold: None),
+    /// then narrowed back by CheckedNarrow, which throws OverflowException where .NET does.
+    let private checkedIntegral (op: ExpressionType) (resultType: Type) (compute: (ScalarExpr -> ScalarExpr) -> ScalarExpr) : ScalarExpr option =
+        let core = ClrTypeHelper.UnwrapCoreType resultType
+        let wide =
+            match Type.GetTypeCode core with
+            | TypeCode.Int32 -> Some LogicalTypes.Int64
+            | TypeCode.UInt32 | TypeCode.Int64 -> Some(LogicalTypes.decimalOf 38 0)
+            | TypeCode.UInt64 when op <> ExpressionType.MultiplyChecked -> Some(LogicalTypes.decimalOf 38 0)
+            | _ -> None
+        Option.map2
+            (fun wide target -> ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded (compute (fun e -> ScalarExpr.Cast(e, wide, false))))
+            wide
+            (LogicalTypes.tryOfClrType core)
+
     /// Translates with `guard` in effect: a UDF translated by `translate` in context `ctx` runs only on rows where
     /// the guard is true, as C# evaluates the right of `&&` / `||`, a `?:` branch and the right of `??` only when
     /// reached. A guard that aggregates or reads a window is not usable row by row and is not added.
@@ -153,6 +169,16 @@ module internal OperatorAndUdfTranslator =
                             ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Decimal),
                             r)
                 Some(ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(l, LogicalTypes.Decimal, false), divisor))
+            | Some l, Some r when
+                (op = ExpressionType.AddChecked || op = ExpressionType.SubtractChecked || op = ExpressionType.MultiplyChecked)
+                && isIntegralClrType leftType && isIntegralClrType rightType
+                ->
+                let plain =
+                    match op with
+                    | ExpressionType.AddChecked -> BinaryOp.Add
+                    | ExpressionType.SubtractChecked -> BinaryOp.Subtract
+                    | _ -> BinaryOp.Multiply
+                checkedIntegral op resultType (fun widen -> ScalarExpr.Binary(plain, widen l, widen r))
             | Some l, Some r when op = ExpressionType.Subtract && ClrTypeHelper.UnwrapCoreType leftType = typeof<TimeOnly> -> Some(TemporalConstruction.timeBetween l r)
             | Some l, Some r when op = ExpressionType.Divide && ClrTypeHelper.UnwrapCoreType leftType = typeof<TimeSpan> -> Some(TemporalConstruction.dividedSpan l rightType r)
             | Some l, Some r -> tryTranslateBinary op l r
@@ -383,6 +409,9 @@ module internal OperatorAndUdfTranslator =
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked ->
             eval ctx operand |> Option.bind (tryTranslateCast targetType)
+        // checked(-x) of an integer throws for its least value, which has no opposite in the type.
+        | ExpressionType.NegateChecked when isIntegralClrType operand.Type ->
+            eval ctx operand |> Option.bind (fun x -> checkedIntegral op targetType (fun widen -> ScalarExpr.Unary(UnaryOp.Negate, widen x)))
         | _ -> eval ctx operand |> Option.bind (translateUnary op)
 
     // =========================================================================

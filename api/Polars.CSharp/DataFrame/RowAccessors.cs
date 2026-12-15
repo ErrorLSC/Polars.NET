@@ -155,7 +155,7 @@ public ref struct DataFrameRowEnumerator<[DynamicallyAccessedMembers(Dynamically
     {
         if (Length == 0)
         {
-            throw new InvalidOperationException("DataFrame contains no rows.");
+            throw new InvalidOperationException("Sequence contains no elements");
         }
 
         return ElementAt(0);
@@ -182,7 +182,7 @@ public ref struct DataFrameRowEnumerator<[DynamicallyAccessedMembers(Dynamically
     {
         if (Length == 0)
         {
-            throw new InvalidOperationException("DataFrame contains no rows.");
+            throw new InvalidOperationException("Sequence contains no elements");
         }
 
         // O(1) direct access instead of exhausting MoveNext()

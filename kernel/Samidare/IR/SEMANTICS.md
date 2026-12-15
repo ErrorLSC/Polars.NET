@@ -120,6 +120,9 @@ integer type). The sum is the engine's own aggregation, so it runs wherever the 
 check is on the total, not on each partial sum, so `[int.MaxValue, 1, -1]` sums to `int.MaxValue` here, where LINQ
 to Objects throws. `CheckedNarrow` raises without assertions too, as for a checked conversion.
 A decimal sum is not checked.
+Checked integer arithmetic (C#'s `checked(a + b)`, `-`, `*`, negation) is built the same way, row by row: the
+operation in a type that holds every result (`Int64` for `int`, `Decimal(38, 0)` for `uint` and `long`, and for `ulong`
+but its product, which the frontend leaves to .NET), narrowed back by `CheckedNarrow`.
 
 **Casts.** A strict `Cast` is one its frontend knows cannot fail (a widening, a decimal result its type holds, an
 enum's name), so passes treat it as any pure expression. A conversion that may fail is `CheckedCast` (`[value;
@@ -136,7 +139,7 @@ LINQ to Objects reaches a type narrower than `int` through `int` and wraps (`(by
 deliberately follows .NET 11. Integer-to-integer narrowing still wraps. The frontend emits this saturation.
 
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
-is zero, and `Hour` and `DateTime` are the UTC hour and time. `DtOffsetMonths` moves a date or time by calendar
+is zero, and `Hour`, `DateTime` and `Ticks` are the UTC hour, time and ticks. `DtOffsetMonths` moves a date or time by calendar
 months, keeping the day unless the month is shorter (then its last day: 2000-01-31 plus one month is 2000-02-29).
 `DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
 `America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone.

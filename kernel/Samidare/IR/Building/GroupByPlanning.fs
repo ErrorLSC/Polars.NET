@@ -16,6 +16,7 @@ module internal GroupByPlanning =
         (scalarColOpt: string option)
         (wholeRowStructOpt: ScalarExpr option)
         (rowShape: RowShape)
+        (plan: LogicalPlan)
         (cols: string list)
         (rawArgExpr: Expression)
         : ScalarExpr option =
@@ -68,6 +69,8 @@ module internal GroupByPlanning =
                     let selCtx = PipelineStageParser.createContextWithScopeAndCols rowShape selParam.Type cols selParam.Name
                     match ColumnResolver.tryResolveColumnNameWithContext selCtx selLambda.Body with
                     | Some cName -> Some(ScalarExpr.Column cName)
+                    // An entity of the grouped rows whole (`g.Select(t => t.x).ToList()` of joined rows): its struct.
+                    | None when EntityPacking.holdsEntities selLambda.Body -> EntityPacking.tryTranslateMember selCtx plan selLambda.Body
                     | None ->
                         ExprTranslator.tryTranslateToScalar selCtx selLambda.Body
                         |> Option.map (fun value ->
@@ -527,6 +530,7 @@ module internal GroupByPlanning =
                             scalarColOpt
                             wholeRowStructOpt
                             effectiveRowShape
+                            basePlan
                             cols
                             expr
                     let rewritten = rewriteInnerKeys rawArgExpr

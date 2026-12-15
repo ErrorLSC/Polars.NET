@@ -71,6 +71,16 @@ module internal TemporalConstruction =
 
     let private nanosPerDay = 1000L * microsPerDay
 
+    /// TimeOnly.Ticks: the 100 ns ticks since midnight (a time is stored as its nanoseconds).
+    let internal ticksOfTime (time: ScalarExpr) : ScalarExpr =
+        ScalarExpr.Binary(BinaryOp.FloorDivide, asInt64 time, number 100L)
+
+    /// DateTime.Ticks: the 100 ns ticks since 0001-01-01, of its day and of its time in the day. Exact in any unit and before
+    /// 1970, and never past the range of a long.
+    let internal ticksOfDateTime (dateTime: ScalarExpr) : ScalarExpr =
+        let day = asInt64 (dayNumberOf (ScalarExpr.Function(ScalarFunction.DtDate, [ dateTime ], LogicalTypes.Date)))
+        plus (times TimeSpan.TicksPerDay day) (ticksOfTime (ScalarExpr.Function(ScalarFunction.DtTime, [ dateTime ], LogicalTypes.Time)))
+
     /// `left - right` of two TimeOnly, a TimeSpan: the time from `right` on to `left`, past midnight where that is the next day's.
     let internal timeBetween (left: ScalarExpr) (right: ScalarExpr) : ScalarExpr =
         let nanos = ScalarExpr.Binary(BinaryOp.Subtract, asInt64 left, asInt64 right)

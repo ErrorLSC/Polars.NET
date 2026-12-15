@@ -88,6 +88,21 @@ module internal MemberAccessTranslator =
                     |> Option.map (fun x ->
                         ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.DtDate, [ x ], LogicalTypes.Date), LogicalTypes.Datetime, false))
                 | "TimeOfDay" -> t () |> Option.map TemporalConstruction.timeOfDay
+                // The 100 ns ticks since 0001-01-01 (since midnight of a TimeOnly). A DateTimeOffset is a UTC instant: its
+                // ticks are its UTC ticks.
+                | "Ticks" when target.Type = typeof<TimeOnly> -> t () |> Option.map TemporalConstruction.ticksOfTime
+                | "Ticks" when target.Type = typeof<DateTime> || target.Type = typeof<DateTimeOffset> -> t () |> Option.map TemporalConstruction.ticksOfDateTime
+                | "UtcTicks" when target.Type = typeof<DateTimeOffset> -> t () |> Option.map TemporalConstruction.ticksOfDateTime
+                // Its clock, UTC: a DateTime without a zone. Its offset is zero.
+                | "DateTime" | "UtcDateTime" when target.Type = typeof<DateTimeOffset> ->
+                    t () |> Option.map (fun x -> ScalarExpr.Cast(x, LogicalTypes.Datetime, false))
+                | "Offset" when target.Type = typeof<DateTimeOffset> ->
+                    t ()
+                    |> Option.map (fun x ->
+                        ScalarExpr.Conditional(
+                            ScalarExpr.Unary(UnaryOp.IsNull, x),
+                            ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Duration),
+                            ScalarExpr.Literal(LiteralValue.TimeSpan TimeSpan.Zero)))
                 | _ -> None
 
             | MemberAccess(target, m) when not (isNull target) && not (isNullableHasValue m) && target.Type = typeof<TimeSpan> ->
