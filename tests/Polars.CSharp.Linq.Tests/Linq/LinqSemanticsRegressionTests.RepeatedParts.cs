@@ -1,6 +1,9 @@
 #nullable enable annotations
 using System.Linq.Expressions;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Polars.CSharp.Linq;
+using Polars.NET.Core.Linq.Backend;
 
 namespace Polars.CSharp.Tests.Linq;
 
@@ -222,5 +225,64 @@ public partial class LinqSemanticsRegressionTests
         ScRow[] rows = [.. ScRows.Where(r => r.D > 0)];
         AssertScalars(q => q.Select(both), rows);
         Assert.All(rows.AsQueryable().Select(both), v => Assert.True(double.IsPositiveInfinity(v.Item1) && double.IsNegativeInfinity(v.Item2)));
+    }
+
+    [Fact]
+    public void A_Node_In_Several_Places_Is_Translated_Once()
+    {
+        // 2^12 paths, one translation per node: each level's operands are one object.
+        Expression<Func<ScRow, int>> part = x => x.I % 7 * 3;
+        var body = part.Body;
+        for (int i = 0; i < 12; i++) body = Expression.Add(body, body);
+        var schema = LogicalSchema.OfFields([Tuple.Create("I", LogicalTypes.Int32)]);
+        var translated = QueryCompiler.TryTranslateScalar(PolarsQueryBackend.Instance, TranslationContext.NewEntity(part.Parameters[0].Name), schema, body);
+        for (int level = 0; level < 12; level++)
+        {
+            var sum = Assert.IsType<ScalarExpr.Binary>(translated);
+            Assert.Same(sum.left, sum.right);
+            translated = sum.left;
+        }
+    }
+
+    private static int Tenfold(int v) => v * 10;
+
+    [Fact]
+    public void A_Callback_In_Several_Places_Runs_Under_The_Guards_Of_Each()
+    {
+        // One call in two branches whose tests exclude each other: each place runs it where its own test holds. A method
+        // of the user's (a captured delegate would be made a constant anew in each place, before translation).
+        Expression<Func<ScRow, int>> call = x => Tenfold(x.I);
+        var x = call.Parameters[0];
+        var i = Expression.Property(x, nameof(ScRow.I));
+        var both = Expression.Lambda<Func<ScRow, int>>(
+            Expression.Add(
+                Expression.Condition(Expression.GreaterThan(i, Expression.Constant(5)), call.Body, Expression.Constant(0)),
+                Expression.Condition(Expression.LessThan(i, Expression.Constant(5)), call.Body, Expression.Constant(1))),
+            x);
+        AssertScalars(q => q.Select(both));
+        // Beside a branch, on every row: where it divides by zero, the query fails.
+        Func<int, int> divide = v => 100 / (v - 7);
+        Expression<Func<ScRow, int>> risky = y => divide(y.I);
+        var y = risky.Parameters[0];
+        var guardedAndNot = Expression.Lambda<Func<ScRow, int>>(
+            Expression.Add(
+                Expression.Condition(Expression.NotEqual(Expression.Property(y, nameof(ScRow.I)), Expression.Constant(7)), risky.Body, Expression.Constant(0)),
+                risky.Body),
+            y);
+        AssertScalars(q => q.Select(guardedAndNot), [.. ScRows.Where(r => r.I != 7)]);
+        using var frame = DataFrame.From(ScRows);
+        Assert.ThrowsAny<Exception>(() => ScRows.AsQueryable().Select(guardedAndNot).ToList());
+        Assert.ThrowsAny<Exception>(() => frame.AsQueryable<ScRow>().Select(guardedAndNot).ToList());
+    }
+
+    [Fact]
+    public void A_Subquery_In_Several_Places_Is_A_Subquery_In_Each()
+    {
+        AssertScalars(q =>
+        {
+            Expression<Func<ScRow, int>> below = x => q.Count(o => o.I < x.I);
+            var twice = Expression.Lambda<Func<ScRow, int>>(Expression.Add(below.Body, Expression.Multiply(below.Body, Expression.Constant(10))), below.Parameters);
+            return q.Select(twice);
+        });
     }
 }

@@ -36,6 +36,38 @@ type IQueryBackend =
 /// translation context, boxed: its type is defined after this one) over `Schema`.
 type internal OuterBinding = { Name: string; Scope: int; Context: obj; Schema: LogicalSchema }
 
+/// What the translation of one expression node depends on besides the node: the translation context, the split hints
+/// of the projection and the scope's switches and outer rows, all compared by reference (the objects are not changed,
+/// only replaced).
+[<Struct; CustomEquality; NoComparison>]
+type internal TranslationKey =
+    {
+        Context: obj
+        Expression: obj
+        Hints: obj
+        Outer: obj
+        Switches: int
+    }
+
+    member private this.Same(o: TranslationKey) =
+        obj.ReferenceEquals(this.Context, o.Context)
+        && obj.ReferenceEquals(this.Expression, o.Expression)
+        && obj.ReferenceEquals(this.Hints, o.Hints)
+        && obj.ReferenceEquals(this.Outer, o.Outer)
+        && this.Switches = o.Switches
+
+    override this.Equals(other: obj) =
+        match other with
+        | :? TranslationKey as o -> this.Same o
+        | _ -> false
+
+    override this.GetHashCode() =
+        let id (o: obj) = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode o
+        HashCode.Combine(id this.Context, id this.Expression, id this.Hints, id this.Outer, this.Switches)
+
+    interface IEquatable<TranslationKey> with
+        member this.Equals(o: TranslationKey) = this.Same o
+
 /// The state one compilation shares with the translators it runs: the backend, the diagnostics collected
 /// while translating (the full-fallback reason, the UDFs pushed down) and per-projection translation hints.
 ///
@@ -129,6 +161,23 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     /// Whether the expression being translated may hold subqueries: set by the stages that replace them with the
     /// Decorrelation pass right after translating (elsewhere a subquery is not translated).
     member val AllowSubqueries = false with get, set
+
+    /// Translations of expression nodes already made in this compilation (ExprTranslator.tryTranslateToScalar): a node
+    /// in several places (an Expression instance an expression builder reuses) is translated once, into one object.
+    member val Translations = System.Collections.Generic.Dictionary<TranslationKey, ScalarExpr>() with get
+
+    /// Whether a translation may be reused (TranslatesAlike), by node object.
+    member val Reusable = System.Collections.Generic.Dictionary<ScalarExpr, bool>(HashIdentity.Reference) with get
+
+    /// The key of the translation of `expression` in `context` here and now.
+    member this.TranslationKeyOf(context: obj, expression: obj) : TranslationKey =
+        {
+            Context = context
+            Expression = expression
+            Hints = box this.SplitIndexHints
+            Outer = box this.OuterBindings
+            Switches = (if this.AllowSubqueries then 1 else 0) ||| (if this.WholeGroupCallbacks then 2 else 0)
+        }
 
     /// Resolves a sequence expression into a plan over this compilation's sources (set by the compilation entry).
     member val ResolveSequence: (System.Linq.Expressions.Expression -> LogicalPlan option) option = None with get, set

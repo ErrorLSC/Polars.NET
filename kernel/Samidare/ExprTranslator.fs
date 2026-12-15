@@ -8,8 +8,41 @@ open Kaminari.Sazanami.Marshalling
 [<AutoOpen>]
 module internal ExprTranslator =
 
-    /// Root entrypoint for translating LINQ Expression AST nodes to pure, symbolic ScalarExpr trees.
+    /// Whether a translation is the same wherever its node is: it holds no callback (each place it is written in calls
+    /// it, under the guards of that place), no subquery (each draws its own scope and names) and no outer row.
+    let rec private translatesAlike (known: System.Collections.Generic.Dictionary<ScalarExpr, bool>) (translated: ScalarExpr) : bool =
+        match known.TryGetValue translated with
+        | true, answer -> answer
+        | _ ->
+            let answer =
+                match translated with
+                | ScalarExpr.Udf _
+                | ScalarExpr.Subquery _
+                | ScalarExpr.OuterColumn _ -> false
+                | _ -> ScalarExprOps.children translated |> List.forall (translatesAlike known)
+            known.[translated] <- answer
+            answer
+
+    /// Root entrypoint for translating LINQ Expression AST nodes to pure, symbolic ScalarExpr trees. A node met again
+    /// in the same context (an Expression instance in several places, as expression builders make) gives the
+    /// translation made the first time, the same object: written out per path, k levels of a value read twice would be
+    /// translated 2^k times.
     let rec tryTranslateToScalar (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
+        match expr, CompilationScope.TryCurrent with
+        | (:? ConstantExpression | :? ParameterExpression), _
+        | _, None -> translateNode ctx expr
+        | _, Some scope ->
+            let key = scope.TranslationKeyOf(box ctx, expr)
+            match scope.Translations.TryGetValue key with
+            | true, translated -> Some translated
+            | _ ->
+                let translated = translateNode ctx expr
+                match translated with
+                | Some t when translatesAlike scope.Reusable t -> scope.Translations.[key] <- t
+                | _ -> ()
+                translated
+
+    and private translateNode (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         let eval = tryTranslateToScalar
         try
             // Inside a subquery: an expression reading only the enclosing query's row (an OuterColumn).
