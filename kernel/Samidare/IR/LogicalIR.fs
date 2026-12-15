@@ -538,6 +538,21 @@ type ScalarFunction =
     /// `[value]` over Guids: .NET's text of each, `value.ToString(format)`, `format` one of 'D', 'N', 'B', 'P' (hex digits in
     /// lower case). Null for null.
     | GuidText of format: char
+    /// `[value]` over .NET chars (stored as text of one character): the UTF-16 code of each, an Int32. Null for null.
+    | CharCode
+    /// `[code]` over integers from 0 to 65535: the char of each, as text (a surrogate alone is U+FFFD, as .NET writes it to
+    /// a column). Null for null and outside that range.
+    | CharOfCode
+    /// `[a; b]` over texts: String.CompareOrdinal(a, b), an Int32 (UTF-16 units; null before any text, as in .NET).
+    | CompareOrdinal
+    /// `[value]` over floating values: whether the sign bit is set (double.IsNegative: -0.0 too). Null for null.
+    | SignBit
+    /// `[value]` over doubles: Math.Log10, Log2, Asinh, Acosh, Atanh, as .NET computes them (the C runtime's).
+    | Log10
+    | Log2
+    | Asinh
+    | Acosh
+    | Atanh
     /// `[value; guard]`: the value when it is null or one of `values`; otherwise the query fails with `message`, its
     /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
     /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
@@ -760,6 +775,15 @@ type ScalarFunction =
         | ScalarFunction.FloatOrderKey -> "float_order_key"
         | ScalarFunction.GuidOrderKey -> "guid_order_key"
         | ScalarFunction.GuidText _ -> "guid_text"
+        | ScalarFunction.CharCode -> "char_code"
+        | ScalarFunction.CharOfCode -> "char_of_code"
+        | ScalarFunction.CompareOrdinal -> "compare_ordinal"
+        | ScalarFunction.SignBit -> "sign_bit"
+        | ScalarFunction.Log10 -> "log10"
+        | ScalarFunction.Log2 -> "log2"
+        | ScalarFunction.Asinh -> "asinh"
+        | ScalarFunction.Acosh -> "acosh"
+        | ScalarFunction.Atanh -> "atanh"
         | ScalarFunction.Custom name -> name
 
     static member FromString(str: string) : ScalarFunction =

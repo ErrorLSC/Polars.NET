@@ -344,9 +344,28 @@ module internal OperatorAndUdfTranslator =
         | ExpressionType.Convert
         | ExpressionType.ConvertChecked when targetType = operand.Type || Nullable.GetUnderlyingType targetType = operand.Type ->
             eval ctx operand
-        // A character is stored as text, which no cast turns into its code or back.
+        // A character is stored as text: its code (an int) and the character of a code are kernels'. To another number, the
+        // code converts as an int does; a number converts to a char as to a ushort (wrapped, or null where checked .NET throws).
         | ExpressionType.Convert
-        | ExpressionType.ConvertChecked when targetType <> typeof<obj> && isChar operand.Type <> isChar targetType -> None
+        | ExpressionType.ConvertChecked when targetType <> typeof<obj> && isChar operand.Type && not (isChar targetType) ->
+            let nullable = not (isNull (Nullable.GetUnderlyingType operand.Type))
+            let core = ClrTypeHelper.UnwrapCoreType targetType
+            if core = typeof<int> then
+                eval ctx operand |> Option.map (fun c -> ScalarExpr.Function(ScalarFunction.CharCode, [ c ], LogicalTypes.Int32))
+            elif core.IsPrimitive && core <> typeof<bool> && core <> typeof<nativeint> && core <> typeof<unativeint> || core = typeof<decimal> then
+                let code = Expression.Convert(operand, (if nullable then typeof<Nullable<int>> else typeof<int>))
+                eval ctx (Expression.MakeUnary(op, code, targetType))
+            else
+                None
+        | ExpressionType.Convert
+        | ExpressionType.ConvertChecked when targetType <> typeof<obj> && isChar targetType && not (isChar operand.Type) ->
+            let source = ClrTypeHelper.UnwrapCoreType operand.Type
+            if source.IsPrimitive && source <> typeof<bool> && source <> typeof<nativeint> && source <> typeof<unativeint> || source = typeof<decimal> then
+                let nullable = not (isNull (Nullable.GetUnderlyingType targetType)) || not (isNull (Nullable.GetUnderlyingType operand.Type))
+                let unit = Expression.MakeUnary(op, operand, (if nullable then typeof<Nullable<uint16>> else typeof<uint16>))
+                eval ctx unit |> Option.map (fun code -> ScalarExpr.Function(ScalarFunction.CharOfCode, [ code ], LogicalTypes.String))
+            else
+                None
         // (E)Enum.Parse(typeof(E), text): the parse already gives the enum.
         | ExpressionType.Convert when
             (match operand with

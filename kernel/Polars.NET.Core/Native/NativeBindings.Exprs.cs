@@ -102,6 +102,18 @@ unsafe internal partial class NativeBindings
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_float_order_key(ExprHandle expr);
     [LibraryImport(LibName)]
+    public static unsafe partial ExprHandle pl_expr_lit_str_utf8(byte* utf8, nuint length);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_char_code(ExprHandle expr);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_char_of_code(ExprHandle expr);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_compare_ordinal(ExprHandle left, ExprHandle right);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_sign_bit(ExprHandle expr);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_math(ExprHandle expr, int op);
+    [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_checked_div(ExprHandle left, ExprHandle right, int kind, int precision, int scale);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_checked_cast(ExprHandle expr, DataTypeHandle target);

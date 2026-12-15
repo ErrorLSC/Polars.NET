@@ -12,3 +12,4 @@ pub mod binary_ops;
 pub mod cat_ops;
 pub mod map_ops;
 pub mod dotnet_convert;
+pub mod dotnet_scalars;

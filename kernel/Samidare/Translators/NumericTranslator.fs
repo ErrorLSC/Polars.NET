@@ -43,6 +43,16 @@ module internal NumericTranslator =
             || t = typeof<decimal>
             || t = typeof<System.Numerics.BitOperations>)
 
+    /// double.IsNegative / IsPositive (and float's): the sign bit, which -0.0 and a negative NaN have too.
+    let internal tryTranslateSignTest (translateExpr: Expression -> ScalarExpr option) (m: MethodInfo) (args: Expression list) : ScalarExpr option =
+        match m.Name, args with
+        | ("IsNegative" | "IsPositive"), [ x ] when m.IsStatic && (m.DeclaringType = typeof<float> || m.DeclaringType = typeof<float32>) ->
+            translateExpr x
+            |> Option.map (fun v ->
+                let negative = ScalarExpr.Function(ScalarFunction.SignBit, [ v ], LogicalTypes.Boolean)
+                if m.Name = "IsNegative" then negative else ScalarExpr.Unary(UnaryOp.Not, negative))
+        | _ -> None
+
     /// The static classification methods of double, float and Half translated natively.
     let internal isFloatingClassification (m: MethodInfo) =
         m.IsStatic
@@ -343,6 +353,37 @@ module internal NumericTranslator =
         | "Cbrt", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Cbrt, [ a ], LogicalTypes.Float64))
         | "Exp", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Exp, [ a ], LogicalTypes.Float64))
         | "Log", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a ], LogicalTypes.Float64))
+        // Math's, as the C runtime computes them (ln x / ln 10 is a unit in the last place off); MathF's as the engine's log.
+        | "Log10", [ x ] when m.DeclaringType = typeof<Math> -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log10, [ a ], LogicalTypes.Float64))
+        | "Log2", [ x ] when m.DeclaringType = typeof<Math> -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log2, [ a ], LogicalTypes.Float64))
+        | ("Asinh" | "Acosh" | "Atanh"), [ x ] when m.DeclaringType = typeof<Math> ->
+            let fn =
+                match m.Name with
+                | "Asinh" -> ScalarFunction.Asinh
+                | "Acosh" -> ScalarFunction.Acosh
+                | _ -> ScalarFunction.Atanh
+            t1 x |> Option.map (fun a -> ScalarExpr.Function(fn, [ a ], LogicalTypes.Float64))
+        // Math.CopySign(a, b) of doubles: |a| with the sign bit of b.
+        | "CopySign", [ x; y ] when m.DeclaringType = typeof<Math> && x.Type = typeof<float> ->
+            t2 x y
+            |> Option.map (fun (a, b) ->
+                let size = ScalarExpr.Unary(UnaryOp.Abs, a)
+                ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ b ], LogicalTypes.Boolean), ScalarExpr.Unary(UnaryOp.Negate, size), size))
+        // Math.MaxMagnitude and MinMagnitude of doubles, as .NET decides: a NaN first, then the greater (lesser) magnitude,
+        // and of equal ones the positive (negative) value.
+        | ("MaxMagnitude" | "MinMagnitude"), [ x; y ] when m.DeclaringType = typeof<Math> && x.Type = typeof<float> ->
+            t2 x y
+            |> Option.map (fun (a, b) ->
+                let isMax = m.Name = "MaxMagnitude"
+                let ax, ay = ScalarExpr.Unary(UnaryOp.Abs, a), ScalarExpr.Unary(UnaryOp.Abs, b)
+                let negative = ScalarExpr.Function(ScalarFunction.SignBit, [ a ], LogicalTypes.Boolean)
+                let ofEqual = if isMax then ScalarExpr.Conditional(negative, b, a) else ScalarExpr.Conditional(negative, a, b)
+                let beyond = ScalarExpr.Binary((if isMax then BinaryOp.Gt else BinaryOp.Lt), ax, ay)
+                ScalarExpr.Conditional(
+                    ScalarExpr.Unary(UnaryOp.IsNan, a), a,
+                    ScalarExpr.Conditional(
+                        ScalarExpr.Unary(UnaryOp.IsNan, b), b,
+                        ScalarExpr.Conditional(beyond, a, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, ax, ay), ofEqual, b)))))
         | "Log10", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 10.0) ], LogicalTypes.Float64))
         | "Log2", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 2.0) ], LogicalTypes.Float64))
         // Math.Log(a, newBase): NaN for a base of 1, and for a base of 0 or +Infinity unless a is 1 (where ln a / ln newBase

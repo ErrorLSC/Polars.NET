@@ -173,6 +173,38 @@ module internal ExprTranslator =
             | :? NewExpression as construction when Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsTemporalType construction.Type ->
                 TemporalConstruction.translateConstruction eval ctx construction
 
+            // 5a'. new string(c, n): n characters c, null where .NET throws (n < 0). A pad of n placeholders, each replaced by c.
+            | :? NewExpression as construction when
+                construction.Type = typeof<string>
+                && construction.Arguments.Count = 2
+                && construction.Arguments.[0].Type = typeof<char>
+                && construction.Arguments.[1].Type = typeof<int>
+                ->
+                match eval ctx construction.Arguments.[0], eval ctx construction.Arguments.[1] with
+                | Some c, Some n ->
+                    let width = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.GtEq, n, ScalarExpr.Literal(LiteralValue.Int32 0)), n, ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32))
+                    // The empty text of each row's char (as many rows as the char has, also where it is a column).
+                    let empty = ScalarExpr.Function(ScalarFunction.Slice, [ c; ScalarExpr.Literal(LiteralValue.Int64 0L); ScalarExpr.Literal(LiteralValue.Int64 0L) ], LogicalTypes.String)
+                    let pad = ScalarExpr.Function(ScalarFunction.PadStart, [ empty; width; ScalarExpr.Literal(LiteralValue.String "x") ], LogicalTypes.String)
+                    Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ pad; ScalarExpr.Literal(LiteralValue.String "x"); c; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
+                | _ -> None
+
+            // new string(text.Reverse().ToArray()): the text reversed.
+            | :? NewExpression as construction when
+                construction.Type = typeof<string>
+                && construction.Arguments.Count = 1
+                && (match construction.Arguments.[0] with
+                    | :? MethodCallExpression as toArray ->
+                        toArray.Method.Name = "ToArray" && toArray.Method.DeclaringType = typeof<System.Linq.Enumerable>
+                        && (match toArray.Arguments.[0] with
+                            | :? MethodCallExpression as reverse ->
+                                reverse.Method.Name = "Reverse" && reverse.Method.DeclaringType = typeof<System.Linq.Enumerable> && reverse.Arguments.[0].Type = typeof<string>
+                            | _ -> false)
+                    | _ -> false)
+                ->
+                let text = ((construction.Arguments.[0] :?> MethodCallExpression).Arguments.[0] :?> MethodCallExpression).Arguments.[0]
+                eval ctx text |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.Reverse, [ t ], LogicalTypes.String))
+
             // 5b. Delegate Invocations (e.g. myFunc(x.A, x.B))
             | :? InvocationExpression -> OperatorAndUdfTranslator.tryTranslateUdfInvocation eval ctx expr
 

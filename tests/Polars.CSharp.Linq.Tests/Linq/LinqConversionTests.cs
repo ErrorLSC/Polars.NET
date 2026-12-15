@@ -122,10 +122,11 @@ public class LinqConversionTests
     }
 
     [Fact]
-    public void The_code_of_a_character_is_refused_where_no_column_holds_it()
+    public void The_code_of_a_character_runs_in_the_engine_where_no_column_holds_it()
     {
-        Refused(q => q.Select(x => x.C).Select(c => (int)c).Where(v => v == 97));
-        Refused(q => q.GroupBy(x => x.K).Select(g => new { g.Key, A = (int)g.Max(z => z.C) }).OrderBy(p => p.Key));
+        // It was refused: a char is stored as text, whose code is a native kernel's now.
+        Same((q, y) => q.Select(x => x.C).Select(c => (int)c).Where(v => v == 97));
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, A = (int)g.Max(z => z.C) }).OrderBy(p => p.Key));
     }
 
     [Fact]

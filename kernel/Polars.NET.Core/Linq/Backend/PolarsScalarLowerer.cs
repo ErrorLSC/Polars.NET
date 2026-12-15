@@ -894,6 +894,15 @@ internal static class PolarsScalarLowerer
             case ({ IsSeriesGet: true }, [var a, var index]): return PolarsWrapper.Get(LowerPerRow(a), L(index), nullOnOob: true);
             case ({ IsFloatOrderKey: true }, [var value]): return PolarsWrapper.DotNetFloatOrderKey(L(value));
             case ({ IsGuidOrderKey: true }, [var value]): return PolarsWrapper.Map(L(value), GuidOrder.Keys, NativeDataTypeResolver.GetDataTypeHandle(typeof(Guid)));
+            case ({ IsCharCode: true }, [var value]): return PolarsWrapper.DotNetCharCode(L(value));
+            case ({ IsCharOfCode: true }, [var value]): return PolarsWrapper.DotNetCharOfCode(L(value));
+            case ({ IsCompareOrdinal: true }, [var a, var b]): return PolarsWrapper.DotNetCompareOrdinal(L(a), L(b));
+            case ({ IsSignBit: true }, [var value]): return PolarsWrapper.DotNetSignBit(L(value));
+            case ({ IsLog10: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 0);
+            case ({ IsLog2: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 1);
+            case ({ IsAsinh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 2);
+            case ({ IsAcosh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 3);
+            case ({ IsAtanh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 4);
             // The order key holds the bytes in the order of the text: its hex digits, grouped 8-4-4-4-12.
             case (ScalarFunction.GuidText text, [var value]):
             {

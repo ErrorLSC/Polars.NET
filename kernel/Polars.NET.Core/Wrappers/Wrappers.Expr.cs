@@ -78,7 +78,21 @@ public readonly partial struct PolarsWrapper
     //     return ErrorHelper.Check(handle);
     // }
 
-    public static ExprHandle Lit(string val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_str(val));
+    public static ExprHandle Lit(string val) => val.Contains('\0') ? LitWithNul(val) : ErrorHelper.Check(NativeBindings.pl_expr_lit_str(val));
+
+    /// <summary>A text holding NUL characters, which a C string would end at: its UTF-8 bytes and their count.</summary>
+    private static unsafe ExprHandle LitWithNul(string val)
+    {
+        nint utf8 = Marshal.StringToCoTaskMemUTF8(val);
+        try
+        {
+            return ErrorHelper.Check(NativeBindings.pl_expr_lit_str_utf8((byte*)utf8, (nuint)System.Text.Encoding.UTF8.GetByteCount(val)));
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(utf8);
+        }
+    }
     public static ExprHandle Lit(double val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_f64(val));
     public static ExprHandle Lit(float val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_f32(val));
     public static ExprHandle Lit(Half val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_f16(val));
@@ -466,6 +480,26 @@ public readonly partial struct PolarsWrapper
     /// An Int64 key ordering floating values as .NET does: NaN before every number, -0.0 equal to 0.0; null for null.
     /// </summary>
     public static ExprHandle DotNetFloatOrderKey(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_float_order_key, expr);
+
+    /// <summary>The UTF-16 code of each .NET char stored as text (Int32); null for null.</summary>
+    public static ExprHandle DotNetCharCode(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_char_code, expr);
+
+    /// <summary>The char of each code from 0 to 65535 as text (a lone surrogate is U+FFFD); null outside.</summary>
+    public static ExprHandle DotNetCharOfCode(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_char_of_code, expr);
+
+    /// <summary>String.CompareOrdinal of two texts (Int32), null before any text.</summary>
+    public static ExprHandle DotNetCompareOrdinal(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_compare_ordinal, left, right);
+
+    /// <summary>Whether the sign bit of a floating value is set (double.IsNegative).</summary>
+    public static ExprHandle DotNetSignBit(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_sign_bit, expr);
+
+    /// <summary>Math.Log10, Log2, Asinh, Acosh, Atanh (<paramref name="op"/> 0 to 4) of a double, as the C runtime computes them.</summary>
+    public static ExprHandle DotNetMath(ExprHandle expr, int op)
+    {
+        var h = NativeBindings.pl_expr_dotnet_math(expr, op);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
 
     /// <summary>
     /// ANSI SQL's checked division of <paramref name="left"/> by <paramref name="right"/>, element by element: null where

@@ -132,6 +132,12 @@ module internal StringTemporalTranslator =
         let text = textIn CultureInfo.CurrentCulture
 
         match m.Name, args with
+        // --- String.CompareOrdinal(a, b), String.Compare(a, b, Ordinal): .NET's value, a kernel's ---
+        | "CompareOrdinal", [ a; b ] when isNull target ->
+            Option.map2 (fun x y -> ScalarExpr.Function(ScalarFunction.CompareOrdinal, [ x; y ], LogicalTypes.Int32)) (eval ctx a) (eval ctx b)
+        | "Compare", [ a; b; comparison ] when
+            isNull target && comparison.Type = typeof<StringComparison> && PartialEvaluator.tryEvaluate comparison = Some(box StringComparison.Ordinal) ->
+            Option.map2 (fun x y -> ScalarExpr.Function(ScalarFunction.CompareOrdinal, [ x; y ], LogicalTypes.Int32)) (eval ctx a) (eval ctx b)
         // --- 1. String.Concat ---
         | "Concat", _ when isNull target ->
             let flatArgs =

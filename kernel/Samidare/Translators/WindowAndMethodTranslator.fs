@@ -977,6 +977,9 @@ module internal WindowAndMethodTranslator =
         elif isNumericDeclaringType m.DeclaringType && isNull target then
             translateNumericMethod (eval ctx) m args
 
+        elif (m.DeclaringType = typeof<float> || m.DeclaringType = typeof<float32>) && (m.Name = "IsNegative" || m.Name = "IsPositive") then
+            tryTranslateSignTest (eval ctx) m args
+
         elif isFloatingClassification m then
             translateFloatingClassification (eval ctx) m args
 

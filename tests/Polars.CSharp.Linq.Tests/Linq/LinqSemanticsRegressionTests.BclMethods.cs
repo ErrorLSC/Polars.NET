@@ -218,4 +218,66 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => x.Span.TotalMilliseconds + x.Span.TotalMicroseconds + x.Span.TotalNanoseconds);
         AssertNative(x => x.Span.Days * 1000 + x.Span.Hours * 100 + x.Span.Minutes + x.Span.Seconds + x.Span.Milliseconds + x.Span.Microseconds + x.Span.Nanoseconds);
     }
+
+    [Fact]
+    public void Codes_Of_Characters_Run_Natively()
+    {
+        AssertNative(x => (int)x.C);
+        AssertNative(x => x.C - 'a');
+        AssertNative(x => (char)(x.C + 1));
+        AssertNative(x => (byte)x.C);
+        AssertNative(x => (double)x.C / 2);
+        AssertNative(x => (char)(97 + (x.I & 15)));
+        AssertNative(x => (char)x.By);
+        AssertNative(x => x.S.Length > 0 ? x.S[0] - '0' : -1);
+        AssertNative(x => x.C.CompareTo('a'));
+        AssertNative(x => char.IsBetween(x.C, 'a', 'z'));
+        AssertNative(x => Convert.ToInt32(x.C));
+        // OverflowException outside 0 to 65535 in .NET: null here.
+        AssertNative(x => x.I >= 0 && x.I <= 65535 ? Convert.ToChar(x.I) : '-');
+        AssertNative(x => new string(x.C, x.I & 7));
+        AssertNative(x => new string('*', x.By & 3) + x.S);
+        AssertNative(x => new string(x.S.Reverse().ToArray()));
+        AssertNative(x => x.S.FirstOrDefault());
+        AssertNative(x => x.S.LastOrDefault());
+    }
+
+    [Fact]
+    public void A_Nul_Character_In_A_Literal_Is_Kept()
+    {
+        // A text literal went to the engine as a C string, which ends at the first NUL.
+        AssertNative(x => (x.S + "\0b").Length);
+        AssertNative(x => (char)(x.I & 0) == x.C);
+        AssertNative(x => x.S.Replace("\0", "-") + "a\0b");
+    }
+
+    [Fact]
+    public void Ordinal_Comparisons_Of_Text_Give_The_Values_Of_DotNet()
+    {
+        // The difference of the first UTF-16 units that differ (a text that ends reads as NUL where it has one unit), else
+        // of the lengths; null before any text.
+        AssertNative(x => string.CompareOrdinal(x.S, x.NS));
+        AssertNative(x => string.CompareOrdinal(x.S, "abc"));
+        AssertNative(x => string.CompareOrdinal("ab", x.S + "cd"));
+        AssertNative(x => string.Compare(x.NS, x.S, StringComparison.Ordinal));
+        AssertNative(x => string.CompareOrdinal(x.S, "\ud83d\ude00") < 0);
+    }
+
+    [Fact]
+    public void Sign_Bits_And_Math_Of_The_C_Runtime_Run_Natively()
+    {
+        AssertNative(x => double.IsNegative(x.D));
+        AssertNative(x => double.IsPositive(x.D));
+        AssertNative(x => float.IsNegative((float)x.D));
+        AssertNative(x => Math.CopySign(x.D + 1, x.D));
+        AssertNative(x => Math.MaxMagnitude(x.D, -0.5));
+        AssertNative(x => Math.MinMagnitude(x.D, 0.5));
+        AssertNative(x => Math.MaxMagnitude(x.D, x.ND ?? double.NaN));
+        // ln x / ln 10 was a unit in the last place off: 1000 gave 2.9999999999999996.
+        AssertNative(x => Math.Log10(x.I * 10.0 + 1000));
+        AssertNative(x => Math.Log2(x.D * x.D + 7));
+        AssertNative(x => Math.Asinh(x.D));
+        AssertNative(x => Math.Acosh(x.D + 3));
+        AssertNative(x => Math.Atanh(x.D / 3));
+    }
 }

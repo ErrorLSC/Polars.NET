@@ -159,6 +159,10 @@ module internal SchemaInference =
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
+                | ScalarFunction.CharCode | ScalarFunction.CompareOrdinal -> LogicalTypes.Int32
+                | ScalarFunction.CharOfCode -> LogicalTypes.String
+                | ScalarFunction.SignBit -> LogicalTypes.Boolean
+                | ScalarFunction.Log10 | ScalarFunction.Log2 | ScalarFunction.Asinh | ScalarFunction.Acosh | ScalarFunction.Atanh -> LogicalTypes.Float64
                 | ScalarFunction.AssertCount _ ->
                     match args with
                     | _ :: value :: _ -> inferScalarType schema value

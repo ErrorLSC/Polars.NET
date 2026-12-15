@@ -186,12 +186,22 @@ module internal BclAliases =
             // Whether a text has a character at all.
             | "Any", null, [ text ] when declaring = typeof<System.Linq.Enumerable> && (asText text).IsSome ->
                 Some(Expression.GreaterThan(Expression.Property((asText text).Value, "Length"), constant 0 typeof<int>))
+            // The first or last character of a text, '\0' for an empty one.
+            | ("FirstOrDefault" | "LastOrDefault"), null, [ text ] when declaring = typeof<System.Linq.Enumerable> && (asText text).IsSome ->
+                let text = (asText text).Value
+                let length = Expression.Property(text, "Length") :> Expression
+                let index = if m.Name = "FirstOrDefault" then constant 0 typeof<int> else Expression.Subtract(length, constant 1 typeof<int>) :> Expression
+                let at = Expression.Call(text, typeof<string>.GetMethod("get_Chars"), index)
+                Some(Expression.Condition(Expression.GreaterThan(length, constant 0 typeof<int>), at, constant '\000' typeof<char>))
             // --- Characters ---
             | "IsBetween", null, [ c; low; high ] when declaring = typeof<char> ->
                 // (uint)(c - low) <= (uint)(high - low), as .NET tests it.
                 let offset (e: Expression) = Expression.Convert(difference e low, typeof<uint32>)
                 Some(Expression.LessThanOrEqual(offset c, offset high))
             | "ToInt32", null, [ c ] when declaring = typeof<Convert> && c.Type = typeof<char> -> Some(Expression.Convert(c, typeof<int>))
+            // Convert.ToChar of an integer: OverflowException outside 0 to 65535, as a checked conversion.
+            | "ToChar", null, [ n ] when declaring = typeof<Convert> && n.Type.IsPrimitive && n.Type <> typeof<bool> && n.Type <> typeof<float> && n.Type <> typeof<float32> && n.Type <> typeof<char> ->
+                Some(Expression.ConvertChecked(n, typeof<char>))
             // --- Dates, times and spans ---
             | "Add", target, [ s ] when not (isNull target) && (target.Type = typeof<TimeSpan> || target.Type = typeof<DateTime>) && s.Type = typeof<TimeSpan> ->
                 Some(Expression.Add(target, s))
