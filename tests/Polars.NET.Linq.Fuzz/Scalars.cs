@@ -461,6 +461,7 @@ public static class Scalars
     {
         Random r = new(1);
         Val[] rows = [.. Enumerable.Range(0, 6).Select(id => Row(r, id))];
+        int factor = 3;
         (string Name, Val[] Rows, Func<IQueryable<Val>, object> Run)[] probes =
         [
             ("shared 1", rows, q => Selected(q, Shared(x => x.At.AddHours(x.Id % 50), 1))),
@@ -471,6 +472,7 @@ public static class Scalars
             ("shared int 6", rows, q => Selected(q, SharedInt(x => x.I, 6))),
             ("shared 8", rows, q => Selected(q, Shared(x => x.At.AddHours(x.Id % 50), 8))),
             ("shared int 16", rows, q => Selected(q, SharedInt(x => x.I, 16))),
+            ("shared captured 12", rows, q => Selected(q, SharedInt(x => x.I * factor, 12))),
             ("checked day", rows, q => Selected(q, x => x.At.AddSeconds(checked(x.Id + 1) % 100000).AddDays(1 - x.At.AddSeconds(checked(x.Id + 1) % 100000).Day))),
             ("checked hours day", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds(checked(x.Id + 1) % 100000).AddDays(1 - x.At.AddHours(x.Id % 50).AddSeconds(checked(x.Id + 1) % 100000).Day))),
             ("hours day", rows, q => Selected(q, x => x.At.AddHours(x.Id % 50).AddSeconds((x.Id + 1) % 100000).AddDays(1 - x.At.AddHours(x.Id % 50).AddSeconds((x.Id + 1) % 100000).Day))),

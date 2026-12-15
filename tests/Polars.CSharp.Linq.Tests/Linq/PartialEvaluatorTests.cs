@@ -141,4 +141,36 @@ public class PartialEvaluatorTests
         var right = Assert.IsType<ConstantExpression>(binary.Right);
         Assert.Equal("MED BOX", right.Value);
     }
+
+    /// <summary>A node in several places (as expression builders make) is one node after evaluation: not a copy per path.</summary>
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void A_Node_In_Several_Places_Stays_One()
+    {
+        int factor = 3;
+        Expression<Func<int, int>> part = x => x * factor;
+        var body = part.Body;
+        for (int i = 0; i < 12; i++) body = Expression.Add(body, body);
+        var lambda = Expression.Lambda<Func<int, int>>(body, part.Parameters);
+
+        static void Shared(Expression e)
+        {
+            for (int level = 0; level < 12; level++)
+            {
+                var sum = Assert.IsAssignableFrom<BinaryExpression>(e);
+                Assert.Same(sum.Left, sum.Right);
+                e = sum.Left;
+            }
+            var product = Assert.IsAssignableFrom<BinaryExpression>(e);
+            Assert.IsAssignableFrom<ConstantExpression>(product.Right);
+        }
+
+        Shared(((LambdaExpression)PartialEvaluator.eval(lambda)).Body);
+        var extracted = PartialEvaluator.extract(lambda);
+        // The captured value is one parameter.
+        Assert.Single(extracted.Parameters);
+        var normalized = ((LambdaExpression)extracted.NormalizedExpression).Body;
+        Shared(((LambdaExpression)PartialEvaluator.substituteExtracted(extracted.NormalizedExpression, extracted.Parameters)).Body);
+        Assert.IsAssignableFrom<BinaryExpression>(normalized);
+    }
 }

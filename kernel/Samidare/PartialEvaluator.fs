@@ -173,13 +173,16 @@ module internal PartialEvaluator =
         | _ -> false
 
     /// Phase 1: Traverses the AST to nominate all subtrees independent of query parameters.
+    /// A node in several places (an Expression instance an expression builder reuses) is looked at once.
     type private Nominator(canBeEvaluated: Expression -> bool) =
         inherit ExpressionVisitor()
         let candidates = HashSet<Expression>()
+        let verdicts = Dictionary<Expression, bool>(HashIdentity.Reference)
         let mutable cannotBeEvaluated = false
 
         member _.Nominate(expr: Expression) : HashSet<Expression> =
             candidates.Clear()
+            verdicts.Clear()
             cannotBeEvaluated <- false
             ignore (base.Visit expr)
             candidates
@@ -188,17 +191,21 @@ module internal PartialEvaluator =
             if isNull node then
                 null
             else
-                let saveCannotBeEvaluated = cannotBeEvaluated
-                cannotBeEvaluated <- false
-                ignore (base.Visit node)
+                match verdicts.TryGetValue node with
+                | true, cannot -> cannotBeEvaluated <- cannotBeEvaluated || cannot
+                | _ ->
+                    let saveCannotBeEvaluated = cannotBeEvaluated
+                    cannotBeEvaluated <- false
+                    ignore (base.Visit node)
 
-                if not cannotBeEvaluated then
-                    if canBeEvaluated node then
-                        candidates.Add node |> ignore
-                    else
-                        cannotBeEvaluated <- true
+                    if not cannotBeEvaluated then
+                        if canBeEvaluated node then
+                            candidates.Add node |> ignore
+                        else
+                            cannotBeEvaluated <- true
 
-                cannotBeEvaluated <- cannotBeEvaluated || saveCannotBeEvaluated
+                    verdicts.[node] <- cannotBeEvaluated
+                    cannotBeEvaluated <- cannotBeEvaluated || saveCannotBeEvaluated
                 node
 
         /// Overrides MemberInit visiting: prevents the underlying NewExpression node from being
@@ -226,12 +233,35 @@ module internal PartialEvaluator =
 
             node :> Expression
 
+    /// A rewriting whose result for a node depends on the node alone: a node in several places (an Expression instance an
+    /// expression builder reuses) is rewritten once, into one node, not into a copy per path to it. Subclasses override
+    /// VisitOnce, not Visit.
+    [<AbstractClass>]
+    type private OnceVisitor() =
+        inherit ExpressionVisitor()
+        let rewritten = Dictionary<Expression, Expression>(HashIdentity.Reference)
+
+        /// The rewriting of a node met for the first time.
+        abstract VisitOnce: Expression -> Expression
+        default this.VisitOnce(node: Expression) = base.Visit node
+
+        override this.Visit(node: Expression) =
+            if isNull node then
+                null
+            else
+                match rewritten.TryGetValue node with
+                | true, result -> result
+                | _ ->
+                    let result = this.VisitOnce node
+                    rewritten.[node] <- result
+                    result
+
     /// A rewriting that puts constants in: a condition that becomes one leaves only what .NET would evaluate, the branch
     /// taken (`?:`) or the operand that decides (`&&`, `||`). The other part may have no value (a member of a null,
     /// another case's field of a union), which no engine could translate.
     [<AbstractClass>]
     type private ConditionFolder() =
-        inherit ExpressionVisitor()
+        inherit OnceVisitor()
 
         let (|Known|_|) (e: Expression) =
             match e with
@@ -259,32 +289,28 @@ module internal PartialEvaluator =
     type private SubtreeReplacer(candidates: HashSet<Expression>) =
         inherit ConditionFolder()
 
-        override this.Visit(node: Expression) =
-            if isNull node then
-                null
-            elif candidates.Contains node then
+        override this.VisitOnce(node: Expression) =
+            if candidates.Contains node then
                 try
                     let value = evaluateSubtree node
                     Expression.Constant(value, node.Type) :> Expression
                 with _ ->
                     // Fall back to original AST if evaluation throws (e.g. null dereference)
-                    base.Visit node
+                    base.VisitOnce node
             else
-                base.Visit node
+                base.VisitOnce node
 
     /// Phase 2 (Parameterized): Rewrites dynamic nominated subtrees into ParameterExpressions,
     /// and static constant subtrees into ConstantExpressions.
     type private ParameterExtractingReplacer(candidates: HashSet<Expression>) =
-        inherit ExpressionVisitor()
+        inherit OnceVisitor()
         let parameters = Dictionary<string, ExtractedParameter>()
         let mutable counter = 0
 
         member _.Parameters = parameters
 
-        override this.Visit(node: Expression) =
-            if isNull node then
-                null
-            elif candidates.Contains node then
+        override this.VisitOnce(node: Expression) =
+            if candidates.Contains node then
                 try
                     let value = evaluateSubtree node
 
@@ -303,9 +329,9 @@ module internal PartialEvaluator =
                     else
                         Expression.Constant(value, node.Type) :> Expression
                 with _ ->
-                    base.Visit node
+                    base.VisitOnce node
             else
-                base.Visit node
+                base.VisitOnce node
 
     let private defaultCanBeEvaluated (node: Expression) : bool =
         node.NodeType <> ExpressionType.Parameter

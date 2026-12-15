@@ -228,6 +228,20 @@ public partial class LinqSemanticsRegressionTests
     }
 
     [Fact]
+    public void A_Captured_Value_In_A_Repeated_Part_Is_Read_Once()
+    {
+        // The captured value becomes a constant in one node, which every place still shares.
+        int factor = 3;
+        long offset = 5;
+        var scaled = Nested(x => x.I * factor, a => a + a, 10);
+        AssertScalars(q => q.Select(scaled));
+        var branching = Nested(x => (long)x.I - offset, e => e > offset ? e + 1 : e * 2, 6);
+        AssertScalars(q => q.Select(branching));
+        using var frame = DataFrame.From(ScRows);
+        SmallPlan(frame.AsQueryable<ScRow>().Select(scaled));
+    }
+
+    [Fact]
     public void A_Node_In_Several_Places_Is_Translated_Once()
     {
         // 2^12 paths, one translation per node: each level's operands are one object.
