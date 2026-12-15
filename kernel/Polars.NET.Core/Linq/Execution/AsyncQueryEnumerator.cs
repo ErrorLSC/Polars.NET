@@ -1,4 +1,5 @@
 using Polars.NET.Core.Enums;
+using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Linq.Execution;
@@ -100,7 +101,16 @@ internal static class AsyncQueryEnumerator
             {
                 if (_currentRows is { } rows && rows.MoveNext()) return true;
                 ReleaseBatch();
-                if (!await _batches.MoveNextAsync().ConfigureAwait(false)) return false;
+                bool more;
+                try
+                {
+                    more = await _batches.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch (PolarsException e) when (EngineErrors.AsDotNet(e) is { } translated)
+                {
+                    throw translated;
+                }
+                if (!more) return false;
                 var batch = _batches.Current;
                 if (PolarsWrapper.DataFrameHeight(batch) > 0L)
                 {

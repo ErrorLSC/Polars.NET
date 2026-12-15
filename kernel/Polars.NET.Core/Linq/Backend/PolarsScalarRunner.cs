@@ -1,6 +1,7 @@
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Polars.NET.Core.Enums;
+using Polars.NET.Core.Linq.Execution;
 using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Linq.Backend;
@@ -11,7 +12,7 @@ namespace Polars.NET.Core.Linq.Backend;
 /// </summary>
 internal static class PolarsScalarRunner
 {
-    private static DataFrameHandle Collect(SourceBinding[] sources, LogicalPlan plan) => PolarsWrapper.LazyCollect(Lower(sources, plan), PlEngine.Auto);
+    private static DataFrameHandle Collect(SourceBinding[] sources, LogicalPlan plan) => EngineErrors.Collect(Lower(sources, plan));
 
     private static LazyFrameHandle Lower(SourceBinding[] sources, LogicalPlan plan)
     {
@@ -75,8 +76,8 @@ internal static class PolarsScalarRunner
                 var (leftPlan, rightPlan) = (Lower(sources, t.left), Lower(sources, t.right));
                 (leftPlan, rightPlan) = NativeOpsApplier.AlignSides(
                     NativeOpsApplier.GetLazySchemaFields(leftPlan), NativeOpsApplier.GetLazySchemaFields(rightPlan), leftPlan, rightPlan);
-                var left = PolarsWrapper.LazyCollect(leftPlan, PlEngine.Auto);
-                var right = PolarsWrapper.LazyCollect(rightPlan, PlEngine.Auto);
+                var left = EngineErrors.Collect(leftPlan);
+                var right = EngineErrors.Collect(rightPlan);
                 return PolarsWrapper.DataFrameHeight(left) != PolarsWrapper.DataFrameHeight(right)
                     ? Value(false)
                     : Value(PolarsWrapper.DataFrameEquals(left, right, nullEqual: true));

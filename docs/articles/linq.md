@@ -723,7 +723,10 @@ For `double`, `float` and `Half`:
 * `decimal` values are fixed-point in Polars. A decimal division keeps 18 fractional digits (C# keeps up to 28
   significant digits), and a value carries its column's scale, so `ToString()` may print `2.500` for `2.5m`. A value
   with more digits than `System.Decimal` holds (twenty integer digits and eighteen places) is read with the places
-  that fit, rounded half to even, as .NET rounds a decimal result.
+  that fit, rounded half to even, as .NET rounds a decimal result. A sum, difference or product past twenty integer
+  digits, which `System.Decimal` still holds (up to 7.9e28), throws `OverflowException` saying so: compute it as a
+  `double` (`(double)x.Quantity * x.Price`) or scale the operands down. Rows a condition (`?:`) or a `Where` keeps
+  out are not computed.
 * Conversions between `decimal` and `double` / `float` follow .NET 11 on every runtime. `(double)m` and `(float)m`
   give the nearest value, rounded once. `(decimal)x` converts the exact binary value of `x` (`(decimal)0.1f` is
   `0.100000001490116119`, where .NET 10 gave `0.1`) and keeps 18 fractional digits, rounded as

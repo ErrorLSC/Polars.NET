@@ -39,7 +39,7 @@ internal sealed class PreparedQuery<T>(LazyFrameHandle nativeLf, ClientResidual 
     : IDisposable
 {
     /// <summary>Runs the native plan. Collecting consumes a plan, so each call collects a clone and the query can run again.</summary>
-    public DataFrameHandle Collect() => PolarsWrapper.LazyCollect(PolarsWrapper.LazyClone(nativeLf), PlEngine.Auto);
+    public DataFrameHandle Collect() => EngineErrors.Collect(PolarsWrapper.LazyClone(nativeLf));
 
     /// <summary>
     /// Materializes a collected frame as the query's elements, applying any residual row operations. The materializer
@@ -279,7 +279,7 @@ public sealed class PolarsQuery<T>
         if (rows._upcastSource.Value is not null) return null;
         var (nativeLf, residual, stages, _) = rows.GetCompiledPlan();
         if (rows.CanCollectNativeDirectly(nativeLf, residual, stages))
-            return PolarsWrapper.SampleFrac(PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto), PolarsWrapper.SeriesNew("", [1.0]), false, true, null);
+            return PolarsWrapper.SampleFrac(EngineErrors.Collect(nativeLf), PolarsWrapper.SeriesNew("", [1.0]), false, true, null);
         nativeLf.Dispose();
         return null;
     }
@@ -292,7 +292,7 @@ public sealed class PolarsQuery<T>
         var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         return residual.IsLinqToObjects
             ? InMemoryExecution.Execute<T>(_provider, EffectiveExpression())
-            : RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto));
+            : RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? EngineErrors.Collect(nativeLf));
     }
 
     private static void EnsureRows(FSharpList<LinqStage> stages)
@@ -323,7 +323,7 @@ public sealed class PolarsQuery<T>
         var (nativeLf, residual, stages, _) = GetCompiledPlan();
         EnsureRows(stages);
         return CanCollectNativeDirectly(nativeLf, residual, stages)
-            ? TryCollectShuffled() ?? PolarsWrapper.LazyCollect(nativeLf, PlEngine.Auto)
+            ? TryCollectShuffled() ?? EngineErrors.Collect(nativeLf)
             : DataFrameBuilder.FromRows(ExecuteQuery());
     }
 
