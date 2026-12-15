@@ -403,7 +403,10 @@ module internal EntityPacking =
     and private translateChoice (ctx: TranslationContext) (cols: Lazy<LogicalSchema>) (nullExtended: Lazy<Set<string>>) (e: Expression) : ScalarExpr option =
         let objectOf (e: Expression) =
             if isNullConstant e then Some(ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
-            else translate ctx cols nullExtended e |> Option.filter snd |> Option.map fst
+            // An object, or an entity a row holds in a struct column (`r.A` of rows of a record of entities), read as that column.
+            else
+                let readFromRow = match ExpressionPatterns.unwrap e with :? MemberExpression | :? ParameterExpression -> isEntityType e.Type | _ -> false
+                translate ctx cols nullExtended e |> Option.filter (fun (_, isObject) -> isObject || readFromRow) |> Option.map fst
         match e with
         | :? ConditionalExpression as c ->
             ExprTranslator.tryTranslateToScalar ctx c.Test

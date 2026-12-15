@@ -151,13 +151,13 @@ module ScalarExprOps =
         match value with
         | null ->
             let dt =
-                (LogicalTypes.tryOfClrType t)
+                (LogicalTypes.tryOfClrTypeWithEnums t)
                 |> Option.defaultValue LogicalTypes.Null
             Some(ScalarExpr.Literal(LiteralValue.Null dt))
         // An F# option constant is its payload (Some 3 is 3, None a null), as option columns store it.
         | _ when optionalKind = OptionalKind.FSharpOption || optionalKind = OptionalKind.FSharpValueOption ->
             match ClrTypeHelper.UnwrapOptionalValue(value, optionalKind) with
-            | null -> Some(ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.tryOfClrType coreType |> Option.defaultValue LogicalTypes.Null)))
+            | null -> Some(ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.tryOfClrTypeWithEnums coreType |> Option.defaultValue LogicalTypes.Null)))
             | payload -> tryToLiteral payload coreType
         | _ ->
             let coreType = ClrTypeHelper.UnwrapCoreType t

@@ -374,3 +374,27 @@ module TupleShapeTests =
         assertSame (fun source -> query { for r in source do minBy (r.Day, r.Value) })
         assertSame (fun source -> query { for r in source do minBy (r.Key, r.Day, r.Value, r.Day, r.Day, r.Day, r.Day, -r.Value) })
 
+
+/// <summary>
+/// A query bound by <c>let</c> and read inside another (F# embeds it as a value): the first rows of it for each row. Its own
+/// operators were dropped and its root table read instead, silently.
+/// </summary>
+module EmbeddedQueryTests =
+
+    let private rows =
+        [| { Key = "a"; Day = 1; Value = 1.0 }; { Key = "b"; Day = 2; Value = 3.0 }; { Key = "a"; Day = 3; Value = 5.0 }
+           { Key = "c"; Day = 0; Value = 7.0 }; { Key = "b"; Day = 1; Value = 4.0 } |]
+
+    let private firstOfChosen (src: IQueryable<GroupRow>) =
+        let chosen = query { for r in src do where (r.Value > 2.0); select r }
+        query {
+            for x in src do
+            for y in query { for r in chosen do where (r.Day >= x.Day); sortBy r.Value; take 1 } do
+            select (x.Key, x.Day, y.Value) }
+        |> List.ofSeq
+
+    [<Fact>]
+    let ``A let-bound query keeps its operators`` () =
+        use frame = DataFrame.ofRecords rows
+        Assert.Equal<(string * int * float) list>(firstOfChosen (rows.AsQueryable()), firstOfChosen (frame.AsQueryable<GroupRow>()))
+

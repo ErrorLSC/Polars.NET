@@ -1014,6 +1014,90 @@ public partial class LinqSemanticsRegressionTests
         Assert.Null(q.Where(x => x.Id > 99).Max(x => PairOf(x.K)));
     }
 
+    public enum Hue { Red = 0, Blue = 5, Green = 2 }
+
+    public record Painted(int Id, int K, Hue H);
+
+    public record Holder(Painted A, Painted? C);
+
+    private static readonly Painted[] Paints = [new(1, 2, Hue.Blue), new(2, 0, Hue.Red), new(3, 2, Hue.Green)];
+
+    /// <summary>
+    /// An object with an enum member, missing in a row the query builds (`new Holder(x, null)`): its null is typed as the struct
+    /// the object is (an Enum field and all), so its members read as null and it can be tested, joined on and read whole. The
+    /// null had no type: reading a member failed in the engine ("struct.field operation not supported for dtype null").
+    /// </summary>
+    [Fact]
+    public void A_Missing_Object_With_An_Enum_Member_Is_A_Typed_Null()
+    {
+        using var df = DataFrame.From(Paints);
+        var q = df.AsQueryable<Painted>();
+        var members = q.Select(x => new Holder(x, null)).Select(r => new { r.A.Id, C = r.C == null ? (int?)null : r.C.K, H = r.C == null ? (Hue?)null : r.C.H });
+        Assert.Equal(Paints.Select(x => new Holder(x, null)).Select(r => new { r.A.Id, C = r.C == null ? (int?)null : r.C.K, H = r.C == null ? (Hue?)null : r.C.H }).ToList(), members.ToList());
+        var joined = q.Select(x => new Holder(x, null)).Join(q, r => r.C == null ? (int?)null : r.C.K, z => (int?)z.K, (r, z) => new Holder(r.A, z));
+        Assert.Equal(Paints.Select(x => new Holder(x, null)).Join(Paints, r => r.C == null ? (int?)null : r.C.K, z => (int?)z.K, (r, z) => new Holder(r.A, z)).ToList(), joined.ToList());
+        var ordered = q.Select(x => new Holder(x, null)).OrderBy(r => r.C == null ? -1 : r.C.Id).ThenByDescending(r => r.A.Id);
+        Assert.Equal(Paints.Select(x => new Holder(x, null)).OrderBy(r => r.C == null ? -1 : r.C.Id).ThenByDescending(r => r.A.Id).ToList(), ordered.ToList());
+        var left = from x in q join z in q on x.K equals z.Id into zs from z in zs.DefaultIfEmpty() select new Holder(x, z);
+        Assert.Equal((from x in Paints join z in Paints on x.K equals z.Id into zs from z in zs.DefaultIfEmpty() select new Holder(x, z)).ToList(), left.Select(r => new Holder(r.A, r.C == null ? null : r.C)).ToList());
+    }
+
+    private static readonly Painted Unpainted = new(-1, 9, Hue.Green);
+
+    /// <summary>
+    /// One of two objects, one an entity rows of a record hold (`r.A`), the other an object given (a static field) or built
+    /// in place, where the rows may be missing (the outer side of a RightJoin): a struct either way. The held entity was not
+    /// taken for an object, so the choice was refused, and every step after it.
+    /// </summary>
+    [Fact]
+    public void A_Held_Entity_Or_A_Given_Object_Is_Chosen_In_The_Engine()
+    {
+        using var df = DataFrame.From(Paints);
+        var q = df.AsQueryable<Painted>();
+        var given = q.Select(x => new Holder(x, null)).RightJoin(q, r => r.A.K, z => z.Id, (r, z) => new Holder(r == null ? Unpainted : r.A, z)).Where(r => r.A.K > 0);
+        AssertInEngine(given);
+        Assert.Equal(Paints.Select(x => new Holder(x, null)).RightJoin(Paints, r => r.A.K, z => z.Id, (r, z) => new Holder(r == null ? Unpainted : r.A, z)).Where(r => r.A.K > 0).ToList(), given.ToList());
+        var built = q.Select(x => new Holder(x, null)).RightJoin(q, r => r.A.K, z => z.Id, (r, z) => new Holder(z.H == Hue.Red ? new Painted(0, 0, Hue.Blue) : r.A, z)).Where(r => r.C != null);
+        AssertInEngine(built);
+        Assert.Equal(Paints.Select(x => new Holder(x, null)).RightJoin(Paints, r => r.A.K, z => z.Id, (r, z) => new Holder(z.H == Hue.Red ? new Painted(0, 0, Hue.Blue) : r?.A!, z)).Where(r => r.C != null).ToList(), built.ToList());
+    }
+
+    /// <summary>The query with each query a closure holds embedded as a constant, as F# quotations and expression builders embed one.</summary>
+    private static IQueryable<T> Embedded<T>(IQueryable<T> query) =>
+        query.Provider.CreateQuery<T>(new QueryEmbedder().Visit(query.Expression));
+
+    private sealed class QueryEmbedder : System.Linq.Expressions.ExpressionVisitor
+    {
+        protected override System.Linq.Expressions.Expression VisitMember(System.Linq.Expressions.MemberExpression node) =>
+            node.Expression is System.Linq.Expressions.ConstantExpression closure && typeof(IQueryable).IsAssignableFrom(node.Type)
+                ? System.Linq.Expressions.Expression.Constant(((System.Reflection.FieldInfo)node.Member).GetValue(closure.Value))
+                : base.VisitMember(node);
+    }
+
+    /// <summary>
+    /// A query of a table embedded as a constant inside a lambda (F#, expression builders), the first rows of it for each row:
+    /// its own operators (a Where, a Concat, a Select) were dropped and the root table read instead, silently. As written in
+    /// place, it runs in the engine.
+    /// </summary>
+    [Fact]
+    public void An_Embedded_Query_Keeps_Its_Operators()
+    {
+        using var lo = DataFrame.From(COuter);
+        using var li = DataFrame.From(CInner);
+        var o = lo.AsQueryable<CorrOuter>();
+        var i = li.AsQueryable<CorrInner>();
+        IQueryable<CorrInner> chosen = i.Where(y => y.V != null), doubled = i.Concat(i), scaled = i.Select(y => new CorrInner { K = y.K, V = y.V * 10, D = y.D });
+        IQueryable<CorrInner> chosenRef = CInner.AsQueryable().Where(y => y.V != null), doubledRef = CInner.AsQueryable().Concat(CInner), scaledRef = CInner.AsQueryable().Select(y => new CorrInner { K = y.K, V = y.V * 10, D = y.D });
+        foreach (var (inner, reference) in new[] { (chosen, chosenRef), (doubled, doubledRef), (scaled, scaledRef) })
+        {
+            var first = Embedded(o.SelectMany(x => inner.Where(y => y.K == x.K).OrderByDescending(y => y.V).ThenBy(y => y.D).Take(1), (x, y) => new { x.N, y.V }));
+            AssertInEngine(first);
+            Assert.Equal(
+                COuter.AsQueryable().SelectMany(x => reference.Where(y => y.K == x.K).OrderByDescending(y => y.V).ThenBy(y => y.D).Take(1), (x, y) => new { x.N, y.V }).ToList(),
+                first.ToList());
+        }
+    }
+
     /// <summary>First, Last and the least or greatest value tuple of no rows throw .NET's message.</summary>
     [Fact]
     public void No_Rows_Throw_The_Message_Of_Linq()

@@ -279,7 +279,7 @@ module internal SubqueryTranslator =
                 let value = Expression.Lambda<Func<obj>>(Expression.Convert(expr, typeof<obj>)).Compile().Invoke()
                 CompilationScope.Current.EvaluatedAtCompile <- true
                 if isNull value then
-                    Some(ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.tryOfClrType expr.Type |> Option.defaultValue LogicalTypes.Null)))
+                    Some(ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.tryOfClrTypeWithEnums expr.Type |> Option.defaultValue LogicalTypes.Null)))
                 else
                     Some(ScalarExprOps.toLiteral value expr.Type)
             with _ ->

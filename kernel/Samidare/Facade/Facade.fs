@@ -78,6 +78,26 @@ type QueryCompiler =
             else mc.Update(null, Seq.append [ source ] (Seq.skip 1 mc.Arguments)) :> Expression
         | _ -> e
 
+    /// Inlines every composed query constant within the expression (a query built on a root and embedded as a value, as F#
+    /// quotations and expression builders embed one: `rows.SelectMany(r => Constant(o.Where(..)).Where(..).Take(1))`) as its
+    /// own expression, the form of the same query written in place. The stage parser stops at a constant and would read
+    /// only its root table, dropping the operators of the query it stands for. Roots stay constants.
+    static member private InlineComposedConstants(e: Expression) : Expression =
+        { new ExpressionVisitor() with
+            override this.VisitConstant(node: ConstantExpression) =
+                match node.Value with
+                | :? IInternalQueryExplainable as q ->
+                    match (q :?> System.Linq.IQueryable).Expression with
+                    | :? ConstantExpression as own when obj.ReferenceEquals(own.Value, q) -> node :> Expression
+                    | _ ->
+                        // As that query compiles itself: an F# query after F#'s rewrites.
+                        let inlined = this.Visit q.CompiledExpression
+                        // A constant typed as the query class itself (`Expression.Constant(query)`) stands where an IQueryable
+                        // is taken: the chain takes its place as it is, a conversion to the class would hide it.
+                        if node.Type.IsAssignableFrom inlined.Type || not node.Type.IsInterface then inlined
+                        else Expression.Convert(inlined, node.Type) :> Expression
+                | _ -> node :> Expression }.Visit e
+
     /// Compiles a query's pipeline to optimized IR for `backend`, reusing the cached compilation of an identical query
     /// (same expression shape, parameter values, root tables' schemas and configuration) when one exists, bound to this
     /// query's own roots. `effectiveExpr` is the query's expression after any language-specific rewrite; `targetType` is
@@ -86,7 +106,7 @@ type QueryCompiler =
     static member Compile
         (backend: IQueryBackend, root: ILogicalTableSource, targetType: Type, effectiveExpr: Expression, mergeDiagnostics: bool)
         : CompiledPipeline =
-        let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> sliceUnderChunks |> GroupSteps.selectLast
+        let effectiveExpr, isGrouping = QueryCompiler.InlineComposedRoot effectiveExpr |> QueryCompiler.InlineComposedConstants |> sliceUnderChunks |> GroupSteps.selectLast
         let effectiveExpr = ParameterNames.apart effectiveExpr
         use _schemas = PlanSchemaCache.Enter()
         let rootBinding = SourceBinding.Table root

@@ -1361,3 +1361,6 @@ type IInternalQueryExplainable =
     abstract member IsNativelyExecutable: unit -> bool
     /// The table this query's root reads (shared by every query derived from the same root).
     abstract member RootTable: ILogicalTableSource
+    /// The query's expression as it is compiled: after the rewrites of its language (F#'s query shapes), which another
+    /// query takes when it inlines this one.
+    abstract member CompiledExpression: System.Linq.Expressions.Expression

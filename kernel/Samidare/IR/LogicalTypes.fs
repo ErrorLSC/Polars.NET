@@ -139,3 +139,24 @@ module LogicalTypes =
             | null -> None
             | arrowType -> Some(LogicalType.Arrow arrowType)
 
+    /// `tryOfClrType`, and for a type Arrow cannot carry for an enum it holds, its IR type: the Enum of an enum, a StructOf of an
+    /// object with one (its readable members, as ingestion lays them out). For a null of such a type that must have its type
+    /// (a missing entity of a row, `new Row(x, null)`).
+    let rec tryOfClrTypeWithEnums (t: Type) : LogicalType option =
+        match tryOfClrType t with
+        | Some known -> Some known
+        | None when isNull t -> None
+        | None ->
+            let core = ClrTypeHelper.UnwrapCoreType t
+            if core.IsEnum then
+                tryEnumOf core |> Option.orElseWith (fun () -> tryOfClrType (Enum.GetUnderlyingType core))
+            elif ClrTypeHelper.IsScalarType core || core = typeof<obj> || typeof<System.Collections.IEnumerable>.IsAssignableFrom core then
+                None
+            else
+                let members = ArrowTypeResolver.GetReadableMembers core
+                let fields = [ for m in members -> m.Name, tryOfClrTypeWithEnums (ArrowTypeResolver.GetMemberType m) ]
+                if members.Length > 0 && fields |> List.forall (snd >> Option.isSome) then
+                    Some(LogicalType.StructOf [ for name, field in fields -> name, field.Value ])
+                else
+                    None
+

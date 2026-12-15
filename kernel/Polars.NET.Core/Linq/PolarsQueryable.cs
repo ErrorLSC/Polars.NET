@@ -384,6 +384,8 @@ public sealed class PolarsQuery<T>
 
     ILogicalTableSource IInternalQueryExplainable.RootTable => _provider.RootSource;
 
+    Expression IInternalQueryExplainable.CompiledExpression => EffectiveExpression();
+
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
