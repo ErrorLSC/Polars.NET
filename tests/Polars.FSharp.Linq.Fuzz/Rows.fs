@@ -323,4 +323,6 @@ let ends: End[] =
         Q.T(fun q o y -> query { for x in q do groupBy x.B into g; for a in g do for b in g do where (a.Id < b.Id); select (g.Key, a.Id, b.Id) })
         Q.T(fun q o y -> query { for x in q do select (x.Id, query { for z in q do where (z.K = x.K && z.D > x.D); count }, query { for z in q do where (z.E = x.E && z.M <= x.M); count }) })
         Q.T(fun q o y -> query { for x in q do groupBy x.S into g; for x in g do select (x.Id, g.Count(fun z -> z.Day < x.Day), g.Count(fun z -> z.F >= x.F)) })
+        Q.T(fun q o y -> query { for x in q do groupBy x.K into g; select (g.Key, g.OrderBy(fun x -> g.Count(fun z -> z.D > x.D)).ThenBy(fun x -> x.Id).Select(fun x -> x.Id) |> List.ofSeq) })
+        Q.T(fun q o y -> query { for x in q do groupBy x.N into g; select (g.Key, g |> Seq.filter (fun x -> g.Count(fun z -> z.Day <= x.Day) * 2 > g.Count()) |> Seq.map (fun x -> x.Id) |> List.ofSeq) })
     |]

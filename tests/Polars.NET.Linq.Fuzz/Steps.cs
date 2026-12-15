@@ -104,6 +104,7 @@ public static class Steps
             G(g => g.Select(h => new { h.Key, F = h.Where(x => x.K == h.Max(z => z.K)).OrderBy(x => x.Id).First().Id, O = h.OrderBy(x => x.K - h.Min(z => z.K)).ThenBy(x => x.Id).Select(x => x.Id).ToList() })),
             G(g => g.SelectMany(h => h.SelectMany(a => h.Where(b => b.K > a.K), (a, b) => new { A = a.Id, B = b.Id }))),
             G(g => from h in g from x in h select new { x.Id, A = h.Count(z => z.K > x.K), B = h.Count(z => z.D <= x.D), C = h.Count(z => x.F < z.F), E = h.Count(z => z.Day >= x.Day) }),
+            G(g => g.Select(h => new { h.Key, S = h.Sum(x => h.Count(z => z.D < x.D)), W = h.Where(x => h.Count(z => z.K >= x.K) * 2 > h.Count()).Select(x => x.Id).ToList() })),
         ];
     }
 
