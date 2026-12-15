@@ -390,7 +390,17 @@ module internal GroupStages =
                 apply (LogicalPlan.Filter(plan, ScalarExpr.Binary(comparison, place, ScalarExpr.Literal(LiteralValue.Int64(int64 n))))) run ties selection rest
             match operators with
             | [] ->
-                let ordered = LogicalPlan.Sort(plan, ascending group :: run @ ties)
+                let orders =
+                    match run, ties with
+                    // The rows in their own order within a group: one key, the group's first row in the high half and the
+                    // row in the low half (row numbers are UInt32), unique, so no tie is left to the sort. An engine sorts
+                    // by one integer several times faster than by two.
+                    | [], [ { Expr = ScalarExpr.Column tie } ] when tie = row ->
+                        let wide (column: string) = ScalarExpr.Cast(ScalarExpr.Column column, LogicalTypes.UInt64, false)
+                        let high = ScalarExpr.Binary(BinaryOp.Multiply, wide group, ScalarExpr.Literal(LiteralValue.UInt64(1UL <<< 32)))
+                        [ { SortOrder.Expr = ScalarExpr.Binary(BinaryOp.Add, high, wide row); Descending = false; NullsLast = false } ]
+                    | _ -> ascending group :: run @ ties
+                let ordered = LogicalPlan.Sort(plan, orders)
                 Some(LogicalPlan.Project(ordered, columns |> List.map (fun c -> c, ScalarExpr.Column c)), selection)
             | LinqStage.Filter predicate :: rest when selection.IsNone ->
                 let translate () = ExprTranslator.tryTranslateToScalar (contextOf predicate) predicate.Body
