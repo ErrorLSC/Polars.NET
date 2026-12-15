@@ -19,7 +19,7 @@ using Polars.Tpcds;
 //   ... -- sql --out <dir> [--rounds 5] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-plans --out <dir> [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-probe --out <dir> --queries Q1,Q2 [--data <dir>] [--texts <dir>]
-//   ... -- sql-translate --out <dir> [--rounds 50] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
+//   ... -- sql-translate --out <dir> [--rounds 50] [--queries Q1,Q2] [--data <dir>] [--texts <dir>] [--execute no]
 //
 // `run` first compares each query's rows with DuckDB, then times it end to end (parquet to rows, plan cache on),
 // alternating engines, and writes sweep.csv and sweep.md. `plans` writes each optimized plan with generated names
@@ -99,6 +99,13 @@ if (args[0] == "sql-translate")
         }
         times.Sort();
         translation[name] = $"translate median {times[times.Count / 2],6:F2} min {times[0],6:F2} ms, {bytes / 1024.0:F0} KiB";
+    }
+    // `--execute no`: the translation alone, for A/B of the compiler.
+    if (options.TryGetValue("execute", out var execute) && execute == "no")
+    {
+        foreach (var (name, line) in translation)
+            Console.WriteLine($"{name,-4} {line}");
+        return 0;
     }
     foreach (var (name, text) in texts)
     {
