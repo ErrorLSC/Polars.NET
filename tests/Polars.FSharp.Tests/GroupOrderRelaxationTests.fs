@@ -53,6 +53,19 @@ module GroupOrderRelaxationTests =
         let total = LogicalPlan.Project(LogicalPlan.Sort(scan, [ asc "v" ]), [ "total", sum ])
         Assert.False(hasSort (GroupOrderRelaxation.apply total))
 
+    /// A group's rank of its values (`g.Count(z => z.V > x.V)` per element) gives ties one rank, so no order of the rows
+    /// is read: summed, the sort beneath it goes. An ordinal rank numbers ties in order, which the sort decides.
+    [<Fact>]
+    let ``A rank that gives ties one rank reads no order, an ordinal rank does`` () =
+        let summedRanks (method: RankMethod) =
+            let rank = ScalarExpr.Function(ScalarFunction.Rank(method, None), [ col "v"; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32)
+            let ranked = LogicalPlan.WithColumns(LogicalPlan.Sort(scan, [ asc "k"; asc "v" ]), [ "r", ScalarExpr.Window(rank, [ col "k" ], []) ])
+            LogicalPlan.Project(ranked, [ "total", ScalarExpr.Aggregation(AggKind.Sum, Some(col "r"), false) ])
+        for method in [ RankMethod.Average; RankMethod.Min; RankMethod.Max; RankMethod.Dense ] do
+            Assert.False(hasSort (GroupOrderRelaxation.apply (summedRanks method)), $"{method}")
+        Assert.True(hasSort (GroupOrderRelaxation.apply (summedRanks RankMethod.Ordinal)))
+        Assert.True(hasSort (GroupOrderRelaxation.apply (summedRanks RankMethod.Random)))
+
     [<Fact>]
     let ``Order-dependent aggregates and slices keep the order beneath them`` () =
         let firstOfSorted = LogicalPlan.Project(LogicalPlan.Sort(scan, [ asc "v" ]), [ "first", first ])

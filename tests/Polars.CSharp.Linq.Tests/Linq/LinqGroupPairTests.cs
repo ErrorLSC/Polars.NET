@@ -95,6 +95,21 @@ public class LinqGroupPairTests
         Same((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g from a in g select new { a.Id, c = g.Count(z => z.Id < a.Id) });
     }
 
+    /// <summary>
+    /// The rank counts of the pairs read in no order (a sum, which leaves the sort into group order out) and in order (the
+    /// first, the last, the elements as a list).
+    /// </summary>
+    [Fact]
+    public void Rank_counts_of_pairs_with_terminals()
+    {
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) }).Sum(p => p.R * p.Id));
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V >= x.V) }).Sum(p => (long)p.R));
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) }).Max(p => p.R * 10 + p.Id));
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) }).First());
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) }).Last());
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) }).Select(p => p.Id * 10 + p.R).ToList());
+    }
+
     [Fact]
     public void Values_of_a_group_read_the_element()
     {

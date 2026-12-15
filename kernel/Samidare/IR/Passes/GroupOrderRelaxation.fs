@@ -13,7 +13,8 @@ open Kaminari.Samidare.IR
 ///   made only of such aggregations, and a GroupBy whose order is relaxed and whose aggregations are all order-free.
 ///   Beneath them a GroupBy keeps no order and a Sort is dead and removed.
 /// - Windows read order only inside their partitions, so a sort that, with the partition columns, covers a GroupBy's
-///   keys leaves its groups' order unobserved.
+///   keys leaves its groups' order unobserved. A window of order-free aggregations or of a rank that gives ties one
+///   rank reads no order at all.
 /// - The inputs of a join, union or order-free grouping-sets node whose own order is not observed.
 /// - A shared subplan none of whose consumers observes its order.
 /// - With unstable sorts allowed (the query's optimization option), the input of any sort.
@@ -71,6 +72,14 @@ module internal GroupOrderRelaxation =
         | ScalarExpr.Coalesce exprs -> exprs |> List.forall recurse
         | _ -> false
 
+    /// Whether an expression is a rank whose value does not depend on the order of the rows: ties share a rank (all
+    /// methods but Ordinal, which numbers them in order, and Random), of a value read from the row alone.
+    let private isOrderFreeRank (expr: ScalarExpr) =
+        match expr with
+        | ScalarExpr.Function(ScalarFunction.Rank((RankMethod.Average | RankMethod.Min | RankMethod.Max | RankMethod.Dense), _), args, _) ->
+            args |> List.forall (not << ScalarExprOps.dependsOnOtherRows)
+        | _ -> false
+
     /// Whether a projection may read the rows' order (windows, aggregations over the whole input, cumulative functions).
     let private readsOrder (expr: ScalarExpr) = ScalarExprOps.dependsOnOtherRows expr
 
@@ -89,7 +98,7 @@ module internal GroupOrderRelaxation =
                     | ScalarExpr.Column name -> Some name
                     | _ -> None)
             if partitionBy.IsEmpty || columns.Length <> partitionBy.Length then None
-            elif isOrderFreeAggregate false inner then Some []
+            elif isOrderFreeAggregate false inner || isOrderFreeRank inner then Some []
             else Some [ Set.ofList columns ]
         | ScalarExpr.Column _
         | ScalarExpr.Literal _ -> Some []
