@@ -396,6 +396,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             var gDef = t.GetGenericTypeDefinition();
             return gDef == typeof(List<>) ||
                    gDef == typeof(FSharpList<>) ||
+                   gDef == typeof(FSharpSet<>) ||
                    gDef == typeof(IList<>) ||
                    gDef == typeof(ICollection<>) ||
                    gDef == typeof(IReadOnlyList<>) ||

@@ -21,6 +21,7 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     ITypedAccessor<IReadOnlyCollection<TElement>>,
     ITypedAccessor<IEnumerable<TElement>>,
     ITypedAccessor<FSharpList<TElement>>,
+    ITypedAccessor<FSharpSet<TElement>>,
     ITypedAccessor<IOrderedEnumerable<TElement>>
 {
     private IArrowArray? _array;
@@ -169,6 +170,7 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     IReadOnlyCollection<TElement> ITypedAccessor<IReadOnlyCollection<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     IEnumerable<TElement> ITypedAccessor<IEnumerable<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     FSharpList<TElement> ITypedAccessor<FSharpList<TElement>>.GetTypedValue(int index) => ListModule.OfArray(GetTypedValue(index));
+    FSharpSet<TElement> ITypedAccessor<FSharpSet<TElement>>.GetTypedValue(int index) => SetModule.OfArray(GetTypedValue(index));
     IOrderedEnumerable<TElement> ITypedAccessor<IOrderedEnumerable<TElement>>.GetTypedValue(int index) => new PresortedOrderedEnumerable<TElement>(GetTypedValue(index));
 
     public override bool Borrows => _childAccessor.Borrows;

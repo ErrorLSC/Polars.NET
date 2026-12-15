@@ -123,6 +123,13 @@ module AggTranslator =
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when isListing m -> Some s
         | _ -> None
 
+    /// Whether a sequence holds an element at least for every element of the group: a group has one at least, so it is never empty.
+    let rec private keepsAnElement (s: GroupSeq) : bool =
+        match s with
+        | Root -> true
+        | Select(s, _) | Distinct s | DistinctBy(s, _) | OrderBy(s, _, _) | ThenBy(s, _, _) | OrderBySelf(s, _, _) | Reversed s -> keepsAnElement s
+        | Where _ | Take _ | Skip _ | TakeLast _ -> false
+
     /// The orderings of one LINQ sort key of CLR type `keyType`: nulls first ascending and last descending, NaN before the
     /// numbers (NaNSemantics.sortOrders).
     let private linqSortOrders (keyType: Type) (keyExpr: ScalarExpr) (isDesc: bool) =
@@ -756,17 +763,31 @@ module AggTranslator =
                             ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
                             CompilationScope.Current.RecordUdf(sprintf "%s: %s" methodName (expr.ToString()))
 
+                            // The engine calls the callback with empty inputs over no groups (a query of no rows), to learn the output.
+                            // Only a group of GroupBy is never empty, not the sequence of a GroupJoin.
+                            let rec groupOf (e: Expression) : ParameterExpression option =
+                                match unwrap e with
+                                | :? ParameterExpression as p -> Some p
+                                | :? MethodCallExpression as m when isNull m.Object && m.Arguments.Count > 0 -> groupOf m.Arguments.[0]
+                                | _ -> None
+                            let neverEmpty =
+                                returnsScalar
+                                && dynArgs
+                                   |> List.forall (fun (a, _) ->
+                                       groupOf a |> Option.exists (fun p -> ScopeNavigation.isGroupingType p.Type)
+                                       && (|GroupSeqChain|_|) groupParamName a |> Option.exists keepsAnElement)
+
                             if dynCount = 1 then
                                 let argExpr, scalarArg = dynArgs.[0]
                                 let userFunc = OperatorAndUdfTranslator.compileSingleArgUdfDelegate argExpr expr
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregationSingle(userFunc, argExpr.Type, expr.Type)
+                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregationSingle(userFunc, argExpr.Type, expr.Type, neverEmpty)
                                 Some(ScalarExpr.Udf(methodName, [ scalarArg ], retPlType, UdfInvoker.GroupSingleBatch(box arrowCallback, expr.Type, returnsScalar)))
 
                             // The callback of several sequences gives one value for each group (not those of `g.Concat(g)`).
                             elif dynCount > 1 && returnsScalar then
                                 let userFunc = OperatorAndUdfTranslator.compileMultiArgUdfDelegate dynArgs expr
                                 let inputTypes = dynArgs |> List.map (fun (a, _) -> a.Type) |> List.toArray
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregationMulti(userFunc, inputTypes, expr.Type)
+                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregationMulti(userFunc, inputTypes, expr.Type, neverEmpty)
                                 let scalarArgs = dynArgs |> List.map snd
                                 Some(ScalarExpr.Udf(methodName, scalarArgs, retPlType, UdfInvoker.GroupMultiBatch(box arrowCallback, expr.Type, returnsScalar)))
                             else

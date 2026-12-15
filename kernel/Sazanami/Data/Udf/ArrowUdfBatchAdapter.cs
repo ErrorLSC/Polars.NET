@@ -222,19 +222,32 @@ public static class ArrowUdfBatchAdapter
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => elements.GetEnumerator();
     }
 
+    /// <summary>A result of one null: what the engine gets for the empty group it asks about to learn the output.</summary>
+    private static IArrowArray NoGroup([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type outputType)
+    {
+        var buffer = ArrowColumnBufferFactory.Create(outputType, 1);
+        buffer.Add(null);
+        return buffer.BuildArray();
+    }
+
     /// <summary>
     /// Adapts a single-parameter delegate (object? -> object?) into an Arrow group aggregation function.
     /// Receives an Arrow array representing group elements and returns a 1-element Arrow array containing the scalar result.
+    /// With <paramref name="neverEmpty"/> (the input holds every element of the group, and a group has one at least), an
+    /// empty input is the engine's call over no groups (a query of no rows), and the user's function is not called with it.
     /// </summary>
     public static Func<IArrowArray, IArrowArray> CreateGroupAggregationSingle(
         Func<object?, object?> userFunc,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.Interfaces)]
         Type inputArgType,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
-        Type outputType)
+        Type outputType,
+        bool neverEmpty = false)
     {
         return inputArray =>
         {
+            if (neverEmpty && inputArray.Length == 0)
+                return NoGroup(outputType);
             object? arg = ConvertArrowToArgument(inputArray, inputArgType);
             object? result = userFunc(arg);
             if (result is IArrowArray arrowArr)
@@ -251,17 +264,22 @@ public static class ArrowUdfBatchAdapter
     /// Adapts a multi-parameter delegate (object?[] -> object?) into a multi-column Arrow group aggregation function.
     /// Receives Arrow arrays representing group elements for each column and returns a 1-element Arrow array containing the scalar result.
     /// </summary>
+    /// With <paramref name="neverEmpty"/> (as in <see cref="CreateGroupAggregationSingle"/>, for every input), empty inputs
+    /// are the engine's call over no groups.
     public static Func<IReadOnlyList<IArrowArray>, IArrowArray> CreateGroupAggregationMulti(
         Func<object?[], object?> userFunc,
         Type[] inputArgTypes,
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
-        Type outputType)
+        Type outputType,
+        bool neverEmpty = false)
     {
         int colCount = inputArgTypes.Length;
         return arrays =>
         {
             if (arrays.Count == 0)
                 throw new ArgumentException("At least one input array is required for multi-column group aggregation UDF.", nameof(arrays));
+            if (neverEmpty && arrays.All(static a => a.Length == 0))
+                return NoGroup(outputType);
 
             var rowArgs = new object?[colCount];
             for (int c = 0; c < colCount; c++)

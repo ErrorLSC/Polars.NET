@@ -67,6 +67,14 @@ public static class ArrowTypeResolver
         Type type)
         => ResolveArrowType(type, strict: true, []);
 
+    /// <summary>What a Nullable, an F# option or a value option holds; null for another type.</summary>
+    private static Type? OptionalPayload(Type type) =>
+        Nullable.GetUnderlyingType(type)
+        ?? (type.IsGenericType && type.GetGenericTypeDefinition() is var definition
+            && (definition == typeof(FSharpOption<>) || definition == typeof(FSharpValueOption<>))
+                ? type.GetGenericArguments()[0]
+                : null);
+
     /// <summary>
     /// Maps a .NET type to its Arrow type. A type without an Arrow representation maps to a string type, or,
     /// when <paramref name="strict"/>, to null, which then also makes every enclosing type null.
@@ -79,6 +87,9 @@ public static class ArrowTypeResolver
         bool strict,
         Stack<Type> enclosing)
     {
+        // An option of an option has no layout: one null tells None from Some None no more.
+        if (strict && OptionalPayload(type) is { } payload && OptionalPayload(payload) is not null) return null;
+
         // Nullable<T>, F# option and value option are stored as their value, or null.
         Type coreType = ClrTypeHelper.UnwrapCoreType(type);
 

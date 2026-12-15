@@ -581,6 +581,10 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * A `let` that names several values at once (`let key = new { x.Item, x.Store }`) kept the query out of the engine. It runs natively: its members anywhere, and the whole as a group key, a join key, the partition of a window (`x.Amount.Shift(1).Over(key, x.Week)`) or a part of the result. `DistinctBy` and grouping sets over such rows are still refused.
 * `x.Value.Quantile(0.95, method)` over rows or a window ignored `method` and took `Nearest`; over a group it did not.
 * A query whose result is a value built by a constructor (`Select(r => new DateTime(r.Date, r.Time))`, also as the result of a `GroupBy`) gave the constructor's first argument alone: the time was lost, `new DateTimeOffset(r.Time, offset)` was hours off, and `new DateTime(r.Year, r.Month, r.Day, r.Hour, 0, 0)` failed with an `InvalidCastException`. Constructors that are not translated run on the client in a final `Select`, and are refused elsewhere.
+* F#: a query whose result or key holds a union (`select (Ok x.Id)`, a `Choice`, a union of your own) is refused, naming the union, and made in .NET where client evaluation is allowed. It failed while reading the rows ("No member of FSharpResult`2 ... has a column of its name").
+* **F#: an option of an option was read as one option, silently**: `select (x.Maybe |> Option.map (fun p -> p.Y))` gave `None` for `Some None`. A query whose result or key holds one is refused, naming the type; inside a condition it runs in .NET or is refused.
+* F#: a `Set` made in a query (`Set.ofList x.Tags`, `g |> Seq.map (fun x -> x.T) |> Set.ofSeq`) is read as a set; it failed while reading the rows. `Option.toList` of a record option (`[ x.At ] @ Option.toList x.Maybe`) failed in the engine.
+* A managed callback over a group that reads an element (`g.Contains(g.First())`) failed with "Sequence contains no elements" over no rows: the engine called it once for no group at all.
 
 ## Rows as objects
 

@@ -805,9 +805,9 @@ module internal WindowAndMethodTranslator =
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx args.Head)
             |> Option.map (fun x ->
                 ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, x), ScalarExpr.Literal(LiteralValue.Int32 0), ScalarExpr.Literal(LiteralValue.Int32 1)))
-        // Some x: the option's column holds x itself.
+        // Some x: the option's column holds x itself; not an option of an option, whose Some None that would read as None.
         elif args.Length = 1 && (m.Name = "Some" || m.Name = "NewValueSome") && isOptionType m.DeclaringType then
-            eval ctx args.Head
+            if isOptionType args.Head.Type then None else eval ctx args.Head
         elif isIntegerPower m then
             match args[args.Length - 2], PartialEvaluator.tryEvaluate args[args.Length - 1] with
             | x, Some(:? int as n) when n >= 1 && n <= maxExpandedExponent -> eval ctx x |> Option.bind (fun s -> translateIntegerPower s x.Type n)
@@ -840,10 +840,13 @@ module internal WindowAndMethodTranslator =
             | _ -> None
         elif not (isNull effectiveTarget) && m.Name = "Shift" then
             translateShiftMethod eval ctx effectiveTarget effectiveArgs
+        // A sequence listed is the same list; not F#'s Option.toList, whose target is an option.
         elif
             (m.Name = "ToArray" || m.Name = "ToList" || m.Name = "AsEnumerable")
             && effectiveArgs.IsEmpty
             && not (isNull effectiveTarget)
+            && not (isOptionType effectiveTarget.Type)
+            && not (isNull (ClrTypeHelper.TryGetEnumerableElementType effectiveTarget.Type))
         then
             eval ctx effectiveTarget
 

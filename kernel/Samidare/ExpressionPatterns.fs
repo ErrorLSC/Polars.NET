@@ -118,6 +118,9 @@ module internal ExpressionPatterns =
         && call.Type.GetGenericTypeDefinition() = typedefof<option<_>>
         && not call.Arguments.[0].Type.IsValueType
         && not (Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType call.Arguments.[0].Type)
+        // An option of an option is not the object: its Some None is no None.
+        && (match Kaminari.Sazanami.Marshalling.ClrTypeHelper.GetOptionalInfo call.Arguments.[0].Type with
+            | struct (_, kind) -> kind = Kaminari.Sazanami.Marshalling.OptionalKind.None)
 
     let rec internal unwrap (expr: Expression) : Expression =
         match expr with

@@ -190,3 +190,43 @@ module QueryShapeTests =
     [<Fact>]
     let ``A union a let holds and the result leaves out is not refused`` () =
         check (fun s _ -> query { for x in s do let shape = (x.Id, (if x.K > 1 then Box x.K else Dot)) in select (fst shape) })
+
+    /// The query over the items gives what it gives in memory, or is refused: never another value.
+    let private sameOrRefusedItems (query: IQueryable<QshItem> -> IQueryable<'T>) =
+        use frame = DataFrame.ofRecords items
+        match (try Some(shown (query (frame.AsQueryable<QshItem>()))) with :? Polars.NET.Core.Exceptions.PolarsPushdownException -> None) with
+        | Some native -> Assert.Equal<string list>(shown (query (items.AsQueryable())), native)
+        | None -> ()
+
+    [<Fact>]
+    let ``An option of an option is refused, as its Some None would read as None`` () =
+        use frame = DataFrame.ofRecords items
+        let refusal =
+            Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
+                query { for x in frame.AsQueryable<QshItem>() do select (x.Id, x.Maybe |> Option.map (fun p -> p.Y)) } |> List.ofSeq |> ignore)
+        Assert.True(refusal.Message.Contains "option of an option (string option option)", refusal.Message)
+        sameOrRefusedItems (fun s -> query { for x in s do where ((x.Maybe |> Option.map (fun p -> p.Y)).IsSome); select x.Id })
+        sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, (x.Maybe |> Option.map (fun p -> p.Y)) = Some None) })
+        sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, x.Maybe |> Option.map (fun p -> p.Y) |> Option.isSome) })
+
+    [<Fact>]
+    let ``Sets made in a query`` () =
+        sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, Set.ofList x.Tags) })
+        sameOrRefusedItems (fun s -> query { for x in s do select (Set.ofList (x.K :: x.Nums)) })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g |> Seq.map (fun x -> x.T) |> Set.ofSeq) })
+
+    [<Fact>]
+    let ``A list of a row's record and its option`` () =
+        sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, [ x.At ] @ Option.toList x.Maybe) })
+        sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, Option.toList x.Maybe) })
+
+    /// The number of elements, which an empty sequence has too.
+    let private sizeOf (shops: seq<QshShop>) = Seq.length shops + 100
+
+    [<Fact>]
+    let ``A callback over a group is not called for a query of no rows, one over a group join is`` () =
+        use none = DataFrame.ofRecords ([||]: QshRow array)
+        let first (s: IQueryable<QshRow>) = query { for x in s do groupBy x.K into g; select (g.Key, g.Contains(g.First()), (g |> Seq.maxBy (fun x -> x.Id)).Id) }
+        Assert.Empty(first (none.AsQueryable<QshRow>()) |> List.ofSeq)
+        check (fun s y -> query { for x in s do groupJoin k in y on (x.K = k.Id) into ks; select (x.Id, sizeOf ks) })
+        check (fun s y -> query { for x in s do where (x.K > 5); groupJoin k in y on (x.K = k.Id) into ks; select (x.Id, sizeOf ks) })

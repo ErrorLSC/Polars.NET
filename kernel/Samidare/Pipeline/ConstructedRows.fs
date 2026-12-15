@@ -10,30 +10,44 @@ open Kaminari.Samidare.ExpressionPatterns
 
 /// Steps after a selection of objects whose constructor computes their members (ConstructorMembers): the engine would read what
 /// the constructor was given. A selection that ends the query is right, as each object is made by its constructor.
-/// Values of an F# union (other than an option or a list) the engine holds nowhere: a selection or a key of one is refused.
+/// Values of an F# union (other than an option or a list), and options of options, the engine holds nowhere: a selection
+/// or a key of one is refused.
 module internal ConstructedRows =
 
-    let private unions = ConcurrentDictionary<Type, Type option>()
+    /// What the engine holds no value of.
+    type Unheld =
+        /// An F# union other than an option, a value option or a list.
+        | Union of union: Type
+        /// An option of an option (or of a Nullable): one null stands for both `None` and `Some None`.
+        | OptionOfOption of option: Type
 
-    /// The F# union other than an option, a value option or a list that a value of `t` holds: `t` itself, or one in its
-    /// members, elements or options.
-    let unionIn (t: Type) : Type option =
-        let isGeneric (definition: Type) (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = definition
+    let private unheld = ConcurrentDictionary<Type, Unheld option>()
+
+    let private isGeneric (definition: Type) (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = definition
+
+    let private isOption (t: Type) = isGeneric typedefof<option<_>> t || isGeneric typedefof<voption<_>> t
+
+    /// What a value of `t` holds that the engine holds no value of: `t` itself, or one in its members, elements or options.
+    let unheldIn (t: Type) : Unheld option =
         // The user's types, and the objects an F# query carries its tuples in between steps (AnonymousObject).
         let isUsers (t: Type) =
             let assembly = t.Assembly.GetName().Name
             t.Namespace = "Microsoft.FSharp.Linq.RuntimeHelpers"
             || not (assembly = "FSharp.Core" || assembly.StartsWith("System", StringComparison.Ordinal) || assembly = "mscorlib")
-        let rec find (seen: Type list) (t: Type) : Type option =
-            if isNull t || List.contains t seen || ClrTypeHelper.IsScalarType t then
+        let rec find (seen: Type list) (t: Type) : Unheld option =
+            if isNull t || List.contains t seen then
+                None
+            elif isOption t && (isOption t.GenericTypeArguments[0] || not (isNull (Nullable.GetUnderlyingType t.GenericTypeArguments[0]))) then
+                Some(OptionOfOption t)
+            elif ClrTypeHelper.IsScalarType t then
                 None
             else
                 let seen = t :: seen
                 let within (types: Type seq) = types |> Seq.tryPick (find seen)
-                if isGeneric typedefof<option<_>> t || isGeneric typedefof<voption<_>> t || isGeneric typedefof<list<_>> t then
+                if isOption t || isGeneric typedefof<list<_>> t then
                     within t.GenericTypeArguments
                 elif FSharpType.IsUnion(t, Reflection.BindingFlags.Public ||| Reflection.BindingFlags.NonPublic) then
-                    Some t
+                    Some(Union t)
                 elif not (isNull (Nullable.GetUnderlyingType t)) then
                     None
                 else
@@ -42,20 +56,36 @@ module internal ConstructedRows =
                     | null when isUsers t -> within [ for p in ClrTypeHelper.GetModelProperties t -> p.PropertyType ]
                     | null -> None
                     | element -> find seen element
-        unions.GetOrAdd(t, find [])
+        unheld.GetOrAdd(t, find [])
 
-    /// How the query names a union type: `Result`, `Choice`, `Shape`.
-    let private unionName (t: Type) =
-        let name = match t.Name.IndexOf '`' with -1 -> t.Name | tick -> t.Name.Substring(0, tick)
-        if t.Assembly = typeof<option<int>>.Assembly && name.StartsWith("FSharp", StringComparison.Ordinal) then name.Substring 6 else name
+    /// How the query names a type: `Result`, `Choice`, `Shape`, `string option option`.
+    let rec private nameOf (t: Type) =
+        if isOption t then
+            let kind = if isGeneric typedefof<option<_>> t then "option" else "voption"
+            $"{nameOf t.GenericTypeArguments[0]} {kind}"
+        elif not (isNull (Nullable.GetUnderlyingType t)) then
+            $"Nullable<{nameOf (Nullable.GetUnderlyingType t)}>"
+        elif t = typeof<string> then "string"
+        elif t = typeof<int> then "int"
+        elif t = typeof<int64> then "int64"
+        elif t = typeof<float> then "float"
+        elif t = typeof<bool> then "bool"
+        elif t = typeof<decimal> then "decimal"
+        else
+            let name = match t.Name.IndexOf '`' with -1 -> t.Name | tick -> t.Name.Substring(0, tick)
+            if t.Assembly = typeof<option<int>>.Assembly && name.StartsWith("FSharp", StringComparison.Ordinal) then name.Substring 6 else name
 
-    let private unionRefusal (union: Type) (asKey: bool) =
-        let made = unionName union
+    let private unheldRefusal (what: Unheld) (asKey: bool) =
         LinqStage.Refused(
-            if asKey then
-                $"A key holding an F# union ({made}) is not translated: the engine holds no union values. Group by the plain values the union is made of, or insert '.AsSeq()' before the step to run it in .NET."
-            else
-                $"A selection of an F# union ({made}) is not translated: the engine holds no union values. Select a record or the plain values and make the {made} after the query, or insert '.AsSeq()' before the selection to make it in .NET.")
+            match what, asKey with
+            | Union union, true ->
+                $"A key holding an F# union ({nameOf union}) is not translated: the engine holds no union values. Group by the plain values the union is made of, or insert '.AsSeq()' before the step to run it in .NET."
+            | Union union, false ->
+                let made = nameOf union
+                $"A selection of an F# union ({made}) is not translated: the engine holds no union values. Select a record or the plain values and make the {made} after the query, or insert '.AsSeq()' before the selection to make it in .NET."
+            | OptionOfOption option, _ ->
+                let place = if asKey then "A key holding" else "A selection of"
+                $"{place} an option of an option ({nameOf option}) is not translated: the engine has one null for a value, which would read Some None as None. Select the inner option and whether the outer one is Some (o.IsSome) apart, or insert '.AsSeq()' before the step to run it in .NET.")
 
     /// The object made by the lambda of a key or a result, if its constructor computes its members.
     let private altering (l: LambdaExpression) = ConstructorMembers.tryAltering l.Body
@@ -65,7 +95,7 @@ module internal ConstructedRows =
             $"The constructor of {made.Type.Name} gives its members other values than its arguments, which the engine does not know. Do the steps before the selection of {made.Type.Name}, or select the plain values."
 
     /// The stages with the first one refused that reads the members of such objects (a key made of one, or what follows a
-    /// selection of them), that keys by a union or whose selection makes the query's elements of one.
+    /// selection of them), that keys by a value the engine does not hold (Unheld) or whose selection makes the query's elements of one.
     let refuseAltered (stages: LinqStage list) : LinqStage list =
         let keyLambda =
             function
@@ -88,12 +118,12 @@ module internal ConstructedRows =
             | [] -> []
             | stage :: rest ->
                 let key, result = keyLambda stage, resultLambda stage
-                let returnedUnion (l: LambdaExpression) = unionIn l.ReturnType
-                // A union a selection makes that a later one leaves out (a let's value) is never read.
+                let returnedUnheld (l: LambdaExpression) = unheldIn l.ReturnType
+                // What a selection makes that a later one leaves out (a let's value) is never read.
                 let makesResult = rest |> List.forall (fun later -> (resultLambda later).IsNone)
-                match Option.bind returnedUnion key, result |> Option.filter (fun _ -> makesResult) |> Option.bind returnedUnion with
-                | Some union, _ -> unionRefusal union true :: stage :: rest
-                | None, Some union -> unionRefusal union false :: stage :: rest
+                match Option.bind returnedUnheld key, result |> Option.filter (fun _ -> makesResult) |> Option.bind returnedUnheld with
+                | Some what, _ -> unheldRefusal what true :: stage :: rest
+                | None, Some what -> unheldRefusal what false :: stage :: rest
                 | None, None ->
                     match Option.bind altering key, Option.bind altering result with
                     | Some made, _ -> refusal made :: stage :: rest
