@@ -395,6 +395,65 @@ public static class Scalars
     }
 
     /// <summary>
+    /// How the engine's time grows with the size of one expression that repeats a part: f(e) = e &gt; 0 ? e + 1 : e * 2
+    /// nested k times holds the innermost part 3^k times. Inline (one expression) against each level computed once as a
+    /// column first (with_columns), over a few rows (planning) and a million (running): <c>scalars-bench</c>.
+    /// </summary>
+    public static void Bench()
+    {
+        static Polars.CSharp.Expr Level(Polars.CSharp.Expr e) => Polars.CSharp.Polars.IfElse(e > 0, e + 1, e * 2);
+        foreach (int rows in (int[])[6, 1_000_000])
+        {
+            using var frame = DataFrame.FromColumns(new { a = Enumerable.Range(0, rows).Select(i => (i % 7) - 3).ToArray() });
+            long size = 1;
+            for (int k = 1; k <= 9; k++)
+            {
+                size = 3 * size + 7;
+                double Time(Func<LazyFrame> make)
+                {
+                    var first = System.Diagnostics.Stopwatch.StartNew();
+                    using (var warm = make().Collect()) { }
+                    // A case of seconds is measured once.
+                    if (first.ElapsedMilliseconds > 2000) return first.Elapsed.TotalMilliseconds;
+                    List<double> runs = [];
+                    var budget = System.Diagnostics.Stopwatch.StartNew();
+                    while (runs.Count < 3 || runs.Count < 30 && budget.ElapsedMilliseconds < 1500)
+                    {
+                        var watch = System.Diagnostics.Stopwatch.StartNew();
+                        using (var done = make().Collect()) { }
+                        runs.Add(watch.Elapsed.TotalMilliseconds);
+                    }
+                    runs.Sort();
+                    return runs[runs.Count / 2];
+                }
+                double hoisted = Time(() =>
+                {
+                    var lf = frame.Lazy();
+                    var previous = Polars.CSharp.Polars.Col("a");
+                    for (int i = 1; i <= k; i++)
+                    {
+                        lf = lf.WithColumns(Level(previous).Alias($"t{i}"));
+                        previous = Polars.CSharp.Polars.Col($"t{i}");
+                    }
+                    return lf.Select(previous.Alias("v"));
+                });
+                double inline = double.NaN;
+                if (size < 3_000_000)
+                {
+                    inline = Time(() =>
+                    {
+                        var e = Polars.CSharp.Polars.Col("a");
+                        for (int i = 1; i <= k; i++) e = Level(e);
+                        return frame.Lazy().Select(e.Alias("v"));
+                    });
+                }
+                Console.WriteLine($"rows {rows,9} k {k} nodes {size,9}: inline {inline,10:F2} ms  hoisted {hoisted,8:F2} ms");
+                if (inline > 20_000) break;
+            }
+        }
+    }
+
+    /// <summary>
     /// Hand-written cases, each over the engine and in memory, with how long it took: <c>scalars-probe</c>. Kept for what is
     /// open (2026-12-15): an expression instance used in two places (as expression builders make) grows its translation
     /// by the paths through it (shared 4: 14 s), and checked arithmetic under repeated values still costs seconds.
