@@ -546,7 +546,7 @@ module internal SqlQueries =
                     let bound =
                         if not (LogicalPlanOps.containsSubqueries bound.Plan) then bound
                         else
-                            let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = t.SupportsAssertions }
+                            let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = t.SupportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> t.Sources) }
                             match Passes.Decorrelation.tryPlan options bound.Plan with
                             | Ok plan -> { bound with Plan = plan }
                             | Error _ -> bound
@@ -1401,7 +1401,7 @@ module internal SqlQueries =
                     seen.[c.Name] <- 1
                     c.Name)
         let plan = LogicalPlan.Project(bound.Plan, List.map2 (fun name (c: SqlOutput) -> name, col c.Internal) names bound.Columns)
-        let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = supportsAssertions }
+        let options: Passes.Decorrelation.Options = { Fresh = t.Fresh; SupportsAssertions = supportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> t.Sources) }
         match Passes.Decorrelation.tryPlan options (unshareSelectingBranches (shareJoinCores t plan)) with
         | Ok plan -> { Plan = unshareSingle plan; Sources = t.Sources; Columns = List.map2 (fun name (c: SqlOutput) -> name, c.Type) names bound.Columns }
         | Error reason -> raise (SqlException($"This subquery is not supported: {reason}", text, query.Span, None))

@@ -714,7 +714,7 @@ module internal JoinStages =
                 continueWith (fallback state) rowShape tail
             | Some defaults ->
             let joinWith (suffix: string) =
-                let options: Passes.Decorrelation.Options = { Fresh = scope.FreshName; SupportsAssertions = scope.Backend.SupportsAssertions }
+                let options: Passes.Decorrelation.Options = { Fresh = scope.FreshName; SupportsAssertions = scope.Backend.SupportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> match scope.Sources with Some sources -> sources () | None -> [||]) }
                 let leftColSet = Set.ofList leftCols
                 let mutable refused = false
                 let joined =

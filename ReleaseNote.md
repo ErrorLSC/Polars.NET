@@ -589,6 +589,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * A value of the whole group in a step within it (`g.Where(x => x.V > g.Average(z => z.V))`, `g.OrderBy(x => x.V - g.Min(z => z.V))`) is computed by the engine. It was refused; a `Count` with such a condition ran as a managed callback.
 * A row that holds entities is a key itself (`GroupBy(p => p)` of `new { x.K, Shop = k }` after a join, the shop possibly missing). It failed.
 * `ValueTuple.Create(g, x)` with a group failed with an `ArgumentException` of the compiler; it is read as its constructor. A method of your own that takes the group is refused.
+* **How many rows of a group are above or below a row is a rank, not a join**: `g.Count(z => z.V > x.V)` over the rows of a group, the subquery `q.Count(z => z.K == x.K && z.V < x.V)` and its SQL (`(SELECT count(*) FROM t z WHERE z.k = t.k AND z.v > t.v)`), with `<`, `<=`, `>` or `>=` of one column of the same rows. The group was joined with itself, which grew with the square of its size: with groups of 1000 among 200,000 rows, 270 ms; now 3 ms.
 
 ## Rows as objects
 

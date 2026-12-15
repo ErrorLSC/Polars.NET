@@ -312,4 +312,17 @@ public class SqlEndToEndTests
         var difference = TpcdsSqlResultTests.Difference(expected, actual);
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
+
+    /// How many rows of a row's group are above or below it, as DuckDB counts them: a rank in the group, not a join of
+    /// the group with itself. A null key matches nothing; NaN is the largest double and equals NaN.
+    [Fact]
+    public void Counts_above_and_below_a_row_of_its_group()
+    {
+        var (dir, catalog) = Data.Value;
+        const string text = "SELECT g, o, (SELECT count(*) FROM t z WHERE z.g = t.g AND z.o > t.o) AS a, (SELECT count(*) FROM t z WHERE z.g = t.g AND z.x <= t.x) AS b, (SELECT count(*) FROM t z WHERE z.k = t.k AND t.o > z.o) AS c, (SELECT count(*) FROM t z WHERE z.g = t.g AND z.x >= t.x) AS e FROM t ORDER BY g, o";
+        var expected = TpcdsSqlResultTests.DuckDbRows(dir, text);
+        var actual = TpcdsSqlResultTests.Run(catalog, text);
+        var difference = TpcdsSqlResultTests.Difference(expected, actual);
+        Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
+    }
 }

@@ -32,6 +32,7 @@ module internal TreeBuilder =
             }
         // Subqueries met while translating resolve their sequences over this compilation's sources.
         CompilationScope.Current.ResolveSequence <- Some env.ResolveSequence
+        CompilationScope.Current.Sources <- Some sources.ToArray
 
         let initState: CompiledLogicalQuery =
             {

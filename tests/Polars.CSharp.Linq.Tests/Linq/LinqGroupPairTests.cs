@@ -201,4 +201,32 @@ public class LinqGroupPairTests
         Same((q, y) => q.GroupBy(x => x.N).Select(g => new { g.Key, N = g.Count(x => x.V >= g.Max(z => z.V)), S = g.Where(x => x.D < g.Max(z => z.D)).Sum(x => x.V) }).ToList());
         Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, Above = g.Where(x => x.V * 2 > g.Sum(z => z.V)).Select(x => x.N).ToList(), Diffs = g.Select(x => x.V - g.Min(z => z.V)).ToList() }).ToList());
     }
+
+    /// <summary>How many rows of a group are above or below a row (<c>g.Count(z => z.V > x.V)</c>): its rank in the group.</summary>
+    [Fact]
+    public void Counts_above_and_below_a_row_are_its_rank()
+    {
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, A = g.Count(z => z.V > x.V), B = g.Count(z => z.V >= x.V), C = g.Count(z => z.V < x.V), D = g.Count(z => z.V <= x.V) }).ToList());
+        Same((q, y) => (from g in q.GroupBy(x => x.N) from x in g select new { x.Id, A = g.Count(z => x.V < z.V), B = g.Count(z => x.V >= z.V) }).ToList());
+        // NaN compares with nothing; a null with nothing either.
+        Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, A = g.Count(z => z.D > x.D), B = g.Count(z => z.D <= x.D), C = g.Count(z => z.O > x.O), D = g.Count(z => z.O <= x.O) }).ToList());
+        // A subquery of the same rows, also filtered alike; one over other rows than the outer ones.
+        Same((q, y) => q.Select(x => new { x.Id, C = q.Count(z => z.K == x.K && z.V > x.V) }).ToList());
+        Same((q, y) => q.Where(x => x.V > 2).Select(x => new { x.Id, C = q.Where(z => z.V > 2).Count(z => z.K == x.K && z.V <= x.V) }).ToList());
+        Same((q, y) => q.Where(x => x.V > 2).Select(x => new { x.Id, C = q.Count(z => z.K == x.K && z.V > x.V) }).ToList());
+        // A key that may be null: C#'s == matches null with null.
+        Same((q, y) => q.Select(x => new { x.Id, C = q.Count(z => z.O == x.O && z.V < x.V) }).ToList());
+        Same((q, y) => q.Select(x => new { x.Id, C = q.Count(z => z.K == x.K && z.N == x.N && z.D >= x.D) }).ToList());
+    }
+
+    [Fact]
+    public void A_count_above_a_row_is_a_rank_not_a_join()
+    {
+        using var rows = DataFrame.From<X>(Rows);
+        var counts = from g in rows.AsQueryable<X>().GroupBy(x => x.K) from x in g select new { x.Id, C = g.Count(z => z.V > x.V) };
+        var plan = ((Kaminari.Samidare.IQueryExplainable)counts).InspectPlan(true);
+        Assert.False(plan.IsFullFallback || plan.HasClientPredicates || plan.HasClientProjection || plan.HasUdf, plan.FormatReport());
+        Assert.Contains("rank", plan.NativePlan);
+        Assert.DoesNotContain("JOIN", plan.NativePlan);
+    }
 }

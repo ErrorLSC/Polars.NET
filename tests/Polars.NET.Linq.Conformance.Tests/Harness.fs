@@ -81,7 +81,7 @@ module Conformance =
         let fresh (hint: string) =
             n <- n + 1
             $"__sq{n}_{hint}"
-        Kaminari.Samidare.IR.Passes.Decorrelation.tryPlan { Fresh = fresh; SupportsAssertions = true } plan
+        Kaminari.Samidare.IR.Passes.Decorrelation.tryPlan { Fresh = fresh; SupportsAssertions = true; CanonicalSlot = id } plan
 
     /// Then the plan's types are resolved (EnumResolution), as every frontend's compilation does: enum columns, .NET
     /// conversions, and casts of text to temporal types become what engines run.

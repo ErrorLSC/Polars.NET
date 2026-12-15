@@ -45,7 +45,20 @@ module internal Decorrelation =
             /// Whether the backend can raise (AssertCount): a scalar subquery that is not an aggregate needs it to
             /// fail on several rows.
             SupportsAssertions: bool
+            /// The first slot reading the same table as a slot: two scans of these read the same rows.
+            CanonicalSlot: int -> int
         }
+
+    /// The first of the sources (as they are when asked) that reads the same table as each slot.
+    let slotsAlike (sources: unit -> SourceBinding array) : int -> int =
+        fun slot ->
+            let all = sources ()
+            let identity (binding: SourceBinding) =
+                match binding with
+                | SourceBinding.Table table -> box table
+                | SourceBinding.InMemory(rows, _) -> box rows
+            if slot < 0 || slot >= all.Length then slot
+            else all |> Array.findIndex (fun b -> obj.ReferenceEquals(identity b, identity all.[slot]))
 
     exception private Unsupported of string
 
@@ -891,6 +904,123 @@ module internal Decorrelation =
             false
         , true)
 
+    // =========================================================================
+    // Counts of the rows of the same group above or below a row, as ranks
+    // =========================================================================
+
+    /// The rows of a plan as those of the plan below the steps that keep its rows (a projection of columns, an order, a
+    /// row index, added columns), and its columns that are one of that plan's unchanged, by that column's name. The plan
+    /// below is a scan, or a filter of one: a plan of other rows each time it is read (a sample) is never two equal plans.
+    let rec private rowsBelow (opts: Options) (plan: LogicalPlan) : (LogicalPlan * Map<string, string>) option =
+        let rowsBelow = rowsBelow opts
+        let without (names: string seq) (columns: Map<string, string>) = Seq.fold (fun (m: Map<string, string>) n -> m.Remove n) columns names
+        let own = columnsOf plan |> List.map (fun c -> c, c) |> Map.ofList
+        match plan with
+        // A scan as that of the first slot reading its table.
+        | LogicalPlan.Scan(LogicalPlanSource.Slot slot, schema) -> Some(LogicalPlan.Scan(LogicalPlanSource.Slot(opts.CanonicalSlot slot), schema), own)
+        | LogicalPlan.Scan _ -> Some(plan, own)
+        | LogicalPlan.Filter(input, predicate) when not (ScalarExprOps.containsSubquery predicate) ->
+            match rowsBelow input with
+            | Some((LogicalPlan.Scan _ as scan), _) -> Some(LogicalPlan.Filter(scan, predicate), own)
+            | _ -> None
+        | LogicalPlan.Project(input, projections) when projections |> List.forall (fun (_, e) -> match e with ScalarExpr.Column _ -> true | _ -> false) ->
+            rowsBelow input
+            |> Option.map (fun (below, columns) ->
+                below, projections |> List.choose (fun (name, e) -> match e with ScalarExpr.Column c -> columns.TryFind c |> Option.map (fun b -> name, b) | _ -> None) |> Map.ofList)
+        | LogicalPlan.WithColumns(input, added) -> rowsBelow input |> Option.map (fun (below, columns) -> below, without (List.map fst added) columns)
+        | LogicalPlan.WithRowIndex(input, name, _) -> rowsBelow input |> Option.map (fun (below, columns) -> below, without [ name ] columns)
+        | LogicalPlan.Sort(input, _) -> rowsBelow input
+        | _ -> None
+
+    /// Whether the engine ranks values of the type in their order: numbers, dates and times.
+    let private isRanked (t: LogicalType) =
+        match t with
+        | LogicalType.Arrow arrow ->
+            match arrow.TypeId with
+            | Apache.Arrow.Types.ArrowTypeId.Int8 | Apache.Arrow.Types.ArrowTypeId.Int16 | Apache.Arrow.Types.ArrowTypeId.Int32 | Apache.Arrow.Types.ArrowTypeId.Int64
+            | Apache.Arrow.Types.ArrowTypeId.UInt8 | Apache.Arrow.Types.ArrowTypeId.UInt16 | Apache.Arrow.Types.ArrowTypeId.UInt32 | Apache.Arrow.Types.ArrowTypeId.UInt64
+            | Apache.Arrow.Types.ArrowTypeId.HalfFloat | Apache.Arrow.Types.ArrowTypeId.Float | Apache.Arrow.Types.ArrowTypeId.Double
+            | Apache.Arrow.Types.ArrowTypeId.Date32 | Apache.Arrow.Types.ArrowTypeId.Date64 | Apache.Arrow.Types.ArrowTypeId.Timestamp
+            | Apache.Arrow.Types.ArrowTypeId.Time32 | Apache.Arrow.Types.ArrowTypeId.Time64 | Apache.Arrow.Types.ArrowTypeId.Duration -> true
+            | _ -> false
+        | _ -> false
+
+    /// `count(*)` of the rows of a subquery over the same rows as the outer plan, with each key (`inner.k = outer.k`) a
+    /// column the same on both sides, and one theta condition `inner.c op outer.c` of a column the same on both sides
+    /// (with .NET's guards against NaN, `c <= +inf`): for each outer row, how many of its group are above or below it.
+    /// That is its rank among the values of its group (partitioned by the keys), not a join of the group with itself.
+    /// Over the valid values S of the row's group (not null; not NaN where guarded) and the row's own value v in S:
+    /// `>` |S| - rank_max(v), `>=` |S| - rank_min(v) + 1, `<` rank_min(v) - 1, `<=` rank_max(v); 0 where v is not valid,
+    /// or a key is null and nulls do not match. None where the subquery is not of this form.
+    let private tryRankCount (opts: Options) (scope: int) (outer: LogicalPlan) (rows: LogicalPlan) (correlation: Correlation) (aggregates: ScalarExpr list) : ScalarExpr option =
+        let isInfinity (e: ScalarExpr) =
+            match e with
+            | ScalarExpr.Literal(LiteralValue.Float64 d) -> Double.IsPositiveInfinity d
+            | ScalarExpr.Literal(LiteralValue.Float32 f) -> Single.IsPositiveInfinity f
+            | _ -> false
+        let innerColumn (e: ScalarExpr) = match e with ScalarExpr.Column c -> Some c | _ -> None
+        let outerColumn (e: ScalarExpr) = match e with ScalarExpr.OuterColumn(s, c, _) when s = scope -> Some c | _ -> None
+        match aggregates, rowsBelow opts rows, rowsBelow opts outer with
+        | [ ScalarExpr.Aggregation(AggKind.Len, None, false) ], Some(innerRows, innerColumns), Some(outerRows, outerColumns) when innerRows = outerRows ->
+            let same (inner: string) (outer: string) =
+                match innerColumns.TryFind inner, outerColumns.TryFind outer with
+                | Some a, Some b -> a = b
+                | _ -> false
+            let comparisons, guards =
+                correlation.Theta |> List.partition (function ScalarExpr.Binary(BinaryOp.LtEq, _, bound) when isInfinity bound -> false | _ -> true)
+            // Each side of the comparison as the inner side's: `outer.c < inner.c` is `inner.c > outer.c`.
+            let compared =
+                match comparisons with
+                | [ ScalarExpr.Binary((BinaryOp.Gt | BinaryOp.GtEq | BinaryOp.Lt | BinaryOp.LtEq) as op, a, b) ] ->
+                    let flipped = function BinaryOp.Gt -> BinaryOp.Lt | BinaryOp.GtEq -> BinaryOp.LtEq | BinaryOp.Lt -> BinaryOp.Gt | _ -> BinaryOp.GtEq
+                    match innerColumn a, outerColumn b, innerColumn b, outerColumn a with
+                    | Some i, Some o, _, _ when same i o -> Some(op, i, o, a, b)
+                    | _, _, Some i, Some o when same i o -> Some(flipped op, i, o, b, a)
+                    | _ -> None
+                | _ -> None
+            let keys =
+                correlation.Keys
+                |> List.map (fun (i, o, nullsEqual) ->
+                    match innerColumn i, o with
+                    | Some ki, ScalarExpr.Column ko when same ki ko -> Some(ko, nullsEqual)
+                    | _ -> None)
+            match compared with
+            | Some(op, _, column, innerSide, outerSide) when keys |> List.forall Option.isSome && not keys.IsEmpty ->
+                let guarded =
+                    guards |> List.forall (function ScalarExpr.Binary(_, side, _) -> side = innerSide || side = outerSide | _ -> false)
+                let valueType = (SchemaInference.inferPlanSchema outer).TryFindField column |> Option.map (fun f -> f.DataType)
+                match valueType with
+                | Some t when guarded && isRanked t ->
+                    let keys = keys |> List.map Option.get
+                    let partition = keys |> List.map (fst >> ScalarExpr.Column)
+                    let value = ScalarExpr.Column column
+                    // .NET compares no NaN: guarded, a NaN is no value; unguarded, the engine's order ranks it last.
+                    let value =
+                        if guards.IsEmpty then value
+                        else ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNan, value), ScalarExpr.Literal(LiteralValue.Null t), value)
+                    let asLong (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+                    let rank (method: RankMethod) =
+                        asLong (ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.Rank(method, None), [ value; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32), partition, []))
+                    let valid = asLong (ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Count, Some value, false), partition, []))
+                    let one = ScalarExpr.Literal(LiteralValue.Int64 1L)
+                    let counted =
+                        match op with
+                        | BinaryOp.Gt -> ScalarExpr.Binary(BinaryOp.Subtract, valid, rank RankMethod.Max)
+                        | BinaryOp.GtEq -> ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Binary(BinaryOp.Subtract, valid, rank RankMethod.Min), one)
+                        | BinaryOp.Lt -> ScalarExpr.Binary(BinaryOp.Subtract, rank RankMethod.Min, one)
+                        | _ -> rank RankMethod.Max
+                    let zero = ScalarExpr.Literal(LiteralValue.Int64 0L)
+                    // No match for a row without a value, nor for a null key where nulls do not match.
+                    let unmatched =
+                        [ yield ScalarExpr.Unary(UnaryOp.IsNull, value)
+                          for key, nullsEqual in keys do
+                              if not nullsEqual then yield ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column key) ]
+                        |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b))
+                    Some(ScalarExpr.Cast(ScalarExpr.Conditional(unmatched, zero, counted), LogicalTypes.UInt32, false))
+                | _ -> None
+            | _ -> None
+        | _ -> None
+
     /// Attaches a group of subqueries with equal rows and correlation to the outer plan: the outer plan with one
     /// more column per distinct aggregate, and each subquery's replacement over those columns. `nested` replaces the
     /// subqueries of a plan (those inside the rows).
@@ -961,11 +1091,15 @@ module internal Decorrelation =
             values |> List.map (fun (a, name) -> a.Scope, selectByOuterOnly a (ScalarExpr.Column name))
         else
 
+        let ranked = if theta.IsEmpty then None else tryRankCount opts scope outer head.Rows correlation aggregates
         let joined =
             match keys, theta with
             | _, [] ->
                 let grouped = LogicalPlan.GroupBy(keyedRows, keyNames |> List.map ScalarExpr.Column, namedAggregates, None, false)
                 LogicalPlan.Join(outer, grouped, outerKeys, keyNames |> List.map ScalarExpr.Column, JoinKind.Left, None, JoinKeyCoalescing.Default, nullsEqual, true)
+            | _ when ranked.IsSome ->
+                // How many rows of the group are above or below each row: its rank in the group.
+                LogicalPlan.WithColumns(outer, [ (snd aggregateColumns.Head, ranked.Value) ])
             | _ ->
                 // Theta conditions: join the rows to each outer row, filter, and aggregate per outer row.
                 let rid = opts.Fresh "rid"

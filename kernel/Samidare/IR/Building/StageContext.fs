@@ -177,7 +177,7 @@ module internal StageContext =
                 let node = build t
                 if LogicalPlanOps.containsSubqueries node then
                     let options: Passes.Decorrelation.Options =
-                        { Fresh = scope.FreshName; SupportsAssertions = scope.Backend.SupportsAssertions }
+                        { Fresh = scope.FreshName; SupportsAssertions = scope.Backend.SupportsAssertions; CanonicalSlot = Passes.Decorrelation.slotsAlike (fun () -> match scope.Sources with Some sources -> sources () | None -> [||]) }
                     match Passes.Decorrelation.tryNode options node with
                     | Ok plan -> Some plan
                     | Error _ -> None

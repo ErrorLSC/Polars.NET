@@ -133,6 +133,9 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     /// Resolves a sequence expression into a plan over this compilation's sources (set by the compilation entry).
     member val ResolveSequence: (System.Linq.Expressions.Expression -> LogicalPlan option) option = None with get, set
 
+    /// The sources of this compilation as registered so far (set by the compilation entry): which slots read one table.
+    member val Sources: (unit -> SourceBinding array) option = None with get, set
+
     /// The innermost open scope. Throws if translation runs outside any scope.
     static member Current: CompilationScope =
         match CompilationScope.current with

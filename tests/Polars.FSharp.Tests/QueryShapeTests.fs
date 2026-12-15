@@ -240,3 +240,9 @@ module QueryShapeTests =
         check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g |> Seq.filter (fun x -> x.Id * 2 > g.Sum(fun z -> z.Id)) |> Seq.map (fun x -> x.Id) |> List.ofSeq) })
         sameOrRefusedItems (fun s -> query { for x in s do groupBy { X = x.K; Y = x.At.Y } into g; select (g.Key, g.Count()) })
         sameOrRefusedItems (fun s -> query { for x in s do groupBy (x.At, x.Maybe) into g; select (g.Key, g.Count()) })
+
+    [<Fact>]
+    let ``Counts above and below a row of its group`` () =
+        check (fun s _ -> query { for x in s do groupBy x.K into g; for x in g do select (x.Id, g.Count(fun z -> z.Id > x.Id), g.Count(fun z -> z.D <= x.D), g.Count(fun z -> z.D > x.D)) })
+        check (fun s _ -> query { for x in s do select (x.Id, query { for z in s do where (z.K = x.K && z.Id < x.Id); count }) })
+        check (fun s _ -> query { for x in s do groupBy x.K into g; for x in g do select (x.Id, g.Count(fun z -> z.N > x.N), g.Count(fun z -> z.N <= x.N)) })
