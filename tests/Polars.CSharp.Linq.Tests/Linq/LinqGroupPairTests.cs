@@ -110,6 +110,23 @@ public class LinqGroupPairTests
         Same((q, y) => (from g in q.GroupBy(x => x.K) from x in g select new { x.Id, R = g.Count(z => z.V > x.V) }).Select(p => p.Id * 10 + p.R).ToList());
     }
 
+    /// <summary>
+    /// Rows of each group cut by their places (Take, Skip, TakeLast, SkipLast) and read in order: the places order the rows at
+    /// the end, ties (equal values) and nulls included, and a later OrderBy orders them again.
+    /// </summary>
+    [Fact]
+    public void Places_within_groups_keep_the_order()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.OrderByDescending(x => x.V).Take(2)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.OrderBy(x => x.V).Skip(1)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).SelectMany(g => g.OrderByDescending(x => x.O).TakeLast(2)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).SelectMany(g => g.OrderBy(x => x.O).ThenByDescending(x => x.V).SkipLast(1)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).SelectMany(g => g.OrderByDescending(x => x.V).Take(3).Where(x => x.Id != 3)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).SelectMany(g => g.Take(2)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).SelectMany(g => g.OrderByDescending(x => x.V).Take(3).OrderBy(x => x.Id)).Select(x => x.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.N).SelectMany(g => g.OrderBy(x => x.V).Skip(1).Take(2), (g, x) => new { g.Key, x.Id }).ToList());
+    }
+
     [Fact]
     public void Values_of_a_group_read_the_element()
     {

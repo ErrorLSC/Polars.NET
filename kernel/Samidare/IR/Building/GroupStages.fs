@@ -374,8 +374,9 @@ module internal GroupStages =
         let ofGroup (value: ScalarExpr) (orders: SortOrder list) =
             ScalarExpr.Cast(ScalarExpr.Window(value, [ ScalarExpr.Column group ], orders), LogicalTypes.Int64, false)
         let count = ofGroup (ScalarExpr.Aggregation(AggKind.Len, None, false)) []
-        // `run` are the keys of the last OrderBy and its ThenBys, `ties` the order of the rows before it.
-        let rec apply (plan: LogicalPlan) (run: SortOrder list) (ties: SortOrder list) (selection: LambdaExpression option) (operators: LinqStage list) =
+        // `run` are the keys of the last OrderBy and its ThenBys, `ties` the order of the rows before it; `placed`, the column
+        // of the rows' places in their group in that order, when a Take or Skip computed them (a filter keeps them in order).
+        let rec apply (plan: LogicalPlan) (run: SortOrder list) (ties: SortOrder list) (placed: string option) (selection: LambdaExpression option) (operators: LinqStage list) =
             // The row's place in its group, from 1. The row number, the last key, counts down under a descending one: a window
             // by keys of one direction is several times faster than one by mixed directions.
             let place () =
@@ -386,19 +387,25 @@ module internal GroupStages =
                         run @ List.take (ties.Length - 1) ties @ [ { Expr = down; Descending = true; NullsLast = true } ]
                     | _ -> run @ ties
                 ofGroup (ScalarExpr.Function(ScalarFunction.CumCount, [ ScalarExpr.Column row; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32)) orders
-            let keep (comparison: BinaryOp) (place: ScalarExpr) (n: uint32) rest =
-                apply (LogicalPlan.Filter(plan, ScalarExpr.Binary(comparison, place, ScalarExpr.Literal(LiteralValue.Int64(int64 n))))) run ties selection rest
+            // The rows whose place (`within` the place column) compares to `n`; the places stay as a column, the sort key at the end.
+            let keep (comparison: BinaryOp) (within: ScalarExpr -> ScalarExpr) (n: uint32) rest =
+                let column = CompilationScope.Current.FreshName "place"
+                let placedPlan = LogicalPlan.WithColumns(plan, [ column, place () ])
+                let condition = ScalarExpr.Binary(comparison, within (ScalarExpr.Column column), ScalarExpr.Literal(LiteralValue.Int64(int64 n)))
+                apply (LogicalPlan.Filter(placedPlan, condition)) run ties (Some column) selection rest
             match operators with
             | [] ->
+                // One key where the order within a group is one integer (the rows' places, or the rows themselves): the group's
+                // first row in the high half and that integer in the low half (both below 2^32), unique, so no tie is left to the
+                // sort. An engine sorts by one integer several times faster than by several keys.
+                let packed (within: string) =
+                    let wide (column: string) = ScalarExpr.Cast(ScalarExpr.Column column, LogicalTypes.UInt64, false)
+                    let high = ScalarExpr.Binary(BinaryOp.Multiply, wide group, ScalarExpr.Literal(LiteralValue.UInt64(1UL <<< 32)))
+                    [ { SortOrder.Expr = ScalarExpr.Binary(BinaryOp.Add, high, wide within); Descending = false; NullsLast = false } ]
                 let orders =
-                    match run, ties with
-                    // The rows in their own order within a group: one key, the group's first row in the high half and the
-                    // row in the low half (row numbers are UInt32), unique, so no tie is left to the sort. An engine sorts
-                    // by one integer several times faster than by two.
-                    | [], [ { Expr = ScalarExpr.Column tie } ] when tie = row ->
-                        let wide (column: string) = ScalarExpr.Cast(ScalarExpr.Column column, LogicalTypes.UInt64, false)
-                        let high = ScalarExpr.Binary(BinaryOp.Multiply, wide group, ScalarExpr.Literal(LiteralValue.UInt64(1UL <<< 32)))
-                        [ { SortOrder.Expr = ScalarExpr.Binary(BinaryOp.Add, high, wide row); Descending = false; NullsLast = false } ]
+                    match placed, run, ties with
+                    | Some place, _, _ -> packed place
+                    | None, [], [ { Expr = ScalarExpr.Column tie } ] when tie = row -> packed row
                     | _ -> ascending group :: run @ ties
                 let ordered = LogicalPlan.Sort(plan, orders)
                 Some(LogicalPlan.Project(ordered, columns |> List.map (fun c -> c, ScalarExpr.Column c)), selection)
@@ -407,17 +414,17 @@ module internal GroupStages =
                 let filtered (condition: ScalarExpr) = LogicalPlan.Filter(plan, condition)
                 tryWithSubqueries predicate.Body translate filtered
                 |> Option.orElseWith (fun () -> translate () |> Option.map filtered)
-                |> Option.bind (fun plan -> apply plan run ties None rest)
+                |> Option.bind (fun plan -> apply plan run ties placed None rest)
             | LinqStage.Sort(key, isDesc, nullsLast, breaksTies) :: rest when selection.IsNone ->
                 RowStages.sortOrders (contextOf key) key isDesc nullsLast
                 |> Option.bind (fun orders ->
-                    if breaksTies then apply plan (run @ orders) ties None rest
-                    else apply plan orders (run @ ties) None rest)
-            | LinqStage.Project selector :: rest when selection.IsNone -> apply plan run ties (Some selector) rest
-            | LinqStage.Take n :: rest -> keep BinaryOp.LtEq (place ()) n rest
-            | LinqStage.Skip n :: rest -> keep BinaryOp.Gt (place ()) n rest
-            | LinqStage.TakeLast n :: rest -> keep BinaryOp.Lt (ScalarExpr.Binary(BinaryOp.Subtract, count, place ())) n rest
-            | LinqStage.SkipLast n :: rest -> keep BinaryOp.GtEq (ScalarExpr.Binary(BinaryOp.Subtract, count, place ())) n rest
+                    if breaksTies then apply plan (run @ orders) ties None None rest
+                    else apply plan orders (run @ ties) None None rest)
+            | LinqStage.Project selector :: rest when selection.IsNone -> apply plan run ties placed (Some selector) rest
+            | LinqStage.Take n :: rest -> keep BinaryOp.LtEq id n rest
+            | LinqStage.Skip n :: rest -> keep BinaryOp.Gt id n rest
+            | LinqStage.TakeLast n :: rest -> keep BinaryOp.Lt (fun place -> ScalarExpr.Binary(BinaryOp.Subtract, count, place)) n rest
+            | LinqStage.SkipLast n :: rest -> keep BinaryOp.GtEq (fun place -> ScalarExpr.Binary(BinaryOp.Subtract, count, place)) n rest
             | _ -> None
         let key = keySelector.Parameters.[0]
         tryExtractKeyScalars (StageContext.makeCtx rowShape key.Type key.Name plan) keySelector
@@ -426,7 +433,7 @@ module internal GroupStages =
             let numbered = LogicalPlan.WithRowIndex(plan, row, Some 0u)
             let grouped =
                 LogicalPlan.WithColumns(numbered, [ group, ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Min, Some(ScalarExpr.Column row), false), keys, []) ])
-            apply grouped [] [ ascending row ] None operators)
+            apply grouped [] [ ascending row ] None None operators)
 
     /// A lambda over a group and one of its rows as a lambda over the row alone, which gives the group's key. None when it
     /// reads more of the group.
