@@ -126,4 +126,5 @@ let ends: End[] =
         R.T(fun m t y -> m.Select(fun x -> x.P).Union(t.Select(fun x -> x.P)))
         R.T(fun m t y -> m.Select(fun x -> x.O).Concat(t.Select(fun x -> x.O)))
         R.T(fun m t y -> m.Select(fun x -> x.P).Except(t.Select(fun x -> x.P)))
+        R.T(fun m t y -> query { for x in m do select (if x.P.X > 1 then Ok x.Id else Error x.P.Y) })
     |]

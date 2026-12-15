@@ -1,3 +1,4 @@
+using Microsoft.FSharp.Core;
 using Polars.CSharp.Linq;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
@@ -282,6 +283,25 @@ public class LinqClientEvaluationPolicyTests
 
             using DataFrame dfCollected = lfResumed.Collect();
             Assert.Equal(2, dfCollected.Height);
+        }
+    }
+
+    [Fact]
+    [Trait("LINQ", "Fallback")]
+    public void An_FSharp_Union_Selected_Is_Refused_Or_Made_In_DotNet()
+    {
+        using var df = CreateSampleDf();
+        static IQueryable<FSharpResult<int, string>> Results(IQueryable<UdfEmployee> rows) => rows
+            .Where(e => e.Age > 24)
+            .Select(e => e.Age > 30 ? FSharpResult<int, string>.NewOk(e.Age) : FSharpResult<int, string>.NewError(e.Name));
+
+        var refusal = Assert.Throws<PolarsPushdownException>(() => Results(df.AsQueryable<UdfEmployee>()).ToList());
+        Assert.Contains("F# union (Result)", refusal.Message);
+
+        using (Pl.Config.SetClientEvaluationPolicy(ClientEvaluationPolicy.Allow).BeginScope())
+        {
+            UdfEmployee[] rows = [new("Alice", 30, 60000), new("Bob", 25, 45000), new("Charlie", 40, 80000), new("David", 22, 35000)];
+            Assert.Equal(Results(rows.AsQueryable()).ToList(), Results(df.AsQueryable<UdfEmployee>()).ToList());
         }
     }
 }

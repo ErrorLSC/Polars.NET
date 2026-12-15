@@ -16,6 +16,10 @@ type QshItem = { Id: int; K: int; Tags: string list; Nums: int list; At: QshPair
 
 type QshMade = { Id: int; P: QshPair; O: QshPair option; G: int * string }
 
+type QshShape =
+    | Dot
+    | Box of Side: int
+
 /// Shapes of F# queries the fuzzer (Polars.FSharp.Linq.Fuzz) found wrong or refused, against the same query in memory.
 module QueryShapeTests =
 
@@ -167,3 +171,22 @@ module QueryShapeTests =
         use frame = DataFrame.ofRecords items
         let rows (s: IQueryable<QshItem>) = query { for x in (query { for x in s do groupBy x.K into g; select (g.First()) }) do for n in x.Nums do select (x.K, n) }
         Assert.Equal<string list>(shown (rows (items.AsQueryable())), shown (rows (frame.AsQueryable<QshItem>())))
+
+    [<Fact>]
+    let ``A union as a result is refused by its name`` () =
+        use frame = DataFrame.ofRecords rows
+        let refused (name: string) (query: IQueryable<QshRow> -> IQueryable<'T>) =
+            let refusal = Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () -> query (frame.AsQueryable<QshRow>()) |> List.ofSeq |> ignore)
+            Assert.Contains(name, refusal.Message)
+            Assert.Contains("AsSeq()", refusal.Message)
+        refused "(Result)" (fun s -> query { for x in s do select (Ok x.Id: Result<int, string>) })
+        refused "(Result)" (fun s -> query { for x in s do select (x.Id, (if x.K > 1 then Ok x.K else Error "k")) })
+        refused "(Choice)" (fun s -> query { for x in s do select {| Id = x.Id; C = (if x.K > 1 then Choice1Of2 x.K else Choice2Of2 x.T) |} })
+        refused "(QshShape)" (fun s -> query { for x in s do where (x.K > 1); select (if x.K > 2 then Box x.K else Dot) })
+        refused "(QshShape)" (fun s -> query { for x in s do select (Some(Box x.K)) })
+        refused "(QshShape)" (fun s -> query { for x in s do let shape = (if x.K > 1 then Box x.K else Dot) in select (x.Id, shape) })
+        refused "(QshShape)" (fun s -> query { for x in s do groupBy (if x.K > 1 then Box x.K else Dot) into g; select (g.Count()) })
+
+    [<Fact>]
+    let ``A union a let holds and the result leaves out is not refused`` () =
+        check (fun s _ -> query { for x in s do let shape = (x.Id, (if x.K > 1 then Box x.K else Dot)) in select (fst shape) })
