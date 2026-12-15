@@ -18,7 +18,8 @@ public record Rec(int Id, int? A, string? B, double C, Pair? P);
 /// <summary>
 /// Chains of steps that are no relational algebra: positions, slices, steps over groups and their elements, pairs within a group,
 /// keys that may be missing, objects a condition chooses, By operators, Zip, Chunk. Compared with LINQ to Objects element by element,
-/// in order. A failure is made smaller by leaving out steps and rows. Usage: <c>steps &lt;seed&gt; &lt;count&gt; [show-refused]</c>.
+/// in order. A failure is made smaller by leaving out steps and rows. Usage: <c>steps &lt;seed&gt; &lt;count&gt; [show-refused]</c>, or
+/// <c>steps-each &lt;seed&gt; &lt;times&gt; [show-refused]</c> for every shape alone, over other data each time.
 /// </summary>
 public static class Steps
 {
@@ -263,20 +264,23 @@ public static class Steps
         static List<Step> List_(List<Step> steps, int without) => [.. steps.Where((_, i) => i != without)];
     }
 
-    public static void Run(long seed, int count, bool showRefused)
+    public static void Run(long seed, int count, bool showRefused, bool each = false)
     {
         Dictionary<Kind, int> kinds = [];
         // A finding is known by its smallest steps and end.
         Dictionary<string, (int Count, string Report)> findings = [];
         Dictionary<string, (int Count, string Report)> refusals = [];
-        for (int i = 0; i < count; i++)
+        // Every shape alone, again and again over other data: from the second time on, its plan comes from the cache.
+        (List<Step>, End)[] alone = each
+            ? [.. RowSteps.Select(step => (new List<Step> { step }, Ends[0])), .. Ends.Select(end => (new List<Step>(), end)),
+                .. Makes.SelectMany(made => RecEnds.Take(3).Select(end => (new List<Step>(), OverRecords(made, [], end)))),
+                .. RecSteps.Select(step => (new List<Step>(), OverRecords(Makes[1], [step], RecEnds[0]))), .. RecEnds.Select(end => (new List<Step>(), OverRecords(Makes[1], [], end)))]
+            : [];
+        for (int i = 0; i < (each ? count * alone.Length : count); i++)
         {
             Random r = new(unchecked((int)(seed * 1_000_003 + i)));
             var data = Make(r);
-            List<Step> steps = [.. Enumerable.Range(0, r.Next(0, 5)).Select(_ => RowSteps[r.Next(RowSteps.Length)])];
-            var end = r.Next(3) == 0 ? Singles[r.Next(Singles.Length)](r)
-                : r.Next(2) == 0 ? Ends[r.Next(Ends.Length)]
-                : OverRecords(Makes[r.Next(Makes.Length)], [.. Enumerable.Range(0, r.Next(0, 4)).Select(_ => RecSteps[r.Next(RecSteps.Length)])], RecEnds[r.Next(RecEnds.Length)]);
+            var (steps, end) = each ? alone[i % alone.Length] : Chosen(r);
             var (kind, _, _) = Run(data, steps, end);
             kinds[kind] = kinds.GetValueOrDefault(kind) + 1;
             if (kind is Kind.Same or Kind.RefThrows || kind == Kind.Refused && !showRefused) continue;
@@ -291,6 +295,14 @@ public static class Steps
         }
         Console.WriteLine($"STEPS seed={seed} count={count} {string.Join(" ", kinds.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))}; {findings.Count} findings, {refusals.Count} refused shapes");
         foreach (var (n, report) in findings.Values.Concat(refusals.Values).OrderByDescending(f => f.Count)) Console.WriteLine($"\n--- x{n} {report}");
+
+        static (List<Step>, End) Chosen(Random r)
+        {
+            List<Step> steps = [.. Enumerable.Range(0, r.Next(0, 5)).Select(_ => RowSteps[r.Next(RowSteps.Length)])];
+            return (steps, r.Next(3) == 0 ? Singles[r.Next(Singles.Length)](r)
+                : r.Next(2) == 0 ? Ends[r.Next(Ends.Length)]
+                : OverRecords(Makes[r.Next(Makes.Length)], [.. Enumerable.Range(0, r.Next(0, 4)).Select(_ => RecSteps[r.Next(RecSteps.Length)])], RecEnds[r.Next(RecEnds.Length)]));
+        }
 
         static string Cut(string text) => text.Length > 600 ? text[..600] + ".." : text;
     }
