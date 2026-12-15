@@ -231,7 +231,8 @@ public static class Steps
         float f => f == 0 ? "0" : f.ToString(System.Globalization.CultureInfo.InvariantCulture),
         DateOnly t => t.ToString("O"),
         TimeOnly t => t.ToString("O"),
-        TimeSpan t => t.ToString("c"),
+        // A duration column holds microseconds (as linq.md says): the ticks below them are cut, toward zero, as it stores them.
+        TimeSpan t => TimeSpan.FromTicks(t.Ticks / 10 * 10).ToString("c"),
         IEnumerable e => List(e),
         ITuple t => $"({string.Join(", ", Enumerable.Range(0, t.Length).Select(i => Text(t[i])))})",
         Sale s => $"#{s.Id}({s.K} {Text(s.N)} {Text(s.D)} {Text(s.F)} {Text(s.S)} {Text(s.T)} {s.E} {(s.B ? "t" : "f")} {s.Day:dd})",

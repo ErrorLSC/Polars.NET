@@ -178,6 +178,75 @@ public static class Scalars
         F((int a) => TimeSpan.FromDays(a % 10)),
         // Guid
         F((bool b, Guid g) => b ? g : Guid.Empty),
+
+        // The methods a query may call beside these, each alone (2026-12-16 inventory: which run natively, which as callbacks).
+        // string
+        F((string s, char c) => s.LastIndexOf(c)), F((string s, string t) => s.LastIndexOf(t, StringComparison.Ordinal)), F((string s, string t) => s.IndexOf(t, StringComparison.Ordinal)),
+        F((string s, int a) => s.IndexOf('a', (a & int.MaxValue) % (s.Length + 1))), F((string s, string t) => string.Equals(s, t)), F((string s, string t) => s.Equals(t)),
+        F((string s, string t) => string.Equals(s, t, StringComparison.Ordinal)), F((string s, string t) => s.Contains(t, StringComparison.Ordinal)),
+        F((string s, string t, int a) => s.Insert((a & int.MaxValue) % (s.Length + 1), t)), F((string s, int a) => s.Substring((a & int.MaxValue) % (s.Length + 1))),
+        F((string s, int a) => s.Remove((a & int.MaxValue) % (s.Length + 1))), F((string s, char c) => s.EndsWith(c)), F((string s) => s.Trim('a', ' ')),
+        F((string s) => s.IndexOfAny(new[] { 'b', ',' })), F((string s) => s.Split(',').Length), F((string s, string t, string u) => s.Replace(t, u)),
+        F((string s, int a) => s.PadLeft(a & 7)), F((string s, int a) => s.PadRight(a & 7, '-')), F((string s, string t) => s.StartsWith(t, StringComparison.Ordinal)),
+        F((string s, string t) => string.Join(",", new[] { s, t })), F((string s, int a) => string.Concat(s, a)), F((char c, int a) => new string(c, a & 7)),
+        F((string s, int a) => s.Length > 0 ? s[(a & int.MaxValue) % s.Length] : '_'), F((string s) => s.Count(char.IsLetter)),
+        F((string s) => s.Any()), F((string s) => s.All(char.IsLetter)), F((string s) => s.Where(char.IsLetter).Count()), F((string s) => s.Distinct().Count()),
+        F((string s) => s.FirstOrDefault()), F((string s) => s.LastOrDefault()), F((string s) => string.Concat(s.Reverse())), F((string s) => new string(s.Reverse().ToArray())),
+        F((string s) => s.ToCharArray().Length), F((string s) => s.Contains('a')), F((string s, string t) => string.CompareOrdinal(s, t) < 0),
+        F((string s) => s.Normalize()), F((string s) => string.IsNullOrEmpty(s) ? 0 : s.Length), F((string s, int a) => s.Length > 0 ? char.IsDigit(s, (a & int.MaxValue) % s.Length) : false),
+        F((string s) => s.Equals("ab")), F((string s) => "ab".Equals(s)), F((string s) => s.TrimEnd(',')), F((string s) => s.Split(',', 2)[0]), F((string s, string t) => s.EndsWith(t, StringComparison.Ordinal)),
+        F((string s, string t) => s.Replace(t, "", StringComparison.Ordinal)), F((char c) => string.Concat(c, c)), F((string s, char c) => s.Replace(c, '-')),
+        // char
+        F((char c) => char.IsAsciiDigit(c)), F((char c) => char.IsAsciiLetter(c)), F((char c) => char.GetNumericValue(c)), F((char a, char b) => a.CompareTo(b)),
+        F((char a, char b) => a.Equals(b)), F((char c) => (ushort)c), F((int a) => (char)(97 + (a & 15))), F((char c) => (char)(c - 32)), F((char c) => char.IsBetween(c, 'a', 'z')),
+        F((char c) => char.IsSymbol(c)), F((char c) => char.ToLowerInvariant(c)), F((char c) => Convert.ToInt32(c)), F((int a) => Convert.ToChar(a & 127)), F((char c) => (double)c),
+        F((char c) => c.ToString().ToUpper()), F((char a, char b) => a < b ? a : b), F((char c) => char.IsAscii(c)), F((char c) => (long)c), F((byte b) => (char)b),
+        // numbers
+        F((long a, long b) => Math.BigMul(a, b)), F((uint u) => Math.BigMul(u, u)), F((int a, int b) => int.Max(a, b)), F((int a) => int.Abs(a)), F((int a) => int.IsEvenInteger(a)),
+        F((int a) => int.IsPow2(a)), F((int a) => int.PopCount(a)), F((int a) => int.LeadingZeroCount(a)), F((int a) => int.TrailingZeroCount(a)), F((int a) => int.Log2(a & int.MaxValue)),
+        F((int a) => int.RotateLeft(a, 3)), F((int a) => int.Sign(a)), F((int a) => int.IsNegative(a)), F((int a, int b) => int.CopySign(a, b == int.MinValue ? 1 : b)),
+        F((double d) => double.IsPositive(d)), F((double d) => double.IsNegativeInfinity(d)), F((double d) => double.IsInteger(d)), F((float f) => float.IsNegative(f)),
+        F((double a, double b, double c) => Math.FusedMultiplyAdd(a, b, c)), F((double d) => Math.Log(d, 3)), F((double a, double b) => Math.Log(a, b)), F((double d) => Math.Asinh(d)),
+        F((double d) => Math.Acosh(d)), F((double d) => Math.Atanh(d)), F((double d) => Math.Sinh(d)), F((double d) => Math.Tanh(d)), F((double a, double b) => Math.MaxMagnitude(a, b)),
+        F((double a, double b) => Math.MinMagnitude(a, b)), F((double a, double b) => Math.IEEERemainder(a, b)), F((double d, int a) => Math.ScaleB(d, a & 31)), F((double d) => Math.ILogB(d)),
+        F((double d) => Math.Round(d, MidpointRounding.ToZero)), F((double d) => Math.Round(d, 1, MidpointRounding.ToNegativeInfinity)), F((double d) => Math.Round(d, MidpointRounding.ToPositiveInfinity)),
+        F((double d) => double.Round(d)), F((double d) => double.Floor(d)), F((double d) => double.Max(d, 0)), F((double d) => double.Clamp(d, -1, 1)), F((double d) => double.Abs(d)),
+        F((double d) => Math.Pow(10, d)), F((double d) => Math.Exp(d) - 1), F((double d) => d * d), F((float f) => MathF.Log10(f)), F((float f, float g) => MathF.Pow(f, g)),
+        F((decimal m) => decimal.Round(m, 2)), F((decimal m) => decimal.Negate(m)), F((decimal a, decimal b) => b == 0 ? a : decimal.Remainder(a, b)), F((decimal a, decimal b) => decimal.Add(a, b)),
+        F((decimal a, decimal b) => decimal.Multiply(a, b)), F((decimal a, decimal b) => decimal.Compare(a, b)), F((decimal m) => decimal.ToDouble(m)), F((decimal m) => decimal.Floor(m)),
+        F((decimal m) => Math.Round(m, MidpointRounding.ToZero)), F((decimal m) => Math.Round(m, 1, MidpointRounding.ToNegativeInfinity)), F((decimal m) => Math.Sign(m)), F((decimal m) => decimal.Abs(m)),
+        F((decimal m) => decimal.Max(m, 1)), F((decimal m) => decimal.IsNegative(m)), F((decimal m) => decimal.IsInteger(m)), F((decimal m) => m % 1), F((decimal m) => (long)m), F((decimal m) => (float)m),
+        F((long a, long b) => a.CompareTo(b)), F((short a, short b) => a.CompareTo(b)), F((byte a, byte b) => a.CompareTo(b)), F((uint a, uint b) => a.CompareTo(b)), F((float a, float b) => a.CompareTo(b)),
+        F((int a) => a.ToString("X")), F((int a) => a.ToString("x8")), F((int a) => a.ToString("D")), F((int a) => a.ToString("0000")), F((long l) => l.ToString("D2")),
+        F((double d) => d.ToString("F0")), F((double d) => d.ToString("E2")), F((double d) => d.ToString("0.##")), F((double d) => d.ToString("R")), F((double d) => d.ToString("G3")),
+        F((decimal m) => m.ToString("F2")), F((decimal m) => m.ToString("F0")), F((decimal m) => m.ToString("N2")), F((decimal m) => m.ToString("0.#")), F((float f) => f.ToString("F1")),
+        F((int a) => a.ToString("N0")), F((int a) => a.ToString("P0")), F((double d) => d.ToString("P1")), F((uint u) => u.ToString()), F((short s) => s.ToString()), F((byte b) => b.ToString()),
+        F((double? n) => n.ToString()), F((string s) => long.Parse(s)), F((string s) => float.Parse(s)), F((string s) => short.Parse(s)),
+        F((double d) => Convert.ToInt64(d)), F((int a) => Convert.ToBoolean(a)), F((int a) => Convert.ToDouble(a)), F((char c) => Convert.ToString(c)), F((string s) => Convert.ToInt32(s)),
+        F((bool b) => Convert.ToInt32(b)), F((decimal m) => Convert.ToInt32(m)), F((double d) => Convert.ToDecimal(d)), F((long l) => checked((int)l)), F((int a, int b) => checked(a * b)),
+        F((uint u) => (ulong)u * 2), F((int a) => (sbyte)a), F((int a) => (ushort)a), F((double d) => (uint)d), F((float f) => (long)f),
+        // dates and times
+        F((DateTime t, TimeSpan s) => t.Subtract(s)), F((DateTime a, DateTime b) => a.Subtract(b)), F((DateTime a, DateTime b) => DateTime.Compare(a, b)), F((DateTime a, DateTime b) => a.CompareTo(b)),
+        F((DateTime a, DateTime b) => a.Equals(b)), F((DateTime t) => t.DayOfYear), F((DateTime t) => t.Nanosecond), F((DateTime t) => t.Month), F((DateTime t) => t.Year),
+        F((DateTime t) => DateTime.DaysInMonth(t.Year, t.Month)), F((int a) => DateTime.DaysInMonth(2024, 1 + (a & 7))), F((DateTime t) => t.AddTicks(-10)), F((DateTime t, long l) => t.AddTicks(l % 10_000_000 * 10)),
+        F((DateTime t) => t.TimeOfDay.TotalMinutes), F((DateTime t) => t.Date.AddHours(6)), F((DateTime t, TimeOnly o) => t.Date + o.ToTimeSpan()), F((DateTime t, int a) => t.AddMicroseconds(a % 1000)),
+        F((DateTime t) => DateOnly.FromDateTime(t).DayNumber), F((DateTime t) => t.ToString("yyyy-MM-dd")), F((DateTime t) => t.ToString("HH:mm:ss.fff")), F((DateTime t) => t.ToString("O")),
+        F((DateTime t) => t.ToShortDateString()), F((DateTime t) => t.Ticks / TimeSpan.TicksPerDay), F((DateTime? n) => n.GetValueOrDefault()), F((DateTime? n, DateTime t) => n.GetValueOrDefault(t)),
+        F((DateOnly d) => d.AddDays(-1)), F((DateOnly a, DateOnly b) => a.DayNumber - b.DayNumber), F((DateOnly d) => d.DayOfWeek), F((DateOnly a, DateOnly b) => a.Equals(b)), F((DateOnly d) => d.ToString("dd/MM/yyyy")),
+        F((DateOnly d, TimeOnly t) => new DateTime(d, t)), F((DateOnly d) => DateOnly.FromDayNumber(d.DayNumber)), F((int a) => DateOnly.FromDayNumber(730_000 + (a & 4095))),
+        F((TimeOnly t, TimeSpan s) => t.Add(s)), F((TimeOnly t, int a) => t.AddMinutes(a % 2000)), F((TimeOnly t) => t.Second), F((TimeOnly t) => t.Ticks), F((TimeOnly t) => t.Microsecond),
+        F((TimeOnly t, TimeOnly a, TimeOnly b) => t.IsBetween(a, b)), F((TimeSpan s) => TimeOnly.FromTimeSpan(s.Duration() < TimeSpan.FromDays(1) ? s.Duration() : TimeSpan.Zero)),
+        F((TimeOnly a, TimeOnly b) => a.CompareTo(b)), F((TimeOnly t) => t.ToString("HH:mm")), F((long l) => new TimeOnly(Math.Abs(l % (TimeSpan.TicksPerDay / 10)) * 10)), F((TimeOnly t) => t.ToTimeSpan().TotalSeconds),
+        F((TimeSpan s) => s.Ticks / 10), F((TimeSpan s) => s.Negate()), F((TimeSpan a, TimeSpan b) => a.Add(b)), F((TimeSpan a, TimeSpan b) => a.Subtract(b)), F((TimeSpan a, TimeSpan b) => a.CompareTo(b)),
+        F((TimeSpan a, TimeSpan b) => TimeSpan.Compare(a, b)), F((TimeSpan s) => s.Seconds), F((TimeSpan s) => s.Milliseconds), F((TimeSpan s) => s.TotalMilliseconds), F((TimeSpan s) => s * 1.5),
+        F((TimeSpan a, TimeSpan b) => b == TimeSpan.Zero ? 0 : a / b), F((int a) => TimeSpan.FromHours(a % 100)), F((int a) => TimeSpan.FromSeconds(a % 100000)), F((double d) => TimeSpan.FromSeconds(Math.Clamp(d, -1e6, 1e6))),
+        F((int a) => TimeSpan.FromMilliseconds(a % 100000)), F((long l) => TimeSpan.FromTicks(l % 100_000_000_000 * 10)), F((int a) => TimeSpan.FromDays(a % 1000, a % 24)), F((long l) => new TimeSpan(l % 100_000_000_000 * 10)),
+        F((TimeSpan s) => s.ToString("c")), F((TimeSpan s) => s.ToString(@"hh\:mm")), F((TimeSpan s) => s.Duration().TotalHours), F((TimeSpan s) => s == TimeSpan.Zero),
+        // Guid, nullable, enum
+        F((Guid g) => g.ToString("N")), F((Guid g) => g.ToString("D")), F((Guid a, Guid b) => a.Equals(b)), F((Guid g) => g == Guid.Empty), F((Guid g) => g.ToString().ToUpper()), F((Guid a, Guid b) => a.CompareTo(b) < 0),
+        F((double? n) => n.GetValueOrDefault()), F((double? n) => n.GetValueOrDefault(-1)), F((bool? n) => n.GetValueOrDefault(true)), F((Level? e) => e.GetValueOrDefault()),
+        F((int? a, int? b) => Nullable.Compare(a, b)), F((int? a, int? b) => Nullable.Equals(a, b)), F((int? n) => n.HasValue ? n.Value : 0), F((int? n) => n.Equals(2)),
+        F((int? n) => (n ?? 0).CompareTo(1)), F((Level e, Level f) => e.CompareTo(f)), F((Level e) => Enum.IsDefined(e)), F((Level e) => e.ToString("D")), F((Level e) => e.HasFlag(Level.Low)),
     ];
 
     /// <summary>The kinds of values, each with its columns and some constants.</summary>
@@ -278,6 +347,7 @@ public static class Scalars
         Expression.Lambda<Func<Val, Out<T>>>(Expression.New(typeof(Out<T>).GetConstructors()[0], Expression.Property(e.Parameters[0], "Id"), e.Body), e.Parameters);
 
     private static object Selected<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Select(Paired(e)).ToList();
+    private static string Explained<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Select(Paired(e)).Explain();
     private static object Filtered<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Where((Expression<Func<Val, bool>>)(object)e).Select(x => x.Id).ToList();
     private static object Sorted<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.OrderBy(e).ThenBy(x => x.Id).Select(x => x.Id).ToList();
     private static object SortedDescending<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.OrderByDescending(e).ThenByDescending(x => x.Id).Select(x => x.Id).ToList();
@@ -486,8 +556,26 @@ public static class Scalars
             string got;
             try { got = Steps.Text(run(frame.AsQueryable<Val>())); } catch (Exception ex) { got = $"{Steps.Cause(ex).GetType().Name}: {Steps.Cause(ex).Message[..Math.Min(200, Steps.Cause(ex).Message.Length)]}"; }
             string want;
-            try { want = Steps.Text(run(data.AsQueryable())); } catch (Exception ex) { want = Steps.Cause(ex).GetType().Name; }
+            try { want = Steps.Text(run(data.AsQueryable())); } catch (Exception ex) { want = $"{Steps.Cause(ex).GetType().Name}: {Steps.Cause(ex).Message}"; }
             Console.WriteLine($"{watch.ElapsedMilliseconds,6} ms {(got == want ? "same" : "DIFF")} {name}\n    want {want}\n    got  {got}");
+        }
+    }
+
+    /// <summary>Counts the managed callbacks the engine is given (their warning), each one again in every case.</summary>
+    private sealed class Callbacks : System.Diagnostics.TraceListener
+    {
+        private static readonly System.Collections.IDictionary Warned = (System.Collections.IDictionary)typeof(Kaminari.Sazanami.Data.Udf.ArrowUdfBatchAdapter)
+            .GetField("s_warnedUdfs", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null);
+
+        public int Count;
+
+        public void Reset() { Warned.Clear(); Count = 0; }
+
+        public override void Write(string message) { }
+
+        public override void WriteLine(string message)
+        {
+            if (message.Contains("UDF callback detected")) Count++;
         }
     }
 
@@ -495,6 +583,12 @@ public static class Scalars
     {
         Dictionary<Kind, int> kinds = [];
         Dictionary<string, (int Count, string Report)> findings = [];
+        // Which methods run as managed callbacks: alone (scalars-each), by name; at random, how many cases.
+        Dictionary<string, int> callbacks = [];
+        Callbacks listener = new();
+        System.Diagnostics.Trace.Listeners.Add(listener);
+        var output = Console.Out;
+        Console.SetOut(TextWriter.Null);
         for (int i = first; i < first + (each ? count * All.Length : count); i++)
         {
             Random r = new(unchecked((int)(seed * 1_000_003 + i)));
@@ -502,9 +596,9 @@ public static class Scalars
             Node node;
             if (each)
             {
-                // Every method alone, over columns and constants.
+                // Every method alone: over columns the first time, then over columns and constants.
                 var way = All[i % All.Length];
-                node = new(way.Ret, way, [.. way.Body.Parameters.Select(p => Leaf(r, p.Type))]);
+                node = new(way.Ret, way, [.. way.Body.Parameters.Select(p => i / All.Length == 0 ? new Node(p.Type, Column: Kinds[p.Type].Columns[0]) : Leaf(r, p.Type))]);
             }
             else
             {
@@ -516,8 +610,24 @@ public static class Scalars
             // FUZZ_TRACE=1 names each case before it runs, to find one that does not end.
             if (Environment.GetEnvironmentVariable("FUZZ_TRACE") is not null)
                 Console.Error.WriteLine($"case {i} ({rows.Length} rows): {end.Run.Name}: {node.Build(Expression.Parameter(typeof(Val), "x"))}");
+            listener.Reset();
             var (kind, _, _) = Run(rows, node, end);
             kinds[kind] = kinds.GetValueOrDefault(kind) + 1;
+            // Alone, how the engine runs it: natively, through a callback, or the selection in .NET (hybrid).
+            string how = listener.Count > 0 ? "callback" : null;
+            if (each && kind != Kind.RefThrows)
+            {
+                using var explained = DataFrame.From<Val>(rows);
+                var v = Expression.Parameter(typeof(Val), "x");
+                string plan = (string)typeof(Scalars).GetMethod(nameof(Explained), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(node.Type)
+                    .Invoke(null, [explained.AsQueryable<Val>(), Expression.Lambda(node.Build(v), v)]);
+                how = plan.Contains("UDF Callback") ? "callback" : plan.Contains("Hybrid") ? "hybrid" : plan.Contains("Fallback") ? "fallback" : how;
+            }
+            if (how is not null)
+            {
+                string name = each ? $"{how}: {node.Of.Name}" : "(any)";
+                callbacks[name] = callbacks.GetValueOrDefault(name) + 1;
+            }
             if (kind is Kind.Same or Kind.RefThrows || kind == Kind.Refused && !showRefused) continue;
             (rows, node) = Shrink(rows, node, end, kind);
             var (_, want, got) = Run(rows, node, end);
@@ -528,7 +638,11 @@ public static class Scalars
                 ? known with { Count = known.Count + 1 }
                 : (1, $"{kind} (seed {seed}, case {i})\n  {shape}\n  rows {string.Join("\n       ", rows.Select(Shown))}\n  want {Cut(want)}\n  got  {Cut(got)}");
         }
-        Console.WriteLine($"SCALARS seed={seed} count={count} {string.Join(" ", kinds.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))}; {findings.Count} findings");
+        Console.SetOut(output);
+        System.Diagnostics.Trace.Listeners.Remove(listener);
+        Console.WriteLine($"SCALARS seed={seed} count={count} {string.Join(" ", kinds.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))}; {findings.Count} findings; " +
+            $"{callbacks.Values.Sum()} cases not native");
+        foreach (var (name, n) in callbacks.OrderBy(c => c.Key)) Console.WriteLine($"  x{n} {name}");
         foreach (var (n, report) in findings.Values.OrderBy(f => f.Report.StartsWith("Refused")).ThenByDescending(f => f.Count)) Console.WriteLine($"\n--- x{n} {report}");
 
         static string Cut(string text) => text.Length > (Environment.GetEnvironmentVariable("FUZZ_FULL") is null ? 700 : int.MaxValue) ? text[..700] + ".." : text;
