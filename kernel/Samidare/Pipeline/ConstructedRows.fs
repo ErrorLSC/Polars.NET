@@ -85,7 +85,7 @@ module internal ConstructedRows =
                 $"A selection of an F# union ({made}) is not translated: the engine holds no union values. Select a record or the plain values and make the {made} after the query, or insert '.AsSeq()' before the selection to make it in .NET."
             | OptionOfOption option, _ ->
                 let place = if asKey then "A key holding" else "A selection of"
-                $"{place} an option of an option ({nameOf option}) is not translated: the engine has one null for a value, which would read Some None as None. Select the inner option and whether the outer one is Some (o.IsSome) apart, or insert '.AsSeq()' before the step to run it in .NET.")
+                $"{place} an option of an option ({nameOf option}) is not translated: the engine has one null for a value, which would read Some None as None. Where Option.map is given a function that gives an option (x.Address |> Option.map (fun a -> a.Street)), Option.bind gives the inner option. Else select the inner option and whether the outer one is Some (o.IsSome) apart, or insert '.AsSeq()' before the step to run it in .NET.")
 
     /// The object made by the lambda of a key or a result, if its constructor computes its members.
     let private altering (l: LambdaExpression) = ConstructorMembers.tryAltering l.Body

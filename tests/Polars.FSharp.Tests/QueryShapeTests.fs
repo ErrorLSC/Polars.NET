@@ -205,6 +205,8 @@ module QueryShapeTests =
             Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
                 query { for x in frame.AsQueryable<QshItem>() do select (x.Id, x.Maybe |> Option.map (fun p -> p.Y)) } |> List.ofSeq |> ignore)
         Assert.True(refusal.Message.Contains "option of an option (string option option)", refusal.Message)
+        Assert.Contains("Option.bind gives the inner option", refusal.Message)
+        checkItems (fun s -> query { for x in s do select (x.Id, x.Maybe |> Option.bind (fun p -> p.Y)) })
         sameOrRefusedItems (fun s -> query { for x in s do where ((x.Maybe |> Option.map (fun p -> p.Y)).IsSome); select x.Id })
         sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, (x.Maybe |> Option.map (fun p -> p.Y)) = Some None) })
         sameOrRefusedItems (fun s -> query { for x in s do select (x.Id, x.Maybe |> Option.map (fun p -> p.Y) |> Option.isSome) })
