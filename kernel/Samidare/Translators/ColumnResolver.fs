@@ -126,6 +126,9 @@ module internal ColumnResolver =
                 // A record made of entities (`new Pair(customer, order)`): each is a column of its row.
                 | TranslationContext.EntityWithCols(row, cols), (:? ParameterExpression as p) when p.Name = row && List.contains m.Name cols -> Some(ScalarExpr.Column m.Name)
                 | TranslationContext.Entity row, (:? ParameterExpression as p) when p.Name = row -> Some(ScalarExpr.Column m.Name)
+                // A record of entities on a side of a join (`(z, r) => new Row(z, r.A)`): the struct column of that side.
+                // Matched by type alone, `r.A` would be the other side's entity of its type.
+                | TranslationContext.ScopedEntity(_, rowShape, _), (:? ParameterExpression as p) -> rowShape.TryResolve(RowScope.Named p.Name, m.Name) |> Option.map ScalarExpr.Column
                 | _ -> None
         | _ -> None
 

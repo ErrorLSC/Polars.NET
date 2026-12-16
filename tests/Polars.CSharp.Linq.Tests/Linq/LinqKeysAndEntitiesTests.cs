@@ -83,6 +83,17 @@ public class LinqKeysAndEntitiesTests
     }
 
     [Fact]
+    public void An_Entity_A_Record_Of_The_Other_Side_Holds_Is_That_Side_s()
+    {
+        // The other side's element holds an entity of this side's type, read whole beside a member of the result named as it
+        // (`Row = a`): the record's entity, not this side's row.
+        AssertSame((q, _) => q.Join(q.Select(x => new HeldRow(x, null)), a => a.Id, h => h.Row.Id + 1, (a, h) => new { Row = a, Held = h.Row }));
+        AssertSame((q, _) => q.Zip(q.Skip(1).Select(x => new HeldRow(x, null)), (a, h) => new { Row = a, Held = h.Row }));
+        AssertSame((q, _) => from a in q.Take(2) from h in q.Select(x => new HeldRow(x, null)) select new { Row = a, Held = h.Row });
+        AssertSame((q, r) => q.Join(from x in q join y in r on x.Key equals y.Id select new HeldRow(x, y), a => a.Id, h => h.Row.Id, (a, h) => new { Row = a, Held = h.Row, h.Other }));
+    }
+
+    [Fact]
     public void Steps_Over_Values_Of_Columns_Named_Differently()
     {
         AssertSame((q, r) => q.Select(x => x.V).Concat(r.Select(y => y.Id)).Where(v => v > 2));
@@ -126,3 +137,5 @@ public class LinqKeysAndEntitiesTests
 public record KeyCount(int Key, int N);
 
 public record CountHolder(int Id, KeyCount Count);
+
+public record HeldRow(NrRow Row, NrOther Other);
