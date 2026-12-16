@@ -181,6 +181,9 @@ module internal OperatorAndUdfTranslator =
                 checkedIntegral op resultType (fun widen -> ScalarExpr.Binary(plain, widen l, widen r))
             | Some l, Some r when op = ExpressionType.Subtract && ClrTypeHelper.UnwrapCoreType leftType = typeof<TimeOnly> -> Some(TemporalConstruction.timeBetween l r)
             | Some l, Some r when op = ExpressionType.Divide && ClrTypeHelper.UnwrapCoreType leftType = typeof<TimeSpan> -> Some(TemporalConstruction.dividedSpan l rightType r)
+            // `&` and `|` of integers are bitwise: both sides computed, never a condition (`&&` and `||` are And and Or).
+            | Some l, Some r when (op = ExpressionType.And || op = ExpressionType.Or) && isIntegralClrType leftType && isIntegralClrType rightType ->
+                Some(ScalarExpr.Binary((if op = ExpressionType.And then BinaryOp.BitAnd else BinaryOp.BitOr), l, r))
             | Some l, Some r -> tryTranslateBinary op l r
             | _ -> None
 

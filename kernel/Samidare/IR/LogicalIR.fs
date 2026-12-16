@@ -133,7 +133,13 @@ type BinaryOp =
     // Logical
     | And
     | Or
+    /// Over booleans, exclusive or; over integers, their bitwise one.
     | Xor
+    /// The bitwise AND of two integers (C# `&` of integers): both operands are computed, the result is of their type.
+    /// Never a condition: guards and predicate rules take it as a value.
+    | BitAnd
+    /// The bitwise OR of two integers (C# `|` of integers), as BitAnd.
+    | BitOr
     // Arithmetic: both operands of one type, the result's (the frontend casts; SEMANTICS.md, Arithmetic). Integers
     // wrap; an integer division or remainder by zero is null; MinValue / -1 is MinValue and MinValue % -1 is 0.
     | Add

@@ -360,6 +360,8 @@ module internal LogicalPlanOps =
                 | BinaryOp.And -> "AND"
                 | BinaryOp.Or -> "OR"
                 | BinaryOp.Xor -> "XOR"
+                | BinaryOp.BitAnd -> "&"
+                | BinaryOp.BitOr -> "|"
                 | BinaryOp.Add -> "+"
                 | BinaryOp.Subtract -> "-"
                 | BinaryOp.Multiply -> "*"

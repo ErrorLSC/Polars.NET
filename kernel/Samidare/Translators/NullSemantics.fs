@@ -60,8 +60,17 @@ module internal NullSemantics =
         | ScalarExpr.EnumConvert(_, inner, _) -> isLiteralScalar inner
         | _ -> false
 
-    /// True for a translated operand of CLR type `clrType` that can be null when the query runs.
-    let mayBeNull (clrType: Type) (s: ScalarExpr) = isNullableClrType clrType && not (isLiteralScalar s)
+    /// True for the null constant, possibly cast or enum-converted.
+    let rec private isNullLiteral (s: ScalarExpr) =
+        match s with
+        | ScalarExpr.Literal(LiteralValue.Null _) -> true
+        | ScalarExpr.Cast(inner, _, _)
+        | ScalarExpr.EnumConvert(_, inner, _) -> isNullLiteral inner
+        | _ -> false
+
+    /// True for a translated operand of CLR type `clrType` that can be null when the query runs: any but a constant other
+    /// than null (a condition folded to a null branch, `(flag ? x.At : null) > none`, is the null constant).
+    let mayBeNull (clrType: Type) (s: ScalarExpr) = isNullableClrType clrType && (not (isLiteralScalar s) || isNullLiteral s)
 
     /// Whether two operands, with their CLR types, need null compensation under the current semantics.
     let needsCompensation (operands: (Type * ScalarExpr) list) =

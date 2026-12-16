@@ -440,6 +440,8 @@ internal static class PolarsScalarLowerer
         BinaryOp.Tags.And => PolarsWrapper.And(left, right),
         BinaryOp.Tags.Or => PolarsWrapper.Or(left, right),
         BinaryOp.Tags.Xor => PolarsWrapper.Xor(left, right),
+        BinaryOp.Tags.BitAnd => PolarsWrapper.And(left, right),
+        BinaryOp.Tags.BitOr => PolarsWrapper.Or(left, right),
         BinaryOp.Tags.Add => PolarsWrapper.Add(left, right),
         BinaryOp.Tags.Subtract => PolarsWrapper.Sub(left, right),
         BinaryOp.Tags.Multiply => PolarsWrapper.Mul(left, right),

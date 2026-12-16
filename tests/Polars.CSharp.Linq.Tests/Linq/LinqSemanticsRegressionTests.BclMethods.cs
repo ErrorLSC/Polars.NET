@@ -342,6 +342,41 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => x.At.AddSeconds(-0.00000123456).Ticks / 10);
     }
 
+    /// <summary>
+    /// A lifted comparison whose operand folds to the null constant (a captured flag choosing the null branch) is false, as in
+    /// C#; it was null, which a bool cannot hold (fuzz seed 35 case 1348).
+    /// </summary>
+    [Fact]
+    public void A_comparison_with_a_folded_null_is_false()
+    {
+        var no = false;
+        DateTime? none = null;
+        int? noneI = null;
+        AssertNative(x => (no ? x.At : (DateTime?)null) > none);
+        AssertNative(x => (no ? x.NI : null) < noneI);
+        AssertNative(x => (no ? x.NI : null) <= x.NI);
+        AssertNative(x => (no ? x.NI : null) == noneI);
+        AssertNative(x => new { x.Id, V = (no ? x.At : (DateTime?)null) >= none });
+    }
+
+    /// <summary>
+    /// `&` and `|` of integers are bitwise, both sides computed: the guard of a checked node on the right took the left as a
+    /// condition, as for `&&` (fuzz seed 36 case 1510: "expected Boolean, got i32").
+    /// </summary>
+    [Fact]
+    public void Bitwise_operators_of_integers_are_no_conditions()
+    {
+        AssertNative(x => x.I & (x.I + 1));
+        AssertNative(x => x.I | checked(x.Sh + 1));
+        AssertNative(x => x.L & checked(x.I * 2L));
+        AssertNative(x => (x.I ^ 3) + 1);
+        AssertNative(x => (x.By | (x.I & 0xFF)) > 0 && x.I > 0);
+        AssertNative(x => x.NI & 6);
+        using var frame = DataFrame.From(BclRows);
+        Assert.Equal(BclRows.Average(x => x.I & (x.I + 1)), frame.AsQueryable<BclRow>().Average(x => x.I & (x.I + 1)));
+        Assert.Equal(BclRows.Where(x => (x.I & 1) == 1).Select(x => x.Id), frame.AsQueryable<BclRow>().Where(x => (x.I & 1) == 1).Select(x => x.Id).ToList());
+    }
+
     public record TextOnly(string NS);
 
     /// <summary>A constant text with a replacement the row gives (fuzz seed 33 case 1626: the engine refused one text with a column of them).</summary>

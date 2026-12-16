@@ -97,7 +97,9 @@ module internal SchemaInference =
             | BinaryOp.Modulo
             | BinaryOp.TruncatedDivide
             | BinaryOp.FloorDivide
-            | BinaryOp.Power ->
+            | BinaryOp.Power
+            | BinaryOp.BitAnd
+            | BinaryOp.BitOr ->
                 if isNull arithmetic.Value then
                     arithmetic.Value <- System.Collections.Generic.Dictionary<ScalarExpr, LogicalType>(HashIdentity.Reference)
                 match arithmetic.Value.TryGetValue expr with
