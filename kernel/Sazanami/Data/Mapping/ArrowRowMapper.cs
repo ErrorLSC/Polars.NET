@@ -157,22 +157,35 @@ public sealed class ArrowBatchCursor<T> : IDisposable
 /// </summary>
 internal static class RowNull
 {
-    private const string WhatKey = "kaminari.row-null.what", RowKey = "kaminari.row-null.row", AdviceKey = "kaminari.row-null.advice";
+    private const string WhatKey = "kaminari.row-null.what", RowKey = "kaminari.row-null.row", AdviceKey = "kaminari.row-null.advice",
+        MemberKey = "kaminari.row-null.member";
 
-    public static InvalidOperationException Create(string what, long row, string advice)
+    /// <summary>
+    /// The failure of a row whose <paramref name="member"/> (named for a caller that explains it otherwise) cannot hold a
+    /// null: <paramref name="what"/> at <paramref name="row"/>, then <paramref name="advice"/>.
+    /// </summary>
+    public static InvalidOperationException Create(string what, long row, string advice, string member)
     {
         var e = new InvalidOperationException($"{what} at row {row}. {advice}");
         e.Data[WhatKey] = what;
         e.Data[RowKey] = row;
         e.Data[AdviceKey] = advice;
+        e.Data[MemberKey] = member;
         return e;
     }
 
     /// <summary>The same failure at the row <paramref name="start"/> + its row in the batch; null when <paramref name="e"/> is another failure.</summary>
     public static InvalidOperationException? At(Exception e, long start) =>
         e is InvalidOperationException && e.Data[WhatKey] is string what && e.Data[RowKey] is long row && e.Data[AdviceKey] is string advice
-            ? Create(what, start + row, advice)
+            ? Create(what, start + row, advice, e.Data[MemberKey] as string ?? "")
             : null;
+
+    /// <summary>The member and the row of a null a row's member cannot hold; false when <paramref name="e"/> is another failure.</summary>
+    public static bool TryRead(Exception e, out string member, out long row)
+    {
+        (member, row) = e is InvalidOperationException && e.Data[MemberKey] is string m && e.Data[RowKey] is long r ? (m, r) : ("", -1L);
+        return row >= 0;
+    }
 }
 
 internal static class ArrowRowMapperHelpers
@@ -183,7 +196,7 @@ internal static class ArrowRowMapperHelpers
     {
         string type = FSharpTypeName(typeof(TField));
         throw RowNull.Create($"Record field '{fieldName}' of type '{type}' cannot hold the null in column '{colName}'", rowIndex,
-            $"Declare it {NullableDeclaration(typeof(TField), type)} to receive nulls, or fill the nulls before reading the rows.");
+            $"Declare it {NullableDeclaration(typeof(TField), type)} to receive nulls, or fill the nulls before reading the rows.", fieldName);
     }
 
     /// <summary>A record field that takes no null and finds no column: a default value would pass for data.</summary>
@@ -221,7 +234,7 @@ internal static class ArrowRowMapperHelpers
     public static TMember ThrowNullInNonNullableMember<TMember>(string memberName, string colName, int rowIndex)
     {
         throw RowNull.Create($"Member '{memberName}' of non-nullable type {typeof(TMember).Name} cannot hold the null in column '{colName}'", rowIndex,
-            $"Declare it as {typeof(TMember).Name}? to receive nulls.");
+            $"Declare it as {typeof(TMember).Name}? to receive nulls.", memberName);
     }
 
     public static readonly MethodInfo ThrowNullInNonNullableMemberDef =

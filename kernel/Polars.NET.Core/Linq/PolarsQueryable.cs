@@ -292,7 +292,7 @@ public sealed class PolarsQuery<T>
         var (nativeLf, residual, stages, materializer) = GetCompiledPlan();
         return residual.IsLinqToObjects
             ? InMemoryExecution.Execute<T>(_provider, EffectiveExpression())
-            : RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? EngineErrors.Collect(nativeLf));
+            : MissingElementErrors.Explain(() => RowMaterialization.Materialize<T>(materializer, stages, residual, TryCollectShuffled() ?? EngineErrors.Collect(nativeLf)), stages);
     }
 
     private static void EnsureRows(FSharpList<LinqStage> stages)

@@ -229,3 +229,75 @@ module internal MissingRows =
 
     /// Whether an element of `sequence` may be missing.
     let mayBeIn (sequence: Expression) : bool = (ofSequence [] sequence).MayBeMissing
+
+    /// The selector of the last of `stages` and the origins of its parameters: a Select's element, both sides of a join.
+    let private lastSelection (stages: LinqStage list) : (LambdaExpression * Scope) option =
+        match List.rev stages with
+        | last :: before ->
+            let element = before |> List.rev |> List.fold (after []) present
+            let inner (sequence: Expression) = ofSequence [] sequence
+            let bind (selector: LambdaExpression) (origins: ElementOrigin list) =
+                Some(selector, List.zip (List.ofSeq selector.Parameters |> List.truncate origins.Length) (List.truncate selector.Parameters.Count origins))
+            match last with
+            | LinqStage.Project selector -> bind selector [ element ]
+            | LinqStage.Join(method, second, _, _, Some result) ->
+                let outer = if method.Name = "RightJoin" || method.Name = "FullJoin" then missing element else element
+                let other = if method.Name = "LeftJoin" || method.Name = "FullJoin" then missing (inner second) else inner second
+                bind result [ outer; other ]
+            | LinqStage.JoinAsOf(_, second, _, _, _, _, Some result, _, _) -> bind result [ element; missing (inner second) ]
+            | LinqStage.Lateral(sequence, keepsUnmatched, unmatched, Some result) ->
+                let scope = [ sequence.Parameters.[0], element ]
+                let matched = ofSequence scope sequence.Body
+                let other =
+                    match unmatched with
+                    | Some value -> either matched (ofExpression scope value)
+                    | None -> if keepsUnmatched then missing matched else matched
+                bind result [ element; other ]
+            // `from k in ks.DefaultIfEmpty()`: an element of the collection, or none.
+            | LinqStage.Explode(collection, Some result) ->
+                match collection.Body with
+                | :? MethodCallExpression as call when call.Method.Name = "DefaultIfEmpty" && call.Arguments.Count = 1 && isSequenceMethod call.Method ->
+                    bind result [ element; missing present ]
+                | _ -> None
+            | _ -> None
+        | [] -> None
+
+    /// What the last of `stages` selects as `memberName` (a member of the object it builds, case ignored; anything for a
+    /// selection of one value) reads first of an element that may be missing (an outer join's other side): a member that
+    /// cannot hold null (`k.Id`), as written, and its type. None where it reads none.
+    let missingMemberRead (stages: LinqStage list) (memberName: string) : (string * Type) option =
+        lastSelection stages
+        |> Option.bind (fun (selector, scope) ->
+            let named (name: string) = String.Equals(name, memberName, StringComparison.OrdinalIgnoreCase)
+            let selected: Expression list =
+                match selector.Body with
+                | :? NewExpression as n when n.Arguments.Count > 0 ->
+                    let names = if isNull n.Members then n.Constructor.GetParameters() |> Array.map _.Name else n.Members |> Seq.map _.Name |> Array.ofSeq
+                    Seq.zip names n.Arguments |> Seq.filter (fst >> named) |> Seq.map snd |> List.ofSeq
+                | :? MemberInitExpression as init ->
+                    init.Bindings |> Seq.choose (function :? MemberAssignment as a when named a.Member.Name -> Some a.Expression | _ -> None) |> List.ofSeq
+                | _ -> []
+            let selected = if selected.IsEmpty then [ selector.Body ] else selected
+            let reads = ResizeArray<MemberExpression>()
+            let finder =
+                { new ExpressionVisitor() with
+                    override _.VisitMember(m) =
+                        if not (isNull m.Expression) && m.Type.IsValueType && isNull (Nullable.GetUnderlyingType m.Type)
+                           && not m.Expression.Type.IsValueType && (ofExpression scope m.Expression).MayBeMissing then
+                            reads.Add m
+                        base.VisitMember m }
+            selected |> List.iter (finder.Visit >> ignore)
+            reads
+            |> Seq.tryHead
+            |> Option.map (fun read ->
+                // As written: the compiler's renaming of a parameter (`k__6`) left out.
+                let written (name: string) =
+                    match name.LastIndexOf "__" with
+                    | i when i > 0 && i + 2 < name.Length && name.Substring(i + 2) |> Seq.forall Char.IsAsciiDigit -> name.Substring(0, i)
+                    | _ -> name
+                let owner =
+                    match read.Expression with
+                    | :? ParameterExpression as p -> written p.Name
+                    | :? MemberExpression as m -> m.Member.Name
+                    | _ -> "the element"
+                $"{owner}.{read.Member.Name}", read.Type))

@@ -928,6 +928,40 @@ public partial class LinqSemanticsRegressionTests
             q.Where(x => (x.N > int.MaxValue - 1 ? checked(x.N + 2) : 0) == 0).Select(x => x.Id).ToList());
     }
 
+    public record Shop(int Id, string Name);
+    public record Sale(int Id, int ShopId);
+    public record SaleShop(int Sale, int Shop);
+
+    /// <summary>
+    /// A member that cannot hold null read of a left join's missing element (`select k.Id`) fails naming what the query
+    /// reads, not the column the engine made of it (`Id_right`), and says how to read it; LINQ to Objects throws
+    /// NullReferenceException there.
+    /// </summary>
+    [Fact]
+    public void A_member_of_a_missing_element_fails_naming_it()
+    {
+        using var sales = DataFrame.From<Sale>([new(1, 1), new(2, 9)]);
+        using var shops = DataFrame.From<Shop>([new(1, "one")]);
+        var q = sales.AsQueryable<Sale>();
+        var y = shops.AsQueryable<Shop>();
+        void Fails<T>(Func<IEnumerable<T>> run)
+        {
+            var e = Assert.Throws<InvalidOperationException>(() => run().ToList());
+            Assert.StartsWith("`k.Id` has no value at row 1: `k` is the element of an outer join", e.Message);
+            Assert.Contains("(`k == null ? 0 : k.Id`)", e.Message);
+            Assert.Contains("(`(int?)k.Id`)", e.Message);
+            Assert.Contains("cannot hold the null", e.InnerException!.Message);
+        }
+        Fails(() => from x in q join k in y on x.ShopId equals k.Id into ks from k in ks.DefaultIfEmpty() select k.Id);
+        Fails(() => from x in q join k in y on x.ShopId equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, KId = k.Id });
+        Fails(() => from x in q join k in y on x.ShopId equals k.Id into ks from k in ks.DefaultIfEmpty() select k.Id + 1);
+        Fails(() => from x in q join k in y on x.ShopId equals k.Id into ks from k in ks.DefaultIfEmpty() select new SaleShop(x.Id, k.Id));
+        Fails(() => q.LeftJoin(y, x => x.ShopId, k => k.Id, (x, k) => k.Id));
+        // Tested first, or read as nullable, it is LINQ to Objects' value.
+        Assert.Equal([1, 0], (from x in q join k in y on x.ShopId equals k.Id into ks from k in ks.DefaultIfEmpty() select k == null ? 0 : k.Id).ToList());
+        Assert.Equal([1, null], (from x in q join k in y on x.ShopId equals k.Id into ks from k in ks.DefaultIfEmpty() select (int?)k.Id).ToList());
+    }
+
     /// <summary>
     /// A check over values of the query alone (`checked(big + 1)` of a captured `big`) throws only where a row computes it:
     /// over no rows there is nothing to compute, as in LINQ to Objects (the engine computed it once before it had rows).

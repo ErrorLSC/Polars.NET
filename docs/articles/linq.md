@@ -688,6 +688,11 @@ Objects has an object with null members. That happens only when the join does no
 a computed or constant key (`on x.Code equals (k.Code ?? "-")`, `on x.K equals 1`) or a `Where` that matches null
 with null. A join on members (`on x.K equals k.Id`) never matches a null member, so it is exact.
 
+A member that cannot hold null read of a missing element (`select k.Id`, `k.Id + 1`, `new { k.Id }`) fails where it is
+missing, as LINQ to Objects' NullReferenceException does there: an `InvalidOperationException` that names what the
+query reads and its row (`` `k.Id` has no value at row 1 ``) and says how to read it: test the element first
+(`k == null ? 0 : k.Id`), or read the member as nullable (`(int?)k.Id`).
+
 Aggregates over `DefaultIfEmpty` inside a group or a correlated subquery
 (`g.Select(p => p.Id).DefaultIfEmpty().Max()`, `...DefaultIfEmpty(-1).Min()`, `Average`, `Sum`) run natively
 and return the default value for an empty group. `DefaultIfEmpty` on a query gives its default element to all that

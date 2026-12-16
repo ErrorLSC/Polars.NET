@@ -231,6 +231,16 @@ type QueryCompiler =
     /// Whether an element `selector` gives for an element of `sequence` may be missing (CompiledLogicalQuery.RowsMayBeMissing).
     static member MaySelectMissing(sequence: Expression, selector: LambdaExpression) : bool = MissingRows.maySelect sequence selector
 
+    /// What the last of `stages` selects as `memberName` reads first of an element an outer join may leave missing, a
+    /// member that cannot hold null (`k.Id`), and its type; false where it reads none (MissingRows.missingMemberRead).
+    static member TryFindMissingMemberRead(stages: LinqStage list, memberName: string, [<Runtime.InteropServices.Out>] read: byref<string>, [<Runtime.InteropServices.Out>] readType: byref<Type>) : bool =
+        match MissingRows.missingMemberRead stages memberName with
+        | Some(text, t) ->
+            read <- text
+            readType <- t
+            true
+        | None -> false
+
     /// Whether a query's element type is a group (IGrouping, or what a GroupJoin yields).
     static member IsGroupingType(t: Type) : bool = isGroupingType t
 
