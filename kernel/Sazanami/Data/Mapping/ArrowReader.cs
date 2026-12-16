@@ -280,10 +280,11 @@ public static class ArrowReader
         // Binary
         if (type == typeof(byte[]))
         {
-                if (array is BinaryViewArray bv) return idx => bv.GetBytes(idx).ToArray();
-                if (array is BinaryArray ba) return idx => ba.GetBytes(idx).ToArray();
-                if (array is LargeBinaryArray lba) return idx => lba.GetBytes(idx).ToArray();
-                if (array is FixedSizeBinaryArray fba) return idx => fba.GetBytes(idx).ToArray();
+            // A null value reads null: GetBytes gives no bytes for it, which is an empty array, another value.
+            if (array is BinaryViewArray bv) return idx => bv.IsNull(idx) ? null : bv.GetBytes(idx).ToArray();
+            if (array is BinaryArray ba) return idx => ba.IsNull(idx) ? null : ba.GetBytes(idx).ToArray();
+            if (array is LargeBinaryArray lba) return idx => lba.IsNull(idx) ? null : lba.GetBytes(idx).ToArray();
+            if (array is FixedSizeBinaryArray fba) return idx => fba.IsNull(idx) ? null : fba.GetBytes(idx).ToArray();
         }
 
         if (type == typeof(Guid))

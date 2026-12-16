@@ -470,9 +470,13 @@ module internal WindowAndMethodTranslator =
                 eval ctx strExpr
                 |> Option.map (fun strS -> ScalarExpr.Function(ScalarFunction.Base64Decode, [ strS ], LogicalTypes.Binary))
 
-            | "ToHexString", [ strExpr ] ->
-                eval ctx strExpr
-                |> Option.map (fun strS -> ScalarExpr.Function(ScalarFunction.HexEncode, [ strS ], LogicalTypes.String))
+            // Of a byte[]: .NET's digits are upper case, the engine's lower case.
+            | "ToHexString", [ bytesExpr ] ->
+                eval ctx bytesExpr
+                |> Option.map (fun bytes -> ScalarExpr.Function(ScalarFunction.ToUpper, [ ScalarExpr.Function(ScalarFunction.HexEncode, [ bytes ], LogicalTypes.String) ], LogicalTypes.String))
+            | "ToHexStringLower", [ bytesExpr ] ->
+                eval ctx bytesExpr
+                |> Option.map (fun bytes -> ScalarExpr.Function(ScalarFunction.HexEncode, [ bytes ], LogicalTypes.String))
 
             | "ToBase64String", [ strExpr ] ->
                 eval ctx strExpr

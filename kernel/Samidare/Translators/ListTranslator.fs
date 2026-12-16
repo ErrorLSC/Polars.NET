@@ -34,6 +34,8 @@ module internal ListTranslator =
         /// `Count(predicate)`, also `Where(predicate).Count()`.
         | ListCount of target: Expression * predicateLambda: LambdaExpression
         | ListSelect of target: Expression * mapperLambda: LambdaExpression
+        /// `a.SequenceEqual(b)`: the same elements in the same order.
+        | ListSequenceEqual of target: Expression * otherExpr: Expression
 
     [<TailCall>]
     let rec internal unwrapSpanOrArray (expr: Expression) : Expression =
@@ -62,6 +64,10 @@ module internal ListTranslator =
             let inner = if isNull mc.Object then mc.Arguments.[0] else mc.Object
             unwrapSpanOrArray inner
         | other -> other
+
+    /// The elements of a `byte[]`, which is a binary column (one value), as a list of bytes; any other list as it is.
+    let internal asElements (clrType: Type) (list: ScalarExpr) : ScalarExpr =
+        if clrType = typeof<byte[]> then ScalarExpr.Cast(list, LogicalType.ListOf LogicalTypes.UInt8, true) else list
 
     /// A dictionary is enumerable but keyed: `d[k]` and `d.Count` are not list operations.
     let internal isDictionary (t: Type) =
@@ -192,6 +198,13 @@ module internal ListTranslator =
             ->
             Some(if m.Name = "Count" then ListCount(source, lam) else ListAny(source, Some lam))
 
+        // `a.SequenceEqual(b)` of arrays, which C# 14 binds to the span method (MemoryExtensions) where it can.
+        | MethodCall(m, null, [ a; b ]) when
+            m.Name = "SequenceEqual" && not (isNull m.DeclaringType) && m.DeclaringType.Name = "MemoryExtensions"
+            && isListContainer (unwrapSpanOrArray a).Type
+            ->
+            Some(ListSequenceEqual(unwrapSpanOrArray a, unwrapSpanOrArray b))
+
         // 4. Enumerable / Queryable Static Extension Methods (1 & 2 args)
         | MethodCall(m, null, target :: args) when
             (m.DeclaringType = typeof<System.Linq.Enumerable> || m.DeclaringType = typeof<System.Linq.Queryable> && m.Name = "Contains")
@@ -223,6 +236,7 @@ module internal ListTranslator =
             | "TakeLast", [ countExpr ] -> Some(ListTail(target, countExpr))
             | "Skip", [ countExpr ] -> Some(ListSlice(target, countExpr, None))
             | "Intersect", [ otherExpr ] -> Some(ListSetIntersection(target, otherExpr))
+            | "SequenceEqual", [ otherExpr ] -> Some(ListSequenceEqual(target, otherExpr))
             | "Union", [ otherExpr ] -> Some(ListSetUnion(target, otherExpr))
             | "Except", [ otherExpr ] -> Some(ListSetDifference(target, otherExpr))
 
@@ -249,12 +263,16 @@ module internal ListTranslator =
             | Some l, Some r -> Some(l, r)
             | _ -> None
 
+        // The list a target is: a byte[]'s bytes.
+        let elementsOf (target: Expression) = t1 target |> Option.map (asElements (unwrapSpanOrArray target).Type)
+        let elementsAnd (target: Expression) (other: Expression) = t2 target other |> Option.map (fun (t, o) -> asElements (unwrapSpanOrArray target).Type t, o)
+
         let targetOf =
             function
             | ListLen t | ListContains(t, _) | ListGet(t, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
             | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
             | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
-            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) -> t
+            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListSequenceEqual(t, _) -> t
         // Characters the engine keeps as text (`s.Take(2)`): counted by their characters; any other list operation is not one
         // of text, so the expression is left to a callback.
         // The text a target is: `s.ToCharArray()` and `s` seen as a sequence of chars (an F# `Seq.exists p s`) count as `s`.
@@ -276,7 +294,7 @@ module internal ListTranslator =
                 |> Option.map (fun text ->
                     ScalarExpr.Function(ScalarFunction.StrSplit, [ text; ScalarExpr.Literal(LiteralValue.String ""); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown))
             else
-                t1 target
+                elementsOf target
         let lengthOfText (target: Expression) =
             t1 (textOf target) |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
 
@@ -287,9 +305,9 @@ module internal ListTranslator =
         | other when StringTemporalTranslator.isTextChars (textOf (targetOf other)) && not (readsCharacters other) -> None
         // C# Length / Count are ints (the engine counts in u32, which cannot be negated).
         | ListLen target ->
-            t1 target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
+            elementsOf target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
         | ListContains(target, itemExpr) ->
-            match t2 target itemExpr with
+            match elementsAnd target itemExpr with
             | Some(t, item) -> Some(ScalarExpr.Function(ScalarFunction.ListContains(NullSemantics.nullKeysMatch ()), [ t; item ], LogicalTypes.Boolean))
             | None ->
                 // Check if target is an in-memory collection (IN predicate: item IN target)
@@ -310,18 +328,18 @@ module internal ListTranslator =
                     | _ -> return! None
                 }
         | ListGet(target, indexExpr) ->
-            t2 target indexExpr
+            elementsAnd target indexExpr
             |> Option.map (fun (t, idx) -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; idx ], LogicalType.Unknown))
         | ListFirst target ->
-            t1 target
+            elementsOf target
             |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; ScalarExpr.Literal(LiteralValue.Int32 0) ], LogicalType.Unknown))
         | ListLast target ->
-            t1 target
+            elementsOf target
             |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalType.Unknown))
-        | ListSum target -> t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
-        | ListMean target -> t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], LogicalTypes.Float64))
-        | ListMin target -> t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMin, [ t ], LogicalType.Unknown))
-        | ListMax target -> t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMax, [ t ], LogicalType.Unknown))
+        | ListSum target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
+        | ListMean target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], LogicalTypes.Float64))
+        | ListMin target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMin, [ t ], LogicalType.Unknown))
+        | ListMax target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMax, [ t ], LogicalType.Unknown))
 
         | ListJoin(target, separatorExpr) ->
             let sepOpt =
@@ -342,15 +360,15 @@ module internal ListTranslator =
                         None
                 | None -> None
             | _ ->
-                match t1 target, sepOpt with
+                match elementsOf target, sepOpt with
                 | Some t, Some sep -> Some(ScalarExpr.Function(ScalarFunction.ListJoin, [ t; ScalarExpr.Literal(LiteralValue.String sep) ], LogicalTypes.String))
                 | _ -> None
 
-        | ListHead(target, countExpr) -> t2 target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListHead, [ t; elementCount c ], LogicalTypes.ListOfUnknown))
-        | ListTail(target, countExpr) -> t2 target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListTail, [ t; elementCount c ], LogicalTypes.ListOfUnknown))
+        | ListHead(target, countExpr) -> elementsAnd target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListHead, [ t; elementCount c ], LogicalTypes.ListOfUnknown))
+        | ListTail(target, countExpr) -> elementsAnd target countExpr |> Option.map (fun (t, c) -> ScalarExpr.Function(ScalarFunction.ListTail, [ t; elementCount c ], LogicalTypes.ListOfUnknown))
 
         | ListSlice(target, offsetExpr, lengthOpt) ->
-            match t2 target offsetExpr with
+            match elementsAnd target offsetExpr with
             | Some(t, offset) ->
                 let offset = elementCount offset
                 match lengthOpt with
@@ -361,17 +379,17 @@ module internal ListTranslator =
         | ListUnique target ->
             listOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListUnique, [ t ], LogicalTypes.ListOfUnknown))
         | ListReverse target ->
-            t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListReverse, [ t ], LogicalTypes.ListOfUnknown))
+            elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListReverse, [ t ], LogicalTypes.ListOfUnknown))
         | ListSort(target, descending) ->
-            t1 target
+            elementsOf target
             |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSort, [ t; ScalarExpr.Literal(LiteralValue.Bool descending) ], LogicalTypes.ListOfUnknown))
 
-        | ListSetIntersection(target, otherExpr) -> t2 target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListIntersection, [ t; o ], LogicalTypes.ListOfUnknown))
-        | ListSetUnion(target, otherExpr) -> t2 target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListUnion, [ t; o ], LogicalTypes.ListOfUnknown))
-        | ListSetDifference(target, otherExpr) -> t2 target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListDifference, [ t; o ], LogicalTypes.ListOfUnknown))
+        | ListSetIntersection(target, otherExpr) -> elementsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListIntersection, [ t; o ], LogicalTypes.ListOfUnknown))
+        | ListSetUnion(target, otherExpr) -> elementsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListUnion, [ t; o ], LogicalTypes.ListOfUnknown))
+        | ListSetDifference(target, otherExpr) -> elementsAnd target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Function(ScalarFunction.ListDifference, [ t; o ], LogicalTypes.ListOfUnknown))
 
         | ListAny(target, None) ->
-            t1 target
+            elementsOf target
             |> Option.map (fun t ->
                 let len = ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32)
                 ScalarExpr.Binary(BinaryOp.Gt, len, ScalarExpr.Literal(LiteralValue.Int32 0)))
@@ -408,11 +426,20 @@ module internal ListTranslator =
         | ListCount _ -> None
 
         | ListSelect(target, lam) when lam.Parameters.Count = 1 ->
-            match t1 target with
+            match elementsOf target with
             | Some t ->
                 let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
                 eval innerCtx lam.Body
                 |> Option.map (fun mapperExpr -> ScalarExpr.Function(ScalarFunction.ListEval, [ t; mapperExpr ], LogicalTypes.ListOfUnknown))
             | None -> None
         | ListSelect _ -> None
+
+        // Lists, or two byte[]'s binary values, equal as values. Bytes of the query's own (a constant) are compared as their
+        // hexadecimal text, which the IR has a literal for.
+        | ListSequenceEqual(target, otherExpr) ->
+            let hex (bytes: ScalarExpr) = ScalarExpr.Function(ScalarFunction.HexEncode, [ bytes ], LogicalTypes.String)
+            match (unwrapSpanOrArray target).Type = typeof<byte[]>, PartialEvaluator.tryEvaluate otherExpr with
+            | true, Some(:? (byte[]) as constant) ->
+                t1 target |> Option.map (fun t -> ScalarExpr.Binary(BinaryOp.Eq, hex t, ScalarExpr.Literal(LiteralValue.String((Convert.ToHexString constant).ToLowerInvariant()))))
+            | _ -> t2 target otherExpr |> Option.map (fun (t, o) -> ScalarExpr.Binary(BinaryOp.Eq, t, o))
 

@@ -907,9 +907,10 @@ internal static class PolarsScalarLowerer
             case (ScalarFunction.StrToInteger toInteger, [var a, var b]):
                 return PolarsWrapper.StrToInteger(L(a), L(b), PolarsVocabulary.ToDataTypeHandle(toInteger.targetType), strict: false);
             case ({ IsStrToDecimal: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Int32 scale }]): return PolarsWrapper.StrToDecimal(L(a), scale.Item);
-            case ({ IsHexEncode: true }, [var a]): return PolarsWrapper.StrHexEncode(L(a));
+            // Of a byte[] (Convert.ToHexString, ToBase64String): a binary value.
+            case ({ IsHexEncode: true }, [var a]): return PolarsWrapper.BinHexEncode(L(a));
             case ({ IsHexDecode: true }, [var a]): return PolarsWrapper.StrHexDecode(L(a), false);
-            case ({ IsBase64Encode: true }, [var a]): return PolarsWrapper.StrBase64Encode(L(a));
+            case ({ IsBase64Encode: true }, [var a]): return PolarsWrapper.BinBase64Encode(L(a));
             case ({ IsBase64Decode: true }, [var a]): return PolarsWrapper.StrBase64Decode(L(a), false);
 
             // Bitwise operations

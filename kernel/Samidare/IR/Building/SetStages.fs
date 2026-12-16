@@ -373,6 +373,7 @@ module internal SetStages =
                     None
                 else
                     ExprTranslator.tryTranslateToScalar (StageContext.makeCtx rowShape row.Type row.Name state.Plan) list
+                    |> Option.map (ListTranslator.asElements list.Type)
                     |> Option.map (fun elements ->
                         let plan = LogicalPlan.Explode(LogicalPlan.WithColumns(state.Plan, [ item, elements ]), [ item ], false, false)
                         { state with Plan = plan }, Expression.Parameter(elementType, $"__key_col_{item}") :> Expression)

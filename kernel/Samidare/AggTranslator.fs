@@ -122,12 +122,12 @@ module AggTranslator =
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda keySelector ]) when m.Name = "DistinctBy" ->
             Some(DistinctBy(s, keySelector))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "AsEnumerable" -> Some s
-        // A collection of single values each element holds (not a string's characters, nor bytes, which are one value of
-        // their column each). One that does not translate to a list is computed of the elements, as before.
+        // A collection of single values each element holds (not a string's characters; a byte[]'s bytes). One that does
+        // not translate to a list is computed of the elements, as before.
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when
             m.Name = "SelectMany" && m.DeclaringType = typeof<System.Linq.Enumerable>
             && (let element = ClrTypeHelper.TryGetEnumerableElementType selector.Body.Type
-                selector.Body.Type <> typeof<string> && selector.Body.Type <> typeof<byte[]>
+                selector.Body.Type <> typeof<string>
                 && not (isNull element) && ClrTypeHelper.IsScalarType element)
             ->
             Some(SelectMany(s, selector))
@@ -326,6 +326,7 @@ module AggTranslator =
                 let collections = select prev collectionSelector
                 targetOf collections
                 |> Option.map (fun lists ->
+                    let lists = ListTranslator.asElements collectionSelector.Body.Type lists
                     let flat = ScalarExpr.Function(ScalarFunction.ListElements, [ through collections.Steps lists ], LogicalType.Unknown)
                     { Selection = None; Steps = []; Elements = { prev.Elements with Scalar = None; Whole = Some flat; AreRows = false } }))
 

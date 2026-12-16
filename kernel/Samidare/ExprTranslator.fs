@@ -76,7 +76,7 @@ module internal ExprTranslator =
             // 1. Row-level List / Array operations
             | ArrayIndexOp(target, indexExpr) ->
                 match eval ctx target, eval ctx indexExpr with
-                | Some t, Some idx -> Some(ScalarExpr.ItemAccess(t, idx))
+                | Some t, Some idx -> Some(ScalarExpr.ItemAccess(ListTranslator.asElements target.Type t, idx))
                 | _ -> None
 
             // 1. Regex operations
