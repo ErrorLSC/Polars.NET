@@ -120,13 +120,14 @@ module internal StructFieldFolding =
         | ScalarExpr.Conditional(_, ifNull, ScalarExpr.Function(ScalarFunction.AsStruct, _, _)) -> isNullLiteral ifNull
         | _ -> false
 
+    let rec private columnReads (expr: ScalarExpr) =
+        match expr with
+        | ScalarExpr.Column name -> [ name ]
+        | other -> ScalarExprOps.children other |> List.collect columnReads
+
     /// The expressions read over `input` in place of the projection's columns, folded; None when that is not wanted.
     let private inlined (input: LogicalPlan) (columns: (string * ScalarExpr) list) (expressions: ScalarExpr list) =
         let definitions = Map.ofList columns
-        let rec columnReads (expr: ScalarExpr) =
-            match expr with
-            | ScalarExpr.Column name -> [ name ]
-            | other -> ScalarExprOps.children other |> List.collect columnReads
         let reads = expressions |> List.collect columnReads |> List.countBy id |> Map.ofList
         let used = definitions |> Map.filter (fun name _ -> reads.ContainsKey name)
         let wanted =
@@ -138,6 +139,89 @@ module internal StructFieldFolding =
             let schema = SchemaInference.inferPlanSchema input
             let folded = expressions |> List.map (ScalarExprOps.substitute definitions.TryFind >> fold schema)
             if folded |> List.exists builds then None else Some folded
+
+    let rec private trivial (expr: ScalarExpr) =
+        match expr with
+        | ScalarExpr.Column _
+        | ScalarExpr.Literal _ -> true
+        | ScalarExpr.Alias(inner, _)
+        | ScalarExpr.Cast(inner, _, _) -> trivial inner
+        | _ -> false
+
+    /// Two stacked projections as one, when no definition of the lower one is computed twice by the upper one.
+    let private stacked (input: LogicalPlan) (inner: (string * ScalarExpr) list) (outer: (string * ScalarExpr) list) =
+        let definitions = Map.ofList inner
+        let reads = outer |> List.collect (snd >> columnReads) |> List.countBy id |> Map.ofList
+        let mergeable =
+            definitions
+            |> Map.forall (fun name definition ->
+                not (reads.ContainsKey name) || (inlinable definition && (reads.[name] = 1 || trivial definition)))
+        if not mergeable then
+            None
+        else
+            let schema = SchemaInference.inferPlanSchema input
+            Some(LogicalPlan.Project(input, outer |> List.map (fun (name, expr) -> name, expr |> ScalarExprOps.substitute definitions.TryFind |> fold schema)))
+
+    let private columnsOf (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames
+
+    /// A join whose left input packs elements, with the packing projection above it: `(PROJECT F = as_struct(..) OF f) JOIN d
+    /// ON F.k = d.k` is `PROJECT F = as_struct(..), d's columns OF (f JOIN d ON f.k = d.k)`. The join's key is then a column,
+    /// and packing projections of joins in turn stack into one above them all. Each of the right input's columns keeps the
+    /// name the join gave it (the join's suffix where the left input had the name); None when the names would clash.
+    let private packedAbove (join: LogicalPlan) =
+        match join with
+        | LogicalPlan.Join(LogicalPlan.Project(input, columns), right, leftOn, rightOn, how, suffix, coalescing, nullsEqual, ordered) when
+            (how = JoinKind.Inner || how = JoinKind.Left || how = JoinKind.Semi || how = JoinKind.Anti)
+            && columns |> List.exists (snd >> builds)
+            && columns |> List.forall (snd >> inlinable)
+            ->
+            let schema = SchemaInference.inferPlanSchema input
+            let definitions = Map.ofList columns
+            // A definition's name means nothing in a key, which takes none.
+            let rec unaliased (expr: ScalarExpr) =
+                match expr with
+                | ScalarExpr.Alias(inner, _) -> unaliased inner
+                | other -> ScalarExprOps.mapChildren unaliased other
+            let keys = leftOn |> List.map (ScalarExprOps.substitute definitions.TryFind >> fold schema >> unaliased >> MissingSideGuards.ownGuards)
+            // Only keys read from columns: the rules that follow joins match columns, and a computed key (a constant one,
+            // a choice of values) is better left where it was written.
+            let rec isColumn (key: ScalarExpr) =
+                match key with
+                | ScalarExpr.Column _ -> true
+                | ScalarExpr.Cast(inner, _, _) -> isColumn inner
+                | _ -> false
+            let joined = LogicalPlan.Join(input, right, keys, rightOn, how, suffix, coalescing, nullsEqual, ordered)
+            if not (List.forall isColumn keys) then
+                None
+            elif how = JoinKind.Semi || how = JoinKind.Anti then
+                Some(LogicalPlan.Project(joined, columns))
+            else
+                let withSuffix (present: Set<string>) name =
+                    if present.Contains name then name + defaultArg suffix Kaminari.Samidare.LinqConstants.DefaultRightSuffix else name
+                let before = columns |> List.map fst |> Set.ofList
+                let below = Set.ofList (columnsOf input)
+                // Coalesced right keys leave the join (as JoinReordering reads it): only KeepBoth keeps them.
+                let dropped =
+                    match coalescing with
+                    | JoinKeyCoalescing.KeepBoth -> Set.empty
+                    | _ ->
+                        rightOn
+                        |> List.choose (function
+                            | ScalarExpr.Column name -> Some name
+                            | _ -> None)
+                        |> Set.ofList
+                let rightColumns =
+                    columnsOf right
+                    |> List.filter (dropped.Contains >> not)
+                    |> List.map (fun name -> withSuffix before name, withSuffix below name)
+                let joinedColumns = columnsOf joined
+                let outputs = (columns |> List.map fst) @ (rightColumns |> List.map fst)
+                let distinct (names: string list) = (List.distinct names).Length = names.Length
+                if distinct joinedColumns && distinct outputs && rightColumns |> List.forall (fun (_, now) -> List.contains now joinedColumns) then
+                    Some(LogicalPlan.Project(joined, columns @ (rightColumns |> List.map (fun (old, now) -> old, ScalarExpr.Column now))))
+                else
+                    None
+        | _ -> None
 
     /// A grouping key that was a bare column keeps the column's name.
     let private named (key: ScalarExpr) (folded: ScalarExpr) =
@@ -157,7 +241,9 @@ module internal StructFieldFolding =
         | LogicalPlan.Project(LogicalPlan.Project(input, inner), outer) as projected ->
             match inlined input inner (List.map snd outer) with
             | Some folded -> LogicalPlan.Project(input, List.map2 (fun (name, _) expr -> name, expr) outer folded)
+            | None when inner |> List.exists (snd >> builds) -> stacked input inner outer |> Option.defaultValue projected
             | None -> projected
+        | LogicalPlan.Join _ as join -> packedAbove join |> Option.defaultValue join
         // A read pushed down through a projection (a filter's predicate) is folded where it now is.
         | LogicalPlan.Filter(input, _)
         | LogicalPlan.Project(input, _)

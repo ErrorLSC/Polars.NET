@@ -50,17 +50,15 @@ module StructFieldFoldingTests =
         Assert.Equal(LogicalPlan.Project(scan, [ "v", nullInt ]), StructFieldFolding.apply plan)
 
     [<Fact>]
-    let ``An element read whole, a choice of elements, a definition that may fail or one computed twice keeps its projection`` () =
+    let ``An element read whole, a definition that may fail or one computed twice keeps its projection`` () =
         let whole = grouped (LogicalPlan.Project(scan, [ "K", packed ])) (col "K") [ "s", sum (field (col "K") "n") ]
-        let choice =
-            LogicalPlan.Project(LogicalPlan.Project(scan, [ "K", packed; "J", maybe ]), [ "v", field (ScalarExpr.Coalesce [ col "J"; col "K" ]) "n" ])
         let failing =
             let narrowed = ScalarExprOps.checkedNarrow LogicalTypes.Int8 ScalarExprOps.unguarded (col "b")
             grouped (LogicalPlan.Project(scan, [ "K", packed; "B", narrowed ])) (field (col "K") "n") [ "s", sum (col "B") ]
         let twice =
             let added = ScalarExpr.Binary(BinaryOp.Add, col "a", col "b")
             grouped (LogicalPlan.Project(scan, [ "K", packed; "B", added ])) (field (col "K") "n") [ "s", sum (col "B"); "t", ScalarExpr.Aggregation(AggKind.Max, Some(col "B"), false) ]
-        for plan in [ whole; choice; failing; twice ] do
+        for plan in [ whole; failing; twice ] do
             Assert.Equal(plan, StructFieldFolding.apply plan)
 
     [<Fact>]
@@ -74,3 +72,54 @@ module StructFieldFoldingTests =
         let nullable = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, col "a", lit 1), ScalarExpr.Literal(LiteralValue.Null LogicalType.Unknown), packed)
         let plan = LogicalPlan.Project(LogicalPlan.Project(scan, [ "K", nullable ]), [ "gone", isNull (col "K"); "v", field (col "K") "n" ])
         Assert.Equal(plan, StructFieldFolding.apply plan)
+
+    let private dimSchema = LogicalSchema.OfFields [ ("d_k", LogicalTypes.Int32); ("d_x", LogicalTypes.Int32) ]
+    let private dims = LogicalPlan.Scan(LogicalPlanSource.Slot 1, dimSchema)
+    let private joinOn how coalescing left leftKey =
+        LogicalPlan.Join(left, dims, [ leftKey ], [ col "d_k" ], how, None, coalescing, false, true)
+
+    [<Fact>]
+    let ``A packing projection moves above the join it feeds, with the dimension's columns as the join named them`` () =
+        let plan = joinOn JoinKind.Inner JoinKeyCoalescing.KeepBoth (LogicalPlan.Project(scan, [ "K", packed ])) (field (col "K") "n")
+
+        let expected = LogicalPlan.Project(joinOn JoinKind.Inner JoinKeyCoalescing.KeepBoth scan (col "a"), [ "K", packed; "d_k", col "d_k"; "d_x", col "d_x" ])
+        Assert.Equal(expected, StructFieldFolding.apply plan)
+
+    [<Fact>]
+    let ``A coalesced right key is not read above the moved projection`` () =
+        let plan = joinOn JoinKind.Left JoinKeyCoalescing.Default (LogicalPlan.Project(scan, [ "K", packed ])) (field (col "K") "n")
+
+        let expected = LogicalPlan.Project(joinOn JoinKind.Left JoinKeyCoalescing.Default scan (col "a"), [ "K", packed; "d_x", col "d_x" ])
+        Assert.Equal(expected, StructFieldFolding.apply plan)
+
+    [<Fact>]
+    let ``A right column named as a packed input column takes the join's suffix below and keeps its name above`` () =
+        let clashing = LogicalPlan.Scan(LogicalPlanSource.Slot 1, LogicalSchema.OfFields [ ("a", LogicalTypes.Int32); ("d_x", LogicalTypes.Int32) ])
+        let plan = LogicalPlan.Join(LogicalPlan.Project(scan, [ "K", packed ]), clashing, [ field (col "K") "n" ], [ col "a" ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+
+        let joined = LogicalPlan.Join(scan, clashing, [ col "a" ], [ col "a" ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+        Assert.Equal(LogicalPlan.Project(joined, [ "K", packed; "a", col "a_right"; "d_x", col "d_x" ]), StructFieldFolding.apply plan)
+
+    [<Fact>]
+    let ``Stacked packing projections become one`` () =
+        let lower = LogicalPlan.Project(scan, [ "K", packed; "b", col "b" ])
+        let plan = LogicalPlan.Project(lower, [ "K", col "K"; "J", ScalarExpr.Function(ScalarFunction.AsStruct, [ ScalarExpr.Alias(col "b", "v") ], LogicalType.Unknown) ])
+
+        let expected = LogicalPlan.Project(scan, [ "K", packed; "J", ScalarExpr.Function(ScalarFunction.AsStruct, [ ScalarExpr.Alias(col "b", "v") ], LogicalType.Unknown) ])
+        Assert.Equal(expected, StructFieldFolding.apply plan)
+
+    [<Fact>]
+    let ``A join whose key stays computed, or whose packing may fail, keeps its projection`` () =
+        let computed = joinOn JoinKind.Inner JoinKeyCoalescing.KeepBoth (LogicalPlan.Project(scan, [ "K", packed ])) (ScalarExpr.Binary(BinaryOp.Add, field (col "K") "n", lit 1))
+        let failing =
+            let narrowed = ScalarExprOps.checkedNarrow LogicalTypes.Int8 ScalarExprOps.unguarded (col "b")
+            joinOn JoinKind.Inner JoinKeyCoalescing.KeepBoth (LogicalPlan.Project(scan, [ "K", packed; "B", narrowed ])) (field (col "K") "n")
+        for plan in [ computed; failing ] do
+            Assert.Equal(plan, StructFieldFolding.apply plan)
+
+    [<Fact>]
+    let ``A member of a choice of elements is read from the chosen struct`` () =
+        // A non-null struct may hold a null member: the member of the first non-null element is no choice of members.
+        let plan = LogicalPlan.Project(LogicalPlan.Project(scan, [ "K", packed; "J", maybe ]), [ "v", field (ScalarExpr.Coalesce [ col "J"; col "K" ]) "n" ])
+
+        Assert.Equal(LogicalPlan.Project(scan, [ "v", field (ScalarExpr.Coalesce [ maybe; packed ]) "n" ]), StructFieldFolding.apply plan)

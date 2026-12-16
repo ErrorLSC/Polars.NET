@@ -317,6 +317,27 @@ public class LinqRelationalRewriteParityTests
         Assert.Equal(expected, query.ToList());
     }
 
+    public record Dated(Sale S, Customer C, Day D);
+
+    [Fact]
+    public void A_record_built_join_by_join_grouped_on_a_member_aggregates_before_the_join()
+    {
+        using var dfS = DataFrame.FromRows(Sales);
+        using var dfC = DataFrame.FromRows(Customers);
+        using var dfD = DataFrame.FromRows(Days);
+
+        var query = dfS.AsQueryable(Sales).Join(dfC.AsQueryable(Customers), s => s.Customer, c => c.CustomerId, (s, c) => new Bought(s, c))
+            .Join(dfD.AsQueryable(Days), b => b.S.Date, d => d.DayId, (b, d) => new Dated(b.S, b.C, d))
+            .GroupBy(x => x.C.Name).Select(g => new { g.Key, Total = g.Sum(x => x.S.Date), Years = g.Max(x => x.D.Year) });
+        var expected = Sales.Join(Customers, s => s.Customer, c => c.CustomerId, (s, c) => new Bought(s, c))
+            .Join(Days, b => b.S.Date, d => d.DayId, (b, d) => new Dated(b.S, b.C, d))
+            .GroupBy(x => x.C.Name).Select(g => new { g.Key, Total = g.Sum(x => x.S.Date), Years = g.Max(x => x.D.Year) }).ToList();
+
+        Assert.DoesNotContain("as_struct", query.Explain());
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Count(query.Explain(), "AGGREGATE"));
+        Assert.Equal(expected, query.ToList());
+    }
+
     [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {

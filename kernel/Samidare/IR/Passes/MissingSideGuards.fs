@@ -51,6 +51,9 @@ module internal MissingSideGuards =
             | other -> ScalarExprOps.mapChildren go other
         go expr
 
+    /// The expression with every guard of a column by its own null test removed (no facts of joins needed).
+    let ownGuards (expr: ScalarExpr) : ScalarExpr = simplify [] expr
+
     /// The facts of `together` under the names a projection gives its plain columns.
     let private renamed (columns: (string * ScalarExpr) list) (together: Together list) =
         let namesOf source =
