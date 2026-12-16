@@ -177,6 +177,36 @@ module internal DotNetText =
         | Some(digits, grouped) when isInteger t && digits <= 18 -> text digits grouped (ScalarExpr.Cast(s, LogicalTypes.decimalOf 38 digits, false))
         | _ -> None
 
+    /// The letter and precision of a standard "E", "G" or "R" format (`E2`, `g`, `R`): "E" alone has 6 digits; "G", "G0"
+    /// and "R" are the shortest round-trip form (precision 0, "R" as "G"). None for another format, "R" with digits, or
+    /// more than 999 digits.
+    let private scientificFormat (format: string) : (char * int) option =
+        if String.IsNullOrEmpty format || not ("EeGgRr".Contains format.[0]) then
+            None
+        elif format.Length = 1 then
+            Some(
+                match format.[0] with
+                | 'E' | 'e' as letter -> letter, 6
+                | 'R' -> 'G', 0
+                | 'r' -> 'g', 0
+                | letter -> letter, 0)
+        elif "Rr".Contains format.[0] then
+            None
+        else
+            match Int32.TryParse(format.AsSpan 1, NumberStyles.None, CultureInfo.InvariantCulture) with
+            | true, n when n <= 999 -> Some(format.[0], n)
+            | _ -> None
+
+    /// `value.ToString("E<precision>" | "G<precision>" | "R", culture)` of a double or float: the exact binary value's
+    /// digits, ties to even, laid out as .NET does (ScalarFunction.FloatScientific). None for another format or type, and
+    /// for a float's precision beyond 9.
+    let tryScientific (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        let t = core t
+        match scientificFormat format with
+        | Some(letter, precision) when t = typeof<double> || (t = typeof<float32> && precision <= 9) ->
+            Some(ScalarExpr.Function(ScalarFunction.FloatScientific(letter, precision, symbolsOf culture), [ s ], LogicalTypes.String))
+        | _ -> None
+
     /// `value.ToString(format, culture)` of a date or time of type `t`; None where the engine does not write it as .NET.
     let tryFormattedDate (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
         if not (isDateOrTime t) then None

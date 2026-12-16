@@ -515,6 +515,33 @@ public readonly partial struct PolarsWrapper
         return ErrorHelper.Check(h);
     }
 
+    /// <summary>Math.ILogB of a double, an int (int.MinValue for zero, int.MaxValue for NaN and the infinities).</summary>
+    public static ExprHandle DotNetILogB(ExprHandle x)
+    {
+        var h = NativeBindings.pl_expr_dotnet_math_of1(x, 0, 0, 3);
+        x.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>Math.IEEERemainder (<paramref name="op"/> 0) or Math.ScaleB (1, <paramref name="b"/> an int) of doubles, as .NET computes them.</summary>
+    public static ExprHandle DotNetMath(ExprHandle a, ExprHandle b, int op)
+    {
+        var h = NativeBindings.pl_expr_dotnet_math_of2(a, b, 0, op);
+        a.TransferOwnership();
+        b.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>Math.FusedMultiplyAdd(a, b, c) of doubles: a × b + c rounded once.</summary>
+    public static ExprHandle DotNetFusedMultiplyAdd(ExprHandle a, ExprHandle b, ExprHandle c)
+    {
+        var h = NativeBindings.pl_expr_dotnet_math_of3(a, b, c, 2);
+        a.TransferOwnership();
+        b.TransferOwnership();
+        c.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
     /// <summary>
     /// ANSI SQL's checked division of <paramref name="left"/> by <paramref name="right"/>, element by element: null where
     /// an operand is null; a zero divisor (0, -0.0) of a non-null dividend fails with a
@@ -588,6 +615,18 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle DotNetFloatToString(ExprHandle expr, string negative, string positive, string separator, string nan, string positiveInfinity, string negativeInfinity)
     {
         var h = NativeBindings.pl_expr_dotnet_float_to_string(expr, negative, positive, separator, nan, positiveInfinity, negativeInfinity);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
+    /// .NET's ToString("E&lt;precision&gt;") (<paramref name="letter"/> 'E' or 'e') or ("G&lt;precision&gt;") ('G' or 'g';
+    /// precision 0 the shortest round-trip form) of a float or double, with the culture symbols given.
+    /// </summary>
+    public static ExprHandle DotNetFloatScientific(ExprHandle expr, char letter, int precision, string negative, string positive, string separator, string nan,
+        string positiveInfinity, string negativeInfinity)
+    {
+        var h = NativeBindings.pl_expr_dotnet_float_scientific(expr, letter, precision, negative, positive, separator, nan, positiveInfinity, negativeInfinity);
         expr.TransferOwnership();
         return ErrorHelper.Check(h);
     }

@@ -270,7 +270,8 @@ module internal OperatorAndUdfTranslator =
             match eval ctx left, PartialEvaluator.tryEvaluate right with
             | Some leftS, Some nVal ->
                 try
-                    let n = Convert.ToInt32 nVal
+                    // C# takes the count modulo the width (x << 33 of an int is x << 1).
+                    let n = Convert.ToInt32 nVal &&& (if left.Type = typeof<int64> || left.Type = typeof<uint64> then 63 else 31)
                     let dt = (LogicalTypes.tryOfClrType left.Type) |> Option.defaultValue LogicalType.Unknown
                     Some(ScalarExpr.Function(ScalarFunction.BitLeftShift, [ leftS; ScalarExpr.Literal(LiteralValue.Int32 n) ], dt))
                 with ConversionFailure ->
@@ -281,7 +282,8 @@ module internal OperatorAndUdfTranslator =
             match eval ctx left, PartialEvaluator.tryEvaluate right with
             | Some leftS, Some nVal ->
                 try
-                    let n = Convert.ToInt32 nVal
+                    // C# takes the count modulo the width (x << 33 of an int is x << 1).
+                    let n = Convert.ToInt32 nVal &&& (if left.Type = typeof<int64> || left.Type = typeof<uint64> then 63 else 31)
                     let dt = (LogicalTypes.tryOfClrType left.Type) |> Option.defaultValue LogicalType.Unknown
                     Some(ScalarExpr.Function(ScalarFunction.BitRightShift, [ leftS; ScalarExpr.Literal(LiteralValue.Int32 n) ], dt))
                 with ConversionFailure ->

@@ -119,6 +119,15 @@ unsafe internal partial class NativeBindings
     public static partial ExprHandle pl_expr_dotnet_date_from_parts(ExprHandle year, ExprHandle month, ExprHandle day);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_math(ExprHandle expr, int op);
+    [LibraryImport(LibName, EntryPoint = "pl_expr_dotnet_math_of")]
+    public static partial ExprHandle pl_expr_dotnet_math_of1(ExprHandle first, nint second, nint third, int op);
+    [LibraryImport(LibName, EntryPoint = "pl_expr_dotnet_math_of")]
+    public static partial ExprHandle pl_expr_dotnet_math_of2(ExprHandle first, ExprHandle second, nint third, int op);
+    [LibraryImport(LibName, EntryPoint = "pl_expr_dotnet_math_of")]
+    public static partial ExprHandle pl_expr_dotnet_math_of3(ExprHandle first, ExprHandle second, ExprHandle third, int op);
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ExprHandle pl_expr_dotnet_float_scientific(ExprHandle expr, ushort letter, int precision, string negative, string positive, string separator, string nan,
+        string positiveInfinity, string negativeInfinity);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_integer_hex(ExprHandle expr, [MarshalAs(UnmanagedType.U1)] bool upper);
     [LibraryImport(LibName)]

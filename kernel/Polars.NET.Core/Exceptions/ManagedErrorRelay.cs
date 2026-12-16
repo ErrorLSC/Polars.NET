@@ -88,7 +88,7 @@ internal static class ManagedErrorRelay
         {
             (0, _) => new InvalidOperationException(message),
             (1, "") => new ArgumentOutOfRangeException("index"),
-            (1, _) => new ArgumentOutOfRangeException("index", message),
+            (1, _) => new ArgumentOutOfRangeException(message),
             (2, "") => new OverflowException(),
             (2, _) => new OverflowException(message),
             (3, "") => new DivideByZeroException(),

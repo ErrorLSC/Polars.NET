@@ -384,6 +384,38 @@ module internal NumericTranslator =
                     ScalarExpr.Conditional(
                         ScalarExpr.Unary(UnaryOp.IsNan, b), b,
                         ScalarExpr.Conditional(beyond, a, ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, ax, ay), ofEqual, b)))))
+        | ("IEEERemainder" | "ScaleB"), [ x; y ] when m.DeclaringType = typeof<Math> ->
+            let fn = if m.Name = "ScaleB" then ScalarFunction.ScaleB else ScalarFunction.IEEERemainder
+            t2 x y |> Option.map (fun (a, b) -> ScalarExpr.Function(fn, [ a; b ], LogicalTypes.Float64))
+        | "FusedMultiplyAdd", [ x; y; z ] when m.DeclaringType = typeof<Math> ->
+            match t1 x, t1 y, t1 z with
+            | Some a, Some b, Some c -> Some(ScalarExpr.Function(ScalarFunction.FusedMultiplyAdd, [ a; b; c ], LogicalTypes.Float64))
+            | _ -> None
+        | "ILogB", [ x ] when m.DeclaringType = typeof<Math> -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.ILogB, [ a ], LogicalTypes.Int32))
+        // BitOperations.Log2 of an unsigned integer: the place of its highest set bit, 0 for 0, an int.
+        | "Log2", [ x ] when m.DeclaringType = typeof<System.Numerics.BitOperations> && (x.Type = typeof<uint32> || x.Type = typeof<uint64>) ->
+            let width = if x.Type = typeof<uint32> then 32 else 64
+            t1 x
+            |> Option.map (fun a ->
+                let zeros = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.BitwiseLeadingZeros, [ a ], LogicalTypes.UInt32), LogicalTypes.Int32, false)
+                ScalarExpr.Conditional(
+                    ScalarExpr.Binary(BinaryOp.Eq, a, ScalarExpr.Literal(LiteralValue.Int32 0)),
+                    ScalarExpr.Literal(LiteralValue.Int32 0),
+                    ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Literal(LiteralValue.Int32(width - 1)), zeros)))
+        // BitOperations.RotateLeft and RotateRight of an unsigned integer by a constant: the bits shifted out come in on the
+        // other side; the count is taken modulo the width, as .NET's shifts take it.
+        | ("RotateLeft" | "RotateRight"), [ x; n ] when m.DeclaringType = typeof<System.Numerics.BitOperations> && (x.Type = typeof<uint32> || x.Type = typeof<uint64>) ->
+            let width = if x.Type = typeof<uint32> then 32 else 64
+            match t1 x, PartialEvaluator.tryEvaluate n with
+            | Some a, Some(:? int as n) ->
+                let left = if m.Name = "RotateLeft" then n &&& (width - 1) else (width - (n &&& (width - 1))) &&& (width - 1)
+                if left = 0 then
+                    Some a
+                else
+                    let t = LogicalTypes.tryOfClrType x.Type |> Option.defaultValue LogicalType.Unknown
+                    let shift (fn: ScalarFunction) (count: int) = ScalarExpr.Function(fn, [ a; ScalarExpr.Literal(LiteralValue.Int32 count) ], t)
+                    Some(ScalarExpr.Binary(BinaryOp.BitOr, shift ScalarFunction.BitLeftShift left, shift ScalarFunction.BitRightShift (width - left)))
+            | _ -> None
         | "Log10", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 10.0) ], LogicalTypes.Float64))
         | "Log2", [ x ] -> t1 x |> Option.map (fun a -> ScalarExpr.Function(ScalarFunction.Log, [ a; ScalarExpr.Literal(LiteralValue.Float64 2.0) ], LogicalTypes.Float64))
         // Math.Log(a, newBase): NaN for a base of 1, and for a base of 0 or +Infinity unless a is 1 (where ln a / ln newBase

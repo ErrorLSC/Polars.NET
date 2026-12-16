@@ -73,6 +73,22 @@ module internal BclAliases =
             let less = Expression.Subtract(x, Expression.Convert(constant 1 typeof<int>, t))
             let positive = if isSigned then Expression.GreaterThan(x, zeroOf t) else Expression.NotEqual(x, zeroOf t)
             Some(Expression.AndAlso(positive, Expression.Equal(Expression.And(x, less), zeroOf t)))
+        // T.Log2(x) of a 32- or 64-bit integer: BitOperations' (the place of the highest set bit, 0 for 0) as T; .NET
+        // throws ArgumentOutOfRangeException for a negative value.
+        | "Log2", [ x ] when t = typeof<int> || t = typeof<uint32> || t = typeof<int64> || t = typeof<uint64> ->
+            let bits = if t = typeof<int> || t = typeof<uint32> then typeof<uint32> else typeof<uint64>
+            let value = if isSigned then Expression.Call(typeof<Kaminari.Samidare.IR.NonNegative>.GetMethod("Of", [| t |]), x) :> Expression else x
+            Some(Expression.Convert(Expression.Call(typeof<BitOperations>.GetMethod("Log2", [| bits |]), Expression.Convert(value, bits)), t))
+        // T.RotateLeft(x, n) and RotateRight of a 32- or 64-bit integer: BitOperations' over its bits, as T.
+        | ("RotateLeft" | "RotateRight"), [ x; n ] when t = typeof<int> || t = typeof<uint32> || t = typeof<int64> || t = typeof<uint64> ->
+            let bits = if t = typeof<int> || t = typeof<uint32> then typeof<uint32> else typeof<uint64>
+            let rotate = typeof<BitOperations>.GetMethod(m.Name, [| bits; typeof<int> |])
+            Some(Expression.Convert(Expression.Call(rotate, Expression.Convert(x, bits), n), t))
+        // int.CopySign(x, sign): -|x| where sign is negative, else its checked negation (OverflowException for MinValue).
+        | "CopySign", [ x; sign ] when t = typeof<int> ->
+            let size = Expression.Call(typeof<Math>.GetMethod("Abs", [| typeof<int64> |]), Expression.Convert(x, typeof<int64>))
+            let negative = Expression.Convert(Expression.Negate size, t)
+            Some(Expression.Condition(Expression.LessThan(sign, zeroOf t), negative, Expression.NegateChecked negative))
         | "IsInteger", [ x ] when t = typeof<decimal> -> Some(Expression.Equal(x, Expression.Call(typeof<decimal>.GetMethod("Truncate", [| t |]), x)))
         | ("Add" | "Subtract" | "Multiply" | "Divide" | "Remainder"), [ a; b ] when t = typeof<decimal> ->
             let op =

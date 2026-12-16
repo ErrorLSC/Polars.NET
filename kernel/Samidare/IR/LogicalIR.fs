@@ -284,7 +284,7 @@ type QueryErrorKind =
     | ArgumentNull
 
 /// An error a query raises when a check fails while it runs. An empty message stands for the error kind's
-/// default message.
+/// default message; the message of an ArgumentOutOfRange or ArgumentNull error is the parameter's name.
 type QueryError = { Kind: QueryErrorKind; Message: string }
 
 /// A key that LINQ takes no null for (CountBy's, as Dictionary's): the frontend writes `NonNullKey.Of(key)` around it.
@@ -292,6 +292,13 @@ type QueryError = { Kind: QueryErrorKind; Message: string }
 [<AbstractClass; Sealed>]
 type NonNullKey =
     static member Of<'T>(key: 'T) : 'T = if isNull (box key) then raise (ArgumentNullException "key") else key
+
+/// An integer .NET takes no negative of (`int.Log2`'s): the frontend writes `NonNegative.Of(value)` around it. Translated,
+/// it is the value checked in the engine (ScalarExprOps.nonNegative); run as is, the value or .NET's exception.
+[<AbstractClass; Sealed>]
+type NonNegative =
+    static member Of(value: int) : int = if value < 0 then raise (ArgumentOutOfRangeException "value") else value
+    static member Of(value: int64) : int64 = if value < 0L then raise (ArgumentOutOfRangeException "value") else value
 
 /// A required range for a row count (`Single` needs exactly one row, `First` at least one, `ElementAt(n)`
 /// at least one after skipping n), and the error each side of the range raises.
@@ -440,6 +447,12 @@ type ScalarFunction =
     /// with these symbols. A floating value is its exact binary value rounded to the digits, ties to even, its sign the sign
     /// bit's (-0.001 is "-0.00"); a decimal is written at its scale, rounded by the caller. Null for null.
     | FixedText of digits: int * symbols: NumberTextSymbols * grouping: NumberGrouping option
+    /// `[value]` over floating values (Float32 or Float64): .NET's ToString("E<precision>") (`letter` 'E' or 'e': one
+    /// digit, `precision` after the separator, an exponent of three digits at least) or ("G<precision>") ('G' or 'g':
+    /// `precision` significant digits without trailing zeros, scientific where the exponent is below -4 or not below
+    /// the precision; 0 the shortest round-trip form), with these symbols. The digits are the exact binary value's, ties to
+    /// even; the sign is the sign bit's. Null for null.
+    | FloatScientific of letter: char * precision: int * symbols: NumberTextSymbols
     /// The offset argument is a TimeSpan literal.
     | DtOffsetBy
     /// A date or time moved by whole calendar months (the second argument, an Int32 literal), its day kept unless the
@@ -581,6 +594,14 @@ type ScalarFunction =
     | Asinh
     | Acosh
     | Atanh
+    /// `[x; y]` over doubles: Math.IEEERemainder(x, y), as .NET computes it.
+    | IEEERemainder
+    /// `[x; n]`, a double and an Int32: Math.ScaleB(x, n), x × 2^n rounded once.
+    | ScaleB
+    /// `[a; b; c]` over doubles: Math.FusedMultiplyAdd(a, b, c), a × b + c rounded once.
+    | FusedMultiplyAdd
+    /// `[x]` over doubles: Math.ILogB(x), an Int32 (int.MinValue for zero, int.MaxValue for NaN and the infinities).
+    | ILogB
     /// `[value; guard]`: the value when it is null or one of `values`; otherwise the query fails with `message`, its
     /// first "{}" replaced by the value. Null on every row whose guard is not true (false or null), which never fails;
     /// see SEMANTICS.md, Guards. It has an effect, as AssertCount.
@@ -724,6 +745,7 @@ type ScalarFunction =
         | ScalarFunction.DtToText _ -> "dt_to_text"
         | ScalarFunction.FloatToText _ -> "float_to_text"
         | ScalarFunction.FixedText _ -> "fixed_text"
+        | ScalarFunction.FloatScientific _ -> "float_scientific"
         | ScalarFunction.DtOffsetBy -> "dt_offset_by"
         | ScalarFunction.DtOffsetMonths -> "dt_offset_months"
         | ScalarFunction.DtInZone _ -> "dt_in_zone"
@@ -816,6 +838,10 @@ type ScalarFunction =
         | ScalarFunction.Asinh -> "asinh"
         | ScalarFunction.Acosh -> "acosh"
         | ScalarFunction.Atanh -> "atanh"
+        | ScalarFunction.IEEERemainder -> "ieee_remainder"
+        | ScalarFunction.ScaleB -> "scale_b"
+        | ScalarFunction.FusedMultiplyAdd -> "fused_multiply_add"
+        | ScalarFunction.ILogB -> "ilogb"
         | ScalarFunction.Custom name -> name
 
     static member FromString(str: string) : ScalarFunction =

@@ -974,6 +974,9 @@ module internal WindowAndMethodTranslator =
         elif m.DeclaringType = typeof<NonNullKey> then
             eval ctx args.Head |> Option.map ScalarExprOps.nonNull
 
+        elif m.DeclaringType = typeof<NonNegative> then
+            eval ctx args.Head |> Option.map ScalarExprOps.nonNegative
+
         elif isNumericDeclaringType m.DeclaringType && isNull target then
             translateNumericMethod (eval ctx) m args
 
@@ -1003,7 +1006,8 @@ module internal WindowAndMethodTranslator =
         elif not (isNull target) && (enumReceiver target).IsSome then
             translateEnumMethod eval ctx m (enumReceiver target).Value args
 
-        // x.ToString("F2") and ("N2") of a double or float: a shim kernel writes .NET's digits (DotNetText.tryFixedPoint).
+        // x.ToString("F2"), ("N2"), ("E2"), ("G3") and ("R") of a double or float: a shim kernel writes .NET's digits
+        // (DotNetText.tryFixedPoint, tryScientific).
         elif
             not (isNull target)
             && m.Name = "ToString"
@@ -1014,7 +1018,8 @@ module internal WindowAndMethodTranslator =
         then
             let culture = match args.Tail with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
             match eval ctx target, culture, PartialEvaluator.tryEvaluate args.Head with
-            | Some v, Some culture, Some(:? string as format) -> tryFixedPoint culture target.Type format v
+            | Some v, Some culture, Some(:? string as format) ->
+                tryFixedPoint culture target.Type format v |> Option.orElseWith (fun () -> tryScientific culture target.Type format v)
             | _ -> None
 
         // x.ToString("D") and "D<n>" of an integer: its digits padded with zeros to n, after the culture's negative sign.

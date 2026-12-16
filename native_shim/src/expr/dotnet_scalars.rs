@@ -266,6 +266,142 @@ pub extern "C" fn pl_expr_dotnet_math(expr_ptr: *mut ExprContext, op: i32) -> *m
     })
 }
 
+/// Math.IEEERemainder(x, y) as .NET computes it: x % y, or the remainder on the other side of zero where that is
+/// nearer; of two equally near, the one of the quotient rounded to even.
+fn ieee_remainder(x: f64, y: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if y.is_nan() {
+        return y;
+    }
+    let regular = x % y;
+    if regular.is_nan() {
+        return f64::NAN;
+    }
+    if regular == 0.0 && x.is_sign_negative() {
+        return -0.0;
+    }
+    // Math.Sign: 0 for either zero.
+    let sign = if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 };
+    let alternative = regular - y.abs() * sign;
+    if alternative.abs() == regular.abs() {
+        let quotient = x / y;
+        if quotient.round_ties_even().abs() > quotient.abs() { alternative } else { regular }
+    } else if alternative.abs() < regular.abs() {
+        alternative
+    } else {
+        regular
+    }
+}
+
+/// Math.ScaleB(x, n), x × 2^n rounded once (musl's scalbn, which .NET ports): beyond the exponent range the scaling is
+/// split so that only the last step rounds.
+fn scale_b(x: f64, mut n: i32) -> f64 {
+    let x1p1023 = f64::from_bits(0x7fe0_0000_0000_0000);
+    let x1p53 = f64::from_bits(0x4340_0000_0000_0000);
+    let x1p_1022 = f64::from_bits(0x0010_0000_0000_0000);
+    let mut y = x;
+    if n > 1023 {
+        y *= x1p1023;
+        n -= 1023;
+        if n > 1023 {
+            y *= x1p1023;
+            n -= 1023;
+            n = n.min(1023);
+        }
+    } else if n < -1022 {
+        // Down to 2^-1022 × 2^53 first, then the rest: a subnormal result rounds once.
+        y *= x1p_1022 * x1p53;
+        n += 1022 - 53;
+        if n < -1022 {
+            y *= x1p_1022 * x1p53;
+            n += 1022 - 53;
+            n = n.max(-1022);
+        }
+    }
+    y * f64::from_bits(((0x3ff + n) as u64) << 52)
+}
+
+/// Math.ILogB(x): the unbiased exponent of x (of a subnormal, as if normalized); int.MinValue for zero, int.MaxValue
+/// for NaN and the infinities.
+fn ilog_b(x: f64) -> i32 {
+    if !x.is_finite() {
+        return i32::MAX;
+    }
+    if x == 0.0 {
+        return i32::MIN;
+    }
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    if exponent == 0 {
+        let mantissa = bits & 0x000f_ffff_ffff_ffff;
+        -1023 - (mantissa.leading_zeros() as i32 - 12)
+    } else {
+        exponent - 1023
+    }
+}
+
+/// `op` 0: Math.IEEERemainder(a, b); 1: Math.ScaleB(a, b); 2: Math.FusedMultiplyAdd(a, b, c); 3: Math.ILogB(a), an
+/// Int32. Null where an operand is null.
+fn dotnet_math_of(cols: &mut [Column], op: i32) -> PolarsResult<Column> {
+    let len = broadcast_len(cols.iter());
+    let part = |c: &Column, dtype: &DataType| -> PolarsResult<Series> {
+        let s = c.as_materialized_series().cast(dtype)?;
+        Ok(if s.len() == 1 && len != 1 { s.new_from_index(0, len) } else { s })
+    };
+    let name = cols[0].name().clone();
+    let a = part(&cols[0], &DataType::Float64)?;
+    let a = a.f64()?;
+    let result = match op {
+        0 => {
+            let b = part(&cols[1], &DataType::Float64)?;
+            let ca: Float64Chunked = a.iter().zip(b.f64()?.iter()).map(|(x, y)| Some(ieee_remainder(x?, y?))).collect();
+            ca.into_series()
+        }
+        1 => {
+            let n = part(&cols[1], &DataType::Int32)?;
+            let ca: Float64Chunked = a.iter().zip(n.i32()?.iter()).map(|(x, n)| Some(scale_b(x?, n?))).collect();
+            ca.into_series()
+        }
+        2 => {
+            let (b, c) = (part(&cols[1], &DataType::Float64)?, part(&cols[2], &DataType::Float64)?);
+            let ca: Float64Chunked =
+                a.iter().zip(b.f64()?.iter()).zip(c.f64()?.iter()).map(|((x, y), z)| Some(x?.mul_add(y?, z?))).collect();
+            ca.into_series()
+        }
+        3 => {
+            let ca: Int32Chunked = a.iter().map(|x| Some(ilog_b(x?))).collect();
+            ca.into_series()
+        }
+        other => polars_bail!(ComputeError: "no .NET math function {}", other),
+    };
+    Ok(result.with_name(name).into_column())
+}
+
+/// Math.IEEERemainder (`op` 0, two operands), ScaleB (1, two), FusedMultiplyAdd (2, three) or ILogB (3, one, an Int32) of
+/// doubles, as .NET computes them; `second` and `third` are null where the function takes fewer operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_math_of(first_ptr: *mut ExprContext, second_ptr: *mut ExprContext, third_ptr: *mut ExprContext, op: i32) -> *mut ExprContext {
+    ffi_try!({
+        let first = unsafe { Box::from_raw(first_ptr) }.inner;
+        let rest: Vec<Expr> = [second_ptr, third_ptr].into_iter().filter(|p| !p.is_null()).map(|p| unsafe { Box::from_raw(p) }.inner).collect();
+        let arity = match op {
+            0 | 1 => 1,
+            2 => 2,
+            _ => 0,
+        };
+        polars_ensure!(rest.len() == arity, ComputeError: ".NET math function {} takes {} operands, not {}", op, arity + 1, rest.len() + 1);
+        let dtype = if op == 3 { DataType::Int32 } else { DataType::Float64 };
+        let new_expr = first.map_many(
+            move |cols: &mut [Column]| dotnet_math_of(cols, op),
+            &rest,
+            move |_: &Schema, fields: &[Field]| Ok(Field::new(fields[0].name().clone(), dtype.clone())),
+        );
+        Ok(Box::into_raw(Box::new(ExprContext { inner: new_expr })))
+    })
+}
+
 /// The days since 1970-01-01 of a proleptic Gregorian date (civil-from-days inverse, exact for every year).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
@@ -319,4 +455,82 @@ pub extern "C" fn pl_expr_dotnet_date_from_parts(year_ptr: *mut ExprContext, mon
         let new_expr = year.map_many(date_from_parts, &[month, day], |_: &Schema, fields: &[Field]| Ok(Field::new(fields[0].name().clone(), DataType::Date)));
         Ok(Box::into_raw(Box::new(ExprContext { inner: new_expr })))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: f64, b: f64) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    // The values are .NET 11's (a probe of Math.IEEERemainder, ScaleB and ILogB; 3 million random operands agreed).
+    #[test]
+    fn remainders_are_dotnet_ones() {
+        let cases = [
+            (5.0, 3.0, -1.0),
+            (-5.0, 3.0, 1.0),
+            (4.0, 2.0, 0.0),
+            (-4.0, 2.0, -0.0),
+            (5.5, 2.0, -0.5),
+            (6.5, 2.0, 0.5),
+            (7.5, 2.0, -0.5),
+            (1.0, 0.0, f64::NAN),
+            (f64::INFINITY, 2.0, f64::NAN),
+            (3.0, f64::INFINITY, 3.0),
+            (-0.0, 1.0, -0.0),
+            (1e308, 1e-308, 3.498445546245627e-309),
+            (0.1, 0.03, 0.010000000000000009),
+            (-3.0, -2.0, 1.0),
+            (1e17, 3.0, 1.0),
+            (5e-324, 1e-323, 5e-324),
+        ];
+        for (x, y, expected) in cases {
+            assert!(same(ieee_remainder(x, y), expected), "IEEERemainder({x}, {y}) = {}, not {expected}", ieee_remainder(x, y));
+        }
+    }
+
+    #[test]
+    fn scaling_rounds_once() {
+        let cases = [
+            (1.0, 3, 8.0),
+            (1.0, -1075, 0.0),
+            (1.0, -1074, 5e-324),
+            (3.0, 1023, f64::INFINITY),
+            (1.5, -1074, 1e-323),
+            (5e-324, 1074, 1.0),
+            (5e-324, 2098, f64::INFINITY),
+            (-0.0, 5, -0.0),
+            (f64::INFINITY, -2000, f64::INFINITY),
+            (1.0, i32::MAX, f64::INFINITY),
+            (1.0, i32::MIN, 0.0),
+            (0.75, -1074, 5e-324),
+            (1.25, -1074, 5e-324),
+            (2.5e-323, -1, 1e-323),
+        ];
+        for (x, n, expected) in cases {
+            assert!(same(scale_b(x, n), expected), "ScaleB({x}, {n}) = {}, not {expected}", scale_b(x, n));
+        }
+    }
+
+    #[test]
+    fn exponents_are_dotnet_ones() {
+        let cases = [
+            (0.0, i32::MIN),
+            (-0.0, i32::MIN),
+            (1.0, 0),
+            (0.5, -1),
+            (3.0, 1),
+            (1e300, 996),
+            (5e-324, -1074),
+            (2.2250738585072014e-308, -1022),
+            (f64::NAN, i32::MAX),
+            (f64::NEG_INFINITY, i32::MAX),
+            (-8.0, 3),
+        ];
+        for (x, expected) in cases {
+            assert_eq!(ilog_b(x), expected, "ILogB({x})");
+        }
+    }
 }

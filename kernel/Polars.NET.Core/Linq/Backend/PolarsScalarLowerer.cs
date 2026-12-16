@@ -761,6 +761,12 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.DotNetFloatToString(
                     L(e), symbols.NegativeSign, symbols.PositiveSign, symbols.DecimalSeparator, symbols.NaN, symbols.PositiveInfinity, symbols.NegativeInfinity);
             }
+            case (ScalarFunction.FloatScientific text, [var e]):
+            {
+                var symbols = text.symbols;
+                return PolarsWrapper.DotNetFloatScientific(L(e), text.letter, text.precision, symbols.NegativeSign, symbols.PositiveSign, symbols.DecimalSeparator,
+                    symbols.NaN, symbols.PositiveInfinity, symbols.NegativeInfinity);
+            }
             case (ScalarFunction.FixedText text, [var e]):
             {
                 var (symbols, grouping) = (text.symbols, text.grouping?.Value);
@@ -913,6 +919,10 @@ internal static class PolarsScalarLowerer
             case ({ IsAsinh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 2);
             case ({ IsAcosh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 3);
             case ({ IsAtanh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 4);
+            case ({ IsIEEERemainder: true }, [var x, var y]): return PolarsWrapper.DotNetMath(L(x), L(y), 0);
+            case ({ IsScaleB: true }, [var x, var n]): return PolarsWrapper.DotNetMath(L(x), L(n), 1);
+            case ({ IsFusedMultiplyAdd: true }, [var a, var b, var c]): return PolarsWrapper.DotNetFusedMultiplyAdd(L(a), L(b), L(c));
+            case ({ IsILogB: true }, [var value]): return PolarsWrapper.DotNetILogB(L(value));
             case (ScalarFunction.IntegerHex hex, [var value]): return PolarsWrapper.DotNetIntegerHex(L(value), hex.upper);
             // The order key holds the bytes in the order of the text: its hex digits, grouped 8-4-4-4-12.
             case (ScalarFunction.GuidText text, [var value]):

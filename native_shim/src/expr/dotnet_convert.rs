@@ -388,6 +388,13 @@ fn shortest_digits(text: &str, digits: &mut String) -> (bool, i32) {
 /// as the shortest form has no more) or more than three places left of the digits, then `d.dddE+XX` (two exponent
 /// digits at least). -0.0 is "-0".
 fn write_dotnet_shortest(out: &mut String, negative: bool, digits: &str, exponent: i32, round_trip_digits: usize, symbols: &NumberSymbols) {
+    write_dotnet_general(out, negative, digits, exponent, round_trip_digits, 'E', symbols)
+}
+
+/// Writes significant `digits` × 10^`exponent` as .NET's "G" does: fixed-point unless the exponent is `precision` or more,
+/// or below -4, then `d.dddE+XX` with the letter given (two exponent digits at least, signed by the culture).
+fn write_dotnet_general(out: &mut String, negative: bool, digits: &str, exponent: i32, precision: usize, letter: char, symbols: &NumberSymbols) {
+    let round_trip_digits = precision;
     let count = digits.len();
     let scale = exponent + 1; // digits before the decimal point
     if negative {
@@ -399,7 +406,7 @@ fn write_dotnet_shortest(out: &mut String, negative: bool, digits: &str, exponen
             out.push_str(&symbols.separator);
             out.push_str(&digits[1..]);
         }
-        out.push('E');
+        out.push(letter);
         out.push_str(if exponent < 0 { &symbols.negative } else { &symbols.positive });
         write!(out, "{:02}", exponent.unsigned_abs()).expect("writing to a String");
     } else if scale <= 0 {
@@ -473,6 +480,106 @@ pub extern "C" fn pl_expr_dotnet_float_to_string(
             negative_infinity: text(negative_infinity)?,
         });
         let function = move |c: Column| dotnet_float_to_string(c, &symbols);
+        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(Field::new(input_field.name().clone(), DataType::String));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(function, output_map) })))
+    })
+}
+
+/// .NET's ToString of a float or double by "E<precision>" (`letter` 'E' or 'e': one digit, the separator and `precision`
+/// more, then the letter and a signed exponent of three digits at least) or "G<precision>" ('G' or 'g': `precision`
+/// significant digits without trailing zeros, as write_dotnet_general lays them out; precision 0 is the shortest
+/// round-trip form, as "R"). The digits are of the exact binary value (a float's too), ties to even; the sign is the sign
+/// bit's (-0.0 is "-0E+000", "-0").
+fn write_float_scientific(out: &mut String, scratch: &mut String, digits: &mut String, x: f64, single: bool, letter: char, precision: usize, symbols: &NumberSymbols) {
+    if x.is_nan() {
+        return out.push_str(&symbols.nan);
+    }
+    if x.is_infinite() {
+        return out.push_str(if x > 0.0 { &symbols.positive_infinity } else { &symbols.negative_infinity });
+    }
+    scratch.clear();
+    if letter == 'E' || letter == 'e' {
+        write!(scratch, "{:.*e}", precision, x).expect("writing to a String");
+        let (negative, body) = match scratch.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, scratch.as_str()),
+        };
+        let (mantissa, exponent) = body.split_once('e').expect("an exponent");
+        let exponent: i32 = exponent.parse().expect("an exponent");
+        if negative {
+            out.push_str(&symbols.negative);
+        }
+        match mantissa.split_once('.') {
+            Some((whole, fraction)) => {
+                out.push_str(whole);
+                out.push_str(&symbols.separator);
+                out.push_str(fraction);
+            }
+            None => out.push_str(mantissa),
+        }
+        out.push(letter);
+        out.push_str(if exponent < 0 { &symbols.negative } else { &symbols.positive });
+        write!(out, "{:03}", exponent.unsigned_abs()).expect("writing to a String");
+    } else if precision == 0 {
+        let mut ryu = ryu::Buffer::new();
+        let (text, round_trip_digits) = if single { (ryu.format_finite(x as f32), 9) } else { (ryu.format_finite(x), 17) };
+        let (negative, exponent) = shortest_digits(text, digits);
+        write_dotnet_general(out, negative, digits, exponent, round_trip_digits, if letter == 'g' { 'e' } else { 'E' }, symbols)
+    } else {
+        write!(scratch, "{:.*e}", precision - 1, x).expect("writing to a String");
+        let (negative, exponent) = shortest_digits(scratch, digits);
+        write_dotnet_general(out, negative, digits, exponent, precision, if letter == 'g' { 'e' } else { 'E' }, symbols)
+    }
+}
+
+/// A float or double column as .NET's ToString("E<precision>") or ("G<precision>") writes each value under the culture of
+/// `symbols` (write_float_scientific); null stays null.
+fn dotnet_float_scientific(c: Column, letter: char, precision: usize, symbols: &NumberSymbols) -> PolarsResult<Column> {
+    let s = c.as_materialized_series();
+    let single = match s.dtype() {
+        DataType::Float32 => true,
+        DataType::Float64 => false,
+        other => polars_bail!(ComputeError: ".NET scientific formatting takes Float32 or Float64, not {}", other),
+    };
+    let (mut scratch, mut digits) = (String::new(), String::new());
+    let ca = s
+        .cast(&DataType::Float64)?
+        .f64()?
+        .apply_into_string_amortized(|x: f64, out: &mut String| write_float_scientific(out, &mut scratch, &mut digits, x, single, letter, precision, symbols));
+    Ok(ca.into_series().with_name(s.name().clone()).into_column())
+}
+
+/// A float or double expression as .NET's ToString("E<precision>") or ("G<precision>") of each value (`letter` 'E', 'e',
+/// 'G' or 'g'; "G0" is the shortest round-trip form), with the culture symbols given (UTF-8).
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_float_scientific(
+    expr_ptr: *mut ExprContext,
+    letter: u16,
+    precision: i32,
+    negative: *const std::os::raw::c_char,
+    positive: *const std::os::raw::c_char,
+    separator: *const std::os::raw::c_char,
+    nan: *const std::os::raw::c_char,
+    positive_infinity: *const std::os::raw::c_char,
+    negative_infinity: *const std::os::raw::c_char,
+) -> *mut ExprContext {
+    ffi_try!({
+        let ctx = unsafe { Box::from_raw(expr_ptr) };
+        let letter = char::from_u32(letter as u32).filter(|c| "EeGg".contains(*c));
+        polars_ensure!(letter.is_some() && precision >= 0, ComputeError: "no .NET scientific format {:?}{}", letter, precision);
+        let (letter, precision) = (letter.unwrap(), precision as usize);
+        let text = |p: *const std::os::raw::c_char| {
+            crate::utils::ptr_to_str(p).map(str::to_owned).map_err(|e| polars_err!(ComputeError: "a culture symbol is not UTF-8: {}", e))
+        };
+        let symbols = std::sync::Arc::new(NumberSymbols {
+            negative: text(negative)?,
+            positive: text(positive)?,
+            separator: text(separator)?,
+            nan: text(nan)?,
+            positive_infinity: text(positive_infinity)?,
+            negative_infinity: text(negative_infinity)?,
+        });
+        let function = move |c: Column| dotnet_float_scientific(c, letter, precision, &symbols);
         let output_map = |_input_schema: &Schema, input_field: &Field| Ok(Field::new(input_field.name().clone(), DataType::String));
         Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(function, output_map) })))
     })
@@ -669,6 +776,47 @@ mod tests {
         let (mut out, mut scratch) = (String::new(), String::new());
         write_float_fixed(&mut out, &mut scratch, x, digits, &invariant(), groups);
         out
+    }
+
+    fn scientific(x: f64, single: bool, format: &str) -> String {
+        let (mut out, mut scratch, mut digits) = (String::new(), String::new(), String::new());
+        let letter = format.chars().next().unwrap();
+        let precision = if format.len() > 1 { format[1..].parse().unwrap() } else if letter == 'E' || letter == 'e' { 6 } else { 0 };
+        write_float_scientific(&mut out, &mut scratch, &mut digits, x, single, letter, precision, &invariant());
+        out
+    }
+
+    // .NET 11's text of each under the invariant culture (probe, 2026-12-16).
+    #[test]
+    fn floats_are_written_as_dotnet_scientific_and_general() {
+        let values = [0.0, -0.0, 12345.678, 0.125, 2.5, 0.375, 9.99, 9.5, 99.95, 1.7976931348623157e308, 5e-324, 1e-5, 0.0001, 1e15, 1e16, 1e17, -1.5e-7, 2.675, f64::NAN, f64::NEG_INFINITY];
+        let cases: [(&str, [&str; 20]); 12] = [
+            ("E", ["0.000000E+000", "-0.000000E+000", "1.234568E+004", "1.250000E-001", "2.500000E+000", "3.750000E-001", "9.990000E+000", "9.500000E+000", "9.995000E+001", "1.797693E+308", "4.940656E-324", "1.000000E-005", "1.000000E-004", "1.000000E+015", "1.000000E+016", "1.000000E+017", "-1.500000E-007", "2.675000E+000", "NaN", "-Infinity"]),
+            ("E0", ["0E+000", "-0E+000", "1E+004", "1E-001", "2E+000", "4E-001", "1E+001", "1E+001", "1E+002", "2E+308", "5E-324", "1E-005", "1E-004", "1E+015", "1E+016", "1E+017", "-1E-007", "3E+000", "NaN", "-Infinity"]),
+            ("E1", ["0.0E+000", "-0.0E+000", "1.2E+004", "1.2E-001", "2.5E+000", "3.8E-001", "1.0E+001", "9.5E+000", "1.0E+002", "1.8E+308", "4.9E-324", "1.0E-005", "1.0E-004", "1.0E+015", "1.0E+016", "1.0E+017", "-1.5E-007", "2.7E+000", "NaN", "-Infinity"]),
+            ("e3", ["0.000e+000", "-0.000e+000", "1.235e+004", "1.250e-001", "2.500e+000", "3.750e-001", "9.990e+000", "9.500e+000", "9.995e+001", "1.798e+308", "4.941e-324", "1.000e-005", "1.000e-004", "1.000e+015", "1.000e+016", "1.000e+017", "-1.500e-007", "2.675e+000", "NaN", "-Infinity"]),
+            ("G", ["0", "-0", "12345.678", "0.125", "2.5", "0.375", "9.99", "9.5", "99.95", "1.7976931348623157E+308", "5E-324", "1E-05", "0.0001", "1000000000000000", "10000000000000000", "1E+17", "-1.5E-07", "2.675", "NaN", "-Infinity"]),
+            ("G1", ["0", "-0", "1E+04", "0.1", "2", "0.4", "1E+01", "1E+01", "1E+02", "2E+308", "5E-324", "1E-05", "0.0001", "1E+15", "1E+16", "1E+17", "-1E-07", "3", "NaN", "-Infinity"]),
+            ("G2", ["0", "-0", "1.2E+04", "0.12", "2.5", "0.38", "10", "9.5", "1E+02", "1.8E+308", "4.9E-324", "1E-05", "0.0001", "1E+15", "1E+16", "1E+17", "-1.5E-07", "2.7", "NaN", "-Infinity"]),
+            ("G3", ["0", "-0", "1.23E+04", "0.125", "2.5", "0.375", "9.99", "9.5", "100", "1.8E+308", "4.94E-324", "1E-05", "0.0001", "1E+15", "1E+16", "1E+17", "-1.5E-07", "2.67", "NaN", "-Infinity"]),
+            ("g4", ["0", "-0", "1.235e+04", "0.125", "2.5", "0.375", "9.99", "9.5", "99.95", "1.798e+308", "4.941e-324", "1e-05", "0.0001", "1e+15", "1e+16", "1e+17", "-1.5e-07", "2.675", "NaN", "-Infinity"]),
+            ("G15", ["0", "-0", "12345.678", "0.125", "2.5", "0.375", "9.99", "9.5", "99.95", "1.79769313486232E+308", "4.94065645841247E-324", "1E-05", "0.0001", "1E+15", "1E+16", "1E+17", "-1.5E-07", "2.675", "NaN", "-Infinity"]),
+            ("G17", ["0", "-0", "12345.678", "0.125", "2.5", "0.375", "9.9900000000000002", "9.5", "99.950000000000003", "1.7976931348623157E+308", "4.9406564584124654E-324", "1.0000000000000001E-05", "0.0001", "1000000000000000", "10000000000000000", "1E+17", "-1.4999999999999999E-07", "2.6749999999999998", "NaN", "-Infinity"]),
+            ("G20", ["0", "-0", "12345.677999999999884", "0.125", "2.5", "0.375", "9.9900000000000002132", "9.5", "99.950000000000002842", "1.7976931348623157081E+308", "4.9406564584124654418E-324", "1.0000000000000000818E-05", "0.00010000000000000000479", "1000000000000000", "10000000000000000", "100000000000000000", "-1.4999999999999999321E-07", "2.6749999999999998224", "NaN", "-Infinity"]),
+        ];
+        for (format, expected) in cases {
+            for (x, text) in values.iter().zip(expected) {
+                assert_eq!(scientific(*x, false, format), text, "{x}.ToString(\"{format}\")");
+            }
+        }
+        let singles = [(0.1f32, ["1.00E-001", "0.1", "0.100000001"]), (16777216f32, ["1.68E+007", "1.68E+07", "16777216"]), (3.4028235e38f32, ["3.40E+038", "3.4E+38", "3.40282347E+38"]), (1e-45f32, ["1.40E-045", "1.4E-45", "1.40129846E-45"]), (-0.0f32, ["-0.00E+000", "-0", "-0"])];
+        for (x, [e2, g3, g9]) in singles {
+            assert_eq!(scientific(x as f64, true, "E2"), e2);
+            assert_eq!(scientific(x as f64, true, "G3"), g3);
+            assert_eq!(scientific(x as f64, true, "G9"), g9);
+        }
+        assert_eq!(scientific(3.4028235e38f32 as f64, true, "G"), "3.4028235E+38");
+        assert_eq!(scientific(1e-45f32 as f64, true, "G"), "1E-45");
     }
 
     // .NET 11's text of each (fmtprobe, 2026-12-16).

@@ -414,6 +414,73 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => x.NI.GetValueOrDefault().ToString("X3"));
     }
 
+    /// <summary>
+    /// "E", "G" and "R" of a double or float: the digits of the exact binary value, ties to even (0.125 is "1.2E-001" in
+    /// E1), an exponent of three digits after E and of two after G, scientific in G where the exponent is below -4 or not
+    /// below the precision.
+    /// </summary>
+    [Fact]
+    public void Scientific_and_general_formats_of_floats_run_natively()
+    {
+        var invariant = CultureInfo.InvariantCulture;
+        AssertNative(x => x.D.ToString("E2", invariant));
+        AssertNative(x => (x.D / 4).ToString("E1", invariant));
+        AssertNative(x => x.D.ToString("e", invariant));
+        AssertNative(x => (x.D * 12345.678).ToString("G3", invariant));
+        AssertNative(x => (x.D / 3).ToString("G17", invariant));
+        AssertNative(x => (x.D * 1e17).ToString("R", invariant));
+        AssertNative(x => (x.D * 1e-5).ToString("g", invariant));
+        AssertNative(x => (x.D * 99.9).ToString("G2", invariant));
+        AssertNative(x => ((float)x.D / 3).ToString("G9", invariant));
+        AssertNative(x => ((float)x.D * 3e38f).ToString("E2", invariant));
+        // The culture's separator and signs, in the exponent too.
+        AssertNative(x => (x.D / 1000).ToString("E3", CultureInfo.GetCultureInfo("fa-IR")));
+        AssertNative(x => (x.D * 1e20).ToString("G4", CultureInfo.GetCultureInfo("de-DE")));
+        AssertNative(x => string.Format(invariant, "{0:E1}|{1:G2}", x.D, x.D * 7));
+    }
+
+    /// <summary>
+    /// Math.IEEERemainder, ScaleB, FusedMultiplyAdd and ILogB as .NET computes them, and the bits of integers: Log2,
+    /// RotateLeft / RotateRight, int.CopySign; a constant shift count is taken modulo the width, as C# takes it.
+    /// </summary>
+    [Fact]
+    public void Rare_math_and_bits_of_integers_run_natively()
+    {
+        AssertNative(x => Math.IEEERemainder(x.D * 7, 2.0));
+        AssertNative(x => Math.IEEERemainder(x.I, x.D));
+        AssertNative(x => Math.ScaleB(x.D, x.I & 2047));
+        AssertNative(x => Math.ScaleB(x.D + 1, -1074));
+        AssertNative(x => Math.FusedMultiplyAdd(x.D, 0.1, x.I));
+        AssertNative(x => Math.ILogB(x.D * x.I));
+        AssertNative(x => double.ILogB(x.D));
+        AssertNative(x => int.Log2(x.I & int.MaxValue));
+        AssertNative(x => long.Log2(x.L & long.MaxValue));
+        AssertNative(x => uint.Log2((uint)x.I));
+        AssertNative(x => int.RotateLeft(x.I, 3));
+        AssertNative(x => int.RotateRight(x.I, 33));
+        AssertNative(x => long.RotateLeft(x.L, 63));
+        AssertNative(x => System.Numerics.BitOperations.RotateLeft((uint)x.I, 31));
+        AssertNative(x => int.CopySign(x.I == int.MinValue ? 5 : x.I, -x.Id));
+        AssertNative(x => int.CopySign(x.I, -1));
+        AssertNative(x => x.I << 33);
+        AssertNative(x => x.L >> 65);
+    }
+
+    /// <summary>int.Log2 of a negative value and int.CopySign of int.MinValue with a sign not negative throw as .NET does, only on
+    /// the rows where .NET computes them.</summary>
+    [Fact]
+    public void Log2_of_a_negative_and_CopySign_beyond_the_range_throw()
+    {
+        using var frame = DataFrame.From(BclRows);
+        var rows = frame.AsQueryable<BclRow>();
+        var refused = Assert.Throws<ArgumentOutOfRangeException>(() => rows.Select(x => int.Log2(x.I)).ToList());
+        Assert.Equal("value", refused.ParamName);
+        Assert.Throws<ArgumentOutOfRangeException>(() => rows.Select(x => long.Log2(x.L - 4)).ToList());
+        Assert.Throws<OverflowException>(() => rows.Select(x => int.CopySign(x.I, 1)).ToList());
+        AssertNative(x => x.I >= 0 ? int.Log2(x.I) : -1);
+        AssertNative(x => x.I != int.MinValue ? int.CopySign(x.I, x.Id - 2) : 0);
+    }
+
     public record EarlyRow(int Id, DateTime At, DateTimeOffset Off);
 
     /// <summary>

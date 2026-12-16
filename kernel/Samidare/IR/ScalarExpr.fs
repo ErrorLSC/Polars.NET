@@ -51,6 +51,13 @@ module ScalarExprOps =
         let nulls = ScalarExpr.Cast(ScalarExpr.Unary(UnaryOp.IsNull, value), LogicalTypes.Int64, false)
         ScalarExpr.Function(ScalarFunction.AssertCount { Min = 0L; Max = Some 0L; TooFew = error; TooMany = error }, [ nulls; value; unguarded ], LogicalType.Unknown)
 
+    /// `value`, an integer .NET takes no negative of (int.Log2's): the query fails with ArgumentOutOfRangeException
+    /// (parameter "value") where it is negative.
+    let nonNegative (value: ScalarExpr) : ScalarExpr =
+        let error = { Kind = QueryErrorKind.ArgumentOutOfRange; Message = "value" }
+        let negatives = ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Lt, value, ScalarExpr.Literal(LiteralValue.Int32 0)), ScalarExpr.Literal(LiteralValue.Int64 1L), ScalarExpr.Literal(LiteralValue.Int64 0L))
+        ScalarExpr.Function(ScalarFunction.AssertCount { Min = 0L; Max = Some 0L; TooFew = error; TooMany = error }, [ negatives; value; unguarded ], LogicalType.Unknown)
+
     /// ScalarFunction.CheckedNarrow of `value` to the integer type `target`, raising only where `guard` is true.
     let checkedNarrow (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
         ScalarExpr.Function(ScalarFunction.CheckedNarrow, [ value; guard ], target)
