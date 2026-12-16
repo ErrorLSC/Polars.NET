@@ -306,6 +306,21 @@ public static class Joins
         static T[] Without<T>(T[] rows, int i) => [.. rows[..i], .. rows[(i + 1)..]];
     }
 
+    /// <summary>The plans of a random case's rows before its end (IR before and after the optimizer): <c>joins-plan &lt;seed&gt; &lt;case&gt;</c>.</summary>
+    public static void Plan(long seed, int index)
+    {
+        Random r = new(unchecked((int)(seed * 1_000_003 + index)));
+        var data = Make(r);
+        var (start, stages, end) = Chosen(r);
+        using DataFrame rows = DataFrame.From<Sale>(data.Rows), others = DataFrame.From<Sale>(data.Others), shops = DataFrame.From<Shop>(data.Shops), lines = DataFrame.From<Line>(data.Lines);
+        Src s = new(rows.AsQueryable<Sale>(), others.AsQueryable<Sale>(), shops.AsQueryable<Shop>(), lines.AsQueryable<Line>());
+        Console.WriteLine($"{start.Name}{string.Concat(stages.Select(x => $"\n  -> {x.Name}"))}\n  => {end.Name}");
+        var query = (Kaminari.Samidare.IQueryExplainable)stages.Aggregate(start.Run(s), (j, stage) => stage.Run(j, s));
+        Console.WriteLine($"IR before:\n{query.ExplainLogicalPlan()}");
+        var inspection = query.InspectPlan(true);
+        Console.WriteLine($"IR optimized:\n{inspection.LogicalPlan?.Value}\n{inspection.NativePlan}");
+    }
+
     public static void Run(long seed, int count, bool showRefused, bool each = false)
     {
         Dictionary<Kind, int> kinds = [];
@@ -341,13 +356,13 @@ public static class Joins
         Console.WriteLine($"rules (shapes changed): {string.Join(" ", Stars.Watched.Select(w => $"{w}={rules.GetValueOrDefault(w)}"))}");
         foreach (var (n, report) in findings.Values.Concat(refusals.Values).OrderByDescending(f => f.Count)) Console.WriteLine($"\n--- x{n} {report}");
 
-        static (Start, List<Stage>, End) Chosen(Random r)
-        {
-            var start = r.Next(3) == 0 ? Starts[r.Next(Starts.Length)] : Starts[0];
-            List<Stage> stages = [.. Enumerable.Range(0, r.Next(1, 7)).Select(_ => r.Next(5) < 3 ? Attach[r.Next(Attach.Length)] : Over[r.Next(Over.Length)])];
-            return (start, stages, Ends[r.Next(Ends.Length)]);
-        }
-
         static string Cut(string text) => text.Length > 900 ? text[..900] + ".." : text;
+    }
+
+    private static (Start, List<Stage>, End) Chosen(Random r)
+    {
+        var start = r.Next(3) == 0 ? Starts[r.Next(Starts.Length)] : Starts[0];
+        List<Stage> stages = [.. Enumerable.Range(0, r.Next(1, 7)).Select(_ => r.Next(5) < 3 ? Attach[r.Next(Attach.Length)] : Over[r.Next(Over.Length)])];
+        return (start, stages, Ends[r.Next(Ends.Length)]);
     }
 }
