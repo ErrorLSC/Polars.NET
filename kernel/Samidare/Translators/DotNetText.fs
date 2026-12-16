@@ -52,11 +52,100 @@ module internal DotNetText =
 
     /// The text of a date or time (a column of type `t`) in a custom format of `culture`, where the backend writes it as
     /// .NET does (calendars, names, specifiers it may not have).
-    let private tryDateText (culture: CultureInfo) (format: string) (s: ScalarExpr) : ScalarExpr option =
+    let private tryWholeDateText (culture: CultureInfo) (format: string) (s: ScalarExpr) : ScalarExpr option =
         match CompilationScope.TryCurrent with
         | Some scope when scope.Backend.IsDateTextSupported(format, culture.Name) ->
             Some(ScalarExpr.Function(ScalarFunction.DtToText(format, culture.Name), [ s ], LogicalTypes.String))
         | _ -> None
+
+    /// A part of a custom date and time format: text the backend writes (a custom format of its own), or a fraction of a
+    /// second of `digits` digits, cut (not rounded), with its trailing zeros dropped when `trimmed` ("F"), and with them a
+    /// '.' just before it when `point` (.NET drops the point before an "F" fraction of zero).
+    type private DatePart =
+        | DateFormat of string
+        | Fraction of digits: int * trimmed: bool * point: bool
+
+    /// A custom date and time format as its parts: each run of 'f' or 'F' (outside quotes and escapes) of other than 3 or 6
+    /// 'f's is a Fraction. None for a run of more than 7 (.NET throws FormatException) or an "F" run after a '.' that is
+    /// quoted or escaped.
+    let private dateParts (format: string) : DatePart list option =
+        let parts = ResizeArray<DatePart>()
+        let text = Text.StringBuilder()
+        // Whether the text ends with a '.' of the format itself, not quoted or escaped.
+        let mutable plainPoint = false
+        let mutable failed = false
+        let mutable i = 0
+        let flush () =
+            if text.Length > 0 then
+                parts.Add(DateFormat(text.ToString()))
+                text.Clear() |> ignore
+        while i < format.Length && not failed do
+            let c = format.[i]
+            match c with
+            | '\'' | '"' ->
+                let close = format.IndexOf(c, i + 1)
+                let close = if close < 0 then format.Length - 1 else close
+                text.Append(format, i, close - i + 1) |> ignore
+                plainPoint <- false
+                i <- close + 1
+            | '\\' when i + 1 < format.Length ->
+                text.Append(format, i, 2) |> ignore
+                plainPoint <- false
+                i <- i + 2
+            | 'f' | 'F' ->
+                let mutable run = 1
+                while i + run < format.Length && format.[i + run] = c do
+                    run <- run + 1
+                if run > 7 then
+                    failed <- true
+                elif c = 'f' && (run = 3 || run = 6) then
+                    text.Append(c, run) |> ignore
+                    plainPoint <- false
+                else
+                    let point = c = 'F' && plainPoint
+                    // A quoted or escaped '.' just before is a point .NET drops too: left to .NET.
+                    let endsWith (tail: string) = text.Length >= tail.Length && text.ToString(text.Length - tail.Length, tail.Length) = tail
+                    if c = 'F' && not point && (endsWith "." || endsWith ".'" || endsWith ".\"") then failed <- true
+                    if point then text.Length <- text.Length - 1
+                    flush ()
+                    parts.Add(Fraction(run, (c = 'F'), point))
+                    plainPoint <- false
+                i <- i + run
+            | _ ->
+                text.Append c |> ignore
+                plainPoint <- c = '.'
+                i <- i + 1
+        flush ()
+        if failed then None else Some(List.ofSeq parts)
+
+    /// `value.ToString(format, culture)` of a date or time by a custom format: the parts the backend writes natively, and
+    /// the fractions of a second of other than 3 or 6 digits from its nanoseconds. None where a part is not native.
+    let private tryDateText (culture: CultureInfo) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        match dateParts format with
+        | Some [ DateFormat whole ] -> tryWholeDateText culture whole s
+        | Some parts when parts |> List.exists (function Fraction _ -> true | DateFormat _ -> false) ->
+            let literal (t: string) = ScalarExpr.Literal(LiteralValue.String t)
+            let fraction (digits: int) (trimmed: bool) (point: bool) =
+                let nanos = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.DtNanosecond, [ s ], LogicalTypes.Int64), LogicalTypes.Int64, false)
+                let cut = ScalarExpr.Binary(BinaryOp.TruncatedDivide, nanos, ScalarExpr.Literal(LiteralValue.Int64(pown 10L (9 - digits))))
+                let padded = ScalarExpr.Function(ScalarFunction.PadStart, [ ScalarExpr.Cast(cut, LogicalTypes.String, false); ScalarExpr.Literal(LiteralValue.Int32 digits); literal "0" ], LogicalTypes.String)
+                if not trimmed then
+                    padded
+                else
+                    let kept = ScalarExpr.Function(ScalarFunction.StripEnd, [ padded; literal "0" ], LogicalTypes.String)
+                    if point then ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, kept, literal ""), literal "", ScalarExpr.Binary(BinaryOp.StringConcat, literal ".", kept))
+                    else kept
+            let written =
+                parts
+                |> List.map (function
+                    | DateFormat part -> tryWholeDateText culture part s
+                    | Fraction(digits, trimmed, point) -> Some(fraction digits trimmed point))
+            if written |> List.forall Option.isSome then
+                let text = ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: (written |> List.map Option.get), LogicalTypes.String)
+                Some(ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String), text))
+            else
+                None
+        | _ -> tryWholeDateText culture format s
 
     let private isDateOrTime (t: Type) =
         t = typeof<DateTime> || t = typeof<DateTimeOffset> || t = typeof<DateOnly> || t = typeof<TimeOnly>
@@ -156,11 +245,38 @@ module internal DotNetText =
                 | true, n -> Some(n, grouped)
                 | _ -> None
 
+    /// `value.ToString("P<digits>", culture)` of a number of type `t` (the culture's PercentDecimalDigits for "P" alone): a
+    /// double or float is its exact binary value times 100 rounded to the digits, ties to even, its sign the sign bit's; a
+    /// decimal times 100 rounds halves away from zero; an integer times 100 is exact. None for another format or type, or
+    /// more digits than surely fit (16 for decimals and integers, 999 for floating values).
+    let private tryPercent (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        let nf = culture.NumberFormat
+        let digits =
+            if format.Length = 1 then Some nf.PercentDecimalDigits
+            else
+                match Int32.TryParse(format.AsSpan 1, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, n -> Some n
+                | _ -> None
+        let text (digits: int) (value: ScalarExpr) =
+            let symbols = { symbolsOf culture with DecimalSeparator = nf.PercentDecimalSeparator }
+            let layout =
+                { Symbol = nf.PercentSymbol; GroupSeparator = nf.PercentGroupSeparator; Sizes = List.ofArray nf.PercentGroupSizes
+                  PositivePattern = nf.PercentPositivePattern; NegativePattern = nf.PercentNegativePattern }
+            Some(ScalarExpr.Function(ScalarFunction.PercentText(digits, symbols, layout), [ value ], LogicalTypes.String))
+        let hundred (value: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Multiply, value, ScalarExpr.Literal(LiteralValue.Int32 100))
+        match digits with
+        | Some digits when (t = typeof<double> || t = typeof<float32>) && digits <= 999 -> text digits s
+        | Some digits when t = typeof<decimal> && digits <= 16 ->
+            let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ hundred s; ScalarExpr.Literal(LiteralValue.Int32 digits) ], LogicalType.Unknown)
+            text digits (ScalarExpr.Cast(rounded, LogicalTypes.decimalOf 38 digits, false))
+        | Some digits when isInteger t && digits <= 16 -> text digits (ScalarExpr.Cast(hundred (ScalarExpr.Cast(s, LogicalTypes.decimalOf 38 0, false)), LogicalTypes.decimalOf 38 digits, false))
+        | _ -> None
+
     /// `value.ToString("F<digits>" or "N<digits>", culture)` of a number of type `t`: a double or float is its exact
     /// binary value rounded to the digits, ties to even, its sign the sign bit's (-0.001 is "-0.00"), as .NET writes it; a
     /// decimal rounds halves away from zero; an integer is its digits and zeros. "N" groups the digits before the
-    /// separator and places a negative sign by the culture. None for another format or type, or more digits than surely
-    /// fit (18 for decimals and integers, 999 for floating values).
+    /// separator and places a negative sign by the culture; "P" as tryPercent writes it. None for another format or type,
+    /// or more digits than surely fit (18 for decimals and integers, 999 for floating values).
     let tryFixedPoint (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
         let t = core t
         let text (digits: int) (grouped: bool) (value: ScalarExpr) =
@@ -170,6 +286,7 @@ module internal DotNetText =
                 else None
             Some(ScalarExpr.Function(ScalarFunction.FixedText(digits, symbolsOf culture, grouping), [ value ], LogicalTypes.String))
         match fixedFormat culture format with
+        | _ when not (String.IsNullOrEmpty format) && "Pp".Contains format.[0] -> tryPercent culture t format s
         | Some(digits, grouped) when (t = typeof<double> || t = typeof<float32>) && digits <= 999 -> text digits grouped s
         | Some(digits, grouped) when t = typeof<decimal> && digits <= 18 ->
             let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ s; ScalarExpr.Literal(LiteralValue.Int32 digits) ], LogicalType.Unknown)
@@ -206,6 +323,134 @@ module internal DotNetText =
         | Some(letter, precision) when t = typeof<double> || (t = typeof<float32> && precision <= 9) ->
             Some(ScalarExpr.Function(ScalarFunction.FloatScientific(letter, precision, symbolsOf culture), [ s ], LogicalTypes.String))
         | _ -> None
+
+    /// Whether a format string is a standard numeric one: a letter and up to nine digits (any other letter is no custom
+    /// format either: .NET throws FormatException for it).
+    let isStandardNumberFormat (format: string) =
+        format.Length >= 1 && format.Length <= 10 && Char.IsAsciiLetter format.[0] && format |> Seq.skip 1 |> Seq.forall Char.IsAsciiDigit
+
+    /// The sections of a custom numeric format, split at each ';' outside quotes and escapes. None for more than three.
+    let private formatSections (format: string) : string list option =
+        let sections = ResizeArray<string>()
+        let current = Text.StringBuilder()
+        let mutable i = 0
+        let mutable quote = '\000'
+        while i < format.Length do
+            let c = format.[i]
+            if quote <> '\000' then
+                if c = quote then quote <- '\000'
+                current.Append c |> ignore
+            elif c = '\\' && i + 1 < format.Length then
+                current.Append(c).Append(format.[i + 1]) |> ignore
+                i <- i + 1
+            elif c = '\'' || c = '"' then
+                quote <- c
+                current.Append c |> ignore
+            elif c = ';' then
+                sections.Add(current.ToString())
+                current.Clear() |> ignore
+            else
+                current.Append c |> ignore
+            i <- i + 1
+        sections.Add(current.ToString())
+        if sections.Count > 3 then None else Some(List.ofSeq sections)
+
+    /// One section of a custom numeric format, as .NET reads it: text, then integer placeholders ('0', '#', ',' between them
+    /// grouping), a '.' and fraction placeholders, then text; ',' right before the point or the end of the integer digits
+    /// scales by 1000, '%' by 100 and '‰' by 1000 (written as the culture's symbols); quoted and escaped characters are
+    /// text. None for what this does not write as .NET does: an exponent ("0E+00"), placeholders after text that follows
+    /// digits ("0 0", "0-0"), a second point, an unterminated quote or a lone backslash.
+    let private numberSection (nf: NumberFormatInfo) (section: string) : NumberSection option =
+        let prefix, suffix = Text.StringBuilder(), Text.StringBuilder()
+        // 0 text before the digits, 1 integer digits, 2 fraction digits, 3 text after the digits.
+        let mutable state = 0
+        let mutable integer, firstZero, fraction, minFraction = 0, -1, 0, 0
+        let mutable grouped, scale, commas, digits, failed = false, 0, 0, false, false
+        let text (s: string) = (if state = 0 then prefix else suffix).Append s |> ignore
+        let endDigits () =
+            if state = 1 && integer > 0 then scale <- scale - 3 * commas
+            commas <- 0
+            if state = 1 || state = 2 then state <- 3
+        let mutable i = 0
+        while i < section.Length && not failed do
+            let c = section.[i]
+            match c with
+            | '0' | '#' ->
+                match state with
+                | 0 | 1 ->
+                    if commas > 0 && integer > 0 then grouped <- true
+                    commas <- 0
+                    if c = '0' && firstZero < 0 then firstZero <- integer
+                    integer <- integer + 1
+                    state <- 1
+                | 2 ->
+                    fraction <- fraction + 1
+                    if c = '0' then minFraction <- fraction
+                | _ -> failed <- true
+                digits <- true
+            | '.' ->
+                if state <= 1 then
+                    if integer > 0 then scale <- scale - 3 * commas
+                    commas <- 0
+                    state <- 2
+                    // A point writes digits as '#' would, with no placeholder around it.
+                    digits <- true
+                else
+                    failed <- true
+            | ',' -> if state = 1 then commas <- commas + 1 elif state = 3 then failed <- true
+            | '%' | '‰' ->
+                endDigits ()
+                scale <- scale + (if c = '%' then 2 else 3)
+                text (if c = '%' then nf.PercentSymbol else nf.PerMilleSymbol)
+            | ('E' | 'e') when i + 1 < section.Length && "+-0".Contains section.[i + 1] -> failed <- true
+            | '\\' ->
+                if i + 1 < section.Length then
+                    endDigits ()
+                    text (string section.[i + 1])
+                    i <- i + 1
+                else
+                    failed <- true
+            | '\'' | '"' ->
+                match section.IndexOf(c, i + 1) with
+                | -1 -> failed <- true
+                | close ->
+                    endDigits ()
+                    text (section.Substring(i + 1, close - i - 1))
+                    i <- close
+            | other ->
+                endDigits ()
+                text (string other)
+            i <- i + 1
+        if state = 1 && integer > 0 then scale <- scale - 3 * commas
+        if failed then
+            None
+        else
+            Some
+                { Prefix = prefix.ToString(); Suffix = suffix.ToString(); MinInteger = (if firstZero < 0 then 0 else integer - firstZero)
+                  MinFraction = minFraction; MaxFraction = fraction; Grouped = grouped; Scale = scale; HasDigits = digits }
+
+    /// `value.ToString(customFormat, culture)` of a number of type `t` ("0.00", "#,##0.##", "0000", "0.0%",
+    /// "#,##0.00;(#,##0.00);'-'"): ScalarFunction.CustomNumberText. An empty second or third section is left out (a
+    /// negative value takes the first with a sign; zero the first). None for a standard format, another type, or a section
+    /// numberSection refuses.
+    let tryCustomNumber (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        let t = core t
+        let nf = culture.NumberFormat
+        if String.IsNullOrEmpty format || isStandardNumberFormat format || not (t = typeof<double> || t = typeof<float32> || t = typeof<decimal> || isInteger t) then
+            None
+        else
+            formatSections format
+            |> Option.bind (fun sections ->
+                let parsed = sections |> List.map (fun section -> if section = "" then Some None else numberSection nf section |> Option.map Some)
+                if parsed |> List.exists Option.isNone then
+                    None
+                else
+                    let parsed = parsed |> List.map Option.get
+                    let empty = { Prefix = ""; Suffix = ""; MinInteger = 0; MinFraction = 0; MaxFraction = 0; Grouped = false; Scale = 0; HasDigits = false }
+                    let at (i: int) = if i < parsed.Length then parsed.[i] else None
+                    let pattern = { Positive = at 0 |> Option.defaultValue empty; Negative = at 1; Zero = at 2 }
+                    let grouping = { Separator = nf.NumberGroupSeparator; Sizes = List.ofArray nf.NumberGroupSizes; NegativePattern = nf.NumberNegativePattern }
+                    Some(ScalarExpr.Function(ScalarFunction.CustomNumberText(pattern, symbolsOf culture, grouping), [ s ], LogicalTypes.String)))
 
     /// `value.ToString(format, culture)` of a date or time of type `t`; None where the engine does not write it as .NET.
     let tryFormattedDate (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =

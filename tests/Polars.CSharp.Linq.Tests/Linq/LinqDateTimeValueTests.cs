@@ -104,10 +104,10 @@ public class LinqDateTimeValueTests
         Same(r => r.Time.ToString("H:mm"));
         Same(r => r.At.ToString("h:mm tt, d MMM yyyy", CultureInfo.InvariantCulture));
         Same(r => r.At.ToString("100% yyyy"));
-        Same(r => r.At.ToString("ss.f"), native: false);
-        Same(r => r.At.ToString("HH:mm:ss.FFF"), native: false);
+        Same(r => r.At.ToString("ss.f"));
+        Same(r => r.At.ToString("HH:mm:ss.FFF"));
         Same(r => r.Instant.ToString("yyyy-MM-ddTHH:mm:sszzz"), native: false);
-        Same(r => r.Span.ToString("hh\\:mm"), native: false);
+        Same(r => r.Span.ToString("hh\\:mm"));
     });
 
     [Theory]

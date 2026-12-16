@@ -620,6 +620,33 @@ public readonly partial struct PolarsWrapper
     }
 
     /// <summary>
+    /// .NET's ToString(custom numeric format) of a number: the sections' texts (prefix and suffix of the positive, negative
+    /// and zero sections, UTF-8 in <paramref name="texts"/>, six lengths) and seven numbers per section (present, least
+    /// integer digits, least and most fraction digits, grouped, scale, has digits), with the culture symbols given.
+    /// </summary>
+    public static ExprHandle DotNetCustomNumber(ExprHandle expr, byte[] texts, int[] textLengths, int[] numbers, string negative, string separator, string nan,
+        string positiveInfinity, string negativeInfinity, string groupSeparator, int[] groupSizes)
+    {
+        var h = NativeBindings.pl_expr_dotnet_custom_number(expr, texts, textLengths, numbers, negative, separator, nan, positiveInfinity, negativeInfinity,
+            groupSeparator, groupSizes, (nuint)groupSizes.Length);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
+    /// .NET's ToString("P&lt;digits&gt;") of a float or double, or of a decimal that is the percentage itself, with the
+    /// culture symbols (the percent decimal separator) and percent layout given.
+    /// </summary>
+    public static ExprHandle DotNetPercentText(ExprHandle expr, int digits, string negative, string separator, string nan, string positiveInfinity,
+        string negativeInfinity, string percentSymbol, string groupSeparator, int[] groupSizes, int positivePattern, int negativePattern)
+    {
+        var h = NativeBindings.pl_expr_dotnet_percent_text(expr, digits, negative, separator, nan, positiveInfinity, negativeInfinity, percentSymbol,
+            groupSeparator, groupSizes, (nuint)groupSizes.Length, positivePattern, negativePattern);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
     /// .NET's ToString("E&lt;precision&gt;") (<paramref name="letter"/> 'E' or 'e') or ("G&lt;precision&gt;") ('G' or 'g';
     /// precision 0 the shortest round-trip form) of a float or double, with the culture symbols given.
     /// </summary>

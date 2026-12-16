@@ -746,6 +746,11 @@ module internal StringTemporalTranslator =
                                                                                        | Some null -> true
                                                                                        | _ -> false)) ->
             targetS () |> Option.map TemporalConstruction.spanText
+        // "g", "G" and custom formats ("hh\:mm"), under the culture given or the current one.
+        | "ToString", formatExpr :: provider when not (isNull target) && target.Type = typeof<TimeSpan> && formatExpr.Type = typeof<string> && provider.Length <= 1 ->
+            match targetS (), cultureOf provider, PartialEvaluator.tryEvaluate formatExpr with
+            | Some t, Some culture, Some(:? string as format) -> TemporalConstruction.tryFormattedSpan culture format t
+            | _ -> None
         | "FromTicks", [ ticks ] when m.DeclaringType = typeof<TimeSpan> ->
             eval ctx ticks |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.TruncatedDivide, TemporalConstruction.asInt64 t, ScalarExpr.Literal(LiteralValue.Int64 10L)), LogicalTypes.Duration, false))
         // TimeSpan.FromDays(double) and its kin.

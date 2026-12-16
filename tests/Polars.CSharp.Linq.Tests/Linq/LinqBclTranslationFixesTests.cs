@@ -80,7 +80,7 @@ public class LinqBclTranslationFixesTests
         AssertSame(r => string.Format("{{{0}}}", r.Id), Udf);
         AssertSame(r => $"{r.Value:F2}-{r.Id}", Native);
         AssertSame(r => $"{r.Value:E2}-{r.Id}", Native);
-        AssertSame(r => $"{r.Value:P1}-{r.Id}", Udf);
+        AssertSame(r => $"{r.Value:0.00E+00}-{r.Id}", Udf);
         AssertSame(r => string.Format("{0}/{1}", r.Text, r.Id), Native);
     }
 

@@ -1019,7 +1019,9 @@ module internal WindowAndMethodTranslator =
             let culture = match args.Tail with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
             match eval ctx target, culture, PartialEvaluator.tryEvaluate args.Head with
             | Some v, Some culture, Some(:? string as format) ->
-                tryFixedPoint culture target.Type format v |> Option.orElseWith (fun () -> tryScientific culture target.Type format v)
+                tryFixedPoint culture target.Type format v
+                |> Option.orElseWith (fun () -> tryScientific culture target.Type format v)
+                |> Option.orElseWith (fun () -> tryCustomNumber culture target.Type format v)
             | _ -> None
 
         // x.ToString("D") and "D<n>" of an integer: its digits padded with zeros to n, after the culture's negative sign.
@@ -1048,9 +1050,14 @@ module internal WindowAndMethodTranslator =
                 else ScalarExpr.Function(ScalarFunction.PadStart, [ digits; ScalarExpr.Literal(LiteralValue.Int32 width); ScalarExpr.Literal(LiteralValue.String "0") ], LogicalTypes.String)
             let fixedPoint =
                 match PartialEvaluator.tryEvaluate args.Head with
-                | Some(:? string as f) when f.Length >= 1 && "FfNn".Contains f.[0] -> Some f
+                | Some(:? string as f) when f.Length >= 1 && "FfNnPp".Contains f.[0] -> Some f
+                | _ -> None
+            let custom =
+                match PartialEvaluator.tryEvaluate args.Head with
+                | Some(:? string as f) when f.Length >= 1 && not (isStandardNumberFormat f) -> Some f
                 | _ -> None
             match eval ctx target, culture, format with
+            | Some v, Some culture, _ when custom.IsSome -> tryCustomNumber culture target.Type custom.Value v
             | Some v, Some culture, _ when fixedPoint.IsSome -> tryFixedPoint culture target.Type fixedPoint.Value v
             | Some v, _, Some(('X' | 'x') as letter, width) ->
                 Some(padded width (ScalarExpr.Function(ScalarFunction.IntegerHex(letter = 'X'), [ v ], LogicalTypes.String)))
@@ -1070,7 +1077,8 @@ module internal WindowAndMethodTranslator =
             | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 ->
                 let culture = match provider with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
                 match eval ctx target, culture, PartialEvaluator.tryEvaluate formatExpr with
-                | Some t, Some culture, Some(:? string as format) -> tryFixedPoint culture typeof<decimal> format t
+                | Some t, Some culture, Some(:? string as format) ->
+                    tryFixedPoint culture typeof<decimal> format t |> Option.orElseWith (fun () -> tryCustomNumber culture typeof<decimal> format t)
                 | _ -> None
             | _ -> None
 

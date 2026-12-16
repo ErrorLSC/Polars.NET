@@ -14,3 +14,4 @@ pub mod map_ops;
 pub mod dotnet_convert;
 pub mod dotnet_scalars;
 pub mod dotnet_case_fold;
+pub mod dotnet_custom_number;

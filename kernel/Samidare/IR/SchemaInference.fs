@@ -162,7 +162,7 @@ module internal SchemaInference =
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
-                | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ -> LogicalTypes.String
+                | ScalarFunction.FixedText _ | ScalarFunction.FloatScientific _ | ScalarFunction.PercentText _ | ScalarFunction.CustomNumberText _ -> LogicalTypes.String
                 | ScalarFunction.CharCode | ScalarFunction.CompareOrdinal | ScalarFunction.CompareOrdinalIgnoreCase -> LogicalTypes.Int32
                 | ScalarFunction.FoldOrdinal -> LogicalTypes.String
                 | ScalarFunction.CharOfCode -> LogicalTypes.String

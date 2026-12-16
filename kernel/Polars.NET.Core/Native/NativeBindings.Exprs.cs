@@ -126,6 +126,12 @@ unsafe internal partial class NativeBindings
     [LibraryImport(LibName, EntryPoint = "pl_expr_dotnet_math_of")]
     public static partial ExprHandle pl_expr_dotnet_math_of3(ExprHandle first, ExprHandle second, ExprHandle third, int op);
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ExprHandle pl_expr_dotnet_custom_number(ExprHandle expr, byte[] texts, int[] textLengths, int[] numbers, string negative, string separator,
+        string nan, string positiveInfinity, string negativeInfinity, string groupSeparator, int[] groupSizes, nuint groupSizesLen);
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ExprHandle pl_expr_dotnet_percent_text(ExprHandle expr, int digits, string negative, string separator, string nan, string positiveInfinity,
+        string negativeInfinity, string percentSymbol, string groupSeparator, int[] groupSizes, nuint groupSizesLen, int positivePattern, int negativePattern);
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     public static partial ExprHandle pl_expr_dotnet_float_scientific(ExprHandle expr, ushort letter, int precision, string negative, string positive, string separator, string nan,
         string positiveInfinity, string negativeInfinity);
     [LibraryImport(LibName)]

@@ -1,6 +1,7 @@
 namespace Kaminari.Samidare
 
 open System
+open System.Globalization
 open System.Linq.Expressions
 open Kaminari.Samidare.IR
 
@@ -196,6 +197,73 @@ module internal TemporalConstruction =
               padded 2 (rest 60L (over 1_000_000L size))
               ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, fraction, number 0L), ScalarExpr.Binary(BinaryOp.StringConcat, literal ".", padded 7 fraction), literal "") ]
         ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: parts, LogicalTypes.String)
+
+    /// TimeSpan.ToString(format, culture) for "g" ([-][d:]h:mm:ss[.FFFFFFF]), "G" ([-]d:hh:mm:ss.fffffff), both with the
+    /// culture's decimal separator (the sign is '-' in every culture), and custom formats: d to dddddddd (the days, at least that many digits), h, hh, m, mm,
+    /// s, ss, f to fffffff (the fraction, cut), F to FFFFFFF (cut, trailing zeros dropped, the point kept), quoted and
+    /// escaped text, "%x" for one letter alone. A custom format writes no sign. None for what .NET refuses
+    /// (FormatException: an unescaped ':' or '.', "hhh", eight 'f's), left to .NET.
+    let internal tryFormattedSpan (culture: CultureInfo) (format: string) (span: ScalarExpr) : ScalarExpr option =
+        let text (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.String, false)
+        let literal (t: string) = ScalarExpr.Literal(LiteralValue.String t)
+        let padded (width: int) (e: ScalarExpr) =
+            if width <= 1 then text e
+            else ScalarExpr.Function(ScalarFunction.PadStart, [ text e; ScalarExpr.Literal(LiteralValue.Int32 width); literal "0" ], LogicalTypes.String)
+        let over (n: int64) (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.TruncatedDivide, e, number n)
+        let rest (n: int64) (e: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Modulo, e, number n)
+        let micros = asInt64 (ScalarExpr.Cast(span, LogicalTypes.Duration, false))
+        let negative = ScalarExpr.Binary(BinaryOp.Lt, micros, number 0L)
+        let size = ScalarExpr.Conditional(negative, ScalarExpr.Unary(UnaryOp.Negate, micros), micros)
+        let days, hours, minutes, seconds = over microsPerDay size, rest 24L (over 3_600_000_000L size), rest 60L (over 60_000_000L size), rest 60L (over 1_000_000L size)
+        // The ticks of the second (seven digits), cut to `digits`.
+        let fraction (digits: int) = padded digits (over (pown 10L (7 - digits)) (times 10L (rest 1_000_000L size)))
+        let trimmed (digits: int) = ScalarExpr.Function(ScalarFunction.StripEnd, [ fraction digits; literal "0" ], LogicalTypes.String)
+        let concat (parts: ScalarExpr list) =
+            let whole = ScalarExpr.Function(ScalarFunction.ConcatString, literal "" :: parts, LogicalTypes.String)
+            ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, span), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String), whole)
+        // A TimeSpan's sign is '-' in every culture; its separator is the culture's.
+        let sign = ScalarExpr.Conditional(negative, literal "-", literal "")
+        let separator = culture.NumberFormat.NumberDecimalSeparator
+        match format with
+        | "g" ->
+            let ticks = trimmed 7
+            Some(
+                concat
+                    [ sign
+                      ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Gt, days, number 0L), ScalarExpr.Binary(BinaryOp.StringConcat, text days, literal ":"), literal "")
+                      text hours; literal ":"; padded 2 minutes; literal ":"; padded 2 seconds
+                      ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, ticks, literal ""), literal "", ScalarExpr.Binary(BinaryOp.StringConcat, literal separator, ticks)) ])
+        | "G" ->
+            Some(concat [ sign; text days; literal ":"; padded 2 hours; literal ":"; padded 2 minutes; literal ":"; padded 2 seconds; literal separator; fraction 7 ])
+        | _ when format.Length = 1 -> None
+        | _ ->
+            let parts = ResizeArray<ScalarExpr>()
+            let mutable failed = false
+            let mutable i = if format.Length = 2 && format.[0] = '%' then 1 else 0
+            while i < format.Length && not failed do
+                let c = format.[i]
+                let mutable run = 1
+                while i + run < format.Length && format.[i + run] = c do
+                    run <- run + 1
+                match c, run with
+                | 'd', n when n <= 8 -> parts.Add(padded n days)
+                | 'h', n when n <= 2 -> parts.Add(padded n hours)
+                | 'm', n when n <= 2 -> parts.Add(padded n minutes)
+                | 's', n when n <= 2 -> parts.Add(padded n seconds)
+                | 'f', n when n <= 7 -> parts.Add(fraction n)
+                | 'F', n when n <= 7 -> parts.Add(trimmed n)
+                | ('\'' | '"'), _ ->
+                    match format.IndexOf(c, i + 1) with
+                    | -1 -> failed <- true
+                    | close ->
+                        parts.Add(literal (format.Substring(i + 1, close - i - 1)))
+                        run <- close - i + 1
+                | '\\', _ when i + 1 < format.Length ->
+                    parts.Add(literal (string format.[i + 1]))
+                    run <- 2
+                | _ -> failed <- true
+                i <- i + run
+            if failed then None else Some(concat (List.ofSeq parts))
 
     /// `span / divisor`, the divisor a double (a TimeSpan, rounded to ticks as .NET does) or a TimeSpan (their ratio, a double).
     let internal dividedSpan (span: ScalarExpr) (divisorType: Type) (divisor: ScalarExpr) : ScalarExpr =

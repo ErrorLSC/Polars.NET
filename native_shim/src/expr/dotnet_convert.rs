@@ -345,13 +345,13 @@ pub extern "C" fn pl_expr_dotnet_float_to_decimal(expr_ptr: *mut ExprContext, pr
 }
 
 /// The culture symbols .NET's ToString() of a float or double writes (NumberFormatInfo).
-struct NumberSymbols {
-    negative: String,
-    positive: String,
-    separator: String,
-    nan: String,
-    positive_infinity: String,
-    negative_infinity: String,
+pub(crate) struct NumberSymbols {
+    pub(crate) negative: String,
+    pub(crate) positive: String,
+    pub(crate) separator: String,
+    pub(crate) nan: String,
+    pub(crate) positive_infinity: String,
+    pub(crate) negative_infinity: String,
 }
 
 /// The shortest digits that round-trip a finite value and its decimal exponent (`d.ddd × 10^exponent`), from ryu's
@@ -587,15 +587,15 @@ pub extern "C" fn pl_expr_dotnet_float_scientific(
 
 /// How .NET's "N" format writes the digits before the decimal point and the negative sign (NumberFormatInfo's
 /// NumberGroupSeparator, NumberGroupSizes and NumberNegativePattern).
-struct NumberGroups {
-    separator: String,
-    sizes: Vec<usize>,
-    negative_pattern: i32,
+pub(crate) struct NumberGroups {
+    pub(crate) separator: String,
+    pub(crate) sizes: Vec<usize>,
+    pub(crate) negative_pattern: i32,
 }
 
 /// Writes the digits `whole` in groups as .NET does: the sizes go from the decimal point leftward, the last repeating;
 /// a size of 0 leaves the rest one group (`[3, 0]`: 1234,567), and a first of 0 none.
-fn write_grouped(out: &mut String, whole: &str, groups: &NumberGroups) {
+pub(crate) fn write_grouped(out: &mut String, whole: &str, groups: &NumberGroups) {
     let (count, mut cuts, mut end, mut i) = (whole.len(), Vec::new(), 0, 0);
     while let Some(&size) = groups.sizes.get(i.min(groups.sizes.len().saturating_sub(1))) {
         end += size;
@@ -757,6 +757,143 @@ pub extern "C" fn pl_expr_dotnet_fixed_text(
     })
 }
 
+/// How .NET's "P" format lays out a percentage (NumberFormatInfo's PercentSymbol, PercentGroupSeparator,
+/// PercentGroupSizes, PercentPositivePattern and PercentNegativePattern).
+struct PercentLayout {
+    symbol: String,
+    groups: NumberGroups,
+    positive_pattern: usize,
+    negative_pattern: usize,
+}
+
+/// The patterns of NumberFormatInfo.PercentPositivePattern and PercentNegativePattern: `n` the number, `%` the percent
+/// symbol, `-` the negative sign.
+const PERCENT_POSITIVE: [&str; 4] = ["n %", "n%", "%n", "% n"];
+const PERCENT_NEGATIVE: [&str; 12] = ["-n %", "-n%", "-%n", "%-n", "%n-", "n-%", "n%-", "-% n", "n %-", "% n-", "% -n", "n- %"];
+
+/// Writes the fixed-point text `fixed` of a percentage ("-1234.50": the value times 100) as .NET's "P" does: the digits
+/// grouped, the culture's separator, laid out by the pattern of its sign.
+fn write_percent(out: &mut String, fixed: &str, symbols: &NumberSymbols, layout: &PercentLayout) {
+    let (negative, body) = match fixed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, fixed),
+    };
+    let pattern = if negative { PERCENT_NEGATIVE[layout.negative_pattern] } else { PERCENT_POSITIVE[layout.positive_pattern] };
+    for c in pattern.chars() {
+        match c {
+            'n' => {
+                let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+                write_grouped(out, whole, &layout.groups);
+                if !fraction.is_empty() {
+                    out.push_str(&symbols.separator);
+                    out.push_str(fraction);
+                }
+            }
+            '%' => out.push_str(&layout.symbol),
+            '-' => out.push_str(&symbols.negative),
+            other => out.push(other),
+        }
+    }
+}
+
+/// The fixed-point text of a floating value times 100 at `digits` places, as .NET's "P" rounds it: the exact binary
+/// value at `digits` + 2 places, ties to even (0.125 at 0 is 12), its decimal point moved two places right.
+fn float_percent_fixed(scratch: &mut String, x: f64, digits: usize) {
+    scratch.clear();
+    write!(scratch, "{:.*}", digits + 2, x).expect("writing to a String");
+    let negative = scratch.starts_with('-');
+    let body = scratch.trim_start_matches('-');
+    let (whole, fraction) = body.split_once('.').expect("a fraction of two digits at least");
+    let shifted_whole = format!("{}{}", whole, &fraction[..2]);
+    let shifted_whole = shifted_whole.trim_start_matches('0');
+    let text = format!(
+        "{}{}{}{}",
+        if negative { "-" } else { "" },
+        if shifted_whole.is_empty() { "0" } else { shifted_whole },
+        if digits > 0 { "." } else { "" },
+        &fraction[2..]
+    );
+    scratch.clear();
+    scratch.push_str(&text);
+}
+
+/// A float, double or decimal column as .NET's ToString("P<digits>") writes each value under the culture of `symbols`
+/// and `layout`; a decimal is the percentage itself (the caller multiplies by 100 and rounds it), written at its scale.
+fn dotnet_percent_text(c: Column, digits: usize, symbols: &NumberSymbols, layout: &PercentLayout) -> PolarsResult<Column> {
+    let s = c.as_materialized_series();
+    let mut scratch = String::new();
+    let ca: StringChunked = match s.dtype() {
+        DataType::Float64 | DataType::Float32 => s.cast(&DataType::Float64)?.f64()?.apply_into_string_amortized(|x: f64, out: &mut String| {
+            if x.is_nan() {
+                out.push_str(&symbols.nan)
+            } else if x.is_infinite() {
+                out.push_str(if x > 0.0 { &symbols.positive_infinity } else { &symbols.negative_infinity })
+            } else {
+                float_percent_fixed(&mut scratch, x, digits);
+                write_percent(out, &scratch, symbols, layout)
+            }
+        }),
+        DataType::Decimal(_, scale) => {
+            let scale = *scale;
+            s.decimal()?.physical().apply_into_string_amortized(|v: i128, out: &mut String| {
+                decimal_fixed(&mut scratch, v, scale);
+                write_percent(out, &scratch, symbols, layout)
+            })
+        }
+        other => polars_bail!(ComputeError: ".NET percent formatting takes Float32, Float64 or Decimal, not {}", other),
+    };
+    Ok(ca.into_series().with_name(s.name().clone()).into_column())
+}
+
+/// A float, double or decimal expression as .NET's ToString("P<digits>") of each value, with the culture's symbols
+/// (UTF-8: the negative sign, the percent decimal separator, NaN and the infinities) and its percent layout.
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_percent_text(
+    expr_ptr: *mut ExprContext,
+    digits: i32,
+    negative: *const std::os::raw::c_char,
+    separator: *const std::os::raw::c_char,
+    nan: *const std::os::raw::c_char,
+    positive_infinity: *const std::os::raw::c_char,
+    negative_infinity: *const std::os::raw::c_char,
+    percent_symbol: *const std::os::raw::c_char,
+    group_separator: *const std::os::raw::c_char,
+    group_sizes: *const i32,
+    group_sizes_len: usize,
+    positive_pattern: i32,
+    negative_pattern: i32,
+) -> *mut ExprContext {
+    ffi_try!({
+        let ctx = unsafe { Box::from_raw(expr_ptr) };
+        polars_ensure!(digits >= 0, ComputeError: "a percent format of {} digits", digits);
+        polars_ensure!((0..4).contains(&positive_pattern) && (0..12).contains(&negative_pattern),
+            ComputeError: "no percent patterns {} and {}", positive_pattern, negative_pattern);
+        let text = |p: *const std::os::raw::c_char| {
+            crate::utils::ptr_to_str(p).map(str::to_owned).map_err(|e| polars_err!(ComputeError: "a culture symbol is not UTF-8: {}", e))
+        };
+        let symbols = std::sync::Arc::new(NumberSymbols {
+            negative: text(negative)?,
+            positive: String::new(),
+            separator: text(separator)?,
+            nan: text(nan)?,
+            positive_infinity: text(positive_infinity)?,
+            negative_infinity: text(negative_infinity)?,
+        });
+        let sizes = if group_sizes_len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(group_sizes, group_sizes_len) } };
+        polars_ensure!(sizes.iter().all(|&n| n >= 0), ComputeError: "negative group sizes {:?}", sizes);
+        let layout = std::sync::Arc::new(PercentLayout {
+            symbol: text(percent_symbol)?,
+            groups: NumberGroups { separator: text(group_separator)?, sizes: sizes.iter().map(|&n| n as usize).collect(), negative_pattern: 1 },
+            positive_pattern: positive_pattern as usize,
+            negative_pattern: negative_pattern as usize,
+        });
+        let digits = digits as usize;
+        let function = move |c: Column| dotnet_percent_text(c, digits, &symbols, &layout);
+        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(Field::new(input_field.name().clone(), DataType::String));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(function, output_map) })))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,6 +921,48 @@ mod tests {
         let precision = if format.len() > 1 { format[1..].parse().unwrap() } else if letter == 'E' || letter == 'e' { 6 } else { 0 };
         write_float_scientific(&mut out, &mut scratch, &mut digits, x, single, letter, precision, &invariant());
         out
+    }
+
+    fn percent(x: f64, digits: usize, positive_pattern: usize, negative_pattern: usize, group: &str, separator: &str) -> String {
+        let (mut out, mut scratch) = (String::new(), String::new());
+        let symbols = NumberSymbols { separator: separator.into(), ..invariant() };
+        let layout = PercentLayout {
+            symbol: "%".into(),
+            groups: NumberGroups { separator: group.into(), sizes: vec![3], negative_pattern: 1 },
+            positive_pattern,
+            negative_pattern,
+        };
+        if x.is_nan() || x.is_infinite() {
+            return if x.is_nan() { "NaN".into() } else { "Infinity".into() };
+        }
+        float_percent_fixed(&mut scratch, x, digits);
+        write_percent(&mut out, &scratch, &symbols, &layout);
+        out
+    }
+
+    // .NET 11's text of each under the invariant culture (probe, 2026-12-16): the exact value times 100, ties to even.
+    #[test]
+    fn percentages_are_written_as_dotnet_writes_them() {
+        let values = [0.125, 0.0005, 0.005, 0.015, 0.025, 1.005, -0.5, -0.0, -0.00001, 1234.5678, 0.1 + 0.2, 2.675];
+        let cases: [(usize, [&str; 12]); 4] = [
+            (0, ["12 %", "0 %", "1 %", "1 %", "3 %", "100 %", "-50 %", "-0 %", "-0 %", "123,457 %", "30 %", "267 %"]),
+            (1, ["12.5 %", "0.1 %", "0.5 %", "1.5 %", "2.5 %", "100.5 %", "-50.0 %", "-0.0 %", "-0.0 %", "123,456.8 %", "30.0 %", "267.5 %"]),
+            (2, ["12.50 %", "0.05 %", "0.50 %", "1.50 %", "2.50 %", "100.50 %", "-50.00 %", "-0.00 %", "-0.00 %", "123,456.78 %", "30.00 %", "267.50 %"]),
+            (3, ["12.500 %", "0.050 %", "0.500 %", "1.500 %", "2.500 %", "100.500 %", "-50.000 %", "-0.000 %", "-0.001 %", "123,456.780 %", "30.000 %", "267.500 %"]),
+        ];
+        for (digits, expected) in cases {
+            for (x, text) in values.iter().zip(expected) {
+                assert_eq!(percent(*x, digits, 0, 0, ",", "."), text, "{x}.ToString(\"P{digits}\")");
+            }
+        }
+        assert_eq!(percent(16777216.0, 1, 0, 0, ",", "."), "1,677,721,600.0 %");
+        // en-US, tr-TR and de-DE's patterns and separators.
+        assert_eq!(percent(12.345, 1, 1, 1, ",", "."), "1,234.5%");
+        assert_eq!(percent(-12.345, 1, 1, 1, ",", "."), "-1,234.5%");
+        assert_eq!(percent(12.345, 1, 2, 2, ".", ","), "%1.234,5");
+        assert_eq!(percent(-12.345, 1, 2, 2, ".", ","), "-%1.234,5");
+        assert_eq!(percent(-12.345, 1, 0, 0, ".", ","), "-1.234,5 %");
+        assert_eq!(percent(-0.5, 0, 0, 11, ",", "."), "50- %");
     }
 
     // .NET 11's text of each under the invariant culture (probe, 2026-12-16).

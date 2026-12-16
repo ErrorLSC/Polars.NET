@@ -761,6 +761,13 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.DotNetFloatToString(
                     L(e), symbols.NegativeSign, symbols.PositiveSign, symbols.DecimalSeparator, symbols.NaN, symbols.PositiveInfinity, symbols.NegativeInfinity);
             }
+            case (ScalarFunction.CustomNumberText text, [var e]): return LowerCustomNumber(L(e), text.pattern, text.symbols, text.grouping);
+            case (ScalarFunction.PercentText text, [var e]):
+            {
+                var (symbols, layout) = (text.symbols, text.layout);
+                return PolarsWrapper.DotNetPercentText(L(e), text.digits, symbols.NegativeSign, symbols.DecimalSeparator, symbols.NaN, symbols.PositiveInfinity,
+                    symbols.NegativeInfinity, layout.Symbol, layout.GroupSeparator, [.. layout.Sizes], layout.PositivePattern, layout.NegativePattern);
+            }
             case (ScalarFunction.FloatScientific text, [var e]):
             {
                 var symbols = text.symbols;
@@ -972,6 +979,26 @@ internal static class PolarsScalarLowerer
     /// The engine's own constructor fails the whole query on such a row. A native kernel reads each part once (written
     /// out as arithmetic, each part was repeated a dozen times, and nested dates grew the plan beyond memory).
     /// </summary>
+    /// <summary>The sections of a custom numeric format as the native kernel takes them (DotNetCustomNumber).</summary>
+    private static ExprHandle LowerCustomNumber(ExprHandle value, NumberPattern pattern, NumberTextSymbols symbols, NumberGrouping grouping)
+    {
+        NumberSection?[] sections = [pattern.Positive, pattern.Negative?.Value, pattern.Zero?.Value];
+        var texts = new System.Text.StringBuilder();
+        int[] lengths = new int[6], numbers = new int[21];
+        for (int i = 0; i < 3; i++)
+        {
+            if (sections[i] is not { } section)
+                continue;
+            lengths[2 * i] = System.Text.Encoding.UTF8.GetByteCount(section.Prefix);
+            lengths[2 * i + 1] = System.Text.Encoding.UTF8.GetByteCount(section.Suffix);
+            texts.Append(section.Prefix).Append(section.Suffix);
+            ReadOnlySpan<int> row = [1, section.MinInteger, section.MinFraction, section.MaxFraction, section.Grouped ? 1 : 0, section.Scale, section.HasDigits ? 1 : 0];
+            row.CopyTo(numbers.AsSpan(7 * i));
+        }
+        return PolarsWrapper.DotNetCustomNumber(value, System.Text.Encoding.UTF8.GetBytes(texts.ToString()), lengths, numbers, symbols.NegativeSign,
+            symbols.DecimalSeparator, symbols.NaN, symbols.PositiveInfinity, symbols.NegativeInfinity, grouping.Separator, [.. grouping.Sizes]);
+    }
+
     private static ExprHandle LowerDateFromParts(ExprHandle year, ExprHandle month, ExprHandle day) =>
         PolarsWrapper.DotNetDateFromParts(year, month, day);
 

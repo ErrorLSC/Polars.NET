@@ -321,6 +321,42 @@ type NumberTextSymbols =
         NegativeInfinity: string
     }
 
+/// One section of a .NET custom numeric format ("#,##0.00"): literal text before and after the digits (the culture's
+/// percent and per mille symbols in it), the least integer digits, the least and most fraction digits, whether the
+/// integer digits are grouped, the power of ten the value is scaled by (2 per '%', 3 per '‰', -3 per scaling ','), and
+/// whether it has any digit placeholder.
+type NumberSection =
+    {
+        Prefix: string
+        Suffix: string
+        MinInteger: int
+        MinFraction: int
+        MaxFraction: int
+        Grouped: bool
+        Scale: int
+        HasDigits: bool
+    }
+
+/// A .NET custom numeric format of one to three sections: for positive values, negative ones (None: the first with the
+/// negative sign) and zero (None: the first).
+type NumberPattern =
+    {
+        Positive: NumberSection
+        Negative: NumberSection option
+        Zero: NumberSection option
+    }
+
+/// How .NET's "P" format lays out a percentage (NumberFormatInfo's PercentSymbol, PercentGroupSeparator,
+/// PercentGroupSizes, PercentPositivePattern 0 to 3 and PercentNegativePattern 0 to 11).
+type PercentLayout =
+    {
+        Symbol: string
+        GroupSeparator: string
+        Sizes: int list
+        PositivePattern: int
+        NegativePattern: int
+    }
+
 /// How .NET's "N" format writes the digits before the decimal point and a negative value (NumberFormatInfo's
 /// NumberGroupSeparator, NumberGroupSizes and NumberNegativePattern: 0 "(n)", 1 "-n", 2 "- n", 3 "n-", 4 "n -").
 type NumberGrouping =
@@ -453,6 +489,16 @@ type ScalarFunction =
     /// the precision; 0 the shortest round-trip form), with these symbols. The digits are the exact binary value's, ties to
     /// even; the sign is the sign bit's. Null for null.
     | FloatScientific of letter: char * precision: int * symbols: NumberTextSymbols
+    /// `[value]` over Float32, Float64 or Decimal values: .NET's ToString("P<digits>") with these symbols (the decimal
+    /// separator the percent one) and layout. A floating value is its exact binary value times 100 rounded to the digits,
+    /// ties to even, its sign the sign bit's; a decimal is the percentage itself, rounded by the caller, at its scale.
+    /// Null for null.
+    | PercentText of digits: int * symbols: NumberTextSymbols * layout: PercentLayout
+    /// `[value]` over numbers: .NET's ToString(custom format) by `pattern`, with these symbols and group separator and
+    /// sizes. A double is its value rounded to 15 significant digits and a float to 7 (ties to even), a decimal or an
+    /// integer exact; then rounded half away from zero at the section's fraction digits. The sign and the section follow
+    /// .NET (see native_shim's dotnet_custom_number.rs). Null for null.
+    | CustomNumberText of pattern: NumberPattern * symbols: NumberTextSymbols * grouping: NumberGrouping
     /// The offset argument is a TimeSpan literal.
     | DtOffsetBy
     /// A date or time moved by whole calendar months (the second argument, an Int32 literal), its day kept unless the
@@ -746,6 +792,8 @@ type ScalarFunction =
         | ScalarFunction.FloatToText _ -> "float_to_text"
         | ScalarFunction.FixedText _ -> "fixed_text"
         | ScalarFunction.FloatScientific _ -> "float_scientific"
+        | ScalarFunction.PercentText _ -> "percent_text"
+        | ScalarFunction.CustomNumberText _ -> "custom_number_text"
         | ScalarFunction.DtOffsetBy -> "dt_offset_by"
         | ScalarFunction.DtOffsetMonths -> "dt_offset_months"
         | ScalarFunction.DtInZone _ -> "dt_in_zone"

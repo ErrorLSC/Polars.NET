@@ -440,6 +440,105 @@ public partial class LinqSemanticsRegressionTests
     }
 
     /// <summary>
+    /// "P" of a number: a double or float is its exact value times 100, ties to even (0.125 is "12 %" in P0), a decimal
+    /// rounds halves away from zero, an integer is exact; laid out by the culture's percent patterns and separators.
+    /// </summary>
+    [Fact]
+    public void Percent_formats_run_natively()
+    {
+        var invariant = CultureInfo.InvariantCulture;
+        AssertNative(x => x.D.ToString("P", invariant));
+        AssertNative(x => (x.D / 4).ToString("P0", invariant));
+        AssertNative(x => (x.D * 2469.1356).ToString("P1", invariant));
+        AssertNative(x => ((float)x.D / 3).ToString("P3", invariant));
+        AssertNative(x => x.M.ToString("P0", invariant));
+        AssertNative(x => (x.M / 1000).ToString("P2", invariant));
+        AssertNative(x => x.I.ToString("P1", invariant));
+        AssertNative(x => x.L.ToString("P0", invariant));
+        AssertNative(x => x.Sh.ToString("P", invariant));
+        foreach (var name in new[] { "en-US", "tr-TR", "de-DE", "fr-FR", "fa-IR" })
+        {
+            var culture = CultureInfo.GetCultureInfo(name);
+            AssertNative(x => (x.D * -1234.5).ToString("P1", culture));
+            AssertNative(x => x.M.ToString("P", culture));
+        }
+        AssertNative(x => $"{x.D:P0} of {x.I}");
+    }
+
+    /// <summary>
+    /// Custom numeric formats: a double rounds to 15 significant digits first and a float to 7, then halves away from
+    /// zero; a decimal and an integer are exact. Sections, grouping, scaling commas, percent and per mille, text before
+    /// and after the digits; a double keeps the sign of -0.0 with one section.
+    /// </summary>
+    [Fact]
+    public void Custom_numeric_formats_run_natively()
+    {
+        var invariant = CultureInfo.InvariantCulture;
+        string[] formats =
+        [
+            "0.00", "0", "#,##0.00", "0.##", "#.##", "#", "00.0#", "0000", "#,#", "0,0", "0,,", "#,##0,", "0,.00", "0%", "0.0%", "0‰",
+            "0.00;(0.00)", "0;-0;'zero'", "0;;z", "+0;-0", @"\#0", "'abc'0.0", "#,##0.00 USD", "(0)", ".00", "0.##############",
+            // A point alone writes digits as '#'; an empty section; a zero the negative section rounds to, in the first.
+            ".", "x.", ";", ";;0", "x;;z", "00.00;-#,##0", "0.00‰;#",
+        ];
+        foreach (var format in formats)
+        {
+            AssertNative(x => x.D.ToString(format, invariant));
+            AssertNative(x => (x.D * 2.675).ToString(format, invariant));
+            AssertNative(x => ((float)x.D * 1.15f).ToString(format, invariant));
+            AssertNative(x => x.M.ToString(format, invariant));
+            AssertNative(x => x.I.ToString(format, invariant));
+            AssertNative(x => x.L.ToString(format, invariant));
+            AssertNative(x => x.By.ToString(format, invariant));
+        }
+        foreach (var name in new[] { "de-DE", "fr-FR", "en-IN", "fa-IR" })
+        {
+            var culture = CultureInfo.GetCultureInfo(name);
+            AssertNative(x => (x.D * -1234567.891).ToString("#,##0.00", culture));
+            AssertNative(x => x.M.ToString("0.0%;(0.0%)", culture));
+        }
+        AssertNative(x => $"{x.M:#,##0.00} / {x.I:0000}");
+    }
+
+    /// <summary>
+    /// Fractions of a second of any length in a date's format: "f" cut, "F" without its trailing zeros and, when they all
+    /// are, without the point before it; "O" of a DateTime and a TimeOnly.
+    /// </summary>
+    [Fact]
+    public void Fractions_of_a_second_and_round_trip_formats_run_natively()
+    {
+        var invariant = CultureInfo.InvariantCulture;
+        foreach (var format in new[] { "HH:mm:ss.f", "HH:mm:ss.ff", "ss.ffff", "ss.fffff", "ss.fffffff", "ss.F", "ss.FF", "ss.FFFF", "ss.FFFFFFF", "ss FFF", "fffffff", "'t'FF" })
+        {
+            AssertNative(x => x.At.ToString(format, invariant));
+            AssertNative(x => x.At.AddTicks(1234560).ToString(format, invariant));
+            AssertNative(x => x.T.ToString(format, invariant));
+        }
+        AssertNative(x => x.At.ToString("O"));
+        AssertNative(x => x.At.AddTicks(9_876_540).ToString("o"));
+        AssertNative(x => x.T.ToString("O"));
+        AssertNative(x => $"{x.At:yyyy-MM-dd HH:mm:ss.FFF}");
+    }
+
+    /// <summary>
+    /// TimeSpan's "g" and "G" with the culture's separator, and custom formats: the parts of its size (no sign), the
+    /// fraction cut ("f") or without trailing zeros ("F", the point kept), text quoted or escaped.
+    /// </summary>
+    [Fact]
+    public void Formats_of_a_TimeSpan_run_natively()
+    {
+        var invariant = CultureInfo.InvariantCulture;
+        foreach (var format in new[] { "g", "G", @"hh\:mm", @"h\:m", @"hh\:mm\:ss", @"d\.hh\:mm\:ss", @"dd\.hh", "%d", "%h", "ddddd", @"mm\:ss\.fff", @"ss\.FFF", @"ss\.f", @"ss\.fffffff", @"ss\.FFFFFFF", "hh'h'mm", @"\-hh\:mm", "hhmm" })
+        {
+            AssertNative(x => x.Span.ToString(format, invariant));
+            AssertNative(x => (x.Span + TimeSpan.FromTicks(1234560)).ToString(format, invariant));
+        }
+        AssertNative(x => x.Span.ToString("g", CultureInfo.GetCultureInfo("de-DE")));
+        AssertNative(x => x.Span.ToString("G", CultureInfo.GetCultureInfo("fa-IR")));
+        AssertNative(x => $@"{x.Span:hh\:mm} / {x.Span:g}");
+    }
+
+    /// <summary>
     /// Math.IEEERemainder, ScaleB, FusedMultiplyAdd and ILogB as .NET computes them, and the bits of integers: Log2,
     /// RotateLeft / RotateRight, int.CopySign; a constant shift count is taken modulo the width, as C# takes it.
     /// </summary>
