@@ -36,8 +36,10 @@ module internal LogicalOptimizer =
     let optimize (plan: LogicalPlan) : LogicalPlan =
         plan
         |> FilterNullSimplification.apply
+        |> OptimizerProbe.watched "StructFieldFolding" StructFieldFolding.apply
         |> OptimizerProbe.watched "MissingSideGuards" MissingSideGuards.apply
         |> PredicatePushdown.apply
+        |> OptimizerProbe.watched "StructFieldFolding" StructFieldFolding.apply
         |> ConstantFilterFolding.apply
         |> JoinKeyPredicateTransfer.apply
         |> ProjectionPruning.apply

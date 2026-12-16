@@ -299,6 +299,24 @@ public class LinqRelationalRewriteParityTests
         Assert.Equal(expected, query.ToList());
     }
 
+    public record Bought(Sale S, Customer C);
+
+    [Fact]
+    public void A_record_of_joined_rows_grouped_on_a_member_aggregates_before_the_join()
+    {
+        using var dfS = DataFrame.FromRows(Sales);
+        using var dfC = DataFrame.FromRows(Customers);
+
+        var query = dfS.AsQueryable(Sales).Join(dfC.AsQueryable(Customers), s => s.Customer, c => c.CustomerId, (s, c) => new Bought(s, c))
+            .GroupBy(b => b.C.Name).Select(g => new { g.Key, Total = g.Sum(b => b.S.Date), N = g.Count() });
+        var expected = Sales.Join(Customers, s => s.Customer, c => c.CustomerId, (s, c) => new Bought(s, c))
+            .GroupBy(b => b.C.Name).Select(g => new { g.Key, Total = g.Sum(b => b.S.Date), N = g.Count() }).ToList();
+
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Count(query.Explain(), "AGGREGATE"));
+        Assert.DoesNotContain("as_struct", query.Explain());
+        Assert.Equal(expected, query.ToList());
+    }
+
     [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {
