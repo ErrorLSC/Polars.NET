@@ -1,4 +1,5 @@
 #nullable enable annotations
+using System.Globalization;
 using Polars.CSharp.Linq;
 using Kaminari.Samidare;
 
@@ -322,6 +323,45 @@ public partial class LinqSemanticsRegressionTests
         Assert.Empty(empty.AsQueryable<BclRow>().Select(x => 0.0 % x.D).ToList());
         // With rows, the constant is repeated for each.
         Assert.Equal(BclRows.Select(x => 7 % (x.I | 1)).ToList(), frame.AsQueryable<BclRow>().Select(x => 7 % (x.I | 1)).ToList());
+    }
+
+    /// <summary>
+    /// A constant fractional amount moves as .NET's AddUnits does: whole units, then the fraction's ticks cut toward zero
+    /// (TimeSpan.FromDays rounds them: fuzz seed 33 case 824 was a microsecond late).
+    /// </summary>
+    [Fact]
+    public void Constant_fractional_amounts_of_time()
+    {
+        // The engine keeps microseconds: compared there.
+        AssertNative(x => x.At.AddDays(1439.9833333333333).Ticks / 10);
+        AssertNative(x => x.At.AddDays(-0.3333333333333333).Ticks / 10);
+        AssertNative(x => x.At.AddHours(0.12345678912345).Ticks / 10);
+        AssertNative(x => x.At.AddHours(-7.777777777777777).Ticks / 10);
+        AssertNative(x => x.At.AddMinutes(-1.0000000123).Ticks / 10);
+        AssertNative(x => x.At.AddSeconds(0.00000123456).Ticks / 10);
+        AssertNative(x => x.At.AddSeconds(-0.00000123456).Ticks / 10);
+    }
+
+    public record TextOnly(string NS);
+
+    /// <summary>A constant text with a replacement the row gives (fuzz seed 33 case 1626: the engine refused one text with a column of them).</summary>
+    [Fact]
+    public void A_constant_text_with_replacements_of_the_row()
+    {
+        AssertNative(x => "2.5".Replace("abc", x.NS));
+        AssertNative(x => "a-b-a".Replace("a", x.S));
+        AssertNative(x => "a-b-a".Replace("a", x.NS, StringComparison.Ordinal));
+        AssertNative(x => "AbAb".Replace("a", x.S, StringComparison.OrdinalIgnoreCase));
+        AssertNative(x => ("x" + "y").Replace("y", x.NS).Length);
+        using var frame = DataFrame.From(BclRows);
+        Assert.Equal(BclRows.Average(x => double.Parse("2.5".Replace("abc", x.NS), CultureInfo.InvariantCulture)),
+            frame.AsQueryable<BclRow>().Average(x => double.Parse("2.5".Replace("abc", x.NS), CultureInfo.InvariantCulture)));
+        // Through a callback (float.Parse), as the fuzzer found it.
+        Assert.Equal(BclRows.Average(x => float.Parse("2.5".Replace("abc", x.NS))), frame.AsQueryable<BclRow>().Average(x => float.Parse("2.5".Replace("abc", x.NS))));
+        TextOnly[] texts = [new(""), new("10"), new("ab"), new("ab")];
+        using var textFrame = DataFrame.From(texts);
+        Assert.Equal(texts.Average(x => float.Parse("2.5".Replace("abc", x.NS))), textFrame.AsQueryable<TextOnly>().Average(x => float.Parse("2.5".Replace("abc", x.NS))));
+        Assert.Equal(BclRows.Max(x => "a-b".Replace("b", x.S)), frame.AsQueryable<BclRow>().Max(x => "a-b".Replace("b", x.S)));
     }
 
     [Fact]

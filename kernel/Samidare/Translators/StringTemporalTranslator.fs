@@ -141,6 +141,13 @@ module internal StringTemporalTranslator =
         let targetS () = eval ctx target
         // An argument as .NET's text of it under `culture` (ToString of its own, unboxed type).
         let textIn (culture: CultureInfo) (e: Expression) = eval ctx e |> Option.bind (asDotNetText culture (operandTextType e))
+        // A constant text as one per row where an operand of the row is a column: the text, then an empty slice of the first one.
+        let perRow (text: ScalarExpr) (operands: ScalarExpr list) =
+            match text, operands |> List.tryFind (function ScalarExpr.Literal _ -> false | _ -> true) with
+            | ScalarExpr.Literal _, Some column ->
+                let empty = ScalarExpr.Function(ScalarFunction.Slice, [ column; ScalarExpr.Literal(LiteralValue.Int64 0L); ScalarExpr.Literal(LiteralValue.Int64 0L) ], LogicalTypes.String)
+                ScalarExpr.Function(ScalarFunction.ConcatString, [ ScalarExpr.Literal(LiteralValue.String ""); text; empty ], LogicalTypes.String)
+            | _ -> text
         let text = textIn CultureInfo.CurrentCulture
 
         match m.Name, args with
@@ -430,23 +437,25 @@ module internal StringTemporalTranslator =
             | _ -> None
 
         // --- Replace ---
-        // A null new value removes what it replaces, as "" (String.Replace).
+        // A null new value removes what it replaces, as "" (String.Replace). A constant text whose old or new value the row
+        // gives is first one per row (the engine refuses one text with a column of replacements): it is followed by an
+        // empty slice of that value.
         | "Replace", [ oldExpr; newExpr ] ->
             match targetS (), eval ctx oldExpr, eval ctx newExpr |> Option.map (replacementText newExpr) with
-            | Some t, Some o, Some n -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ t; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
+            | Some t, Some o, Some n -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ perRow t [ o; n ]; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
             | _ -> None
 
         | "Replace", [ oldExpr; newExpr; compExpr ] ->
             match targetS (), eval ctx newExpr |> Option.map (replacementText newExpr), tryEvaluateCaseRule compExpr |> Option.map ((<>) CaseRule.Exact) with
             | Some t, Some n, Some false ->
                 match eval ctx oldExpr with
-                | Some o -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ t; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
+                | Some o -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ perRow t [ o; n ]; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
                 | _ -> None
             | Some t, Some n, Some true ->
                 match PartialEvaluator.tryEvaluate oldExpr with
                 | Some(:? string as oldStr) ->
                     let escapedPattern = sprintf "(?i)%s" (Regex.Escape oldStr)
-                    Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ t; ScalarExpr.Literal(LiteralValue.String escapedPattern); n; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.String))
+                    Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ perRow t [ n ]; ScalarExpr.Literal(LiteralValue.String escapedPattern); n; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.String))
                 | _ -> None
             | _ -> None
 
@@ -809,12 +818,22 @@ module internal StringTemporalTranslator =
             | _ -> None
 
         | "AddDays" | "AddHours" | "AddMinutes" | "AddSeconds" as addOp, [ offsetExpr ] ->
+            // .NET's AddUnits: the whole units, then the fraction's ticks cut toward zero (TimeSpan.FromDays rounds); the
+            // engine keeps microseconds, below which an instant is floored. None out of range, where .NET throws.
             let offsetOf (amount: float) =
-                match addOp with
-                | "AddDays" -> TimeSpan.FromDays amount
-                | "AddHours" -> TimeSpan.FromHours amount
-                | "AddMinutes" -> TimeSpan.FromMinutes amount
-                | _ -> TimeSpan.FromSeconds amount
+                let ticksPerUnit =
+                    match addOp with
+                    | "AddDays" -> TimeSpan.TicksPerDay
+                    | "AddHours" -> TimeSpan.TicksPerHour
+                    | "AddMinutes" -> TimeSpan.TicksPerMinute
+                    | _ -> TimeSpan.TicksPerSecond
+                if Double.IsNaN amount || Math.Abs amount > float (DateTime.MaxValue.Ticks / ticksPerUnit) then
+                    None
+                else
+                    let whole = Math.Truncate amount
+                    let ticks = int64 whole * ticksPerUnit + int64 ((amount - whole) * float ticksPerUnit)
+                    let micros = if ticks >= 0L then ticks / 10L else (ticks - 9L) / 10L
+                    Some(TimeSpan.FromTicks(micros * 10L))
 
             let resultType =
                 if m.DeclaringType = typeof<DateTimeOffset> then LogicalTypes.DatetimeUtc
@@ -823,6 +842,7 @@ module internal StringTemporalTranslator =
 
             match targetS (), PartialEvaluator.tryEvaluate offsetExpr with
             | Some t, Some v ->
-                Some(ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ t; ScalarExpr.Literal(LiteralValue.TimeSpan(offsetOf (Convert.ToDouble v))) ], resultType))
+                offsetOf (Convert.ToDouble v)
+                |> Option.map (fun offset -> ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ t; ScalarExpr.Literal(LiteralValue.TimeSpan offset) ], resultType))
             | _ -> None
         | _ -> None
