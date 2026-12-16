@@ -66,5 +66,8 @@ module MissingSideGuardsTests =
         let nullSafe = LogicalPlan.Project(join JoinKind.Left true facts items (col "f_k") "i_k", [ "c", guard (isNull "i_k") "i_c" ])
         let otherValue = LogicalPlan.Project(left, [ "c", ScalarExpr.Conditional(isNull "i_k", lit 0, col "i_c") ])
         let either = LogicalPlan.Project(left, [ "c", guard (ScalarExpr.Binary(BinaryOp.Or, isNull "i_k", isNull "f_t")) "i_c" ])
-        for plan in [ byLeft; nullSafe; otherValue; either ] do
+        let coalesced =
+            let joined = LogicalPlan.Join(facts, items, [ col "f_k" ], [ col "i_k" ], JoinKind.Left, None, JoinKeyCoalescing.Coalesce, false, true)
+            LogicalPlan.Project(joined, [ "c", guard (isNull "i_k") "i_c" ])
+        for plan in [ byLeft; nullSafe; otherValue; either; coalesced ] do
             Assert.Equal(plan, MissingSideGuards.apply plan)

@@ -133,7 +133,8 @@ module internal MissingSideGuards =
                             | _ -> None)
                         |> Set.ofList
                         |> Set.intersect added
-                    if how = JoinKind.Left && not nullsEqual && not keys.IsEmpty then [ { Witnesses = keys; Columns = added } ] else []
+                    // Coalesced keys would read the left key's value on an unmatched row.
+                    if how = JoinKind.Left && not nullsEqual && coalescing <> JoinKeyCoalescing.Coalesce && not keys.IsEmpty then [ { Witnesses = keys; Columns = added } ] else []
                 joined, leftFacts @ carried @ missing
             | _ -> joined, []
         | other -> LogicalPlanOps.mapInputs (walk >> fst) other, []

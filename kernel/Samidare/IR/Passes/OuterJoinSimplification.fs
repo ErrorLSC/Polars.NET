@@ -8,7 +8,8 @@ open Kaminari.Samidare.IR
 /// null key does not match. The left join then keeps only matched rows, in the same order, which an inner join also
 /// does. Being an inner join, it can be reordered, so that `d` filters `r` before `f` is probed.
 ///
-/// Inner joins and filters between the two keep the left join's columns, and the rows the outer inner join rejects:
+/// Inner joins and filters between the two (of each row alone, none that can fail) keep the left join's columns, and the
+/// rows the outer inner join rejects:
 /// `((f LEFT JOIN r ON ..) JOIN t ON f.b = t.b) JOIN d ON r.a = d.a` makes the left join inner too.
 module internal OuterJoinSimplification =
 
@@ -22,10 +23,15 @@ module internal OuterJoinSimplification =
             not ((columnsOf left).Contains column) && (columnsOf plan).Contains column
             ->
             Some(LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, false, ordered))
-        | LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, nullsEqual, ordered) when (columnsOf left).Contains column ->
+        | LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, nullsEqual, ordered) when
+            (columnsOf left).Contains column && not (List.exists ScalarExprOps.raises (leftOn @ rightOn))
+            ->
             tightened column left
             |> Option.map (fun left -> LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, nullsEqual, ordered))
-        | LogicalPlan.Filter(input, predicate) -> tightened column input |> Option.map (fun input -> LogicalPlan.Filter(input, predicate))
+        // The rows the left join no longer adds are rows a filter reads: only a predicate of each row alone, that cannot
+        // fail, reads the others as before.
+        | LogicalPlan.Filter(input, predicate) when not (ScalarExprOps.dependsOnOtherRows predicate || ScalarExprOps.raises predicate) ->
+            tightened column input |> Option.map (fun input -> LogicalPlan.Filter(input, predicate))
         | _ -> None
 
     let rec private rewrite (node: LogicalPlan) : LogicalPlan =
