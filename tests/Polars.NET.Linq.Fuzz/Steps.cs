@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using Polars.CSharp;
 using Polars.CSharp.Linq;
@@ -62,7 +63,22 @@ public static class Steps
 
     private static readonly End[] Ends = [.. Plain(),
         .. Groups(x => x.K), .. Groups(x => x.N), .. Groups(x => x.D), .. Groups(x => x.F), .. Groups(x => x.T), .. Groups(x => x.E), .. Groups(x => x.B), .. Groups(x => x.Day), .. Groups(x => x.K % 2 == 0 ? x.T : null),
-        .. Groups(x => new { x.B, x.N }), .. Groups(x => new { x.T, Big = x.D > 1 }), .. Groups(x => new Pair(x.K, x.T)), .. Groups(x => new Loose(x.N, x.T)), .. Groups(x => new { P = new Loose(x.N, null), x.K }), .. Groups(x => ValueTuple.Create(x.K, x.B)), .. Sides()];
+        .. Groups(x => new { x.B, x.N }), .. Groups(x => new { x.T, Big = x.D > 1 }), .. Groups(x => new Pair(x.K, x.T)), .. Groups(x => new Loose(x.N, x.T)), .. Groups(x => new { P = new Loose(x.N, null), x.K }), .. Groups(x => ValueTuple.Create(x.K, x.B)), .. Sides(), .. Lookups()];
+
+    /// <summary>
+    /// ToLookup over the rows a chain leaves (Polars' extension reads its keys and elements itself); LINQ to Objects' side is
+    /// Enumerable.ToLookup, which Polars' extension would catch too.
+    /// </summary>
+    private static End[] Lookups() =>
+    [
+        T((q, o, y) => Look(q, x => x.K, x => x)), T((q, o, y) => Look(q, x => x.N, x => x.T)), T((q, o, y) => Look(q, x => x.T, x => x.Id)),
+        T((q, o, y) => Look(q, x => new { x.B, x.E }, x => x.D)), T((q, o, y) => Look(q, x => x.F, x => x.Day)), T((q, o, y) => Look(q, x => x.Day, x => new { x.Id, x.N })),
+        T((q, o, y) => Look(q, x => x, x => x.Id)), T((q, o, y) => Look(q, x => x.K % 2 == 0 ? x.T : null, x => 1)), T((q, o, y) => Look(q, x => new Loose(x.N, x.T), x => x.Id)),
+        T((q, o, y) => Look(q, x => x.E, x => x)), T((q, o, y) => Look(q, x => x.D, x => new Pair(x.K, x.T))),
+    ];
+
+    private static object Look<TKey, TElement>(IQueryable<Sale> q, Expression<Func<Sale, TKey>> key, Expression<Func<Sale, TElement>> element) =>
+        (q is EnumerableQuery ? q.AsEnumerable().ToLookup(key.Compile(), element.Compile()) : q.ToLookup(key, element)).ToList();
 
     private static End[] Plain() =>
     [
