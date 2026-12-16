@@ -454,6 +454,10 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   `RowPresence.Column`, by which the materializer reads the element (`NullFolding.All`: missing exactly where it is
   null); a plan grafted into another query gets a fresh name of that query's, and a frame (`ToDataFrame`, a lazy
   frame, a sink) drops it, so its columns are the entity's members. Rows with more than one marker drop them all.
+  A subquery's element that may be missing (`.Select(t => t.d).FirstOrDefault()` after an outer join, told or not)
+  is a struct null where the entity's presence probe is (`ColumnResolver.presenceProbe`, or its marker), and
+  `FirstOrDefault() == null` is that struct's null test: the rewrite to `!Any()` holds only where no element is
+  missing (`MissingRows.mayBeIn`, which a compilation lends its translators as `ElementsMayBeMissing`).
 
 ## Subqueries
 

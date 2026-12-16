@@ -245,7 +245,22 @@ module internal SubqueryTranslator =
                     let defaultElement = if isDefaulted then defaultValueOf mc.Type else None
                     valueOf eval ctx scopeId plan selector
                     |> Option.orElseWith (fun () ->
-                        if path.IsEmpty && not (ClrTypeHelper.IsScalarType mc.Type) then ColumnResolver.tryWholeRowStruct mc.Type (columnsOf plan) else None)
+                        if path.IsEmpty && not (ClrTypeHelper.IsScalarType mc.Type) then
+                            let columns = columnsOf plan
+                            ColumnResolver.tryWholeRowStruct mc.Type columns
+                            |> Option.map (fun packed ->
+                                // Elements an outer join may leave missing (`.Select(t => t.d)` after it) are rows of nulls
+                                // there: the struct is null where the entity's presence probe is (rows that carry a marker
+                                // are guarded by it already).
+                                if columns |> List.exists ColumnResolver.isPresenceColumn || not (CompilationScope.Current.MayMissElementsOf s) then
+                                    packed
+                                else
+                                    let members = ClrTypeHelper.GetModelProperties mc.Type |> Array.map _.Name |> List.ofArray
+                                    match ColumnResolver.presenceProbe mc.Type (fun m -> if List.contains m columns then Some m else None) members with
+                                    | Some probe ->
+                                        ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, probe), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null), packed)
+                                    | None -> packed)
+                        else None)
                     |> Option.filter (fun _ -> not isDefaulted || defaultElement.IsSome)
                     |> Option.map (fun value ->
                         let column = "value"

@@ -222,17 +222,20 @@ module internal SubqueryPatterns =
         | _ -> false
 
     /// An element asked for in another way than the translators read, or None:
-    /// - `seq.FirstOrDefault() == null` over rows is `!seq.Any()`;
+    /// - `seq.FirstOrDefault() == null` over rows is `!seq.Any()`, where no element is missing (a row an outer join
+    ///   leaves without its other side is there, its element null);
     /// - a member of `seq.MaxBy(key)` is that of the first row ordered by the key (a key that cannot be null: MinBy and
     ///   MaxBy pass over null keys).
     let tryRewriteElement (expr: Expression) : Expression option =
         let isRow (t: Type) = not t.IsValueType && not (ClrTypeHelper.IsScalarType t)
+        let elementsMayBeMissing (seq: Expression) = CompilationScope.TryCurrent |> Option.exists (fun scope -> scope.MayMissElementsOf seq)
         let any (e: Expression) =
             match ExpressionPatterns.unwrap e with
             | MethodCall(m, null, seq :: rest) when
                 (m.Name = "FirstOrDefault" || m.Name = "LastOrDefault")
                 && (m.DeclaringType = typeof<Queryable> || m.DeclaringType = typeof<Enumerable>)
-                && isRow m.ReturnType && not (isGroups seq) ->
+                && isRow m.ReturnType && not (isGroups seq)
+                && not (elementsMayBeMissing seq) ->
                 match rest with
                 | [] -> Some(overSequence "Any" [| elementTypeOf seq |] seq [])
                 | [ CleanLambda predicate ] -> Some(overSequence "Any" [| elementTypeOf seq |] seq [ predicate ])

@@ -159,9 +159,13 @@ public class LinqKeysAndEntitiesTests
         AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == null).DefaultIfEmpty().Select(y => y == null));
         AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == 42).DefaultIfEmpty().Select(y => y == null));
         AssertSame((q, _) => q.Select(x => (NrOther)null));
-        // Held whole by another step: a key of IntersectBy, the element a group picks.
+        // Held whole by another step: a key of IntersectBy, the element a group or a subquery picks.
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x.Id, y }).IntersectBy(q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y), t => t.y).Select(t => t.Id));
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).GroupBy(y => 1).Select(g => g.First()));
+        AssertSameOver(Looser, (q, p) => q.Select(x => new { x.Id, N = q.LeftJoin(p, z => (int?)z.Key, y => y.Key ?? 3, (z, y) => new { z, y }).Where(t => t.z.Id == x.Id).Select(t => t.y).FirstOrDefault() == null }));
+        // A subquery's first element that is missing is null though a row holds it, an entity with a member that tells it too.
+        AssertSame((q, r) => q.Select(x => new { x.Id, N = q.LeftJoin(r, z => z.Key, y => y.Id, (z, y) => new { z, y }).Where(t => t.z.Id == x.Id).Select(t => t.y).FirstOrDefault() == null }));
+        AssertSame((q, r) => q.Select(x => new { x.Id, F = q.LeftJoin(r, z => z.Key, y => y.Id, (z, y) => new { z, y }).Where(t => t.z.Id == x.Id).Select(t => t.y).FirstOrDefault() }));
 
         using var rows = DataFrame.From<NrRow>(Rows);
         using var looser = DataFrame.From<LooseRow>(Looser);

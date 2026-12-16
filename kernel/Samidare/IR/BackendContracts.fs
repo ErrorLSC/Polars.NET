@@ -182,6 +182,14 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
     /// Resolves a sequence expression into a plan over this compilation's sources (set by the compilation entry).
     member val ResolveSequence: (System.Linq.Expressions.Expression -> LogicalPlan option) option = None with get, set
 
+    /// Whether the elements of a sequence expression may be missing (an outer join's other side; set by the compilation
+    /// entry, MissingRows).
+    member val ElementsMayBeMissing: (System.Linq.Expressions.Expression -> bool) option = None with get, set
+
+    /// Whether the elements of `sequence` may be missing (ElementsMayBeMissing); false where the compilation does not say.
+    member this.MayMissElementsOf(sequence: System.Linq.Expressions.Expression) : bool =
+        this.ElementsMayBeMissing |> Option.exists (fun mayBe -> mayBe sequence)
+
     /// The sources of this compilation as registered so far (set by the compilation entry): which slots read one table.
     member val Sources: (unit -> SourceBinding array) option = None with get, set
 
