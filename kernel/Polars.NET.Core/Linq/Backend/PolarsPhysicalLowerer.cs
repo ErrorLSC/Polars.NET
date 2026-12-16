@@ -4,10 +4,12 @@
 #pragma warning disable IL2026, IL2060, IL2067, IL2070, IL2072, IL2075, IL2080, IL2087, IL2090, IL2091, IL3050, IL3051
 
 using System.Runtime.CompilerServices;
+using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare;
 using Kaminari.Samidare.Config;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Data.Udf;
 using Microsoft.FSharp.Collections;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Helpers;
@@ -296,6 +298,80 @@ internal static class PolarsPhysicalLowerer
                 ? Tuple.Create(name, combined.First(c => c.Name == name).Expr)
                 : Tuple.Create(name, ScalarExpr.NewColumn(name)));
         return LogicalPlan.NewProject(grouping, ListModule.OfSeq(columns));
+    }
+
+    /// <summary>A call of a user's method over a group's elements that can take a batch of groups at once.</summary>
+    private static bool IsBatchedCallback(ScalarExpr expr) => expr is ScalarExpr.Udf
+    {
+        invoker: UdfInvoker.GroupSingleBatch { callback: ArrowUdfBatchAdapter.GroupAggregation<IArrowArray> { OverLists: not null } }
+            or UdfInvoker.GroupMultiBatch { callback: ArrowUdfBatchAdapter.GroupAggregation<IReadOnlyList<IArrowArray>> { OverLists: not null } },
+    };
+
+    private static bool HoldsBatchedCallback(ScalarExpr expr) => IsBatchedCallback(expr) || ScalarExprOps.children(expr).Any(HoldsBatchedCallback);
+
+    /// <summary>
+    /// A grouping whose aggregates call a method of the user's own over each group's elements, as a grouping that
+    /// gathers each argument of a group into a list and a projection that calls the method once for a batch of groups.
+    /// Called group by group, each group crossed into .NET and back on its own (1M rows: 100,000 groups 456 ms, 1,000
+    /// groups 12 ms). Null when no aggregate or HAVING calls one, or where an expression around a call reads more than
+    /// aggregates and literals: a column, or a function of the rows (they stay group by group).
+    /// </summary>
+    private static LogicalPlan? SplitGroupCallbacks(
+        LogicalPlan input, FSharpList<ScalarExpr> keys, FSharpList<Tuple<string, ScalarExpr>> aggs, ScalarExpr? having, bool maintainOrder)
+    {
+        if (!aggs.Any(a => HoldsBatchedCallback(a.Item2)) && !(having is not null && HoldsBatchedCallback(having))) return null;
+        List<Tuple<string, ScalarExpr>> perGroup = [];
+        bool split = true;
+        var combined = aggs.Select(a => Tuple.Create(a.Item1, Combine(a.Item2))).ToList();
+        var condition = having is null ? null : Combine(having);
+        if (!split) return null;
+
+        var outputs = IrOps.InferSchema(LogicalPlan.NewGroupBy(input, keys, aggs, null, maintainOrder)).ColumnNames;
+        var grouped = LogicalPlan.NewGroupBy(input, keys, ListModule.OfSeq(perGroup), null, maintainOrder);
+        var computed = LogicalPlan.NewWithColumns(grouped, ListModule.OfSeq(combined));
+        var kept = condition is null ? computed : LogicalPlan.NewFilter(computed, condition);
+        return LogicalPlan.NewProject(kept, ListModule.OfSeq(outputs.Select(static name => Tuple.Create(name, ScalarExpr.NewColumn(name)))));
+
+        // A value of each group the grouping computes, as its column.
+        ScalarExpr OfGroup(ScalarExpr value)
+        {
+            if (perGroup.FirstOrDefault(p => p.Item2.Equals(value)) is { } found) return ScalarExpr.NewColumn(found.Item1);
+            string name = $"__group_value_{perGroup.Count}";
+            perGroup.Add(Tuple.Create(name, value));
+            return ScalarExpr.NewColumn(name);
+        }
+
+        ScalarExpr Listed(ScalarExpr argument) =>
+            OfGroup(ScalarExpr.NewFunction(ScalarFunction.Implode, ListModule.OfSeq([argument, ScalarExpr.NewLiteral(LiteralValue.NewBool(true))]), LogicalTypes.ListOfUnknown));
+
+        // The expression over the groups' values: a call over its arguments' lists, the rest as the grouping computes it.
+        ScalarExpr Combine(ScalarExpr expr)
+        {
+            switch (expr)
+            {
+                case ScalarExpr.Literal:
+                    return expr;
+                case ScalarExpr.Udf { invoker: UdfInvoker.GroupSingleBatch { callback: ArrowUdfBatchAdapter.GroupAggregation<IArrowArray> { OverLists: { } batch } } single } u:
+                    return ScalarExpr.NewUdf(u.name, ListModule.OfSeq([Listed(u.args.Head)]), u.returnType, UdfInvoker.NewSingleBatch(batch, single.clrReturnType));
+                case ScalarExpr.Udf { invoker: UdfInvoker.GroupMultiBatch { callback: ArrowUdfBatchAdapter.GroupAggregation<IReadOnlyList<IArrowArray>> { OverLists: { } batch } } multi } u:
+                    return ScalarExpr.NewUdf(u.name, ListModule.OfSeq(u.args.Select(Listed)), u.returnType, UdfInvoker.NewMultiBatch(batch, multi.clrReturnType));
+                case var other when !HoldsBatchedCallback(other):
+                    // A column alone is no value of the group; anything else is, as the grouping has it.
+                    if (expr is ScalarExpr.Column) split = false;
+                    return OfGroup(expr);
+                case ScalarExpr.Alias a: return ScalarExpr.NewAlias(Combine(a.expr), a.alias);
+                case ScalarExpr.Cast c: return ScalarExpr.NewCast(Combine(c.expr), c.targetType, c.isStrict);
+                case ScalarExpr.Unary u: return ScalarExpr.NewUnary(u.op, Combine(u.expr));
+                case ScalarExpr.Binary b: return ScalarExpr.NewBinary(b.op, Combine(b.left), Combine(b.right));
+                case ScalarExpr.Conditional c: return ScalarExpr.NewConditional(Combine(c.test), Combine(c.ifTrue), Combine(c.ifFalse));
+                case ScalarExpr.Coalesce c: return ScalarExpr.NewCoalesce(ListModule.OfSeq(c.exprs.Select(Combine)));
+                case ScalarExpr.Function f when !ScalarExprOps.isFrameFunction(f.func):
+                    return ScalarExpr.NewFunction(f.func, ListModule.OfSeq(f.args.Select(Combine)), f.returnType);
+                default:
+                    split = false;
+                    return expr;
+            }
+        }
     }
 
     /// <summary>The column a predicate that may fail the query is computed in before its filter.</summary>
@@ -601,6 +677,8 @@ internal static class PolarsPhysicalLowerer
             {
                 // An argument whose count its columns give is computed once by its sum, inside the grouping: computed
                 // beforehand as a column, it takes the grouping off its fast path (TPC-DS Q4: 110 ms against 300).
+                // Calls of a user's method over each group, once for a batch of groups.
+                if (SplitGroupCallbacks(g.input, g.keys, g.aggs, g.having.OrNull(), g.maintainOrder) is { } batched) return Lower(batched);
                 var schema = new Lazy<LogicalSchema>(() => IrOps.InferSchema(g.input));
                 var (input, aggs) = HoistSumOrNullArguments(a => IsComputed(a) && NullsFrom(schema, a) is null, g.input, g.aggs);
                 var having = g.having.OrNull();

@@ -844,14 +844,14 @@ module AggTranslator =
                             if dynCount = 1 then
                                 let argExpr, scalarArg = dynArgs.[0]
                                 let userFunc = OperatorAndUdfTranslator.compileSingleArgUdfDelegate argExpr expr
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregationSingle(userFunc, argExpr.Type, expr.Type, neverEmpty)
+                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregation(userFunc, argExpr.Type, expr.Type, neverEmpty)
                                 Some(ScalarExpr.Udf(methodName, [ scalarArg ], retPlType, UdfInvoker.GroupSingleBatch(box arrowCallback, expr.Type, returnsScalar)))
 
                             // The callback of several sequences gives one value for each group (not those of `g.Concat(g)`).
                             elif dynCount > 1 && returnsScalar then
                                 let userFunc = OperatorAndUdfTranslator.compileMultiArgUdfDelegate dynArgs expr
                                 let inputTypes = dynArgs |> List.map (fun (a, _) -> a.Type) |> List.toArray
-                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregationMulti(userFunc, inputTypes, expr.Type, neverEmpty)
+                                let arrowCallback = ArrowUdfBatchAdapter.CreateGroupAggregation(userFunc, inputTypes, expr.Type, neverEmpty)
                                 let scalarArgs = dynArgs |> List.map snd
                                 Some(ScalarExpr.Udf(methodName, scalarArgs, retPlType, UdfInvoker.GroupMultiBatch(box arrowCallback, expr.Type, returnsScalar)))
                             else

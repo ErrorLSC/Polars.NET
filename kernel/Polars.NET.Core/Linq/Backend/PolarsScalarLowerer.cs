@@ -12,6 +12,7 @@ using Kaminari.Sazanami.Kernels;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Data.Udf;
 using Kaminari.Sazanami.Marshalling;
 using Microsoft.FSharp.Collections;
 using Polars.NET.Core.Arrow;
@@ -620,9 +621,9 @@ internal static class PolarsScalarLowerer
             case UdfInvoker.MultiBatch m:
                 return PolarsWrapper.MapMany(args[0], args[1..], (Func<IReadOnlyList<IArrowArray>, IArrowArray>)m.callback, NativeDataTypeResolver.GetDataTypeHandle(m.clrReturnType));
             case UdfInvoker.GroupSingleBatch g:
-                return PolarsWrapper.Apply(args[0], (Func<IArrowArray, IArrowArray>)g.callback, NativeDataTypeResolver.GetDataTypeHandle(g.clrReturnType), returnsScalar: g.returnsScalar);
+                return PolarsWrapper.Apply(args[0], ((ArrowUdfBatchAdapter.GroupAggregation<IArrowArray>)g.callback).PerGroup, NativeDataTypeResolver.GetDataTypeHandle(g.clrReturnType), returnsScalar: g.returnsScalar);
             case UdfInvoker.GroupMultiBatch g:
-                return PolarsWrapper.ApplyMany(args[0], args[1..], (Func<IReadOnlyList<IArrowArray>, IArrowArray>)g.callback, NativeDataTypeResolver.GetDataTypeHandle(g.clrReturnType), returnsScalar: g.returnsScalar);
+                return PolarsWrapper.ApplyMany(args[0], args[1..], ((ArrowUdfBatchAdapter.GroupAggregation<IReadOnlyList<IArrowArray>>)g.callback).PerGroup, NativeDataTypeResolver.GetDataTypeHandle(g.clrReturnType), returnsScalar: g.returnsScalar);
             case UdfInvoker.StringPredicate p:
                 return PolarsWrapper.MapStringPredicate(args[0], p.predicate);
             case UdfInvoker.StringTransform t:

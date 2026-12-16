@@ -176,6 +176,61 @@ public class LinqCallbackTests
         Func<int, double> any = _ => Random.Shared.NextDouble();
         Assert.All(manyRows.AsQueryable<Row>().Select(x => new { x.Id, R = any(x.Value) }).Where(p => p.R > 0.5).ToList(), p => Assert.True(p.R > 0.5));
     }
+
+    private record Sale(int Id, int Kind, int? Amount, string Name);
+
+    private static class OverGroups
+    {
+        public static int Spread(IEnumerable<int> values) => values.Max() - values.Min();
+        public static int Nulls(List<int?> values) => values.Count(v => v is null) * 1000 + values.Sum(v => v ?? 0);
+        public static int Distinct(HashSet<string> names) => names.Count;
+        public static string Join(IEnumerable<int> ids, IEnumerable<string> names) => string.Join(",", ids.Zip(names, (i, n) => $"{n}{i}"));
+        public static int Rows(IEnumerable<Sale> sales) => sales.Sum(s => s.Id * 3 + (s.Amount ?? 7));
+        public static int Fails(IEnumerable<int> values) => values.Count() < 3 ? throw new InvalidOperationException("too few") : 0;
+    }
+
+    /// <summary>
+    /// A method over the elements of each group was called by the engine group by group, each a crossing into .NET
+    /// (100,000 groups: 456 ms); it is called for a batch of groups at once, with every group's elements, in the order
+    /// LINQ gives them, also over groups of many elements, of structs and of null values.
+    /// </summary>
+    [Fact]
+    public void A_method_over_a_groups_elements_is_called_for_many_groups_at_once()
+    {
+        var random = new Random(7);
+        foreach (int kinds in (int[])[3, 20, 30_000])
+        {
+            Sale[] sales = [.. Enumerable.Range(0, 200_000).Select(i => new Sale(i, random.Next(kinds), random.Next(5) == 0 ? null : random.Next(100), $"n{random.Next(9)}"))];
+            using var frame = DataFrame.From<Sale>(sales);
+            void Same<T>(Func<IQueryable<Sale>, IQueryable<T>> query, [CallerArgumentExpression(nameof(query))] string shape = "")
+            {
+                var actual = query(frame.AsQueryable<Sale>());
+                string expected = Text(query(sales.AsQueryable()).ToList()), got = Text(actual.ToList());
+                Assert.True(expected == got, $"{kinds} kinds: {shape}\nexpected {expected[..Math.Min(300, expected.Length)]}\nactual   {got[..Math.Min(300, got.Length)]}");
+                var plan = ((Kaminari.Samidare.IQueryExplainable)actual).InspectPlan(true).NativePlan;
+                Assert.True(plan.Contains("implode()"), $"{shape}\n{plan}");
+            }
+
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, S = OverGroups.Spread(g.Select(x => x.Id)) }));
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Nulls(g.Select(x => x.Amount).ToList())));
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Distinct(g.Select(x => x.Name).ToHashSet())));
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Join(g.Where(x => x.Amount > 90).Select(x => x.Id), g.Where(x => x.Amount > 90).Select(x => x.Name))));
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Rows(g.OrderByDescending(x => x.Id).Take(5))));
+            // Beside the engine's own aggregates, and in a condition on the groups.
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, N = OverGroups.Spread(g.Select(x => x.Id)) + g.Count(), M = g.Max(x => x.Amount) }));
+            Same(q => q.GroupBy(x => x.Kind).Where(g => OverGroups.Spread(g.Select(x => x.Id)) > 1000 && g.Count() > 2).OrderBy(g => g.Key).Select(g => g.Key));
+        }
+    }
+
+    /// <summary>Without rows there is no group: the method is not called (it was, with no elements, to learn the output).</summary>
+    [Fact]
+    public void A_method_over_a_groups_elements_is_not_called_without_groups()
+    {
+        using var rows = DataFrame.From<Row>(Rows);
+        Assert.Empty(rows.AsQueryable<Row>().Where(x => x.Id < 0).GroupBy(x => x.Kind).Select(g => OverGroups.Spread(g.Where(x => x.Value > 0).Select(x => x.Value))).ToList());
+        var failure = Assert.ThrowsAny<Exception>(() => rows.AsQueryable<Row>().GroupBy(x => x.Kind).Select(g => OverGroups.Fails(g.Select(x => x.Value))).ToList());
+        Assert.Contains("too few", failure.ToString());
+    }
 }
 
 /// <summary>Extension methods named as operators, which do something else.</summary>

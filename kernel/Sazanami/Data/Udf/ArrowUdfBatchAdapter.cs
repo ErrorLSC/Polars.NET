@@ -1,5 +1,6 @@
 namespace Kaminari.Sazanami.Data.Udf;
 
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System;
 using System.Collections.Concurrent;
@@ -8,6 +9,7 @@ using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
@@ -182,8 +184,12 @@ public static class ArrowUdfBatchAdapter
         }
 
         Type elementType = ClrTypeHelper.TryGetEnumerableElementType(targetType) ?? typeof(object);
-        System.Array materializedArray = GetArrayReader(elementType)(array);
+        return AsArgument(GetArrayReader(elementType)(array), targetType, elementType);
+    }
 
+    /// <summary>Elements read into an array, as an instance of the target sequence type (see <see cref="ConvertArrowToArgument"/>).</summary>
+    private static object? AsArgument(System.Array materializedArray, Type targetType, Type elementType)
+    {
         if (targetType.IsArray ||
             targetType == typeof(IEnumerable<>) ||
             targetType.IsAssignableFrom(materializedArray.GetType()))
@@ -228,6 +234,151 @@ public static class ArrowUdfBatchAdapter
         var buffer = ArrowColumnBufferFactory.Create(outputType, 1);
         buffer.Add(null);
         return buffer.BuildArray();
+    }
+
+    /// <summary>
+    /// A user's method over the elements of a group, as the engine may call it: <see cref="PerGroup"/> with one group's
+    /// elements at a time, or <see cref="OverLists"/> with a batch of groups, each a row of a list column (one call for
+    /// many groups, one result for each row; no row, no call). <see cref="OverLists"/> is null where the method takes
+    /// or gives Arrow arrays itself.
+    /// </summary>
+    public sealed class GroupAggregation<TInput>(Func<TInput, IArrowArray> perGroup, Func<TInput, IArrowArray>? overLists)
+    {
+        public Func<TInput, IArrowArray> PerGroup { get; } = perGroup;
+        public Func<TInput, IArrowArray>? OverLists { get; } = overLists;
+    }
+
+    private static bool IsArrow(Type type) => typeof(IArrowArray).IsAssignableFrom(type);
+
+    /// <summary>
+    /// The elements of a batch of groups, each a row of a list column; <see cref="Group"/> gives a group's as the argument
+    /// type. A group is read from a slice of the list's child (whose offsets are positions in it), except where groups
+    /// are small (a slice for each costs more than reading the child once: 1M rows in 100,000 groups 47 ms against 37)
+    /// or the elements are structs (Apache.Arrow offsets a struct slice's fields once more): then the child is read
+    /// whole, once for the batch, and each group copied out of it.
+    /// </summary>
+    private sealed class GroupElements
+    {
+        private readonly IArrowArray _lists;
+        private readonly ArrayData _child;
+        private readonly System.Array? _all;
+        private readonly Type _argType, _elementType;
+
+        /// <summary>Elements of a group, on average, below which the groups of a batch are small.</summary>
+        private const int SmallGroup = 64;
+
+        public GroupElements(IArrowArray lists, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.Interfaces)] Type argType)
+        {
+            _lists = lists;
+            _argType = argType;
+            _elementType = ClrTypeHelper.TryGetEnumerableElementType(argType) ?? typeof(object);
+            _child = lists switch
+            {
+                ListArray or LargeListArray => lists.Data.Children[0],
+                _ => throw new ArgumentException($"A group's elements come as a list column, not {lists.Data.DataType.Name}.", nameof(lists)),
+            };
+            if (_child.DataType is Apache.Arrow.Types.StructType || _child.Length < SmallGroup * (long)lists.Length)
+                _all = GetArrayReader(_elementType)(ArrowArrayFactory.BuildArray(_child));
+        }
+
+        /// <summary>How many elements the batch's groups hold in all.</summary>
+        public long Count => _child.Length;
+
+        public object? Group(int row)
+        {
+            var (start, end) = _lists switch
+            {
+                ListArray l => (l.ValueOffsets[row], l.ValueOffsets[row + 1]),
+                LargeListArray l => (checked((int)l.ValueOffsets[row]), checked((int)l.ValueOffsets[row + 1])),
+                _ => throw new UnreachableException(),
+            };
+            System.Array part;
+            if (_all is null)
+            {
+                part = GetArrayReader(_elementType)(ArrowArrayFactory.BuildArray(_child.Slice(start, end - start)));
+            }
+            else
+            {
+                part = System.Array.CreateInstance(_elementType, end - start);
+                System.Array.Copy(_all, start, part, 0, end - start);
+            }
+            return AsArgument(part, _argType, _elementType);
+        }
+    }
+
+    /// <summary>Elements a part of a batch takes at least, so that a part is worth a thread.</summary>
+    private const long ElementsPerPart = 1 << 16;
+
+    /// <summary>
+    /// The results of a batch of groups in one array. The groups are computed in parts side by side, as the engine calls
+    /// the method on its threads group by group (it is called from several threads either way).
+    /// </summary>
+    private static IArrowArray Results(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type outputType, int rows, long elements, Func<int, object?> compute)
+    {
+        var results = new object?[rows];
+        int parts = (int)Math.Clamp(elements / ElementsPerPart, 1, Math.Min(Environment.ProcessorCount, Math.Max(rows, 1)));
+        if (parts == 1)
+        {
+            for (int row = 0; row < rows; row++)
+                results[row] = compute(row);
+        }
+        else
+        {
+            WorkGroup.For(0, parts, parts, part =>
+            {
+                for (int row = (int)((long)rows * part / parts), end = (int)((long)rows * (part + 1) / parts); row < end; row++)
+                    results[row] = compute(row);
+            });
+        }
+        var buffer = ArrowColumnBufferFactory.Create(outputType, rows);
+        foreach (var result in results)
+            buffer.Add(result);
+        return buffer.BuildArray();
+    }
+
+    /// <summary>
+    /// <see cref="CreateGroupAggregationSingle"/> as a <see cref="GroupAggregation{TInput}"/>: also over a batch of
+    /// groups, each a row of a list column of their elements, with the results built into one array.
+    /// </summary>
+    public static GroupAggregation<IArrowArray> CreateGroupAggregation(
+        Func<object?, object?> userFunc,
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.Interfaces)]
+        Type inputArgType,
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
+        Type outputType,
+        bool neverEmpty)
+    {
+        if (IsArrow(inputArgType) || IsArrow(outputType))
+            return new(CreateGroupAggregationSingle(userFunc, inputArgType, outputType, neverEmpty), null);
+        return new(CreateGroupAggregationSingle(userFunc, inputArgType, outputType, neverEmpty), lists =>
+        {
+            var elements = new GroupElements(lists, inputArgType);
+            return Results(outputType, lists.Length, elements.Count, row => userFunc(elements.Group(row)));
+        });
+    }
+
+    /// <summary><see cref="CreateGroupAggregationMulti"/> as a <see cref="GroupAggregation{TInput}"/> (see the overload of one argument).</summary>
+    public static GroupAggregation<IReadOnlyList<IArrowArray>> CreateGroupAggregation(
+        Func<object?[], object?> userFunc,
+        Type[] inputArgTypes,
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
+        Type outputType,
+        bool neverEmpty)
+    {
+        if (inputArgTypes.Any(IsArrow) || IsArrow(outputType))
+            return new(CreateGroupAggregationMulti(userFunc, inputArgTypes, outputType, neverEmpty), null);
+        return new(CreateGroupAggregationMulti(userFunc, inputArgTypes, outputType, neverEmpty), lists =>
+        {
+            GroupElements[] columns = [.. lists.Select((list, c) => new GroupElements(list, inputArgTypes[c]))];
+            return Results(outputType, lists[0].Length, columns.Sum(static c => c.Count), row =>
+            {
+                var args = new object?[columns.Length];
+                for (int c = 0; c < args.Length; c++)
+                    args[c] = columns[c].Group(row);
+                return userFunc(args);
+            });
+        });
     }
 
     /// <summary>
