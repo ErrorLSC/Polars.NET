@@ -169,6 +169,10 @@ module internal OperatorAndUdfTranslator =
                             ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Decimal),
                             r)
                 Some(ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(l, LogicalTypes.Decimal, false), divisor))
+            // A product of decimals keeps the larger of the operands' scales in the engine (`(c ? 0.125m : 0.25m) * 1.5m` gave
+            // 0.188): one operand is widened to the scale System.Decimal maps to (18), as a column's, which the product keeps.
+            | Some l, Some r when op = ExpressionType.Multiply && (isDecimalClrType leftType || isDecimalClrType rightType) ->
+                Some(ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Cast(l, LogicalTypes.Decimal, true), r))
             | Some l, Some r when
                 (op = ExpressionType.AddChecked || op = ExpressionType.SubtractChecked || op = ExpressionType.MultiplyChecked)
                 && isIntegralClrType leftType && isIntegralClrType rightType

@@ -57,4 +57,15 @@ public partial class LinqSemanticsRegressionTests
         Assert.Equal(DecRows.Where(x => x.L < 1000).Select(x => (decimal)x.L * x.M), rows.Where(x => x.L < 1000).Select(x => (decimal)x.L * x.M).ToList());
         Assert.Equal(DecRows.Select(x => x.Id == 1 ? x.Big + x.Big : 0m), rows.Select(x => x.Id == 1 ? x.Big + x.Big : 0m).ToList());
     }
+
+    [Fact]
+    public void Decimal_Products_Keep_Eighteen_Places()
+    {
+        // The engine keeps the larger of a product's operand scales: `(c ? 0.125m : 0.25m) * 1.5m` gave 0.188, silently.
+        using var frame = DataFrame.From(DecRows);
+        var rows = frame.AsQueryable<DecRow>();
+        Assert.Equal(DecRows.Select(x => (x.Id > 0 ? 0.125m : 0.25m) * 1.5m), rows.Select(x => (x.Id > 0 ? 0.125m : 0.25m) * 1.5m).ToList());
+        Assert.Equal(DecRows.Select(x => 0.5m * (x.Id > 1 ? 0.125m : 0.3m)), rows.Select(x => 0.5m * (x.Id > 1 ? 0.125m : 0.3m)).ToList());
+        Assert.Equal(DecRows.Select(x => (decimal)x.Id * 0.125m * 0.5m), rows.Select(x => (decimal)x.Id * 0.125m * 0.5m).ToList());
+    }
 }

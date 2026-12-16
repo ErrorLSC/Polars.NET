@@ -388,19 +388,19 @@ public partial class TpchLinqTests
 
         var row0 = results[0];
         Assert.Equal(47714, row0.l_orderkey);
-        Assert.Equal(267010.59m, row0.revenue);
+        Assert.Equal(267010.5894m, row0.revenue);
         Assert.Equal(new DateOnly(1995, 3, 11), row0.o_orderdate);
         Assert.Equal(0, row0.o_shippriority);
 
         var row1 = results[1];
         Assert.Equal(22276, row1.l_orderkey);
-        Assert.Equal(266351.57m, row1.revenue);
+        Assert.Equal(266351.5562m, row1.revenue);
         Assert.Equal(new DateOnly(1995, 1, 29), row1.o_orderdate);
         Assert.Equal(0, row1.o_shippriority);
 
         var row9 = results[9];
         Assert.Equal(9696, row9.l_orderkey);
-        Assert.Equal(201502.21m, row9.revenue);
+        Assert.Equal(201502.2188m, row9.revenue);
         Assert.Equal(new DateOnly(1995, 2, 20), row9.o_orderdate);
         Assert.Equal(0, row9.o_shippriority);
     }
@@ -555,23 +555,23 @@ public partial class TpchLinqTests
 
         var row0 = results[0];
         Assert.Equal("VIETNAM", row0.n_name);
-        Assert.Equal(1000926.71m, row0.revenue);
+        Assert.Equal(1000926.6999m, row0.revenue);
 
         var row1 = results[1];
         Assert.Equal("CHINA", row1.n_name);
-        Assert.Equal(740210.76m, row1.revenue);
+        Assert.Equal(740210.757m, row1.revenue);
 
         var row2 = results[2];
         Assert.Equal("JAPAN", row2.n_name);
-        Assert.Equal(660651.24m, row2.revenue);
+        Assert.Equal(660651.2425m, row2.revenue);
 
         var row3 = results[3];
         Assert.Equal("INDONESIA", row3.n_name);
-        Assert.Equal(566379.52m, row3.revenue);
+        Assert.Equal(566379.5276m, row3.revenue);
 
         var row4 = results[4];
         Assert.Equal("INDIA", row4.n_name);
-        Assert.Equal(422874.70m, row4.revenue);
+        Assert.Equal(422874.6844m, row4.revenue);
     }
 
     /*
@@ -614,7 +614,7 @@ public partial class TpchLinqTests
         Assert.Single(results);
 
         var row0 = results[0];
-        Assert.Equal(1193053.17m, row0.revenue);
+        Assert.Equal(1193053.2253m, row0.revenue);
     }
 
     /*
@@ -714,25 +714,25 @@ public partial class TpchLinqTests
         Assert.Equal("FRANCE", row0.supp_nation);
         Assert.Equal("GERMANY", row0.cust_nation);
         Assert.Equal(1995, row0.l_year);
-        Assert.Equal(268068.57m, row0.revenue);
+        Assert.Equal(268068.5774m, row0.revenue);
 
         var row1 = results[1];
         Assert.Equal("FRANCE", row1.supp_nation);
         Assert.Equal("GERMANY", row1.cust_nation);
         Assert.Equal(1996, row1.l_year);
-        Assert.Equal(303862.29m, row1.revenue);
+        Assert.Equal(303862.298m, row1.revenue);
 
         var row2 = results[2];
         Assert.Equal("GERMANY", row2.supp_nation);
         Assert.Equal("FRANCE", row2.cust_nation);
         Assert.Equal(1995, row2.l_year);
-        Assert.Equal(621159.50m, row2.revenue);
+        Assert.Equal(621159.4882m, row2.revenue);
 
         var row3 = results[3];
         Assert.Equal("GERMANY", row3.supp_nation);
         Assert.Equal("FRANCE", row3.cust_nation);
         Assert.Equal(1996, row3.l_year);
-        Assert.Equal(379095.89m, row3.revenue);
+        Assert.Equal(379095.8854m, row3.revenue);
     }
 
     /*
@@ -929,22 +929,22 @@ public partial class TpchLinqTests
         var row0 = results[0];
         Assert.Equal("ALGERIA", row0.nation);
         Assert.Equal(1998, row0.o_year);
-        Assert.Equal(97864.58m, row0.sum_profit);
+        Assert.Equal(97864.5682m, row0.sum_profit);
 
         var row1 = results[1];
         Assert.Equal("ALGERIA", row1.nation);
         Assert.Equal(1997, row1.o_year);
-        Assert.Equal(368231.67m, row1.sum_profit);
+        Assert.Equal(368231.6695m, row1.sum_profit);
 
         var row2 = results[2];
         Assert.Equal("ALGERIA", row2.nation);
         Assert.Equal(1996, row2.o_year);
-        Assert.Equal(196525.81m, row2.sum_profit);
+        Assert.Equal(196525.8046m, row2.sum_profit);
 
         var last = results[^1];
         Assert.Equal("VIETNAM", last.nation);
         Assert.Equal(1992, last.o_year);
-        Assert.Equal(716126.53m, last.sum_profit);
+        Assert.Equal(716126.5378m, last.sum_profit);
     }
 
     /*
@@ -1039,7 +1039,7 @@ public partial class TpchLinqTests
         var row0 = results[0];
         Assert.Equal(679, row0.c_custkey);
         Assert.Equal("Customer#000000679", row0.c_name);
-        Assert.Equal(378211.32m, row0.revenue);
+        Assert.Equal(378211.3252m, row0.revenue);
         Assert.Equal(1394.44m, row0.c_acctbal);
         Assert.Equal("IRAN", row0.n_name);
         Assert.Equal("jhLZlG1fRiSE0 wDLOCguVB96dH6a5", row0.c_address);
@@ -1049,7 +1049,7 @@ public partial class TpchLinqTests
         var row1 = results[1];
         Assert.Equal(1201, row1.c_custkey);
         Assert.Equal("Customer#000001201", row1.c_name);
-        Assert.Equal(374331.55m, row1.revenue);
+        Assert.Equal(374331.534m, row1.revenue);
         Assert.Equal(5165.39m, row1.c_acctbal);
         Assert.Equal("IRAN", row1.n_name);
     }
@@ -1416,7 +1416,7 @@ public partial class TpchLinqTests
         Assert.Equal("Supplier#000000021", row0.s_name);
         Assert.Equal("TZoQwNFFO i,baXpbpin02,hvuhE,GRVIKm ", row0.s_address);
         Assert.Equal("12-253-590-5816", row0.s_phone);
-        Assert.Equal(1161099.49m, row0.total_revenue);
+        Assert.Equal(1161099.4636m, row0.total_revenue);
     }
 
     /*
@@ -1775,7 +1775,7 @@ public partial class TpchLinqTests
         // Ground truth verification against DuckDB TPCH (SF = 0.01):
         // DuckDB DECIMAL(15,2) * DECIMAL(15,2) produces DECIMAL(18,4) = 22923.0280.
         // Polars native Decimal arithmetic retains scale 2 (Decimal(38, 2)), rounding to 22923.03m.
-        Assert.Equal(22923.03m, results[0].revenue);
+        Assert.Equal(22923.028m, results[0].revenue);
         Assert.Equal(22923.0280, (double)results[0].revenue, precision: 1);
     }
 
