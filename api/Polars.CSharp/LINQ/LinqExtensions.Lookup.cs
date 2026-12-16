@@ -255,6 +255,10 @@ public static partial class LinqExtensions
         {
             NewExpression ne when IsTuple(ne.Type) => Items(ne.Arguments),
             NewExpression { Members: { } members } ne when members.Count == ne.Arguments.Count => [.. members.Select((m, i) => (m.Name, ne.Arguments[i]))],
+            // A record built by its constructor (`new Pair(x.K, x.T)`), whose members keep its arguments.
+            NewExpression { Members: null, Constructor: { } constructor } ne when ne.Arguments.Count > 0
+                            && QueryCompiler.TryConstructorMembers(constructor) is { } names && names.Length == ne.Arguments.Count
+                            => [.. names.Select((name, i) => (name, ne.Arguments[i]))],
             MethodCallExpression mc when mc.Method.Name == "Create"
                             && (mc.Method.DeclaringType == typeof(Tuple) || mc.Method.DeclaringType == typeof(ValueTuple))
                             && IsTuple(mc.Type) => Items(mc.Arguments),

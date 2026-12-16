@@ -6,6 +6,11 @@ namespace Polars.CSharp.Tests;
 public enum LkShade { Red = 5, Green = 1 }
 public record LkRow(int Id, string Name, int Age, int? Opt, LkShade Shade);
 public record LkValue(int Id, Guid G, TimeOnly T, char C, decimal M);
+public record LkPair(int? A, string B);
+public record LkDoubled(int A)
+{
+    public int A { get; } = A * 2;
+}
 
 /// <summary>
 /// ToLookup partitions natively on any translatable key: a column, a computed value (added as a temporary column),
@@ -124,5 +129,17 @@ public class LinqLookupTests
         var product = Expression.Lambda<Func<LkValue, decimal>>(Expression.Multiply(Expression.Constant(0.125m), Expression.Constant(1.5m)), x);
         Same(product, v => v.Id);
         Same(v => v.Id % 2, product);
+    }
+
+    [Fact]
+    public void Records_Built_By_Their_Constructor()
+    {
+        // A record whose members keep its constructor's arguments is a key or an element of those values (it was refused).
+        AssertMatches(r => new LkPair(r.Opt, r.Name), r => r.Id);
+        AssertMatches(r => new LkPair(r.Age, null), r => new LkPair(r.Opt, r.Name));
+        AssertMatches(r => r.Shade, r => new LkPair(null, null));
+        // One whose constructor computes its member is not read as its arguments.
+        using var df = DataFrame.FromRows(Rows);
+        Assert.Throws<NotSupportedException>(() => df.AsQueryable<LkRow>().ToLookup(r => new LkDoubled(r.Age), r => r.Id));
     }
 }

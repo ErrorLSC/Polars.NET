@@ -217,6 +217,15 @@ type QueryCompiler =
         | Some translated -> EnumResolution.resolveAssignment schema columnType translated |> RaisingGuards.ofExpr
         | None -> Unchecked.defaultof<_>
 
+    /// The members a constructor's arguments become, in its parameters' order, where it keeps each argument in the member of
+    /// its name (a record's: `new Pair(x.K, x.T)`); null where it computes them or takes others.
+    static member TryConstructorMembers(constructor': Reflection.ConstructorInfo) : string array =
+        let members = RowExpressions.membersOfParameters constructor'
+        if members.Length > 0 && Array.forall Option.isSome members && ConstructorMembers.keepsArguments constructor' = Some true then
+            members |> Array.map (fun m -> m.Value.Name)
+        else
+            null
+
     /// The value of an expression that reads no query data (a captured variable, a closure), evaluated now.
     static member TryEvaluate(expr: Expression, [<Runtime.InteropServices.Out>] value: byref<obj>) : bool =
         match PartialEvaluator.tryEvaluate expr with
