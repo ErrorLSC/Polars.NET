@@ -1500,6 +1500,9 @@ module internal FSharpAst =
                 | "Select", 2 -> Some(inner, 1)
                 // The pairs of a row and its group, made into the items already.
                 | "GroupJoin", (5 | 6) -> Some(inner, 4)
+                // A join of groups (`groupBy .. into g; join z in ..`): the engine reads a group's key and aggregates in the
+                // join's own result (as C# writes it), not a group held whole in a pair. Joins of rows stay as they are.
+                | "Join", (5 | 6) when inner.Method.GetGenericArguments() |> Array.take 2 |> Array.exists ScopeNavigation.isGroupingType -> Some(inner, 4)
                 | _ -> None
             | _ -> None
         match maker |> Option.map (fun (inner, place) -> inner, place, unwrapQuote inner.Arguments.[place]) with

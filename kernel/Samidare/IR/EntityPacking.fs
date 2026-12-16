@@ -14,8 +14,8 @@ type RowPacking =
     | NotNeeded
     /// The plan with the element's entity members packed into struct columns.
     | Packed of LogicalPlan
-    /// An entity member has no columns in the plan: the rows cannot be materialized natively.
-    | Unresolvable
+    /// An entity member (named) has no columns in the plan: the rows cannot be materialized natively.
+    | Unresolvable of members: string list
 
 /// How a parameter of a projection or join result selector stands for the current row's columns.
 [<RequireQualifiedAccess>]
@@ -636,4 +636,4 @@ module internal EntityPacking =
             elif members |> Array.forall (snd >> isResolved) then
                 RowPacking.Packed(LogicalPlan.Project(plan, members |> Array.map (fun (n, r) -> n, fst r.Value) |> Array.toList))
             else
-                RowPacking.Unresolvable
+                RowPacking.Unresolvable [ for name, r in members do if not (isResolved r) then name ]

@@ -37,7 +37,12 @@ module internal StageContext =
             match EntityPacking.packRow rowShape state.Plan op.Lambda.Parameters.[0].Type with
             | RowPacking.NotNeeded -> { state with Residual = ClientResidual.RowOps [ op ] }
             | RowPacking.Packed plan -> { state with Plan = plan; Residual = ClientResidual.RowOps [ op ] }
-            | RowPacking.Unresolvable -> fallback state
+            | RowPacking.Unresolvable members ->
+                if CompilationScope.Current.FallbackReason.IsNone then
+                    CompilationScope.Current.FallbackReason <-
+                        Some
+                            $"""A step run in .NET ({op.Lambda}) reads members of its rows ({String.concat ", " members}) that the engine does not hold as columns (a value made by a .NET callback, such as a list built in the query): read them in the selection after it, or insert '.AsEnumerable()' / '.AsSeq()' before the step."""
+                fallback state
         | ClientResidual.RowOps ops -> { state with Residual = ClientResidual.RowOps(ops @ [ op ]) }
         | ClientResidual.LinqToObjects -> state
 

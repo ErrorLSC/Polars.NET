@@ -300,3 +300,21 @@ module QueryGroupRowTests =
                 |> List.ofSeq |> ignore)
         Assert.Contains("an option of an option (int option option) is not translated", refusal.Message)
         Assert.Contains("Option.bind gives the inner option", refusal.Message)
+
+    // Groups joined to rows, read by their key and aggregates in the selection after the join (as C# reads them in the
+    // join's result).
+    [<Fact>]
+    let ``Groups joined to rows then selected`` () =
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); select (g.Key, g.Count(), shop.City) })
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); select {| Shop = shop; Best = g.Max(fun s -> s.Price) |} })
+
+    // A value a .NET callback makes (a list built in the query), read by a step that runs in .NET: refused with the member
+    // it reads and where to read it instead.
+    [<Fact>]
+    let ``A step over a list built in the query is refused with what it reads`` () =
+        use saleFrame = DataFrame.ofRecords sales
+        let refusal =
+            Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
+                query { for s in saleFrame.AsQueryable<SaleRow>() do let ps = [ s.Price; s.Shop ] in where (List.contains 5 ps); select s.Id }
+                |> List.ofSeq |> ignore)
+        Assert.Contains("reads members of its rows (Item2) that the engine does not hold as columns", refusal.Message)

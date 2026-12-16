@@ -295,7 +295,7 @@ module internal SetStages =
             match (if rowShape.HasPathScopes then EntityPacking.packRow rowShape state.Plan elementType else RowPacking.NotNeeded) with
             | RowPacking.Packed plan -> Some(plan, RowShape.Empty)
             | RowPacking.NotNeeded -> Some(state.Plan, rowShape)
-            | RowPacking.Unresolvable -> None
+            | RowPacking.Unresolvable _ -> None
         let valueIsKnown, value =
             match valueOpt with
             | None -> true, null
