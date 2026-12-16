@@ -448,12 +448,15 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   (`EntityKeys`). A projection of the side whole (`(x, k) => k`, `.Select(t => t.K)`, the
   entity read out of a struct column: a marker of its own, null where the struct is) keeps the marker beside the
   members, so rows of such an entity carry their presence through the steps after them: a null test of the row is
-  the marker, a struct of the row (`new { k }`, `g.ToList()`, a subquery's element) is null where it is, Concat and
-  Union give the operand without one a marker of true, and `DefaultIfEmpty()` gives the rows a marker (true) whose
-  default row is null, as `(T)null` as an element is a row of a null marker alone. At the root the marker is renamed
+  the marker, a struct of the row (`new { k }`, `g.ToList()`, a subquery's element) is null where it is, Concat,
+  Union, Append and Prepend give the operand without one a marker of true, `DefaultIfEmpty()` gives the rows a
+  marker (true) whose default row is null (true in the row of a given value), as `(T)null` as an element is a row of
+  a null marker alone. At the root the marker is renamed
   `RowPresence.Column`, by which the materializer reads the element (`NullFolding.All`: missing exactly where it is
   null); a plan grafted into another query gets a fresh name of that query's, and a frame (`ToDataFrame`, a lazy
-  frame, a sink) drops it, so its columns are the entity's members. Rows with more than one marker drop them all.
+  frame, a sink) drops it, so its columns are the entity's members; a lookup (`ToLookup`) reads its groups from the
+  rows with it. Several markers at the root (rows that carry one, joined where they may be missing, get the join's
+  too) make one, null where any is.
   A subquery's element that may be missing (`.Select(t => t.d).FirstOrDefault()` after an outer join, told or not)
   is a struct null where the entity's presence probe is (`ColumnResolver.presenceProbe`, or its marker), and
   `FirstOrDefault() == null` is that struct's null test: the rewrite to `!Any()` holds only where no element is

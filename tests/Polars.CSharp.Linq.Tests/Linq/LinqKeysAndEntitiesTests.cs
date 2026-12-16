@@ -159,6 +159,12 @@ public class LinqKeysAndEntitiesTests
         AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == null).DefaultIfEmpty().Select(y => y == null));
         AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == 42).DefaultIfEmpty().Select(y => y == null));
         AssertSame((q, _) => q.Select(x => (NrOther)null));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Append(new LooseRow("z", 1)).Select(y => y == null));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Prepend(new LooseRow(null, null)));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Where(y => y != null && y.Key == 42).DefaultIfEmpty(new LooseRow("d", 0)).Select(y => y == null));
+        // Rows that carry their presence, joined where they may be missing: missing where either marker is null.
+        AssertSameOver(Looser, (q, p) => q.Take(2).LeftJoin(q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y), x => 1, y => 1, (x, y) => y));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).FullJoin(q.Take(1), y => y == null ? 0 : (y.Key ?? 3), x => x.Key, (y, x) => y));
         // Held whole by another step: a key of IntersectBy, the element a group or a subquery picks.
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x.Id, y }).IntersectBy(q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y), t => t.y).Select(t => t.Id));
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).GroupBy(y => 1).Select(g => g.First()));
@@ -171,6 +177,12 @@ public class LinqKeysAndEntitiesTests
         using var looser = DataFrame.From<LooseRow>(Looser);
         using var frame = rows.AsQueryable<NrRow>().LeftJoin(looser.AsQueryable<LooseRow>(), x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).ToDataFrame();
         Assert.Equal(["Aa", "Key"], frame.ColumnNames);
+
+        // A lookup's groups are read from the rows, which say where an element is missing.
+        var lookup = rows.AsQueryable<NrRow>().LeftJoin(looser.AsQueryable<LooseRow>(), x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).ToLookup(y => y == null);
+        var expected = Rows.LeftJoin(Looser, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).ToLookup(y => y == null);
+        Assert.Equal(Text(expected[true].ToList()), Text(lookup[true].ToList()));
+        Assert.Equal(Text(expected[false].ToList()), Text(lookup[false].ToList()));
     }
 
     [Fact]

@@ -689,7 +689,8 @@ it out (a computed or constant key, `on x.Code equals (k.Code ?? "-")`, a full j
 marks the rows it keeps, so a matched row whose members are all null is an object with null members, as in LINQ to
 Objects. That holds where the entity is the query's element too (`q.LeftJoin(..., (x, k) => k)`, `.Select(r => r.K)`
 after the join, `DefaultIfEmpty()` of such rows), through the steps after it (`Where(k => k != null)`, `Distinct()`,
-`Concat`): its frame (`ToDataFrame()`) has the entity's members as its columns, a missing one a row of nulls there.
+`Concat`, `Append`) and in a lookup's groups (`ToLookup(t => t.Id, t => t.K)`): its frame (`ToDataFrame()`) has the
+entity's members as its columns, a missing one a row of nulls there.
 
 A member that cannot hold null read of a missing element (`select k.Id`, `k.Id + 1`, `new { k.Id }`) fails where it is
 missing, as LINQ to Objects' NullReferenceException does there: an `InvalidOperationException` that names what the

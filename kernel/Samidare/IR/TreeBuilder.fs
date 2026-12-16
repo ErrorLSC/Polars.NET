@@ -272,7 +272,7 @@ module internal TreeBuilder =
     /// The presence marker of root rows that are an entity none of whose members tells it (a join's side that may be
     /// missing, projected whole: `(x, k) => k`), which a projection of the side keeps: named as `name` gives
     /// (RowPresence.Column, by which the rows are read; a fresh name of the query a plan is grafted into), or dropped
-    /// where it gives None (a frame), as it is from rows with several.
+    /// where it gives None (a frame). Several (a side's own and a join's) make one, there where all are.
     let rootPresence (name: unit -> string option) (compiled: CompiledLogicalQuery) : CompiledLogicalQuery =
         if not compiled.RowShape.IsEmpty || compiled.Residual = ClientResidual.LinqToObjects then
             compiled
@@ -281,11 +281,18 @@ module internal TreeBuilder =
             match columns |> List.filter ColumnResolver.isPresenceColumn with
             | [] -> compiled
             | markers ->
-                let kept = if markers.Length = 1 then name () else None
+                let kept = name ()
                 if kept.IsSome && markers = [ kept.Value ] then compiled else
+                let presence =
+                    match markers with
+                    | [ only ] -> ScalarExpr.Column only
+                    | _ ->
+                        let all = markers |> List.map (fun c -> ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column c)) |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.And, a, b))
+                        ScalarExpr.Conditional(all, ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))
                 let projected =
-                    columns
-                    |> List.choose (fun c ->
-                        if not (ColumnResolver.isPresenceColumn c) then Some(c, ScalarExpr.Column c)
-                        else kept |> Option.map (fun name -> name, ScalarExpr.Column c))
+                    [ for c in columns do
+                          if not (ColumnResolver.isPresenceColumn c) then c, ScalarExpr.Column c
+                      match kept with
+                      | Some name -> name, presence
+                      | None -> () ]
                 { compiled with Plan = LogicalPlan.Project(compiled.Plan, projected) }

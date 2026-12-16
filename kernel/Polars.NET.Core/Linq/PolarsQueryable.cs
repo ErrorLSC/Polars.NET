@@ -322,10 +322,21 @@ public sealed class PolarsQuery<T>
     {
         if (_upcastSource.Value is { } rows)
             return (DataFrameHandle)rows.GetType().GetMethod(nameof(CompileToDataFrameHandle))!.Invoke(rows, [])!;
-        var (nativeLf, residual, stages, _) = GetCompiledPlan(asFrame: true);
+        return Collect(asFrame: true);
+    }
+
+    /// <summary>
+    /// The query's rows as a frame to read its elements back from (a lookup's groups): with the column that says where an
+    /// element is missing (RowPresence), which the row mapper reads under NullFolding.All.
+    /// </summary>
+    public DataFrameHandle CompileToRowsHandle() => _upcastSource.Value is null ? Collect(asFrame: false) : CompileToDataFrameHandle();
+
+    private DataFrameHandle Collect(bool asFrame)
+    {
+        var (nativeLf, residual, stages, _) = GetCompiledPlan(asFrame);
         EnsureRows(stages);
         return CanCollectNativeDirectly(nativeLf, residual, stages)
-            ? TryCollectShuffled(asFrame: true) ?? EngineErrors.Collect(nativeLf)
+            ? TryCollectShuffled(asFrame) ?? EngineErrors.Collect(nativeLf)
             : DataFrameBuilder.FromRows(ExecuteQuery());
     }
 

@@ -213,7 +213,8 @@ module internal SetStages =
         | Some elem when not (isNull elem) ->
             match SourceResolver.singleRowPlan env.Sources elem (elem.GetType()) with
             | Some otherPlan ->
-                continueWith { state with Plan = LogicalPlan.Union(state.Plan, namedAs state.Plan otherPlan, isAll = true) } rowShape tail
+                let rows, other = alignPresence state.Plan (namedAs state.Plan otherPlan)
+                continueWith { state with Plan = LogicalPlan.Union(rows, other, isAll = true) } rowShape tail
             | None ->
                 continueWith (fallback state) rowShape tail
         | _ ->
@@ -225,7 +226,8 @@ module internal SetStages =
         | Some elem when not (isNull elem) ->
             match SourceResolver.singleRowPlan env.Sources elem (elem.GetType()) with
             | Some otherPlan ->
-                continueWith { state with Plan = LogicalPlan.Union(namedAs state.Plan otherPlan, state.Plan, isAll = true) } rowShape tail
+                let rows, other = alignPresence state.Plan (namedAs state.Plan otherPlan)
+                continueWith { state with Plan = LogicalPlan.Union(other, rows, isAll = true) } rowShape tail
             | None ->
                 continueWith (fallback state) rowShape tail
         | _ ->
@@ -262,13 +264,17 @@ module internal SetStages =
                     [ for p in ClrTypeHelper.GetModelProperties elementType -> p.Name, literal p.PropertyType (p.GetValue value)
                       if elementType.IsValueType && typeof<System.Runtime.CompilerServices.ITuple>.IsAssignableFrom elementType then
                           for f in elementType.GetFields(BindingFlags.Public ||| BindingFlags.Instance) -> f.Name, literal f.FieldType (f.GetValue value) ]
-            // A member without a column would be lost. A column without a member (the table has more) is read by no one.
+            // A member without a column would be lost. A column without a member (the table has more) is read by no one; the
+            // rows' presence marker says the element is there.
             let given = Map.ofList members
+            let present = ScalarExpr.Literal(LiteralValue.Bool true)
             let extra = columns |> List.filter (given.ContainsKey >> not)
             if members |> List.exists (fun (name, _) -> not (List.contains name columns)) then
                 None
             elif members |> List.forall (snd >> Option.isSome) then
-                let valueOf c = given.TryFind c |> Option.bind Option.get |> Option.defaultWith (fun () -> nullOf c)
+                let valueOf c =
+                    if ColumnResolver.isPresenceColumn c then present
+                    else given.TryFind c |> Option.bind Option.get |> Option.defaultWith (fun () -> nullOf c)
                 Some(whereEmpty (counted (columns |> List.map (fun c -> c, valueOf c))) ScalarExpr.Column)
             else
                 // A value that is no literal (an enum, a list, a nested object) comes from a table of the one element.
@@ -278,7 +284,7 @@ module internal SetStages =
                     if not isValue && Set.ofList made <> Set.ofList (List.map fst members) then
                         None
                     else
-                        let empty = counted (extra |> List.map (fun c -> c, nullOf c))
+                        let empty = counted (extra |> List.map (fun c -> c, if ColumnResolver.isPresenceColumn c then present else nullOf c))
                         let joined = LogicalPlan.Join(row, empty, [], [], JoinKind.Cross, None, JoinKeyCoalescing.Default, false, true)
                         Some(whereEmpty joined (fun c -> ScalarExpr.Column(if isValue then made.Head else c))))
 

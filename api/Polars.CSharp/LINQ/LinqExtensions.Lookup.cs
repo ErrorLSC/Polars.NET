@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
+using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Polars.NET.Core;
 using Polars.NET.Core.Helpers;
@@ -42,8 +43,8 @@ public static partial class LinqExtensions
         ArgumentNullException.ThrowIfNull(keySelector);
         ArgumentNullException.ThrowIfNull(elementSelector);
 
-        // 1. Evaluate preceding LINQ pipeline down to a DataFrame
-        var df = source.ToDataFrame();
+        // 1. Evaluate preceding LINQ pipeline down to a DataFrame: its rows, which say where an element is missing.
+        var df = source is PolarsQuery<TSource> query ? new DataFrame(query.CompileToRowsHandle()) : source.ToDataFrame();
 
         // 2. Resolve whether TSource is a scalar column or composite entity
         bool isScalarSource = ClrTypeHelper.IsScalarType(typeof(TSource)) || typeof(TSource) == typeof(string);
@@ -55,10 +56,13 @@ public static partial class LinqExtensions
             schema = PolarsExprCompiler.SchemaOf(lazy.Handle);
         }
 
+        // Rows that say where an element is missing (RowPresence) are known by their columns: a null test of the element
+        // reads that one.
+        bool carriesPresence = schema.Contains(RowPresence.Column);
         TranslationContext CreateContext(string paramName) =>
-            scalarCol is not null
-                ? TranslationContext.NewScalar(paramName, scalarCol)
-                : TranslationContext.NewEntity(paramName);
+            scalarCol is not null ? TranslationContext.NewScalar(paramName, scalarCol)
+            : carriesPresence ? TranslationContext.NewEntityWithCols(paramName, ListModule.OfSeq(df.ColumnNames))
+            : TranslationContext.NewEntity(paramName);
 
         Expr Compile(TranslationContext ctx, Expression body, LambdaExpression selector, string role)
         {
@@ -138,6 +142,7 @@ public static partial class LinqExtensions
             elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
                 ? [.. elemMembers.Select(m => (IntoExprColumn)Compile(elemCtx, m.Expr, elementSelector, "Element").Alias(m.Name))]
                 : [Compile(elemCtx, evaluatedElemBody, elementSelector, "Element")];
+
         }
 
         // 6. Groups in the order their keys first appear (partitions keep that order)
