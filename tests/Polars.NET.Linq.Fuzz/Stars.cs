@@ -354,7 +354,7 @@ public static class Stars
                 ? known with { Count = known.Count + 1 }
                 : (1, $"{kind} (seed {seed}, case {i})\n     {shape}\n  f {Steps.List(data.Facts)}\n  a {Steps.List(data.Custs)}\n  b {Steps.List(data.Stores)}\n  k {Steps.List(data.Items)}\n  p {Steps.List(data.Categories)}\n  d {Steps.List(data.Days)}\n  want {Cut(want)}\n  got  {Cut(got)}");
         }
-        string[] watched = ["CommonSubplanSharing", "OuterJoinSimplification", "AntiJoinRecognition", "EagerAggregation", "UnionAggregateFlattening", "GroupingSetsCascade", "JoinReordering", "SemiJoinReduction"];
+        string[] watched = ["CommonSubplanSharing", "MissingSideGuards", "OuterJoinSimplification", "AntiJoinRecognition", "EagerAggregation", "UnionAggregateFlattening", "GroupingSetsCascade", "JoinReordering", "SemiJoinReduction"];
         Console.WriteLine($"STARS seed={seed} count={count} {string.Join(" ", kinds.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))}; {findings.Count} findings, {refusals.Count} refused shapes");
         Console.WriteLine($"rules (shapes changed): {string.Join(" ", watched.Select(w => $"{w}={rules.GetValueOrDefault(w)}"))}");
         foreach (var (n, report) in findings.Values.Concat(refusals.Values).OrderByDescending(f => f.Count)) Console.WriteLine($"\n--- x{n} {report}");

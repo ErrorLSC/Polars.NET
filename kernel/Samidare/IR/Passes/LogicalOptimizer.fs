@@ -36,6 +36,7 @@ module internal LogicalOptimizer =
     let optimize (plan: LogicalPlan) : LogicalPlan =
         plan
         |> FilterNullSimplification.apply
+        |> OptimizerProbe.watched "MissingSideGuards" MissingSideGuards.apply
         |> PredicatePushdown.apply
         |> ConstantFilterFolding.apply
         |> JoinKeyPredicateTransfer.apply

@@ -255,6 +255,30 @@ public class LinqRelationalRewriteParityTests
     }
 
     [Fact]
+    public void A_guarded_member_of_a_missing_side_joined_again_makes_the_left_join_inner()
+    {
+        using var dfS = DataFrame.FromRows(Sales);
+        using var dfC = DataFrame.FromRows(Customers);
+        using var dfD = DataFrame.FromRows(Days);
+
+        var query = from s in dfS.AsQueryable(Sales)
+                      join c in dfC.AsQueryable(Customers) on s.Customer equals c.CustomerId into cs
+                      from c in cs.DefaultIfEmpty()
+                      join d in dfD.AsQueryable(Days) on s.Date equals d.DayId
+                      join e in dfD.AsQueryable(Days) on (c == null ? null : (long?)c.CustomerId) equals (long?)e.DayId
+                      select new { s.Ticket, d.Year, E = e.Year };
+        var expected = (from s in Sales
+                        join c in Customers on s.Customer equals c.CustomerId into cs
+                        from c in cs.DefaultIfEmpty()
+                        join d in Days on s.Date equals d.DayId
+                        join e in Days on (c == null ? null : (long?)c.CustomerId) equals (long?)e.DayId
+                        select new { s.Ticket, d.Year, E = e.Year }).ToList();
+
+        Assert.DoesNotContain("LEFT JOIN", query.Explain());
+        Assert.Equal(expected, query.ToList());
+    }
+
+    [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {
         using var dfS = DataFrame.FromRows(Sales);

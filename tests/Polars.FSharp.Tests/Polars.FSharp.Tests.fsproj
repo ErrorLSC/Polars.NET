@@ -58,6 +58,7 @@
     <Compile Include="ScanFilterHintsTests.fs" />
     <Compile Include="AntiJoinRecognitionTests.fs" />
     <Compile Include="OuterJoinSimplificationTests.fs" />
+    <Compile Include="MissingSideGuardsTests.fs" />
     <Compile Include="ColumnStatisticsTests.fs" />
     <Compile Include="CardinalityFeedbackTests.fs" />
     <Compile Include="EagerAggregationTests.fs" />

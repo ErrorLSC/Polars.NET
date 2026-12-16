@@ -42,3 +42,13 @@ module OuterJoinSimplificationTests =
     let ``A left join above keeps the left join`` () =
         let plan = join JoinKind.Left false left dims "r_x" "d_k"
         Assert.Equal(plan, OuterJoinSimplification.apply plan)
+
+    let private daySchema = LogicalSchema.OfFields [ ("t_k", LogicalTypes.Int32) ]
+    let private days = LogicalPlan.Scan(LogicalPlanSource.Slot 3, daySchema)
+
+    [<Fact>]
+    let ``An inner join on a right column beyond an inner join and a filter makes the left join inner`` () =
+        let between left = LogicalPlan.Filter(join JoinKind.Inner false left days "f_t" "t_k", ScalarExpr.Binary(BinaryOp.Gt, col "f_t", lit 1))
+        let plan = join JoinKind.Inner false (between left) dims "r_x" "d_k"
+
+        Assert.Equal(join JoinKind.Inner false (between inner) dims "r_x" "d_k", OuterJoinSimplification.apply plan)
