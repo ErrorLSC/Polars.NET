@@ -61,6 +61,15 @@ public class LinqKeysAndEntitiesTests
     }
 
     [Fact]
+    public void A_Count_In_A_Record_Inside_Another_Is_Its_Member_Type()
+    {
+        // The engine counts in a type of its own; a record of it beside one built of int members is no row of the same type.
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new KeyCount(g.Key, g.Count())).Select(c => new CountHolder(0, c)).Except(q.Select(x => new CountHolder(0, new KeyCount(x.Key, x.Key)))));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new KeyCount(g.Key, g.Count())).Select(c => new CountHolder(0, c)).Intersect(q.Select(x => new CountHolder(0, new KeyCount(x.Key, x.Id % 4)))));
+        AssertSame((q, _) => q.GroupBy(x => x.Key).Select(g => new KeyCount(g.Key, g.Count())).Select(c => new CountHolder(c.N, c)).Union(q.Select(x => new CountHolder(1, new KeyCount(x.Key, 1)))));
+    }
+
+    [Fact]
     public void Steps_Over_Values_Of_Columns_Named_Differently()
     {
         AssertSame((q, r) => q.Select(x => x.V).Concat(r.Select(y => y.Id)).Where(v => v > 2));
@@ -100,3 +109,7 @@ public class LinqKeysAndEntitiesTests
         AssertSame((q, _) => q.GroupBy(x => x.Key).OrderBy(g => ValueTuple.Create(g.Count(), g.Key)).Select(g => g.Key));
     }
 }
+
+public record KeyCount(int Key, int N);
+
+public record CountHolder(int Id, KeyCount Count);

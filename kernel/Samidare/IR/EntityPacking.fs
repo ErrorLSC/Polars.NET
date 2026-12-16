@@ -117,14 +117,30 @@ module internal EntityPacking =
             else Set.union (nullExtendedColumns left) (nullExtendedColumns right)
         | _ -> Set.empty
 
-    /// A struct of the given (field, physical column) pairs. When every column comes from the null-extended
-    /// side of an outer join, an unmatched row has no entity there, so the struct is null rather than an
+    /// A field of an object as the integer its member is: the engine counts in types of its own, and a struct of another type is
+    /// no key or row beside one of this.
+    let private ofDeclaredType (schema: LogicalSchema) (declared: Type) (value: ScalarExpr) : ScalarExpr =
+        match LogicalTypes.tryOfClrType declared with
+        | Some integer when integer = LogicalTypes.Int32 || integer = LogicalTypes.Int64 ->
+            let actual = SchemaInference.inferScalarType schema value
+            if actual <> integer && List.contains actual [ LogicalTypes.Int32; LogicalTypes.Int64; LogicalTypes.UInt32; LogicalType.Unknown ] then ScalarExpr.Cast(value, integer, false)
+            else value
+        | _ -> value
+
+    /// A struct of the given (field, physical column) pairs of an entity of the given type, each field the integer its
+    /// member is (a count read from a grouping's results is the engine's). When every column comes from the
+    /// null-extended side of an outer join, an unmatched row has no entity there, so the struct is null rather than an
     /// instance whose members are all null.
-    let private packColumns (nullExtended: Lazy<Set<string>>) (fields: (string * string) list) : ScalarExpr =
+    let private packColumns (cols: Lazy<LogicalSchema>) (entityType: Type) (nullExtended: Lazy<Set<string>>) (fields: (string * string) list) : ScalarExpr =
+        let props = ClrTypeHelper.GetModelProperties entityType
+        let field (name: string) (phys: string) =
+            match props |> Array.tryFind (fun p -> p.Name = name || ClrTypeHelper.GetSerializedName p = name) with
+            | Some prop -> ofDeclaredType cols.Value prop.PropertyType (ScalarExpr.Column phys)
+            | None -> ScalarExpr.Column phys
         let structExpr =
             ScalarExpr.Function(
                 ScalarFunction.AsStruct,
-                fields |> List.map (fun (name, phys) -> ScalarExpr.Alias(ScalarExpr.Column phys, name)),
+                fields |> List.map (fun (name, phys) -> ScalarExpr.Alias(field name phys, name)),
                 LogicalType.Unknown
             )
 
@@ -235,13 +251,13 @@ module internal EntityPacking =
                     ColumnResolver.tryExtractScopeName e
                     |> Option.bind (fun scope -> scopeFields rowShape (RowScope.Named scope) e.Type))
                 |> Option.filter isWhole
-                |> Option.map (packColumns nullExtended)
+                |> Option.map (packColumns cols e.Type nullExtended)
             | (TranslationContext.Entity p | TranslationContext.EntityWithCols(p, _)), (:? ParameterExpression as pe) when pe.Name = p ->
                 let available = set cols.Value.ColumnNames
                 let props = ClrTypeHelper.GetModelProperties e.Type
 
                 if props.Length > 0 && props |> Array.forall (fun prop -> available.Contains prop.Name) then
-                    Some(packColumns nullExtended [ for prop in props -> prop.Name, prop.Name ])
+                    Some(packColumns cols e.Type nullExtended [ for prop in props -> prop.Name, prop.Name ])
                 else
                     None
             | _ -> None
@@ -362,16 +378,6 @@ module internal EntityPacking =
                     LogicalType.Unknown
                 ))
         | _ -> None
-
-    /// A field of an object as the integer its member is: the engine counts in types of its own, and a struct of another type is
-    /// no key or row beside one of this.
-    let private ofDeclaredType (schema: LogicalSchema) (declared: Type) (value: ScalarExpr) : ScalarExpr =
-        match LogicalTypes.tryOfClrType declared with
-        | Some integer when integer = LogicalTypes.Int32 || integer = LogicalTypes.Int64 ->
-            let actual = SchemaInference.inferScalarType schema value
-            if actual <> integer && List.contains actual [ LogicalTypes.Int32; LogicalTypes.Int64; LogicalTypes.UInt32; LogicalType.Unknown ] then ScalarExpr.Cast(value, integer, false)
-            else value
-        | _ -> value
 
     /// Translates a member value to (expr, packed), where `packed` tells whether the value is, or contains,
     /// a whole entity packed into a struct; None when it cannot be translated.
