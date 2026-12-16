@@ -132,6 +132,26 @@ module QueryCoreFunctionTests =
         check (fun r -> r.L.ToString("N0", invariant)) (fun s -> query { for r in s do select (r.L.ToString("N0", invariant)) })
         check (fun r -> String.Format(invariant, "{0:F1}|{1:N2}", r.F, r.I)) (fun s -> query { for r in s do select (String.Format(invariant, "{0:F1}|{1:N2}", r.F, r.I)) })
 
+    // Predicates over the characters of a text, written the F# way: the engine splits the text into its characters. Seq.exists,
+    // Seq.forall and Seq.distinct over a text failed in the engine ("casting from Utf8View to list"); String.exists and
+    // String.forall were callbacks.
+    [<Fact>]
+    let ``Predicates over the characters of a text`` () =
+        check (fun r -> String.forall Char.IsLetter r.T) (fun s -> query { for r in s do select (String.forall Char.IsLetter r.T) })
+        check (fun r -> String.exists (fun c -> c = 'a') r.T) (fun s -> query { for r in s do select (String.exists (fun c -> c = 'a') r.T) })
+        check (fun r -> r.T |> Seq.filter Char.IsUpper |> Seq.length) (fun s -> query { for r in s do select (r.T |> Seq.filter Char.IsUpper |> Seq.length) })
+        check (fun r -> r.T |> Seq.exists Char.IsUpper) (fun s -> query { for r in s do select (r.T |> Seq.exists Char.IsUpper) })
+        check (fun r -> r.T |> Seq.forall (fun c -> c <> 'b')) (fun s -> query { for r in s do select (r.T |> Seq.forall (fun c -> c <> 'b')) })
+        check (fun r -> r.T |> Seq.distinct |> Seq.length) (fun s -> query { for r in s do select (r.T |> Seq.distinct |> Seq.length) })
+        check (fun r -> r.T.Count(fun c -> Char.IsLetter c)) (fun s -> query { for r in s do select (r.T.Count(fun c -> Char.IsLetter c)) })
+
+    // F#'s String functions read a null text as an empty one.
+    [<Fact>]
+    let ``String.forall and String.exists of a null text`` () =
+        use frame = DataFrame.ofRecords [| { rows.[0] with T = null }; rows.[1] |]
+        let answers = query { for r in frame.AsQueryable<CoreRow>() do select (String.forall Char.IsLetter r.T, String.exists Char.IsLetter r.T) } |> List.ofSeq
+        Assert.Equal<(bool * bool) list>([ (true, false); (true, true) ], answers)
+
 type TextRow = { Id: int; A: string; B: string }
 
 /// <summary>

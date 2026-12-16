@@ -31,6 +31,8 @@ module internal ListTranslator =
         | ListSetDifference of target: Expression * otherExpr: Expression
         | ListAny of target: Expression * predicateLambda: LambdaExpression option
         | ListAll of target: Expression * predicateLambda: LambdaExpression
+        /// `Count(predicate)`, also `Where(predicate).Count()`.
+        | ListCount of target: Expression * predicateLambda: LambdaExpression
         | ListSelect of target: Expression * mapperLambda: LambdaExpression
 
     [<TailCall>]
@@ -69,6 +71,22 @@ module internal ListTranslator =
                i.IsGenericType
                && (i.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.IDictionary<_, _>>
                    || i.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.IReadOnlyDictionary<_, _>>))
+
+    /// A predicate or selector: a lambda, or a static method group (`s.All(char.IsLetter)`) as the lambda that calls it.
+    let internal (|AsLambda|_|) (e: Expression) : LambdaExpression option =
+        match e with
+        | :? LambdaExpression as lam -> Some lam
+        | :? UnaryExpression as u when u.NodeType = ExpressionType.Quote -> Some(u.Operand :?> LambdaExpression)
+        | _ when typeof<Delegate>.IsAssignableFrom e.Type ->
+            match PartialEvaluator.tryEvaluate e with
+            | Some(:? Delegate as d) when isNull d.Target && d.Method.IsStatic ->
+                let parameters = e.Type.GetMethod("Invoke").GetParameters() |> Array.map (fun p -> Expression.Parameter(p.ParameterType, p.Name))
+                if parameters.Length = d.Method.GetParameters().Length then
+                    Some(Expression.Lambda(e.Type, Expression.Call(d.Method, parameters |> Array.map (fun p -> p :> Expression)), parameters))
+                else
+                    None
+            | _ -> None
+        | _ -> None
 
     let private isListContainer (t: Type) =
         t <> typeof<string>
@@ -154,6 +172,26 @@ module internal ListTranslator =
             ->
             Some(ListJoin(target, sepExpr))
 
+        // The characters of a text (`s.Count(char.IsDigit)`, `s.All(c => c != ' ')`, `s.Distinct().Count()`).
+        | MethodCall(m, null, target :: args) when m.DeclaringType = typeof<System.Linq.Enumerable> && target.Type = typeof<string> ->
+            match m.Name, args with
+            | "Any", [ AsLambda lam ] -> Some(ListAny(target, Some lam))
+            | "All", [ AsLambda lam ] -> Some(ListAll(target, lam))
+            | "Count", [ AsLambda lam ] -> Some(ListCount(target, lam))
+            | "Distinct", [] -> Some(ListUnique target)
+            | _ -> None
+
+        // `Where(p).Count()` and `Where(p).Any()` are `Count(p)` and `Any(p)`.
+        | MethodCall(m, null, [ MethodCall(where, null, [ source; AsLambda lam ]) ]) when
+            m.DeclaringType = typeof<System.Linq.Enumerable>
+            && where.DeclaringType = typeof<System.Linq.Enumerable>
+            && where.Name = "Where"
+            && lam.Parameters.Count = 1
+            && (source.Type = typeof<string> || isListContainer source.Type)
+            && (m.Name = "Count" || m.Name = "Any")
+            ->
+            Some(if m.Name = "Count" then ListCount(source, lam) else ListAny(source, Some lam))
+
         // 4. Enumerable / Queryable Static Extension Methods (1 & 2 args)
         | MethodCall(m, null, target :: args) when
             (m.DeclaringType = typeof<System.Linq.Enumerable> || m.DeclaringType = typeof<System.Linq.Queryable> && m.Name = "Contains")
@@ -191,8 +229,9 @@ module internal ListTranslator =
             // 2-arg lambda operations
             | ("OrderBy" | "OrderByDescending"), [ Lambda([ p ], body) ] when body = (p :> Expression) ->
                 Some(ListSort(target, m.Name = "OrderByDescending"))
-            | "Any", [ :? LambdaExpression as lam ] -> Some(ListAny(target, Some lam))
-            | "All", [ :? LambdaExpression as lam ] -> Some(ListAll(target, lam))
+            | "Any", [ AsLambda lam ] -> Some(ListAny(target, Some lam))
+            | "All", [ AsLambda lam ] -> Some(ListAll(target, lam))
+            | "Count", [ AsLambda lam ] when lam.Parameters.Count = 1 -> Some(ListCount(target, lam))
             | "Select", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
             | _ -> None
 
@@ -215,17 +254,37 @@ module internal ListTranslator =
             | ListLen t | ListContains(t, _) | ListGet(t, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
             | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
             | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
-            | ListAll(t, _) | ListSelect(t, _) -> t
+            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) -> t
         // Characters the engine keeps as text (`s.Take(2)`): counted by their characters; any other list operation is not one
         // of text, so the expression is left to a callback.
+        // The text a target is: `s.ToCharArray()` and `s` seen as a sequence of chars (an F# `Seq.exists p s`) count as `s`.
+        let textOf (target: Expression) =
+            match target with
+            | MethodCall(m, s, []) when m.Name = "ToCharArray" && m.DeclaringType = typeof<string> -> s
+            | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert && u.Operand.Type = typeof<string> -> u.Operand
+            | _ -> target
+        // Predicates and Distinct over a text read its characters (code points, as the engine counts text), which it splits
+        // the text into; a list is itself.
+        let readsCharacters =
+            function
+            | ListAny(t, Some _) | ListAll(t, _) | ListCount(t, _) | ListUnique t -> (textOf t).Type = typeof<string>
+            | _ -> false
+        let listOf (target: Expression) =
+            let target = textOf target
+            if target.Type = typeof<string> then
+                t1 target
+                |> Option.map (fun text ->
+                    ScalarExpr.Function(ScalarFunction.StrSplit, [ text; ScalarExpr.Literal(LiteralValue.String ""); ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown))
+            else
+                t1 target
         let lengthOfText (target: Expression) =
-            t1 target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
+            t1 (textOf target) |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
 
         match invocation with
-        | ListLen target when StringTemporalTranslator.isTextChars target -> lengthOfText target
-        | ListAny(target, None) when StringTemporalTranslator.isTextChars target ->
+        | ListLen target when StringTemporalTranslator.isTextChars (textOf target) -> lengthOfText target
+        | ListAny(target, None) when StringTemporalTranslator.isTextChars (textOf target) ->
             lengthOfText target |> Option.map (fun n -> ScalarExpr.Binary(BinaryOp.Gt, n, ScalarExpr.Literal(LiteralValue.Int32 0)))
-        | other when StringTemporalTranslator.isTextChars (targetOf other) -> None
+        | other when StringTemporalTranslator.isTextChars (textOf (targetOf other)) && not (readsCharacters other) -> None
         // C# Length / Count are ints (the engine counts in u32, which cannot be negated).
         | ListLen target ->
             t1 target |> Option.map (fun t -> ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int32, false))
@@ -300,7 +359,7 @@ module internal ListTranslator =
             | None -> None
 
         | ListUnique target ->
-            t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListUnique, [ t ], LogicalTypes.ListOfUnknown))
+            listOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListUnique, [ t ], LogicalTypes.ListOfUnknown))
         | ListReverse target ->
             t1 target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListReverse, [ t ], LogicalTypes.ListOfUnknown))
         | ListSort(target, descending) ->
@@ -318,7 +377,7 @@ module internal ListTranslator =
                 ScalarExpr.Binary(BinaryOp.Gt, len, ScalarExpr.Literal(LiteralValue.Int32 0)))
 
         | ListAny(target, Some lam) when lam.Parameters.Count = 1 ->
-            match t1 target with
+            match listOf target with
             | Some t ->
                 let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
                 eval innerCtx lam.Body
@@ -327,13 +386,26 @@ module internal ListTranslator =
         | ListAny _ -> None
 
         | ListAll(target, lam) when lam.Parameters.Count = 1 ->
-            match t1 target with
+            match listOf target with
             | Some t ->
                 let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
                 eval innerCtx lam.Body
                 |> Option.map (fun innerCond -> ScalarExpr.Function(ScalarFunction.ListAll, [ t; innerCond ], LogicalTypes.Boolean))
             | None -> None
         | ListAll _ -> None
+
+        // The elements the predicate holds for, counted: a null answer counts as false.
+        | ListCount(target, lam) when lam.Parameters.Count = 1 ->
+            match listOf target with
+            | Some t ->
+                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                eval innerCtx lam.Body
+                |> Option.map (fun condition ->
+                    let ones = ScalarExpr.Cast(ScalarExpr.Coalesce [ condition; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.Int32, false)
+                    let counted = ScalarExpr.Function(ScalarFunction.ListSum, [ ScalarExpr.Function(ScalarFunction.ListEval, [ t; ones ], LogicalTypes.ListOfUnknown) ], LogicalType.Unknown)
+                    ScalarExpr.Cast(counted, LogicalTypes.Int32, false))
+            | None -> None
+        | ListCount _ -> None
 
         | ListSelect(target, lam) when lam.Parameters.Count = 1 ->
             match t1 target with

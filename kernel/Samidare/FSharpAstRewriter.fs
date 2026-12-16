@@ -433,7 +433,9 @@ module internal FSharpAst =
         let isOf (modules: string list) =
             not (isNull mc.Method.DeclaringType)
             && modules |> List.exists (fun name -> mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections." + name)
-        if not (isOf [ "SeqModule" ] || isOf [ "ListModule"; "ArrayModule" ] && (mc.Method.Name = "Exists" || mc.Method.Name = "ForAll")) then
+        let exists = mc.Method.Name = "Exists" || mc.Method.Name = "ForAll"
+        let isString = not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.StringModule"
+        if not (isOf [ "SeqModule" ] || (isOf [ "ListModule"; "ArrayModule" ] || isString) && exists) then
             None
         else
             // The inlined ones pass the operations of their type first.
@@ -460,7 +462,8 @@ module internal FSharpAst =
             match args with
             | [] -> None
             | _ ->
-                let source = List.last args
+                // F#'s String functions read a null text as an empty one.
+                let source = if isString then Expression.Coalesce(List.last args, Expression.Constant "") :> Expression else List.last args
                 elementOf source
                 |> Option.bind (fun element ->
                     let sequence = typedefof<seq<_>>.MakeGenericType element
@@ -2055,6 +2058,7 @@ module internal FSharpAst =
                || isCoreMethod "Operators" mc.Method
                || isCoreMethod "OptionModule" mc.Method
                || isCoreMethod "ValueOption" mc.Method
+               || isCoreMethod "StringModule" mc.Method && (mc.Method.Name = "Exists" || mc.Method.Name = "ForAll")
                || mc.Method.Name = "GroupBy" && mc.Method.GetGenericArguments().Length = 3 then
                 true
             else
