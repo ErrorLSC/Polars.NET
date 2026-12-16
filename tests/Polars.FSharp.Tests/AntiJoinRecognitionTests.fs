@@ -49,6 +49,21 @@ module AntiJoinRecognitionTests =
 
         Assert.Equal(grouped (join JoinKind.Inner false anti dims "f_t" "d_k") "d_a", AntiJoinRecognition.apply plan)
 
+    let private ordersSchema = LogicalSchema.OfFields [ ("Id", LogicalTypes.Int32); ("ItemId", LogicalTypes.Int32) ]
+    let private itemsSchema = LogicalSchema.OfFields [ ("Id", LogicalTypes.Int32); ("Name", LogicalTypes.String) ]
+    let private orders = LogicalPlan.Scan(LogicalPlanSource.Slot 0, ordersSchema)
+    let private items = LogicalPlan.Scan(LogicalPlanSource.Slot 1, itemsSchema)
+
+    [<Fact>]
+    let ``A right key named as a left column is tested under its suffixed name`` () =
+        let plan = LogicalPlan.Project(LogicalPlan.Filter(join JoinKind.Left false orders items "ItemId" "Id", isNull "Id_right"), [ "id", col "Id" ])
+
+        Assert.Equal(LogicalPlan.Project(join JoinKind.Anti false orders items "ItemId" "Id", [ "id", col "Id" ]), AntiJoinRecognition.apply plan)
+
+    [<Fact>]
+    let ``Testing the left column of a right key's name keeps the left join`` () =
+        assertUnchanged (LogicalPlan.Project(LogicalPlan.Filter(join JoinKind.Left false orders items "ItemId" "Id", isNull "Id"), [ "id", col "ItemId" ]))
+
     [<Fact>]
     let ``Reading a right column above keeps the left join`` () = assertUnchanged (grouped unmatched "r_x")
 

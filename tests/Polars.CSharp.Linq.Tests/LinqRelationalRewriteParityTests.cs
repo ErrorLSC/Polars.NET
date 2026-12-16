@@ -233,6 +233,27 @@ public class LinqRelationalRewriteParityTests
         Assert.Equal(expected, query.ToList());
     }
 
+    public record Order(int Id, int ItemId);
+    public record Item(int Id, string Name);
+
+    [Fact]
+    public void Unmatched_rows_of_a_left_join_on_keys_of_one_name_are_an_anti_join()
+    {
+        Order[] orders = [new(1, 10), new(2, 11), new(3, 12), new(4, 10)];
+        Item[] items = [new(10, "a"), new(12, "c")];
+        using var dfO = DataFrame.FromRows(orders);
+        using var dfI = DataFrame.FromRows(items);
+
+        var query = from o in dfO.AsQueryable(orders)
+                      join i in dfI.AsQueryable(items) on o.ItemId equals i.Id into its
+                      from i in its.DefaultIfEmpty()
+                      where i == null
+                      select o.Id;
+
+        Assert.Contains("ANTI JOIN", query.Explain());
+        Assert.Equal([2], query.ToList());
+    }
+
     [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {

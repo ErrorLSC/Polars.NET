@@ -1,5 +1,6 @@
 namespace Kaminari.Samidare.IR.Passes
 
+open Kaminari.Samidare
 open Kaminari.Samidare.IR
 
 /// Turns a left join kept only for its unmatched rows into an anti join, and joins a filtering table before it.
@@ -41,11 +42,19 @@ module internal AntiJoinRecognition =
     let rec private recognize (read: Set<string>) (node: LogicalPlan) : LogicalPlan option =
         match node with
         | LogicalPlan.Filter(
-            (LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Left, _, _, false, joinOrdered) as join),
+            (LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Left, suffix, _, false, joinOrdered) as join),
             ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column tested)) ->
             let leftColumns = columnsOf left
             let added = Set.difference (columnsOf join) leftColumns
-            if rightOn |> List.contains (ScalarExpr.Column tested) && added.Contains tested && Set.isEmpty (Set.intersect added read) then
+            // A right column whose name the left input also has comes out with the join's suffix.
+            let outputName name =
+                if leftColumns.Contains name then name + defaultArg suffix LinqConstants.DefaultRightSuffix else name
+            let isRightKey =
+                rightOn
+                |> List.exists (function
+                    | ScalarExpr.Column key -> outputName key = tested
+                    | _ -> false)
+            if isRightKey && added.Contains tested && Set.isEmpty (Set.intersect added read) then
                 Some(LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Anti, None, JoinKeyCoalescing.Default, false, joinOrdered))
             else
                 None
