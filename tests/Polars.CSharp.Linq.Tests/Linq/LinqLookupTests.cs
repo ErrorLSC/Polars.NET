@@ -5,6 +5,7 @@ namespace Polars.CSharp.Tests;
 
 public enum LkShade { Red = 5, Green = 1 }
 public record LkRow(int Id, string Name, int Age, int? Opt, LkShade Shade);
+public record LkValue(int Id, Guid G, TimeOnly T, char C, decimal M);
 
 /// <summary>
 /// ToLookup partitions natively on any translatable key: a column, a computed value (added as a temporary column),
@@ -96,5 +97,32 @@ public class LinqLookupTests
 
         Assert.True(lookup.Contains("A"));
         Assert.Equal([2], lookup["B"]);
+    }
+
+    [Fact]
+    public void Keys_And_Elements_Of_Every_Kind()
+    {
+        LkValue[] values =
+        [
+            new(1, Guid.Empty, new TimeOnly(1, 2), 'a', 1.5m), new(2, new Guid("00000000-0000-0000-0000-000000000001"), TimeOnly.MinValue, 'b', 0.125m),
+            new(3, Guid.Empty, new TimeOnly(1, 2), 'a', -2m),
+        ];
+        using var df = DataFrame.From<LkValue>(values);
+        void Same<TKey, TElement>(Expression<Func<LkValue, TKey>> key, Expression<Func<LkValue, TElement>> element) =>
+            Assert.Equal(Format(values.ToLookup(key.Compile(), element.Compile())), Format(df.AsQueryable<LkValue>().ToLookup(key, element)));
+
+        // A Guid key failed with an InvalidCastException: keys were converted with Convert.ChangeType.
+        Same(v => v.G, v => v.Id);
+        Same(v => v.C, v => v.T);
+        Same(v => v.T, v => v.G);
+        // An element that reads no column is one per row (it was one per group).
+        Same(v => v.Id % 2, v => 7L);
+        Same(v => v.Id % 2, v => new { N = 7L, v.Id });
+        // A part that reads no row is .NET's value: the engine multiplied the literals 0.125m * 1.5m at the larger of their
+        // scales (0.188). The compiler folds them in a lambda, so the tree is built.
+        var x = Expression.Parameter(typeof(LkValue), "v");
+        var product = Expression.Lambda<Func<LkValue, decimal>>(Expression.Multiply(Expression.Constant(0.125m), Expression.Constant(1.5m)), x);
+        Same(product, v => v.Id);
+        Same(v => v.Id % 2, product);
     }
 }

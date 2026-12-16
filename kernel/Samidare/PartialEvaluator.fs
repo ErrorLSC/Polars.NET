@@ -388,6 +388,38 @@ module internal PartialEvaluator =
 
             visitor.Visit expr
 
+    /// Whether an expression reads no parameter (of its own lambdas' or around it): its value is the same for every row.
+    let private isClosed (expr: Expression) : bool =
+        let mutable reads = false
+        let finder =
+            { new ExpressionVisitor() with
+                override _.VisitParameter(p: ParameterExpression) =
+                    reads <- true
+                    p :> Expression }
+        finder.Visit expr |> ignore
+        not reads
+
+    /// Every part of an expression that reads no row (`0.125m * 1.5m`, `Enum.Parse<Level>("Mid")`) evaluated by .NET into a
+    /// constant, as a query's own parts are before they reach the engine; a part that throws is left as it is. For a lone
+    /// expression outside a query (a key selector, a merge condition), which no plan of the query folds.
+    let foldClosed (expr: Expression) : Expression =
+        if isNull expr then
+            null
+        else
+            let folder =
+                { new ExpressionVisitor() with
+                    override this.Visit(node: Expression) =
+                        if isNull node then
+                            node
+                        elif node.NodeType <> ExpressionType.Constant && node.NodeType <> ExpressionType.Lambda
+                             && node.NodeType <> ExpressionType.Quote && not (typeof<IQueryable>.IsAssignableFrom node.Type)
+                             && node.Type <> typeof<Void> && isClosed node then
+                            try Expression.Constant(evaluateSubtree node, node.Type) :> Expression
+                            with _ -> base.Visit node
+                        else
+                            base.Visit node }
+            folder.Visit expr
+
 /// The argument of `Take(range)`.
 [<AutoOpen>]
 module internal RangeValue =

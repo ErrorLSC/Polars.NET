@@ -203,7 +203,7 @@ type QueryCompiler =
     /// in `backend`'s compilation scope; null when it does not translate.
     static member TryTranslateScalar(backend: IQueryBackend, context: TranslationContext, schema: LogicalSchema, expr: Expression) : ScalarExpr =
         use _scope = CompilationScope.Enter backend
-        match tryTranslateToScalar context expr with
+        match tryTranslateToScalar context (PartialEvaluator.foldClosed expr) with
         | Some translated -> EnumResolution.resolveScalar schema translated |> RaisingGuards.ofExpr
         | None -> Unchecked.defaultof<_>
 
@@ -213,7 +213,7 @@ type QueryCompiler =
         (backend: IQueryBackend, context: TranslationContext, schema: LogicalSchema, columnType: LogicalType, expr: Expression)
         : ScalarExpr =
         use _scope = CompilationScope.Enter backend
-        match tryTranslateToScalar context expr with
+        match tryTranslateToScalar context (PartialEvaluator.foldClosed expr) with
         | Some translated -> EnumResolution.resolveAssignment schema columnType translated |> RaisingGuards.ofExpr
         | None -> Unchecked.defaultof<_>
 

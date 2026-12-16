@@ -142,15 +142,15 @@ public static partial class LinqExtensions
         // 5. Translate element selector if not identity: a composite element (anonymous type, tuple) is selected
         //    as one column per member, named as the element type's members.
         var isIdentity = typeof(TSource) == typeof(TElement) && elementSelector.Body is ParameterExpression;
-        IntoExprColumn[]? elemExprs = null;
+        (Expr Expr, string Name)[]? elemExprs = null;
         if (!isIdentity)
         {
             var evaluatedElemBody = QueryCompiler.EvaluateCapturedValues(elementSelector.Body);
             var elemCtx = CreateContext(elementSelector.Parameters[0].Name ?? "x");
             elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
-                ? [.. elemMembers.Select(m => (IntoExprColumn)Compile(elemCtx, m.Expr, elementSelector, "Element").Alias(m.Name))]
-                : IsHeldEntity(typeof(TElement)) ? EntityColumns<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
-                : [Compile(elemCtx, evaluatedElemBody, elementSelector, "Element")];
+                ? [.. elemMembers.Select(m => (Compile(elemCtx, m.Expr, elementSelector, "Element"), m.Name))]
+                : IsHeldEntity(typeof(TElement)) ? EntityFields<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
+                : [(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"), "element")];
         }
 
         // 6. Groups in the order their keys first appear (partitions keep that order)
@@ -177,19 +177,23 @@ public static partial class LinqExtensions
                 // An entity key (`t => t.Customer`) is one struct column: read back as the element of an entity is, a
                 // missing one null and a present one whose members are all null the entity.
                 using var keyRow = partDf.Head(1);
-                using var keyDf = keyRow.Select(EntityColumns<TKey>(Polars.Col(singleKeyCol ?? tempKeyCols[0])));
+                using var keyDf = keyRow.Select([.. EntityFields<TKey>(Polars.Col(singleKeyCol ?? tempKeyCols[0])).Select(f => (IntoExprColumn)f.Expr.Alias(f.Name))]);
                 using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle, NullFolding.All);
                 key = cursor.ReadRow(0);
             }
             else
             {
-                // O(1) direct scalar read from Row 0 without object[] allocations
-                using var col = partDf[singleKeyCol ?? tempKeyCols[0]];
-                key = col.GetValue<object>(0L, uncheck: true) is { } rawKey ? ConvertKey<TKey>(rawKey) : default!;
+                // A value read as the rows' values are (a Guid from its bytes, an enum from its name or number).
+                using var keyRow = partDf.Head(1);
+                using var keyDf = keyRow.Select([Polars.Col(singleKeyCol ?? tempKeyCols[0])]);
+                using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle);
+                key = cursor.ReadRow(0);
             }
 
+            // The elements are added beside the rows first: one that reads no column (a constant) is then one per row, not
+            // a single value.
             var finalDf = elemExprs is not null
-                ? partDf.Select(elemExprs)
+                ? SelectedBeside(partDf, elemExprs)
                 : tempKeyCols.Count > 0 ? partDf.Drop([.. tempKeyCols]) : partDf;
             groups.Add(new PolarsGrouping<TKey, TElement>(key, finalDf, folding));
         }
@@ -201,9 +205,17 @@ public static partial class LinqExtensions
     /// An entity of the row (`t => t.Customer`) as columns: its members, and its null as the entity's absence
     /// (RowPresence), which its rows are read by.
     /// </summary>
-    private static IntoExprColumn[] EntityColumns<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expr entity) =>
-        [.. ClrTypeHelper.GetModelProperties(typeof(T)).Select(p => (IntoExprColumn)entity.Struct.Field(p.Name).Alias(p.Name)),
-         Polars.When(entity.IsNotNull()).Then(Polars.Lit(true)).Otherwise(Polars.LitNull()).Alias(RowPresence.Column)];
+    private static (Expr Expr, string Name)[] EntityFields<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expr entity) =>
+        [.. ClrTypeHelper.GetModelProperties(typeof(T)).Select(p => (entity.Struct.Field(p.Name), p.Name)),
+         (Polars.When(entity.IsNotNull()).Then(Polars.Lit(true)).Otherwise(Polars.LitNull()), RowPresence.Column)];
+
+    /// <summary>The columns of `fields` over the rows of `frame`, each as long as the frame.</summary>
+    private static DataFrame SelectedBeside(DataFrame frame, (Expr Expr, string Name)[] fields)
+    {
+        string[] temps = [.. fields.Select((_, i) => $"__polars_lookup_element_{i}")];
+        using var beside = frame.WithColumns([.. fields.Select((f, i) => f.Expr.Alias(temps[i]))]);
+        return beside.Select([.. fields.Select((f, i) => (IntoExprColumn)Polars.Col(temps[i]).Alias(f.Name))]);
+    }
 
     /// <summary>
     /// A composite key (anonymous type, tuple, member initializer) all of whose members are null.
@@ -250,27 +262,5 @@ public static partial class LinqExtensions
                             && mi.Bindings.All(b => b is MemberAssignment) => [.. mi.Bindings.Select(b => (b.Member.Name, ((MemberAssignment)b).Expression))],
             _ => null,
         };
-    }
-
-    private static TKey ConvertKey<TKey>(object rawKey)
-    {
-        if (rawKey is TKey exact)
-        {
-            return exact;
-        }
-
-        var targetType = typeof(TKey);
-        var underlying = Nullable.GetUnderlyingType(targetType) ?? targetType;
-
-        // Guarantee enum safety (e.g. DayOfWeek, StringComparison): a Polars Enum key arrives as its category
-        // (the member name), an integer key as the underlying value.
-        if (underlying.IsEnum)
-        {
-            return rawKey is string name
-                ? (TKey)Enum.Parse(underlying, name)
-                : (TKey)Enum.ToObject(underlying, rawKey);
-        }
-
-        return (TKey)Convert.ChangeType(rawKey, underlying);
     }
 }
