@@ -187,6 +187,12 @@ type QueryCompiler =
                 probe |> Option.iter (fun p -> QueryPlanCache.Offer(p, pipeline, isGrouping))
                 pipeline
 
+        // The column its rows are read by where they carry their presence; in a plan grafted into another query, a name
+        // of that query's (a cached plan's names are another compilation's).
+        let presence () =
+            if mergeDiagnostics then CompilationScope.TryCurrent |> Option.map (fun outer -> outer.FreshName "presence")
+            else Some Kaminari.Sazanami.Data.Mapping.RowPresence.Column
+        let pipeline = { pipeline with Compiled = TreeBuilder.rootPresence presence pipeline.Compiled }
         if mergeDiagnostics then
             CompilationScope.TryCurrent
             |> Option.iter (fun outer -> outer.Absorb(pipeline.FallbackDiagnostic, pipeline.Udfs, pipeline.EvaluatedAtCompile))
@@ -227,6 +233,9 @@ type QueryCompiler =
             rootType <- t
             true
         | None -> false
+
+    /// The query as a frame: its elements' members alone, without the column their rows are read by (RowPresence).
+    static member WithoutRowPresence(compiled: CompiledLogicalQuery) : CompiledLogicalQuery = TreeBuilder.rootPresence (fun () -> None) compiled
 
     /// Whether an element `selector` gives for an element of `sequence` may be missing (CompiledLogicalQuery.RowsMayBeMissing).
     static member MaySelectMissing(sequence: Expression, selector: LambdaExpression) : bool = MissingRows.maySelect sequence selector

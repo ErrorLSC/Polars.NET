@@ -229,9 +229,11 @@ public sealed class PolarsQuery<T>
     /// Compiles the pipeline into the native LazyFrameHandle, the managed residual and the normalized stages, enforcing
     /// the client evaluation policy.
     /// </summary>
-    private (LazyFrameHandle NativeLf, ClientResidual Residual, FSharpList<LinqStage> Stages, IDataFrameMaterializer Materializer) GetCompiledPlan()
+    private (LazyFrameHandle NativeLf, ClientResidual Residual, FSharpList<LinqStage> Stages, IDataFrameMaterializer Materializer) GetCompiledPlan(bool asFrame = false)
     {
         var (pipeline, compiled) = CompileForMaterialization();
+        // A frame holds the elements' members alone, not the column their rows are read by.
+        if (asFrame) compiled = QueryCompiler.WithoutRowPresence(compiled);
         var nativeLf = PolarsPhysicalLowerer.LowerPlan(compiled.Sources, compiled.Plan);
         // The query's text only goes into a warning or an exception; rendering a large query costs.
         QueryCompiler.EnforcePipelinePolicy(
@@ -272,12 +274,12 @@ public sealed class PolarsQuery<T>
     /// The rows of a query that ends in Shuffle, the collected frame shuffled whole: a third of the time of the plan's sort by
     /// shuffled row numbers, which the steps after a Shuffle need. Null for any other query.
     /// </summary>
-    private DataFrameHandle? TryCollectShuffled()
+    private DataFrameHandle? TryCollectShuffled(bool asFrame = false)
     {
         if (_source is not MethodCallExpression { Method.Name: "Shuffle" } call || call.Method.DeclaringType != typeof(Queryable)) return null;
         var rows = new PolarsQuery<T>(_provider, call.Arguments[0]);
         if (rows._upcastSource.Value is not null) return null;
-        var (nativeLf, residual, stages, _) = rows.GetCompiledPlan();
+        var (nativeLf, residual, stages, _) = rows.GetCompiledPlan(asFrame);
         if (rows.CanCollectNativeDirectly(nativeLf, residual, stages))
             return PolarsWrapper.SampleFrac(EngineErrors.Collect(nativeLf), PolarsWrapper.SeriesNew("", [1.0]), false, true, null);
         nativeLf.Dispose();
@@ -308,7 +310,7 @@ public sealed class PolarsQuery<T>
     public LazyFrameHandle CompileToLazyFrameHandle()
     {
         if (_upcastSource.Value is { } rows) return ((IPolarsPlanSource)rows).GetCompiledLazyFrameHandle();
-        var (nativeLf, residual, stages, _) = GetCompiledPlan();
+        var (nativeLf, residual, stages, _) = GetCompiledPlan(asFrame: true);
         EnsureRows(stages);
         return CanCollectNativeDirectly(nativeLf, residual, stages)
             ? nativeLf
@@ -320,10 +322,10 @@ public sealed class PolarsQuery<T>
     {
         if (_upcastSource.Value is { } rows)
             return (DataFrameHandle)rows.GetType().GetMethod(nameof(CompileToDataFrameHandle))!.Invoke(rows, [])!;
-        var (nativeLf, residual, stages, _) = GetCompiledPlan();
+        var (nativeLf, residual, stages, _) = GetCompiledPlan(asFrame: true);
         EnsureRows(stages);
         return CanCollectNativeDirectly(nativeLf, residual, stages)
-            ? TryCollectShuffled() ?? EngineErrors.Collect(nativeLf)
+            ? TryCollectShuffled(asFrame: true) ?? EngineErrors.Collect(nativeLf)
             : DataFrameBuilder.FromRows(ExecuteQuery());
     }
 

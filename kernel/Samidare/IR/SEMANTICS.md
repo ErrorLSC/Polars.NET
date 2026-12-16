@@ -443,10 +443,17 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   column tells already), both sides of a full join (unmatched rows keep null keys), and a lateral that keeps
   unmatched rows (`DefaultIfEmpty()` without a value). The marker is one of the side's scope members, so it moves
   with the side's columns; it is never a member of the entity: packing leaves it out of the struct and guards the
-  struct with it (`marker is null ? null : struct`), a null test of the entity is the marker, and a projection of
-  the side whole drops it. A key holding such an entity (`GroupBy(t => t.Y)`) has a part of its own, `t.Y != null`,
-  where it may be missing (`EntityKeys`). Root rows of such an entity (`(x, k) => k` as the query's element) are its
-  columns alone, and an all-null row reads as missing there (`NullFolding`), the one leniency left.
+  struct with it (`marker is null ? null : struct`), and a null test of the entity is the marker. A key holding
+  such an entity (`GroupBy(t => t.Y)`) has a part of its own, `t.Y != null`, where it may be missing
+  (`EntityKeys`). A projection of the side whole (`(x, k) => k`, `.Select(t => t.K)`, the
+  entity read out of a struct column: a marker of its own, null where the struct is) keeps the marker beside the
+  members, so rows of such an entity carry their presence through the steps after them: a null test of the row is
+  the marker, a struct of the row (`new { k }`, `g.ToList()`, a subquery's element) is null where it is, Concat and
+  Union give the operand without one a marker of true, and `DefaultIfEmpty()` gives the rows a marker (true) whose
+  default row is null, as `(T)null` as an element is a row of a null marker alone. At the root the marker is renamed
+  `RowPresence.Column`, by which the materializer reads the element (`NullFolding.All`: missing exactly where it is
+  null); a plan grafted into another query gets a fresh name of that query's, and a frame (`ToDataFrame`, a lazy
+  frame, a sink) drops it, so its columns are the entity's members. Rows with more than one marker drop them all.
 
 ## Subqueries
 

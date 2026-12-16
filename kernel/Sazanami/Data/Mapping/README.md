@@ -30,7 +30,9 @@ without boxing. Look here before writing a row hydrator, a column reader or an A
   type member, or in an F# record field that takes none (not an option, a list, an array, or declared `| null`), is
   refused with an `InvalidOperationException` naming the member, the column and the row.
 * **`foldNulls`** (`GetOrCreate`, `CreateCursor`): an object whose mapped columns are all null is read as null (a
-  query's outer join leaves a missing side); without it, as an object of nulls (data read as rows).
+  query's outer join leaves a missing side); without it, as an object of nulls (data read as rows). Under
+  `NullFolding.All`, rows with a `RowPresence.Column` are missing exactly where it is null (an object whose members
+  may all be null, which an all-null row cannot tell); that column is never a member.
 * Mappers are cached by schema signature; `CreateCursor` binds one to a batch. With `ownsBatch`, disposing the cursor
   disposes the batch.
 * **Values that point into the batch** (`Variant`, `Wkb`): `Borrows` says a cursor has them. Disposing the cursor copies

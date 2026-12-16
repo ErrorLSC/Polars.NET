@@ -401,6 +401,8 @@ module internal ColumnResolver =
         | Some whole -> Some whole
         | None ->
             match rowParamCols with
+            // Rows that carry their presence (a join's side projected whole, its marker kept).
+            | Some(Some cols) when cols |> Set.exists isPresenceColumn -> Some(ScalarExpr.Column(cols |> Seq.find isPresenceColumn))
             | Some cols ->
                 let t = match Nullable.GetUnderlyingType cleanE.Type with null -> cleanE.Type | u -> u
                 if ClrTypeHelper.IsScalarType t then
@@ -508,7 +510,8 @@ module internal ColumnResolver =
 
     /// Struct of an element's columns, for a value that is a whole row (g.ToList(), g.Distinct(), a subquery's First(), ...).
     /// Built only when every property of the element type is a column of the input plan: a projection's
-    /// anonymous type qualifies, a join's pair of entities (transparent identifier) does not.
+    /// anonymous type qualifies, a join's pair of entities (transparent identifier) does not. Rows that carry their
+    /// presence (a join's side projected whole) are null where their marker is.
     let tryWholeRowStruct (elemType: Type) (cols: string list) : ScalarExpr option =
         let props = ClrTypeHelper.GetModelProperties elemType
         let available = set cols
@@ -516,6 +519,10 @@ module internal ColumnResolver =
         if props.Length > 0 && props |> Array.forall (fun p -> available.Contains p.Name) then
             // Each field by its name: a computed column may take the column's place.
             let colExprs = props |> Array.map (fun p -> ScalarExpr.Alias(ScalarExpr.Column p.Name, p.Name)) |> Array.toList
-            Some(ScalarExpr.Function(ScalarFunction.AsStruct, colExprs, LogicalType.Unknown))
+            let packed = ScalarExpr.Function(ScalarFunction.AsStruct, colExprs, LogicalType.Unknown)
+            match cols |> List.tryFind isPresenceColumn with
+            | Some marker ->
+                Some(ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column marker), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null), packed))
+            | None -> Some packed
         else
             None

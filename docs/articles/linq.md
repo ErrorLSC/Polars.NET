@@ -687,9 +687,9 @@ The engine tells a missing entity from a present one exactly wherever the query 
 is told by the join itself: a join on its members matches only rows that hold them, and any other join that may leave
 it out (a computed or constant key, `on x.Code equals (k.Code ?? "-")`, a full join, a lateral `DefaultIfEmpty()`)
 marks the rows it keeps, so a matched row whose members are all null is an object with null members, as in LINQ to
-Objects. One case stays lenient: such an entity read back as a row of its own (`q.LeftJoin(..., (x, k) => k)`, or
-`.Select(r => r.K)` after the join) is a row of its columns alone, and a row whose members are all null reads as
-missing there.
+Objects. That holds where the entity is the query's element too (`q.LeftJoin(..., (x, k) => k)`, `.Select(r => r.K)`
+after the join, `DefaultIfEmpty()` of such rows), through the steps after it (`Where(k => k != null)`, `Distinct()`,
+`Concat`): its frame (`ToDataFrame()`) has the entity's members as its columns, a missing one a row of nulls there.
 
 A member that cannot hold null read of a missing element (`select k.Id`, `k.Id + 1`, `new { k.Id }`) fails where it is
 missing, as LINQ to Objects' NullReferenceException does there: an `InvalidOperationException` that names what the

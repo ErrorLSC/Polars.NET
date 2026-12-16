@@ -59,6 +59,19 @@ module internal SetStages =
                 | Some l, Some r -> Some(l, r)
                 | _ -> None
 
+    /// Gives both sides the presence marker one side's rows carry (a join's side projected whole, ColumnResolver.presenceName),
+    /// true on the side whose rows are all there, under the first side's name. Rows with several markers are left as they are.
+    let private alignPresence (left: LogicalPlan) (right: LogicalPlan) : LogicalPlan * LogicalPlan =
+        let markers plan = (SchemaInference.inferPlanSchema plan).ColumnNames |> List.filter ColumnResolver.isPresenceColumn
+        let present plan name = LogicalPlan.WithColumns(plan, [ name, ScalarExpr.Literal(LiteralValue.Bool true) ])
+        match markers left, markers right with
+        | [ l ], [] -> left, present right l
+        | [], [ r ] -> present left r, right
+        | [ l ], [ r ] when l <> r ->
+            let columns = (SchemaInference.inferPlanSchema right).ColumnNames
+            left, LogicalPlan.Project(right, columns |> List.map (fun c -> (if c = r then l else c), ScalarExpr.Column c))
+        | _ -> left, right
+
     let private elementTypeOf (sequence: Expression) : Type =
         ClrTypeHelper.TryGetEnumerableElementType sequence.Type
 
@@ -74,6 +87,9 @@ module internal SetStages =
                 match EntityPacking.packRow rowShape state.Plan (elementTypeOf secondExpr) with
                 | RowPacking.Packed plan when columns plan = columns second -> Some(plan, second, RowShape.Empty)
                 | _ -> None)
+        |> Option.map (fun (first, second, shape) ->
+            let first, second = alignPresence first second
+            first, second, shape)
         |> Option.bind (fun (first, second, shape) ->
             alignMembers (elementTypeOf secondExpr) first second |> Option.map (fun (first, second) -> first, second, shape))
 
@@ -288,7 +304,12 @@ module internal SetStages =
             let rows =
                 let columns = (SchemaInference.inferPlanSchema rows).ColumnNames |> Set.ofList
                 let members = if ClrTypeHelper.IsSupportedSimpleType elementType then Set.empty else ClrTypeHelper.GetModelProperties elementType |> Array.map _.Name |> Set.ofArray
-                if not (isNull value) && Set.isProperSubset columns members then withEveryMember elementType rows else Some rows
+                if not (isNull value) && Set.isProperSubset columns members then withEveryMember elementType rows
+                // No element (null) of an entity none of whose members tells it: the rows carry a presence marker, null in
+                // the default row (ColumnResolver.presenceName).
+                elif isNull value && EntityPacking.isUntold elementType && not (columns |> Set.exists ColumnResolver.isPresenceColumn) then
+                    Some(LogicalPlan.WithColumns(rows, [ ColumnResolver.presenceName (), ScalarExpr.Literal(LiteralValue.Bool true) ]))
+                else Some rows
             rows
             |> Option.bind (fun rows -> defaultRow env elementType rows value |> Option.map (fun row -> LogicalPlan.Union(rows, row, isAll = true), shape)))
         |> function

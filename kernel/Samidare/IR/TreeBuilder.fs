@@ -267,3 +267,24 @@ module internal TreeBuilder =
         { completed with
             Sources = sources.ToArray()
             RowsMayBeMissing = MissingRows.mayBeRows isGrouping completed.Residual rowStages }
+
+    /// The presence marker of root rows that are an entity none of whose members tells it (a join's side that may be
+    /// missing, projected whole: `(x, k) => k`), which a projection of the side keeps: named as `name` gives
+    /// (RowPresence.Column, by which the rows are read; a fresh name of the query a plan is grafted into), or dropped
+    /// where it gives None (a frame), as it is from rows with several.
+    let rootPresence (name: unit -> string option) (compiled: CompiledLogicalQuery) : CompiledLogicalQuery =
+        if not compiled.RowShape.IsEmpty || compiled.Residual = ClientResidual.LinqToObjects then
+            compiled
+        else
+            let columns = (SchemaInference.inferPlanSchema compiled.Plan).ColumnNames
+            match columns |> List.filter ColumnResolver.isPresenceColumn with
+            | [] -> compiled
+            | markers ->
+                let kept = if markers.Length = 1 then name () else None
+                if kept.IsSome && markers = [ kept.Value ] then compiled else
+                let projected =
+                    columns
+                    |> List.choose (fun c ->
+                        if not (ColumnResolver.isPresenceColumn c) then Some(c, ScalarExpr.Column c)
+                        else kept |> Option.map (fun name -> name, ScalarExpr.Column c))
+                { compiled with Plan = LogicalPlan.Project(compiled.Plan, projected) }

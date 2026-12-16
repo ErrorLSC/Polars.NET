@@ -163,7 +163,7 @@ module internal EntityPacking =
     /// join, so the answer is kept per type.
     let private entityTypes = System.Collections.Concurrent.ConcurrentDictionary<Type, bool>()
 
-    let private isEntityType (t: Type) =
+    let isEntityType (t: Type) =
         entityTypes.GetOrAdd(t, fun t ->
             not (ClrTypeHelper.IsScalarType t) && not (isCollectionType t) && not (isTupleOrAnonType t))
 
@@ -241,7 +241,12 @@ module internal EntityPacking =
         let available = set schema.ColumnNames
         let props = ClrTypeHelper.GetModelProperties entityType
         if isEntityType entityType && props.Length > 0 && props |> Array.forall (fun p -> available.Contains p.Name) then
-            Some(packColumns (lazy schema) entityType (lazy Set.empty) [ for p in props -> p.Name, p.Name ])
+            let packed = packColumns (lazy schema) entityType (lazy Set.empty) [ for p in props -> p.Name, p.Name ]
+            match schema.ColumnNames |> List.tryFind ColumnResolver.isPresenceColumn with
+            // Rows that carry their presence: missing where their marker is null.
+            | Some marker ->
+                Some(ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column marker), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null), packed))
+            | None -> Some packed
         else
             None
 

@@ -137,6 +137,39 @@ public class LinqKeysAndEntitiesTests
     }
 
     [Fact]
+    public void The_Element_Whose_Members_May_All_Be_Null_Is_There_Where_It_Matched()
+    {
+        // The query's elements are such an entity (a side of the join read back whole): a matched row whose members are all
+        // null is an object of nulls, a missing one null, through the steps after it and in its frame.
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).OrderBy(t => t.x.Id).Select(t => t.y).Take(3));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new HeldLoose(x, y)).Select(h => h.Other));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Where(y => y != null));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Select(y => y == null));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Count(y => y == null));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Distinct().Count());
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).OrderBy(t => t.x.Id).Select(t => t.y).First() != null);
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Select(y => new { y }));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).GroupBy(y => y == null).Select(g => g.ToList()));
+        AssertSameOver(Looser, (q, p) => p.FullJoin(q, y => y.Key ?? 3, x => (int?)x.Key, (y, x) => y));
+        AssertSameOver(Looser, (q, p) => from x in q from y in p.Where(y => y.Key == null || y.Key == x.Key).Take(1).DefaultIfEmpty() select y);
+        // Beside rows that are all there, which the presence of the others does not make missing.
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Concat(p));
+        AssertSameOver(Looser, (q, p) => p.Union(q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y)));
+        AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == null).DefaultIfEmpty().Select(y => y == null));
+        AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == 42).DefaultIfEmpty().Select(y => y == null));
+        AssertSame((q, _) => q.Select(x => (NrOther)null));
+        // Held whole by another step: a key of IntersectBy, the element a group picks.
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x.Id, y }).IntersectBy(q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y), t => t.y).Select(t => t.Id));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).GroupBy(y => 1).Select(g => g.First()));
+
+        using var rows = DataFrame.From<NrRow>(Rows);
+        using var looser = DataFrame.From<LooseRow>(Looser);
+        using var frame = rows.AsQueryable<NrRow>().LeftJoin(looser.AsQueryable<LooseRow>(), x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).ToDataFrame();
+        Assert.Equal(["Aa", "Key"], frame.ColumnNames);
+    }
+
+    [Fact]
     public void A_Missing_Entity_Zipped_Or_Paired_Stays_Missing()
     {
         // Each operand's entity may be missing (the left join has no other for some rows): it is null in the pair, not an
@@ -199,3 +232,5 @@ public record CountHolder(int Id, KeyCount Count);
 public record HeldRow(NrRow Row, NrOther Other);
 
 public record LooseRow(string Aa, int? Key);
+
+public record HeldLoose(NrRow Row, LooseRow Other);

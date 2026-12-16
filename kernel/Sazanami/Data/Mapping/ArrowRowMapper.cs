@@ -655,7 +655,10 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             return false;
         }
 
-        Expression BuildSingleObjectExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type objTargetType, int tupleIndex, bool folds)
+        // The row's own presence (RowPresence), read in place of its members' nulls.
+        int presenceCol = folding == NullFolding.All ? schema.GetFieldIndex(RowPresence.Column) : -1;
+
+        Expression BuildSingleObjectExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type objTargetType, int tupleIndex, bool folds, bool isRow = false)
         {
             var underlyingNullable = Nullable.GetUnderlyingType(objTargetType);
             bool isOpt = IsFSharpOption(objTargetType);
@@ -867,7 +870,8 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             }
 
             // Not one member found its column: the rows are of another shape, and would all be read as default values.
-            if (usedColIndices.Count == 0 && fieldCount > 0 && MappedMembers(actualType) is { Count: > 0 } members)
+            bool readsPresence = isRow && presenceCol >= 0;
+            if (usedColIndices.Count == 0 && fieldCount > 0 && !readsPresence && MappedMembers(actualType) is { Count: > 0 } members)
             {
                 var columns = string.Join(", ", Enumerable.Range(0, fieldCount).Select(c => schema.GetFieldByIndex(c).Name));
                 throw new InvalidOperationException(
@@ -875,13 +879,13 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                     + "Read the rows as a type whose members are named as the columns, or rename the columns.");
             }
 
-            // Outer Join Null folding: If target accepts null and all mapped columns are null in current row, fold to null/None/ValueNone
-            if (folds && isNullable && usedColIndices.Count > 0)
+            // Outer Join Null folding: If target accepts null and all mapped columns are null in current row, fold to null/None/ValueNone;
+            // a row with a presence column is missing exactly where that is null.
+            if (folds && isNullable && (usedColIndices.Count > 0 || readsPresence))
             {
-                var distinctCols = usedColIndices.Distinct().ToArray();
-                var allNullExpr = distinctCols
-                    .Select(CreateIsNullExpr)
-                    .Aggregate(Expression.AndAlso);
+                var allNullExpr = readsPresence
+                    ? CreateIsNullExpr(presenceCol)
+                    : usedColIndices.Distinct().Select(CreateIsNullExpr).Aggregate(Expression.AndAlso);
 
                 if (isOpt)
                 {
@@ -1061,7 +1065,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         // Branch 3: Standard single object, F# record, or C# record/class/struct
         else
         {
-            rootExpr = BuildSingleObjectExpr(targetType, 0, folding == NullFolding.All);
+            rootExpr = BuildSingleObjectExpr(targetType, 0, folding == NullFolding.All, isRow: true);
         }
 
         try

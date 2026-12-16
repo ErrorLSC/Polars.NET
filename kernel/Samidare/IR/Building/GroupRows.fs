@@ -262,6 +262,12 @@ module internal GroupRows =
         let field (name: string) =
             ScalarExpr.Function(ScalarFunction.StructFieldByName, [ ScalarExpr.Column "Item1"; ScalarExpr.Literal(LiteralValue.String name) ], LogicalType.Unknown)
         let members = match RowLayout.Members body.Type with null -> [] | members -> [ for m in members -> m.Name, field m.Name ]
+        // An entity none of whose members tells it keeps its presence: the struct's, null where it is missing.
+        let members =
+            if members.IsEmpty || not (EntityPacking.isUntold body.Type) then members
+            else
+                let presence = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column "Item1"), ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))
+                members @ [ ColumnResolver.presenceName (), presence ]
         if members.IsEmpty then
             CompilationScope.Current.FallbackReason <- Some $"The element {body} has no members."
             fallback state

@@ -105,6 +105,10 @@ module internal ProjectionExtraction =
                 && not (t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<option<_>> || t.GetGenericTypeDefinition() = typedefof<voption<_>>))
             let held = if isEntity then ColumnResolver.tryHeldEntity ctx unwrappedBody else None
             match unwrappedBody with
+            // An entity none of whose members tells it keeps its presence: the struct's, null where it is missing.
+            | _ when held.IsSome && EntityPacking.isUntold unwrappedBody.Type ->
+                let presence = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNotNull, held.Value), ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))
+                Some(membersOf held.Value @ [ ColumnResolver.presenceName (), presence ])
             | _ when held.IsSome -> Some(membersOf held.Value)
             | MemberAccess _ as ma when not (ClrTypeHelper.IsScalarType ma.Type) && (ColumnResolver.tryResolveColumnNameWithContext ctx ma).IsNone ->
                 let entityProps = ma.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
@@ -117,11 +121,18 @@ module internal ProjectionExtraction =
                         | None -> None)
                     |> Array.toList
                 if not matchedProjs.IsEmpty then
-                    Some matchedProjs
+                    // A side that may be missing keeps its presence marker: the rows are the entity, there or not.
+                    match ColumnResolver.tryResolveEntityNullTarget ctx ma with
+                    | Some(ScalarExpr.Column marker) when ColumnResolver.isPresenceColumn marker && not (matchedProjs |> List.exists (fst >> (=) marker)) ->
+                        Some(matchedProjs @ [ marker, ScalarExpr.Column marker ])
+                    | _ -> Some matchedProjs
                 else
                     None
             // The whole element of a subquery: the row would be one struct column, not the element's members.
             | _ when isSubqueryElement body -> None
+            // No entity (`(Line)null`): rows without members, missing by their presence marker.
+            | :? ConstantExpression as c when isNull c.Value && EntityPacking.isEntityType c.Type ->
+                Some [ ColumnResolver.presenceName (), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean) ]
             // A choice of entities (`p == null ? null : p.Item`).
             // The rows tell that one is missing by their nulls alone.
             | _ when isEntity && EntityPacking.isChoice unwrappedBody ->
@@ -165,9 +176,9 @@ module internal ProjectionExtraction =
         let unwrapped = ExpressionPatterns.unwrap body
         match unwrapped with
         | :? ParameterExpression as p when p.Name = firstParam.Name ->
-            Some(firstCols |> List.filter (ColumnResolver.isPresenceColumn >> not) |> List.map (fun c -> c, ScalarExpr.Column c))
+            Some(firstCols |> List.map (fun c -> c, ScalarExpr.Column c))
         | :? ParameterExpression as p when p.Name = secondParam.Name ->
-            Some(secondCols |> List.filter (ColumnResolver.isPresenceColumn >> not) |> List.map (fun c ->
+            Some(secondCols |> List.map (fun c ->
                 let physCol = if firstColSet.Contains c then c + secondSuffix else c
                 c, ScalarExpr.Column physCol))
         | _ ->
