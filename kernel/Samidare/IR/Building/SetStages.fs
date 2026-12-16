@@ -82,11 +82,23 @@ module internal SetStages =
         let row = key.Parameters.[0]
         let columns = (SchemaInference.inferPlanSchema plan).ColumnNames
         let others = (SchemaInference.inferPlanSchema keys).ColumnNames
-        // The other side's columns: the members of a key of several, or the one of a single value.
+        let whole = ExpressionPatterns.unwrap key.Body :? ParameterExpression
+        // An entity of the row (`r => r.B`) is one struct column: the other side's entities are packed alike.
+        let packed =
+            if whole then None
+            else
+                EntityPacking.tryPackRow keys key.Body.Type
+                |> Option.map (fun entity -> let name = CompilationScope.Current.FreshName "by" in LogicalPlan.Project(keys, [ name, entity ]), name)
+        let keys = packed |> Option.map fst |> Option.defaultValue keys
+        // The other side's columns: the members of a key of several, the packed entity, the element's own columns when the
+        // key is the element, or the one of a single value.
         let otherKeys =
-            match tryExtractMemberBindings key.Body with
-            | Some members when members |> List.forall (fun (name, _) -> List.contains name others) -> Some(List.map fst members)
-            | None when others.Length = 1 -> Some others
+            match tryExtractMemberBindings key.Body, packed with
+            | Some members, _ when members |> List.forall (fun (name, _) -> List.contains name others) -> Some(List.map fst members)
+            | None, Some(_, name) -> Some [ name ]
+            | None, None when whole && not (ClrTypeHelper.IsSupportedSimpleType row.Type) ->
+                if columns |> List.forall (fun c -> List.contains c others) then Some columns else None
+            | None, None when others.Length = 1 -> Some others
             | _ -> None
         match otherKeys, tryKeyColumns (makeCtx rowShape row.Type row.Name plan) plan key with
         | Some otherKeys, Some(keyed, names) when otherKeys.Length = names.Length ->

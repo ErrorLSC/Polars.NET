@@ -224,6 +224,17 @@ module internal EntityPacking =
                 |> Option.defaultValue Int32.MaxValue
             Some(entries |> List.sortBy (fun (m, _) -> rank m, m))
 
+    /// The rows of a plan whose columns are an entity's members (an IntersectBy's keys, say) as one struct of them, as the
+    /// entity is packed beside them. None when the type is no entity or a member has no column.
+    let tryPackRow (plan: LogicalPlan) (entityType: Type) : ScalarExpr option =
+        let schema = SchemaInference.inferPlanSchema plan
+        let available = set schema.ColumnNames
+        let props = ClrTypeHelper.GetModelProperties entityType
+        if isEntityType entityType && props.Length > 0 && props |> Array.forall (fun p -> available.Contains p.Name) then
+            Some(packColumns (lazy schema) entityType (lazy Set.empty) [ for p in props -> p.Name, p.Name ])
+        else
+            None
+
     /// Packs an expression that denotes one whole entity: a join scope or a single-table row parameter.
     let private tryPackEntity
         (ctx: TranslationContext)

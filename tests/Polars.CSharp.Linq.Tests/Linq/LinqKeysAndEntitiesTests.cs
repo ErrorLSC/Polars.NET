@@ -61,6 +61,19 @@ public class LinqKeysAndEntitiesTests
     }
 
     [Fact]
+    public void Whole_Entities_As_Keys_Of_ExceptBy_And_IntersectBy()
+    {
+        // Joined rows whose entity may be missing: a missing one is a key of its own (one row of it kept by ExceptBy,
+        // none by IntersectBy, the keys having no missing one).
+        AssertSame((q, r) => (from x in q join y in r on x.Key equals y.Id into ys from y in ys.DefaultIfEmpty() select new { x, y }).ExceptBy(r.Where(o => o.Name != "a"), p => p.y).Select(p => p.x.Id));
+        AssertSame((q, r) => (from x in q join y in r on x.Key equals y.Id into ys from y in ys.DefaultIfEmpty() select new { x, y }).IntersectBy(r.Where(o => o.Name != "c"), p => p.y).Select(p => p.x.Id));
+        AssertSame((q, r) => (from x in q join y in r on x.Key equals y.Id select new { x, y }).ExceptBy(r.Where(o => o.Id == 1), p => p.y).Select(p => new { p.x.Id, p.y }));
+        // The element itself.
+        AssertSame((_, r) => r.ExceptBy(r.Where(o => o.Id > 1), o => o));
+        AssertSame((_, r) => r.Concat(r).IntersectBy(r.Where(o => o.Id != 2), o => o));
+    }
+
+    [Fact]
     public void A_Count_In_A_Record_Inside_Another_Is_Its_Member_Type()
     {
         // The engine counts in a type of its own; a record of it beside one built of int members is no row of the same type.
