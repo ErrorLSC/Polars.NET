@@ -266,7 +266,6 @@ module SqlExpressionTests =
         let ranged = { binderOf plainScope "sum(qty) OVER (ORDER BY sold)" (SqlAggregates.Refused "here") with RangeWindow = (fun r -> range <- Some r; ScalarExpr.Column "range") }
         Assert.Equal(ScalarExpr.Column "range", (SqlExpressions.bind ranged (SqlParser.parseExpression SqlDialect.Standard "sum(qty) OVER (ORDER BY sold)")).Expr)
         Assert.Equal(1, range.Value.Orders.Length)
-        Assert.StartsWith("A running min() of text", (fails plainScope "min(name) OVER (ORDER BY sold)").Message)
         let inWhere = { binderOf plainScope "rank() OVER (ORDER BY qty)" (SqlAggregates.Refused "in WHERE") with WindowsRefused = Some "in WHERE" }
         let e = Assert.Throws<SqlException>(fun () -> SqlExpressions.bind inWhere (SqlParser.parseExpression SqlDialect.Standard "rank() OVER (ORDER BY qty)") |> ignore)
         Assert.StartsWith("Window functions are not allowed in WHERE", e.Message)

@@ -1085,8 +1085,6 @@ module internal SqlExpressions =
                 | ScalarExpr.Aggregation _ -> fail binder span $"{name}() over a frame unbounded at one end is not supported" (Some "Over a frame bounded at both ends (n PRECEDING / FOLLOWING) it is.")
                 | _ -> ScalarExprOps.mapChildren go x
             go e
-        let textExtreme (t: LogicalType) =
-            (name = "min" || name = "max" || name = "first_value" || name = "last_value") && SqlTypes.classify t = SqlTypeClass.String
         if rankNames.Contains name then
             if not call.Arguments.IsEmpty then fail binder span $"{name}() takes no arguments" None
             let method =
@@ -1213,12 +1211,7 @@ module internal SqlExpressions =
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
             let over = aggregate inWindow span name call
-            let runningText () =
-                // The engine's running minimum and maximum take numbers and times only.
-                if textExtreme over.Type then
-                    fail binder span $"A running {name}() of text is not supported yet" (Some "Over the whole partition or a frame bounded at both ends it is.")
             let peers (order: SortOrder list) (shift: int64) (reach: int64 option) =
-                runningText ()
                 let rec check (e: ScalarExpr) =
                     match e with
                     | ScalarExpr.Aggregation(_, _, true) -> fail binder span $"{name}(DISTINCT ...) OVER (ORDER BY ...) is not supported" None
@@ -1244,12 +1237,8 @@ module internal SqlExpressions =
                 // RANGE from or to an offset: the running values of the last peers in reach.
                 | SqlFrameUnit.Range, None, Some f -> peers (byKey sorts.Head) 0L (Some f)
                 | SqlFrameUnit.Range, Some s, None -> peers (byKey reversed.Head) 0L (Some -s)
-                | SqlFrameUnit.Rows, None, Some f ->
-                    runningText ()
-                    cumulative sorts f over.Type over.Expr
-                | SqlFrameUnit.Rows, Some s, None ->
-                    runningText ()
-                    cumulative reversed -s over.Type over.Expr
+                | SqlFrameUnit.Rows, None, Some f -> cumulative sorts f over.Type over.Expr
+                | SqlFrameUnit.Rows, Some s, None -> cumulative reversed -s over.Type over.Expr
                 | unit, Some s, Some f ->
                     let rec check (e: ScalarExpr) =
                         match e with

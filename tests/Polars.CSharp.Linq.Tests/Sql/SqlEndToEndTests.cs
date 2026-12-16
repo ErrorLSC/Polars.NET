@@ -70,6 +70,10 @@ public class SqlEndToEndTests
     [InlineData("SELECT g, o, max(d) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m, sum(d) OVER (PARTITION BY g ORDER BY o ROWS UNBOUNDED PRECEDING) AS c FROM t ORDER BY g, o")]
     [InlineData("SELECT g, o, rank() OVER (PARTITION BY g ORDER BY k DESC, s) AS r, dense_rank() OVER (ORDER BY k) AS dr, row_number() OVER (ORDER BY g DESC, o) AS rn FROM t ORDER BY g, o")]
     [InlineData("SELECT g, o, avg(sum(d)) OVER (PARTITION BY g) AS a FROM t GROUP BY g, o ORDER BY g, o")]
+    // Running minimums and maximums of text (Polars 2.2 has them): every running path (ROWS from the start and to the end,
+    // RANGE by peers and by an offset of the key, GROUPS by an offset), nulls skipped; text compares by bytes.
+    [InlineData("SELECT g, o, min(s) OVER (ORDER BY g, o) AS a, max(s) OVER (PARTITION BY g ORDER BY o ROWS UNBOUNDED PRECEDING) AS b, min(s) OVER (ORDER BY g, o ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS c, max(s) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS d, min(s) OVER (ORDER BY g GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS e, max(s) OVER (ORDER BY o RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) AS f FROM t ORDER BY g, o")]
+    [InlineData("SELECT i, min(s) OVER (ORDER BY i) AS a, max(s) OVER (ORDER BY i) AS b, min(s) OVER (ORDER BY i DESC ROWS UNBOUNDED PRECEDING) AS c, max(s) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) AS d FROM (VALUES (1, 'x', 'zeta'), (2, 'x', 'Zeta'), (3, 'y', 'éclair'), (4, 'x', NULL), (5, 'y', 'Äpfel'), (6, 'x', ''), (7, 'y', 'b')) v(i, p, s) ORDER BY i")]
     // Set operations: NULL equals NULL, duplicates removed.
     // CAST: text read without its surrounding spaces, numbers rounded halves away from zero (the rounding may carry), a
     // conversion that fails only where it is reached; TRY_CAST gives null where it does not convert.
