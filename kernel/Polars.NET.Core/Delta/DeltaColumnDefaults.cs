@@ -73,13 +73,15 @@ internal sealed class DeltaColumnDefaults
         BoundSparkExpression cast = DeltaConstraintCheck.Bind(
             $"CAST(({expression}) AS {type})", columns, SparkExpressionUse.Default, now, e => new DeltaException(Refused(e.Reason), e));
 
-        // Computed once, as the column's type: a value that does not fit fails here rather than at the first write.
+        // Computed once, as the column's type: a value that does not fit fails here rather than at the first write. Over one
+        // row: a failing computation that reads no row runs only where there are rows (none, nothing is computed).
         ExprHandle computed = DeltaConstraintCheck.ColumnValue(cast.Expr, type);
         try
         {
             using DataFrameHandle none = PolarsWrapper.DataFrameNew([]);
+            var oneRow = PolarsWrapper.LazySelect(PolarsWrapper.DataFrameToLazy(none), [PolarsWrapper.Alias(PolarsWrapper.Lit(0), "row")]);
             using DataFrameHandle result = PolarsWrapper.LazyCollect(
-                PolarsWrapper.LazySelect(PolarsWrapper.DataFrameToLazy(none), [PolarsWrapper.Alias(computed, "v")]), PlEngine.Auto);
+                PolarsWrapper.LazySelect(oneRow, [PolarsWrapper.Alias(computed, "v")]), PlEngine.Auto);
         }
         // The engine relays a failing conversion or arithmetic as .NET's own exception (see ManagedErrorRelay).
         catch (Exception e) when (e is PolarsException or ArithmeticException or InvalidCastException or FormatException)
