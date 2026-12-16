@@ -235,6 +235,17 @@ public static class Joins
         P((j, s) => j.Union(from x in s.Q join k in s.Y on x.K equals k.Id select new R4(x, k, null, null, null))), P((j, s) => j.Except(from x in s.Q join d in s.L on x.Id equals d.SaleId select new R4(x, null, null, d, null))),
         P((j, s) => j.Union(s.Q.LeftJoin(s.Y, x => x.K, k => k.Id, (x, k) => new R4(x, k, null, null, null)))), P((j, s) => j.Intersect(from x in s.Q from d in s.L.Where(d => d.SaleId == x.Id).DefaultIfEmpty() select new R4(x, null, null, d, null))),
         P((j, s) => j.Concat(j.Where(r => r.D == null)).Distinct()), P((j, s) => j.Except(j.Where(r => r.G != null && r.G.N > 1)).OrderBy(r => r.A.Id)),
+        // Zips: joined rows paired by position with themselves (shifted, reordered, filtered), tables, a group's results and
+        // other joins; the tuple and three-sequence forms; joined rows as the second sequence.
+        P((j, s) => j.Zip(j.Skip(1), (a, b) => new R4(a.A, b.B, a.C, b.D, a.G))), P((j, s) => j.Zip(j.OrderByDescending(r => r.A.Id).ThenBy(r => r.B == null ? -1 : r.B.Id), (a, b) => new R4(a.A, a.B, b.A, b.D, b.G))),
+        P((j, s) => j.Zip(j.Where(r => r.B != null), (a, b) => new R4(b.A, a.B, a.A, a.D, b.G))), P((j, s) => j.Zip(s.Q, (r, x) => new R4(r.A, r.B, x, r.D, r.G))),
+        P((j, s) => s.O.Zip(j, (z, r) => new R4(z, r.B, r.A, r.D, r.G))), P((j, s) => j.Zip(s.L.OrderBy(d => d.Amount).ThenBy(d => d.Id), (r, d) => new R4(r.A, r.B, r.C, d, r.G))),
+        P((j, s) => j.Zip(s.Y).Select(t => new R4(t.First.A, t.Second, t.First.C, t.First.D, t.First.G))), P((j, s) => j.Zip(s.Q, s.Y).Select(t => new R4(t.First.A, t.Third, t.Second, t.First.D, t.First.G))),
+        P((j, s) => j.Zip(s.Q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new GSum(g.Key, g.Count(), g.Sum(x => x.D), g.Max(x => x.N))), (r, g) => new R4(r.A, r.B, r.C, r.D, g))),
+        P((j, s) => j.Zip(from x in s.Q join d in s.L on x.Id equals d.SaleId select new { x, d }, (r, p) => new R4(r.A, r.B, p.x, p.d, r.G))),
+        P((j, s) => j.Zip(s.Q.LeftJoin(s.Y, x => x.K, k => k.Id, (x, k) => new { x, k }), (r, p) => new R4(p.x, p.k, r.A, r.D, r.G))),
+        P((j, s) => (from x in s.Q join k in s.Y on x.K equals k.Id select new R4(x, k, null, null, null)).Zip(j, (a, b) => new R4(a.A, a.B, b.A, b.D, b.G))),
+        P((j, s) => j.Zip(j.Select(r => r.D), (r, d) => new R4(r.A, r.B, r.C, d, r.G)).Where(r => r.D != null)), P((j, s) => j.Take(3).Zip(j.Reverse(), (a, b) => new R4(a.A, b.B, b.A, a.D, a.G))),
     ];
 
     private static readonly End[] Ends =
@@ -260,6 +271,11 @@ public static class Joins
         E((j, s) => j.Union(j.Where(r => r.B != null)).Count()), E((j, s) => j.Select(r => r.A.Id).Except(j.Where(r => r.D != null).Select(r => r.A.Id))),
         E((j, s) => j.Select(r => r.D == null ? (double?)null : r.D.Amount).Union(s.L.Select(d => (double?)d.Amount))), E((j, s) => j.Select(r => r.G).Intersect(j.Select(r => r.G))),
         E((j, s) => j.Select(r => new { r.A, r.B }).Except(s.Q.Select(x => new { A = x, B = (Shop?)null }))),
+        // Zips of what the joined rows hold.
+        E((j, s) => j.Zip(s.L, (r, d) => r.A.Id * 100 + d.Id)), E((j, s) => j.Select(r => r.A.Id).Zip(j.Select(r => r.B)).Count(t => t.Second != null)),
+        E((j, s) => j.Zip(j.Skip(1)).Select(t => new { A = t.First.A.Id, B = t.Second.A.Id, Same = t.First.B == t.Second.B })),
+        E((j, s) => j.Zip(s.Y, (r, k) => new { r.A.Id, k.Name, D = r.D == null ? -1.0 : r.D.Amount }).GroupBy(p => p.Name).Select(g => new { g.Key, N = g.Count(), S = g.Sum(p => p.D) })),
+        E((j, s) => j.Select(r => r.C).Zip(j.Select(r => r.G), j.Select(r => r.A.D))), E((j, s) => j.Zip(s.Q, (r, x) => r.A.K == x.K).Count(b => b)),
     ];
 
     private static Data Make(Random r)
