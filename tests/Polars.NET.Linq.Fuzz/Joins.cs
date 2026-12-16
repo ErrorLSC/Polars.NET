@@ -9,15 +9,18 @@ namespace Polars.NET.Linq.Fuzz;
 
 public record Line(int Id, int SaleId, int? ShopId, double Amount, string? Note);
 
-/// <summary>A row of joined tables: a sale, and a shop, another sale and a line each of which may be missing.</summary>
-public record R4(Sale A, Shop? B, Sale? C, Line? D);
+/// <summary>A row of a grouping's results: its key, count, a sum or extreme and another aggregate.</summary>
+public record GSum(int? K, int N, double D, int? M);
+
+/// <summary>A row of joined tables: a sale, and a shop, another sale, a line and a group's results each of which may be missing.</summary>
+public record R4(Sale A, Shop? B, Sale? C, Line? D, GSum? G);
 
 /// <summary>
-/// Combinations of joins over four tables: a sale row, then stages that each join one table into a place of the row (B a shop,
-/// C another sale, D a line), in one of several ways (Join, GroupJoin with DefaultIfEmpty, LeftJoin, a correlated SelectMany,
+/// Combinations of joins over four tables and the results of groupings: a sale row, then stages that each join one table into a
+/// place of the row (B a shop, C another sale, D a line, G a grouping's results), in one of several ways (Join, GroupJoin with DefaultIfEmpty, LeftJoin, a correlated SelectMany,
 /// with a condition beside the key, the first row of each, semi and anti joins) on one of several keys (plain, nullable, read from a
 /// place an earlier stage filled or left empty, composite), mixed with steps over the joined rows; or a query of several joins
-/// written in query syntax. Compared with LINQ to Objects in order. Usage: <c>joins &lt;seed&gt; &lt;count&gt; [show-refused]</c>,
+/// written in query syntax, also over groupings' results; ends that group again. Compared with LINQ to Objects in order. Usage: <c>joins &lt;seed&gt; &lt;count&gt; [show-refused]</c>,
 /// <c>joins-each &lt;seed&gt; &lt;times&gt; [show-refused]</c> for every stage and end alone.
 /// </summary>
 public static class Joins
@@ -37,31 +40,38 @@ public static class Joins
     /// <summary>Where the rows come from: one table, or several joined in query syntax.</summary>
     private static readonly Start[] Starts =
     [
-        B(s => s.Q.Select(x => new R4(x, null, null, null))),
-        B(s => from x in s.Q join k in s.Y on x.K equals k.Id join z in s.O on k.Id equals z.K select new R4(x, k, z, null)),
-        B(s => from x in s.Q join d in s.L on x.Id equals d.SaleId join k in s.Y on d.ShopId equals (int?)k.Id select new R4(x, k, null, d)),
-        B(s => from x in s.Q join k in s.Y on x.K equals k.Id into ks from k in ks.DefaultIfEmpty() join d in s.L on x.Id equals d.SaleId into ds from d in ds.DefaultIfEmpty() select new R4(x, k, null, d)),
-        B(s => from x in s.Q let w = x.K * 2 join z in s.O on w equals z.K where z.D > x.D select new R4(x, null, z, null)),
-        B(s => from x in s.Q from k in s.Y where k.Id == x.K || k.W == x.N select new R4(x, k, null, null)),
-        B(s => from x in s.Q join z in s.O on new { x.K, x.B } equals new { z.K, z.B } join k in s.Y on z.N equals k.W select new R4(x, k, z, null)),
-        B(s => from x in s.Q join k in s.Y on x.K equals k.Id into ks select new R4(x, ks.OrderBy(k => k.Id).FirstOrDefault(), null, null)),
-        B(s => from d in s.L join x in s.Q on d.SaleId equals x.Id join z in s.O on x.K equals z.K into zs from z in zs.DefaultIfEmpty() select new R4(x, null, z, d)),
-        B(s => from x in s.Q from d in s.L.Where(d => d.SaleId == x.Id).OrderByDescending(d => d.Amount).ThenBy(d => d.Id).Take(1) join k in s.Y on d.ShopId equals (int?)k.Id select new R4(x, k, null, d)),
-        B(s => s.Q.Join(s.O, x => x.K, z => z.K, (x, z) => new { x, z }).Join(s.Y, p => p.z.N, k => k.W, (p, k) => new R4(p.x, k, p.z, null))),
-        B(s => from x in s.Q join z in s.O on x.K equals z.K orderby z.Id, x.Id select new R4(x, null, z, null)),
-        B(s => from x in s.Q join k in s.Y on x.K equals k.Id group x by k into g from x in g select new R4(x, g.Key, null, null)),
-        B(s => from x in s.Q join z in s.Q on x.K equals z.K where x.Id < z.Id select new R4(x, null, z, null)),
-        B(s => from x in s.Q join z in s.O on x.K equals z.K join d in s.L on z.Id equals d.SaleId into ds select new R4(x, null, z, ds.OrderBy(d => d.Id).FirstOrDefault())),
-        B(s => from x in s.Q where s.Y.Any(k => k.Id == x.K) join d in s.L on x.Id equals d.SaleId select new R4(x, null, null, d)),
-        B(s => s.Q.RightJoin(s.Y, x => x.K, k => k.Id, (x, k) => new R4(x ?? Extra, k, null, null))),
-        B(s => from x in s.Q join k in s.Y on x.K equals k.Id let n = s.L.Count(d => d.ShopId == k.Id) where n > 0 join z in s.O on n equals z.K select new R4(x, k, z, null)),
-        B(s => from x in s.Q join z in s.O on x.Id equals z.Id join k in s.Y on z.K equals k.Id into ks from k in ks.DefaultIfEmpty() where k == null || k.W != null select new R4(x, k, z, null)),
-        B(s => s.Q.GroupJoin(s.L, x => x.Id, d => d.SaleId, (x, ds) => new { x, ds }).SelectMany(p => p.ds.DefaultIfEmpty(), (p, d) => new { p.x, d }).Join(s.Y, p => p.x.K, k => k.Id, (p, k) => new R4(p.x, k, null, p.d))),
-        B(s => from x in s.Q join d in s.L on x.Id equals d.SaleId into ds from d in ds.Where(d => d.Amount > 0.5).DefaultIfEmpty() select new R4(x, null, null, d)),
-        B(s => from k in s.Y join x in s.Q on k.Id equals x.K into xs from x in xs select new R4(x, k, xs.OrderByDescending(z => z.Id).First(), null)),
+        B(s => s.Q.Select(x => new R4(x, null, null, null, null))),
+        B(s => from x in s.Q join k in s.Y on x.K equals k.Id join z in s.O on k.Id equals z.K select new R4(x, k, z, null, null)),
+        B(s => from x in s.Q join d in s.L on x.Id equals d.SaleId join k in s.Y on d.ShopId equals (int?)k.Id select new R4(x, k, null, d, null)),
+        B(s => from x in s.Q join k in s.Y on x.K equals k.Id into ks from k in ks.DefaultIfEmpty() join d in s.L on x.Id equals d.SaleId into ds from d in ds.DefaultIfEmpty() select new R4(x, k, null, d, null)),
+        B(s => from x in s.Q let w = x.K * 2 join z in s.O on w equals z.K where z.D > x.D select new R4(x, null, z, null, null)),
+        B(s => from x in s.Q from k in s.Y where k.Id == x.K || k.W == x.N select new R4(x, k, null, null, null)),
+        B(s => from x in s.Q join z in s.O on new { x.K, x.B } equals new { z.K, z.B } join k in s.Y on z.N equals k.W select new R4(x, k, z, null, null)),
+        B(s => from x in s.Q join k in s.Y on x.K equals k.Id into ks select new R4(x, ks.OrderBy(k => k.Id).FirstOrDefault(), null, null, null)),
+        B(s => from d in s.L join x in s.Q on d.SaleId equals x.Id join z in s.O on x.K equals z.K into zs from z in zs.DefaultIfEmpty() select new R4(x, null, z, d, null)),
+        B(s => from x in s.Q from d in s.L.Where(d => d.SaleId == x.Id).OrderByDescending(d => d.Amount).ThenBy(d => d.Id).Take(1) join k in s.Y on d.ShopId equals (int?)k.Id select new R4(x, k, null, d, null)),
+        B(s => s.Q.Join(s.O, x => x.K, z => z.K, (x, z) => new { x, z }).Join(s.Y, p => p.z.N, k => k.W, (p, k) => new R4(p.x, k, p.z, null, null))),
+        B(s => from x in s.Q join z in s.O on x.K equals z.K orderby z.Id, x.Id select new R4(x, null, z, null, null)),
+        B(s => from x in s.Q join k in s.Y on x.K equals k.Id group x by k into g from x in g select new R4(x, g.Key, null, null, null)),
+        B(s => from x in s.Q join z in s.Q on x.K equals z.K where x.Id < z.Id select new R4(x, null, z, null, null)),
+        B(s => from x in s.Q join z in s.O on x.K equals z.K join d in s.L on z.Id equals d.SaleId into ds select new R4(x, null, z, ds.OrderBy(d => d.Id).FirstOrDefault(), null)),
+        B(s => from x in s.Q where s.Y.Any(k => k.Id == x.K) join d in s.L on x.Id equals d.SaleId select new R4(x, null, null, d, null)),
+        B(s => s.Q.RightJoin(s.Y, x => x.K, k => k.Id, (x, k) => new R4(x ?? Extra, k, null, null, null))),
+        B(s => from x in s.Q join k in s.Y on x.K equals k.Id let n = s.L.Count(d => d.ShopId == k.Id) where n > 0 join z in s.O on n equals z.K select new R4(x, k, z, null, null)),
+        B(s => from x in s.Q join z in s.O on x.Id equals z.Id join k in s.Y on z.K equals k.Id into ks from k in ks.DefaultIfEmpty() where k == null || k.W != null select new R4(x, k, z, null, null)),
+        B(s => s.Q.GroupJoin(s.L, x => x.Id, d => d.SaleId, (x, ds) => new { x, ds }).SelectMany(p => p.ds.DefaultIfEmpty(), (p, d) => new { p.x, d }).Join(s.Y, p => p.x.K, k => k.Id, (p, k) => new R4(p.x, k, null, p.d, null))),
+        B(s => from x in s.Q join d in s.L on x.Id equals d.SaleId into ds from d in ds.Where(d => d.Amount > 0.5).DefaultIfEmpty() select new R4(x, null, null, d, null)),
+        B(s => from k in s.Y join x in s.Q on k.Id equals x.K into xs from x in xs select new R4(x, k, xs.OrderByDescending(z => z.Id).First(), null, null)),
+        // Groups' results joined to tables.
+        B(s => from g in s.Q.GroupBy(x => x.K).Select(g => new GSum(g.Key, g.Count(), g.Sum(x => x.D), g.Max(x => x.N))) join x in s.Q on g.K equals (int?)x.K select new R4(x, null, null, null, g)),
+        B(s => from t in (from x in s.Q join k in s.Y on x.K equals k.Id group x by k.Id into g select new GSum(g.Key, g.Count(), g.Sum(x => x.D), g.Max(x => x.N))) join k in s.Y on t.K equals (int?)k.Id join x in s.Q on k.Id equals x.K select new R4(x, k, null, null, t)),
+        B(s => from k in s.Y join t in s.L.GroupBy(d => d.ShopId).Select(g => new GSum(g.Key, g.Count(), g.Sum(d => d.Amount), g.Max(d => (int?)d.SaleId))) on (int?)k.Id equals t.K join x in s.Q on t.M equals (int?)x.Id select new R4(x, k, null, null, t)),
+        B(s => from x in s.Q join t in s.O.GroupBy(z => z.N).Where(g => g.Count() > 1).Select(g => new GSum(g.Key, g.Count(), g.Max(z => z.D), g.Min(z => (int?)z.K))) on x.N equals t.K into ts from t in ts.DefaultIfEmpty() select new R4(x, null, null, null, t)),
+        B(s => from t in s.Q.GroupBy(x => x.E).Select(g => new GSum((int)g.Key, g.Count(), g.Sum(x => x.D), g.Sum(x => x.N))) from x in s.Q.Where(x => (int)x.E == t.K).OrderBy(x => x.Id).Take(1) select new R4(x, null, null, null, t)),
+        B(s => from x in s.Q join t in s.Q.GroupBy(x => new { x.K, x.B }).Select(g => new GSum(g.Key.K, g.Count(), g.Sum(x => x.D), g.Key.B ? 1 : 0)) on new { x.K, B = x.B ? 1 : 0 } equals new { K = t.K ?? -1, B = t.M ?? -1 } select new R4(x, null, null, null, t)),
     ];
 
-    private enum Way { Inner, GroupLeft, LeftJoin, Correlated, Theta, Lateral, Semi, Anti }
+    internal enum Way { Inner, GroupLeft, LeftJoin, Correlated, Theta, Lateral, Semi, Anti }
 
     /// <summary>The stages that join a table into one place of the row on one key, in every way the key allows.</summary>
     private static IEnumerable<Stage> Ways<T, K>((string Name, Func<Src, IQueryable<T>> Of)[] tables, Expression<Func<R4, K>> outer, Expression<Func<T, K>> inner,
@@ -81,8 +91,9 @@ public static class Joins
             }
     }
 
-    private static IQueryable<R4> Join<T, K>(Way way, IQueryable<R4> rows, IQueryable<T> table, Expression<Func<R4, K>> outer, Expression<Func<T, K>> inner,
-        Expression<Func<R4, T, R4>> make, Expression<Func<T, int>> order, Expression<Func<R4, T, bool>> theta, bool captured)
+    /// <summary>The rows joined with a table in one way: the stages of this fuzzer and of <see cref="Stars"/>.</summary>
+    internal static IQueryable<TR> Join<TR, T, K>(Way way, IQueryable<TR> rows, IQueryable<T> table, Expression<Func<TR, K>> outer, Expression<Func<T, K>> inner,
+        Expression<Func<TR, T, TR>> make, Expression<Func<T, int>> order, Expression<Func<TR, T, bool>> theta, bool captured)
     {
         var r = outer.Parameters[0];
         var t = inner.Parameters[0];
@@ -99,20 +110,20 @@ public static class Joins
                 var pairs = rows.GroupJoin(table, outer, inner, (row, ts) => new { row, ts });
                 return pairs.SelectMany(p => p.ts.DefaultIfEmpty(), Inlined(pairs, p => p.row, make));
             case Way.Correlated or Way.Theta:
-                return rows.SelectMany(Expression.Lambda<Func<R4, IEnumerable<T>>>(where, r), make);
+                return rows.SelectMany(Expression.Lambda<Func<TR, IEnumerable<T>>>(where, r), make);
             case Way.Lateral:
                 var first = Expression.Call(typeof(Queryable), nameof(Queryable.Take), [typeof(T)],
                     Expression.Call(typeof(Queryable), nameof(Queryable.OrderBy), [typeof(T), typeof(int)], where, Expression.Quote(order)), Expression.Constant(1));
-                return rows.SelectMany(Expression.Lambda<Func<R4, IEnumerable<T>>>(first, r), make);
+                return rows.SelectMany(Expression.Lambda<Func<TR, IEnumerable<T>>>(first, r), make);
             default:
                 Expression any = Expression.Call(typeof(Queryable), nameof(Queryable.Any), [typeof(T)], source, Expression.Quote(Expression.Lambda<Func<T, bool>>(matches, t)));
-                return rows.Where(Expression.Lambda<Func<R4, bool>>(way == Way.Semi ? any : Expression.Not(any), r));
+                return rows.Where(Expression.Lambda<Func<TR, bool>>(way == Way.Semi ? any : Expression.Not(any), r));
         }
     }
 
     /// <summary><c>(x, t) =&gt; make(row(x), t)</c>: the result made of the row a pair holds.</summary>
-    private static Expression<Func<X, T, R4>> Inlined<X, T>(IQueryable<X> pairs, Expression<Func<X, R4>> row, Expression<Func<R4, T, R4>> make) =>
-        Expression.Lambda<Func<X, T, R4>>(Replaced(make.Body, (make.Parameters[0], row.Body)), row.Parameters[0], make.Parameters[1]);
+    private static Expression<Func<X, T, TR>> Inlined<X, TR, T>(IQueryable<X> pairs, Expression<Func<X, TR>> row, Expression<Func<TR, T, TR>> make) =>
+        Expression.Lambda<Func<X, T, TR>>(Replaced(make.Body, (make.Parameters[0], row.Body)), row.Parameters[0], make.Parameters[1]);
 
     private static Expression Replaced(Expression body, params (ParameterExpression From, Expression To)[] map) => new Replacer(map).Visit(body);
 
@@ -143,32 +154,52 @@ public static class Joins
         ("l.OrderBy(d => d.Amount).ThenBy(d => d.Id).Skip(1)", s => s.L.OrderBy(d => d.Amount).ThenBy(d => d.Id).Skip(1)),
     ];
 
+    /// <summary>The results of groupings: on keys of every kind (a nullable key with a null group, a composite, an enum, a date, a
+    /// string), with a condition on the groups, the first groups, distinct results, groups of joined rows.</summary>
+    private static readonly (string Name, Func<Src, IQueryable<GSum>> Of)[] Groups =
+    [
+        ("q.GroupBy(x => x.K)", s => s.Q.GroupBy(x => x.K).Select(g => new GSum(g.Key, g.Count(), g.Sum(x => x.D), g.Max(x => x.N)))),
+        ("q.GroupBy(x => x.N)", s => s.Q.GroupBy(x => x.N).Select(g => new GSum(g.Key, g.Count(), g.Sum(x => x.D), g.Min(x => (int?)x.K)))),
+        ("o.GroupBy(z => new { z.K, z.B }).Where(g => g.Count() > 1)", s => s.O.GroupBy(z => new { z.K, z.B }).Where(g => g.Count() > 1).Select(g => new GSum(g.Key.K, g.Count(), g.Max(z => z.D), g.Key.B ? 1 : 0))),
+        ("o.GroupBy(z => z.E)", s => s.O.GroupBy(z => z.E).Select(g => new GSum((int)g.Key, g.Count(), g.Average(z => z.D), g.Sum(z => z.N)))),
+        ("q.GroupBy(x => x.Day).OrderByDescending(t => t.N).ThenBy(t => t.K).Take(2)", s => s.Q.GroupBy(x => x.Day).Select(g => new GSum(g.Key.Day, g.Count(), g.Sum(x => x.D), g.Max(x => x.N))).OrderByDescending(t => t.N).ThenBy(t => t.K).Take(2)),
+        ("q.GroupBy(x => x.S).Distinct()", s => s.Q.GroupBy(x => x.S).Select(g => new GSum(g.Key.Length, g.Count(), 0, (int?)null)).Distinct()),
+        ("l.GroupBy(d => d.ShopId)", s => s.L.GroupBy(d => d.ShopId).Select(g => new GSum(g.Key, g.Count(), g.Sum(d => d.Amount), g.Max(d => (int?)d.SaleId)))),
+        ("q join y group by k.Id", s => from x in s.Q join k in s.Y on x.K equals k.Id group x by k.Id into g select new GSum(g.Key, g.Count(), g.Sum(x => x.D), g.Max(x => x.N))),
+    ];
+
     private static readonly Stage[] Attach =
     [
         // B, a shop.
-        .. Ways(Shops, r => r.A.K, k => k.Id, (r, k) => new R4(r.A, k, r.C, r.D), k => k.Id, (r, k) => k.Name != r.A.S, true),
-        .. Ways(Shops, r => r.A.N, k => k.W, (r, k) => new R4(r.A, k, r.C, r.D), k => k.Id, (r, k) => k.Id >= r.A.K, true),
-        .. Ways(Shops, r => r.C == null ? (int?)null : r.C.K, k => (int?)k.Id, (r, k) => new R4(r.A, k, r.C, r.D), k => k.Id, (r, k) => k.W != r.A.N, true),
-        .. Ways(Shops, r => r.D == null ? null : r.D.ShopId, k => (int?)k.Id, (r, k) => new R4(r.A, k, r.C, r.D), k => k.Id, (r, k) => r.D!.Amount < k.Id + 1, true),
-        .. Ways(Shops, r => new { K = r.A.K, B = r.A.B }, k => new { K = k.Id, B = k.W != null }, (r, k) => new R4(r.A, k, r.C, r.D), k => k.Id, (r, k) => true, false),
-        .. Ways(Shops, r => r.A.T, k => k.Name, (r, k) => new R4(r.A, k, r.C, r.D), k => k.Id, (r, k) => k.W != null, true),
+        .. Ways(Shops, r => r.A.K, k => k.Id, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => k.Name != r.A.S, true),
+        .. Ways(Shops, r => r.A.N, k => k.W, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => k.Id >= r.A.K, true),
+        .. Ways(Shops, r => r.C == null ? (int?)null : r.C.K, k => (int?)k.Id, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => k.W != r.A.N, true),
+        .. Ways(Shops, r => r.D == null ? null : r.D.ShopId, k => (int?)k.Id, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => r.D!.Amount < k.Id + 1, true),
+        .. Ways(Shops, r => new { K = r.A.K, B = r.A.B }, k => new { K = k.Id, B = k.W != null }, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => true, false),
+        .. Ways(Shops, r => r.A.T, k => k.Name, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => k.W != null, true),
         // C, another sale.
-        .. Ways(Sales, r => r.A.D, z => z.D, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.Id > r.A.Id, true),
-        .. Ways(Sales, r => r.A.E, z => z.E, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.K != r.A.K, true),
-        .. Ways(Sales, r => r.A.Day, z => z.Day, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => true, true),
-        .. Ways(Sales, r => r.A.S, z => z.S, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.T == r.A.T, true),
-        .. Ways(Sales, r => r.A.K, z => z.K, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.Id != r.A.Id, true),
-        .. Ways(Sales, r => r.A.N, z => z.N, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.D > r.A.D, true),
-        .. Ways(Sales, r => r.B == null ? (int?)null : r.B.Id, z => (int?)z.K, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.T != r.B!.Name, true),
-        .. Ways(Sales, r => r.D == null ? (int?)null : r.D.SaleId, z => (int?)z.Id, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => z.E != r.A.E, true),
-        .. Ways(Sales, r => new { r.A.K, r.A.E }, z => new { z.K, z.E }, (r, z) => new R4(r.A, r.B, z, r.D), z => z.Id, (r, z) => true, false),
+        .. Ways(Sales, r => r.A.D, z => z.D, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.Id > r.A.Id, true),
+        .. Ways(Sales, r => r.A.E, z => z.E, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.K != r.A.K, true),
+        .. Ways(Sales, r => r.A.Day, z => z.Day, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => true, true),
+        .. Ways(Sales, r => r.A.S, z => z.S, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.T == r.A.T, true),
+        .. Ways(Sales, r => r.A.K, z => z.K, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.Id != r.A.Id, true),
+        .. Ways(Sales, r => r.A.N, z => z.N, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.D > r.A.D, true),
+        .. Ways(Sales, r => r.B == null ? (int?)null : r.B.Id, z => (int?)z.K, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.T != r.B!.Name, true),
+        .. Ways(Sales, r => r.D == null ? (int?)null : r.D.SaleId, z => (int?)z.Id, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.E != r.A.E, true),
+        .. Ways(Sales, r => new { r.A.K, r.A.E }, z => new { z.K, z.E }, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => true, false),
         // D, a line.
-        .. Ways(Lines, r => r.A.D, d => d.Amount, (r, d) => new R4(r.A, r.B, r.C, d), d => d.Id, (r, d) => d.SaleId != r.A.Id, true),
-        .. Ways(Lines, r => r.A.T, d => d.Note, (r, d) => new R4(r.A, r.B, r.C, d), d => d.Id, (r, d) => d.ShopId != null, true),
-        .. Ways(Lines, r => r.A.Id, d => d.SaleId, (r, d) => new R4(r.A, r.B, r.C, d), d => d.Id, (r, d) => d.Amount >= r.A.D, true),
-        .. Ways(Lines, r => r.C == null ? (int?)null : r.C.Id, d => (int?)d.SaleId, (r, d) => new R4(r.A, r.B, r.C, d), d => d.Id, (r, d) => d.Note != r.A.T, true),
-        .. Ways(Lines, r => r.B == null ? (int?)null : r.B.Id, d => d.ShopId, (r, d) => new R4(r.A, r.B, r.C, d), d => d.Id, (r, d) => d.SaleId != r.A.Id, true),
-        .. Ways(Lines, r => new { S = r.A.Id, H = r.B == null ? -1 : r.B.Id }, d => new { S = d.SaleId, H = d.ShopId ?? -1 }, (r, d) => new R4(r.A, r.B, r.C, d), d => d.Id, (r, d) => true, false),
+        .. Ways(Lines, r => r.A.D, d => d.Amount, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.SaleId != r.A.Id, true),
+        .. Ways(Lines, r => r.A.T, d => d.Note, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.ShopId != null, true),
+        .. Ways(Lines, r => r.A.Id, d => d.SaleId, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.Amount >= r.A.D, true),
+        .. Ways(Lines, r => r.C == null ? (int?)null : r.C.Id, d => (int?)d.SaleId, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.Note != r.A.T, true),
+        .. Ways(Lines, r => r.B == null ? (int?)null : r.B.Id, d => d.ShopId, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.SaleId != r.A.Id, true),
+        .. Ways(Lines, r => new { S = r.A.Id, H = r.B == null ? -1 : r.B.Id }, d => new { S = d.SaleId, H = d.ShopId ?? -1 }, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => true, false),
+        // G, a group's results.
+        .. Ways(Groups, r => (int?)r.A.K, g => g.K, (r, g) => new R4(r.A, r.B, r.C, r.D, g), g => g.N, (r, g) => g.N > 1, true),
+        .. Ways(Groups, r => r.A.N, g => g.M, (r, g) => new R4(r.A, r.B, r.C, r.D, g), g => g.N, (r, g) => g.D != r.A.D, true),
+        .. Ways(Groups, r => r.C == null ? (int?)null : r.C.K, g => g.K, (r, g) => new R4(r.A, r.B, r.C, r.D, g), g => g.N, (r, g) => g.K != r.A.K, true),
+        .. Ways(Groups, r => r.A.K, g => g.N, (r, g) => new R4(r.A, r.B, r.C, r.D, g), g => g.N, (r, g) => g.M != r.A.N, true),
+        .. Ways(Groups, r => new { K = r.A.K, B = 1 }, g => new { K = g.K ?? -1, B = g.N > 1 ? 1 : 0 }, (r, g) => new R4(r.A, r.B, r.C, r.D, g), g => g.N, (r, g) => true, false),
     ];
 
     /// <summary>Steps over the joined rows.</summary>
@@ -179,16 +210,21 @@ public static class Joins
         P((j, s) => j.Where(r => s.L.Any(d => d.SaleId == r.A.Id && d.ShopId == (r.B == null ? (int?)null : r.B.Id)))), P((j, s) => j.Where(r => s.O.Count(z => z.K == r.A.K) > (r.C == null ? 0 : 1))),
         P((j, s) => j.OrderBy(r => r.B == null ? -1 : r.B.Id).ThenBy(r => r.A.Id).ThenBy(r => r.C == null ? -1 : r.C.Id).ThenBy(r => r.D == null ? -1 : r.D.Id)), P((j, s) => j.OrderByDescending(r => r.A.Id)),
         P((j, s) => j.OrderBy(r => r.D == null ? (double?)null : r.D.Amount)), P((j, s) => j.Distinct()), P((j, s) => j.DistinctBy(r => r.B)), P((j, s) => j.DistinctBy(r => new { r.A.K, C = r.C == null })),
-        P((j, s) => j.Take(4)), P((j, s) => j.Skip(1)), P((j, s) => j.Where((r, i) => i % 2 == 0)), P((j, s) => j.Select(r => new R4(r.A, null, r.C, r.D))), P((j, s) => j.Select(r => new R4(r.C ?? r.A, r.B, r.A, r.D))),
+        P((j, s) => j.Take(4)), P((j, s) => j.Skip(1)), P((j, s) => j.Where((r, i) => i % 2 == 0)), P((j, s) => j.Select(r => new R4(r.A, null, r.C, r.D, r.G))), P((j, s) => j.Select(r => new R4(r.C ?? r.A, r.B, r.A, r.D, r.G))),
         P((j, s) => j.GroupBy(r => r.B).SelectMany(g => g.Take(2))), P((j, s) => j.Concat(j)), P((j, s) => j.Where(r => r.D == null || r.B == null || r.D.ShopId == r.B.Id)),
-        P((j, s) => from r in j join k in s.Y on r.A.K equals k.Id select new R4(r.A, k, r.C, r.D)), P((j, s) => from r in j let c = r.C ?? r.A where c.K > 0 select new R4(r.A, r.B, c, r.D)),
-        P((j, s) => j.Join(j, a => a.A.Id, b => b.A.Id, (a, b) => new R4(a.A, b.B, a.C, b.D))), P((j, s) => from a in j join b in j on a.B equals b.B select new R4(a.A, a.B, b.A, a.D)),
-        P((j, s) => j.GroupBy(r => r.A.K).Select(g => new R4(g.OrderBy(r => r.A.Id).First().A, null, g.OrderByDescending(r => r.A.Id).First().A, null))),
-        P((j, s) => j.GroupBy(r => r.B).Select(g => new R4(g.OrderBy(r => r.A.Id).Last().A, g.Key, null, null))),
-        P((j, s) => j.RightJoin(s.Y, r => r.A.K, k => k.Id, (r, k) => new R4(r == null ? Extra : r.A, k, r == null ? null : r.C, r == null ? null : r.D))),
-        P((j, s) => from r in j join d in s.L on r.A.Id equals d.SaleId into ds select new R4(r.A, r.B, r.C, ds.OrderByDescending(d => d.Amount).ThenBy(d => d.Id).FirstOrDefault())),
-        P((j, s) => j.Where(r => r.C != null && r.B != null && r.C.K == r.B.Id)), P((j, s) => j.SelectMany(r => s.Y.Where(k => k.Id == r.A.K || k.W == r.A.N), (r, k) => new R4(r.A, k, r.C, r.D))),
-        P((j, s) => j.OrderBy(r => r.C == null ? "" : r.C.S).ThenBy(r => r.A.Id).Skip(1).Take(5)), P((j, s) => j.Select(r => new R4(r.A, r.B, r.D == null ? null : r.A, r.D))),
+        P((j, s) => from r in j join k in s.Y on r.A.K equals k.Id select new R4(r.A, k, r.C, r.D, r.G)), P((j, s) => from r in j let c = r.C ?? r.A where c.K > 0 select new R4(r.A, r.B, c, r.D, r.G)),
+        P((j, s) => j.Join(j, a => a.A.Id, b => b.A.Id, (a, b) => new R4(a.A, b.B, a.C, b.D, a.G))), P((j, s) => from a in j join b in j on a.B equals b.B select new R4(a.A, a.B, b.A, a.D, a.G)),
+        P((j, s) => j.GroupBy(r => r.A.K).Select(g => new R4(g.OrderBy(r => r.A.Id).First().A, null, g.OrderByDescending(r => r.A.Id).First().A, null, null))),
+        P((j, s) => j.GroupBy(r => r.B).Select(g => new R4(g.OrderBy(r => r.A.Id).Last().A, g.Key, null, null, null))),
+        P((j, s) => j.RightJoin(s.Y, r => r.A.K, k => k.Id, (r, k) => new R4(r == null ? Extra : r.A, k, r == null ? null : r.C, r == null ? null : r.D, r == null ? null : r.G))),
+        P((j, s) => from r in j join d in s.L on r.A.Id equals d.SaleId into ds select new R4(r.A, r.B, r.C, ds.OrderByDescending(d => d.Amount).ThenBy(d => d.Id).FirstOrDefault(), r.G)),
+        P((j, s) => j.Where(r => r.C != null && r.B != null && r.C.K == r.B.Id)), P((j, s) => j.SelectMany(r => s.Y.Where(k => k.Id == r.A.K || k.W == r.A.N), (r, k) => new R4(r.A, k, r.C, r.D, r.G))),
+        P((j, s) => j.OrderBy(r => r.C == null ? "" : r.C.S).ThenBy(r => r.A.Id).Skip(1).Take(5)), P((j, s) => j.Select(r => new R4(r.A, r.B, r.D == null ? null : r.A, r.D, r.G))),
+        // Groups of the joined rows joined back to them, and steps reading a group's results.
+        P((j, s) => from r in j join t in j.GroupBy(r => r.B == null ? -1 : r.B.Id).Select(g => new GSum(g.Key, g.Count(), g.Sum(r => r.A.D), g.Max(r => r.A.N))) on (int?)(r.B == null ? -1 : r.B.Id) equals t.K select new R4(r.A, r.B, r.C, r.D, t)),
+        P((j, s) => j.Where(r => r.G == null || r.G.N > 1)), P((j, s) => j.Select(r => new R4(r.A, r.B, r.C, r.D, null))),
+        P((j, s) => j.Where(r => s.Q.GroupBy(x => x.K).Where(g => g.Key == r.A.K).Select(g => g.Count()).FirstOrDefault() > 1)),
+        P((j, s) => from r in j join t in s.L.GroupBy(d => d.SaleId).Select(g => new GSum(g.Key, g.Count(), g.Max(d => d.Amount), g.Count(d => d.Note != null))) on (int?)r.A.Id equals t.K into ts from t in ts.DefaultIfEmpty() select new R4(r.A, r.B, r.C, r.D, t)),
     ];
 
     private static readonly End[] Ends =
@@ -204,6 +240,10 @@ public static class Joins
         E((j, s) => from r in j join k in s.Y on r.A.N equals k.W into ks select new { r.A.Id, N = ks.Count(), F = ks.Select(k => k.Name).FirstOrDefault() }),
         E((j, s) => j.Select(r => new { r.A.Id, r.B, r.D })), E((j, s) => j.Where(r => r.B != null).Select(r => r.B!).GroupBy(k => k.Name).Select(g => new { g.Key, N = g.Count() })),
         E((j, s) => j.Select(r => r.D == null ? r.A.D : r.D.Amount).DefaultIfEmpty(-1).Max()), E((j, s) => j.OrderBy(r => r.A.Id).ThenBy(r => r.B == null ? -1 : r.B.Id).Select(r => r.A.Id).Distinct()),
+        // Groups again after joins with groups' results.
+        E((j, s) => j.Where(r => r.G != null).GroupBy(r => r.G.N).Select(g => new { g.Key, C = g.Count(), S = g.Sum(r => r.G.D) })), E((j, s) => j.Sum(r => r.G == null ? 0 : r.G.N)),
+        E((j, s) => j.GroupBy(r => r.G).Select(g => new { g.Key, N = g.Count() })), E((j, s) => j.Select(r => new { r.A.Id, G = r.G == null ? (int?)null : r.G.K, M = r.G == null ? null : r.G.M })),
+        E((j, s) => from r in j group r by r.A.K into g join t in s.Q.GroupBy(x => x.K).Select(h => new { h.Key, N = h.Count() }) on g.Key equals t.Key select new { g.Key, N = g.Count(), T = t.N }),
     ];
 
     private static Data Make(Random r)

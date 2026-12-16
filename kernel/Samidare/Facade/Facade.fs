@@ -168,7 +168,7 @@ type QueryCompiler =
                                     else
                                         resolved
                                         |> CommonSubexpressions.apply
-                                        |> CommonSubplanSharing.apply scope.Backend compiled.Sources
+                                        |> OptimizerProbe.watchedBy "CommonSubplanSharing" OptimizerProbe.sharesMore (CommonSubplanSharing.apply scope.Backend compiled.Sources)
                                         |> LogicalOptimizer.optimizeComplete
                                             Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
                                             Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
