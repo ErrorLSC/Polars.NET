@@ -334,17 +334,24 @@ module internal NumericTranslator =
                 let cond = ScalarExpr.Binary(BinaryOp.LtEq, l, r)
                 let minimum = ScalarExpr.Conditional(cond, l, r)
                 // Math.Min is NaN when either operand is (the engine orders NaN above every number, so `<=` alone
-                // would pick the number); NaN + x is NaN.
+                // would pick the number); NaN + x is NaN. Of two equal zeros it is the negative one.
                 if NaNSemantics.isFloatingClrType x.Type then
                     let eitherNaN = ScalarExpr.Binary(BinaryOp.Or, ScalarExpr.Unary(UnaryOp.IsNan, l), ScalarExpr.Unary(UnaryOp.IsNan, r))
-                    ScalarExpr.Conditional(eitherNaN, ScalarExpr.Binary(BinaryOp.Add, l, r), minimum)
+                    let ofEqual = ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ l ], LogicalTypes.Boolean), l, r)
+                    ScalarExpr.Conditional(eitherNaN, ScalarExpr.Binary(BinaryOp.Add, l, r), ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, l, r), ofEqual, minimum))
                 else
                     minimum)
         | "Max", [ x; y ] ->
             t2 x y
             |> Option.map (fun (l, r) ->
                 let cond = ScalarExpr.Binary(BinaryOp.GtEq, l, r)
-                ScalarExpr.Conditional(cond, l, r))
+                let maximum = ScalarExpr.Conditional(cond, l, r)
+                // The engine orders NaN above every number, as Math.Max returns it; of two equal zeros Max is the positive one.
+                if NaNSemantics.isFloatingClrType x.Type then
+                    let ofEqual = ScalarExpr.Conditional(ScalarExpr.Function(ScalarFunction.SignBit, [ l ], LogicalTypes.Boolean), r, l)
+                    ScalarExpr.Conditional(ScalarExpr.Binary(BinaryOp.Eq, l, r), ofEqual, maximum)
+                else
+                    maximum)
         | "Clamp", [ valExpr; minExpr; maxExpr ] ->
             match t1 valExpr, t1 minExpr, t1 maxExpr with
             | Some v, Some mn, Some mx -> Some(ScalarExpr.Function(ScalarFunction.Clamp, [ v; mn; mx ], LogicalType.Unknown))

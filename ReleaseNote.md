@@ -460,6 +460,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * `Math.Pow` and `MathF.Pow` gave other values than .NET for a constant exponent, silently: the engine takes 0.5 as a square root (`Math.Pow(double.NegativeInfinity, 0.5)` was NaN, not infinity; `Math.Pow(-0.0, 0.5)` was -0) and 2 to 9 as repeated products, rounded at every step (the last digit of `Math.Pow(x, 3)` could differ). Both are the C library's pow, as .NET's.
 * `Math.Log(a, newBase)` gave an infinity or a zero where .NET gives NaN: a base of 1, and a base of 0 or +Infinity (unless `a` is 1).
 * `BitOperations.PopCount`, `LeadingZeroCount` and `TrailingZeroCount` gave an unsigned number, as the engine counts: `-BitOperations.PopCount(x)` failed the query. They give an `int`, as .NET.
+* `Math.Max` and `Math.Min` of two zeros of opposite signs gave the first, where .NET's `Max` gives `+0` and `Min` `-0`, silently (`Math.Atan2(0, Math.Max(-0.0, 0.0))` gave π).
 * `Math.Log10` and `Math.Log2` were a unit in the last place off for some values (`Math.Log10(1000)` gave 2.9999999999999996): the engine divides natural logarithms. They are the C runtime's, as .NET's.
 * A text constant holding a NUL character (`"a\0b"`, `(char)0`) lost everything from the NUL on.
 * The totals of a `TimeSpan` (`TotalSeconds`, `TotalHours`, ...) were a unit in the last place off for some values (the engine multiplies microseconds by 1e-6); they are .NET's ticks divided by the unit's.
