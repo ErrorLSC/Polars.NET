@@ -108,8 +108,12 @@ module UnionAggregateFlatteningTests =
         assertUnchanged (outer (union (left [ "a", agg AggKind.Sum "l_x" ]) (right [ "a", agg AggKind.Sum "r_x" ])) [ "a", agg AggKind.Sum "a" ])
 
     [<Fact>]
-    let ``A plain sum beside a branch's zero is left alone`` () =
-        assertUnchanged (outer (union (left [ "a", agg AggKind.Sum "l_v" ]) (right [ "a", zero ])) [ "a", agg AggKind.Sum "a" ])
+    let ``A plain sum beside a branch's zero merges, as a sum over no values is 0`` () =
+        let plan = outer (union (left [ "a", agg AggKind.Sum "l_v" ]) (right [ "a", zero ])) [ "a", agg AggKind.Sum "a" ]
+
+        let expected =
+            outer (union (projectLeft [ "__fu0", col "l_v" ]) (projectRight [ "__fu0", nullInt ])) [ "a", ScalarExpr.Coalesce [ agg AggKind.Sum "__fu0"; zero ] ]
+        Assert.Equal(expected, UnionAggregateFlattening.apply plan)
 
     [<Fact>]
     let ``A nonzero literal under a sum is left alone`` () =

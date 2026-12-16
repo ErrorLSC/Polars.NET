@@ -12,8 +12,9 @@ open Kaminari.Samidare.IR
 /// Groups keep their order of first appearance, since the first row of a group in a branch is also the first row of
 /// that branch's inner group. Only aggregates that merge exactly are rewritten, and any other leaves the plan alone:
 /// - An outer Sum of inner Sums, over integers or decimals. Floating sums round differently in another order.
-/// - An outer Sum whose branches are `COALESCE(SUM(x), 0)` or the literal 0. A branch's 0 adds nothing, so the
-///   branch passes NULL, and the COALESCE moves outside so a group still sums to 0 rather than NULL.
+/// - An outer Sum whose branches are inner Sums, `COALESCE(SUM(x), 0)` or the literal 0 (LINQ's channels:
+///   `new { k, P = g.Sum(..), Q = 0m }`). A branch's 0 adds nothing, so the branch passes NULL, and the COALESCE moves
+///   outside so a group still sums to 0 rather than NULL.
 /// - An outer SumOrNull of inner SumOrNulls, `COALESCE(SUM_OR_NULL(x), 0)` or 0, over integers or decimals. A branch
 ///   then passes its values as they are, `COALESCE(x, 0)` or 0, so a group a branch's 0 reaches still sums to a value,
 ///   and one only null values reach to NULL.
@@ -139,10 +140,8 @@ module internal UnionAggregateFlattening =
                     Some(arguments, id)
                 elif parts |> List.forall isPlain then
                     Some(arguments, id)
-                elif parts |> List.exists isPlain then
-                    // A plain Sum may be NULL where a branch's 0 is not, so the two do not merge on every backend.
-                    None
                 else
+                    // Sum is 0 over no values (SEMANTICS.md, Aggregates): a branch's plain Sum mixes with another's 0.
                     let zero =
                         parts
                         |> List.pick (function

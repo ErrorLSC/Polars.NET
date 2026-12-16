@@ -218,6 +218,22 @@ public class LinqRelationalRewriteParityTests
     }
 
     [Fact]
+    public void Channels_summed_beside_a_zero_merge_into_one_grouping()
+    {
+        using var df = DataFrame.FromRows(Sales);
+
+        var query = df.AsQueryable(Sales).Where(s => s.Date < 5).GroupBy(s => s.Customer).Select(g => new { g.Key, A = g.Sum(s => s.Amount), B = 0m })
+            .Concat(df.AsQueryable(Sales).Where(s => s.Date >= 5).GroupBy(s => s.Customer).Select(g => new { g.Key, A = 0m, B = g.Sum(s => s.Amount) }))
+            .GroupBy(x => x.Key).Select(g => new { g.Key, A = g.Sum(x => x.A), B = g.Sum(x => x.B) });
+        var expected = Sales.Where(s => s.Date < 5).GroupBy(s => s.Customer).Select(g => new { g.Key, A = g.Sum(s => s.Amount), B = 0m })
+            .Concat(Sales.Where(s => s.Date >= 5).GroupBy(s => s.Customer).Select(g => new { g.Key, A = 0m, B = g.Sum(s => s.Amount) }))
+            .GroupBy(x => x.Key).Select(g => new { g.Key, A = g.Sum(x => x.A), B = g.Sum(x => x.B) }).ToList();
+
+        Assert.Equal(1, System.Text.RegularExpressions.Regex.Count(query.Explain(), "AGGREGATE"));
+        Assert.Equal(expected, query.ToList());
+    }
+
+    [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {
         using var dfS = DataFrame.FromRows(Sales);
