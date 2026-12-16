@@ -5,6 +5,7 @@
 
 use polars::prelude::*;
 
+use crate::expr::dotnet_case_fold::ORDINAL_FOLD;
 use crate::expr::expr::broadcast_len;
 use crate::types::ExprContext;
 
@@ -142,6 +143,79 @@ pub extern "C" fn pl_expr_dotnet_compare_ordinal(left_ptr: *mut ExprContext, rig
         let right = unsafe { Box::from_raw(right_ptr) }.inner;
         let new_expr = left.map_many(
             compare_ordinal,
+            &[right],
+            |_: &Schema, fields: &[Field]| Ok(Field::new(fields[0].name().clone(), DataType::Int32)),
+        );
+        Ok(Box::into_raw(Box::new(ExprContext { inner: new_expr })))
+    })
+}
+
+/// A character as .NET's OrdinalIgnoreCase compares it: its invariant upper case, U+017F kept (see dotnet_case_fold.rs).
+/// A fold keeps a character's plane: the text keeps its length in characters and in UTF-16 units.
+fn ordinal_fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_uppercase();
+    }
+    match ORDINAL_FOLD.binary_search_by_key(&(c as u32), |&(from, _)| from) {
+        Ok(i) => char::from_u32(ORDINAL_FOLD[i].1).unwrap_or(c),
+        Err(_) => c,
+    }
+}
+
+/// Texts folded as OrdinalIgnoreCase compares them: two texts equal ignoring case fold to the same text, and one starts
+/// with, ends with or holds another, at the same place, when their folds do. Null for null.
+fn fold_ordinal(c: Column) -> PolarsResult<Column> {
+    let s = c.as_materialized_series();
+    let ca: StringChunked = s.str()?.iter().map(|t| t.map(|t| t.chars().map(ordinal_fold).collect::<String>())).collect();
+    Ok(ca.into_series().with_name(s.name().clone()).into_column())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_fold_ordinal(expr_ptr: *mut ExprContext) -> *mut ExprContext {
+    ffi_try!({
+        let ctx = unsafe { Box::from_raw(expr_ptr) };
+        let output = |_: &Schema, field: &Field| Ok(Field::new(field.name().clone(), DataType::String));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(fold_ordinal, output) })))
+    })
+}
+
+/// String.Compare(a, b, OrdinalIgnoreCase) as .NET 11 gives it (probed): at the first character whose folds differ,
+/// their difference when both are of the Basic Multilingual Plane or both beyond it, else -1 or 1 by code point; when
+/// one text starts the other, the difference of their lengths in UTF-16 units. Null before any text.
+fn compare_ordinal_ignore_case_value(a: Option<&str>, b: Option<&str>) -> i32 {
+    let (a, b) = match (a, b) {
+        (None, None) => return 0,
+        (None, Some(_)) => return -1,
+        (Some(_), None) => return 1,
+        (Some(a), Some(b)) => (a, b),
+    };
+    for (p, q) in a.chars().zip(b.chars()) {
+        let (p, q) = (ordinal_fold(p) as i32, ordinal_fold(q) as i32);
+        if p != q {
+            return if (p < 0x10000) == (q < 0x10000) { p - q } else if p < q { -1 } else { 1 };
+        }
+    }
+    a.encode_utf16().count() as i32 - b.encode_utf16().count() as i32
+}
+
+fn compare_ordinal_ignore_case(cols: &mut [Column]) -> PolarsResult<Column> {
+    let len = broadcast_len(&cols[..2]);
+    let broadcast = |c: &Column| -> Series {
+        let s = c.as_materialized_series();
+        if s.len() == 1 && len != 1 { s.new_from_index(0, len) } else { s.clone() }
+    };
+    let (a, b) = (broadcast(&cols[0]), broadcast(&cols[1]));
+    let ca: Int32Chunked = a.str()?.iter().zip(b.str()?.iter()).map(|(x, y)| Some(compare_ordinal_ignore_case_value(x, y))).collect();
+    Ok(ca.into_series().with_name(cols[0].name().clone()).into_column())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_compare_ordinal_ignore_case(left_ptr: *mut ExprContext, right_ptr: *mut ExprContext) -> *mut ExprContext {
+    ffi_try!({
+        let left = unsafe { Box::from_raw(left_ptr) }.inner;
+        let right = unsafe { Box::from_raw(right_ptr) }.inner;
+        let new_expr = left.map_many(
+            compare_ordinal_ignore_case,
             &[right],
             |_: &Schema, fields: &[Field]| Ok(Field::new(fields[0].name().clone(), DataType::Int32)),
         );

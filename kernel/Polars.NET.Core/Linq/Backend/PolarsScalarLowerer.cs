@@ -897,6 +897,8 @@ internal static class PolarsScalarLowerer
             case ({ IsCharCode: true }, [var value]): return PolarsWrapper.DotNetCharCode(L(value));
             case ({ IsCharOfCode: true }, [var value]): return PolarsWrapper.DotNetCharOfCode(L(value));
             case ({ IsCompareOrdinal: true }, [var a, var b]): return PolarsWrapper.DotNetCompareOrdinal(L(a), L(b));
+            case ({ IsCompareOrdinalIgnoreCase: true }, [var a, var b]): return PolarsWrapper.DotNetCompareOrdinalIgnoreCase(L(a), L(b));
+            case ({ IsFoldOrdinal: true }, [var value]): return PolarsWrapper.DotNetFoldOrdinal(L(value));
             case ({ IsSignBit: true }, [var value]): return PolarsWrapper.DotNetSignBit(L(value));
             case ({ IsLog10: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 0);
             case ({ IsLog2: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 1);

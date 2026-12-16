@@ -11,28 +11,40 @@ open System.Text.RegularExpressions
 [<AutoOpen>]
 module internal StringTemporalTranslator =
 
-    /// Evaluates StringComparison expression to determine case insensitivity.
-    let private tryEvaluateCaseInsensitive (compExpr: Expression) : bool option =
+    /// How a comparison treats case: exactly; as OrdinalIgnoreCase, by .NET's ordinal folding (a kernel's, exact);
+    /// or as a culture's comparison ignoring case (the culture ones and the `ignoreCase` overloads), by the engine's
+    /// lower case: the culture's linguistic rules are not the engine's (documented).
+    [<RequireQualifiedAccess>]
+    type private CaseRule =
+        | Exact
+        | Ordinal
+        | Culture
+
+    let private caseRuleOf (comparison: StringComparison) =
+        match comparison with
+        | StringComparison.OrdinalIgnoreCase -> CaseRule.Ordinal
+        | StringComparison.InvariantCultureIgnoreCase
+        | StringComparison.CurrentCultureIgnoreCase -> CaseRule.Culture
+        | _ -> CaseRule.Exact
+
+    /// The case rule of a comparison argument: a StringComparison, or an `ignoreCase` flag.
+    let private tryEvaluateCaseRule (compExpr: Expression) : CaseRule option =
         match PartialEvaluator.tryEvaluate compExpr with
-        | Some(:? StringComparison as sc) ->
-            match sc with
-            | StringComparison.OrdinalIgnoreCase
-            | StringComparison.InvariantCultureIgnoreCase
-            | StringComparison.CurrentCultureIgnoreCase -> Some true
-            | _ -> Some false
-        | Some(:? bool as ignoreCase) -> Some ignoreCase
+        | Some(:? StringComparison as sc) -> Some(caseRuleOf sc)
+        | Some(:? bool as ignoreCase) -> Some(if ignoreCase then CaseRule.Culture else CaseRule.Exact)
         | Some other ->
             try
-                let intVal = Convert.ToInt32 other
-
-                match LanguagePrimitives.EnumOfValue<int, StringComparison> intVal with
-                | StringComparison.OrdinalIgnoreCase
-                | StringComparison.InvariantCultureIgnoreCase
-                | StringComparison.CurrentCultureIgnoreCase -> Some true
-                | _ -> Some false
+                Some(caseRuleOf (LanguagePrimitives.EnumOfValue<int, StringComparison>(Convert.ToInt32 other)))
             with ConversionFailure ->
                 None
         | None -> None
+
+    /// A text as `rule` compares it.
+    let private underRule (rule: CaseRule) (e: ScalarExpr) : ScalarExpr =
+        match rule with
+        | CaseRule.Exact -> e
+        | CaseRule.Ordinal -> ScalarExpr.Function(ScalarFunction.FoldOrdinal, [ e ], LogicalTypes.String)
+        | CaseRule.Culture -> ScalarExpr.Function(ScalarFunction.ToLower, [ e ], LogicalTypes.String)
 
     let private tryExtractCharSet (expr: Expression) : char array option =
         match unwrap expr with
@@ -138,6 +150,9 @@ module internal StringTemporalTranslator =
         | "Compare", [ a; b; comparison ] when
             isNull target && comparison.Type = typeof<StringComparison> && PartialEvaluator.tryEvaluate comparison = Some(box StringComparison.Ordinal) ->
             Option.map2 (fun x y -> ScalarExpr.Function(ScalarFunction.CompareOrdinal, [ x; y ], LogicalTypes.Int32)) (eval ctx a) (eval ctx b)
+        | "Compare", [ a; b; comparison ] when
+            isNull target && comparison.Type = typeof<StringComparison> && PartialEvaluator.tryEvaluate comparison = Some(box StringComparison.OrdinalIgnoreCase) ->
+            Option.map2 (fun x y -> ScalarExpr.Function(ScalarFunction.CompareOrdinalIgnoreCase, [ x; y ], LogicalTypes.Int32)) (eval ctx a) (eval ctx b)
         // --- 1. String.Concat ---
         | "Concat", _ when isNull target ->
             let flatArgs =
@@ -298,47 +313,41 @@ module internal StringTemporalTranslator =
                     | c :: cmp :: _ -> Some c, Some cmp
                     | [] -> None, None
 
-                let ignoreCase =
+                let rule =
                     match compExpr with
-                    | Some c -> tryEvaluateCaseInsensitive c
-                    | None -> Some false
+                    | Some c -> tryEvaluateCaseRule c
+                    | None -> Some CaseRule.Exact
 
                 let lengthOpt =
                     match countExpr with
                     | Some c -> eval ctx c
                     | None -> Some(ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64))
 
-                match targetS (), eval ctx arg, eval ctx startExpr, lengthOpt, ignoreCase with
-                | Some t, Some p, Some start, Some length, Some folded ->
-                    let lower e = ScalarExpr.Function(ScalarFunction.ToLower, [ e ], LogicalTypes.String)
+                match targetS (), eval ctx arg, eval ctx startExpr, lengthOpt, rule with
+                | Some t, Some p, Some start, Some length, Some rule ->
                     let sliced = ScalarExpr.Function(ScalarFunction.Slice, [ t; start; length ], LogicalTypes.String)
-                    let target, pattern = if folded then lower sliced, lower p else sliced, p
+                    let target, pattern = underRule rule sliced, underRule rule p
                     let findExpr = ScalarExpr.Function(ScalarFunction.StrFind, [ target; pattern; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Int64)
                     let casted = tryTranslateCast typeof<int> findExpr |> Option.defaultValue findExpr
                     let fullIndex = ScalarExpr.Binary(BinaryOp.Add, start, casted)
                     Some(ScalarExpr.Function(ScalarFunction.FillNull, [ fullIndex; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalTypes.Int32))
                 | _ -> None
             | compExpr :: _ ->
-                match targetS (), eval ctx arg, tryEvaluateCaseInsensitive compExpr with
-                | Some t, Some p, Some true ->
-                    let tLower = ScalarExpr.Function(ScalarFunction.ToLower, [ t ], LogicalTypes.String)
-                    let pLower = ScalarExpr.Function(ScalarFunction.ToLower, [ p ], LogicalTypes.String)
-                    Some(applyOp tLower pLower)
-                | Some t, Some p, Some false -> Some(applyOp t p)
+                match targetS (), eval ctx arg, tryEvaluateCaseRule compExpr with
+                | Some t, Some p, Some rule -> Some(applyOp (underRule rule t) (underRule rule p))
                 | _ -> None
 
         // --- LastIndexOf(value[, comparison]) ---
         // The first match in the reversed text is the last one: its start counted from the end, less the value's length.
         | "LastIndexOf", arg :: rest when (arg.Type = typeof<string> || arg.Type = typeof<char>) && rest.Length <= 1 ->
-            let ignoreCase =
+            let rule =
                 match rest with
-                | [] -> Some false
-                | [ comparison ] when comparison.Type = typeof<StringComparison> -> tryEvaluateCaseInsensitive comparison
+                | [] -> Some CaseRule.Exact
+                | [ comparison ] when comparison.Type = typeof<StringComparison> -> tryEvaluateCaseRule comparison
                 | _ -> None
-            match ignoreCase, targetS (), eval ctx arg with
-            | Some folded, Some t, Some p ->
-                let lower e = ScalarExpr.Function(ScalarFunction.ToLower, [ e ], LogicalTypes.String)
-                let t, p = if folded then lower t, lower p else t, p
+            match rule, targetS (), eval ctx arg with
+            | Some rule, Some t, Some p ->
+                let t, p = underRule rule t, underRule rule p
                 let reversed e = ScalarExpr.Function(ScalarFunction.Reverse, [ e ], LogicalTypes.String)
                 let length e = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ e ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
                 let found = ScalarExpr.Function(ScalarFunction.StrFind, [ reversed t; reversed p; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.Int64)
@@ -409,7 +418,7 @@ module internal StringTemporalTranslator =
             | _ -> None
 
         | "Replace", [ oldExpr; newExpr; compExpr ] ->
-            match targetS (), eval ctx newExpr |> Option.map (replacementText newExpr), tryEvaluateCaseInsensitive compExpr with
+            match targetS (), eval ctx newExpr |> Option.map (replacementText newExpr), tryEvaluateCaseRule compExpr |> Option.map ((<>) CaseRule.Exact) with
             | Some t, Some n, Some false ->
                 match eval ctx oldExpr with
                 | Some o -> Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ t; o; n; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.String))
@@ -540,12 +549,8 @@ module internal StringTemporalTranslator =
             | _ -> None
 
         | "Equals", [ aExpr; bExpr; compExpr ] when isNull target ->
-            match eval ctx aExpr, eval ctx bExpr, tryEvaluateCaseInsensitive compExpr with
-            | Some a, Some b, Some true ->
-                let lower x = ScalarExpr.Function(ScalarFunction.ToLower, [ x ], LogicalTypes.String)
-                Some(NullSemantics.equality true (aExpr.Type, lower a) (bExpr.Type, lower b))
-            | Some a, Some b, Some false ->
-                Some(NullSemantics.equality true (aExpr.Type, a) (bExpr.Type, b))
+            match eval ctx aExpr, eval ctx bExpr, tryEvaluateCaseRule compExpr with
+            | Some a, Some b, Some rule -> Some(NullSemantics.equality true (aExpr.Type, underRule rule a) (bExpr.Type, underRule rule b))
             | _ -> None
 
         | "Equals", [ otherExpr ] ->
@@ -554,12 +559,8 @@ module internal StringTemporalTranslator =
             | _ -> None
 
         | "Equals", [ otherExpr; compExpr ] ->
-            match targetS (), eval ctx otherExpr, tryEvaluateCaseInsensitive compExpr with
-            | Some t, Some o, Some true ->
-                let lower x = ScalarExpr.Function(ScalarFunction.ToLower, [ x ], LogicalTypes.String)
-                Some(NullSemantics.equality true (target.Type, lower t) (otherExpr.Type, lower o))
-            | Some t, Some o, Some false ->
-                Some(NullSemantics.equality true (target.Type, t) (otherExpr.Type, o))
+            match targetS (), eval ctx otherExpr, tryEvaluateCaseRule compExpr with
+            | Some t, Some o, Some rule -> Some(NullSemantics.equality true (target.Type, underRule rule t) (otherExpr.Type, underRule rule o))
             | _ -> None
 
         // --- CompareTo ---

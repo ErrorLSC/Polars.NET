@@ -266,7 +266,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | .NET member | Notes |
 | :--- | :--- |
 | `s.Length`, `s[i]` | `Length` counts characters |
-| `Contains`, `StartsWith`, `EndsWith` (`string` or `char`, optional `StringComparison`) | Only the `*IgnoreCase` comparisons change the result; the comparison must be a constant |
+| `Contains`, `StartsWith`, `EndsWith` (`string` or `char`, optional `StringComparison`) | The comparison must be a constant. `OrdinalIgnoreCase` compares as .NET does (each character's invariant upper case; `ſ` kept; also `Equals`, `IndexOf`, `LastIndexOf`, `string.Compare`). `CurrentCultureIgnoreCase`, `InvariantCultureIgnoreCase` and the `ignoreCase` overloads compare the engine's lower case, not the culture's rules (`"ß"` equals `"ẞ"` there, `"ς"` not `"Σ"`); `Replace` with any comparison ignoring case uses the engine's case-insensitive match |
 | `IndexOf(value[, start[, count]][, StringComparison])`, `LastIndexOf(value[, StringComparison])`, `IndexOfAny(chars[, start[, count]])` | Returns -1 when absent. Ordinal: without a `StringComparison`, .NET's `IndexOf` and `LastIndexOf` of a text compare by the current culture (`"a\u00e9".LastIndexOf("e\u0301")` is 1 in .NET under ICU, -1 here) |
 | `ToUpper()`, `ToLower()`, `ToUpperInvariant()`, `ToLowerInvariant()` | No culture overloads. A character whose capital is several characters becomes them (`ß` is `SS`, `ﬁ` is `FI`); .NET keeps it |
 | `Substring(start[, length])`, `Remove(start[, count])`, `Insert(start, value)`; `Any()` of a text | |
@@ -274,7 +274,7 @@ The LINQ provider automatically translates standard .NET Base Class Library (BCL
 | `Trim`, `TrimStart`, `TrimEnd` (optional `char` or `char[]`), `PadLeft`, `PadRight` (optional constant pad) | |
 | `Split(sep[, count][, StringSplitOptions.None])`, `Split(sep)[i]`, `Normalize([form])`, `CompareTo(other)` | The separator must be a constant, and the count a constant up to 32. Other options or larger counts run as a managed UDF |
 | `Equals(other[, StringComparison])`, `string.Equals(a, b[, StringComparison])` | |
-| `string.CompareOrdinal(a, b)`, `string.Compare(a, b, StringComparison.Ordinal)` | The sign is .NET's; the value is the one .NET 11 gives, of UTF-16 units: the difference of the first units that differ, a text that ends reading as NUL where it has one unit; null before any text. Another runtime may give another value of the same sign. `OrdinalIgnoreCase` runs as a managed UDF |
+| `string.CompareOrdinal(a, b)`, `string.Compare(a, b, StringComparison.Ordinal)` | The sign is .NET's; the value is the one .NET 11 gives, of UTF-16 units: the difference of the first units that differ, a text that ends reading as NUL where it has one unit; null before any text. Another runtime may give another value of the same sign. `string.Compare(a, b, StringComparison.OrdinalIgnoreCase)`: .NET 11's value too (the difference of the first characters whose upper cases differ, or of the lengths) |
 | `string.IsNullOrEmpty`, `string.IsNullOrWhiteSpace` | |
 | `a + b`, `string.Concat(a, b, ...)`, interpolation, `string.Format(constantFormat, ...)`, `string.Join(constantSep, items)` | A null operand reads as `""`; values are written as .NET writes them (see *Strings*). A format with an alignment or specifier (`{0,8}`, `{0:F2}`) or escaped braces runs as a managed UDF |
 | `decimal.ToString("F2")` (a constant format of `F` and up to 18 digits; a culture) | Other numeric formats run as a managed UDF |

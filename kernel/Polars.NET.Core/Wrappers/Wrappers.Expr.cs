@@ -480,6 +480,12 @@ public readonly partial struct PolarsWrapper
     /// <summary>String.CompareOrdinal of two texts (Int32), null before any text.</summary>
     public static ExprHandle DotNetCompareOrdinal(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_compare_ordinal, left, right);
 
+    /// <summary>String.Compare(a, b, OrdinalIgnoreCase) of two texts (Int32), null before any text.</summary>
+    public static ExprHandle DotNetCompareOrdinalIgnoreCase(ExprHandle left, ExprHandle right) => BinaryOp(NativeBindings.pl_expr_dotnet_compare_ordinal_ignore_case, left, right);
+
+    /// <summary>Texts folded as OrdinalIgnoreCase compares them (each character's invariant upper case, U+017F kept).</summary>
+    public static ExprHandle DotNetFoldOrdinal(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_fold_ordinal, expr);
+
     /// <summary>The date of each year, month and day (integers), null where .NET's DateOnly constructor throws.</summary>
     public static ExprHandle DotNetDateFromParts(ExprHandle year, ExprHandle month, ExprHandle day)
     {

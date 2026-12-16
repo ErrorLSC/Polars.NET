@@ -160,7 +160,8 @@ module internal SchemaInference =
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
                 | ScalarFunction.IntegerHex _ -> LogicalTypes.String
-                | ScalarFunction.CharCode | ScalarFunction.CompareOrdinal -> LogicalTypes.Int32
+                | ScalarFunction.CharCode | ScalarFunction.CompareOrdinal | ScalarFunction.CompareOrdinalIgnoreCase -> LogicalTypes.Int32
+                | ScalarFunction.FoldOrdinal -> LogicalTypes.String
                 | ScalarFunction.CharOfCode -> LogicalTypes.String
                 | ScalarFunction.SignBit -> LogicalTypes.Boolean
                 | ScalarFunction.Log10 | ScalarFunction.Log2 | ScalarFunction.Asinh | ScalarFunction.Acosh | ScalarFunction.Atanh -> LogicalTypes.Float64

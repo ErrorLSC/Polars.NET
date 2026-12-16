@@ -112,6 +112,10 @@ unsafe internal partial class NativeBindings
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_sign_bit(ExprHandle expr);
     [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_fold_ordinal(ExprHandle expr);
+    [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_compare_ordinal_ignore_case(ExprHandle left, ExprHandle right);
+    [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_date_from_parts(ExprHandle year, ExprHandle month, ExprHandle day);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_math(ExprHandle expr, int op);

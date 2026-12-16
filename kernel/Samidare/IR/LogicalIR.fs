@@ -548,6 +548,12 @@ type ScalarFunction =
     | IntegerHex of upper: bool
     /// `[a; b]` over texts: String.CompareOrdinal(a, b), an Int32 (UTF-16 units; null before any text, as in .NET).
     | CompareOrdinal
+    /// `[value]` over texts: each character as .NET's OrdinalIgnoreCase compares it (its invariant upper case, U+017F
+    /// kept): texts equal ignoring case fold alike, and one starts, ends or holds another where their folds do. A fold
+    /// keeps the text's length. Null for null.
+    | FoldOrdinal
+    /// `[a; b]` over texts: String.Compare(a, b, OrdinalIgnoreCase), an Int32 (.NET 11's value; null before any text).
+    | CompareOrdinalIgnoreCase
     /// `[value]` over floating values: whether the sign bit is set (double.IsNegative: -0.0 too). Null for null.
     | SignBit
     /// `[value]` over doubles: Math.Log10, Log2, Asinh, Acosh, Atanh, as .NET computes them (the C runtime's).
@@ -782,6 +788,8 @@ type ScalarFunction =
         | ScalarFunction.CharOfCode -> "char_of_code"
         | ScalarFunction.IntegerHex _ -> "integer_hex"
         | ScalarFunction.CompareOrdinal -> "compare_ordinal"
+        | ScalarFunction.FoldOrdinal -> "fold_ordinal"
+        | ScalarFunction.CompareOrdinalIgnoreCase -> "compare_ordinal_ignore_case"
         | ScalarFunction.SignBit -> "sign_bit"
         | ScalarFunction.Log10 -> "log10"
         | ScalarFunction.Log2 -> "log2"
