@@ -118,6 +118,28 @@ module EagerAggregationTests =
               ScalarExpr.Aggregation(AggKind.Count, Some(col "f_v"), true) ] do
             assertUnchanged (LogicalPlan.GroupBy(inner facts dims "f_k" "d_k", [ col "d_a" ], [ "total", aggregate ], None, true))
 
+    let private ordersSchema = LogicalSchema.OfFields [ ("Id", LogicalTypes.Int32); ("ItemId", LogicalTypes.Int32); ("DayId", LogicalTypes.Int32); ("Qty", LogicalTypes.Int64) ]
+    let private namedSchema = LogicalSchema.OfFields [ ("Id", LogicalTypes.Int32); ("Name", LogicalTypes.String) ]
+    let private namedSources =
+        [| SourceBinding.Table(Table("orders", ordersSchema, 1_000_000L)); SourceBinding.Table(Table("items", namedSchema, 1_000L)); SourceBinding.Table(Table("days", namedSchema, 500L)) |]
+    let private orders = LogicalPlan.Scan(LogicalPlanSource.Slot 0, ordersSchema)
+    let private items = LogicalPlan.Scan(LogicalPlanSource.Slot 1, namedSchema)
+    let private days = LogicalPlan.Scan(LogicalPlanSource.Slot 2, namedSchema)
+
+    [<Fact>]
+    let ``A dimension whose columns clash with the facts' is joined under the names the join gave them`` () =
+        let plan = LogicalPlan.GroupBy(inner orders items "ItemId" "Id", [ col "Name" ], [ "total", agg AggKind.Sum "Qty" ], None, true)
+
+        let pre = LogicalPlan.GroupBy(orders, [ col "ItemId" ], [ partial 0, agg AggKind.Sum "Qty" ], None, true)
+        let renamed = LogicalPlan.Project(items, [ "Id_right", col "Id"; "Name", col "Name" ])
+        let expected = LogicalPlan.GroupBy(inner pre renamed "ItemId" "Id_right", [ col "Name" ], [ "total", agg AggKind.Sum (partial 0) ], None, true)
+        Assert.Equal(expected, EagerAggregation.apply namedSources plan)
+
+    [<Fact>]
+    let ``Two dimensions whose suffixed names collide are left alone`` () =
+        let plan = LogicalPlan.GroupBy(inner (inner orders items "ItemId" "Id") days "DayId" "Id", [ col "Name" ], [ "total", agg AggKind.Sum "Qty" ], None, true)
+        Assert.Equal(plan, EagerAggregation.apply namedSources plan)
+
     let private checkedSum target column wide =
         ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded (ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(col column, wide, false)), false))
 

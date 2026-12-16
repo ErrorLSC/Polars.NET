@@ -279,6 +279,27 @@ public class LinqRelationalRewriteParityTests
     }
 
     [Fact]
+    public void Tables_that_both_have_an_Id_aggregate_before_the_dimension_join()
+    {
+        Order[] orders = [.. Enumerable.Range(0, 200).Select(i => new Order(i, i % 13))];
+        Item[] items = [.. Enumerable.Range(0, 10).Select(i => new Item(i, i % 3 == 0 ? "a" : "b"))];
+        using var dfO = DataFrame.FromRows(orders);
+        using var dfI = DataFrame.FromRows(items);
+
+        var query = from o in dfO.AsQueryable(orders)
+                      join i in dfI.AsQueryable(items) on o.ItemId equals i.Id
+                      group o by new { i.Name, i.Id } into g
+                      select new { g.Key.Name, g.Key.Id, N = g.Count(), Top = g.Max(o => o.Id) };
+        var expected = (from o in orders
+                        join i in items on o.ItemId equals i.Id
+                        group o by new { i.Name, i.Id } into g
+                        select new { g.Key.Name, g.Key.Id, N = g.Count(), Top = g.Max(o => o.Id) }).ToList();
+
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Count(query.Explain(), "AGGREGATE"));
+        Assert.Equal(expected, query.ToList());
+    }
+
+    [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {
         using var dfS = DataFrame.FromRows(Sales);

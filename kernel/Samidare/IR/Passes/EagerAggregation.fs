@@ -2,6 +2,7 @@ namespace Kaminari.Samidare.IR.Passes
 
 open System.Collections.Generic
 open Apache.Arrow.Types
+open Kaminari.Samidare
 open Kaminari.Samidare.IR
 
 /// Aggregates a fact table before joining the dimension that holds the grouping columns.
@@ -11,6 +12,9 @@ open Kaminari.Samidare.IR
 /// to join and to group again:
 /// `SELECT d.a, SUM(p.v) FROM (SELECT k, SUM(v) AS v FROM f GROUP BY k) p JOIN d ON p.k = d.k GROUP BY d.a`.
 /// A Distinct over dimension columns is the same rewrite with no aggregates.
+///
+/// Tables whose columns share names (an `Id` in each) are read under the names the joins give them, the later one's with
+/// the join's suffix: the dimension moved above the pre-aggregation is renamed to them, so the columns above read the same.
 ///
 /// It applies to a star of inner equi-joins, in which one dimension supplies every grouping column and every join key
 /// is a column of the fact table. That dimension moves above the other joins, which is safe because they only read
@@ -81,6 +85,32 @@ module internal EagerAggregation =
             fact, steps @ [ FilterStep predicate ]
         | other -> other, []
 
+    let private columnsOfPlan (plan: LogicalPlan) = (SchemaInference.inferPlanSchema plan).ColumnNames
+
+    /// The flattened star with each joined table's columns named as the join outputs them: a column whose name the rows
+    /// before it have comes out with the join's suffix (`Id` as `Id_right`). The star's columns then have names of their own,
+    /// which the rewrite needs to move the joins, and the columns above read the names they read before.
+    let private flattenNamed (plan: LogicalPlan) : LogicalPlan * Step list =
+        let fact, steps = flatten plan
+        let mutable present = Set.ofList (columnsOfPlan fact)
+        let named =
+            steps
+            |> List.map (fun step ->
+                match step with
+                | JoinStep(right, leftKey, rightKey, suffix, coalescing) ->
+                    let outputName name =
+                        if present.Contains name then name + defaultArg suffix LinqConstants.DefaultRightSuffix else name
+                    let columns = columnsOfPlan right |> List.map (fun name -> outputName name, name)
+                    let key = outputName rightKey
+                    present <- Set.union present (columns |> List.map fst |> Set.ofList)
+                    if columns |> List.forall (fun (output, name) -> output = name) then
+                        step
+                    else
+                        let renamed = LogicalPlan.Project(right, columns |> List.map (fun (output, name) -> output, ScalarExpr.Column name))
+                        JoinStep(renamed, leftKey, key, suffix, coalescing)
+                | FilterStep _ -> step)
+        fact, named
+
     let private rebuild (fact: LogicalPlan) (steps: Step list) : LogicalPlan =
         steps
         |> List.fold
@@ -141,7 +171,7 @@ module internal EagerAggregation =
 
     /// The plan without the dimension `choose` picks among its joins: that dimension's join and its columns.
     let private isolateDimension (estimate: LogicalPlan -> float * float) (choose: StarJoin list -> StarJoin list) (plan: LogicalPlan) =
-        let fact, steps = flatten plan
+        let fact, steps = flattenNamed plan
         let factColumns = columnsOf fact |> Set.ofList
         let joins =
             steps
@@ -176,7 +206,7 @@ module internal EagerAggregation =
     /// As isolateDimension, for a star written with a dimension first: `(c JOIN f) JOIN d`, the dimension `c` being the
     /// one that deferrableKeyDimension picks.
     let private isolateLeadingDimension (estimate: LogicalPlan -> float * float) (keyColumns: Set<string>) (plan: LogicalPlan) =
-        match flatten plan with
+        match flattenNamed plan with
         | dimension, JoinStep(fact, dimensionKey, factKey, suffix, coalescing) :: steps when
             isWholeTable dimension && steps |> List.forall (function JoinStep _ -> true | FilterStep _ -> false)
             ->
@@ -202,7 +232,7 @@ module internal EagerAggregation =
     /// As isolateDimension, for the dimension that holds every key, when another dimension comes first in the query:
     /// `((d JOIN f) JOIN s)` with the keys in `s`. The first join stays beneath the aggregation.
     let private isolateBehindLeadingDimension (estimate: LogicalPlan -> float * float) (keyColumns: Set<string>) (plan: LogicalPlan) =
-        let table, allSteps = flatten plan
+        let table, allSteps = flattenNamed plan
         let isFilterStep step =
             match step with
             | FilterStep _ -> true
