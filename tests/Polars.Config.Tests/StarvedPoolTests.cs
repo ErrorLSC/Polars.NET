@@ -36,6 +36,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         if (Directory.Exists(_dir)) Directory.Delete(_dir, true);
     }
 
+    /// <summary>
+    /// The cases of this shard when <c>POLARS_TEST_SHARD=i/n</c> (1 ≤ i ≤ n) is set, every case otherwise: the
+    /// cases run about a second each, one after another (the pool's limits are process-wide), so scripts/regress.sh runs
+    /// them in n processes side by side. Shard i takes the cases whose index is i − 1 modulo n; a theory with fewer
+    /// cases than shards gives each shard one of them (xunit fails a theory left without data).
+    /// </summary>
+    private static IEnumerable<object[]> Shard(IEnumerable<object[]> cases)
+    {
+        if (Environment.GetEnvironmentVariable("POLARS_TEST_SHARD") is not { Length: > 0 } shard) return cases;
+        string[] parts = shard.Split('/');
+        if (parts.Length != 2 || !int.TryParse(parts[0], out int i) || !int.TryParse(parts[1], out int n) || n < 1 || i < 1 || i > n)
+            throw new ArgumentException($"POLARS_TEST_SHARD is '{shard}': expected i/n with 1 ≤ i ≤ n, e.g. 2/4.");
+        object[][] all = [.. cases];
+        return all.Length < n ? [all[(i - 1) % all.Length]] : all.Where((_, index) => index % n == i - 1);
+    }
+
     private static readonly string[] Finishing =
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
@@ -64,7 +80,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     // (a caller's, a long-running one) cannot.
     private static readonly string[] Places = ["on a pool thread", "on a thread of its own"];
 
-    public static IEnumerable<object[]> Calls() => Finishing.SelectMany(call => Places.Select(place => (object[])[call, place]));
+    public static IEnumerable<object[]> Calls() => Shard(Finishing.SelectMany(call => Places.Select(place => (object[])[call, place])));
 
     [Theory]
     [MemberData(nameof(Calls))]
@@ -78,7 +94,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
 
     private static readonly string[] AsyncCalls = ["ipc stream write async", "ipc sink async", "parquet sink async"];
 
-    public static IEnumerable<object[]> Asynchronous() => AsyncCalls.SelectMany(call => Places.Select(place => (object[])[call, place]));
+    public static IEnumerable<object[]> Asynchronous() => Shard(AsyncCalls.SelectMany(call => Places.Select(place => (object[])[call, place])));
 
     /// <summary>
     /// An asynchronous call waited for with one worker of the pool free (its continuations' worker) finishes: none of its
@@ -111,11 +127,11 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
     }
 
-    public static IEnumerable<object[]> AllPlaces() => Places.Select(place => (object[])[place]);
+    public static IEnumerable<object[]> AllPlaces() => Shard(Places.Select(place => (object[])[place]));
 
     private static readonly string[] ManagedAsyncWrites = ["parquet writer async, caller's batches", "parquet writer async, writer's batches", "parquet typed writer async"];
 
-    public static IEnumerable<object[]> ManagedAsynchronous() => ManagedAsyncWrites.SelectMany(call => Places.Select(place => (object[])[call, place]));
+    public static IEnumerable<object[]> ManagedAsynchronous() => Shard(ManagedAsyncWrites.SelectMany(call => Places.Select(place => (object[])[call, place])));
 
     /// <summary>
     /// A managed asynchronous write (its row groups written behind as tasks), waited for with one worker of the pool
@@ -170,7 +186,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet typed dataset writer", "csv typed dataset writer", "json typed dataset writer", "ipc typed dataset writer", "avro typed dataset writer",
     ];
 
-    public static IEnumerable<object[]> AsynchronousDatasetWrites() => AsyncDatasetWrites.SelectMany(call => Places.Select(place => (object[])[call, place]));
+    public static IEnumerable<object[]> AsynchronousDatasetWrites() => Shard(AsyncDatasetWrites.SelectMany(call => Places.Select(place => (object[])[call, place])));
 
     /// <summary>
     /// An asynchronous dataset write to a local store, waited for with no worker of the pool to spare, finishes: its rows
@@ -221,7 +237,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
 
     private static readonly string[] AsyncClosedSources = ["parquet", "csv", "json", "ipc", "avro", "orc"];
 
-    public static IEnumerable<object[]> AsynchronouslyClosedSources() => AsyncClosedSources.SelectMany(call => Places.Select(place => (object[])[call, place]));
+    public static IEnumerable<object[]> AsynchronouslyClosedSources() => Shard(AsyncClosedSources.SelectMany(call => Places.Select(place => (object[])[call, place])));
 
     /// <summary>
     /// A blocking dataset read whose store opens sources that close only asynchronously, and need the pool to (an

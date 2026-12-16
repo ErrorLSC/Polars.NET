@@ -9,6 +9,7 @@
 #
 # Unit-test groups (run in parallel, $REGRESS_JOBS at a time):
 #   lakehouse  fsharp  csharp  sazanami  files  config  linq
+#   config is a preset: config-rest, and config-starved-1..4 (Config's StarvedPoolTests in 4 processes, POLARS_TEST_SHARD)
 #   area slices: csharp-delta  fsharp-delta  csharp-iceberg  fsharp-iceberg  (dropped when their whole project runs)
 #   sql slices:  fsharp-sql  linq-sql
 #   the query compiler's: tpch  tpcds (queries in C#, against DuckDB's results)  conformance (operators against LINQ to Objects)
@@ -85,7 +86,11 @@ declare -A G=(
     [csharp]="unit|tests/Polars.CSharp.Tests||C# (all)"
     [sazanami]="unit|tests/Sazanami.Tests||Sazanami"
     [files]="unit|tests/Seseragi.Files.Tests||Seseragi.Files"
-    [config]="unit|tests/Polars.Config.Tests||Config (serial inside)"
+    [config-rest]="unit|tests/Polars.Config.Tests|FullyQualifiedName!~StarvedPoolTests|Config (serial inside)"
+    [config-starved-1]="unit|tests/Polars.Config.Tests|FullyQualifiedName~StarvedPoolTests|Config starved pool 1/4"
+    [config-starved-2]="unit|tests/Polars.Config.Tests|FullyQualifiedName~StarvedPoolTests|Config starved pool 2/4"
+    [config-starved-3]="unit|tests/Polars.Config.Tests|FullyQualifiedName~StarvedPoolTests|Config starved pool 3/4"
+    [config-starved-4]="unit|tests/Polars.Config.Tests|FullyQualifiedName~StarvedPoolTests|Config starved pool 4/4"
     [linq]="unit|tests/Polars.CSharp.Linq.Tests|Category!=Sql|LINQ (net11)"
     [fsharp-delta]="unit|tests/Polars.FSharp.Tests|FullyQualifiedName~Seseragi|FullyQualifiedName~DeltaTests|F# Delta"
     [csharp-delta]="unit|tests/Polars.CSharp.Tests|FullyQualifiedName~Delta|C# Delta"
@@ -111,17 +116,21 @@ declare -A P=(
     [quick]="lakehouse fsharp-delta csharp-delta"
     [delta]="lakehouse fsharp-delta csharp-delta cloud deltalake uc uc-managed fs-contract"
     [iceberg]="lakehouse fsharp-iceberg csharp-iceberg iceberg-rest iceberg-polaris iceberg-path"
-    [unit]="lakehouse fsharp csharp sazanami files config linq tpch tpcds conformance"
-    [full]="lakehouse fsharp csharp sazanami files config linq tpch tpcds conformance cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
+    [unit]="lakehouse fsharp csharp sazanami files config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance"
+    [full]="lakehouse fsharp csharp sazanami files config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
     [sql]="fsharp-sql linq-sql"
     [tpc]="tpch tpcds conformance"
     [spark]="delta-spark iceberg-spark"
+    [config]="config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4"
 )
 # Memory caps of groups that need more than REGRESS_UNIT_MEM / REGRESS_INT_MEM (measured: Seseragi.Files' large IPC
 # batches, then the Parquet ownership test in the same process, throw OutOfMemoryException at 8G, pass at 10G).
 declare -A M=([files]=12G)
 # Environment of a group's runs: the Spark groups switch the tests that start Spark on.
-declare -A E=([delta-spark]="SESERAGI_RUN_SPARK=1" [iceberg-spark]="SESERAGI_RUN_SPARK=1")
+# The starved-pool tests (about a second a case, one after another: the pool's limits are process-wide) in 4 processes.
+declare -A E=([delta-spark]="SESERAGI_RUN_SPARK=1" [iceberg-spark]="SESERAGI_RUN_SPARK=1"
+    [config-starved-1]="POLARS_TEST_SHARD=1/4" [config-starved-2]="POLARS_TEST_SHARD=2/4"
+    [config-starved-3]="POLARS_TEST_SHARD=3/4" [config-starved-4]="POLARS_TEST_SHARD=4/4")
 
 # The groups asked for, presets expanded, in order, once each; int:<filter> becomes a group of its own.
 selected=()
