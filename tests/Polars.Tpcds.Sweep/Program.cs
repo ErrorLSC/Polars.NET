@@ -311,6 +311,13 @@ internal static class SqlSweep
 
     sealed record KnownDifference(int SwappedRow, (int Row, int Column, object Ours)[] Cells, string Reason);
 
+    /// The result columns of a text's whole ORDER BY when it leaves ties: rows equal on them compare in any order.
+    static readonly FrozenDictionary<string, int[]> TiedOrders = new Dictionary<string, int[]>
+    {
+        // ORDER BY asceding.rnk: two items tie on their average profit (rank 8 ascending, SF2), so two rows hold rnk 8.
+        ["Q44"] = [0],
+    }.ToFrozenDictionary();
+
     /// The TPC-DS tables, each a Parquet scan under its name.
     public static ISqlCatalog Catalog()
     {
@@ -356,7 +363,7 @@ internal static class SqlSweep
                 // Doubles as the warm-up round.
                 var expected = TpcdsVerification.Rows(duckDb, text);
                 var actual = RunSql(catalog, text);
-                var difference = TpcdsVerification.FindSqlDifference(expected, actual);
+                var difference = TpcdsVerification.FindSqlDifference(expected, actual, TiedOrders.GetValueOrDefault(query.Name));
                 string? note = null;
                 if (difference is not null && KnownDifferences.TryGetValue(query.Name, out var known) && known.SwappedRow + 1 < actual.Count)
                 {
@@ -364,7 +371,7 @@ internal static class SqlSweep
                     (actual[row], actual[row + 1]) = (actual[row + 1], actual[row]);
                     foreach (var (cellRow, column, ours) in known.Cells)
                         expected[cellRow][column] = ours;
-                    if (TpcdsVerification.FindSqlDifference(expected, actual) is null)
+                    if (TpcdsVerification.FindSqlDifference(expected, actual, TiedOrders.GetValueOrDefault(query.Name)) is null)
                         note = $"{difference}; rows {row} and {row + 1} in the other order, the rest equal but the known cells ({known.Reason})";
                 }
                 if (difference is not null && note is null)

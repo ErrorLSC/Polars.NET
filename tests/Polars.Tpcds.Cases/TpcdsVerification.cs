@@ -69,7 +69,11 @@ public static class TpcdsVerification
     /// As <see cref="FindDifference"/>, except that a double of DuckDB's against a decimal of the frontend's (decimal
     /// division and AVG stay decimals there) matches within one unit of the decimal's last digit.
     /// </summary>
-    public static string? FindSqlDifference(IReadOnlyList<object?[]> expected, IReadOnlyList<object?[]> actual)
+    /// <param name="orderKey">
+    /// The result columns of the query's whole ORDER BY, when it leaves ties (rows equal on them in an order of the
+    /// engine's choosing): consecutive rows equal on these columns then match in any order among themselves.
+    /// </param>
+    public static string? FindSqlDifference(IReadOnlyList<object?[]> expected, IReadOnlyList<object?[]> actual, int[]? orderKey = null)
     {
         if (expected.Count != actual.Count)
             return $"{expected.Count} rows expected, {actual.Count} found";
@@ -80,19 +84,49 @@ public static class TpcdsVerification
             for (int c = 0; c < expected[i].Length; c++)
             {
                 var (e, a) = (expected[i][c], actual[i][c]);
-                var unit = (e, a) switch
-                {
-                    (double or float, decimal d) => Unit(d),
-                    _ => 0.0,
-                };
-                bool same = unit > 0
-                    ? Math.Abs(Convert.ToDouble(e) - (double)(decimal)a!) <= unit + 1e-9 * Math.Max(1.0, Math.Abs(Convert.ToDouble(e)))
-                    : Same(e, a);
-                if (!same)
-                    return $"row {i}, column {c}: expected {e ?? "NULL"}, found {a ?? "NULL"}";
+                if (!SqlSame(e, a))
+                    return orderKey is not null && SameUpToTies(expected, actual, orderKey)
+                        ? null
+                        : $"row {i}, column {c}: expected {e ?? "NULL"}, found {a ?? "NULL"}";
             }
         }
         return null;
+    }
+
+    private static bool SqlSame(object? e, object? a) => (e, a) switch
+    {
+        (double or float, decimal d) => Math.Abs(Convert.ToDouble(e) - (double)d) <= Unit(d) + 1e-9 * Math.Max(1.0, Math.Abs(Convert.ToDouble(e))),
+        _ => Same(e, a),
+    };
+
+    /// <summary>
+    /// Whether every run of consecutive expected rows equal on <paramref name="orderKey"/> holds, at the same places,
+    /// the same rows of the actual result in some order (same row counts and widths checked by the caller).
+    /// </summary>
+    private static bool SameUpToTies(IReadOnlyList<object?[]> expected, IReadOnlyList<object?[]> actual, int[] orderKey)
+    {
+        for (int start = 0, end; start < expected.Count; start = end)
+        {
+            for (end = start + 1; end < expected.Count && orderKey.All(c => Same(expected[start][c], expected[end][c])); end++) { }
+            var used = new bool[end - start];
+            for (int i = start; i < end; i++)
+            {
+                int match = start;
+                while (match < end && (used[match - start] || !SameRow(expected[i], actual[match]))) match++;
+                if (match == end)
+                    return false;
+                used[match - start] = true;
+            }
+        }
+        return true;
+
+        static bool SameRow(object?[] e, object?[] a)
+        {
+            for (int c = 0; c < e.Length; c++)
+                if (!SqlSame(e[c], a[c]))
+                    return false;
+            return true;
+        }
     }
 
     private static double Unit(decimal d) => Math.Pow(10, -((decimal.GetBits(d)[3] >> 16) & 0x7F));
