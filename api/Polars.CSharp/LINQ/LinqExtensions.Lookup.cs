@@ -132,26 +132,35 @@ public static partial class LinqExtensions
             keyed = df.WithColumns([.. keyExprs]);
         }
 
-        // 4. Native partition via Rust engine directly to DataFrame[]
+        // 4. Translate element selector if not identity: a composite element (anonymous type, tuple, record) is selected
+        //    as one column per member, named as the element type's members. The elements are computed beside the rows
+        //    once, before the partition: one that reads no column (a constant) is then one per row, not a single value.
+        var isIdentity = typeof(TSource) == typeof(TElement) && elementSelector.Body is ParameterExpression;
+        (string Temp, string Name)[]? elements = null;
+        if (!isIdentity)
+        {
+            var evaluatedElemBody = QueryCompiler.EvaluateCapturedValues(elementSelector.Body);
+            var elemCtx = CreateContext(elementSelector.Parameters[0].Name ?? "x");
+            (Expr Expr, string Name)[] elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
+                ? [.. elemMembers.Select(m => (Compile(elemCtx, m.Expr, elementSelector, "Element"), m.Name))]
+                : IsHeldEntity(typeof(TElement)) ? EntityFields<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
+                : [(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"), "element")];
+            string ElementName(int i)
+            {
+                var name = $"__polars_lookup_element_{i}";
+                while (schema.Contains(name)) name = "_" + name;
+                return name;
+            }
+            elements = [.. elemExprs.Select((e, i) => (ElementName(i), e.Name))];
+            keyed = keyed.WithColumns([.. elemExprs.Select((e, i) => e.Expr.Alias(elements[i].Temp))]);
+        }
+
+        // 5. Native partition via Rust engine directly to DataFrame[]
         var partitionColumns = singleKeyCol is not null ? [singleKeyCol] : tempKeyCols;
         var partitions = keyed.PartitionBy(
             partitionColumns.Select(c => (IntoSelector)c),
             maintainOrder: true,
             includeKey: true);
-
-        // 5. Translate element selector if not identity: a composite element (anonymous type, tuple) is selected
-        //    as one column per member, named as the element type's members.
-        var isIdentity = typeof(TSource) == typeof(TElement) && elementSelector.Body is ParameterExpression;
-        (Expr Expr, string Name)[]? elemExprs = null;
-        if (!isIdentity)
-        {
-            var evaluatedElemBody = QueryCompiler.EvaluateCapturedValues(elementSelector.Body);
-            var elemCtx = CreateContext(elementSelector.Parameters[0].Name ?? "x");
-            elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
-                ? [.. elemMembers.Select(m => (Compile(elemCtx, m.Expr, elementSelector, "Element"), m.Name))]
-                : IsHeldEntity(typeof(TElement)) ? EntityFields<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
-                : [(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"), "element")];
-        }
 
         // 6. Groups in the order their keys first appear (partitions keep that order)
         var folding = QueryCompiler.MaySelectMissing(source.Expression, elementSelector) ? NullFolding.All : NullFolding.Nested;
@@ -183,17 +192,23 @@ public static partial class LinqExtensions
             }
             else
             {
-                // A value read as the rows' values are (a Guid from its bytes, an enum from its name or number).
-                using var keyRow = partDf.Head(1);
-                using var keyDf = keyRow.Select([Polars.Col(singleKeyCol ?? tempKeyCols[0])]);
-                using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle);
-                key = cursor.ReadRow(0);
+                using var col = partDf[singleKeyCol ?? tempKeyCols[0]];
+                var rawKey = col.GetValue<object>(0L, uncheck: true);
+                if (rawKey is TKey exact) key = exact;
+                else if (rawKey is null && default(TKey) is null) key = default!;
+                else
+                {
+                    // A value held otherwise than as its type (a Guid as bytes, an enum as its name or number): read as the
+                    // rows' values are.
+                    using var keyRow = partDf.Head(1);
+                    using var keyDf = keyRow.Select([Polars.Col(singleKeyCol ?? tempKeyCols[0])]);
+                    using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle);
+                    key = cursor.ReadRow(0);
+                }
             }
 
-            // The elements are added beside the rows first: one that reads no column (a constant) is then one per row, not
-            // a single value.
-            var finalDf = elemExprs is not null
-                ? SelectedBeside(partDf, elemExprs)
+            var finalDf = elements is not null
+                ? partDf.Select([.. elements.Select(e => (IntoExprColumn)Polars.Col(e.Temp).Alias(e.Name))])
                 : tempKeyCols.Count > 0 ? partDf.Drop([.. tempKeyCols]) : partDf;
             groups.Add(new PolarsGrouping<TKey, TElement>(key, finalDf, folding));
         }
@@ -208,14 +223,6 @@ public static partial class LinqExtensions
     private static (Expr Expr, string Name)[] EntityFields<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expr entity) =>
         [.. ClrTypeHelper.GetModelProperties(typeof(T)).Select(p => (entity.Struct.Field(p.Name), p.Name)),
          (Polars.When(entity.IsNotNull()).Then(Polars.Lit(true)).Otherwise(Polars.LitNull()), RowPresence.Column)];
-
-    /// <summary>The columns of `fields` over the rows of `frame`, each as long as the frame.</summary>
-    private static DataFrame SelectedBeside(DataFrame frame, (Expr Expr, string Name)[] fields)
-    {
-        string[] temps = [.. fields.Select((_, i) => $"__polars_lookup_element_{i}")];
-        using var beside = frame.WithColumns([.. fields.Select((f, i) => f.Expr.Alias(temps[i]))]);
-        return beside.Select([.. fields.Select((f, i) => (IntoExprColumn)Polars.Col(temps[i]).Alias(f.Name))]);
-    }
 
     /// <summary>
     /// A composite key (anonymous type, tuple, member initializer) all of whose members are null.
