@@ -71,12 +71,17 @@ module internal RowStages =
                     let sides = [ p.Name, EntityPacking.rowSideOf rowShape ownColumns ]
                     // A member naming several values at once (`let key = new { x.A, B = x.B + 1 }`) is an entity of the row as
                     // well: its members are the columns they read, or computed columns under names of their own.
-                    let composites, bindings = bindings |> List.partition (fun (_, e) -> EntityPacking.isCompositeValue e)
+                    // So is an object that is there in every row (`let m = k ?? new Y(0, "-")`): its members are `(value).Member`.
+                    let composites, bindings = bindings |> List.partition (fun (_, e) -> EntityPacking.isCompositeValue e || EntityPacking.isObjectAlwaysThere e)
+                    let membersOf (e: Expression) =
+                        match ExpressionPatterns.unwrap e with
+                        | :? NewExpression as built ->
+                            tryExtractMemberBindings built |> Option.defaultValue []
+                        | choice -> [ for p in ClrTypeHelper.GetModelProperties choice.Type -> p.Name, Expression.MakeMemberAccess(choice, p) :> Expression ]
                     let compositeMembers =
                         composites
                         |> List.collect (fun (name, e) ->
-                            tryExtractMemberBindings (ExpressionPatterns.unwrap e)
-                            |> Option.defaultValue []
+                            membersOf e
                             |> List.map (fun (memberName, value) ->
                                 match ColumnResolver.tryResolveColumnNameWithContext ctx value with
                                 | Some column when List.contains column rowCols -> name, memberName, column, None

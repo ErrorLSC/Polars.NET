@@ -289,3 +289,14 @@ module QueryGroupRowTests =
             select {| S = s.Shop; s = shop |}
             distinct })
         assertNative (fun sales shops -> (ofPrice sales shops).Select(fun p -> {| Shop = p.Shop |}).Distinct())
+
+    // An option of an option has no column the engine holds (Some None would read as None): refused with what to write instead.
+    [<Fact>]
+    let ``An option of an option is refused with its fix`` () =
+        use saleFrame = DataFrame.ofRecords sales
+        let refusal =
+            Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
+                query { for s in saleFrame.AsQueryable<SaleRow>() do select (if s.Price > 4 then Some(if s.Shop > 1 then Some s.Id else None) else None) }
+                |> List.ofSeq |> ignore)
+        Assert.Contains("an option of an option (int option option) is not translated", refusal.Message)
+        Assert.Contains("Option.bind gives the inner option", refusal.Message)

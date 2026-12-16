@@ -917,7 +917,8 @@ module internal PipelineStageParser =
     /// The query with `rows.SelectMany(h => h.Steps.SelectMany(a => more, (a, b) => r), (h, x) => result)`, a SelectMany within the
     /// sequence of another that a row holds (the elements of a group, a list of the row), written as the form of
     /// `from h in rows from a in h.Steps from b in more`: the SelectMany of the pairs (h, a), then that of `more`. The two give
-    /// the same rows in the same order.
+    /// the same rows in the same order. Steps after the inner SelectMany that do not read `h` (the method form of a query within
+    /// a group: `g.SelectMany(a => g, (a, b) => ..).Where(..).Select(..)`) follow the flattened one.
     let nestedSelectManyFlattened (expr: Expression) : Expression =
         let replaced (map: (ParameterExpression * Expression) list) (body: Expression) =
             { new ExpressionVisitor() with
@@ -943,7 +944,24 @@ module internal PipelineStageParser =
                     m.DeclaringType = typeof<System.Linq.Queryable> && m.Name = "SelectMany" && outer.Parameters.Count = 1
                     ->
                     let row = outer.Parameters.[0]
-                    match ExpressionPatterns.unwrap outer.Body, singleLambda outerResult with
+                    // Where and Select after the inner SelectMany, innermost first, when none reads the row.
+                    let rec peel (e: Expression) (steps: (System.Reflection.MethodInfo * LambdaExpression) list) =
+                        match ExpressionPatterns.unwrap e with
+                        | MethodCall(step, null, [ steps'; CleanLambda l ]) when
+                            step.DeclaringType = typeof<Enumerable> && (step.Name = "Where" || step.Name = "Select") && l.Parameters.Count = 1
+                            && not (FSharpAst.referencesParameter row l)
+                            ->
+                            peel steps' ((step, l) :: steps)
+                        | core -> core, steps
+                    let core, steps = peel outer.Body []
+                    let steps, core = if steps.IsEmpty || outerResult.IsEmpty then steps, core else [], ExpressionPatterns.unwrap outer.Body
+                    let following (flattened: Expression) =
+                        steps
+                        |> List.fold (fun (acc: Expression) (step, l) ->
+                            let element = ClrTypeHelper.TryGetEnumerableElementType acc.Type
+                            let types = if step.Name = "Select" then [| element; l.ReturnType |] else [| element |]
+                            Expression.Call(typeof<System.Linq.Queryable>, step.Name, types, acc, Expression.Quote l) :> Expression) flattened
+                    match core, singleLambda outerResult with
                     | MethodCall(inner, null, items :: CleanLambda more :: innerResult), Some result when
                         inner.DeclaringType = typeof<Enumerable> && inner.Name = "SelectMany" && more.Parameters.Count = 1
                         && (match sequenceRoot items with :? ParameterExpression as p -> obj.ReferenceEquals(p, row) | _ -> false)
@@ -977,7 +995,7 @@ module internal PipelineStageParser =
                             paired,
                             Expression.Quote(Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(pairType, typedefof<IEnumerable<_>>.MakeGenericType moreType), replaced ofPair more.Body, pair)),
                             Expression.Quote(Expression.Lambda(value, pair, element)))
-                        :> Expression
+                        |> following
                     | _ -> visited
                 | visited -> visited
         }.Visit expr

@@ -55,6 +55,23 @@ public class LinqGroupPairTests
         return Outcome(query, rows.AsQueryable<X>(), names.AsQueryable<Y>());
     }
 
+    /// <summary>
+    /// Pairs within a group written with methods, `GroupBy(..).SelectMany(g => from a in g from b in g ..)`: the steps after the
+    /// inner SelectMany follow the flattened one. They were refused; a step that reads the group still is.
+    /// </summary>
+    [Fact]
+    public void Pairs_within_a_group_written_with_methods()
+    {
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id select new { a = a.Id, b = b.Id }).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g select a.Id * 10 + b.Id).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g.Where(b => b.Id > a.Id), (a, b) => new { a.Id, B = b.Id }).Select(p => p.Id + p.B)).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.V > b.V select new { a.Id, b.V }).OrderBy(p => p.Id).ThenBy(p => p.V).ToList());
+        Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => (from a in g from b in g where a.Id != b.Id select a.Id + b.Id).Where(s => s > 5)).ToList());
+        using var rows = DataFrame.From<X>(Rows);
+        Assert.Throws<PolarsPushdownException>(() =>
+            rows.AsQueryable<X>().GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id && g.Key > 1 select a.Id).ToList());
+    }
+
     [Fact]
     public void Pairs_within_a_group()
     {

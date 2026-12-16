@@ -268,6 +268,34 @@ module internal EntityPacking =
 
     let private isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
 
+    /// Whether an object a `let` names is there in every row, and of plain members: built in place by a constructor that keeps its arguments (`new Y(x.Id, "a")`), or one
+    /// of objects that are (`k ?? new Y(0, "-")`, `k == null ? new Y(0, "-") : k`). The row holds it as its members' values,
+    /// each `(value).Member`; an object that may be null is not one (its members' nulls would read as an object of nulls).
+    let isObjectAlwaysThere (expr: Expression) : bool =
+        let isObject (t: Type) =
+            isEntityType t && ClrTypeHelper.GetModelProperties t |> Array.forall (fun p -> ClrTypeHelper.IsScalarType p.PropertyType)
+        let same (a: Expression) (b: Expression) = ExpressionEqualityComparer.Instance.Equals(ExpressionPatterns.unwrap a, ExpressionPatterns.unwrap b)
+        let rec there (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? NewExpression as ne -> not (isNull ne.Constructor) && ne.Arguments.Count > 0
+            // One built of constants comes evaluated.
+            | :? ConstantExpression as c -> not (isNull c.Value)
+            | :? BinaryExpression as b when b.NodeType = ExpressionType.Coalesce -> there b.Right
+            | :? ConditionalExpression as c ->
+                match ExpressionPatterns.unwrap c.Test with
+                // The side the test leaves the tested object on is that object, which is there.
+                | :? BinaryExpression as t when t.NodeType = ExpressionType.Equal && isNullConstant t.Right ->
+                    there c.IfTrue && (there c.IfFalse || same c.IfFalse t.Left)
+                | :? BinaryExpression as t when t.NodeType = ExpressionType.NotEqual && isNullConstant t.Right ->
+                    (there c.IfTrue || same c.IfTrue t.Left) && there c.IfFalse
+                | _ -> there c.IfTrue && there c.IfFalse
+            | _ -> false
+        let unwrapped = ExpressionPatterns.unwrap expr
+        not (isAnonymousType unwrapped.Type) && isObject unwrapped.Type && there unwrapped
+        && (match unwrapped with
+            | :? NewExpression as ne -> ConstructorMembers.keepsArguments ne.Constructor = Some true
+            | _ -> true)
+
     /// Whether a value is one of two objects, as a condition decides (`k == null ? null : new Y(k.Id)`, `k ?? other`).
     let isChoice (expr: Expression) : bool =
         match ExpressionPatterns.unwrap expr with

@@ -96,6 +96,31 @@ public class LinqMissingKeyTests
         Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() join j in y on x.K equals j.Id select new { k, j.Name, t = j.Id + x.K }).Distinct().ToList());
     }
 
+    /// <summary>
+    /// An object a `let` names after a left join that is there in every row (`let m = k ?? new Y(0, "none")`, one built in
+    /// place) is held as its members' values: it was refused. One that may be null (`k == null ? null : ..`) stays refused.
+    /// </summary>
+    [Fact]
+    public void An_object_a_let_names_after_a_left_join()
+    {
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") select m.Name).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? new Y(0, "none") : k select m.Name).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k != null ? k : new Y(-1, "none") select m.Id).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") select new { x.Id, m.Name, MId = m.Id }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") where m.Id > 0 select x.Id).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") orderby m.Name, x.Id select x.Id).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") select m).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") select new { x.Id, m }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") group x by m.Name into g select new { g.Key, n = g.Count() }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(x.Id * 10, "none") select m.Id).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = new Y(x.Id, "a") select m.Name).ToList());
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        Assert.Throws<PolarsPushdownException>(() =>
+            (from x in rows.AsQueryable<X>() join k in names.AsQueryable<Y>() on x.V equals k.Id into ks from k in ks.DefaultIfEmpty()
+             let m = k == null ? null : new Y(k.Id, k.Name) select m == null ? "-" : m.Name).ToList());
+    }
+
     /// <summary>Members that differ in case alone beside an entity of a join: they were looked up ignoring case, and failed as ambiguous.</summary>
     [Fact]
     public void Members_that_differ_in_case_beside_a_joined_entity()
