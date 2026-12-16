@@ -115,6 +115,8 @@ module internal MissingSideGuards =
             match how with
             | JoinKind.Semi
             | JoinKind.Anti -> joined, leftFacts
+            // An inner join adds no fact of its own: with none from the right input, the left's pass through.
+            | JoinKind.Inner when rightFacts.IsEmpty -> joined, leftFacts
             | JoinKind.Inner
             | JoinKind.Left ->
                 let leftColumns = Set.ofList (columnsOf left)
@@ -142,4 +144,13 @@ module internal MissingSideGuards =
             | _ -> joined, []
         | other -> LogicalPlanOps.mapInputs (walk >> fst) other, []
 
-    let apply (plan: LogicalPlan) : LogicalPlan = walk plan |> fst
+    let rec private isGuard (expr: ScalarExpr) =
+        match expr with
+        | ScalarExpr.Conditional(_, ifNull, ScalarExpr.Column _) when isNullLiteral ifNull -> true
+        | other -> ScalarExprOps.children other |> List.exists isGuard
+
+    /// Whether any node guards a column: most plans do not, and pay one walk.
+    let rec private guards (plan: LogicalPlan) =
+        LogicalPlanOps.expressionsOf plan |> List.exists isGuard || LogicalPlanOps.getInputs plan |> List.exists guards
+
+    let apply (plan: LogicalPlan) : LogicalPlan = if guards plan then walk plan |> fst else plan

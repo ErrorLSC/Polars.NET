@@ -251,4 +251,9 @@ module internal StructFieldFolding =
             LogicalPlanOps.mapExpressions (fold (SchemaInference.inferPlanSchema input)) other
         | other -> other
 
-    let apply (plan: LogicalPlan) : LogicalPlan = rewrite plan
+    /// Whether any node packs an element or reads a member of one: most plans (SQL's) do neither, and pay one walk.
+    let rec private packsOrReads (plan: LogicalPlan) =
+        LogicalPlanOps.expressionsOf plan |> List.exists (fun expr -> builds expr || readsField expr)
+        || LogicalPlanOps.getInputs plan |> List.exists packsOrReads
+
+    let apply (plan: LogicalPlan) : LogicalPlan = if packsOrReads plan then rewrite plan else plan

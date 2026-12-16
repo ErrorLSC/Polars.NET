@@ -53,4 +53,9 @@ module internal OuterJoinSimplification =
                 LogicalPlan.Join(tightenedLeft, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, false, joinOrdered)
         | other -> other
 
-    let apply (plan: LogicalPlan) : LogicalPlan = rewrite plan
+    let rec private hasLeftJoin (plan: LogicalPlan) =
+        match plan with
+        | LogicalPlan.Join(_, _, _, _, JoinKind.Left, _, _, _, _) -> true
+        | other -> LogicalPlanOps.getInputs other |> List.exists hasLeftJoin
+
+    let apply (plan: LogicalPlan) : LogicalPlan = if hasLeftJoin plan then rewrite plan else plan

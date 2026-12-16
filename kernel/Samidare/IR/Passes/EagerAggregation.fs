@@ -170,8 +170,8 @@ module internal EagerAggregation =
         | _ -> []
 
     /// The plan without the dimension `choose` picks among its joins: that dimension's join and its columns.
-    let private isolateDimension (estimate: LogicalPlan -> float * float) (choose: StarJoin list -> StarJoin list) (plan: LogicalPlan) =
-        let fact, steps = flattenNamed plan
+    let private isolateDimension (estimate: LogicalPlan -> float * float) (choose: StarJoin list -> StarJoin list) (flat: Lazy<LogicalPlan * Step list>) =
+        let fact, steps = flat.Value
         let factColumns = columnsOf fact |> Set.ofList
         let joins =
             steps
@@ -205,8 +205,8 @@ module internal EagerAggregation =
 
     /// As isolateDimension, for a star written with a dimension first: `(c JOIN f) JOIN d`, the dimension `c` being the
     /// one that deferrableKeyDimension picks.
-    let private isolateLeadingDimension (estimate: LogicalPlan -> float * float) (keyColumns: Set<string>) (plan: LogicalPlan) =
-        match flattenNamed plan with
+    let private isolateLeadingDimension (estimate: LogicalPlan -> float * float) (keyColumns: Set<string>) (flat: Lazy<LogicalPlan * Step list>) =
+        match flat.Value with
         | dimension, JoinStep(fact, dimensionKey, factKey, suffix, coalescing) :: steps when
             isWholeTable dimension && steps |> List.forall (function JoinStep _ -> true | FilterStep _ -> false)
             ->
@@ -231,8 +231,8 @@ module internal EagerAggregation =
 
     /// As isolateDimension, for the dimension that holds every key, when another dimension comes first in the query:
     /// `((d JOIN f) JOIN s)` with the keys in `s`. The first join stays beneath the aggregation.
-    let private isolateBehindLeadingDimension (estimate: LogicalPlan -> float * float) (keyColumns: Set<string>) (plan: LogicalPlan) =
-        let table, allSteps = flattenNamed plan
+    let private isolateBehindLeadingDimension (estimate: LogicalPlan -> float * float) (keyColumns: Set<string>) (flat: Lazy<LogicalPlan * Step list>) =
+        let table, allSteps = flat.Value
         let isFilterStep step =
             match step with
             | FilterStep _ -> true
@@ -368,6 +368,8 @@ module internal EagerAggregation =
         /// column, for a grouping of `input` on `keys` (output name, expression read from `input`).
         let tryPreAggregate input (keys: (string * string) list option) aggs maintainOrder =
             let mapping, chain = peelProjects Map.empty input
+            // The star flattened once for every way of isolating its dimension.
+            let flat = lazy (flattenNamed chain)
             keys
             |> Option.bind (fun keys ->
                 let namedKeys = keys |> List.map (fun (name, column) -> name, source mapping column)
@@ -376,14 +378,14 @@ module internal EagerAggregation =
                     if keyColumns.IsEmpty then
                         None
                     else
-                        isolateDimension estimate (soleKeyDimension keyColumns) chain
+                        isolateDimension estimate (soleKeyDimension keyColumns) flat
                         |> Option.map (fun parts -> parts, false, false)
                         |> Option.orElseWith (fun () ->
-                            isolateDimension estimate (deferrableKeyDimension keyColumns) chain |> Option.map (fun parts -> parts, false, false))
+                            isolateDimension estimate (deferrableKeyDimension keyColumns) flat |> Option.map (fun parts -> parts, false, false))
                         |> Option.orElseWith (fun () ->
-                            isolateLeadingDimension estimate keyColumns chain |> Option.map (fun parts -> parts, true, false))
+                            isolateLeadingDimension estimate keyColumns flat |> Option.map (fun parts -> parts, true, false))
                         |> Option.orElseWith (fun () ->
-                            isolateBehindLeadingDimension estimate keyColumns chain |> Option.map (fun parts -> parts, false, true))
+                            isolateBehindLeadingDimension estimate keyColumns flat |> Option.map (fun parts -> parts, false, true))
                 isolated
                 |> Option.bind (fun ((rest, dimension, leftKey, rightKey, suffix, coalescing, factColumns), dimensionFirst, needsGuardedSum) ->
                     let toSource = ScalarExprOps.substitute (fun name -> mapping.TryFind name |> Option.map ScalarExpr.Column)
@@ -442,7 +444,7 @@ module internal EagerAggregation =
                 None
             else
                 let keyColumns = mapping |> Map.toList |> List.map snd |> Set.ofList
-                (if keyColumns.IsEmpty then None else isolateDimension estimate (soleKeyDimension keyColumns) chain)
+                (if keyColumns.IsEmpty then None else isolateDimension estimate (soleKeyDimension keyColumns) (lazy (flattenNamed chain)))
                 |> Option.map (fun (rest, dimension, leftKey, rightKey, suffix, coalescing, _) ->
                     let pre = LogicalPlan.Distinct(LogicalPlan.Project(rest, [ (leftKey, ScalarExpr.Column leftKey) ]), None, keep, maintainOrder)
                     let joined = LogicalPlan.Join(pre, dimension, [ ScalarExpr.Column leftKey ], [ ScalarExpr.Column rightKey ], JoinKind.Inner, suffix, coalescing, false, true)
