@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Regression runs by group: one build, then the unit-test groups in parallel and the integration groups one after
 # another, at the same time; every test run under memory, CPU and time limits.
+# CPU: all the runs share one cap (a systemd slice, $REGRESS_CPU of the machine), each taking a fair share while
+# others run and the whole cap once it runs alone; memory and time are each run's own, so a run past them is the one
+# killed. (Before 2026-12-16 each run had its own CPU quota: a run left alone kept to it while the cores idled.)
 #
 #   scripts/regress.sh [--release] <group|preset>... [int:<filter>]
 #
-# Unit-test groups (run in parallel, $REGRESS_JOBS at a time, each capped):
+# Unit-test groups (run in parallel, $REGRESS_JOBS at a time):
 #   lakehouse  fsharp  csharp  sazanami  files  config  linq
 #   area slices: csharp-delta  fsharp-delta  csharp-iceberg  fsharp-iceberg  (dropped when their whole project runs)
 #   sql slices:  fsharp-sql  linq-sql
@@ -32,14 +35,14 @@
 # is non-zero when a build failed, a test failed (also alone), or a test assembly's native leak check did not run.
 #
 # Durations are results (AGENTS.md): each run's test durations are recorded (~/.cache/polars-regress, per
-# configuration, by group and CPU quota: a test or group is compared only with its runs under the same conditions) and
+# configuration, by group and CPU cap: a test or group is compared only with its runs under the same conditions) and
 # compared with the last run's; tests 3x slower or faster, and groups that moved, are listed. A
 # group's time limit is 1.15 times its longest recorded duration (at least 2 minutes, 3 with containers); without one,
 # 20 minutes.
 #
-# Limits (environment): REGRESS_JOBS (3), REGRESS_UNIT_MEM (8G), REGRESS_UNIT_CPU (400%), REGRESS_INT_MEM (8G),
-# REGRESS_INT_CPU (400%), REGRESS_TIMEOUT (overrides every group's limit). Not for performance runs: the CPU caps
-# distort timings.
+# Limits (environment): REGRESS_JOBS (3), REGRESS_UNIT_MEM (8G), REGRESS_INT_MEM (8G), REGRESS_CPU (the shared cap,
+# 1400%: two of the machine's 16 threads left to the rest of it), REGRESS_TIMEOUT (overrides every group's limit). Not
+# for performance runs: the cap and the runs beside each other distort timings.
 set -u
 
 configuration=Debug
@@ -52,7 +55,7 @@ for a in "$@"; do
         *) args+=("$a") ;;
     esac
 done
-[ ${#args[@]} -gt 0 ] || { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ ${#args[@]} -gt 0 ] || { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
@@ -64,9 +67,12 @@ mkdir -p "$logs/status"
 
 jobs=${REGRESS_JOBS:-3}
 unit_mem=${REGRESS_UNIT_MEM:-8G}
-unit_cpu=${REGRESS_UNIT_CPU:-400%}
 int_mem=${REGRESS_INT_MEM:-8G}
-int_cpu=${REGRESS_INT_CPU:-400%}
+# The runs' shared CPU cap: one slice for every run of this script (two runs at once share it too). Durations are
+# recorded under the name of this mode and cap.
+cpu_cap=${REGRESS_CPU:-1400%}
+cpu="shared$cpu_cap"
+slice=polarsregress.slice
 run_timeout=${REGRESS_TIMEOUT:-}
 store=${REGRESS_DURATIONS:-$HOME/.cache/polars-regress}
 durations="$root/scripts/regress-durations.py"
@@ -160,6 +166,9 @@ for p in "${!projects[@]}"; do
 done
 [ $build_failed -eq 0 ] || { echo "Build failed; no tests run. Logs: $logs"; exit 1; }
 
+# The shared CPU cap, set on the slice every run's scope goes into (a runtime setting: gone at the next login).
+systemctl --user set-property --runtime "$slice" CPUQuota="$cpu_cap" || { echo "Cannot cap $slice's CPU; no tests run."; exit 1; }
+
 # A group's file name: its name with path and shell characters replaced; a long one (an int:<filter> of many terms) cut,
 # with a hash of the whole to tell it apart (a name past NAME_MAX cannot be created: nothing would run).
 safe() {
@@ -173,8 +182,8 @@ run() {
     local g=$1 lane project filter title name start rc result
     lane=$(field "$g" lane); project=$(field "$g" project); filter=$(field "$g" filter); title=$(field "$g" title)
     name=$(safe "$g")
-    local mem=$unit_mem cpu=$unit_cpu
-    [ "$lane" = int ] && { mem=$int_mem; cpu=$int_cpu; }
+    local mem=$unit_mem
+    [ "$lane" = int ] && mem=$int_mem
     mem=${M[$g]:-$mem}
     # The limit: 15% over the group's longest recorded duration (durations are results), unless REGRESS_TIMEOUT is set.
     local limit=$run_timeout note=
@@ -182,12 +191,14 @@ run() {
         local floor=120
         [ "$lane" = int ] && floor=180
         limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$cpu" "$floor")
+        # Until the shared cap has durations of its own, the runs' own quota's (400%, until 2026-12-16): no faster.
+        [ -n "$limit" ] || { limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g@400%" "$floor"); [ -z "$limit" ] || note=" (from the 400% runs)"; }
         if [ -n "$limit" ]; then limit="${limit}s"; else limit=20m; note=" (no recorded duration)"; fi
     fi
     start=$SECONDS
     echo "== start $title (limit $limit$note)"
     env ${E[$g]:-} POLARS_NET_LEAK_REPORT="$logs/leaks_$name.txt" POLARS_NET_LEAK_CHECKED="$logs/checked_$name.txt" \
-        systemd-run --user --scope -q -p MemoryMax="$mem" -p CPUQuota="$cpu" \
+        systemd-run --user --scope -q --slice="$slice" -p MemoryMax="$mem" \
         timeout "$limit" dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m \
         --logger "trx;LogFileName=$name.trx" --results-directory "$logs/trx/$name" \
         ${filter:+--filter "$filter"} >"$logs/$name.log" 2>&1
@@ -201,9 +212,20 @@ run() {
     echo "== done  $title ($((SECONDS - start)) s): $result"
 }
 
-unit_lane() {
+# The unit groups, longest first by their recorded durations (those without one last, in the order given): the run
+# ends when its longest group does, so that one starts at once, and the others fill the other places around it.
+longest_first() {
+    local g d
     for g in "${selected[@]}"; do
         [ "$(field "$g" lane)" = unit ] || continue
+        d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$cpu" 0)
+        [ -n "$d" ] || d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@400%" 0)
+        printf '%s\t%s\n' "${d:-0}" "$g"
+    done | sort -t$'\t' -k1,1nr -s | cut -f2
+}
+unit_lane() {
+    local g
+    for g in $(longest_first); do
         while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
         run "$g" &
     done
@@ -235,7 +257,7 @@ for g in "${selected[@]}"; do
     for n in "${names[@]}"; do rerun+="FullyQualifiedName=$(printf '%s' "$n" | sed -E 's/([\\()&|=!~,])/\\\1/g')|"; done
     rerun=${rerun%|}
     echo "== rerun alone: $title (${#names[@]} tests)"
-    env ${E[$g]:-} systemd-run --user --scope -q -p MemoryMax=${M[$g]:-8G} -p CPUQuota=800% timeout "$limit" \
+    env ${E[$g]:-} systemd-run --user --scope -q --slice="$slice" -p MemoryMax=${M[$g]:-8G} timeout "$limit" \
         dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m --filter "$rerun" >"$logs/rerun_$name.log" 2>&1
     rerun_rc=$?
     # FLAKY only when every failed test ran again and passed (a filter that matches nothing exits 0 too).
