@@ -351,6 +351,32 @@ module internal ColumnResolver =
 
             | _ -> None
 
+    /// Whether one of `columns` holds a value: true, or null where none does (IsNull of it tells a row of nulls).
+    let private holdsAny (columns: string list) : ScalarExpr =
+        let any =
+            columns
+            |> List.map (fun c -> ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column c))
+            |> List.reduce (fun a b -> ScalarExpr.Binary(BinaryOp.Or, a, b))
+        ScalarExpr.Conditional(any, ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))
+
+    /// What is null exactly where an entity of `entityType`, whose members are `columns`, is missing: the column of its
+    /// first member of a non-nullable value type (`columnOf` a member's column), or else whether any of its columns holds
+    /// a value (an entity whose members may all be null is missing where all of them are, as documented). Never one
+    /// column of several picked by name or order: that one may be null in an entity that is there.
+    let internal presenceProbe (entityType: Type) (columnOf: string -> string option) (columns: string list) : ScalarExpr option =
+        let t = if isNull entityType then null else match Nullable.GetUnderlyingType entityType with null -> entityType | u -> u
+        let nonNullable =
+            if isNull t || ClrTypeHelper.IsScalarType t then None
+            else
+                t.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
+                |> Array.tryPick (fun prop ->
+                    if prop.PropertyType.IsValueType && isNull (Nullable.GetUnderlyingType prop.PropertyType) then columnOf prop.Name else None)
+        match nonNullable, List.distinct columns with
+        | Some c, _ -> Some(ScalarExpr.Column c)
+        | None, [] -> None
+        | None, [ c ] -> Some(ScalarExpr.Column c)
+        | None, cs -> Some(holdsAny cs)
+
     /// The row parameter of a single-entity lambda as a null target (`x.HasValue` / `x != null` on a row of
     /// `T?` or a class): a null row reads as nulls in all its columns, so one non-nullable value member's column
     /// is the row's presence. None for a scalar row or when every member may be null.
@@ -449,17 +475,19 @@ module internal ColumnResolver =
                             None
                     match nonNullablePropCol with
                     | Some col -> Some(ScalarExpr.Column col)
-                    | None ->
-                        rowShape.Members scope |> List.tryHead |> Option.map (snd >> ScalarExpr.Column)
+                    | None -> presenceProbe null (fun _ -> None) (rowShape.Members scope |> List.map snd)
 
                 match ctx with
                 | TranslationContext.ScopedEntity(_, rowShape, _) ->
                     findColInRowShape rowShape
                 | TranslationContext.BinaryJoin(leftParam, rightParam, leftCols, rightSuffix) ->
-                    if scope = RowScope.Named leftParam then
-                        leftCols |> Seq.tryHead |> Option.map ScalarExpr.Column
-                    elif scope = RowScope.Named rightParam then
-                        leftCols |> Seq.tryHead |> Option.map (fun c -> ScalarExpr.Column(c + rightSuffix))
+                    let members =
+                        let t = match Nullable.GetUnderlyingType cleanE.Type with null -> cleanE.Type | u -> u
+                        if ClrTypeHelper.IsScalarType t then [] else t.GetProperties(BindingFlags.Public ||| BindingFlags.Instance) |> Array.map _.Name |> List.ofArray
+                    // A member of the right side shares its name with a left column under the suffix.
+                    let side (columnOf: string -> string option) = presenceProbe cleanE.Type columnOf (members |> List.choose columnOf)
+                    if scope = RowScope.Named leftParam then side (fun m -> if Set.contains m leftCols then Some m else None)
+                    elif scope = RowScope.Named rightParam then side (fun m -> Some(if Set.contains m leftCols then m + rightSuffix else m))
                     else None
                 | TranslationContext.Merge(target, source, suffix) ->
                     if scope = RowScope.Named target then Some(ScalarExpr.Column "")

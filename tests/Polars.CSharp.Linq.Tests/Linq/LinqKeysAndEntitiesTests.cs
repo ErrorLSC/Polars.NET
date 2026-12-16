@@ -93,6 +93,31 @@ public class LinqKeysAndEntitiesTests
         AssertSame((q, r) => q.Join(from x in q join y in r on x.Key equals y.Id select new HeldRow(x, y), a => a.Id, h => h.Row.Id, (a, h) => new { Row = a, Held = h.Row, h.Other }));
     }
 
+    // Every member may be null, and the first by name is null in rows that match.
+    private static readonly LooseRow[] Loose = [new(null, 3), new("x", 1), new(null, 9)];
+
+    private static void AssertSameLoose<T>(Func<IQueryable<NrRow>, IQueryable<LooseRow>, T> query)
+    {
+        using var rows = DataFrame.From<NrRow>(Rows);
+        using var loose = DataFrame.From<LooseRow>(Loose);
+        Assert.Equal(Text(query(Rows.AsQueryable(), Loose.AsQueryable())), Text(query(rows.AsQueryable<NrRow>(), loose.AsQueryable<LooseRow>())));
+    }
+
+    [Fact]
+    public void A_Missing_Entity_Whose_Members_May_All_Be_Null_Is_Told_By_All_Of_Them()
+    {
+        // One member's column, null in an entity that is there, is no test of the entity.
+        AssertSameLoose((q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key, (x, y) => new { x.Id, Has = y != null }));
+        AssertSameLoose((q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key, (x, y) => new { x.Id, Y = y == null ? null : y }));
+        AssertSameLoose((q, p) => p.FullJoin(q, y => y.Key, x => (int?)x.Key, (y, x) => new { HasY = y != null, HasX = x != null }));
+        AssertSameLoose((q, p) => from x in q join y in p on (int?)x.Key equals y.Key into ys from y in ys.DefaultIfEmpty()
+                                  join z in p on (int?)x.Key equals z.Key into zs from z in zs.DefaultIfEmpty()
+                                  select new { x.Id, Y = y != null, Z = z != null });
+        AssertSameLoose((q, p) => from x in q join y in p on (int?)x.Key equals y.Key into ys from y in ys.DefaultIfEmpty() where y != null select x.Id);
+        // A record of entities, one of them always null: the other holds a value where the record is there.
+        AssertSame((q, _) => q.LeftJoin(q.Select(x => new HeldRow(x, null)), a => a.Key, h => h.Row.Id, (a, h) => new { a.Id, Held = h == null ? null : h.Row }));
+    }
+
     [Fact]
     public void Steps_Over_Values_Of_Columns_Named_Differently()
     {
@@ -139,3 +164,5 @@ public record KeyCount(int Key, int N);
 public record CountHolder(int Id, KeyCount Count);
 
 public record HeldRow(NrRow Row, NrOther Other);
+
+public record LooseRow(string Aa, int? Key);

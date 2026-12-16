@@ -187,9 +187,9 @@ module internal MemberAccessTranslator =
                     | TranslationContext.TupleJoin(pairParam, leftCols, _) ->
                         match isTupleAccess pairParam target with
                         | Some true ->
-                            leftCols
-                            |> Seq.tryHead
-                            |> Option.map (fun c -> ScalarExpr.Unary(UnaryOp.IsNotNull, ScalarExpr.Column c))
+                            let columns = List.ofSeq leftCols
+                            presenceProbe target.Type (fun m -> if List.contains m columns then Some m else None) columns
+                            |> Option.map (fun x -> ScalarExpr.Unary(UnaryOp.IsNotNull, x))
                         | _ -> None
                     | _ ->
                         // A Nullable<struct> entity (an outer join's side, `(T?)x`): present when its row is.
