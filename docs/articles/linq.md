@@ -688,9 +688,10 @@ is told by the join itself: a join on its members matches only rows that hold th
 it out (a computed or constant key, `on x.Code equals (k.Code ?? "-")`, a full join, a lateral `DefaultIfEmpty()`)
 marks the rows it keeps, so a matched row whose members are all null is an object with null members, as in LINQ to
 Objects. That holds where the entity is the query's element too (`q.LeftJoin(..., (x, k) => k)`, `.Select(r => r.K)`
-after the join, `DefaultIfEmpty()` of such rows), through the steps after it (`Where(k => k != null)`, `Distinct()`,
-`Concat`, `Append`) and in a lookup's groups (`ToLookup(t => t.Id, t => t.K)`): its frame (`ToDataFrame()`) has the
-entity's members as its columns, a missing one a row of nulls there.
+after the join, `DefaultIfEmpty()` of such rows, a choice such as `t.K ?? new K(..)` or `x.V > 4 ? new K(..) : null`),
+through the steps after it (`Where(k => k != null)`, `Distinct()`, `Concat`, `Append`) and in a lookup's groups
+(`ToLookup(t => t.Id, t => t.K)`): its frame (`ToDataFrame()`) has the entity's members as its columns, a missing one
+a row of nulls there.
 
 A member that cannot hold null read of a missing element (`select k.Id`, `k.Id + 1`, `new { k.Id }`) fails where it is
 missing, as LINQ to Objects' NullReferenceException does there: an `InvalidOperationException` that names what the

@@ -104,11 +104,12 @@ module internal ProjectionExtraction =
                 EntityPacking.holdsEntities unwrappedBody
                 && not (t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<option<_>> || t.GetGenericTypeDefinition() = typedefof<voption<_>>))
             let held = if isEntity then ColumnResolver.tryHeldEntity ctx unwrappedBody else None
-            match unwrappedBody with
             // An entity none of whose members tells it keeps its presence: the struct's, null where it is missing.
-            | _ when held.IsSome && EntityPacking.isUntold unwrappedBody.Type ->
-                let presence = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNotNull, held.Value), ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))
-                Some(membersOf held.Value @ [ ColumnResolver.presenceName (), presence ])
+            let withPresence (entity: ScalarExpr) =
+                let presence = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNotNull, entity), ScalarExpr.Literal(LiteralValue.Bool true), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean))
+                membersOf entity @ [ ColumnResolver.presenceName (), presence ]
+            match unwrappedBody with
+            | _ when held.IsSome && EntityPacking.isUntold unwrappedBody.Type -> Some(withPresence held.Value)
             | _ when held.IsSome -> Some(membersOf held.Value)
             | MemberAccess _ as ma when not (ClrTypeHelper.IsScalarType ma.Type) && (ColumnResolver.tryResolveColumnNameWithContext ctx ma).IsNone ->
                 let entityProps = ma.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
@@ -133,11 +134,11 @@ module internal ProjectionExtraction =
             // No entity (`(Line)null`): rows without members, missing by their presence marker.
             | :? ConstantExpression as c when isNull c.Value && EntityPacking.isEntityType c.Type ->
                 Some [ ColumnResolver.presenceName (), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Boolean) ]
-            // A choice of entities (`p == null ? null : p.Item`).
-            // The rows tell that one is missing by their nulls alone.
+            // A choice of entities (`p == null ? null : p.Item`): one struct, null where no entity is chosen. Its members where
+            // their nulls tell that (a member that is never null, EntityPacking.hasTellingMember); else its presence too.
             | _ when isEntity && EntityPacking.isChoice unwrappedBody ->
                 let held = EntityPacking.tryTranslateMember ctx plan unwrappedBody
-                if EntityPacking.isToldByNulls unwrappedBody then held |> Option.map membersOf else None
+                if EntityPacking.hasTellingMember unwrappedBody.Type then held |> Option.map membersOf else held |> Option.map withPresence
             // An F# option of an object (`if .. then Some { .. } else None`): one struct column, null for None, which the rows are
             // read from whole.
             | _ when isOptionOfObject unwrappedBody.Type ->

@@ -451,7 +451,9 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   the marker, a struct of the row (`new { k }`, `g.ToList()`, a subquery's element) is null where it is, Concat,
   Union, Append and Prepend give the operand without one a marker of true, `DefaultIfEmpty()` gives the rows a
   marker (true) whose default row is null (true in the row of a given value), as `(T)null` as an element is a row of
-  a null marker alone. At the root the marker is renamed
+  a null marker alone. A choice of objects as the element (`t.Y == null ? null : t.Y`, `x.V > 4 ? new Y(..) : null`,
+  `t.Y ?? other`) is one struct, null where none is chosen: its members where the type has a member that is never
+  null (`EntityPacking.hasTellingMember`), else its members and a marker of its own (`struct is not null`). At the root the marker is renamed
   `RowPresence.Column`, by which the materializer reads the element (`NullFolding.All`: missing exactly where it is
   null); a plan grafted into another query gets a fresh name of that query's, and a frame (`ToDataFrame`, a lazy
   frame, a sink) drops it, so its columns are the entity's members; a lookup (`ToLookup`) reads its groups from the

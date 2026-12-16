@@ -390,8 +390,9 @@ public class LinqMissingKeyTests
         Native(from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select k ?? new Y(0, "-"));
         Native(q.Select(x => x.V > 4 ? new Y(x.V, x.N) : null));
         Native(from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x by k into g where g.Key != null select new { g.Key, N = g.Count() });
-        // An object of nulls, once its members are columns, is not told from none.
-        Assert.True(Inspect(q.Select(x => x.V > 4 ? new Opt(x.O, null) : null)).HasClientProjection);
+        // An object of nulls is told from none by the rows' presence.
+        Native(q.Select(x => x.V > 4 ? new Opt(x.O, null) : null));
+        Assert.Equal(Rows.Select(x => x.V > 4 ? new Opt(x.O, null) : null), q.Select(x => x.V > 4 ? new Opt(x.O, null) : null).ToList());
 
         static Kaminari.Samidare.PlanInspection Inspect<T>(IQueryable<T> query) => ((Kaminari.Samidare.IQueryExplainable)query).InspectPlan(true);
         static void Native<T>(IQueryable<T> query)

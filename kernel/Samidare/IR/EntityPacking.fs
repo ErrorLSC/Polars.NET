@@ -210,11 +210,14 @@ module internal EntityPacking =
         | MemberAccess(target, _) -> isRootedInScope ctx target
         | _ -> false
 
+    /// Whether an object of the type has a member that is never null (an `int`, a `DateTime`): one whose columns are all
+    /// null is no object of it.
+    let hasTellingMember (t: Type) =
+        ClrTypeHelper.GetModelProperties t |> Array.exists (fun p -> p.PropertyType.IsValueType && isNull (Nullable.GetUnderlyingType p.PropertyType))
+
     /// An entity none of whose members tells that it is there: every one may be null (strings, `int?`s, other entities).
     /// A side of a join that may leave one out gets a presence marker (ColumnResolver.presenceName).
-    let isUntold (t: Type) =
-        isEntityType t
-        && not (ClrTypeHelper.GetModelProperties t |> Array.exists (fun p -> p.PropertyType.IsValueType && isNull (Nullable.GetUnderlyingType p.PropertyType)))
+    let isUntold (t: Type) = isEntityType t && not (hasTellingMember t)
 
     /// The presence marker of a join scope, if its side has one.
     let private scopePresence (rowShape: RowShape) (scope: RowScope) =
@@ -365,38 +368,6 @@ module internal EntityPacking =
             && init.Bindings |> Seq.map (fun b -> (b :?> MemberAssignment).Expression) |> ofValues
         | :? MethodCallExpression as call -> buildsTuple call && ofValues call.Arguments
         | _ -> false
-
-    /// Whether a choice that gives no object can be told from one that gives an object of nulls once its members are columns:
-    /// the object holds a value that is never null, or is left out exactly where all its values are null.
-    let rec isToldByNulls (choice: Expression) : bool =
-        let branches =
-            match ExpressionPatterns.unwrap choice with
-            | :? ConditionalExpression as c -> [ c.IfTrue; c.IfFalse ]
-            | :? BinaryExpression as b -> [ b.Left; b.Right ]
-            | _ -> []
-        // The values whose nulls leave the object out; none where anything else is asked too.
-        let nullTested =
-            let rec tested (test: Expression) : Expression list option =
-                match test with
-                | :? BinaryExpression as b when b.NodeType = ExpressionType.AndAlso -> Option.map2 (@) (tested b.Left) (tested b.Right)
-                | :? BinaryExpression as b when b.NodeType = ExpressionType.Equal && isNullConstant b.Right -> Some [ ExpressionPatterns.unwrap b.Left ]
-                | _ -> None
-            match ExpressionPatterns.unwrap choice with
-            | :? ConditionalExpression as c when isNullConstant c.IfTrue -> tested c.Test |> Option.defaultValue []
-            | _ -> []
-        let isTold (branch: Expression) =
-            if isChoice branch then
-                isToldByNulls branch
-            else
-                match tryExtractMemberBindings (ExpressionPatterns.unwrap branch) with
-                | Some members ->
-                    let values = members |> List.map snd
-                    values |> List.exists (fun value -> value.Type.IsValueType && isNull (Nullable.GetUnderlyingType value.Type))
-                    // An object that is there holds one of them that is not null.
-                    || not nullTested.IsEmpty
-                       && nullTested |> List.forall (fun known -> values |> List.exists (fun value -> ExpressionEqualityComparer.Instance.Equals(known, ExpressionPatterns.unwrap value)))
-                | None -> true
-        not (branches |> List.exists (fun branch -> isNullConstant branch || isChoice branch)) || branches |> List.forall isTold
 
     /// Packs an entity built in place by a `let`: never null, even where all its members are.
     let private tryPackBuilt (ctx: TranslationContext) (e: Expression) : ScalarExpr option =

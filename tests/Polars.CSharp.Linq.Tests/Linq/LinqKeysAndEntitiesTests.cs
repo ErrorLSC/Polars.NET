@@ -159,6 +159,11 @@ public class LinqKeysAndEntitiesTests
         AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == null).DefaultIfEmpty().Select(y => y == null));
         AssertSameOver(Looser, (q, p) => p.Where(y => y.Key == 42).DefaultIfEmpty().Select(y => y == null));
         AssertSame((q, _) => q.Select(x => (NrOther)null));
+        // A choice of such entities as the element: the chosen one, there where its members are all null.
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).Select(t => t.y == null ? null : t.y));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).Select(t => t.x.Id > 1 ? t.y : new LooseRow(null, null)));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).Select(t => t.y ?? new LooseRow("none", null)).Select(y => y.Aa));
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).Select(t => t.x.Id > 1 ? new { A = t.y == null ? null : t.y.Aa } : null).Select(a => a == null));
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Append(new LooseRow("z", 1)).Select(y => y == null));
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Prepend(new LooseRow(null, null)));
         AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).Where(y => y != null && y.Key == 42).DefaultIfEmpty(new LooseRow("d", 0)).Select(y => y == null));
