@@ -320,6 +320,13 @@ module internal RowStages =
         let newOrder = { SortOrder.Expr = ScalarExpr.Column targetCol; Descending = isDesc; NullsLast = nullsLast }
         continueWith { state with Plan = LogicalPlan.Sort(state.Plan, [ newOrder ]) } rowShape tail
 
+    /// Distinct: the first of the rows that read the same. A row whose entities are still the flat columns of a join
+    /// (`select new { k }`) holds the other columns of the join too, which tell apart rows LINQ takes as equal: it goes by
+    /// the columns its members read.
+    let distinct (continueWith: StageContinuation) (state: CompiledLogicalQuery) (rowShape: RowShape) (tail: LinqStage list) : CompiledLogicalQuery =
+        let subset = if rowShape.HasPathScopes then Some(rowShape.PathEntries |> List.map snd |> List.distinct) else None
+        continueWith { state with Plan = LogicalPlan.Distinct(state.Plan, subset, DistinctKeep.First, true) } rowShape tail
+
     /// The first row of each key (DistinctBy, and UnionBy over the rows of both).
     let distinctRows (rowShape: RowShape) (plan: LogicalPlan) (key: LambdaExpression) : LogicalPlan option =
         let row = key.Parameters.[0]

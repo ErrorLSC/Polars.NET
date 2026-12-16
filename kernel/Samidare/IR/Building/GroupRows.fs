@@ -105,7 +105,7 @@ module internal GroupRows =
         else
             match tryExtractMemberBindings (ExpressionPatterns.unwrap key.Body) with
             | Some(_ :: _ as members) when members |> List.forall (fun (name, value) -> ClrTypeHelper.IsScalarType value.Type && whole.Type.GetMember(name).Length = 1) ->
-                Some(members |> List.map (fun (name, _) -> Expression.PropertyOrField(whole, name)))
+                Some(members |> List.map (fun (name, _) -> memberNamed whole name))
             | _ -> None
 
     /// Writes lambdas over a group as lambdas over its row, collecting the parts they read.

@@ -698,7 +698,7 @@ module internal FSharpAst =
                 | _ when types.Length > 7 && not isRecord -> None
                 // A record that may be null (a missing side, a None) is not taken apart.
                 | _ when readsRows tuple ->
-                    Some [ for i in 1 .. types.Length -> Expression.PropertyOrField(tuple, (if isRecord then fields.[i - 1].Name else $"Item{i}")) ]
+                    Some [ for i in 1 .. types.Length -> memberNamed tuple (if isRecord then fields.[i - 1].Name else $"Item{i}") ]
                 | _ ->
                     // A value the query was given; a function of the user's that makes it is called once, here.
                     let evaluated =
@@ -822,7 +822,7 @@ module internal FSharpAst =
 
             let target = betaReduce mc.Arguments.[0]
             let propName = if mc.Method.Name = "Fst" then "Item1" else "Item2"
-            Expression.PropertyOrField(target, propName) :> Expression
+            memberNamed target propName :> Expression
 
         | :? MethodCallExpression as mc ->
             let newObj = if isNull mc.Object then null else betaReduce mc.Object
@@ -1988,7 +1988,7 @@ module internal FSharpAst =
 
                                 for KeyValue(itemName, itemArg) in parentMap do
                                     if itemName <> node.Member.Name && not (itemName = "Rest" && node.Member.Name = "Item8") && not (itemName = "Item8" && node.Member.Name = "Rest") then
-                                        let pAccess = Expression.PropertyOrField(p, itemName) :> Expression
+                                        let pAccess = memberNamed p itemName :> Expression
                                         paramMap.[itemArg] <- pAccess
                                         let unwrappedArg = unwrapQuote itemArg
                                         if not (obj.ReferenceEquals(unwrappedArg, itemArg)) then

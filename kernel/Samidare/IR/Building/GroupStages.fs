@@ -558,10 +558,10 @@ module internal GroupStages =
                                         { new ExpressionVisitor() with
                                             override _.VisitParameter p =
                                                 if obj.ReferenceEquals(p, row) then
-                                                    Expression.PropertyOrField(made, "Item1")
+                                                    memberNamed made "Item1"
                                                 else
                                                     match values |> Array.tryFindIndex (fun value -> value.Name = p.Name) with
-                                                    | Some i -> Expression.PropertyOrField(made, $"Item{i + 2}")
+                                                    | Some i -> memberNamed made $"Item{i + 2}"
                                                     | None -> p }.Visit l.Body
                                     Expression.Lambda(body, made))
                             let held = [| yield row :> Expression; for value in values do yield value :> Expression |]

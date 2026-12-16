@@ -266,3 +266,26 @@ module QueryGroupRowTests =
             let paired = query { for s in sales do select { PairedSale.Id = s.Id; Pair = (s.Shop, s.Item) } }
             let grouped = query { for x in paired do groupBy x.Pair into g; select { g.First() with Id = g.Count(); Pair = g.Key } }
             query { for x in grouped do where (x.Id > 1 || fst x.Pair = 3); select (x.Pair, x.Id) })
+
+    // Distinct rows that hold the shop of a left join, which is missing for some: the other columns of the join told those apart.
+    [<Fact>]
+    let ``Distinct rows holding a missing record`` () =
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            leftOuterJoin shop in shops on (s.Price = shop.No) into matches
+            for shop in matches.DefaultIfEmpty() do
+            select {| Shop = shop |}
+            distinct })
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            leftOuterJoin shop in shops on (s.Price = shop.No) into matches
+            for shop in matches.DefaultIfEmpty() do
+            select (s.Shop, shop)
+            distinct })
+        assertNative (fun sales shops -> query {
+            for s in sales do
+            leftOuterJoin shop in shops on (s.Price = shop.No) into matches
+            for shop in matches.DefaultIfEmpty() do
+            select {| S = s.Shop; s = shop |}
+            distinct })
+        assertNative (fun sales shops -> (ofPrice sales shops).Select(fun p -> {| Shop = p.Shop |}).Distinct())

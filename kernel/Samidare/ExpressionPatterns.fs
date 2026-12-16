@@ -2,6 +2,7 @@ namespace Kaminari.Samidare
 
 open System
 open System.Linq.Expressions
+open System.Reflection
 open Kaminari.Sazanami.Marshalling
 
 [<AutoOpen>]
@@ -101,6 +102,17 @@ module internal ExpressionPatterns =
         match e with
         | CleanLambda lam when lam.Parameters.Count = 1 -> Some lam
         | _ -> None
+
+    /// The member `name` of `e`, spelled as it is: `Expression.PropertyOrField` looks names up ignoring case, and fails on a
+    /// row whose members differ in case alone (`new { x.K, k }`). One that differs in case alone is the fallback.
+    let internal memberNamed (e: Expression) (name: string) : MemberExpression =
+        let flags = BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.FlattenHierarchy
+        match e.Type.GetProperty(name, flags) with
+        | null ->
+            match e.Type.GetField(name, flags) with
+            | null -> Expression.PropertyOrField(e, name)
+            | field -> Expression.Field(e, field)
+        | property -> Expression.Property(e, property)
 
     /// Whether a conversion gives another value than its operand (`(int)x.Price`, `(int)x.Kind`, `(long)x.Id`), where one to
     /// a nullable, a base type or an interface, or a boxing, only names it by another type.

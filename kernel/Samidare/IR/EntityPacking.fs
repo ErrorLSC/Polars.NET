@@ -436,7 +436,7 @@ module internal EntityPacking =
         else
             let parts =
                 rowMembers e.Type
-                |> Array.map (fun name -> name, translate ctx cols nullExtended (Expression.PropertyOrField(e, name)))
+                |> Array.map (fun name -> name, translate ctx cols nullExtended (memberNamed e name))
 
             if not (parts |> Array.exists (fun (_, r) -> match r with Some(_, true) -> true | _ -> false)) then
                 None
@@ -583,7 +583,7 @@ module internal EntityPacking =
 
             let members =
                 rowMembers rowType
-                |> Array.map (fun name -> name, translate ctx schema nullExtended (Expression.PropertyOrField(row, name)))
+                |> Array.map (fun name -> name, translate ctx schema nullExtended (memberNamed row name))
 
             // Scope resolution falls back to the member's own name, which need not be a column of the plan.
             let available = set cols

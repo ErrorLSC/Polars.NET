@@ -120,7 +120,7 @@ module internal TreeBuilder =
                         RowStages.countFromRow processStages state rowShape tail operator count
 
                     | LinqStage.Distinct ->
-                        processStages { state with Plan = LogicalPlan.Distinct(state.Plan, None, DistinctKeep.First, true) } rowShape tail
+                        RowStages.distinct processStages state rowShape tail
 
                     | LinqStage.DistinctBy lam ->
                         RowStages.distinctBy env processStages state rowShape tail lam

@@ -678,7 +678,7 @@ module internal PipelineStageParser =
                 match ExpressionPatterns.unwrap e with
                 | MethodCall(m, null, args) when m.Name = "Create" && args.Length = members.Length -> args |> List.collect parts
                 | :? NewExpression as made when made.Arguments.Count = members.Length -> made.Arguments |> List.ofSeq |> List.collect parts
-                | _ -> members |> List.collect (fun name -> parts (Expression.PropertyOrField(e, name)))
+                | _ -> members |> List.collect (fun name -> parts (memberNamed e name))
         parts key.Body
         |> List.mapi (fun i part ->
             let key = if obj.ReferenceEquals(part, key.Body) then key else Expression.Lambda(part, key.Parameters)
@@ -1288,7 +1288,7 @@ module internal PipelineStageParser =
                                     parameter
                         override this.VisitMember node =
                             if isNull node.Expression || not (mentions node.Expression.Type) then base.VisitMember node
-                            else Expression.PropertyOrField(this.Visit node.Expression, node.Member.Name)
+                            else memberNamed (this.Visit node.Expression) node.Member.Name
                         override this.VisitNew node =
                             if not (mentions node.Type) then
                                 base.VisitNew node

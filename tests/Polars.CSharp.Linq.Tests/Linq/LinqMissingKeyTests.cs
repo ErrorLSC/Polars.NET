@@ -75,6 +75,34 @@ public class LinqMissingKeyTests
         Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.N, B = k }).Where(p => p.B != null).GroupBy(p => p).Select(g => new { g.Key.N, g.Key.B.Name, Count = g.Count() }).ToList());
     }
 
+    /// <summary>
+    /// Distinct rows that hold the other side of a join go by what the row reads: the other columns of the join told the rows
+    /// without a match apart (<c>new { k }</c> kept a null row for each).
+    /// </summary>
+    [Fact]
+    public void Distinct_rows_holding_a_joined_entity()
+    {
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { k }).Distinct().ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { k }).Distinct().Count());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { k }).Distinct().Where(p => p.k != null).Select(p => p.k.Name).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.N, k }).Distinct().OrderBy(p => p.N).Take(3).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() join j in y on x.K equals j.Id into js from j in js.DefaultIfEmpty() select new { j }).Distinct().ToList());
+        Same((q, y) => q.LeftJoin(y, x => x.V, k => k.Id, (x, k) => new { k }).Distinct().ToList());
+        Same((q, y) => (from x in q join k in y on x.K equals k.Id select new { k }).Distinct().ToList());
+        Same((q, y) => (from x in q from k in y where k.Id < x.K select new { k }).Distinct().ToList());
+    }
+
+    /// <summary>Members that differ in case alone beside an entity of a join: they were looked up ignoring case, and failed as ambiguous.</summary>
+    [Fact]
+    public void Members_that_differ_in_case_beside_a_joined_entity()
+    {
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.K, k }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.K, k }).Distinct().ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.K, k }).Where(p => p.k != null && p.K > 1).Select(p => p.k.Name).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.K, k }).GroupBy(p => p.k).Select(g => new { g.Key, n = g.Count() }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { id = x.Id, ID = x.K, k }).OrderBy(p => p.ID).ThenBy(p => p.id).ToList());
+    }
+
     /// <summary>One group of the rows without a match, whose key is null.</summary>
     [Fact]
     public void A_missing_entity_is_a_key()
