@@ -929,6 +929,30 @@ public partial class LinqSemanticsRegressionTests
     }
 
     /// <summary>
+    /// A check over values of the query alone (`checked(big + 1)` of a captured `big`) throws only where a row computes it:
+    /// over no rows there is nothing to compute, as in LINQ to Objects (the engine computed it once before it had rows).
+    /// </summary>
+    [Fact]
+    public void A_check_of_constants_over_no_rows_does_not_throw()
+    {
+        int big = int.MaxValue;
+        long wide = long.MaxValue;
+        using var df = DataFrame.From(Numbers);
+        var q = df.AsQueryable<Counts>();
+        using var empty = DataFrame.From<Counts>([]);
+        var none = empty.AsQueryable<Counts>();
+        Assert.Empty(none.Select(x => checked(big + 1)).ToList());
+        Assert.Empty(q.Where(x => x.Id > 100).Select(x => checked(big + 1)).ToList());
+        Assert.Empty(none.Where(x => checked(big + 1) > 0).ToList());
+        Assert.Empty(none.Select(x => checked(wide * 2)).ToList());
+        Assert.Throws<OverflowException>(() => q.Select(x => checked(big + 1)).ToList());
+        Assert.Throws<OverflowException>(() => q.Where(x => checked(big + 1) > 0).ToList());
+        Assert.Throws<OverflowException>(() => q.Select(x => checked(wide * 2)).ToList());
+        // In groups too: a group has rows.
+        Assert.Throws<OverflowException>(() => q.GroupBy(x => x.Id % 2).Select(g => checked(g.Count() + big)).ToList());
+    }
+
+    /// <summary>
     /// DistinctBy and GroupBy by a key that holds a subquery run over rows holding the key beside them, the form of a
     /// projection's subquery; they fell back to LINQ to Objects.
     /// </summary>

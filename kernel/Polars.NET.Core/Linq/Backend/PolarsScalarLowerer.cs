@@ -331,7 +331,7 @@ internal static class PolarsScalarLowerer
                     _ => PlCheckedDivision.Remainder,
                 };
                 var (precision, scale) = f.returnType is LogicalType.Arrow { arrowType: Decimal128Type d } ? (d.Precision, d.Scale) : (-1, 0);
-                return PolarsWrapper.CheckedDiv(Guarded(Lower(dividend), guard), Lower(divisor), kind, precision, scale);
+                return PolarsWrapper.CheckedDiv(Guarded(Lower(dividend), guard, ReadsNoRow(dividend) && ReadsNoRow(divisor)), Lower(divisor), kind, precision, scale);
             }
             // ANSI CAST to DECIMAL: the checked division by one rounds half away from zero at the result's scale and fails
             // beyond its precision.
@@ -340,13 +340,13 @@ internal static class PolarsScalarLowerer
                 var target = (Decimal128Type)((LogicalType.Arrow)f.returnType).arrowType;
                 using var one = PolarsVocabulary.ToDataTypeHandle(LogicalTypes.decimalOf(1, 0));
                 var divisor = PolarsWrapper.ExprCast(PolarsWrapper.Lit(1), PolarsWrapper.DataTypeExprFromDataType(one), strict: true, wrapNumerical: false);
-                return PolarsWrapper.CheckedDiv(Guarded(Lower(value), guard), divisor, PlCheckedDivision.Divide, target.Precision, target.Scale);
+                return PolarsWrapper.CheckedDiv(Guarded(Lower(value), guard, ReadsNoRow(value)), divisor, PlCheckedDivision.Divide, target.Precision, target.Scale);
             }
             // A conversion that may fail: only guarded rows reach the kernel with a value.
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var value, var guard] } f:
             {
                 using var target = PolarsVocabulary.ToDataTypeHandle(f.returnType);
-                return PolarsWrapper.CheckedCast(Guarded(Lower(value), guard), target);
+                return PolarsWrapper.CheckedCast(Guarded(Lower(value), guard, ReadsNoRow(value)), target);
             }
             case ScalarExpr.Function { func.IsNarrowOrNull: true, args: [var value] } f:
                 return LowerNarrowing(value, f.returnType, nullOnOverflow: true);
@@ -575,17 +575,40 @@ internal static class PolarsScalarLowerer
             valueH = PolarsWrapper.Sum(sum.isDistinct ? PolarsWrapper.ExprUnique(cast) : cast);
         }
         else valueH = Lower(value);
-        return PolarsWrapper.DotNetCheckedNarrow(Guarded(valueH, guard), target, nullOnOverflow: nullOnOverflow);
+        return PolarsWrapper.DotNetCheckedNarrow(Guarded(valueH, guard, ReadsNoRow(value)), target, nullOnOverflow: nullOnOverflow);
     }
 
     /// <summary>
     /// The input of a raising kernel restricted to its guard's rows: null where the guard is not true (a null input
     /// never raises), unchanged without a guard or under literal true.
     /// </summary>
-    private static ExprHandle Guarded(ExprHandle input, ScalarExpr? guard) => guard switch
+    /// <remarks>
+    /// An input that reads no row (<paramref name="readsNoRow"/>: <c>checked(int.MaxValue + 1)</c>) is evaluated once and
+    /// broadcast to the rows afterwards, even to none: it reaches the kernel only when the frame has rows, as LINQ to
+    /// Objects computes nothing over no elements.
+    /// </remarks>
+    private static ExprHandle Guarded(ExprHandle input, ScalarExpr? guard, bool readsNoRow = false)
     {
-        null or ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } } => input,
-        _ => PolarsWrapper.IfElse(Lower(guard), input, PolarsWrapper.LitNull()),
+        var guarded = guard switch
+        {
+            null or ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } } => input,
+            _ => PolarsWrapper.IfElse(Lower(guard), input, PolarsWrapper.LitNull()),
+        };
+        return readsNoRow ? PolarsWrapper.IfElse(PolarsWrapper.Gt(PolarsWrapper.Len(), PolarsWrapper.Lit(0)), guarded, PolarsWrapper.LitNull()) : guarded;
+    }
+
+    /// <summary>Whether an expression reads no row: literals and what is computed from them alone.</summary>
+    private static bool ReadsNoRow(ScalarExpr expr) => expr switch
+    {
+        ScalarExpr.Literal => true,
+        ScalarExpr.Binary b => ReadsNoRow(b.left) && ReadsNoRow(b.right),
+        ScalarExpr.Unary u => ReadsNoRow(u.expr),
+        ScalarExpr.Cast c => ReadsNoRow(c.expr),
+        ScalarExpr.Alias a => ReadsNoRow(a.expr),
+        ScalarExpr.Conditional c => ReadsNoRow(c.test) && ReadsNoRow(c.ifTrue) && ReadsNoRow(c.ifFalse),
+        ScalarExpr.Coalesce c => c.exprs.All(ReadsNoRow),
+        ScalarExpr.Function { args.IsEmpty: false } f => f.args.All(ReadsNoRow),
+        _ => false,
     };
 
     private static ExprHandle LowerUdf(ExprHandle[] args, UdfInvoker invoker)
