@@ -13,6 +13,7 @@ using System.Buffers;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
 using Polars.NET.Core.Storage;
+using Polars.TestSupport;
 
 namespace Polars.CSharp.Tests;
 
@@ -21,6 +22,7 @@ namespace Polars.CSharp.Tests;
 /// the reads and commits awaited): they leave the tables as the blocking ones do, and one cancelled while the engine
 /// writes its files leaves the table as it was and no file behind.
 /// </summary>
+[RunsLong]
 public class LakeAsyncTests
 {
     private sealed record Row(long id, string part, double x);

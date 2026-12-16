@@ -72,6 +72,12 @@ public sealed class LeakCheckFramework : XunitTestFramework
             bool serial = ExecutionOptions.DisableParallelization()
                 ?? behavior?.GetNamedArgument<bool>(nameof(CollectionBehaviorAttribute.DisableTestParallelization)) ?? false;
             if (!serial) EnoughWorkers(threads > 0 ? threads : Environment.ProcessorCount);
+            // The collections of classes marked [RunsLong] first, then the others, each in xunit's order: they wait for
+            // a place in that order (SemaphoreSlim and xunit's own bound let waiters in first come, first served).
+            HashSet<Guid> marked = [.. TestCases
+                .Where(t => t.TestMethod.TestClass.Class.GetCustomAttributes(typeof(RunsLongAttribute)).Any())
+                .Select(t => t.TestMethod.TestClass.TestCollection.UniqueID)];
+            if (marked.Count > 0) TestCollectionOrderer = new LongFirst(TestCollectionOrderer, marked);
             return await base.RunTestCollectionsAsync(messageBus, cancellationTokenSource);
 
             // Tests run side by side keep the pool's workers busy: the runner holds two for the whole run (vstest's
@@ -113,6 +119,16 @@ public sealed class LeakCheckFramework : XunitTestFramework
             // That the check ran (a framework that fails to load is replaced by xunit's own, silently: regress.sh looks for this).
             if (Environment.GetEnvironmentVariable("POLARS_NET_LEAK_CHECKED") is { Length: > 0 } checkedFile)
                 File.AppendAllText(checkedFile, $"{Path.GetFileNameWithoutExtension(assembly)}\n");
+        }
+    }
+
+    /// <summary>The collections in <paramref name="marked"/> first, then the others, each in <paramref name="inner"/>'s order.</summary>
+    private sealed class LongFirst(ITestCollectionOrderer inner, HashSet<Guid> marked) : ITestCollectionOrderer
+    {
+        public IEnumerable<ITestCollection> OrderTestCollections(IEnumerable<ITestCollection> testCollections)
+        {
+            List<ITestCollection> ordered = [.. inner.OrderTestCollections(testCollections)];
+            return [.. ordered.Where(c => marked.Contains(c.UniqueID)), .. ordered.Where(c => !marked.Contains(c.UniqueID))];
         }
     }
 

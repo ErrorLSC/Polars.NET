@@ -1,9 +1,12 @@
+using Polars.TestSupport;
+
 namespace Polars.CSharp.Tests;
 
 /// <summary>
 /// Struct columns through every way rows enter and leave the engine, again and again with collections in between: a
 /// buffer freed twice or used after it is freed shows up as a crash or as values that changed.
 /// </summary>
+[RunsLong]
 public class StructRoundTripStressTests
 {
     public sealed record Leaf(int A, string B, Int128 Big);

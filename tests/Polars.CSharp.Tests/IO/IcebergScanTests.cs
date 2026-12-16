@@ -12,6 +12,7 @@ using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
 using ArrowSchema = Apache.Arrow.Schema;
 using Polars.NET.Core.Storage;
+using Polars.TestSupport;
 
 namespace Polars.CSharp.Tests;
 
@@ -21,6 +22,7 @@ namespace Polars.CSharp.Tests;
 /// each column alone, counts, leading rows, the path column, repeated and concurrent runs, the engine's types, and
 /// the public entry over a table on disk.
 /// </summary>
+[RunsLong]
 public sealed class IcebergScanTests
 {
     private static readonly HashSet<string> NotRead = ["big_v2"];
@@ -143,9 +145,8 @@ public sealed class IcebergScanTests
     /// <summary>
     /// The gate for everything the scan does with a filter (the reader's row groups, pages and rows; files and
     /// manifests left out): a filtered read is the rows the engine keeps of the whole read, for predicates over every
-    /// column the engine compares and nested fields, with values the column holds. Run per corpus by
-    /// <see cref="IcebergParquetFilteredReadTests"/>, <see cref="IcebergAvroFilteredReadTests"/> and
-    /// <see cref="IcebergOrcFilteredReadTests"/>.
+    /// column the engine compares and nested fields, with values the column holds. Run by
+    /// <see cref="IcebergParquetFilteredReadTestsA"/> and its five kin, each of half the tables of one corpus.
     /// </summary>
     internal static void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case)
     {
@@ -819,31 +820,65 @@ public sealed class IcebergScanTests
     }
 }
 
-// The filtered reads of each corpus are a class of their own: xunit runs a class's tests one after another, and the
-// classes side by side. One class of all three (287 cases, 97 s) was the longest chain of the C# tests, and under the
-// load of a parallel regression run took them past their time limit.
+// The filtered reads of each corpus are two classes, each of every other table: xunit runs a class's tests one after
+// another, and the classes side by side. One class of all three corpora (287 cases, 97 s) was the longest chain of the
+// C# tests and took them past their time limit under the load of a parallel regression run; one class per corpus
+// (32-42 s each, started late) still did, beside the LINQ, TPC-DS and SQL tests.
 
-public sealed class IcebergParquetFilteredReadTests
+[RunsLong]
+public sealed class IcebergParquetFilteredReadTestsA
 {
-    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.TableNames);
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.TableNames.Where((_, i) => i % 2 == 0));
 
     [Theory]
     [MemberData(nameof(Cases))]
     public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
 }
 
-public sealed class IcebergAvroFilteredReadTests
+[RunsLong]
+public sealed class IcebergParquetFilteredReadTestsB
 {
-    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.AvroTableNames);
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.TableNames.Where((_, i) => i % 2 == 1));
 
     [Theory]
     [MemberData(nameof(Cases))]
     public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
 }
 
-public sealed class IcebergOrcFilteredReadTests
+[RunsLong]
+public sealed class IcebergAvroFilteredReadTestsA
 {
-    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.OrcTableNames);
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.AvroTableNames.Where((_, i) => i % 2 == 0));
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
+}
+
+[RunsLong]
+public sealed class IcebergAvroFilteredReadTestsB
+{
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.AvroTableNames.Where((_, i) => i % 2 == 1));
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
+}
+
+[RunsLong]
+public sealed class IcebergOrcFilteredReadTestsA
+{
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.OrcTableNames.Where((_, i) => i % 2 == 0));
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
+}
+
+[RunsLong]
+public sealed class IcebergOrcFilteredReadTestsB
+{
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.OrcTableNames.Where((_, i) => i % 2 == 1));
 
     [Theory]
     [MemberData(nameof(Cases))]
