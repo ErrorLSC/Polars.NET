@@ -178,6 +178,9 @@ public static class Joins
         .. Ways(Shops, r => r.D == null ? null : r.D.ShopId, k => (int?)k.Id, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => r.D!.Amount < k.Id + 1, true),
         .. Ways(Shops, r => new { K = r.A.K, B = r.A.B }, k => new { K = k.Id, B = k.W != null }, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => true, false),
         .. Ways(Shops, r => r.A.T, k => k.Name, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => k.W != null, true),
+        // Keys of decimals of two scales (1.5 == 1.50): from a nullable earlier slot, and as a member of a composite key.
+        .. Ways(Shops, r => r.C == null ? (decimal?)null : r.C.K * 0.1m, k => (decimal?)k.Id * 0.100m, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => k.Id <= r.A.K, true),
+        .. Ways(Shops, r => new { K = r.A.K * 0.5m, B = r.A.B }, k => new { K = k.Id * 0.50m, B = k.W != null }, (r, k) => new R4(r.A, k, r.C, r.D, r.G), k => k.Id, (r, k) => true, false),
         // C, another sale.
         .. Ways(Sales, r => r.A.D, z => z.D, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.Id > r.A.Id, true),
         .. Ways(Sales, r => r.A.E, z => z.E, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.K != r.A.K, true),
@@ -188,10 +191,13 @@ public static class Joins
         .. Ways(Sales, r => r.B == null ? (int?)null : r.B.Id, z => (int?)z.K, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.T != r.B!.Name, true),
         .. Ways(Sales, r => r.D == null ? (int?)null : r.D.SaleId, z => (int?)z.Id, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.E != r.A.E, true),
         .. Ways(Sales, r => new { r.A.K, r.A.E }, z => new { z.K, z.E }, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => true, false),
+        .. Ways(Sales, r => r.A.K * 0.5m, z => z.K * 0.500m, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.Id != r.A.Id, true),
+        .. Ways(Sales, r => (decimal?)r.A.N * 0.25m, z => (decimal?)z.N * 0.2500m, (r, z) => new R4(r.A, r.B, z, r.D, r.G), z => z.Id, (r, z) => z.D > r.A.D, true),
         // D, a line.
         .. Ways(Lines, r => r.A.D, d => d.Amount, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.SaleId != r.A.Id, true),
         .. Ways(Lines, r => r.A.T, d => d.Note, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.ShopId != null, true),
         .. Ways(Lines, r => r.A.Id, d => d.SaleId, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.Amount >= r.A.D, true),
+        .. Ways(Lines, r => r.A.Id * 1.0m, d => d.SaleId * 1.00m, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.Amount >= r.A.D, true),
         .. Ways(Lines, r => r.C == null ? (int?)null : r.C.Id, d => (int?)d.SaleId, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.Note != r.A.T, true),
         .. Ways(Lines, r => r.B == null ? (int?)null : r.B.Id, d => d.ShopId, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => d.SaleId != r.A.Id, true),
         .. Ways(Lines, r => new { S = r.A.Id, H = r.B == null ? -1 : r.B.Id }, d => new { S = d.SaleId, H = d.ShopId ?? -1 }, (r, d) => new R4(r.A, r.B, r.C, d, r.G), d => d.Id, (r, d) => true, false),
@@ -253,6 +259,11 @@ public static class Joins
         E((j, s) => j), E((j, s) => j.Count()), E((j, s) => j.Any(r => r.D == null)), E((j, s) => j.Max(r => r.A.Id)), E((j, s) => j.FirstOrDefault(r => r.C != null)),
         E((j, s) => j.Select(r => new { r.A.Id, B = r.B == null ? null : r.B.Name, C = r.C == null ? (int?)null : r.C.Id, D = r.D == null ? (double?)null : r.D.Amount })),
         E((j, s) => j.GroupBy(r => r.B == null ? -1 : r.B.Id).Select(g => new { g.Key, N = g.Count(), S = g.Sum(r => r.D == null ? 0 : r.D.Amount), C = g.Count(r => r.C != null) })),
+        // Decimals of two scales: a key, a union and a lookup of the joined rows' values.
+        E((j, s) => j.GroupBy(r => r.C == null ? r.A.K * 0.5m : r.C.K * 0.250m).Select(g => new { g.Key, N = g.Count() })),
+        E((j, s) => j.Select(r => r.A.K * 0.5m).Union(j.Select(r => r.D == null ? 0.25m : (decimal)r.D.SaleId * 0.125m))),
+        E((j, s) => j.Select(r => new { r.A.Id, M = r.A.K * 0.5m }).Except(s.Q.Select(x => new { x.Id, M = x.K * 0.50m }))),
+        E((j, s) => j.Where(r => s.O.Any(z => z.K * 0.500m == r.A.K * 0.5m && z.Id != r.A.Id)).Select(r => r.A.Id)),
         E((j, s) => j.GroupBy(r => r.B).Select(g => new { g.Key, Ids = g.Select(r => r.A.Id).ToList() })), E((j, s) => j.GroupBy(r => new { r.A.K, HasC = r.C != null }).Select(g => new { g.Key, M = g.Max(r => r.A.D) })),
         E((j, s) => j.Select(r => r.B).Distinct()), E((j, s) => j.Select(r => r.C).Where(c => c != null)), E((j, s) => j.Sum(r => r.D == null ? 0 : r.D.Amount)),
         E((j, s) => j.CountBy(r => r.B == null ? "-" : r.B.Name)), E((j, s) => j.Select((r, i) => new { i, r.A.Id, D = r.D == null ? -1 : r.D.Id })),

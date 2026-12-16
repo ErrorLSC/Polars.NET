@@ -283,7 +283,61 @@ public static class Scalars
          typeof(DateTime), typeof(TimeOnly), typeof(TimeSpan), typeof(int?), typeof(double?), typeof(DateTime?)];
 
     /// <summary>The written methods, comparisons of every kind that has them, and a condition choosing between two values of each kind.</summary>
-    private static readonly Tmpl[] All = [.. Written, .. Comparisons(), .. Kinds.Keys.Select(Choice)];
+    private static readonly Tmpl[] All = [.. Written, .. Comparisons(), .. Kinds.Keys.Select(Choice), .. Formats()];
+
+    /// <summary>
+    /// Custom format strings made at random (env FUZZ_FORMATS = their seed): numbers with digits, groups, a point, sections,
+    /// literals, a percent or an exponent; dates and times of their parts between separators and quoted text; spans with escapes.
+    /// </summary>
+    private static IEnumerable<Tmpl> Formats()
+    {
+        Random r = new(int.TryParse(Environment.GetEnvironmentVariable("FUZZ_FORMATS"), out int seed) ? seed : 17);
+        T Pick<T>(params T[] values) => values[r.Next(values.Length)];
+        string Number()
+        {
+            string Section() =>
+                Pick("", "", "x", "'ab'", "\\#", "-", "(") + Pick("0", "#", "#,#", "#,##0", "00", "#0", "0,0", "000")
+                + Pick("", "", ".0", ".00", ".#", ".##", ".0#", ".000") + Pick("", "", "", "%", " u", "'k'", ")", "E+0", "e-00", "‰");
+            string f = Section();
+            if (r.Next(4) == 0) f += ";" + Section();
+            if (r.Next(8) == 0) f += ";" + Section();
+            return f;
+        }
+        string Parts(string[] tokens, string[] separators)
+        {
+            int n = r.Next(2, 5);
+            string f = Pick(tokens);
+            for (int i = 1; i < n; i++) f += Pick(separators) + Pick(tokens);
+            return f;
+        }
+        string[] dateTokens = ["yyyy", "yy", "MM", "M", "dd", "d", "MMM", "ddd", "y"];
+        string[] timeTokens = ["HH", "H", "hh", "h", "mm", "m", "ss", "s", "f", "ff", "fff", "ffffff", "FFF", "tt"];
+        string[] separators = ["-", "/", ":", " ", ".", "'T'", "\\x", ""];
+        for (int i = 0; i < 12; i++)
+        {
+            string f = Number();
+            yield return Formatted<int>(f);
+            yield return Formatted<long>(f);
+            yield return Formatted<double>(f);
+            yield return Formatted<decimal>(f);
+            yield return Formatted<float>(f);
+        }
+        for (int i = 0; i < 10; i++)
+        {
+            yield return Formatted<DateOnly>(Parts(dateTokens, separators));
+            yield return Formatted<TimeOnly>(Parts(timeTokens, separators));
+            yield return Formatted<DateTime>(Parts([.. dateTokens, .. timeTokens], separators));
+        }
+        for (int i = 0; i < 4; i++)
+            yield return Formatted<TimeSpan>(Parts(["d", "dd", "hh", "h", "mm", "ss", "fff", "ff", "%d"], ["\\:", "\\.", "' '"]).Replace("%d", "d"));
+
+        static Tmpl Formatted<T>(string format)
+        {
+            var a = Expression.Parameter(typeof(T), "a");
+            return new($"a => a.ToString(\"{format}\") of {typeof(T).Name}",
+                Expression.Lambda(Expression.Call(a, typeof(T).GetMethod(nameof(ToString), [typeof(string)])!, Expression.Constant(format)), a));
+        }
+    }
 
     private static IEnumerable<Tmpl> Comparisons()
     {
@@ -343,6 +397,7 @@ public static class Scalars
         U(nameof(Grouped), _ => true), U(nameof(Distinct), _ => true), U(nameof(Largest), t => Ordered.Contains(t) || t == typeof(string)),
         U(nameof(Smallest), t => Ordered.Contains(t) || t == typeof(string)), U(nameof(Summed_), Summed.Contains), U(nameof(Averaged), Summed.Contains),
         U(nameof(Counted), t => t == typeof(bool)), U(nameof(AnyOf), t => t == typeof(bool)), U(nameof(Projected), _ => true),
+        U(nameof(LookedUpBy), _ => true), U(nameof(LookedUp), _ => true),
     ];
 
     private static Expression<Func<Val, Out<T>>> Paired<T>(Expression<Func<Val, T>> e) =>
@@ -358,6 +413,12 @@ public static class Scalars
     private static object Largest<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Max(e);
     private static object Smallest<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Min(e);
     private static object Projected<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Where(x => x.Id % 2 == 0).Select(e).Take(4).ToList();
+    // ToLookup reads its keys and elements itself (not through a query's rows): keyed by the value, and the value as the element.
+    // LINQ to Objects' side is Enumerable.ToLookup (Polars' extension would catch its EnumerableQuery too).
+    private static object LookedUpBy<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) =>
+        (q is EnumerableQuery ? q.AsEnumerable().ToLookup(e.Compile(), x => x.Id) : q.ToLookup(e, x => x.Id)).ToList();
+    private static object LookedUp<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) =>
+        (q is EnumerableQuery ? q.AsEnumerable().ToLookup(x => x.Id % 3, e.Compile()) : q.ToLookup(x => x.Id % 3, e)).ToList();
     private static object Counted<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => q.Count((Expression<Func<Val, bool>>)(object)e);
     private static object AnyOf<T>(IQueryable<Val> q, Expression<Func<Val, T>> e) => (q.Any((Expression<Func<Val, bool>>)(object)e), q.All((Expression<Func<Val, bool>>)(object)e));
 
