@@ -106,7 +106,7 @@ into, and one that got 10 times faster may have stopped doing its work. Either w
 - After a run, compare its durations (the whole run and the slowest tests) with the last ones and report what moved
   beyond normal variation, with the numbers; then record the new durations.
 - `scripts/regress.sh` does this: it records every passed test's duration and every group's (in
-  `~/.cache/polars-regress`, per configuration, by group and CPU quota: durations are compared only under the same
+  `~/.cache/polars-regress`, per configuration, by group and CPU cap: durations are compared only under the same
   conditions), lists the tests 3 times slower or faster and the groups that moved,
   and sets each group's limit to 1.15 times its longest recorded duration. Report what it lists; do not wave it off as load.
 
@@ -116,7 +116,7 @@ into, and one that got 10 times faster may have stopped doing its work. Either w
   the set once, before running, and run it once. A change of the query compiler (Samidare, the LINQ front end) runs
   `linq fsharp tpc` at least: `tpc` is TPC-H, TPC-DS and the conformance tests. A full run (`full`) only when asked or before a release-sized merge.
   Non-performance runs may go in parallel (the script runs unit-test projects side by side, each with its own memory
-  and CPU limits); integration tests that start containers stay one after another.
+  and time limits under one shared CPU cap, longest first); integration tests that start containers stay one after another.
 - **Tests that start Spark are off by default** (`[SparkFact]`, `[SparkTheory]`, `[IcebergSparkFact]`,
   `[IcebergSparkTheory]`, `[PlanningSparkFact]`, `[PlanningTheory]`: skipped unless `SESERAGI_RUN_SPARK=1`; `regress.sh spark` turns them on).
   They take half an hour. Start them only with clear evidence that the change needs them: it changes what Spark reads
