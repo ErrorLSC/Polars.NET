@@ -5,6 +5,7 @@
 
 use polars::prelude::*;
 
+use crate::expr::expr::broadcast_len;
 use crate::types::ExprContext;
 
 unsafe extern "C" {
@@ -94,7 +95,7 @@ fn compare_ordinal_value(a: Option<&str>, b: Option<&str>) -> i32 {
 }
 
 fn compare_ordinal(cols: &mut [Column]) -> PolarsResult<Column> {
-    let len = cols[0].len().max(cols[1].len());
+    let len = broadcast_len(&cols[..2]);
     let broadcast = |c: &Column| -> Series {
         let s = c.as_materialized_series();
         if s.len() == 1 && len != 1 { s.new_from_index(0, len) } else { s.clone() }
@@ -176,7 +177,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// outside 1 to 12, a day the month lacks) or a part is null. Each part is read once: written out as engine
 /// arithmetic, the parts repeated a dozen times each, and nested dates grew the plan beyond memory.
 fn date_from_parts(cols: &mut [Column]) -> PolarsResult<Column> {
-    let len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+    let len = broadcast_len(cols.iter());
     let part = |c: &Column| -> PolarsResult<Series> {
         let s = c.as_materialized_series().cast(&DataType::Int64)?;
         Ok(if s.len() == 1 && len != 1 { s.new_from_index(0, len) } else { s })

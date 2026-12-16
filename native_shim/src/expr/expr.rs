@@ -2646,7 +2646,7 @@ macro_rules! dotnet_float_div {
 /// give the IEEE quotient and C#'s fmod (the dividend's sign), decimals only the remainder, on their scaled values.
 fn dotnet_div_rem(a: &Column, b: &Column, remainder: bool) -> PolarsResult<Column> {
     let dtype = polars_core::utils::try_get_supertype(a.dtype(), b.dtype())?;
-    let len = a.len().max(b.len());
+    let len = broadcast_len([a, b]);
     let a = a.cast(&dtype)?;
     let b = b.cast(&dtype)?;
     let name = a.name().clone();
@@ -2731,7 +2731,7 @@ fn dotnet_div_rem_expr(left_ptr: *mut ExprContext, right_ptr: *mut ExprContext, 
 /// takes a constant exponent of 0.5 as a square root ((-inf)^0.5 is NaN and (-0)^0.5 is -0, where pow gives +inf and
 /// +0) and small integer ones as repeated products, rounded at every step. Other operands are taken as Float64.
 fn dotnet_pow(a: &Column, b: &Column) -> PolarsResult<Column> {
-    let len = a.len().max(b.len());
+    let len = broadcast_len([a, b]);
     let single = a.dtype() == &DataType::Float32 && b.dtype() == &DataType::Float32;
     let wide = |c: &Column| -> PolarsResult<Series> {
         let s = c.as_materialized_series().cast(&DataType::Float64)?;
@@ -2800,6 +2800,13 @@ impl CheckedDivision {
             other => polars_bail!(ComputeError: "invalid division kind: {}", other),
         })
     }
+}
+
+/// The length of a function's result over `columns`, as the engine broadcasts: a one-value column (a literal) takes
+/// the others' length, zero included (over no rows, `lit(0) % col` has no rows, not one), and only columns all of one
+/// value give one.
+pub(crate) fn broadcast_len<'a>(columns: impl IntoIterator<Item = &'a Column>) -> usize {
+    columns.into_iter().map(Column::len).filter(|&n| n != 1).max().unwrap_or(1)
 }
 
 /// A column as a Series of `len` values (a one-value column is repeated).
@@ -2920,7 +2927,7 @@ fn checked_decimal_division(xs: &Series, ys: &Series, kind: CheckedDivision, pre
 /// ANSI SQL's checked division of a dividend by a divisor column (see `pl_expr_checked_div`). Integer and floating
 /// operands are taken in their supertype; decimal operands keep their scales and give Decimal(precision, scale).
 fn checked_division(a: &Column, b: &Column, kind: CheckedDivision, decimal: Option<(usize, usize)>) -> PolarsResult<Column> {
-    let len = a.len().max(b.len());
+    let len = broadcast_len([a, b]);
     let name = a.name().clone();
     let out = match decimal {
         Some((precision, scale)) => checked_decimal_division(&broadcast(a, len), &broadcast(b, len), kind, precision, scale)?,

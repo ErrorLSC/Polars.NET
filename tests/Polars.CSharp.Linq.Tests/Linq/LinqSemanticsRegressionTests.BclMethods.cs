@@ -301,6 +301,29 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => new DateTime(2023 + (x.By & 1), 2, 28 + (x.By & 1)));
     }
 
+    /// <summary>
+    /// Over no rows, an operation of .NET the engine computes by a kernel of ours gives no rows, also when its first
+    /// operand is a constant: the kernels took the longer operand's length, a constant's one, and `0.0 % x.D` after a
+    /// Where that keeps nothing gave one null row (the fuzzer's case: "Double cannot hold the null").
+    /// </summary>
+    [Fact]
+    public void A_constant_first_operand_over_no_rows_gives_no_rows()
+    {
+        using var frame = DataFrame.From(BclRows);
+        var none = frame.AsQueryable<BclRow>().Where(x => false);
+        Assert.Empty(none.Select(x => 0.0 % x.D).ToList());
+        Assert.Empty(none.Select(x => 7 % x.I).ToList());
+        Assert.Empty(none.Select(x => checked(7 / x.I)).ToList());
+        Assert.Empty(none.Select(x => Math.Pow(2.0, x.D)).ToList());
+        Assert.Empty(none.Select(x => string.CompareOrdinal("a", x.S)).ToList());
+        Assert.Empty(none.Select(x => new DateOnly(2024, 1, 1 + (x.By & 15))).ToList());
+        Assert.Empty(none.Select(x => 0.0 % x.D).Distinct().ToList());
+        using var empty = DataFrame.From<BclRow>([]);
+        Assert.Empty(empty.AsQueryable<BclRow>().Select(x => 0.0 % x.D).ToList());
+        // With rows, the constant is repeated for each.
+        Assert.Equal(BclRows.Select(x => 7 % (x.I | 1)).ToList(), frame.AsQueryable<BclRow>().Select(x => 7 % (x.I | 1)).ToList());
+    }
+
     public record EarlyRow(int Id, DateTime At, DateTimeOffset Off);
 
     /// <summary>
