@@ -8,6 +8,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare;
 using Kaminari.Samidare.Config;
+using Polars.NET.Core.Config;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Data.Udf;
 using Microsoft.FSharp.Collections;
@@ -322,6 +323,8 @@ internal static class PolarsPhysicalLowerer
         if (!aggs.Any(a => HoldsBatchedCallback(a.Item2)) && !(having is not null && HoldsBatchedCallback(having))) return null;
         List<Tuple<string, ScalarExpr>> perGroup = [];
         bool split = true;
+        // The method runs on as many threads as the engine (one where the engine is limited to one).
+        int threads = (int)Math.Min(CoreConfig.ThreadPoolSize ?? (ulong)Environment.ProcessorCount, int.MaxValue);
         var combined = aggs.Select(a => Tuple.Create(a.Item1, Combine(a.Item2))).ToList();
         var condition = having is null ? null : Combine(having);
         if (!split) return null;
@@ -352,9 +355,15 @@ internal static class PolarsPhysicalLowerer
                 case ScalarExpr.Literal:
                     return expr;
                 case ScalarExpr.Udf { invoker: UdfInvoker.GroupSingleBatch { callback: ArrowUdfBatchAdapter.GroupAggregation<IArrowArray> { OverLists: { } batch } } single } u:
-                    return ScalarExpr.NewUdf(u.name, ListModule.OfSeq([Listed(u.args.Head)]), u.returnType, UdfInvoker.NewSingleBatch(batch, single.clrReturnType));
+                {
+                    Func<IArrowArray, IArrowArray> overLists = lists => batch(lists, threads);
+                    return ScalarExpr.NewUdf(u.name, ListModule.OfSeq([Listed(u.args.Head)]), u.returnType, UdfInvoker.NewSingleBatch(overLists, single.clrReturnType));
+                }
                 case ScalarExpr.Udf { invoker: UdfInvoker.GroupMultiBatch { callback: ArrowUdfBatchAdapter.GroupAggregation<IReadOnlyList<IArrowArray>> { OverLists: { } batch } } multi } u:
-                    return ScalarExpr.NewUdf(u.name, ListModule.OfSeq(u.args.Select(Listed)), u.returnType, UdfInvoker.NewMultiBatch(batch, multi.clrReturnType));
+                {
+                    Func<IReadOnlyList<IArrowArray>, IArrowArray> overLists = lists => batch(lists, threads);
+                    return ScalarExpr.NewUdf(u.name, ListModule.OfSeq(u.args.Select(Listed)), u.returnType, UdfInvoker.NewMultiBatch(overLists, multi.clrReturnType));
+                }
                 case var other when !HoldsBatchedCallback(other):
                     // A column alone is no value of the group; anything else is, as the grouping has it.
                     if (expr is ScalarExpr.Column) split = false;

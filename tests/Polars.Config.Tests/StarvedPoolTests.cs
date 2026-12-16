@@ -9,6 +9,7 @@ using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
+using Polars.CSharp.Linq;
 using Xunit.Abstractions;
 using static Polars.CSharp.Polars;
 
@@ -56,6 +57,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet writer, Bloom filters and order checked", "parquet writer, encrypted",
         "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
         "parquet footers, tails read", "parquet footers, sizes listed",
+        "linq method over groups, a batch in parts",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -970,6 +972,14 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(Rows, frame.Height);
                 };
             }
+            case "linq method over groups, a batch in parts":
+                // A batch of 2,000 groups is called in parts side by side (WorkGroup.For), from the engine's thread.
+                return () =>
+                {
+                    using var frame = DataFrame.From<Row>([.. Enumerable.Range(0, 200_000).Select(i => new Row(i, $"p{i % 2000}", i, ""))]);
+                    var sums = frame.AsQueryable<Row>().GroupBy(r => r.Part).Select(g => new { g.Key, S = Spread(g.Select(r => r.Id)) }).ToList();
+                    Assert.Equal(2000, sums.Count);
+                };
             case "ordered maps, stopped early":
                 // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)
                 // are run all the same: each map owns its item.
@@ -1159,4 +1169,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     private void Written(string name, Action<string> write) => write(At(name));
 
     private sealed record Row(long Id, string Part, double X, string Text);
+
+    // A method of the user's own in a query (an expression tree cannot call a local function).
+    private static long Spread(IEnumerable<long> ids) => ids.Max() - ids.Min();
 }

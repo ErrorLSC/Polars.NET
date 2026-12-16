@@ -239,13 +239,13 @@ public static class ArrowUdfBatchAdapter
     /// <summary>
     /// A user's method over the elements of a group, as the engine may call it: <see cref="PerGroup"/> with one group's
     /// elements at a time, or <see cref="OverLists"/> with a batch of groups, each a row of a list column (one call for
-    /// many groups, one result for each row; no row, no call). <see cref="OverLists"/> is null where the method takes
-    /// or gives Arrow arrays itself.
+    /// many groups, one result for each row; no row, no call), on as many threads as given at most (the engine's).
+    /// <see cref="OverLists"/> is null where the method takes or gives Arrow arrays itself.
     /// </summary>
-    public sealed class GroupAggregation<TInput>(Func<TInput, IArrowArray> perGroup, Func<TInput, IArrowArray>? overLists)
+    public sealed class GroupAggregation<TInput>(Func<TInput, IArrowArray> perGroup, Func<TInput, int, IArrowArray>? overLists)
     {
         public Func<TInput, IArrowArray> PerGroup { get; } = perGroup;
-        public Func<TInput, IArrowArray>? OverLists { get; } = overLists;
+        public Func<TInput, int, IArrowArray>? OverLists { get; } = overLists;
     }
 
     private static bool IsArrow(Type type) => typeof(IArrowArray).IsAssignableFrom(type);
@@ -254,7 +254,8 @@ public static class ArrowUdfBatchAdapter
     /// The elements of a batch of groups, each a row of a list column; <see cref="Group"/> gives a group's as the argument
     /// type. A group is read from a slice of the list's child (whose offsets are positions in it), except where groups
     /// are small (a slice for each costs more than reading the child once: 1M rows in 100,000 groups 47 ms against 37)
-    /// or the elements are structs (Apache.Arrow offsets a struct slice's fields once more): then the child is read
+    /// or the elements are structs (Apache.Arrow slices a struct's fields with it, a trap for readers that add the offset
+    /// themselves; ArrowReader reads them right, kept apart as a precaution): then the batch's part of the child is read
     /// whole, once for the batch, and each group copied out of it.
     /// </summary>
     private sealed class GroupElements
@@ -262,6 +263,7 @@ public static class ArrowUdfBatchAdapter
         private readonly IArrowArray _lists;
         private readonly ArrayData _child;
         private readonly System.Array? _all;
+        private readonly int _first;
         private readonly Type _argType, _elementType;
 
         /// <summary>Elements of a group, on average, below which the groups of a batch are small.</summary>
@@ -277,21 +279,31 @@ public static class ArrowUdfBatchAdapter
                 ListArray or LargeListArray => lists.Data.Children[0],
                 _ => throw new ArgumentException($"A group's elements come as a list column, not {lists.Data.DataType.Name}.", nameof(lists)),
             };
-            if (_child.DataType is Apache.Arrow.Types.StructType || _child.Length < SmallGroup * (long)lists.Length)
-                _all = GetArrayReader(_elementType)(ArrowArrayFactory.BuildArray(_child));
+            // The batch's elements, which may be a part of the child (a list column sliced).
+            int end = 0;
+            if (lists.Length > 0)
+            {
+                _first = Range(0).Start;
+                end = Range(lists.Length - 1).End;
+            }
+            Count = end - _first;
+            if (_child.DataType is Apache.Arrow.Types.StructType || Count < SmallGroup * (long)lists.Length)
+                _all = GetArrayReader(_elementType)(ArrowArrayFactory.BuildArray(_child.Slice(_first, end - _first)));
         }
 
         /// <summary>How many elements the batch's groups hold in all.</summary>
-        public long Count => _child.Length;
+        public long Count { get; }
+
+        private (int Start, int End) Range(int row) => _lists switch
+        {
+            ListArray l => (l.ValueOffsets[row], l.ValueOffsets[row + 1]),
+            LargeListArray l => (checked((int)l.ValueOffsets[row]), checked((int)l.ValueOffsets[row + 1])),
+            _ => throw new UnreachableException(),
+        };
 
         public object? Group(int row)
         {
-            var (start, end) = _lists switch
-            {
-                ListArray l => (l.ValueOffsets[row], l.ValueOffsets[row + 1]),
-                LargeListArray l => (checked((int)l.ValueOffsets[row]), checked((int)l.ValueOffsets[row + 1])),
-                _ => throw new UnreachableException(),
-            };
+            var (start, end) = Range(row);
             System.Array part;
             if (_all is null)
             {
@@ -300,32 +312,37 @@ public static class ArrowUdfBatchAdapter
             else
             {
                 part = System.Array.CreateInstance(_elementType, end - start);
-                System.Array.Copy(_all, start, part, 0, end - start);
+                System.Array.Copy(_all, start - _first, part, 0, end - start);
             }
             return AsArgument(part, _argType, _elementType);
         }
     }
 
-    /// <summary>Elements a part of a batch takes at least, so that a part is worth a thread.</summary>
-    private const long ElementsPerPart = 1 << 16;
+    /// <summary>Elements, or groups, a part of a batch holds at most: a method's cost may be in the elements it reads or in
+    /// each call. Parts are many and small, taken by the threads as they come free (100,000 rows in 1,000 groups, a method
+    /// of 235 us a call: group by group on the engine's threads 19.8 ms, in 15 parts of 64 groups 26; 100 groups in 6 parts
+    /// 4.35 against 3.85).</summary>
+    private const long ElementsPerPart = 1 << 16, GroupsPerPart = 16;
 
     /// <summary>
-    /// The results of a batch of groups in one array. The groups are computed in parts side by side, as the engine calls
-    /// the method on its threads group by group (it is called from several threads either way).
+    /// The results of a batch of groups in one array. The groups are computed in parts side by side on at most
+    /// <paramref name="threads"/> threads (the engine's), as the engine calls the method on its threads group by group.
     /// </summary>
     private static IArrowArray Results(
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type outputType, int rows, long elements, Func<int, object?> compute)
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type outputType, int rows, long elements, int threads, Func<int, object?> compute)
     {
         var results = new object?[rows];
-        int parts = (int)Math.Clamp(elements / ElementsPerPart, 1, Math.Min(Environment.ProcessorCount, Math.Max(rows, 1)));
-        if (parts == 1)
+        // At least four parts a thread where there are groups enough: a few groups of a costly method keep every thread busy.
+        long wanted = Math.Max(Math.Max(elements / ElementsPerPart, rows / GroupsPerPart), 4L * threads);
+        int parts = (int)Math.Clamp(wanted, 1, Math.Max(1, rows));
+        if (parts == 1 || threads <= 1)
         {
             for (int row = 0; row < rows; row++)
                 results[row] = compute(row);
         }
         else
         {
-            WorkGroup.For(0, parts, parts, part =>
+            WorkGroup.For(0, parts, Math.Min(threads, parts), part =>
             {
                 for (int row = (int)((long)rows * part / parts), end = (int)((long)rows * (part + 1) / parts); row < end; row++)
                     results[row] = compute(row);
@@ -351,10 +368,10 @@ public static class ArrowUdfBatchAdapter
     {
         if (IsArrow(inputArgType) || IsArrow(outputType))
             return new(CreateGroupAggregationSingle(userFunc, inputArgType, outputType, neverEmpty), null);
-        return new(CreateGroupAggregationSingle(userFunc, inputArgType, outputType, neverEmpty), lists =>
+        return new(CreateGroupAggregationSingle(userFunc, inputArgType, outputType, neverEmpty), (lists, threads) =>
         {
             var elements = new GroupElements(lists, inputArgType);
-            return Results(outputType, lists.Length, elements.Count, row => userFunc(elements.Group(row)));
+            return Results(outputType, lists.Length, elements.Count, threads, row => userFunc(elements.Group(row)));
         });
     }
 
@@ -368,10 +385,10 @@ public static class ArrowUdfBatchAdapter
     {
         if (inputArgTypes.Any(IsArrow) || IsArrow(outputType))
             return new(CreateGroupAggregationMulti(userFunc, inputArgTypes, outputType, neverEmpty), null);
-        return new(CreateGroupAggregationMulti(userFunc, inputArgTypes, outputType, neverEmpty), lists =>
+        return new(CreateGroupAggregationMulti(userFunc, inputArgTypes, outputType, neverEmpty), (lists, threads) =>
         {
             GroupElements[] columns = [.. lists.Select((list, c) => new GroupElements(list, inputArgTypes[c]))];
-            return Results(outputType, lists[0].Length, columns.Sum(static c => c.Count), row =>
+            return Results(outputType, lists[0].Length, columns.Sum(static c => c.Count), threads, row =>
             {
                 var args = new object?[columns.Length];
                 for (int c = 0; c < args.Length; c++)

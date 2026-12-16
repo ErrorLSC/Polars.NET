@@ -104,6 +104,33 @@ public class LinqGroupSequenceTests
         Assert.Equal([4], words.AsQueryable<Row>().GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Name).Count()).ToList());
     }
 
+    /// <summary>Collections that are no list column (computed, characters, bytes) are computed of the elements, as before.</summary>
+    [Fact]
+    public void Collections_that_are_no_list_column_are_computed_of_the_elements()
+    {
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Name.ToCharArray()).Count()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Name.Where(char.IsLetter)).Count()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => Enumerable.Repeat(x.Value, 2)).Sum()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => new[] { x.Id, x.Value }).Max()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags.Select(t => t * 2)).Sum()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Name.ToCharArray()).ToList()));
+    }
+
+    /// <summary>Aggregates of no element: as LINQ, also where every list of a group is empty.</summary>
+    [Fact]
+    public void Aggregates_of_a_groups_empty_lists_are_linqs()
+    {
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Select(t => (int?)t).Max()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Select(t => (double?)t).Average()));
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).DefaultIfEmpty(-1).Min()));
+        using var rows = DataFrame.From<Row>(Rows);
+        var groups = rows.AsQueryable<Row>().GroupBy(x => x.Kind);
+        Assert.Throws<InvalidOperationException>(() => groups.Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Max()).ToList());
+        Assert.Throws<InvalidOperationException>(() => groups.Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Average()).ToList());
+        // As today without SelectMany.
+        Assert.Throws<InvalidOperationException>(() => groups.Select(g => g.Where(x => x.Id < 0).Max(x => x.Value)).ToList());
+    }
+
     private record Basket(int Id, int Kind, decimal[] Prices);
 
     /// <summary>A null list holds no element, as in a <c>SelectMany</c> over the rows of a query (LINQ to Objects throws).</summary>

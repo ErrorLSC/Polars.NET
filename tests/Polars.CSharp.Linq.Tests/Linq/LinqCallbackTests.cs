@@ -177,7 +177,7 @@ public class LinqCallbackTests
         Assert.All(manyRows.AsQueryable<Row>().Select(x => new { x.Id, R = any(x.Value) }).Where(p => p.R > 0.5).ToList(), p => Assert.True(p.R > 0.5));
     }
 
-    private record Sale(int Id, int Kind, int? Amount, string Name);
+    private record Sale(int Id, int Kind, int? Amount, string Name, bool Flag, decimal Price, DateTime At, int[] Tags);
 
     private static class OverGroups
     {
@@ -186,6 +186,11 @@ public class LinqCallbackTests
         public static int Distinct(HashSet<string> names) => names.Count;
         public static string Join(IEnumerable<int> ids, IEnumerable<string> names) => string.Join(",", ids.Zip(names, (i, n) => $"{n}{i}"));
         public static int Rows(IEnumerable<Sale> sales) => sales.Sum(s => s.Id * 3 + (s.Amount ?? 7));
+        public static int Flags(IEnumerable<bool> flags) => flags.Select((f, i) => f ? i : 0).Sum();
+        // A double: the engine's decimals carry their column's scale (the same value, more zeros).
+        public static double Prices(IEnumerable<decimal> prices) => (double)prices.Select((p, i) => p * (i % 7)).Sum();
+        public static long Times(IEnumerable<DateTime> times) => times.Select((t, i) => t.Ticks / TimeSpan.TicksPerSecond % 1000 * (i % 5)).Sum();
+        public static int Lists(IEnumerable<int[]> lists) => lists.Select((l, i) => l.Sum() * (i % 3) + l.Length).Sum();
         public static int Fails(IEnumerable<int> values) => values.Count() < 3 ? throw new InvalidOperationException("too few") : 0;
     }
 
@@ -200,7 +205,8 @@ public class LinqCallbackTests
         var random = new Random(7);
         foreach (int kinds in (int[])[3, 20, 30_000])
         {
-            Sale[] sales = [.. Enumerable.Range(0, 200_000).Select(i => new Sale(i, random.Next(kinds), random.Next(5) == 0 ? null : random.Next(100), $"n{random.Next(9)}"))];
+            Sale[] sales = [.. Enumerable.Range(0, 200_000).Select(i => new Sale(i, random.Next(kinds), random.Next(5) == 0 ? null : random.Next(100), $"n{random.Next(9)}",
+                random.Next(3) == 0, random.Next(100_000) / 100m, new DateTime(2020, 1, 1).AddSeconds(random.Next(10_000_000)), [.. Enumerable.Range(0, random.Next(3)).Select(_ => random.Next(50))]))];
             using var frame = DataFrame.From<Sale>(sales);
             void Same<T>(Func<IQueryable<Sale>, IQueryable<T>> query, [CallerArgumentExpression(nameof(query))] string shape = "")
             {
@@ -216,6 +222,12 @@ public class LinqCallbackTests
             Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Distinct(g.Select(x => x.Name).ToHashSet())));
             Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Join(g.Where(x => x.Amount > 90).Select(x => x.Id), g.Where(x => x.Amount > 90).Select(x => x.Name))));
             Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => OverGroups.Rows(g.OrderByDescending(x => x.Id).Take(5))));
+            // Elements of every kind, in groups large and small (read from slices or from the batch's part of the child).
+            Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new
+            {
+                F = OverGroups.Flags(g.Select(x => x.Flag)), P = OverGroups.Prices(g.Select(x => x.Price)),
+                T = OverGroups.Times(g.Select(x => x.At)), L = OverGroups.Lists(g.Select(x => x.Tags)),
+            }));
             // Beside the engine's own aggregates, and in a condition on the groups.
             Same(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, N = OverGroups.Spread(g.Select(x => x.Id)) + g.Count(), M = g.Max(x => x.Amount) }));
             Same(q => q.GroupBy(x => x.Kind).Where(g => OverGroups.Spread(g.Select(x => x.Id)) > 1000 && g.Count() > 2).OrderBy(g => g.Key).Select(g => g.Key));

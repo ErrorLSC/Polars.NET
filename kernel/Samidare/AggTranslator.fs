@@ -122,11 +122,13 @@ module AggTranslator =
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda keySelector ]) when m.Name = "DistinctBy" ->
             Some(DistinctBy(s, keySelector))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "AsEnumerable" -> Some s
-        // A collection of single values (not a string's characters) each element holds.
+        // A collection of single values each element holds (not a string's characters, nor bytes, which are one value of
+        // their column each). One that does not translate to a list is computed of the elements, as before.
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when
             m.Name = "SelectMany" && m.DeclaringType = typeof<System.Linq.Enumerable>
             && (let element = ClrTypeHelper.TryGetEnumerableElementType selector.Body.Type
-                selector.Body.Type <> typeof<string> && not (isNull element) && ClrTypeHelper.IsScalarType element)
+                selector.Body.Type <> typeof<string> && selector.Body.Type <> typeof<byte[]>
+                && not (isNull element) && ClrTypeHelper.IsScalarType element)
             ->
             Some(SelectMany(s, selector))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when isListing m -> Some s
