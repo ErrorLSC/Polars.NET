@@ -27,12 +27,14 @@ public sealed class IcebergScanTests
 
     private static readonly HashSet<string> WithDeletes = ["del_mor_v2", "del_mor_v3", "del_evolved_v2", "eqdel_v2", "eqdel_part_v2"];
 
-    public static TheoryData<string, string> Cases()
+    // The three corpora: the Parquet one, and the same tables with Avro, and with ORC, data and delete files.
+    public static TheoryData<string, string> Cases() => CasesOf([.. IcebergCorpus.TableNames, .. IcebergCorpus.AvroTableNames, .. IcebergCorpus.OrcTableNames]);
+
+    /// <summary>The cases of <paramref name="tables"/> (those the scan reads).</summary>
+    internal static TheoryData<string, string> CasesOf(IEnumerable<string> tables)
     {
         var data = new TheoryData<string, string>();
-        // The three corpora: the Parquet one, and the same tables with Avro, and with ORC, data and delete files.
-        foreach (string table in IcebergCorpus.TableNames.Concat(IcebergCorpus.AvroTableNames).Concat(IcebergCorpus.OrcTableNames)
-                     .Where(t => !NotRead.Contains(IcebergCorpus.Bare(t))))
+        foreach (string table in tables.Where(t => !NotRead.Contains(IcebergCorpus.Bare(t))))
         {
             foreach (JsonElement c in IcebergCorpus.Table(table).GetProperty("cases").EnumerateArray()) data.Add(table, c.GetProperty("name").GetString()!);
         }
@@ -141,11 +143,11 @@ public sealed class IcebergScanTests
     /// <summary>
     /// The gate for everything the scan does with a filter (the reader's row groups, pages and rows; files and
     /// manifests left out): a filtered read is the rows the engine keeps of the whole read, for predicates over every
-    /// column the engine compares and nested fields, with values the column holds.
+    /// column the engine compares and nested fields, with values the column holds. Run per corpus by
+    /// <see cref="IcebergParquetFilteredReadTests"/>, <see cref="IcebergAvroFilteredReadTests"/> and
+    /// <see cref="IcebergOrcFilteredReadTests"/>.
     /// </summary>
-    [Theory]
-    [MemberData(nameof(Cases))]
-    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case)
+    internal static void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case)
     {
         int runs = 0, filtered = 0;
         (LazyFrame lf, _) = Open(table, @case, reports: r =>
@@ -815,4 +817,35 @@ public sealed class IcebergScanTests
             """);
         return dir;
     }
+}
+
+// The filtered reads of each corpus are a class of their own: xunit runs a class's tests one after another, and the
+// classes side by side. One class of all three (287 cases, 97 s) was the longest chain of the C# tests, and under the
+// load of a parallel regression run took them past their time limit.
+
+public sealed class IcebergParquetFilteredReadTests
+{
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.TableNames);
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
+}
+
+public sealed class IcebergAvroFilteredReadTests
+{
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.AvroTableNames);
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
+}
+
+public sealed class IcebergOrcFilteredReadTests
+{
+    public static TheoryData<string, string> Cases() => IcebergScanTests.CasesOf(IcebergCorpus.OrcTableNames);
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case) => IcebergScanTests.FilteredReadsAreTheRowsTheEngineKeeps(table, @case);
 }
