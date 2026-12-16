@@ -183,6 +183,14 @@ public class LinqKeysAndEntitiesTests
         var expected = Rows.LeftJoin(Looser, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => y).ToLookup(y => y == null);
         Assert.Equal(Text(expected[true].ToList()), Text(lookup[true].ToList()));
         Assert.Equal(Text(expected[false].ToList()), Text(lookup[false].ToList()));
+
+        // An entity of the row as the element: its members, and null where it is missing.
+        var held = rows.AsQueryable<NrRow>().LeftJoin(looser.AsQueryable<LooseRow>(), x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).ToLookup(t => t.x.Id, t => t.y);
+        var heldExpected = Rows.LeftJoin(Looser, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).ToLookup(t => t.x.Id, t => t.y);
+        Assert.Equal(Text(heldExpected.OrderBy(g => g.Key).Select(g => g.ToList()).ToList()), Text(held.OrderBy(g => g.Key).Select(g => g.ToList()).ToList()));
+        using var others = DataFrame.From<NrOther>([new(1, "c"), new(3, "zz")]);
+        var told = rows.AsQueryable<NrRow>().LeftJoin(others.AsQueryable<NrOther>(), x => x.Key, o => o.Id, (x, o) => new { x, o }).ToLookup(t => t.x.Id, t => t.o);
+        Assert.Equal("[[~3] [null] [~3] [null] [null] [~3] [~1]]", Text(told.OrderBy(g => g.Key).Select(g => g.ToList()).ToList()));
     }
 
     [Fact]

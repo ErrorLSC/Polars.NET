@@ -141,8 +141,14 @@ public static partial class LinqExtensions
             var elemCtx = CreateContext(elementSelector.Parameters[0].Name ?? "x");
             elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
                 ? [.. elemMembers.Select(m => (IntoExprColumn)Compile(elemCtx, m.Expr, elementSelector, "Element").Alias(m.Name))]
+                : IsHeldEntity(typeof(TElement)) ? EntityColumns(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
                 : [Compile(elemCtx, evaluatedElemBody, elementSelector, "Element")];
 
+            // An entity of the row (`t => t.Customer`) is one struct column: its members become the element's columns, and
+            // its null the element's absence (RowPresence), which the groups' rows are read by.
+            static IntoExprColumn[] EntityColumns(Expr entity) =>
+                [.. ClrTypeHelper.GetModelProperties(typeof(TElement)).Select(p => (IntoExprColumn)entity.Struct.Field(p.Name).Alias(p.Name)),
+                 Polars.When(entity.IsNotNull()).Then(Polars.Lit(true)).Otherwise(Polars.LitNull()).Alias(RowPresence.Column)];
         }
 
         // 6. Groups in the order their keys first appear (partitions keep that order)
@@ -199,6 +205,11 @@ public static partial class LinqExtensions
     /// The members of a composite value (an anonymous type, a Tuple / ValueTuple, or a member initializer) with the
     /// names its type is read back by (tuple elements as Item1..ItemN), or null for any other expression.
     /// </summary>
+    /// <summary>An element type held in one struct column of the rows: a class or record, not a value, text or collection.</summary>
+    private static bool IsHeldEntity(Type t) =>
+        !t.IsValueType && t != typeof(string) && !ClrTypeHelper.IsScalarType(t) && !typeof(System.Collections.IEnumerable).IsAssignableFrom(t)
+        && ClrTypeHelper.GetModelProperties(t).Length > 0;
+
     private static List<(string Name, Expression Expr)>? TryCompositeKeyMembers(Expression body)
     {
         static bool IsTuple(Type t) =>
