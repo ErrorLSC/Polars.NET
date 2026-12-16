@@ -425,6 +425,18 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   absent row instead of failing strict materialization. A type with no non-nullable value member is not probed
   (the check runs on the client). Entities are flat columns without a presence bit, so the materializer reads an
   all-null row as a null `Nullable<T>`; a present struct whose members are all null is indistinguishable.
+- `side == null` / `side != null` of an entity (a class or record) that a join's side or a row of a join may leave
+  out is the column of its first non-nullable value member, which is null only where the entity is missing. An
+  entity whose members may all be null has no such column: it is missing where all of its columns are null
+  (`ColumnResolver.presenceProbe`), never where one chosen by name or order is, since that one may be null in an
+  entity that is there.
+- An operand of a `Zip` or of a `SelectMany` over a sequence of its own (a cross join) whose element is an entity that
+  may be missing (`lines.Select(r => r.Line)`, a `LeftJoin`'s missing side, a null constant, by `MissingRows`) is
+  held whole before the plan is built (`HeldElements.hold`): its last selector returns `ValueTuple.Create(element)`,
+  so the entity is one struct column (`Item1`) whose null is the missing element, and the pair's result selector
+  reads `held.Item1`. Flat, a missing entity and one whose members are all null would be the same row, and the
+  operand's plan, compiled apart (a source slot), cannot tell the pair which it was. A selector reading a holder's
+  item builds a row of its own, never a transparent one, and a holder is never a transparent result.
 
 ## Subqueries
 

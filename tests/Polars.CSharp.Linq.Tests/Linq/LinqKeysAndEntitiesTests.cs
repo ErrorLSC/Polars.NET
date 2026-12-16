@@ -119,6 +119,21 @@ public class LinqKeysAndEntitiesTests
     }
 
     [Fact]
+    public void A_Missing_Entity_Zipped_Or_Paired_Stays_Missing()
+    {
+        // Each operand's entity may be missing (the left join has no other for some rows): it is null in the pair, not an
+        // object of nulls, whichever operand it is and however the pair reads it.
+        AssertSame((q, r) => q.Zip(q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => new HeldRow(x, y)).Select(h => h.Other), (x, o) => new { x.Id, o }));
+        AssertSame((q, r) => q.Zip(q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => new HeldRow(x, y)).Select(h => h.Other), (x, o) => new { x.Id, o }).Where(p => p.o != null).Select(p => p.Id));
+        AssertSame((q, r) => q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => new HeldRow(x, y)).Select(h => h.Other).Zip(q, (o, x) => new { x.Id, o }));
+        AssertSame((q, r) => q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => y).Zip(q.LeftJoin(r, x => x.V, y => y.Id, (x, y) => y)));
+        AssertSame((q, r) => q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => new HeldRow(x, y)).Select(h => h.Other).Zip(q.Select(x => x.Opt).Where(v => v != null), q.Select(x => x.V)));
+        AssertSame((q, r) => q.Select(x => x.Id).Zip(q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => new HeldRow(x, y)).Select(h => h.Other)).Count(t => t.Second != null));
+        AssertSame((q, r) => from x in q.Take(2) from o in q.LeftJoin(r, x => x.Key, y => y.Id, (x, y) => new HeldRow(x, y)).Select(h => h.Other) select new { x.Id, o });
+        AssertSame((q, _) => q.Zip(q.Select(x => (NrOther)null), (x, o) => new { x.Id, o }));
+    }
+
+    [Fact]
     public void Steps_Over_Values_Of_Columns_Named_Differently()
     {
         AssertSame((q, r) => q.Select(x => x.V).Concat(r.Select(y => y.Id)).Where(v => v > 2));

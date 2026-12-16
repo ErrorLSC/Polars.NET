@@ -79,6 +79,7 @@
     <Compile Include="Pipeline/PipelineStageParser.fs" />
     <Compile Include="Pipeline/MissingRows.fs" />
     <Compile Include="Pipeline/ConstructedRows.fs" />
+    <Compile Include="Pipeline/HeldElements.fs" />
     <Compile Include="IR/EntityPacking.fs" />
     <Compile Include="IR/Building/TransparentScopes.fs" />
     <Compile Include="IR/Building/ProjectionExtraction.fs" />

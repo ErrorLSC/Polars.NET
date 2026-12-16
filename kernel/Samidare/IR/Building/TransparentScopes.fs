@@ -12,7 +12,8 @@ module internal TransparentScopes =
     /// Checks whether a two-parameter Join result selector merely packages parameters into a transparent identifier/tuple.
     let private isTransparentJoinResSelector (resSel: LambdaExpression) : bool =
         match tryExtractMemberBindings resSel.Body with
-        | Some bindings when resSel.Parameters.Count >= 2 ->
+        // An element held whole (HeldElements) is a row of its own, one struct column.
+        | Some bindings when resSel.Parameters.Count >= 2 && not (HeldElements.isHolderType resSel.ReturnType) ->
             let p1, p2 = resSel.Parameters.[0].Name, resSel.Parameters.[1].Name
 
             let rec isTransparentArg (e: Expression) =
@@ -21,7 +22,7 @@ module internal TransparentScopes =
                 | :? ParameterExpression as p ->
                     (p.Name = p1 || p.Name = p2)
                     && (not (ClrTypeHelper.IsSupportedSimpleType p.Type) || EntityPacking.isTransparentRowType resSel.ReturnType || isTupleOrAnonType resSel.ReturnType)
-                | MemberAccess(target, m) when isNavigationMember m -> isTransparentArg target
+                | MemberAccess(target, m) when isNavigationMember m && not (HeldElements.isHolder (ExpressionPatterns.unwrap target)) -> isTransparentArg target
                 | :? NewExpression as ne when isTupleOrAnonType ne.Type ->
                     ne.Arguments |> Seq.forall isTransparentArg
                 | _ -> false
