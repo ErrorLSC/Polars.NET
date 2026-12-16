@@ -134,6 +134,10 @@ public class LinqLookupTests
     [Fact]
     public void Records_Built_By_Their_Constructor()
     {
+        // A value built by its constructor (`new TimeOnly(h, m)`) is one value, not taken apart as a record of its arguments.
+        AssertMatches(r => new TimeOnly(r.Id, r.Age), r => r.Id);
+        AssertMatches(r => r.Shade, r => new DateOnly(2024, r.Id, 1));
+        AssertMatches(r => r.Id % 2, r => new TimeSpan((long)r.Age * 10_000_000));
         // A record whose members keep its constructor's arguments is a key or an element of those values (it was refused).
         AssertMatches(r => new LkPair(r.Opt, r.Name), r => r.Id);
         AssertMatches(r => new LkPair(r.Age, null), r => new LkPair(r.Opt, r.Name));
