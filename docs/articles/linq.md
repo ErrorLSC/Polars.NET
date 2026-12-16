@@ -681,13 +681,15 @@ struct is `default(T)`, so its `int` members read as `0` and its `string` / `Nul
 A side cast to `Nullable<T>` first (`depts.Select(d => (Department?)d)`) is `null` when unmatched, and
 `pair.Outer.HasValue` / `pair.Outer.Value.Name` translate natively.
 
-The engine tells a missing entity from a present one by its columns: the entity is missing where a member that cannot
-be null (an `int`, a `DateTime`) is null. An entity whose members may all be null (a record of strings and
-`int?`s) is missing where all of them are null. A matched row whose members are all null therefore reads as
-missing too (`k == null` is true, and as a key it joins the group of the rows without a match), where LINQ to
-Objects has an object with null members. That happens only when the join does not need a member to be there:
-a computed or constant key (`on x.Code equals (k.Code ?? "-")`, `on x.K equals 1`) or a `Where` that matches null
-with null. A join on members (`on x.K equals k.Id`) never matches a null member, so it is exact.
+The engine tells a missing entity from a present one exactly wherever the query holds it: in a join's result, a
+`let`, a key, a pair a `Zip` or `SelectMany` makes. An entity with a member that cannot be null (an `int`, a
+`DateTime`) is missing where that member is null. One whose members may all be null (a record of strings and `int?`s)
+is told by the join itself: a join on its members matches only rows that hold them, and any other join that may leave
+it out (a computed or constant key, `on x.Code equals (k.Code ?? "-")`, a full join, a lateral `DefaultIfEmpty()`)
+marks the rows it keeps, so a matched row whose members are all null is an object with null members, as in LINQ to
+Objects. One case stays lenient: such an entity read back as a row of its own (`q.LeftJoin(..., (x, k) => k)`, or
+`.Select(r => r.K)` after the join) is a row of its columns alone, and a row whose members are all null reads as
+missing there.
 
 A member that cannot hold null read of a missing element (`select k.Id`, `k.Id + 1`, `new { k.Id }`) fails where it is
 missing, as LINQ to Objects' NullReferenceException does there: an `InvalidOperationException` that names what the

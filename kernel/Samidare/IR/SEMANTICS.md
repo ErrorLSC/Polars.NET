@@ -437,6 +437,16 @@ A null join key matches a null key exactly when the join's `nullsEqual` is true.
   reads `held.Item1`. Flat, a missing entity and one whose members are all null would be the same row, and the
   operand's plan, compiled apart (a source slot), cannot tell the pair which it was. A selector reading a holder's
   item builds a row of its own, never a transparent one, and a holder is never a transparent result.
+- A side a join may leave out whose entity no member tells (`EntityPacking.isUntold`: every member may be null) gets a
+  presence marker, `WithColumns(__sqN_presence = true)` before the join, null exactly where the side is missing: a
+  left or right join's missing side unless it is keyed on its own columns (a match needs non-null keys, so a key
+  column tells already), both sides of a full join (unmatched rows keep null keys), and a lateral that keeps
+  unmatched rows (`DefaultIfEmpty()` without a value). The marker is one of the side's scope members, so it moves
+  with the side's columns; it is never a member of the entity: packing leaves it out of the struct and guards the
+  struct with it (`marker is null ? null : struct`), a null test of the entity is the marker, and a projection of
+  the side whole drops it. A key holding such an entity (`GroupBy(t => t.Y)`) has a part of its own, `t.Y != null`,
+  where it may be missing (`EntityKeys`). Root rows of such an entity (`(x, k) => k` as the query's element) are its
+  columns alone, and an all-null row reads as missing there (`NullFolding`), the one leniency left.
 
 ## Subqueries
 

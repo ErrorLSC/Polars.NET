@@ -237,6 +237,28 @@ module internal JoinStages =
             | Some leftKeys, Some rightKeys when leftKeys.Length = rightKeys.Length ->
                 // A pair compared twice (`new { A = x.C, B = x.C }`) is one key: the engine takes no column twice.
                 let leftKeys, rightKeys = List.zip leftKeys rightKeys |> List.distinct |> List.unzip
+                // A side the join may leave out whose entity no member tells (EntityPacking.isUntold) gets a presence marker,
+                // unless its keys tell: a left or right join's missing side keyed on its own columns matches only with
+                // non-null keys. A full join keeps unmatched rows of both sides, null keys and all: both are marked.
+                let presenceOuter, presenceInner =
+                    let isFull = methodInfo.Name = "FullJoin"
+                    let keyedOnColumns (keys: ScalarExpr list) (cols: string list) =
+                        keys |> List.forall (function ScalarExpr.Column c -> List.contains c cols | _ -> false)
+                    let outerMayMiss, innerMayMiss =
+                        match methodInfo.Name with
+                        | "LeftJoin" | "GroupJoin" -> false, true
+                        | "RightJoin" -> true, false
+                        | "FullJoin" -> true, true
+                        | _ -> false, false
+                    outerMayMiss && rowShape.IsEmpty && EntityPacking.isUntold outerParam.Type && (isFull || not (keyedOnColumns leftKeys leftCols)),
+                    innerMayMiss && EntityPacking.isUntold innerParam.Type && (isFull || not (keyedOnColumns rightKeys rightCols))
+                let marked (plan: LogicalPlan) =
+                    LogicalPlan.WithColumns(plan, [ ColumnResolver.presenceName (), ScalarExpr.Literal(LiteralValue.Bool true) ])
+                let state = if presenceOuter then { state with Plan = marked state.Plan } else state
+                let rightPlan = if presenceInner then marked rightPlan else rightPlan
+                let leftCols = (SchemaInference.inferPlanSchema state.Plan).ColumnNames
+                let rightCols = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
+                let leftColSet = Set.ofList leftCols
                 // The side(s) an outer join may leave unmatched: their value-type entities fold to default(T).
                 let outerNullable, innerNullable =
                     match methodInfo.Name with
@@ -703,8 +725,13 @@ module internal JoinStages =
         let ctx = PipelineStageParser.createContextWithScopeAndCols rowShape row.Type leftCols row.Name
         match SubqueryTranslator.tryRows ExprTranslator.tryTranslateToScalar ctx sequence.Body with
         | Some(scopeId, rightPlan) ->
-            let rightColumns = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
             let elementType = ClrTypeHelper.TryGetEnumerableElementType sequence.Body.Type
+            // A row it keeps without one has no element: one no member tells gets a presence marker (as joinOver).
+            let rightPlan =
+                if keepsUnmatched && unmatched.IsNone && EntityPacking.isUntold elementType then
+                    LogicalPlan.WithColumns(rightPlan, [ ColumnResolver.presenceName (), ScalarExpr.Literal(LiteralValue.Bool true) ])
+                else rightPlan
+            let rightColumns = (SchemaInference.inferPlanSchema rightPlan).ColumnNames
             match (match unmatched with
                    | Some value -> tryUnmatchedValue ctx elementType rightColumns value
                    | None when keepsUnmatched -> Some(valueSideDefaults elementType rightColumns)

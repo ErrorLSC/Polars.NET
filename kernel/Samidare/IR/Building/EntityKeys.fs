@@ -67,6 +67,14 @@ module internal EntityKeys =
         and optionalOf (missing: bool) (isOptional: bool) (entity: Expression) (takeAll: bool -> (Expression -> Expression) option) =
             if acceptsNull entity.Type && missing then
                 let first = parts.Count
+                // One no member tells (all may be null) is told by a value of its own: whether it is there, a test the row
+                // answers exactly (a struct's null, a join's presence marker).
+                let presence =
+                    let isOption = entity.Type.IsGenericType && entity.Type.GetGenericTypeDefinition() = typedefof<option<_>>
+                    if EntityPacking.isUntold entity.Type && not isOption then
+                        parts.Add(Expression.NotEqual(entity, Expression.Constant(null, entity.Type)))
+                        Some first
+                    else None
                 takeAll true
                 |> Option.map (fun rebuild ->
                     let own = [ first .. parts.Count - 1 ]
@@ -74,7 +82,11 @@ module internal EntityKeys =
                     neverNull.ExceptWith own
                     fun made ->
                         let isNull (i: int) = Expression.Equal(place made i, Expression.Constant(null, (place made i).Type))
-                        Expression.Condition(tested |> List.map isNull |> List.reduce (fun a b -> Expression.AndAlso(a, b)), Expression.Constant(null, entity.Type), rebuild made, entity.Type))
+                        let missing =
+                            match presence with
+                            | Some i -> Expression.Not(place made i) :> Expression
+                            | None -> tested |> List.map isNull |> List.reduce (fun a b -> Expression.AndAlso(a, b)) :> Expression
+                        Expression.Condition(missing, Expression.Constant(null, entity.Type), rebuild made, entity.Type))
             else
                 takeAll isOptional
         if isValue key.Body then

@@ -210,9 +210,19 @@ module internal EntityPacking =
         | MemberAccess(target, _) -> isRootedInScope ctx target
         | _ -> false
 
-    /// The (member, physical column) pairs of a join scope, in the entity's property order.
+    /// An entity none of whose members tells that it is there: every one may be null (strings, `int?`s, other entities).
+    /// A side of a join that may leave one out gets a presence marker (ColumnResolver.presenceName).
+    let isUntold (t: Type) =
+        isEntityType t
+        && not (ClrTypeHelper.GetModelProperties t |> Array.exists (fun p -> p.PropertyType.IsValueType && isNull (Nullable.GetUnderlyingType p.PropertyType)))
+
+    /// The presence marker of a join scope, if its side has one.
+    let private scopePresence (rowShape: RowShape) (scope: RowScope) =
+        rowShape.Members scope |> List.tryFind (fst >> ColumnResolver.isPresenceColumn) |> Option.map snd
+
+    /// The (member, physical column) pairs of a join scope, in the entity's property order (its presence marker left out).
     let private scopeFields (rowShape: RowShape) (scope: RowScope) (entityType: Type) =
-        let entries = rowShape.Members scope
+        let entries = rowShape.Members scope |> List.filter (fst >> ColumnResolver.isPresenceColumn >> not)
 
         if entries.IsEmpty then
             None
@@ -254,15 +264,23 @@ module internal EntityPacking =
             match ctx, e with
             | TranslationContext.ScopedEntity(rowParam :: _, rowShape, _), _ when isRootedInScope ctx e ->
                 // The entity's path in the row identifies it exactly; its name does where the row has no paths.
+                let fieldsOf (scope: RowScope) = scopeFields rowShape scope e.Type |> Option.map (fun fields -> scope, fields)
                 tryMemberPath rowParam e
                 |> Option.filter (fun path -> not path.IsEmpty)
-                |> Option.bind (fun path -> scopeFields rowShape (RowScope.Path path) e.Type)
+                |> Option.bind (RowScope.Path >> fieldsOf)
                 |> Option.orElseWith (fun () ->
                     if rowShape.HasPathScopes then None else
-                    ColumnResolver.tryExtractScopeName e
-                    |> Option.bind (fun scope -> scopeFields rowShape (RowScope.Named scope) e.Type))
-                |> Option.filter isWhole
-                |> Option.map (packColumns cols e.Type nullExtended)
+                    ColumnResolver.tryExtractScopeName e |> Option.bind (RowScope.Named >> fieldsOf))
+                |> Option.filter (snd >> isWhole)
+                |> Option.map (fun (scope, fields) ->
+                    match scopePresence rowShape scope with
+                    // Missing exactly where its marker is null, whatever its members hold.
+                    | Some marker ->
+                        ScalarExpr.Conditional(
+                            ScalarExpr.Unary(UnaryOp.IsNull, ScalarExpr.Column marker),
+                            ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null),
+                            packColumns cols e.Type (lazy Set.empty) fields)
+                    | None -> packColumns cols e.Type nullExtended fields)
             | (TranslationContext.Entity p | TranslationContext.EntityWithCols(p, _)), (:? ParameterExpression as pe) when pe.Name = p ->
                 let available = set cols.Value.ColumnNames
                 let props = ClrTypeHelper.GetModelProperties e.Type

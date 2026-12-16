@@ -165,9 +165,9 @@ module internal ProjectionExtraction =
         let unwrapped = ExpressionPatterns.unwrap body
         match unwrapped with
         | :? ParameterExpression as p when p.Name = firstParam.Name ->
-            Some(firstCols |> List.map (fun c -> c, ScalarExpr.Column c))
+            Some(firstCols |> List.filter (ColumnResolver.isPresenceColumn >> not) |> List.map (fun c -> c, ScalarExpr.Column c))
         | :? ParameterExpression as p when p.Name = secondParam.Name ->
-            Some(secondCols |> List.map (fun c ->
+            Some(secondCols |> List.filter (ColumnResolver.isPresenceColumn >> not) |> List.map (fun c ->
                 let physCol = if firstColSet.Contains c then c + secondSuffix else c
                 c, ScalarExpr.Column physCol))
         | _ ->

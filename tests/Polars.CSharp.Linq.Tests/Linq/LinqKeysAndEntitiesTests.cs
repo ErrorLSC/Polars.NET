@@ -96,11 +96,29 @@ public class LinqKeysAndEntitiesTests
     // Every member may be null, and the first by name is null in rows that match.
     private static readonly LooseRow[] Loose = [new(null, 3), new("x", 1), new(null, 9)];
 
-    private static void AssertSameLoose<T>(Func<IQueryable<NrRow>, IQueryable<LooseRow>, T> query)
+    // A row whose members are all null: there, unlike a missing one.
+    private static readonly LooseRow[] Looser = [new(null, null), new("x", 1), new(null, 9)];
+
+    private static void AssertSameLoose<T>(Func<IQueryable<NrRow>, IQueryable<LooseRow>, T> query) => AssertSameOver(Loose, query);
+
+    private static void AssertSameOver<T>(LooseRow[] data, Func<IQueryable<NrRow>, IQueryable<LooseRow>, T> query)
     {
         using var rows = DataFrame.From<NrRow>(Rows);
-        using var loose = DataFrame.From<LooseRow>(Loose);
-        Assert.Equal(Text(query(Rows.AsQueryable(), Loose.AsQueryable())), Text(query(rows.AsQueryable<NrRow>(), loose.AsQueryable<LooseRow>())));
+        using var loose = DataFrame.From<LooseRow>(data);
+        Assert.Equal(Text(query(Rows.AsQueryable(), data.AsQueryable())), Text(query(rows.AsQueryable<NrRow>(), loose.AsQueryable<LooseRow>())));
+    }
+
+    [Fact]
+    public void A_Matched_Entity_Whose_Members_Are_All_Null_Is_There()
+    {
+        // Matched by a key the engine does not need a member for (computed, constant, a lateral's condition), or kept
+        // unmatched by a full join: the side's presence marker tells it from a missing one.
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x.Id, Has = y != null, Y = y }));
+        AssertSameOver(Looser, (q, p) => q.Take(2).LeftJoin(p, x => 1, y => 1, (x, y) => new { x.Id, Has = y != null }));
+        AssertSameOver(Looser, (q, p) => from x in q join y in p on (int?)x.Key equals (y.Key ?? 3) into ys from y in ys.DefaultIfEmpty() select new { x.Id, Y = y == null ? "none" : y.Aa ?? "-" });
+        AssertSameOver(Looser, (q, p) => p.FullJoin(q, y => y.Key, x => (int?)x.Key, (y, x) => new { HasY = y != null, HasX = x != null, Y = y }));
+        AssertSameOver(Looser, (q, p) => from x in q from y in p.Where(y => y.Key == null || y.Key == x.Key).Take(1).DefaultIfEmpty() select new { x.Id, Has = y != null });
+        AssertSameOver(Looser, (q, p) => q.LeftJoin(p, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).GroupBy(t => t.y).Select(g => new { g.Key, N = g.Count() }));
     }
 
     [Fact]

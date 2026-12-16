@@ -351,6 +351,14 @@ module internal ColumnResolver =
 
             | _ -> None
 
+    /// A presence marker: a literal true a join adds to a side it may leave out whose entity no member tells (every member
+    /// may be null), so null exactly where the side is missing. It moves with the side's columns as one of its scope's
+    /// members, and its name says what it is; it is never a member of the entity.
+    let internal presenceName () = CompilationScope.Current.FreshName "presence"
+
+    let internal isPresenceColumn (column: string) =
+        column.StartsWith("__sq", StringComparison.Ordinal) && column.EndsWith("_presence", StringComparison.Ordinal)
+
     /// Whether one of `columns` holds a value: true, or null where none does (IsNull of it tells a row of nulls).
     let private holdsAny (columns: string list) : ScalarExpr =
         let any =
@@ -473,9 +481,11 @@ module internal ColumnResolver =
                                     None)
                         else
                             None
-                    match nonNullablePropCol with
-                    | Some col -> Some(ScalarExpr.Column col)
-                    | None -> presenceProbe null (fun _ -> None) (rowShape.Members scope |> List.map snd)
+                    let members = rowShape.Members scope
+                    match members |> List.tryFind (fst >> isPresenceColumn), nonNullablePropCol with
+                    | Some(_, marker), _ -> Some(ScalarExpr.Column marker)
+                    | None, Some col -> Some(ScalarExpr.Column col)
+                    | None, None -> presenceProbe null (fun _ -> None) (members |> List.map snd)
 
                 match ctx with
                 | TranslationContext.ScopedEntity(_, rowShape, _) ->
