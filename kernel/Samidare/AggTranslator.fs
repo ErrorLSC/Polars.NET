@@ -72,6 +72,8 @@ module AggTranslator =
         | Skip of source: GroupSeq * countExpr: Expression
         | TakeLast of source: GroupSeq * countExpr: Expression
         | Reversed of source: GroupSeq
+        /// The elements of a collection each element holds, in order: `g.SelectMany(x => x.Tags)`.
+        | SelectMany of source: GroupSeq * collectionSelector: LambdaExpression
 
     /// Whether a method lists a sequence: LINQ's, or F#'s List.ofSeq, Array.ofSeq, Seq.toList, ...
     let private isListing (m: MethodInfo) =
@@ -120,6 +122,13 @@ module AggTranslator =
         | MethodCall(m, null, [ GroupSeqChain groupParamName s; CleanLambda keySelector ]) when m.Name = "DistinctBy" ->
             Some(DistinctBy(s, keySelector))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when m.Name = "AsEnumerable" -> Some s
+        // A collection of single values (not a string's characters) each element holds.
+        | MethodCall(m, null, [ GroupSeqChain groupParamName s; ElementLambda selector ]) when
+            m.Name = "SelectMany" && m.DeclaringType = typeof<System.Linq.Enumerable>
+            && (let element = ClrTypeHelper.TryGetEnumerableElementType selector.Body.Type
+                selector.Body.Type <> typeof<string> && not (isNull element) && ClrTypeHelper.IsScalarType element)
+            ->
+            Some(SelectMany(s, selector))
         | MethodCall(m, null, [ GroupSeqChain groupParamName s ]) when isListing m -> Some s
         | _ -> None
 
@@ -128,7 +137,7 @@ module AggTranslator =
         match s with
         | Root -> true
         | Select(s, _) | Distinct s | DistinctBy(s, _) | OrderBy(s, _, _) | ThenBy(s, _, _) | OrderBySelf(s, _, _) | Reversed s -> keepsAnElement s
-        | Where _ | Take _ | Skip _ | TakeLast _ -> false
+        | Where _ | Take _ | Skip _ | TakeLast _ | SelectMany _ -> false
 
     /// The orderings of one LINQ sort key of CLR type `keyType`: nulls first ascending and last descending, NaN before the
     /// numbers (NaNSemantics.sortOrders).
@@ -146,14 +155,6 @@ module AggTranslator =
         | KeepFirst of key: ScalarExpr
         | Backwards
 
-    type private ResolvedGroupSeq =
-        {
-            /// What the selections so far make of an element of the group; None for the element itself.
-            Selection: LambdaExpression option
-            /// The steps, the last one first.
-            Steps: RowStep list
-        }
-
     /// What the translation of a group's elements reads: the column of elements that are one value, the elements as one value
     /// (a struct, or a computed value), and the shape of their rows.
     type private GroupElements =
@@ -164,6 +165,18 @@ module AggTranslator =
             /// The group's parameter, and the value over the whole group of an expression over it (`g.Average(x => x.V)`).
             Group: string
             OfGroup: Expression -> ScalarExpr option
+            /// Whether the elements are the group's rows, not the elements of collections the rows hold.
+            AreRows: bool
+        }
+
+    type private ResolvedGroupSeq =
+        {
+            /// What the selections so far make of an element of the group; None for the element itself.
+            Selection: LambdaExpression option
+            /// The steps, the last one first.
+            Steps: RowStep list
+            /// The elements the selections and steps are over.
+            Elements: GroupElements
         }
 
     [<Literal>]
@@ -241,10 +254,10 @@ module AggTranslator =
         { resolved with Selection = Some(overElement resolved selector) }
 
     /// The elements of a resolved sequence, before its steps.
-    let private targetOf (elements: GroupElements) (resolved: ResolvedGroupSeq) : ScalarExpr option =
+    let private targetOf (resolved: ResolvedGroupSeq) : ScalarExpr option =
         match resolved.Selection with
-        | None -> wholeElement elements
-        | Some selection -> valueOf elements selection
+        | None -> wholeElement resolved.Elements
+        | Some selection -> valueOf resolved.Elements selection
 
     let private addStep (step: RowStep) (resolved: ResolvedGroupSeq) : ResolvedGroupSeq =
         // Sorts are stable: a condition after one chooses the same rows before it.
@@ -258,38 +271,6 @@ module AggTranslator =
             | Backwards, Backwards :: rest -> rest
             | _ -> step :: steps
         { resolved with Steps = add step resolved.Steps }
-
-    /// The sequence's steps in the order LINQ runs them.
-    let rec private evalGroupSeq (elements: GroupElements) (seq: GroupSeq) : ResolvedGroupSeq option =
-        let eval = evalGroupSeq elements
-        let count (expr: Expression) = PartialEvaluator.tryEvaluate expr |> Option.map (fun c -> max 0L (Convert.ToInt64 c))
-        let ordered (source: GroupSeq) (keySelector: LambdaExpression) (isDesc: bool) add =
-            eval source
-            |> Option.bind (fun prev ->
-                valueOf elements (overElement prev keySelector)
-                |> Option.map (fun key -> add prev (linqSortOrders keySelector.Body.Type key isDesc)))
-        let orderBy prev keys = addStep (Order(keys, [])) prev
-        match seq with
-        | Root -> Some { Selection = None; Steps = [] }
-        | Select(source, selector) -> eval source |> Option.map (fun prev -> select prev selector)
-        | Where(source, predicate) ->
-            eval source
-            |> Option.bind (fun prev -> translateOverElement elements false (overElement prev predicate) |> Option.map (fun p -> addStep (Keep p) prev))
-        | Distinct source -> eval source |> Option.bind (fun prev -> targetOf elements prev |> Option.map (fun value -> addStep (KeepFirst value) prev))
-        | DistinctBy(source, keySelector) ->
-            eval source |> Option.bind (fun prev -> valueOf elements (overElement prev keySelector) |> Option.map (fun key -> addStep (KeepFirst key) prev))
-        | OrderBy(source, keySelector, isDesc) -> ordered source keySelector isDesc orderBy
-        | ThenBy(source, keySelector, isDesc) ->
-            ordered source keySelector isDesc (fun prev keys ->
-                match prev.Steps with
-                | Order(run, earlier) :: rest -> { prev with Steps = Order(run @ keys, earlier) :: rest }
-                | _ -> orderBy prev keys)
-        | OrderBySelf(source, isDesc, elementType) ->
-            eval source |> Option.bind (fun prev -> targetOf elements prev |> Option.map (fun value -> orderBy prev (linqSortOrders elementType value isDesc)))
-        | Take(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(0L, Some n)) prev) (eval source) (count countExpr)
-        | Skip(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(n, None)) prev) (eval source) (count countExpr)
-        | TakeLast(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(-n, Some n)) prev) (eval source) (count countExpr)
-        | Reversed source -> eval source |> Option.map (addStep Backwards)
 
     /// A value of each row of the group, after the steps: the same rows are left of every value, in the same order.
     let rec private through (steps: RowStep list) (value: ScalarExpr) : ScalarExpr =
@@ -305,43 +286,84 @@ module AggTranslator =
             | Order(keys, earlier) -> ScalarExpr.SortBy(after value, keys @ earlier |> List.map (fun key -> { key with Expr = after key.Expr }))
             | Rows(offset, count) -> ScalarExpr.Slice(after value, offset, (match count with Some n -> uint32 (min n (int64 UInt32.MaxValue)) | None -> UInt32.MaxValue))
 
+    /// The sequence's steps in the order LINQ runs them.
+    let rec private evalGroupSeq (elements: GroupElements) (seq: GroupSeq) : ResolvedGroupSeq option =
+        let eval = evalGroupSeq elements
+        let count (expr: Expression) = PartialEvaluator.tryEvaluate expr |> Option.map (fun c -> max 0L (Convert.ToInt64 c))
+        let ordered (source: GroupSeq) (keySelector: LambdaExpression) (isDesc: bool) add =
+            eval source
+            |> Option.bind (fun prev ->
+                valueOf prev.Elements (overElement prev keySelector)
+                |> Option.map (fun key -> add prev (linqSortOrders keySelector.Body.Type key isDesc)))
+        let orderBy prev keys = addStep (Order(keys, [])) prev
+        match seq with
+        | Root -> Some { Selection = None; Steps = []; Elements = elements }
+        | Select(source, selector) -> eval source |> Option.map (fun prev -> select prev selector)
+        | Where(source, predicate) ->
+            eval source
+            |> Option.bind (fun prev -> translateOverElement prev.Elements false (overElement prev predicate) |> Option.map (fun p -> addStep (Keep p) prev))
+        | Distinct source -> eval source |> Option.bind (fun prev -> targetOf prev |> Option.map (fun value -> addStep (KeepFirst value) prev))
+        | DistinctBy(source, keySelector) ->
+            eval source |> Option.bind (fun prev -> valueOf prev.Elements (overElement prev keySelector) |> Option.map (fun key -> addStep (KeepFirst key) prev))
+        | OrderBy(source, keySelector, isDesc) -> ordered source keySelector isDesc orderBy
+        | ThenBy(source, keySelector, isDesc) ->
+            ordered source keySelector isDesc (fun prev keys ->
+                match prev.Steps with
+                | Order(run, earlier) :: rest -> { prev with Steps = Order(run @ keys, earlier) :: rest }
+                | _ -> orderBy prev keys)
+        | OrderBySelf(source, isDesc, elementType) ->
+            eval source |> Option.bind (fun prev -> targetOf prev |> Option.map (fun value -> orderBy prev (linqSortOrders elementType value isDesc)))
+        | Take(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(0L, Some n)) prev) (eval source) (count countExpr)
+        | Skip(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(n, None)) prev) (eval source) (count countExpr)
+        | TakeLast(source, countExpr) -> Option.map2 (fun prev n -> addStep (Rows(-n, Some n)) prev) (eval source) (count countExpr)
+        | Reversed source -> eval source |> Option.map (addStep Backwards)
+        // The elements of the collections, each row's after the other's, are the elements of what follows.
+        | SelectMany(source, collectionSelector) ->
+            eval source
+            |> Option.bind (fun prev ->
+                let collections = select prev collectionSelector
+                targetOf collections
+                |> Option.map (fun lists ->
+                    let flat = ScalarExpr.Function(ScalarFunction.ListElements, [ through collections.Steps lists ], LogicalType.Unknown)
+                    { Selection = None; Steps = []; Elements = { prev.Elements with Scalar = None; Whole = Some flat; AreRows = false } }))
+
     /// The elements of a resolved sequence, after its steps.
-    let private elementsOf (elements: GroupElements) (resolved: ResolvedGroupSeq) : ScalarExpr option = targetOf elements resolved |> Option.map (through resolved.Steps)
+    let private elementsOf (resolved: ResolvedGroupSeq) : ScalarExpr option = targetOf resolved |> Option.map (through resolved.Steps)
 
     /// The elements of a resolved sequence for a reduction: in their order where it reads one (First, Last). Else the values
     /// left by a last Distinct are the engine's unique ones, in any order, which is several times faster.
-    let private reducedElements (elements: GroupElements) (resolved: ResolvedGroupSeq) (m: MethodInfo) : ScalarExpr option =
-        match targetOf elements resolved, resolved.Steps with
+    let private reducedElements (resolved: ResolvedGroupSeq) (m: MethodInfo) : ScalarExpr option =
+        match targetOf resolved, resolved.Steps with
         | Some value, KeepFirst key :: before when key = value && not (m.Name.StartsWith "First" || m.Name.StartsWith "Last") ->
             Some(ScalarExpr.Function(ScalarFunction.Unique, [ through before value ], LogicalType.Unknown))
-        | _ -> elementsOf elements resolved
+        | _ -> elementsOf resolved
 
     /// The member of each element of a resolved sequence, after its steps, or None where it does not translate.
-    let private membersOf (elements: GroupElements) (resolved: ResolvedGroupSeq) (element: Type) (memberInfo: MemberInfo) : ScalarExpr option =
+    let private membersOf (resolved: ResolvedGroupSeq) (element: Type) (memberInfo: MemberInfo) : ScalarExpr option =
         let e = Expression.Parameter(element, "element")
-        valueOf elements (overElement resolved (Expression.Lambda(Expression.MakeMemberAccess(e, memberInfo), e))) |> Option.map (through resolved.Steps)
+        valueOf resolved.Elements (overElement resolved (Expression.Lambda(Expression.MakeMemberAccess(e, memberInfo), e))) |> Option.map (through resolved.Steps)
 
     /// How many rows the steps leave. None when they need a value of the element that does not translate.
-    let private countRows (elements: GroupElements) (resolved: ResolvedGroupSeq) : ScalarExpr option =
+    let private countRows (resolved: ResolvedGroupSeq) : ScalarExpr option =
         // The order of the rows decides nothing where all are counted.
         let isOrderRead = resolved.Steps |> List.exists (function Rows _ -> true | _ -> false)
         let steps = if isOrderRead then resolved.Steps else resolved.Steps |> List.filter (function Order _ | Backwards -> false | _ -> true)
         let isSet (value: ScalarExpr) = ScalarExpr.Unary(UnaryOp.IsNotNull, value)
         match steps with
-        | [] -> Some(ScalarExpr.Aggregation(AggKind.Len, None, false))
+        | [] when resolved.Elements.AreRows -> Some(ScalarExpr.Aggregation(AggKind.Len, None, false))
         // Counting the non-null values of an expression is the engine's own count.
         | [ Keep(ScalarExpr.Unary(UnaryOp.IsNotNull, counted)) ] -> Some(ScalarExpr.Aggregation(AggKind.Count, Some counted, false))
         | [ Keep predicate ] -> Some(ScalarExpr.Aggregation(AggKind.Sum, Some(castCountExpr true predicate), false))
         | KeepFirst key :: before -> Some(ScalarExpr.Function(ScalarFunction.NUnique, [ through before key ], LogicalTypes.UInt32))
         // Whether the element is null: a value that is not, in every row.
         | Keep predicate :: _ -> Some(ScalarExpr.Aggregation(AggKind.Count, Some(through steps (isSet predicate)), false))
-        | _ -> targetOf elements resolved |> Option.map (fun value -> ScalarExpr.Aggregation(AggKind.Count, Some(through steps (isSet value)), false))
+        | _ -> targetOf resolved |> Option.map (fun value -> ScalarExpr.Aggregation(AggKind.Count, Some(through steps (isSet value)), false))
 
     let private isExtremumBy (m: MethodInfo) (key: LambdaExpression) = (m.Name = "MinBy" || m.Name = "MaxBy") && key.Parameters.Count = 1
 
     /// MinBy / MaxBy of `values`, those of a resolved sequence after its steps.
-    let private extremumBy (elements: GroupElements) (resolved: ResolvedGroupSeq) (m: MethodInfo) (key: LambdaExpression) (values: ScalarExpr) : ScalarExpr option =
-        valueOf elements (overElement resolved key)
+    let private extremumBy (resolved: ResolvedGroupSeq) (m: MethodInfo) (key: LambdaExpression) (values: ScalarExpr) : ScalarExpr option =
+        valueOf resolved.Elements (overElement resolved key)
         |> Option.map (fun by ->
             // An enum key compares by its underlying values; NaN is the least of numbers, and Guids have an order of their own.
             let by =
@@ -448,7 +470,8 @@ module AggTranslator =
         let (StripQuotes cleanExpr) = expr
         let elements =
             { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape; Group = groupParamName
-              OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape }
+              OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape
+              AreRows = true }
 
         match cleanExpr with
         | MethodCall(m, _, _) when OperatorAndUdfTranslator.isUsersMethod m -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
@@ -459,7 +482,7 @@ module AggTranslator =
             m.DeclaringType = typeof<string> && m.Name = "Join"
             ->
             evalGroupSeq elements seq
-            |> Option.bind (elementsOf elements)
+            |> Option.bind elementsOf
             |> Option.bind (fun colS ->
                 tryExtractSep sepExpr
                 |> Option.map (fun sep ->
@@ -478,7 +501,7 @@ module AggTranslator =
 
             seqOpt
             |> Option.bind (evalGroupSeq elements)
-            |> Option.bind (countRows elements)
+            |> Option.bind countRows
             |> Option.map (fun count ->
                 match count with
                 // The sum of a condition is an Int64 already.
@@ -494,7 +517,7 @@ module AggTranslator =
                 match rest with
                 | [ CleanLambda predicate ] -> Where(source, predicate)
                 | _ -> source
-            match evalGroupSeq elements seq |> Option.bind (countRows elements) with
+            match evalGroupSeq elements seq |> Option.bind countRows with
             | Some count -> Some(ScalarExpr.Binary(BinaryOp.Gt, count, ScalarExpr.Literal(LiteralValue.Int64 0L)))
             | None -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
 
@@ -502,7 +525,7 @@ module AggTranslator =
         // All over Sequence Chain: the steps leave as many rows with the predicate as without.
         // ---------------------------------------------------------------------
         | MethodCall(m, null, [ GroupSeqChain groupParamName source; CleanLambda predicate ]) when m.Name = "All" ->
-            let count seq = evalGroupSeq elements seq |> Option.bind (countRows elements) |> Option.map (castCountExpr true)
+            let count seq = evalGroupSeq elements seq |> Option.bind countRows |> Option.map (castCountExpr true)
             match count source, count (Where(source, predicate)) with
             | Some rows, Some passing -> Some(ScalarExpr.Binary(BinaryOp.Eq, passing, rows))
             | _ -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
@@ -512,11 +535,11 @@ module AggTranslator =
         // ---------------------------------------------------------------------
         | MemberAccess(MethodCall(m, null, [ GroupSeqChain groupParamName seq; CleanLambda key ]) as element, memberInfo) when isExtremumBy m key ->
             evalGroupSeq elements seq
-            |> Option.bind (fun resolved -> membersOf elements resolved element.Type memberInfo |> Option.bind (extremumBy elements resolved m key))
+            |> Option.bind (fun resolved -> membersOf resolved element.Type memberInfo |> Option.bind (extremumBy resolved m key))
 
         | MethodCall(m, null, [ GroupSeqChain groupParamName seq; CleanLambda key ]) when isExtremumBy m key ->
             evalGroupSeq elements seq
-            |> Option.bind (fun resolved -> elementsOf elements resolved |> Option.bind (extremumBy elements resolved m key))
+            |> Option.bind (fun resolved -> elementsOf resolved |> Option.bind (extremumBy resolved m key))
 
         // ---------------------------------------------------------------------
         // Quantile
@@ -537,7 +560,7 @@ module AggTranslator =
             match quantileParsed with
             | Some(seq, qExpr, methodExprOpt) ->
                 evalGroupSeq elements seq
-                |> Option.bind (elementsOf elements)
+                |> Option.bind elementsOf
                 |> Option.bind (fun colS -> translateQuantileCall colS qExpr methodExprOpt)
             | None -> None
 
@@ -550,7 +573,7 @@ module AggTranslator =
             | Some ddofVal ->
                 let ddofByte = Convert.ToByte ddofVal
                 evalGroupSeq elements (Select(seq, selector))
-                |> Option.bind (elementsOf elements)
+                |> Option.bind elementsOf
                 |> Option.bind (translateDispersionOp m.Name ddofByte)
             | None -> None
 
@@ -561,7 +584,7 @@ module AggTranslator =
             | Some ddofVal ->
                 let ddofByte = Convert.ToByte ddofVal
                 evalGroupSeq elements seq
-                |> Option.bind (elementsOf elements)
+                |> Option.bind elementsOf
                 |> Option.bind (translateDispersionOp m.Name ddofByte)
             | None -> None
 
@@ -570,7 +593,7 @@ module AggTranslator =
         // ---------------------------------------------------------------------
         | MethodCall(m, null, [ GroupSeqChain groupParamName seq ]) when isListing m ->
             evalGroupSeq elements seq
-            |> Option.bind (elementsOf elements)
+            |> Option.bind elementsOf
             |> Option.map (fun values -> ScalarExpr.Function(ScalarFunction.Implode, [ values; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown))
 
         // ---------------------------------------------------------------------
@@ -584,11 +607,11 @@ module AggTranslator =
             | _, Some(Some i) when i < 0L -> None
             | Some resolved, position ->
                 let resolved = match position with Some(Some i) -> addStep (Rows(i, Some 1L)) resolved | _ -> resolved
-                let mayBeNone = resolved.Steps |> List.exists (function Keep _ | Rows _ -> true | _ -> false)
+                let mayBeNone = not resolved.Elements.AreRows || resolved.Steps |> List.exists (function Keep _ | Rows _ -> true | _ -> false)
                 let value =
                     match memberOpt with
-                    | Some(element, memberInfo) -> membersOf elements resolved element memberInfo
-                    | None -> elementsOf elements resolved
+                    | Some(element, memberInfo) -> membersOf resolved element memberInfo
+                    | None -> elementsOf resolved
                     |> Option.map (fun values -> ScalarExpr.Aggregation(pick, Some values, false))
                 let value =
                     // The default of a value type where no element is left, not null.
@@ -609,7 +632,7 @@ module AggTranslator =
                     else Some { Min = least; Max = None; TooFew = none; TooMany = none }
                 match value, check with
                 | Some value, Some check ->
-                    countRows elements resolved
+                    countRows resolved
                     |> Option.map (fun count -> ScalarExpr.Function(ScalarFunction.AssertCount check, [ count; value; ScalarExprOps.unguarded ], LogicalType.Unknown))
                 | _ -> value
 
@@ -626,7 +649,7 @@ module AggTranslator =
             match seqOpt with
             | Some seq ->
                 evalGroupSeq elements seq
-                |> Option.bind (fun resolved -> reducedElements elements resolved m)
+                |> Option.bind (fun resolved -> reducedElements resolved m)
                 |> Option.bind (translateReduction m)
             | None -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
 
@@ -720,7 +743,8 @@ module AggTranslator =
         : ScalarExpr option =
         let elements =
             { Scalar = scalarColOpt; Whole = wholeRowStructOpt; RowShape = rowShape; Group = groupParamName
-              OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape }
+              OfGroup = tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape
+              AreRows = true }
         try
             if SamidareConfig.DisallowUdfPushdown || isNull expr || expr.Type = typeof<System.Void> then
                 None
@@ -763,7 +787,7 @@ module AggTranslator =
                         match (|GroupSeqChain|_|) groupParamName arg with
                         | Some seq ->
                             evalGroupSeq elements seq
-                            |> Option.bind (elementsOf elements)
+                            |> Option.bind elementsOf
                         | None -> None
 
                     let translatedDependentArgs =

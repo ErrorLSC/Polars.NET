@@ -924,6 +924,7 @@ internal static class PolarsScalarLowerer
             case ({ IsNUnique: true }, [var a]): return PolarsWrapper.NUnique(LowerPerRow(a));
             case ({ IsUnique: true }, [var a]): return PolarsWrapper.ExprUnique(LowerPerRow(a));
             case ({ IsReverseRows: true }, [var a]): return PolarsWrapper.Reverse(LowerPerRow(a));
+            case ({ IsListElements: true }, [var a]): return PolarsWrapper.Explode(LowerPerRow(a), emptyAsNull: false, keepNulls: false);
             case ({ IsShuffleRows: true }, [var a]): return PolarsWrapper.ExprShuffle(LowerPerRow(a), null);
             case ({ IsIsFirstDistinct: true }, [var a]): return PolarsWrapper.ExprIsFirstDistinct(LowerPerRow(a));
             // The first of the values whose key is the least (greatest), as LINQ's MinBy / MaxBy: the engine's min_by /

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Runtime.CompilerServices;
+using Kaminari.Samidare;
 using Polars.CSharp.Linq;
 using Polars.NET.Core.Exceptions;
 
@@ -41,6 +42,15 @@ public class LinqGroupSequenceTests
         Assert.True(expected == actual, $"{shape}\nexpected {expected}\nactual   {actual}");
     }
 
+    /// <summary><see cref="Same"/>, and the engine computes it without a callback.</summary>
+    private static void Native<T>(Func<IQueryable<Row>, IQueryable<T>> query, [CallerArgumentExpression(nameof(query))] string shape = "")
+    {
+        Same((q, _) => query(q), shape);
+        using var rows = DataFrame.From<Row>(Rows);
+        var plan = ((IQueryExplainable)query(rows.AsQueryable<Row>())).InspectPlan(true);
+        Assert.False(plan.HasUdf || plan.IsFullFallback, $"{shape}\n{plan.NativePlan}");
+    }
+
     private static void Refused(Func<IQueryable<Row>, object> query)
     {
         using var rows = DataFrame.From<Row>(Rows);
@@ -64,6 +74,61 @@ public class LinqGroupSequenceTests
         Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Append(null).Count()));
         Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Index().Count()));
         Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.ToLookup(x => x.Name).Count));
+    }
+
+    /// <summary>The elements of the lists a group's rows hold were computed by a callback of every row of the group, as objects.</summary>
+    [Fact]
+    public void The_elements_of_a_groups_lists_are_the_engines()
+    {
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, Sum = g.SelectMany(x => x.Tags).Sum(), N = g.SelectMany(x => x.Tags).Count(), L = g.SelectMany(x => x.Tags).LongCount() }));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { Min = g.SelectMany(x => x.Tags).Min(), Max = g.SelectMany(x => x.Tags).Max(), Mean = g.SelectMany(x => x.Tags).Average() }));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).ToList()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).Distinct().Count()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).Where(t => t > 2).Select(t => t * 10).Sum()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).Count(t => t % 2 == 0)));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).Any(t => t > 4)));
+        // Steps over the rows first: the lists of the rows they leave, in their order.
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.Where(x => x.Id > 2).SelectMany(x => x.Tags).ToList()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.OrderByDescending(x => x.Id).SelectMany(x => x.Tags).ToList()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.OrderByDescending(x => x.Id).Take(1).SelectMany(x => x.Tags).ToList()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).OrderByDescending(t => t).First()));
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Tags).Skip(1).FirstOrDefault()));
+        Native(q => q.GroupBy(x => x.Kind).Where(g => g.SelectMany(x => x.Tags).Count() > 2).OrderBy(g => g.Key).Select(g => g.Key));
+        // No element: the count is 0, a default is the default, and First throws as LINQ does.
+        Native(q => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { N = g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Count(), D = g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).FirstOrDefault() }));
+        using var rows = DataFrame.From<Row>(Rows);
+        Assert.Throws<InvalidOperationException>(() => rows.AsQueryable<Row>().GroupBy(x => x.Kind).Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).First()).ToList());
+        // A string's characters are not a list column: computed of the elements, as .NET counts them (UTF-16).
+        Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.SelectMany(x => x.Name).Count()));
+        using var words = DataFrame.From<Row>([new(1, 1, "a\U0001F600", 0, 0, null, []), new(2, 1, "é", 0, 0, null, [])]);
+        Assert.Equal([4], words.AsQueryable<Row>().GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Name).Count()).ToList());
+    }
+
+    private record Basket(int Id, int Kind, decimal[] Prices);
+
+    /// <summary>A null list holds no element, as in a <c>SelectMany</c> over the rows of a query (LINQ to Objects throws).</summary>
+    [Fact]
+    public void A_null_list_of_a_group_holds_no_element()
+    {
+        using var baskets = DataFrame.From<Basket>([new(1, 1, [1.5m, 2.25m]), new(2, 1, null), new(3, 2, null), new(4, 2, []), new(5, 3, [7m])]);
+        var sums = baskets.AsQueryable<Basket>().GroupBy(x => x.Kind).OrderBy(g => g.Key)
+            .Select(g => new { g.Key, Sum = g.SelectMany(x => x.Prices).Sum(), N = g.SelectMany(x => x.Prices).Count() }).ToList();
+        Assert.Equal([(1, 3.75m, 2), (2, 0m, 0), (3, 7m, 1)], sums.Select(s => (s.Key, s.Sum, s.N)));
+        // A method of the user's own has the elements, none where every list of the group is null or empty.
+        var sizes = baskets.AsQueryable<Basket>().GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Size(g.SelectMany(x => x.Prices))).ToList();
+        Assert.Equal([102, 100, 101], sizes);
+    }
+
+    private static int Size(IEnumerable<decimal> values) => values.Count() + 100;
+
+    private record Counters(int Kind, long[] Values);
+
+    /// <summary>A sum of the elements is checked as LINQ's: it overflows, not wraps.</summary>
+    [Fact]
+    public void A_sum_of_a_groups_list_elements_is_checked()
+    {
+        using var counters = DataFrame.From<Counters>([new(1, [long.MaxValue - 1]), new(1, [1, 1]), new(2, [3])]);
+        Assert.Throws<OverflowException>(() => counters.AsQueryable<Counters>().GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Values).Sum()).ToList());
     }
 
     [Fact]

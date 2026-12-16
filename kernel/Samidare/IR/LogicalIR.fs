@@ -596,6 +596,8 @@ type ScalarFunction =
     | IsFirstDistinct
     /// The rows of a column in reverse order.
     | ReverseRows
+    /// The elements of each row's list as rows, in order; a null or empty list gives none.
+    | ListElements
     /// The rows of a column in a random order, another one each time the plan runs.
     | ShuffleRows
     | MinBy
@@ -855,6 +857,7 @@ type ScalarFunction =
         | ScalarFunction.Unique -> "unique"
         | ScalarFunction.IsFirstDistinct -> "is_first_distinct"
         | ScalarFunction.ReverseRows -> "reverse_rows"
+        | ScalarFunction.ListElements -> "list_elements"
         | ScalarFunction.ShuffleRows -> "shuffle_rows"
         | ScalarFunction.MinBy -> "min_by"
         | ScalarFunction.MaxBy -> "max_by"
@@ -1038,6 +1041,7 @@ type ScalarFunction =
         | "unique" -> ScalarFunction.Unique
         | "is_first_distinct" -> ScalarFunction.IsFirstDistinct
         | "reverse_rows" -> ScalarFunction.ReverseRows
+        | "list_elements" -> ScalarFunction.ListElements
         | "shuffle_rows" -> ScalarFunction.ShuffleRows
         | "min_by" -> ScalarFunction.MinBy
         | "max_by" -> ScalarFunction.MaxBy

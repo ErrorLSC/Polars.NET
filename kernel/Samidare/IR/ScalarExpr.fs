@@ -493,6 +493,7 @@ module ScalarExprOps =
         | ScalarFunction.Unique
         | ScalarFunction.IsFirstDistinct
         | ScalarFunction.ReverseRows
+        | ScalarFunction.ListElements
         | ScalarFunction.ShuffleRows
         | ScalarFunction.MinBy
         | ScalarFunction.MaxBy

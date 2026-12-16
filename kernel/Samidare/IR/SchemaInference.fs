@@ -183,6 +183,16 @@ module internal SchemaInference =
                             fields |> List.tryFind (fst >> (=) name) |> Option.map snd |> Option.defaultValue LogicalType.Unknown
                         | _ -> LogicalType.Unknown
                     | _ -> LogicalType.Unknown
+                | ScalarFunction.ListElements ->
+                    match args with
+                    | [ lists ] ->
+                        match inferScalarType schema lists with
+                        | LogicalType.ListOf element -> element
+                        | LogicalType.Arrow(:? Apache.Arrow.Types.ListType as list) -> LogicalType.Arrow list.ValueDataType
+                        | LogicalType.Arrow(:? Apache.Arrow.Types.LargeListType as list) -> LogicalType.Arrow list.ValueDataType
+                        | LogicalType.Arrow(:? Apache.Arrow.Types.FixedSizeListType as list) -> LogicalType.Arrow list.ValueDataType
+                        | _ -> LogicalType.Unknown
+                    | _ -> LogicalType.Unknown
                 | ScalarFunction.ListGet ->
                     match args with
                     | list :: _ ->
