@@ -1,6 +1,7 @@
 #nullable disable warnings
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
+using Kaminari.Samidare.IR;
 using Polars.CSharp;
 using Polars.CSharp.Linq;
 using Polars.NET.Core.Exceptions;
@@ -260,13 +261,14 @@ public static class Joins
 
     private enum Kind { Same, Refused, Throws, Order, Differs, RefThrows }
 
-    private static (Kind Kind, string Want, string Got) Run(Data data, Start start, IReadOnlyList<Stage> stages, End end)
+    private static (Kind Kind, string Want, string Got) Run(Data data, Start start, IReadOnlyList<Stage> stages, End end, HashSet<string>? fired = null)
     {
         object? Over(Src s) => end.Run(stages.Aggregate(start.Run(s), (rows, stage) => stage.Run(rows, s)), s);
         string want;
         try { want = Steps.Text(Over(new(data.Rows.AsQueryable(), data.Others.AsQueryable(), data.Shops.AsQueryable(), data.Lines.AsQueryable()))); }
         catch (Exception e) { return (Kind.RefThrows, Steps.Cause(e).GetType().Name, ""); }
         using DataFrame rows = DataFrame.From<Sale>(data.Rows), others = DataFrame.From<Sale>(data.Others), shops = DataFrame.From<Shop>(data.Shops), lines = DataFrame.From<Line>(data.Lines);
+        if (fired is not null) OptimizerProbe.observer = name => fired.Add(name);
         try
         {
             string got = Steps.Text(Over(new(rows.AsQueryable<Sale>(), others.AsQueryable<Sale>(), shops.AsQueryable<Shop>(), lines.AsQueryable<Line>())));
@@ -277,6 +279,7 @@ public static class Joins
             var cause = Steps.Cause(e);
             return (cause is PolarsPushdownException ? Kind.Refused : Kind.Throws, want, $"{cause.GetType().Name}: {cause.Message.ReplaceLineEndings(" ")}");
         }
+        finally { OptimizerProbe.observer = null; }
 
         static string Sorted(string text) => string.Concat(text.Order());
     }
@@ -306,6 +309,7 @@ public static class Joins
     public static void Run(long seed, int count, bool showRefused, bool each = false)
     {
         Dictionary<Kind, int> kinds = [];
+        Dictionary<string, int> rules = [];
         Dictionary<string, (int Count, string Report)> findings = [];
         Dictionary<string, (int Count, string Report)> refusals = [];
         // Every start, stage and end alone.
@@ -318,8 +322,11 @@ public static class Joins
             Random r = new(unchecked((int)(seed * 1_000_003 + i)));
             var data = Make(r);
             var (start, stages, end) = each ? alone[i % alone.Length] : Chosen(r);
-            var (kind, _, _) = Run(data, start, stages, end);
+            HashSet<string> fired = [];
+            var (kind, _, _) = Run(data, start, stages, end, fired);
             kinds[kind] = kinds.GetValueOrDefault(kind) + 1;
+            if (kind != Kind.RefThrows)
+                foreach (var rule in fired) rules[rule] = rules.GetValueOrDefault(rule) + 1;
             if (kind is Kind.Same or Kind.RefThrows || kind == Kind.Refused && !showRefused) continue;
             (data, stages) = Shrink(data, start, stages, end, kind);
             var (_, want, got) = Run(data, start, stages, end);
@@ -331,6 +338,7 @@ public static class Joins
                 : (1, $"{kind} (seed {seed}, case {i})\n     {shape}\n  q {Steps.List(data.Rows)}\n  o {Steps.List(data.Others)}\n  y {Steps.List(data.Shops)}\n  l {Steps.List(data.Lines)}\n  want {Cut(want)}\n  got  {Cut(got)}");
         }
         Console.WriteLine($"JOINS seed={seed} count={count} {string.Join(" ", kinds.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))}; {findings.Count} findings, {refusals.Count} refused shapes");
+        Console.WriteLine($"rules (shapes changed): {string.Join(" ", Stars.Watched.Select(w => $"{w}={rules.GetValueOrDefault(w)}"))}");
         foreach (var (n, report) in findings.Values.Concat(refusals.Values).OrderByDescending(f => f.Count)) Console.WriteLine($"\n--- x{n} {report}");
 
         static (Start, List<Stage>, End) Chosen(Random r)

@@ -322,6 +322,10 @@ public static class Stars
         }
     }
 
+    /// <summary>The optimizer passes whose changes a run counts.</summary>
+    internal static readonly string[] Watched =
+        ["CommonSubplanSharing", "StructFieldFolding", "MissingSideGuards", "OuterJoinSimplification", "AntiJoinRecognition", "EagerAggregation", "UnionAggregateFlattening", "GroupingSetsCascade", "JoinReordering", "SemiJoinReduction"];
+
     public static void Run(long seed, int count, bool showRefused, bool each = false)
     {
         Dictionary<Kind, int> kinds = [];
@@ -354,9 +358,8 @@ public static class Stars
                 ? known with { Count = known.Count + 1 }
                 : (1, $"{kind} (seed {seed}, case {i})\n     {shape}\n  f {Steps.List(data.Facts)}\n  a {Steps.List(data.Custs)}\n  b {Steps.List(data.Stores)}\n  k {Steps.List(data.Items)}\n  p {Steps.List(data.Categories)}\n  d {Steps.List(data.Days)}\n  want {Cut(want)}\n  got  {Cut(got)}");
         }
-        string[] watched = ["CommonSubplanSharing", "MissingSideGuards", "OuterJoinSimplification", "AntiJoinRecognition", "EagerAggregation", "UnionAggregateFlattening", "GroupingSetsCascade", "JoinReordering", "SemiJoinReduction"];
         Console.WriteLine($"STARS seed={seed} count={count} {string.Join(" ", kinds.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}"))}; {findings.Count} findings, {refusals.Count} refused shapes");
-        Console.WriteLine($"rules (shapes changed): {string.Join(" ", watched.Select(w => $"{w}={rules.GetValueOrDefault(w)}"))}");
+        Console.WriteLine($"rules (shapes changed): {string.Join(" ", Watched.Select(w => $"{w}={rules.GetValueOrDefault(w)}"))}");
         foreach (var (n, report) in findings.Values.Concat(refusals.Values).OrderByDescending(f => f.Count)) Console.WriteLine($"\n--- x{n} {report}");
 
         // A whole query in a quarter of the cases. With unstable ordering, no step takes rows of an order that may tie.
