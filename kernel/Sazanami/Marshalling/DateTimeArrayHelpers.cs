@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Text;
 using System.Runtime.InteropServices;
 
 namespace Kaminari.Sazanami.Marshalling;
@@ -16,7 +17,6 @@ public static partial class ArrayHelper
 
         // Constants 
         long mask = 0x3FFFFFFFFFFFFFFF;  // Ticks Mask (no Kind bits)
-        long epoch = 621355968000000000; // 1970-01-01 Ticks
         ref DateTime srcRef = ref MemoryMarshal.GetReference(data);
         fixed (DateTime* pSrc = &srcRef)
         fixed (long* pDst = values)
@@ -32,20 +32,20 @@ public static partial class ArrayHelper
             int limit = len - 8;
             for (; i <= limit; i += 8)
             {
-                pDst[i] = ((pRawSrc[i] & mask) - epoch) / 10;
-                pDst[i + 1] = ((pRawSrc[i + 1] & mask) - epoch) / 10;
-                pDst[i + 2] = ((pRawSrc[i + 2] & mask) - epoch) / 10;
-                pDst[i + 3] = ((pRawSrc[i + 3] & mask) - epoch) / 10;
-                pDst[i + 4] = ((pRawSrc[i + 4] & mask) - epoch) / 10;
-                pDst[i + 5] = ((pRawSrc[i + 5] & mask) - epoch) / 10;
-                pDst[i + 6] = ((pRawSrc[i + 6] & mask) - epoch) / 10;
-                pDst[i + 7] = ((pRawSrc[i + 7] & mask) - epoch) / 10;
+                pDst[i] = EpochUnits.MicrosOfTicks(pRawSrc[i] & mask);
+                pDst[i + 1] = EpochUnits.MicrosOfTicks(pRawSrc[i + 1] & mask);
+                pDst[i + 2] = EpochUnits.MicrosOfTicks(pRawSrc[i + 2] & mask);
+                pDst[i + 3] = EpochUnits.MicrosOfTicks(pRawSrc[i + 3] & mask);
+                pDst[i + 4] = EpochUnits.MicrosOfTicks(pRawSrc[i + 4] & mask);
+                pDst[i + 5] = EpochUnits.MicrosOfTicks(pRawSrc[i + 5] & mask);
+                pDst[i + 6] = EpochUnits.MicrosOfTicks(pRawSrc[i + 6] & mask);
+                pDst[i + 7] = EpochUnits.MicrosOfTicks(pRawSrc[i + 7] & mask);
             }
 
             // Tail Loop
             for (; i < len; i++)
             {
-                pDst[i] = ((pRawSrc[i] & mask) - epoch) / 10;
+                pDst[i] = EpochUnits.MicrosOfTicks(pRawSrc[i] & mask);
             }
         }
 
@@ -136,7 +136,7 @@ public static partial class ArrayHelper
             // 2. Subtract Epoch
             long delta = ticks - epoch;
             // 3. Divide 10 (Ticks -> us)
-            pDst[i] = delta / 10;
+            pDst[i] = EpochUnits.FloorDivide(delta, TimeSpan.TicksPerMicrosecond);
 
             // Fill Valid bit
             if (validity != null)

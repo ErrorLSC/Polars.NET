@@ -843,6 +843,10 @@ means LINQ to Objects would never reach it.
 A `DateTimeOffset` is stored as a UTC instant. Its members read the UTC value: `Offset` is zero, and `Hour` and
 `DateTime` give the UTC hour and time. Keep the offset in its own column if you need it.
 
+A `DateTime` or `DateTimeOffset` column, and a constant of one, keeps microseconds: the ticks below them are dropped,
+to the earlier microsecond, as .NET's `Microsecond` and `"ffffff"` read them (1969-12-31T23:59:59.9999999 is
+23:59:59.999999). A `TimeSpan` keeps microseconds toward zero, as its `Microseconds` counts them.
+
 ---
 
 ## 9. Query Settings

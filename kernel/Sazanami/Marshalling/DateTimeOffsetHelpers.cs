@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Text;
 using System.Runtime.InteropServices;
 
 namespace Kaminari.Sazanami.Marshalling;
@@ -7,7 +8,7 @@ public static partial class ArrayHelper
 {
     /// <summary>
     /// [ILP Optimized] <c>ReadOnlySpan&lt;DateTimeOffset&gt;</c> -> UTC Microseconds (long[])
-    /// Calc (UtcTicks - Epoch) / 10
+    /// Calc (UtcTicks - Epoch) / 10, floored
     /// Unified to UTC。
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -16,7 +17,6 @@ public static partial class ArrayHelper
         int len = data.Length;
         var values = GC.AllocateUninitializedArray<long>(len);
 
-        long epoch = 621355968000000000;
 
         // Pointer Ops
         // DateTimeOffset is a struct contains (DateTime DateTime, short OffsetMinutes)
@@ -28,20 +28,20 @@ public static partial class ArrayHelper
         int limit = len - 8;
         for (; i <= limit; i += 8)
         {
-            Unsafe.Add(ref dstRef, i) = (Unsafe.Add(ref srcRef, i).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 1) = (Unsafe.Add(ref srcRef, i + 1).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 2) = (Unsafe.Add(ref srcRef, i + 2).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 3) = (Unsafe.Add(ref srcRef, i + 3).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 4) = (Unsafe.Add(ref srcRef, i + 4).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 5) = (Unsafe.Add(ref srcRef, i + 5).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 6) = (Unsafe.Add(ref srcRef, i + 6).UtcTicks - epoch) / 10;
-            Unsafe.Add(ref dstRef, i + 7) = (Unsafe.Add(ref srcRef, i + 7).UtcTicks - epoch) / 10;
+            Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 1) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 1).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 2) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 2).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 3) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 3).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 4) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 4).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 5) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 5).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 6) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 6).UtcTicks);
+            Unsafe.Add(ref dstRef, i + 7) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i + 7).UtcTicks);
         }
 
         // Tail
         for (; i < len; i++)
         {
-            Unsafe.Add(ref dstRef, i) = (Unsafe.Add(ref srcRef, i).UtcTicks - epoch) / 10;
+            Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(Unsafe.Add(ref srcRef, i).UtcTicks);
         }
 
         return values;
@@ -59,7 +59,6 @@ public static partial class ArrayHelper
         byte[]? validity = null;
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
-        long epoch = 621355968000000000;
 
         ref DateTimeOffset? srcRef = ref MemoryMarshal.GetReference(data);
         ref long dstRef = ref MemoryMarshal.GetArrayDataReference(values);
@@ -71,7 +70,7 @@ public static partial class ArrayHelper
             if (item.HasValue)
             {
                 long utcTicks = item.GetValueOrDefault().UtcTicks;
-                Unsafe.Add(ref dstRef, i) = (utcTicks - epoch) / 10;
+                Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(utcTicks);
 
                 if (validity != null)
                 {

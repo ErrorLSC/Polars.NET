@@ -271,7 +271,7 @@ public static class Scalars
         [typeof(Level)] = (["E"], [Level.Low, Level.Mid, Level.High]),
         [typeof(Level?)] = (["NE"], [null, Level.Mid]),
         [typeof(DateOnly)] = (["Day"], [new DateOnly(2024, 2, 29), new DateOnly(1999, 12, 31), new DateOnly(2024, 1, 1), new DateOnly(1970, 1, 1), new DateOnly(2000, 3, 1)]),
-        [typeof(DateTime)] = (["At"], [new DateTime(2024, 2, 29, 13, 45, 30).AddTicks(1_234_560), new DateTime(1999, 12, 31, 23, 59, 59), new DateTime(2024, 1, 1), new DateTime(1970, 1, 1), new DateTime(2000, 3, 1, 12, 0, 0, 500)]),
+        [typeof(DateTime)] = (["At"], [new DateTime(2024, 2, 29, 13, 45, 30).AddTicks(1_234_560), new DateTime(1999, 12, 31, 23, 59, 59), new DateTime(2024, 1, 1), new DateTime(1970, 1, 1), new DateTime(2000, 3, 1, 12, 0, 0, 500), new DateTime(1969, 12, 31, 23, 59, 59, 999, 999)]),
         [typeof(DateTime?)] = (["NAt"], [null, new DateTime(2024, 1, 1, 6, 0, 0)]),
         [typeof(TimeOnly)] = (["Time"], [new TimeOnly(0, 0), new TimeOnly(12, 30, 15), new TimeOnly(23, 59, 59, 999), new TimeOnly(6, 7, 8, 123, 456)]),
         [typeof(TimeSpan)] = (["Span"], [TimeSpan.Zero, new TimeSpan(1, 30, 0), -new TimeSpan(2, 3, 0, 0), TimeSpan.FromSeconds(59.5), TimeSpan.FromDays(1), TimeSpan.FromMilliseconds(-1)]),

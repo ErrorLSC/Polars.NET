@@ -315,9 +315,9 @@ internal sealed class Partitions
                 long ticks = instant.Ticks - DateTime.UnixEpoch.Ticks;
                 long scaled = t.Unit switch
                 {
-                    TimeUnit.Second => ticks / TimeSpan.TicksPerSecond,
-                    TimeUnit.Millisecond => ticks / TimeSpan.TicksPerMillisecond,
-                    TimeUnit.Microsecond => ticks / 10,
+                    TimeUnit.Second => EpochUnits.FloorDivide(ticks, TimeSpan.TicksPerSecond),
+                    TimeUnit.Millisecond => EpochUnits.FloorDivide(ticks, TimeSpan.TicksPerMillisecond),
+                    TimeUnit.Microsecond => EpochUnits.FloorDivide(ticks, TimeSpan.TicksPerMicrosecond),
                     _ => checked(ticks * 100),
                 };
                 BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(i * 8), scaled);

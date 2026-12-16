@@ -398,7 +398,6 @@ public static unsafe class FSharpHelper
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
         long mask = 0x3FFFFFFFFFFFFFFF;
-        long epoch = 621355968000000000;
 
         ref FSharpOption<DateTime> srcRef = ref MemoryMarshal.GetReference(data);
         ref long dstRef = ref MemoryMarshal.GetArrayDataReference(values);
@@ -410,7 +409,7 @@ public static unsafe class FSharpHelper
             if (item != null)
             {
                 long ticks = item.Value.Ticks & mask;
-                Unsafe.Add(ref dstRef, i) = (ticks - epoch) / 10;
+                Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(ticks);
 
                 if (validity != null)
                 {
@@ -445,7 +444,6 @@ public static unsafe class FSharpHelper
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
         long mask = 0x3FFFFFFFFFFFFFFF;
-        long epoch = 621355968000000000;
 
         ref FSharpValueOption<DateTime> srcRef = ref MemoryMarshal.GetReference(data);
         ref long dstRef = ref MemoryMarshal.GetArrayDataReference(values);
@@ -457,7 +455,7 @@ public static unsafe class FSharpHelper
             if (item.Tag == FSharpValueOption<DateTime>.Tags.ValueSome)
             {
                 long ticks = item.Value.Ticks & mask;
-                Unsafe.Add(ref dstRef, i) = (ticks - epoch) / 10;
+                Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(ticks);
 
                 if (validity != null)
                 {
@@ -596,7 +594,6 @@ public static unsafe class FSharpHelper
         byte[]? validity = null;
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
-        long epoch = 621355968000000000;
 
         ref FSharpOption<DateTimeOffset> srcRef = ref MemoryMarshal.GetReference(data);
         ref long dstRef = ref MemoryMarshal.GetArrayDataReference(values);
@@ -610,7 +607,7 @@ public static unsafe class FSharpHelper
             {
                 // Access .Value.UtcTicks directly
                 long utcTicks = item.Value.UtcTicks;
-                Unsafe.Add(ref dstRef, i) = (utcTicks - epoch) / 10;
+                Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(utcTicks);
 
                 if (validity != null)
                 {
@@ -644,7 +641,6 @@ public static unsafe class FSharpHelper
         byte[]? validity = null;
         ref byte validRef = ref Unsafe.NullRef<byte>();
 
-        long epoch = 621355968000000000;
 
         ref FSharpValueOption<DateTimeOffset> srcRef = ref MemoryMarshal.GetReference(data);
         ref long dstRef = ref MemoryMarshal.GetArrayDataReference(values);
@@ -656,7 +652,7 @@ public static unsafe class FSharpHelper
             if (item.Tag == FSharpValueOption<DateTimeOffset>.Tags.ValueSome)
             {
                 long utcTicks = item.Value.UtcTicks;
-                Unsafe.Add(ref dstRef, i) = (utcTicks - epoch) / 10;
+                Unsafe.Add(ref dstRef, i) = EpochUnits.MicrosOfTicks(utcTicks);
 
                 if (validity != null)
                 {

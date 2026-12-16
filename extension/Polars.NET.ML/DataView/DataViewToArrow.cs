@@ -4,6 +4,7 @@ using Microsoft.ML;
 using Microsoft.ML.Data;
 using Polars.NET.Core;
 using Polars.NET.Core.Arrow;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.ML.DataView;
 
@@ -509,7 +510,7 @@ internal sealed class DateTimePumper(DataViewRowCursor cursor, DataViewSchema.Co
         }
         else
         {
-            _builder.Append(new DateTimeOffset(_val.Ticks, TimeSpan.Zero));
+            _builder.Append(new DateTimeOffset(EpochUnits.FloorTicks(_val.Ticks, TimeSpan.TicksPerMicrosecond), TimeSpan.Zero));
         }
     }
 

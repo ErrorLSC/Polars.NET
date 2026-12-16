@@ -1173,7 +1173,7 @@ public readonly partial struct PolarsWrapper
 
         long ticks = timeUnit switch
         {
-            PlTimeUnit.Nanoseconds => val / 100,             // Nanoseconds (ns)
+            PlTimeUnit.Nanoseconds => EpochUnits.TicksOfNanos(val),            // Nanoseconds (ns)
             PlTimeUnit.Microseconds => val * 10,              // Microseconds (us)
             PlTimeUnit.Milliseconds => val * 10000,           // Milliseconds (ms)
             _ => throw new PolarsException("Unknown TimeUnit returned from Polars.")
@@ -1211,7 +1211,7 @@ public readonly partial struct PolarsWrapper
 
         long ticks = timeUnit switch
         {
-            PlTimeUnit.Nanoseconds => val / 100,           // 100ns per tick
+            PlTimeUnit.Nanoseconds => EpochUnits.TicksOfNanos(val),          // 100ns per tick
             PlTimeUnit.Microseconds => val * 10,
             PlTimeUnit.Milliseconds => val * 10000,
             _ => throw new PolarsException("Unknown TimeUnit returned from Polars.")

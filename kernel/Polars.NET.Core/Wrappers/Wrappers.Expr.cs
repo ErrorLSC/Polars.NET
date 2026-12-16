@@ -98,24 +98,14 @@ public readonly partial struct PolarsWrapper
     public static ExprHandle Lit(Half val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_f16(val));
     public static ExprHandle Lit(bool val) => ErrorHelper.Check(NativeBindings.pl_expr_lit_bool(val));
     public static ExprHandle LitNull() => ErrorHelper.Check(NativeBindings.pl_expr_lit_null());
-    private const long UnixEpochTicks = 621_355_968_000_000_000L;
     public static ExprHandle Lit(DateTime dt)
     {
-        // C# DateTime.Ticks is from 0001-01-01 
-        // Unix Epoch is 1970-01-01
-        long ticksSinceEpoch = dt.Ticks - UnixEpochTicks;
-        long micros = ticksSinceEpoch / 10; // 100ns -> 1us
-
+        long micros = EpochUnits.MicrosOfTicks(dt.Ticks);
         return ErrorHelper.Check(NativeBindings.pl_expr_lit_datetime(micros));
     }
     public static ExprHandle Lit(DateTimeOffset value)
     {
-        long utcTicks = value.UtcTicks;
-
-        long deltaTicks = utcTicks - UnixEpochTicks;
-
-        long micros = deltaTicks / 10;
-
+        long micros = EpochUnits.MicrosOfTicks(value.UtcTicks);
         return ErrorHelper.Check(NativeBindings.pl_expr_lit_datetime(micros));
     }
     public static ExprHandle Lit(DateOnly value)

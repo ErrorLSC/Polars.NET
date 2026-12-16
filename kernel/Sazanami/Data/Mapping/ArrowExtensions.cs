@@ -219,7 +219,7 @@ public static partial class ArrowExtensions
         var unit = (arr.Data.DataType as TimestampType)?.Unit;
         long ticks = unit switch
         {
-            TimeUnit.Nanosecond => v / 100L,
+            TimeUnit.Nanosecond => EpochUnits.TicksOfNanos(v),
             TimeUnit.Microsecond => v * 10L,
             TimeUnit.Millisecond => v * 10000L,
             TimeUnit.Second => v * 10000000L,
@@ -411,7 +411,7 @@ public static partial class ArrowExtensions
             // A. Calculate UTC Ticks
             long ticks = unit switch
             {
-                TimeUnit.Nanosecond => v.Value / 100L,
+                TimeUnit.Nanosecond => EpochUnits.TicksOfNanos(v.Value),
                 TimeUnit.Microsecond => v.Value * 10L,
                 TimeUnit.Millisecond => v.Value * 10000L,
                 TimeUnit.Second => v.Value * 10000000L,
@@ -461,7 +461,7 @@ public static partial class ArrowExtensions
         // C# DateTime Ticks = 100ns
         long ticks = unit switch
         {
-            TimeUnit.Nanosecond => v / 100L,
+            TimeUnit.Nanosecond => EpochUnits.TicksOfNanos(v),
             TimeUnit.Microsecond => v * 10L,
             TimeUnit.Millisecond => v * 10000L,
             TimeUnit.Second => v * 10000000L,

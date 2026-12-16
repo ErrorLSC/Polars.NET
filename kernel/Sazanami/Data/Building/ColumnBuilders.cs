@@ -11,6 +11,7 @@ using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Data.Building;
 
@@ -776,6 +777,7 @@ internal sealed class TimestampColumnBuilder : ColumnBuilder
 {
     public TimestampColumnBuilder(TimestampType type, int capacity) {
         _builder = new TimestampArray.Builder(type);
+        _ticksPerUnit = EpochUnits.TicksPerUnit(type.Unit);
         _builder.Reserve(capacity);
     }
     public override void AddObject(object? v)
@@ -800,14 +802,16 @@ internal sealed class TimestampColumnBuilder : ColumnBuilder
                 dt = Convert.ToDateTime(v);
             }
 
-            var wallClockDto = new DateTimeOffset(dt.Ticks, TimeSpan.Zero);
-            _builder.Append(wallClockDto);
+            // Floored to the unit: the builder cuts toward zero (see EpochUnits).
+            _builder.Append(new DateTimeOffset(EpochUnits.FloorTicks(dt.Ticks, _ticksPerUnit), TimeSpan.Zero));
         }
     }
     private readonly TimestampArray.Builder _builder = new();
+    private readonly long _ticksPerUnit = TimeSpan.TicksPerMicrosecond;
     public TimestampColumnBuilder(TimestampType type)
     {
         _builder = new TimestampArray.Builder(type);
+        _ticksPerUnit = EpochUnits.TicksPerUnit(type.Unit);
     }
     public override void Add(IDataReader reader, int ordinal)
     {
@@ -819,8 +823,8 @@ internal sealed class TimestampColumnBuilder : ColumnBuilder
         {
             var dt = reader.GetDateTime(ordinal);
 
-            var wallClockDto = new DateTimeOffset(dt.Ticks, TimeSpan.Zero);
-            _builder.Append(wallClockDto);
+            // Floored to the unit: the builder cuts toward zero (see EpochUnits).
+            _builder.Append(new DateTimeOffset(EpochUnits.FloorTicks(dt.Ticks, _ticksPerUnit), TimeSpan.Zero));
         }
     }
 

@@ -30,8 +30,9 @@ public sealed class ArrowRowBuilderTests
                 foreach (var p in typeof(Zoo).GetProperties())
                 {
                     object? wrote = p.GetValue(chunk[i]);
-                    // Timestamps hold the wall clock in microseconds, cut toward the epoch (as the engine converts them).
-                    if (wrote is DateTime at) wrote = new DateTime(DateTime.UnixEpoch.Ticks + (at.Ticks - DateTime.UnixEpoch.Ticks) / 10 * 10);
+                    // Timestamps hold the wall clock in microseconds, the ticks below them dropped (the floor, as .NET's own
+                    // Microsecond reads an instant before 1970 too).
+                    if (wrote is DateTime at) wrote = new DateTime(at.Ticks - at.Ticks % TimeSpan.TicksPerMicrosecond);
                     Assert.True(Show(wrote) == Show(p.GetValue(read)), $"{p.Name} of row {i}: wrote {Show(wrote)}, read {Show(p.GetValue(read))}");
                 }
             }

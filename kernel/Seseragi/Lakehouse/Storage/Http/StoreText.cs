@@ -29,7 +29,7 @@ internal static class StoreText
         if (Utf8Parser.TryParse(text, out DateTimeOffset rfc, out int used, 'R') && used == text.Length) return rfc;
         if (IsoTemporal.TryParseDatetime(text, out Int128 nanos, out _))
         {
-            Int128 ticks = nanos / 100 + DateTimeOffset.UnixEpoch.UtcTicks;
+            Int128 ticks = EpochUnits.TicksOfNanos(nanos) + DateTimeOffset.UnixEpoch.UtcTicks;
             if (ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks)
                 return new DateTimeOffset((long)ticks, TimeSpan.Zero);
         }

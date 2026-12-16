@@ -24,6 +24,7 @@ a decoder or a record splitter of your own.
 | ISO 8601 dates, times, timestamps and durations (JSON) | `IsoTemporal` (read exactly to the nanosecond, and written as the engine writes them; .NET's TimeSpan text read too) |
 | Pieces of temporal text for other layouts (CSV): a clock, a fixed number of digits, an offset as `±HHMM` | `IsoTemporal` (`FormatClock`, `FormatDigits`, `FormatOffset(compact: true)`) |
 | A timestamp of a unit split into whole seconds and the rest, seconds into days and the second of the day, a Date64 into days (all floored) | `IsoTemporal` (`FloorSeconds`, `FloorDays`, `DaysOfMillis`) |
+| A `DateTime` / `DateTimeOffset` as microseconds since the epoch, nanoseconds as ticks (floored, as .NET reads an instant before 1970; every writer and reader of instant columns goes through it) | `EpochUnits` (`MicrosOfTicks`, `TicksOfNanos`, `FloorTicks`, `FloorDivide`) |
 | Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
 | A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
 | UTC offsets of a time zone at any instant; the instant a wall-clock time stands for | `TimeZoneOffsets` (`For`, `OffsetAt`, `TryUtcOf`) |

@@ -630,6 +630,8 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 
 * F# records (`ToRecords<'T>`, `Rows<'T>` and what is built on them): a field without a column of its name is left empty if it takes nulls (an option, a list, an array, `| null`) and refused with an `InvalidOperationException` naming it if not; it silently took the value of the column at its position, or the type's default. Records none of whose fields names a column are still read by position.
 
+* A `DateTime` or `DateTimeOffset` before 1970 with ticks below its microsecond (`DataFrame.From`, `Series.create`, a literal, a constant in a query, rows from a database or ML.NET) was stored at the next microsecond toward 1970: 1969-12-31T23:59:59.9999999 became 1970-01-01T00:00:00. It keeps the microsecond .NET's `Microsecond` reads, 23:59:59.999999; a nanosecond column read as `DateTime` drops the nanoseconds below its tick the same way.
+
 ## Schemas given as variables
 
 ### Fixed

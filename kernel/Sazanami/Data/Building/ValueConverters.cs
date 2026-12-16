@@ -36,15 +36,15 @@ internal readonly struct EnumToUnderlying<TEnum, TUnderlying> : IArrowValueConve
     public static TUnderlying Convert(TEnum value) => Unsafe.As<TEnum, TUnderlying>(ref value);
 }
 
-/// <summary>Wall clock ticks since the Unix epoch, in microseconds (toward zero, as the engine converts them).</summary>
+/// <summary>Wall clock ticks since the Unix epoch, in microseconds (floored, see <see cref="EpochUnits"/>).</summary>
 internal readonly struct DateTimeToMicros : IArrowValueConverter<DateTime, long>
 {
-    public static long Convert(DateTime value) => (value.Ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMicrosecond;
+    public static long Convert(DateTime value) => EpochUnits.MicrosOfTicks(value.Ticks);
 }
 
 internal readonly struct DateTimeOffsetToMicros : IArrowValueConverter<DateTimeOffset, long>
 {
-    public static long Convert(DateTimeOffset value) => (value.UtcTicks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMicrosecond;
+    public static long Convert(DateTimeOffset value) => EpochUnits.MicrosOfTicks(value.UtcTicks);
 }
 
 internal readonly struct TimeSpanToMicros : IArrowValueConverter<TimeSpan, long>

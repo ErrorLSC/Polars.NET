@@ -305,6 +305,21 @@ type ``Basic Functionality Tests`` () =
         // Naive (Unset)
         let naiveRow = res.Column("naive").ToSeqOption<DateTime>() |> Seq.head |> Option.get
         Assert.Equal(DateTimeKind.Unspecified, naiveRow.Kind)
+    /// A column holds microseconds: the ticks below them drop to the floor, as .NET's Microsecond reads an instant
+    /// before 1970 too (they were cut toward zero, to 1970-01-01T00:00:00, before 2026-12-16).
+    [<Fact>]
+    member _.``An instant before 1970 written from options keeps its microsecond floored`` () =
+        let early = DateTime(1969, 12, 31, 23, 59, 59).AddTicks 9_999_999L
+        let floored = DateTime(1969, 12, 31, 23, 59, 59, 999, 999)
+        let offset (t: DateTime) = DateTimeOffset(t, TimeSpan.Zero)
+        use some = Series.create("a", [ Some early; None ])
+        use valueSome = Series.create("b", [ ValueSome early; ValueNone ])
+        use offsets = Series.create("c", [ Some(offset early); None ])
+        use valueOffsets = Series.create("d", [ ValueSome(offset early); ValueNone ])
+        Assert.Equal<DateTime option list>([ Some floored; None ], some.ToSeqOption<DateTime>() |> List.ofSeq)
+        Assert.Equal<DateTime option list>([ Some floored; None ], valueSome.ToSeqOption<DateTime>() |> List.ofSeq)
+        Assert.Equal<DateTimeOffset option list>([ Some(offset floored); None ], offsets.ToSeqOption<DateTimeOffset>() |> List.ofSeq)
+        Assert.Equal<DateTimeOffset option list>([ Some(offset floored); None ], valueOffsets.ToSeqOption<DateTimeOffset>() |> List.ofSeq)
     [<Fact>]
     member _.``Conversion: DataFrame -> Lazy -> DataFrame`` () =
         use df = DataFrame.ofRecords [ { name = "Qinglei"; age = 18 ; score = Some 99.5; joined = Some (System.DateTime(2023,1,1)) }; { name = "Someone"; age = 20; score = None; joined = None } ]

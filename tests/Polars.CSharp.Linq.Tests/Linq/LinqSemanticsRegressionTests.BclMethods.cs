@@ -300,4 +300,27 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => x.I > 0 && x.I < 32 ? new DateOnly(2024, 2, x.I) : DateOnly.MinValue);
         AssertNative(x => new DateTime(2023 + (x.By & 1), 2, 28 + (x.By & 1)));
     }
+
+    public record EarlyRow(int Id, DateTime At, DateTimeOffset Off);
+
+    /// <summary>
+    /// A column and a literal hold microseconds: the ticks below them are dropped to the floor, as .NET's Microsecond and
+    /// its text read an instant before 1970 too (they were cut toward zero, to the next microsecond, before 2026-12-16).
+    /// </summary>
+    [Fact]
+    public void An_Instant_Before_1970_Keeps_Its_Microsecond_Floored()
+    {
+        DateTime early = new DateTime(1969, 12, 31, 23, 59, 59).AddTicks(9_999_999);
+        DateTime floored = new(1969, 12, 31, 23, 59, 59, 999, 999);
+        DateTimeOffset earlyOffset = new(early, TimeSpan.Zero);
+        using var frame = DataFrame.From<EarlyRow>([new(0, early, earlyOffset)]);
+        var rows = frame.AsQueryable<EarlyRow>();
+
+        Assert.Equal([(floored, 999, new DateTimeOffset(floored, TimeSpan.Zero))], rows.Select(r => ValueTuple.Create(r.At, r.At.Microsecond, r.Off)).ToList());
+        Assert.Equal([0], rows.Where(r => r.At.Second == 59).Select(r => r.Id).ToList());
+        // A literal is stored as a column is: the same microsecond.
+        Assert.Equal([0], rows.Where(r => r.At == floored).Select(r => r.Id).ToList());
+        Assert.Equal([floored], rows.Select(r => early).ToList());
+        Assert.Equal([new DateTimeOffset(floored, TimeSpan.Zero)], rows.Select(r => earlyOffset).ToList());
+    }
 }

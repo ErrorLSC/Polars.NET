@@ -115,7 +115,7 @@ internal sealed unsafe class TimestampAccessor : TypedColumnAccessor<DateTime>,
         long val = _ptr[index];
         return _unit switch
         {
-            TimeUnit.Nanosecond => val / 100L,
+            TimeUnit.Nanosecond => EpochUnits.TicksOfNanos(val),
             TimeUnit.Microsecond => val * 10L,
             TimeUnit.Millisecond => val * 10_000L,
             TimeUnit.Second => val * 10_000_000L,
