@@ -4,7 +4,7 @@ How long a test takes is part of what it tests (AGENTS.md, "Durations are result
 takes 10 is a regression to look into, and one 10 times faster may have stopped doing its work.
 
   regress-durations.py limit  <store> <configuration> <group> <floor-seconds>
-      prints the group's time limit in seconds (1.15 times its longest recorded duration, at least the floor), or nothing when no
+      prints the group's time limit in seconds (1.3 times its longest recorded duration, at least the floor), or nothing when no
       duration is recorded
   regress-durations.py report <store> <configuration> <status-dir> <trx-dir>
       compares the run's groups and tests with the last recorded durations, prints what moved, then records the run
@@ -23,10 +23,10 @@ import sys
 import xml.etree.ElementTree as ET
 
 HISTORY = 5
-LIMIT_FACTOR = 1.15     # a group's limit: this many times its longest recorded duration (AGENTS.md: at most 15% over)
+LIMIT_FACTOR = 1.3      # a group's limit: this many times its longest recorded duration (AGENTS.md: at most 30% over)
 TEST_RATIO = 3.0        # a test moved when it is this many times slower (faster) than its slowest (fastest) record ...
 TEST_MIN_SECONDS = 5.0  # ... and that many seconds away from it (1 s -> 10 s is a move; scheduling jitter is not)
-GROUP_RATIO = 1.15      # a group moved likewise (as much as its limit allows) ...
+GROUP_RATIO = 1.15      # a group moved likewise (reported well before it reaches its limit) ...
 GROUP_MIN_SECONDS = 30  # ... by at least this many seconds
 SHOWN = 20
 

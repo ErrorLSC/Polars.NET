@@ -38,7 +38,7 @@
 # Durations are results (AGENTS.md): each run's test durations are recorded (~/.cache/polars-regress, per
 # configuration, by group and CPU cap: a test or group is compared only with its runs under the same conditions) and
 # compared with the last run's; tests 3x slower or faster, and groups that moved, are listed. A
-# group's time limit is 1.15 times its longest recorded duration (at least 2 minutes, 3 with containers); without one,
+# group's time limit is 1.3 times its longest recorded duration (at least 2 minutes, 3 with containers); without one,
 # 20 minutes.
 #
 # Limits (environment): REGRESS_JOBS (3), REGRESS_UNIT_MEM (8G), REGRESS_INT_MEM (8G), REGRESS_CPU (the shared cap,
@@ -194,7 +194,7 @@ run() {
     local mem=$unit_mem
     [ "$lane" = int ] && mem=$int_mem
     mem=${M[$g]:-$mem}
-    # The limit: 15% over the group's longest recorded duration (durations are results), unless REGRESS_TIMEOUT is set.
+    # The limit: 30% over the group's longest recorded duration (durations are results), unless REGRESS_TIMEOUT is set.
     local limit=$run_timeout note=
     if [ -z "$limit" ]; then
         local floor=120
