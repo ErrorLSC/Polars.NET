@@ -196,6 +196,15 @@ public class LinqKeysAndEntitiesTests
         using var others = DataFrame.From<NrOther>([new(1, "c"), new(3, "zz")]);
         var told = rows.AsQueryable<NrRow>().LeftJoin(others.AsQueryable<NrOther>(), x => x.Key, o => o.Id, (x, o) => new { x, o }).ToLookup(t => t.x.Id, t => t.o);
         Assert.Equal("[[~3] [null] [~3] [null] [null] [~3] [~1]]", Text(told.OrderBy(g => g.Key).Select(g => g.ToList()).ToList()));
+
+        // An entity of the row as the key: the missing one (null) is a group apart from the one whose members are all null.
+        var byEntity = rows.AsQueryable<NrRow>().LeftJoin(looser.AsQueryable<LooseRow>(), x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).ToLookup(t => t.y, t => t.x.Id);
+        var byEntityExpected = Rows.LeftJoin(Looser, x => (int?)x.Key, y => y.Key ?? 3, (x, y) => new { x, y }).ToLookup(t => t.y, t => t.x.Id);
+        Assert.Equal(Groups(byEntityExpected), Groups(byEntity));
+        Assert.Equal(Groups(Looser.ToLookup(y => y)), Groups(looser.AsQueryable<LooseRow>().ToLookup(y => y)));
+
+        static string Groups<TKey, TElement>(ILookup<TKey, TElement> lookup) =>
+            string.Join(" | ", lookup.Select(g => $"{Text(g.Key)}: {Text(g.ToList())}").Order(StringComparer.Ordinal));
     }
 
     [Fact]

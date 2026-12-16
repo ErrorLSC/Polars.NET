@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Polars.NET.Core;
+using Polars.NET.Core.Data;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Linq;
 using Kaminari.Samidare;
@@ -107,7 +108,14 @@ public static partial class LinqExtensions
                 return name;
             }
 
-            if (compositeMembers is not null)
+            if (evaluatedKeyBody is ParameterExpression && IsHeldEntity(typeof(TKey)) && scalarCol is null)
+            {
+                // The row itself as the key (`y => y`): a struct of its members' columns, null where the row is missing.
+                tempKeyCols.Add(TempName(0));
+                var row = Polars.Struct([.. ClrTypeHelper.GetModelProperties(typeof(TKey)).Select(p => (IntoExprColumn)Polars.Col(p.Name))]);
+                keyExprs.Add((carriesPresence ? Polars.When(Polars.Col(RowPresence.Column).IsNotNull()).Then(row).Otherwise(Polars.LitNull()) : row).Alias(tempKeyCols[0]));
+            }
+            else if (compositeMembers is not null)
             {
                 for (int i = 0; i < compositeMembers.Count; i++)
                 {
@@ -141,14 +149,8 @@ public static partial class LinqExtensions
             var elemCtx = CreateContext(elementSelector.Parameters[0].Name ?? "x");
             elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
                 ? [.. elemMembers.Select(m => (IntoExprColumn)Compile(elemCtx, m.Expr, elementSelector, "Element").Alias(m.Name))]
-                : IsHeldEntity(typeof(TElement)) ? EntityColumns(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
+                : IsHeldEntity(typeof(TElement)) ? EntityColumns<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
                 : [Compile(elemCtx, evaluatedElemBody, elementSelector, "Element")];
-
-            // An entity of the row (`t => t.Customer`) is one struct column: its members become the element's columns, and
-            // its null the element's absence (RowPresence), which the groups' rows are read by.
-            static IntoExprColumn[] EntityColumns(Expr entity) =>
-                [.. ClrTypeHelper.GetModelProperties(typeof(TElement)).Select(p => (IntoExprColumn)entity.Struct.Field(p.Name).Alias(p.Name)),
-                 Polars.When(entity.IsNotNull()).Then(Polars.Lit(true)).Otherwise(Polars.LitNull()).Alias(RowPresence.Column)];
         }
 
         // 6. Groups in the order their keys first appear (partitions keep that order)
@@ -170,6 +172,15 @@ public static partial class LinqExtensions
                 // is never null, so such a row is the key whose members are all null.
                 key = RowMapper<TKey>.ReadRow(keyDf, 0L) ?? AllNullCompositeKey<TKey>(compositeMembers.Count);
             }
+            else if (IsHeldEntity(typeof(TKey)))
+            {
+                // An entity key (`t => t.Customer`) is one struct column: read back as the element of an entity is, a
+                // missing one null and a present one whose members are all null the entity.
+                using var keyRow = partDf.Head(1);
+                using var keyDf = keyRow.Select(EntityColumns<TKey>(Polars.Col(singleKeyCol ?? tempKeyCols[0])));
+                using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle, NullFolding.All);
+                key = cursor.ReadRow(0);
+            }
             else
             {
                 // O(1) direct scalar read from Row 0 without object[] allocations
@@ -185,6 +196,14 @@ public static partial class LinqExtensions
 
         return new PolarsLookup<TKey, TElement>(groups, comparer);
     }
+
+    /// <summary>
+    /// An entity of the row (`t => t.Customer`) as columns: its members, and its null as the entity's absence
+    /// (RowPresence), which its rows are read by.
+    /// </summary>
+    private static IntoExprColumn[] EntityColumns<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expr entity) =>
+        [.. ClrTypeHelper.GetModelProperties(typeof(T)).Select(p => (IntoExprColumn)entity.Struct.Field(p.Name).Alias(p.Name)),
+         Polars.When(entity.IsNotNull()).Then(Polars.Lit(true)).Otherwise(Polars.LitNull()).Alias(RowPresence.Column)];
 
     /// <summary>
     /// A composite key (anonymous type, tuple, member initializer) all of whose members are null.
