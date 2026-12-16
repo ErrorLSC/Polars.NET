@@ -226,6 +226,15 @@ public static class Joins
         P((j, s) => j.Where(r => r.G == null || r.G.N > 1)), P((j, s) => j.Select(r => new R4(r.A, r.B, r.C, r.D, null))),
         P((j, s) => j.Where(r => s.Q.GroupBy(x => x.K).Where(g => g.Key == r.A.K).Select(g => g.Count()).FirstOrDefault() > 1)),
         P((j, s) => from r in j join t in s.L.GroupBy(d => d.SaleId).Select(g => new GSum(g.Key, g.Count(), g.Max(d => d.Amount), g.Count(d => d.Note != null))) on (int?)r.A.Id equals t.K into ts from t in ts.DefaultIfEmpty() select new R4(r.A, r.B, r.C, r.D, t)),
+        // Set operations of joined rows: whole rows compared by value, entities missing or present, NaN amounts.
+        P((j, s) => j.Union(j.Where(r => r.B == null))), P((j, s) => j.Where(r => r.B != null).Union(j.Where(r => r.C == null))), P((j, s) => j.Except(j.Where(r => r.D != null))),
+        P((j, s) => j.Intersect(j.Where(r => r.A.K > 1))), P((j, s) => j.Union(j.Select(r => new R4(r.A, null, r.C, r.D, r.G)))), P((j, s) => j.Except(j.Take(2))), P((j, s) => j.Intersect(j.Skip(1))),
+        P((j, s) => j.UnionBy(j.Where(r => r.C != null), r => r.B)), P((j, s) => j.ExceptBy(s.Y.Where(k => k.W != null).Select(k => (Shop?)k), r => r.B)), P((j, s) => j.ExceptBy(s.Y.Where(k => k.W != null), r => r.B)), P((j, s) => j.IntersectBy(s.Y.Where(k => k.W != null), r => r.B)), P((j, s) => j.IntersectBy(s.O.Select(z => z.K), r => r.A.K)),
+        P((j, s) => j.ExceptBy(s.L.Select(d => (int?)d.SaleId), r => r.C == null ? (int?)null : r.C.Id)),
+        P((j, s) => j.UnionBy(j.Select(r => new R4(r.C ?? r.A, r.B, r.A, r.D, r.G)), r => new { r.A.Id, B = r.B == null ? -1 : r.B.Id })),
+        P((j, s) => j.Union(from x in s.Q join k in s.Y on x.K equals k.Id select new R4(x, k, null, null, null))), P((j, s) => j.Except(from x in s.Q join d in s.L on x.Id equals d.SaleId select new R4(x, null, null, d, null))),
+        P((j, s) => j.Union(s.Q.LeftJoin(s.Y, x => x.K, k => k.Id, (x, k) => new R4(x, k, null, null, null)))), P((j, s) => j.Intersect(from x in s.Q from d in s.L.Where(d => d.SaleId == x.Id).DefaultIfEmpty() select new R4(x, null, null, d, null))),
+        P((j, s) => j.Concat(j.Where(r => r.D == null)).Distinct()), P((j, s) => j.Except(j.Where(r => r.G != null && r.G.N > 1)).OrderBy(r => r.A.Id)),
     ];
 
     private static readonly End[] Ends =
@@ -245,6 +254,12 @@ public static class Joins
         E((j, s) => j.Where(r => r.G != null).GroupBy(r => r.G.N).Select(g => new { g.Key, C = g.Count(), S = g.Sum(r => r.G.D) })), E((j, s) => j.Sum(r => r.G == null ? 0 : r.G.N)),
         E((j, s) => j.GroupBy(r => r.G).Select(g => new { g.Key, N = g.Count() })), E((j, s) => j.Select(r => new { r.A.Id, G = r.G == null ? (int?)null : r.G.K, M = r.G == null ? null : r.G.M })),
         E((j, s) => from r in j group r by r.A.K into g join t in s.Q.GroupBy(x => x.K).Select(h => new { h.Key, N = h.Count() }) on g.Key equals t.Key select new { g.Key, N = g.Count(), T = t.N }),
+        // Set operations of what the joined rows hold.
+        E((j, s) => j.Select(r => r.B).Union(s.Y)), E((j, s) => j.Select(r => r.C).Except(s.O)), E((j, s) => j.Select(r => r.D).Union(s.L.Select(d => (Line?)d)).Count()),
+        E((j, s) => j.Select(r => new { r.A.Id, B = r.B == null ? null : r.B.Name }).Intersect(j.Select(r => new { r.A.Id, B = (string?)"one" }))),
+        E((j, s) => j.Union(j.Where(r => r.B != null)).Count()), E((j, s) => j.Select(r => r.A.Id).Except(j.Where(r => r.D != null).Select(r => r.A.Id))),
+        E((j, s) => j.Select(r => r.D == null ? (double?)null : r.D.Amount).Union(s.L.Select(d => (double?)d.Amount))), E((j, s) => j.Select(r => r.G).Intersect(j.Select(r => r.G))),
+        E((j, s) => j.Select(r => new { r.A, r.B }).Except(s.Q.Select(x => new { A = x, B = (Shop?)null }))),
     ];
 
     private static Data Make(Random r)
