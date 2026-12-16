@@ -903,6 +903,7 @@ internal static class PolarsScalarLowerer
             case ({ IsAsinh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 2);
             case ({ IsAcosh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 3);
             case ({ IsAtanh: true }, [var value]): return PolarsWrapper.DotNetMath(L(value), 4);
+            case (ScalarFunction.IntegerHex hex, [var value]): return PolarsWrapper.DotNetIntegerHex(L(value), hex.upper);
             // The order key holds the bytes in the order of the text: its hex digits, grouped 8-4-4-4-12.
             case (ScalarFunction.GuidText text, [var value]):
             {

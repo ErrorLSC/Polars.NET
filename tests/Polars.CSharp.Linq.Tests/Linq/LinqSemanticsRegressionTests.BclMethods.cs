@@ -324,6 +324,21 @@ public partial class LinqSemanticsRegressionTests
         Assert.Equal(BclRows.Select(x => 7 % (x.I | 1)).ToList(), frame.AsQueryable<BclRow>().Select(x => 7 % (x.I | 1)).ToList());
     }
 
+    [Fact]
+    public void Hexadecimal_formats_of_integers_run_natively()
+    {
+        // A negative value is its two's complement in its type's width (-1 of an int is FFFFFFFF, of a short FFFF).
+        AssertNative(x => x.I.ToString("X"));
+        AssertNative(x => x.I.ToString("x8"));
+        AssertNative(x => x.L.ToString("X"));
+        AssertNative(x => x.L.ToString("x20"));
+        AssertNative(x => x.Sh.ToString("X2"));
+        AssertNative(x => x.By.ToString("x4"));
+        AssertNative(x => ((uint)x.I).ToString("X"));
+        AssertNative(x => ((sbyte)x.By).ToString("X"));
+        AssertNative(x => x.NI.GetValueOrDefault().ToString("X3"));
+    }
+
     public record EarlyRow(int Id, DateTime At, DateTimeOffset Off);
 
     /// <summary>

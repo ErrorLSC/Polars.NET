@@ -116,6 +116,8 @@ unsafe internal partial class NativeBindings
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_dotnet_math(ExprHandle expr, int op);
     [LibraryImport(LibName)]
+    public static partial ExprHandle pl_expr_dotnet_integer_hex(ExprHandle expr, [MarshalAs(UnmanagedType.U1)] bool upper);
+    [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_checked_div(ExprHandle left, ExprHandle right, int kind, int precision, int scale);
     [LibraryImport(LibName)]
     public static partial ExprHandle pl_expr_checked_cast(ExprHandle expr, DataTypeHandle target);

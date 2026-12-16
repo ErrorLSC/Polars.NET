@@ -1004,6 +1004,8 @@ module internal WindowAndMethodTranslator =
             translateEnumMethod eval ctx m (enumReceiver target).Value args
 
         // x.ToString("D") and "D<n>" of an integer: its digits padded with zeros to n, after the culture's negative sign.
+        // "X" / "x" and "X<n>": its hexadecimal digits (a negative value's two's complement in its type's width) padded
+        // with zeros to n, the same in every culture.
         elif
             not (isNull target)
             && m.Name = "ToString"
@@ -1013,24 +1015,26 @@ module internal WindowAndMethodTranslator =
                 | [] -> false)
         then
             let culture = match args.Tail with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
-            let width =
+            let format =
                 match PartialEvaluator.tryEvaluate args.Head with
-                | Some(:? string as f) when f.Length >= 1 && (f.[0] = 'D' || f.[0] = 'd') ->
-                    if f.Length = 1 then Some 0
+                | Some(:? string as f) when f.Length >= 1 && "DdXx".Contains f.[0] ->
+                    if f.Length = 1 then Some(f.[0], 0)
                     else
                         match Int32.TryParse(f.AsSpan 1, NumberStyles.None, CultureInfo.InvariantCulture) with
-                        | true, n when n <= 64 -> Some n
+                        | true, n when n <= 64 -> Some(f.[0], n)
                         | _ -> None
                 | _ -> None
-            match eval ctx target, culture, width with
-            | Some v, Some culture, Some width ->
+            let padded (width: int) (digits: ScalarExpr) =
+                if width <= 1 then digits
+                else ScalarExpr.Function(ScalarFunction.PadStart, [ digits; ScalarExpr.Literal(LiteralValue.Int32 width); ScalarExpr.Literal(LiteralValue.String "0") ], LogicalTypes.String)
+            match eval ctx target, culture, format with
+            | Some v, _, Some(('X' | 'x') as letter, width) ->
+                Some(padded width (ScalarExpr.Function(ScalarFunction.IntegerHex(letter = 'X'), [ v ], LogicalTypes.String)))
+            | Some v, Some culture, Some(_, width) ->
                 let text = ScalarExpr.Cast(v, LogicalTypes.String, false)
                 let negative = ScalarExpr.Binary(BinaryOp.StartsWith, text, ScalarExpr.Literal(LiteralValue.String "-"))
                 let digits = ScalarExpr.Conditional(negative, ScalarExpr.Function(ScalarFunction.Slice, [ text; ScalarExpr.Literal(LiteralValue.Int64 1L); ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int64) ], LogicalTypes.String), text)
-                let padded =
-                    if width <= 1 then digits
-                    else ScalarExpr.Function(ScalarFunction.PadStart, [ digits; ScalarExpr.Literal(LiteralValue.Int32 width); ScalarExpr.Literal(LiteralValue.String "0") ], LogicalTypes.String)
-                Some(ScalarExpr.Conditional(negative, ScalarExpr.Binary(BinaryOp.StringConcat, ScalarExpr.Literal(LiteralValue.String culture.NumberFormat.NegativeSign), padded), padded))
+                Some(ScalarExpr.Conditional(negative, ScalarExpr.Binary(BinaryOp.StringConcat, ScalarExpr.Literal(LiteralValue.String culture.NumberFormat.NegativeSign), padded width digits), padded width digits))
             | _ -> None
 
         elif not (isNull target) && target.Type = typeof<decimal> then

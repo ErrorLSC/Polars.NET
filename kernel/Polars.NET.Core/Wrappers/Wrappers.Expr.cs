@@ -493,6 +493,14 @@ public readonly partial struct PolarsWrapper
     /// <summary>Whether the sign bit of a floating value is set (double.IsNegative).</summary>
     public static ExprHandle DotNetSignBit(ExprHandle expr) => UnaryOp(NativeBindings.pl_expr_dotnet_sign_bit, expr);
 
+    /// <summary>.NET's ToString("X") (<paramref name="upper"/>) or ("x") of an integer: its two's complement in its type's width for a negative value.</summary>
+    public static ExprHandle DotNetIntegerHex(ExprHandle expr, bool upper)
+    {
+        var h = NativeBindings.pl_expr_dotnet_integer_hex(expr, upper);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
     /// <summary>Math.Log10, Log2, Asinh, Acosh, Atanh (<paramref name="op"/> 0 to 4) of a double, as the C runtime computes them.</summary>
     public static ExprHandle DotNetMath(ExprHandle expr, int op)
     {

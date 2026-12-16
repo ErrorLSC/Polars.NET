@@ -543,6 +543,9 @@ type ScalarFunction =
     /// `[code]` over integers from 0 to 65535: the char of each, as text (a surrogate alone is U+FFFD, as .NET writes it to
     /// a column). Null for null and outside that range.
     | CharOfCode
+    /// `[value]` over integers: .NET's ToString("X") (upper) or ("x"): the hexadecimal digits without leading zeros, a
+    /// negative value as its two's complement in its type's width (-1 of an Int32 is FFFFFFFF). Null for null.
+    | IntegerHex of upper: bool
     /// `[a; b]` over texts: String.CompareOrdinal(a, b), an Int32 (UTF-16 units; null before any text, as in .NET).
     | CompareOrdinal
     /// `[value]` over floating values: whether the sign bit is set (double.IsNegative: -0.0 too). Null for null.
@@ -777,6 +780,7 @@ type ScalarFunction =
         | ScalarFunction.GuidText _ -> "guid_text"
         | ScalarFunction.CharCode -> "char_code"
         | ScalarFunction.CharOfCode -> "char_of_code"
+        | ScalarFunction.IntegerHex _ -> "integer_hex"
         | ScalarFunction.CompareOrdinal -> "compare_ordinal"
         | ScalarFunction.SignBit -> "sign_bit"
         | ScalarFunction.Log10 -> "log10"

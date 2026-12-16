@@ -41,6 +41,36 @@ pub extern "C" fn pl_expr_dotnet_char_code(expr_ptr: *mut ExprContext) -> *mut E
     })
 }
 
+/// `x.ToString("X")` (or `"x"`) of an integer column: .NET's hexadecimal digits without leading zeros (one at least), a
+/// negative value as its two's complement in its type's width (-1 of an Int32 is FFFFFFFF, of an SByte FF); the caller
+/// pads to a format's width. Null for null.
+fn integer_hex(c: Column, upper: bool) -> PolarsResult<Column> {
+    let s = c.as_materialized_series();
+    let mask: u64 = match s.dtype() {
+        DataType::Int8 | DataType::UInt8 => 0xFF,
+        DataType::Int16 | DataType::UInt16 => 0xFFFF,
+        DataType::Int32 | DataType::UInt32 => 0xFFFF_FFFF,
+        DataType::Int64 | DataType::UInt64 => u64::MAX,
+        other => polars_bail!(ComputeError: "the hexadecimal text of {} is not defined", other),
+    };
+    let hex = |v: u64| if upper { format!("{:X}", v & mask) } else { format!("{:x}", v & mask) };
+    let ca: StringChunked = if s.dtype().is_unsigned_integer() {
+        s.cast(&DataType::UInt64)?.u64()?.iter().map(|v| v.map(hex)).collect()
+    } else {
+        s.cast(&DataType::Int64)?.i64()?.iter().map(|v| v.map(|v| hex(v as u64))).collect()
+    };
+    Ok(ca.into_series().with_name(s.name().clone()).into_column())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_integer_hex(expr_ptr: *mut ExprContext, upper: bool) -> *mut ExprContext {
+    ffi_try!({
+        let ctx = unsafe { Box::from_raw(expr_ptr) };
+        let output = |_: &Schema, field: &Field| Ok(Field::new(field.name().clone(), DataType::String));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(move |c| integer_hex(c, upper), output) })))
+    })
+}
+
 /// `(char)n` of a code from 0 to 65535: the text of that one character. A surrogate alone is no text: it is U+FFFD, as
 /// .NET's UTF-8 encoding writes it to a column. Null for null and for codes outside a char's range (the caller wraps or
 /// checks first).
