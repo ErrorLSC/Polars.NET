@@ -677,6 +677,14 @@ struct is `default(T)`, so its `int` members read as `0` and its `string` / `Nul
 A side cast to `Nullable<T>` first (`depts.Select(d => (Department?)d)`) is `null` when unmatched, and
 `pair.Outer.HasValue` / `pair.Outer.Value.Name` translate natively.
 
+The engine tells a missing entity from a present one by its columns: the entity is missing where a member that cannot
+be null (an `int`, a `DateTime`) is null. An entity whose members may all be null (a record of strings and
+`int?`s) is missing where all of them are null. A matched row whose members are all null therefore reads as
+missing too (`k == null` is true, and as a key it joins the group of the rows without a match), where LINQ to
+Objects has an object with null members. That happens only when the join does not need a member to be there:
+a computed or constant key (`on x.Code equals (k.Code ?? "-")`, `on x.K equals 1`) or a `Where` that matches null
+with null. A join on members (`on x.K equals k.Id`) never matches a null member, so it is exact.
+
 Aggregates over `DefaultIfEmpty` inside a group or a correlated subquery
 (`g.Select(p => p.Id).DefaultIfEmpty().Max()`, `...DefaultIfEmpty(-1).Min()`, `Average`, `Sum`) run natively
 and return the default value for an empty group. `DefaultIfEmpty` on a query gives its default element to all that
