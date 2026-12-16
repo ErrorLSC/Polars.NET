@@ -464,6 +464,7 @@ The LINQ provider, written in F# as the separate package `Polars.NET.Linq`, is n
 * A text constant holding a NUL character (`"a\0b"`, `(char)0`) lost everything from the NUL on.
 * The totals of a `TimeSpan` (`TotalSeconds`, `TotalHours`, ...) were a unit in the last place off for some values (the engine multiplies microseconds by 1e-6); they are .NET's ticks divided by the unit's.
 * `s.Replace(old, value)` with a null `value` (a nullable column) failed the query; a null value removes `old`, as in .NET.
+* `First(predicate)`, `Last(predicate)` and `Single(predicate)` (and their `OrDefault` forms) after `Except` or `Intersect` of a sorted source sorted again by the same key failed in the engine ("entered unreachable code"); a predicate the engine computes is the source's `Where` now, as `Where(predicate).First()`, which worked.
 * `%` and `checked` division whose left operand is a constant (`0.0 % x.D`, `7 % x.Id`) gave one null row over no rows (after a `Where` that keeps none), and the query failed reading it ("cannot hold the null"); they give no rows.
 * `Contains` of an element whose class does not override `Equals` (a plain class, an array) compared values and answered `true` where LINQ, comparing references to the query's new objects, answers `false`. It is refused, naming the fix: compare members, use a record, or pass a comparer.
 * `CountBy` of a key that is null (text, a nullable value) gave a null key; it throws `ArgumentNullException` as LINQ does.

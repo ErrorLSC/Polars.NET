@@ -579,7 +579,23 @@ module internal ScalarPlanner =
                 | [ defExpr ] when not (typeof<LambdaExpression>.IsAssignableFrom defExpr.Type) -> None, PartialEvaluator.tryEvaluate defExpr
                 | _ -> None, None
 
-            planRowFetch<'TResult> kind isOrDefault defValOpt (resolveSource source) elemType predLambdaOpt
+            // A predicate the engine computes is the source's Where: `First(p)` plans as `Where(p).First()`, through the
+            // passes every step goes through. Put on the source's finished plan, the filter gave the engine's optimizer a
+            // shape it panics on (a filter over a sort over the same sort's Except or Intersect: "entered unreachable
+            // code"), which the Where form never had.
+            let src = resolveSource source
+            let pushedDown =
+                match predLambdaOpt with
+                | Some pred when typeof<IQueryable>.IsAssignableFrom source.Type ->
+                    match tryResolvePredicate src elemType predLambdaOpt with
+                    | ValueSome(Pushdown _) ->
+                        let filtered = resolveSource (Expression.Call(typeof<Queryable>, "Where", [| elemType |], source, Expression.Quote pred))
+                        if filtered.RequiresClientEvaluation && not src.RequiresClientEvaluation then None else Some filtered
+                    | _ -> None
+                | _ -> None
+            match pushedDown with
+            | Some filtered -> planRowFetch<'TResult> kind isOrDefault defValOpt filtered elemType None
+            | None -> planRowFetch<'TResult> kind isOrDefault defValOpt src elemType predLambdaOpt
 
         // =========================================================================
         // 4. Max, Min, Sum, Average with or without selector
