@@ -90,6 +90,10 @@ public class LinqMissingKeyTests
         Same((q, y) => q.LeftJoin(y, x => x.V, k => k.Id, (x, k) => new { k }).Distinct().ToList());
         Same((q, y) => (from x in q join k in y on x.K equals k.Id select new { k }).Distinct().ToList());
         Same((q, y) => (from x in q from k in y where k.Id < x.K select new { k }).Distinct().ToList());
+        // Members computed beside the entity count too.
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { k, n = x.V % 2 }).Distinct().ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = x.K * 10 select new { k, m }).Distinct().ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() join j in y on x.K equals j.Id select new { k, j.Name, t = j.Id + x.K }).Distinct().ToList());
     }
 
     /// <summary>Members that differ in case alone beside an entity of a join: they were looked up ignoring case, and failed as ambiguous.</summary>

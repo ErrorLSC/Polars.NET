@@ -243,26 +243,45 @@ module internal StringTemporalTranslator =
             match formatExprOpt with
             | Some formatExpr ->
                 match PartialEvaluator.tryEvaluate formatExpr with
-                // An alignment, a format specifier or an escaped brace has no native form: the call runs as a UDF.
+                // An alignment or an escaped brace has no native form: the call runs as a UDF.
                 | Some(:? string as netFormat) when
-                    netFormat.Contains "{{" || netFormat.Contains "}}" || Regex.IsMatch(netFormat, @"\{\d+\s*[,:]")
+                    netFormat.Contains "{{" || netFormat.Contains "}}" || Regex.IsMatch(netFormat, @"\{\d+\s*,")
                     ->
                     None
                 | Some(:? string as netFormat) ->
-                    let matches = Regex.Matches(netFormat, @"\{(\d+)\}")
-                    let referencedIndices =
-                        matches |> Seq.map (fun m -> Int32.Parse(m.Groups.[1].Value)) |> Seq.toList
+                    // `{0}`, or `{0:F2}`: the item's ToString(specifier, culture), whose translation decides whether it runs natively.
+                    let placeholder = @"\{(\d+)\s*(?::([^{}]*))?\}"
+                    let referenced =
+                        Regex.Matches(netFormat, placeholder)
+                        |> Seq.map (fun m -> Int32.Parse(m.Groups.[1].Value), (if m.Groups.[2].Success && m.Groups.[2].Value <> "" then Some m.Groups.[2].Value else None))
+                        |> Seq.toList
+                    let referencedIndices = referenced |> List.map fst
+                    let itemText (culture: CultureInfo) (item: Expression, specifier: string option) =
+                        match specifier with
+                        | None -> textIn culture item
+                        | Some specifier ->
+                            // A boxed operand is its value's own type (a constant may come boxed whole).
+                            let operand =
+                                match item with
+                                | :? UnaryExpression as u when u.NodeType = ExpressionType.Convert && u.Type = typeof<obj> -> u.Operand
+                                | :? ConstantExpression as c when c.Type = typeof<obj> && not (isNull c.Value) -> Expression.Constant(c.Value, c.Value.GetType())
+                                | e -> e
+                            let value = if isNull (Nullable.GetUnderlyingType operand.Type) then operand else Expression.Property(operand, "Value") :> Expression
+                            match value.Type.GetMethod("ToString", [| typeof<string>; typeof<IFormatProvider> |]) with
+                            | null -> None
+                            | toString ->
+                                eval ctx (Expression.Call(value, toString, Expression.Constant specifier, Expression.Constant(culture, typeof<IFormatProvider>)))
 
                     if referencedIndices.IsEmpty then
                         Some(ScalarExpr.Literal(LiteralValue.String netFormat))
                     elif referencedIndices |> List.forall (fun idx -> idx >= 0 && idx < rawItems.Length) then
-                        let orderedExprs = referencedIndices |> List.map (fun idx -> rawItems.[idx])
+                        let orderedExprs = referenced |> List.map (fun (idx, specifier) -> rawItems.[idx], specifier)
                         let argExprs =
                             match culture with
-                            | Some culture -> orderedExprs |> List.choose (textIn culture)
+                            | Some culture -> orderedExprs |> List.choose (itemText culture)
                             | None -> []
                         if argExprs.Length = orderedExprs.Length then
-                            let rustFmt = Regex.Replace(netFormat, @"\{(\d+)\}", "{}")
+                            let rustFmt = Regex.Replace(netFormat, placeholder, "{}")
                             Some(ScalarExpr.Function(ScalarFunction.FormatString, ScalarExpr.Literal(LiteralValue.String rustFmt) :: argExprs, LogicalTypes.String))
                         else
                             None

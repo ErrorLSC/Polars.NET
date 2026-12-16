@@ -759,6 +759,12 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.DotNetFloatToString(
                     L(e), symbols.NegativeSign, symbols.PositiveSign, symbols.DecimalSeparator, symbols.NaN, symbols.PositiveInfinity, symbols.NegativeInfinity);
             }
+            case (ScalarFunction.FixedText text, [var e]):
+            {
+                var (symbols, grouping) = (text.symbols, text.grouping?.Value);
+                return PolarsWrapper.DotNetFixedText(L(e), text.digits, symbols.NegativeSign, symbols.DecimalSeparator, symbols.NaN, symbols.PositiveInfinity,
+                    symbols.NegativeInfinity, grouping?.Separator, grouping is null ? [] : [.. grouping.Sizes], grouping?.NegativePattern ?? 1);
+            }
             case ({ IsDtOffsetBy: true }, [var e, ScalarExpr.Literal { value: LiteralValue.TimeSpan offset }]):
                 return PolarsWrapper.DtOffsetBy(L(e), PolarsWrapper.Lit(DurationFormatter.ToPolarsString(offset.Item)));
             // The engine's calendar offset clamps the day to the month's last.

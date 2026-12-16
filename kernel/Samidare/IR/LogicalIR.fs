@@ -308,6 +308,15 @@ type NumberTextSymbols =
         NegativeInfinity: string
     }
 
+/// How .NET's "N" format writes the digits before the decimal point and a negative value (NumberFormatInfo's
+/// NumberGroupSeparator, NumberGroupSizes and NumberNegativePattern: 0 "(n)", 1 "-n", 2 "- n", 3 "n-", 4 "n -").
+type NumberGrouping =
+    {
+        Separator: string
+        Sizes: int list
+        NegativePattern: int
+    }
+
 /// Strongly-typed built-in scalar functions for intermediate representation
 [<RequireQualifiedAccess>]
 type ScalarFunction =
@@ -421,6 +430,10 @@ type ScalarFunction =
     /// `[value]` over floating values (Float32 or Float64): .NET's ToString() of it, the shortest digits that round-trip
     /// laid out as .NET does (`1E+17`, `1E-05`, `-0`), with these symbols.
     | FloatToText of symbols: NumberTextSymbols
+    /// `[value]` over Float32, Float64 or Decimal values: .NET's ToString("F<digits>") (`grouping` None) or ("N<digits>"),
+    /// with these symbols. A floating value is its exact binary value rounded to the digits, ties to even, its sign the sign
+    /// bit's (-0.001 is "-0.00"); a decimal is written at its scale, rounded by the caller. Null for null.
+    | FixedText of digits: int * symbols: NumberTextSymbols * grouping: NumberGrouping option
     /// The offset argument is a TimeSpan literal.
     | DtOffsetBy
     /// A date or time moved by whole calendar months (the second argument, an Int32 literal), its day kept unless the
@@ -704,6 +717,7 @@ type ScalarFunction =
         | ScalarFunction.DtToString -> "dt_to_string"
         | ScalarFunction.DtToText _ -> "dt_to_text"
         | ScalarFunction.FloatToText _ -> "float_to_text"
+        | ScalarFunction.FixedText _ -> "fixed_text"
         | ScalarFunction.DtOffsetBy -> "dt_offset_by"
         | ScalarFunction.DtOffsetMonths -> "dt_offset_months"
         | ScalarFunction.DtInZone _ -> "dt_in_zone"

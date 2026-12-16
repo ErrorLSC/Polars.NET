@@ -134,6 +134,9 @@ unsafe internal partial class NativeBindings
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     public static partial ExprHandle pl_expr_dotnet_float_to_string(ExprHandle expr, string negative, string positive, string separator, string nan, string positiveInfinity, string negativeInfinity);
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    public static partial ExprHandle pl_expr_dotnet_fixed_text(ExprHandle expr, int digits, string negative, string separator, string nan, string positiveInfinity, string negativeInfinity,
+        string? groupSeparator, int[] groupSizes, nuint groupSizesLen, int negativePattern);
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     public static partial ExprHandle pl_expr_dotnet_assert_count(ExprHandle expr, long min, long max, int tooFewKind, string tooFewMessage, int tooManyKind, string tooManyMessage);
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     public static partial ExprHandle pl_expr_require_listed_ints(ExprHandle expr, ReadOnlySpan<long> values, nuint valuesLen, string message);

@@ -75,10 +75,11 @@ public class LinqBclTranslationFixesTests
     [Fact]
     public void Format_Specifiers_Use_DotNet_Formatting()
     {
-        AssertSame(r => string.Format("{0:F3}", r.Value), Udf);
+        AssertSame(r => string.Format("{0:F3}", r.Value), Native);
         AssertSame(r => string.Format("{0,8}|", r.Id), Udf);
         AssertSame(r => string.Format("{{{0}}}", r.Id), Udf);
-        AssertSame(r => $"{r.Value:F2}-{r.Id}", Udf);
+        AssertSame(r => $"{r.Value:F2}-{r.Id}", Native);
+        AssertSame(r => $"{r.Value:E2}-{r.Id}", Udf);
         AssertSame(r => string.Format("{0}/{1}", r.Text, r.Id), Native);
     }
 

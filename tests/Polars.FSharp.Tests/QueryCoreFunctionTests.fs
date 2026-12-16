@@ -120,6 +120,18 @@ module QueryCoreFunctionTests =
                 select (g.Key, max (g.Sum(fun r -> r.I)) 5, abs (g.Min(fun r -> r.I)), g.Sum(fun r -> max r.I 1)) })
         Assert.Equal<(bool * int * int * int) list>(expected, actual)
 
+    // .NET's "F" and "N" formats of floats, decimals and integers, also in an F# interpolation with a .NET specifier.
+    [<Fact>]
+    let ``Fixed-point formats`` () =
+        let invariant = Globalization.CultureInfo.InvariantCulture
+        let german = Globalization.CultureInfo.GetCultureInfo "de-DE"
+        check (fun r -> r.F.ToString("F2", invariant)) (fun s -> query { for r in s do select (r.F.ToString("F2", invariant)) })
+        check (fun r -> r.G.ToString("N1", german)) (fun s -> query { for r in s do select (r.G.ToString("N1", german)) })
+        check (fun r -> r.S.ToString("F3", invariant)) (fun s -> query { for r in s do select (r.S.ToString("F3", invariant)) })
+        check (fun r -> r.M.ToString("N2", german)) (fun s -> query { for r in s do select (r.M.ToString("N2", german)) })
+        check (fun r -> r.L.ToString("N0", invariant)) (fun s -> query { for r in s do select (r.L.ToString("N0", invariant)) })
+        check (fun r -> String.Format(invariant, "{0:F1}|{1:N2}", r.F, r.I)) (fun s -> query { for r in s do select (String.Format(invariant, "{0:F1}|{1:N2}", r.F, r.I)) })
+
 type TextRow = { Id: int; A: string; B: string }
 
 /// <summary>

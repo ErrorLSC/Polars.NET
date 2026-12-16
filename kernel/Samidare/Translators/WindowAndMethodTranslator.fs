@@ -1003,9 +1003,23 @@ module internal WindowAndMethodTranslator =
         elif not (isNull target) && (enumReceiver target).IsSome then
             translateEnumMethod eval ctx m (enumReceiver target).Value args
 
+        // x.ToString("F2") and ("N2") of a double or float: a shim kernel writes .NET's digits (DotNetText.tryFixedPoint).
+        elif
+            not (isNull target)
+            && m.Name = "ToString"
+            && (target.Type = typeof<double> || target.Type = typeof<float32>)
+            && (match args with
+                | format :: provider -> format.Type = typeof<string> && provider.Length <= 1
+                | [] -> false)
+        then
+            let culture = match args.Tail with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
+            match eval ctx target, culture, PartialEvaluator.tryEvaluate args.Head with
+            | Some v, Some culture, Some(:? string as format) -> tryFixedPoint culture target.Type format v
+            | _ -> None
+
         // x.ToString("D") and "D<n>" of an integer: its digits padded with zeros to n, after the culture's negative sign.
         // "X" / "x" and "X<n>": its hexadecimal digits (a negative value's two's complement in its type's width) padded
-        // with zeros to n, the same in every culture.
+        // with zeros to n, the same in every culture. "F<n>" and "N<n>" as DotNetText.tryFixedPoint writes them.
         elif
             not (isNull target)
             && m.Name = "ToString"
@@ -1027,7 +1041,12 @@ module internal WindowAndMethodTranslator =
             let padded (width: int) (digits: ScalarExpr) =
                 if width <= 1 then digits
                 else ScalarExpr.Function(ScalarFunction.PadStart, [ digits; ScalarExpr.Literal(LiteralValue.Int32 width); ScalarExpr.Literal(LiteralValue.String "0") ], LogicalTypes.String)
+            let fixedPoint =
+                match PartialEvaluator.tryEvaluate args.Head with
+                | Some(:? string as f) when f.Length >= 1 && "FfNn".Contains f.[0] -> Some f
+                | _ -> None
             match eval ctx target, culture, format with
+            | Some v, Some culture, _ when fixedPoint.IsSome -> tryFixedPoint culture target.Type fixedPoint.Value v
             | Some v, _, Some(('X' | 'x') as letter, width) ->
                 Some(padded width (ScalarExpr.Function(ScalarFunction.IntegerHex(letter = 'X'), [ v ], LogicalTypes.String)))
             | Some v, Some culture, Some(_, width) ->
@@ -1046,7 +1065,7 @@ module internal WindowAndMethodTranslator =
             | "ToString", formatExpr :: provider when formatExpr.Type = typeof<string> && provider.Length <= 1 ->
                 let culture = match provider with [ p ] -> tryCultureOf p | _ -> Some CultureInfo.CurrentCulture
                 match eval ctx target, culture, PartialEvaluator.tryEvaluate formatExpr with
-                | Some t, Some culture, Some(:? string as format) -> tryFixedPoint culture format t
+                | Some t, Some culture, Some(:? string as format) -> tryFixedPoint culture typeof<decimal> format t
                 | _ -> None
             | _ -> None
 

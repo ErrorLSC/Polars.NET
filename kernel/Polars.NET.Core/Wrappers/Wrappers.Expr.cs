@@ -593,6 +593,19 @@ public readonly partial struct PolarsWrapper
     }
 
     /// <summary>
+    /// .NET's ToString("F&lt;digits&gt;") of a float, double or decimal (<paramref name="groupSeparator"/> null), or
+    /// ("N&lt;digits&gt;") with that separator, the group sizes and the negative pattern of the culture.
+    /// </summary>
+    public static ExprHandle DotNetFixedText(ExprHandle expr, int digits, string negative, string separator, string nan, string positiveInfinity, string negativeInfinity,
+        string? groupSeparator, int[] groupSizes, int negativePattern)
+    {
+        var h = NativeBindings.pl_expr_dotnet_fixed_text(expr, digits, negative, separator, nan, positiveInfinity, negativeInfinity,
+            groupSeparator, groupSizes, (nuint)groupSizes.Length, negativePattern);
+        expr.TransferOwnership();
+        return ErrorHelper.Check(h);
+    }
+
+    /// <summary>
     /// The expression unchanged when every non-null value is one of <paramref name="values"/>; otherwise the query
     /// fails with <paramref name="message"/>, its first "{}" replaced by the offending value.
     /// </summary>

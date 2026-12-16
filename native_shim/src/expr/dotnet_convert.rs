@@ -478,9 +478,266 @@ pub extern "C" fn pl_expr_dotnet_float_to_string(
     })
 }
 
+/// How .NET's "N" format writes the digits before the decimal point and the negative sign (NumberFormatInfo's
+/// NumberGroupSeparator, NumberGroupSizes and NumberNegativePattern).
+struct NumberGroups {
+    separator: String,
+    sizes: Vec<usize>,
+    negative_pattern: i32,
+}
+
+/// Writes the digits `whole` in groups as .NET does: the sizes go from the decimal point leftward, the last repeating;
+/// a size of 0 leaves the rest one group (`[3, 0]`: 1234,567), and a first of 0 none.
+fn write_grouped(out: &mut String, whole: &str, groups: &NumberGroups) {
+    let (count, mut cuts, mut end, mut i) = (whole.len(), Vec::new(), 0, 0);
+    while let Some(&size) = groups.sizes.get(i.min(groups.sizes.len().saturating_sub(1))) {
+        end += size;
+        if size == 0 || end >= count {
+            break;
+        }
+        cuts.push(count - end);
+        i += 1;
+    }
+    let mut start = 0;
+    for &cut in cuts.iter().rev() {
+        out.push_str(&whole[start..cut]);
+        out.push_str(&groups.separator);
+        start = cut;
+    }
+    out.push_str(&whole[start..]);
+}
+
+/// Writes the fixed-point text `fixed` ("-1234.50", as Rust or a decimal writes it: '-', digits, '.') as .NET's "F"
+/// (`groups` None: the negative sign, the digits, the culture's separator) or "N" (grouped, the sign where the negative
+/// pattern puts it: 0 "(n)", 1 "-n", 2 "- n", 3 "n-", 4 "n -").
+fn write_fixed(out: &mut String, fixed: &str, symbols: &NumberSymbols, groups: Option<&NumberGroups>) {
+    let (negative, body) = match fixed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, fixed),
+    };
+    let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+    let pattern = match (negative, groups) {
+        (false, _) => -1,
+        (true, None) => 1,
+        (true, Some(g)) => g.negative_pattern,
+    };
+    match pattern {
+        0 => out.push('('),
+        1 => out.push_str(&symbols.negative),
+        2 => {
+            out.push_str(&symbols.negative);
+            out.push(' ')
+        }
+        _ => {}
+    }
+    match groups {
+        Some(g) => write_grouped(out, whole, g),
+        None => out.push_str(whole),
+    }
+    if !fraction.is_empty() {
+        out.push_str(&symbols.separator);
+        out.push_str(fraction);
+    }
+    match pattern {
+        0 => out.push(')'),
+        3 => out.push_str(&symbols.negative),
+        4 => {
+            out.push(' ');
+            out.push_str(&symbols.negative)
+        }
+        _ => {}
+    }
+}
+
+/// .NET's ToString("F<digits>") or ("N<digits>") of a floating value: its exact binary value rounded to `digits` places,
+/// ties to even (0.125 is "0.12"); the sign is the sign bit's (-0.001 is "-0.00"). A float is its exact value too.
+fn write_float_fixed(out: &mut String, scratch: &mut String, x: f64, digits: usize, symbols: &NumberSymbols, groups: Option<&NumberGroups>) {
+    if x.is_nan() {
+        out.push_str(&symbols.nan)
+    } else if x.is_infinite() {
+        out.push_str(if x > 0.0 { &symbols.positive_infinity } else { &symbols.negative_infinity })
+    } else {
+        scratch.clear();
+        write!(scratch, "{:.*}", digits, x).expect("writing to a String");
+        write_fixed(out, scratch, symbols, groups)
+    }
+}
+
+/// The fixed-point text of a decimal's unscaled value at `scale` ("-1234.50"): a decimal has no negative zero.
+fn decimal_fixed(scratch: &mut String, unscaled: i128, scale: usize) {
+    scratch.clear();
+    if unscaled < 0 {
+        scratch.push('-');
+    }
+    let digits = unscaled.unsigned_abs().to_string();
+    let padded = format!("{:0>width$}", digits, width = scale + 1);
+    let point = padded.len() - scale;
+    scratch.push_str(&padded[..point]);
+    if scale > 0 {
+        scratch.push('.');
+        scratch.push_str(&padded[point..]);
+    }
+}
+
+/// A float, double or decimal column as .NET's ToString("F<digits>") (`groups` None) or ("N<digits>") writes each value
+/// under the culture of `symbols`; a decimal is written at its scale (the caller rounds it to the digits first). Null
+/// stays null.
+fn dotnet_fixed_text(c: Column, digits: usize, symbols: &NumberSymbols, groups: Option<&NumberGroups>) -> PolarsResult<Column> {
+    let s = c.as_materialized_series();
+    let mut scratch = String::new();
+    let ca: StringChunked = match s.dtype() {
+        DataType::Float64 | DataType::Float32 => s
+            .cast(&DataType::Float64)?
+            .f64()?
+            .apply_into_string_amortized(|x: f64, out: &mut String| write_float_fixed(out, &mut scratch, x, digits, symbols, groups)),
+        DataType::Decimal(_, scale) => {
+            let scale = *scale;
+            let decimals = s.decimal()?;
+            decimals
+                .physical()
+                .apply_into_string_amortized(|v: i128, out: &mut String| {
+                    decimal_fixed(&mut scratch, v, scale);
+                    write_fixed(out, &scratch, symbols, groups)
+                })
+        }
+        other => polars_bail!(ComputeError: ".NET fixed-point formatting takes Float32, Float64 or Decimal, not {}", other),
+    };
+    Ok(ca.into_series().with_name(s.name().clone()).into_column())
+}
+
+/// A float, double or decimal expression as .NET's ToString("F<digits>") or, with a group separator (not null),
+/// ("N<digits>") of each value, with the culture symbols given (UTF-8) and, for "N", the group sizes and negative pattern.
+#[unsafe(no_mangle)]
+pub extern "C" fn pl_expr_dotnet_fixed_text(
+    expr_ptr: *mut ExprContext,
+    digits: i32,
+    negative: *const std::os::raw::c_char,
+    separator: *const std::os::raw::c_char,
+    nan: *const std::os::raw::c_char,
+    positive_infinity: *const std::os::raw::c_char,
+    negative_infinity: *const std::os::raw::c_char,
+    group_separator: *const std::os::raw::c_char,
+    group_sizes: *const i32,
+    group_sizes_len: usize,
+    negative_pattern: i32,
+) -> *mut ExprContext {
+    ffi_try!({
+        let ctx = unsafe { Box::from_raw(expr_ptr) };
+        polars_ensure!(digits >= 0, ComputeError: "a fixed-point format of {} digits", digits);
+        let text = |p: *const std::os::raw::c_char| {
+            crate::utils::ptr_to_str(p).map(str::to_owned).map_err(|e| polars_err!(ComputeError: "a culture symbol is not UTF-8: {}", e))
+        };
+        let symbols = std::sync::Arc::new(NumberSymbols {
+            negative: text(negative)?,
+            positive: String::new(),
+            separator: text(separator)?,
+            nan: text(nan)?,
+            positive_infinity: text(positive_infinity)?,
+            negative_infinity: text(negative_infinity)?,
+        });
+        let groups = if group_separator.is_null() {
+            None
+        } else {
+            let sizes = if group_sizes_len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(group_sizes, group_sizes_len) } };
+            polars_ensure!(sizes.iter().all(|&n| n >= 0), ComputeError: "negative group sizes {:?}", sizes);
+            Some(NumberGroups { separator: text(group_separator)?, sizes: sizes.iter().map(|&n| n as usize).collect(), negative_pattern })
+        };
+        let groups = std::sync::Arc::new(groups);
+        let digits = digits as usize;
+        let function = move |c: Column| dotnet_fixed_text(c, digits, &symbols, groups.as_ref().as_ref());
+        let output_map = |_input_schema: &Schema, input_field: &Field| Ok(Field::new(input_field.name().clone(), DataType::String));
+        Ok(Box::into_raw(Box::new(ExprContext { inner: ctx.inner.map(function, output_map) })))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invariant() -> NumberSymbols {
+        NumberSymbols {
+            negative: "-".into(),
+            positive: "+".into(),
+            separator: ".".into(),
+            nan: "NaN".into(),
+            positive_infinity: "Infinity".into(),
+            negative_infinity: "-Infinity".into(),
+        }
+    }
+
+    fn fixed(x: f64, digits: usize, groups: Option<&NumberGroups>) -> String {
+        let (mut out, mut scratch) = (String::new(), String::new());
+        write_float_fixed(&mut out, &mut scratch, x, digits, &invariant(), groups);
+        out
+    }
+
+    // .NET 11's text of each (fmtprobe, 2026-12-16).
+    #[test]
+    fn floats_are_written_as_dotnet_fixed_point() {
+        let cases: &[(f64, usize, &str)] = &[
+            (0.125, 2, "0.12"),
+            (0.375, 2, "0.38"),
+            (2.5, 0, "2"),
+            (-2.5, 0, "-2"),
+            (2.675, 2, "2.67"),
+            (-0.001, 2, "-0.00"),
+            (-0.0, 0, "-0"),
+            (-0.4, 0, "-0"),
+            (0.1, 20, "0.10000000000000000555"),
+            (1.0 / 3.0, 30, "0.333333333333333314829616256247"),
+            (0.1, 60, "0.100000000000000005551115123125782702118158340454101562500000"),
+            (0.1f32 as f64, 20, "0.10000000149011611938"),
+            (123456.7f32 as f64, 3, "123456.703"),
+            (1.7976931348623157e308, 0, "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368"),
+            (f64::NAN, 2, "NaN"),
+            (f64::NEG_INFINITY, 2, "-Infinity"),
+        ];
+        for &(x, digits, expected) in cases {
+            assert_eq!(fixed(x, digits, None), expected, "{x:e} F{digits}");
+        }
+        let tiny = fixed(5e-324, 330, None);
+        assert!(tiny.starts_with("0.000") && tiny.ends_with("4940656") && tiny.len() == 332, "{tiny}");
+    }
+
+    #[test]
+    fn digits_are_grouped_as_dotnet_writes_them() {
+        let groups = |sizes: &[usize], pattern| NumberGroups { separator: ",".into(), sizes: sizes.to_vec(), negative_pattern: pattern };
+        let cases: &[(f64, usize, &[usize], i32, &str)] = &[
+            (-1234567.891, 2, &[3], 1, "-1,234,567.89"),
+            (1234567890123.5, 0, &[3], 1, "1,234,567,890,124"),
+            (-1234567.891, 2, &[3, 2], 1, "-12,34,567.89"),
+            (1234567890123.5, 2, &[3, 2], 1, "12,34,56,78,90,123.50"),
+            (1234567.0, 0, &[3, 0], 1, "1234,567"),
+            (1234567.0, 0, &[0], 1, "1234567"),
+            (1234567.0, 0, &[], 1, "1234567"),
+            (999.0, 0, &[3], 1, "999"),
+            (-0.001, 0, &[3], 1, "-0"),
+            (-1234.5, 1, &[3], 0, "(1,234.5)"),
+            (-1234.5, 1, &[3], 2, "- 1,234.5"),
+            (-1234.5, 1, &[3], 3, "1,234.5-"),
+            (-1234.5, 1, &[3], 4, "1,234.5 -"),
+            (f64::NEG_INFINITY, 2, &[3], 0, "-Infinity"),
+        ];
+        for &(x, digits, sizes, pattern, expected) in cases {
+            assert_eq!(fixed(x, digits, Some(&groups(sizes, pattern))), expected, "{x:e} N{digits} {sizes:?} pattern {pattern}");
+        }
+    }
+
+    #[test]
+    fn decimals_are_written_at_their_scale() {
+        let text = |v: i128, scale: usize| {
+            let (mut out, mut scratch) = (String::new(), String::new());
+            decimal_fixed(&mut scratch, v, scale);
+            write_fixed(&mut out, &scratch, &invariant(), Some(&NumberGroups { separator: ",".into(), sizes: vec![3], negative_pattern: 1 }));
+            out
+        };
+        assert_eq!(text(123456713, 2), "1,234,567.13");
+        assert_eq!(text(-123456714, 2), "-1,234,567.14");
+        assert_eq!(text(1, 2), "0.01");
+        assert_eq!(text(-1, 2), "-0.01");
+        assert_eq!(text(0, 2), "0.00");
+        assert_eq!(text(79228162514264337593543950335, 0), "79,228,162,514,264,337,593,543,950,335");
+    }
 
     include!("dotnet_convert_cases.rs");
 

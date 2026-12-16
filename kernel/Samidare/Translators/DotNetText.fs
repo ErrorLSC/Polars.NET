@@ -142,22 +142,40 @@ module internal DotNetText =
         else
             Some s
 
-    /// `value.ToString("F2", culture)` of a decimal: halves round away from zero, and "F" has the culture's digits. None for
-    /// another format, or more digits than surely fit.
-    let tryFixedPoint (culture: CultureInfo) (format: string) (s: ScalarExpr) : ScalarExpr option =
-        let digits =
-            match format with
-            | "F" | "f" -> Some culture.NumberFormat.NumberDecimalDigits
-            | _ when format.Length > 1 && Char.ToUpperInvariant format.[0] = 'F' ->
+    /// The digits and grouping a standard "F" or "N" format asks for (`F2`, `n`, `N02`): the number after the letter, or the
+    /// culture's NumberDecimalDigits for the letter alone; whether it groups the digits (N). None for another format.
+    let private fixedFormat (culture: CultureInfo) (format: string) : (int * bool) option =
+        if String.IsNullOrEmpty format || not ("FfNn".Contains format.[0]) then
+            None
+        else
+            let grouped = Char.ToUpperInvariant format.[0] = 'N'
+            if format.Length = 1 then
+                Some(culture.NumberFormat.NumberDecimalDigits, grouped)
+            else
                 match Int32.TryParse(format.AsSpan 1, NumberStyles.None, CultureInfo.InvariantCulture) with
-                | true, n -> Some n
+                | true, n -> Some(n, grouped)
                 | _ -> None
-            | _ -> None
-        digits
-        |> Option.filter (fun n -> n <= 18)
-        |> Option.bind (fun n ->
-            let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ s; ScalarExpr.Literal(LiteralValue.Int32 n) ], LogicalType.Unknown)
-            asDotNetText culture typeof<decimal> (ScalarExpr.Cast(rounded, LogicalTypes.decimalOf 38 n, false)))
+
+    /// `value.ToString("F<digits>" or "N<digits>", culture)` of a number of type `t`: a double or float is its exact
+    /// binary value rounded to the digits, ties to even, its sign the sign bit's (-0.001 is "-0.00"), as .NET writes it; a
+    /// decimal rounds halves away from zero; an integer is its digits and zeros. "N" groups the digits before the
+    /// separator and places a negative sign by the culture. None for another format or type, or more digits than surely
+    /// fit (18 for decimals and integers, 999 for floating values).
+    let tryFixedPoint (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =
+        let t = core t
+        let text (digits: int) (grouped: bool) (value: ScalarExpr) =
+            let nf = culture.NumberFormat
+            let grouping =
+                if grouped then Some { Separator = nf.NumberGroupSeparator; Sizes = List.ofArray nf.NumberGroupSizes; NegativePattern = nf.NumberNegativePattern }
+                else None
+            Some(ScalarExpr.Function(ScalarFunction.FixedText(digits, symbolsOf culture, grouping), [ value ], LogicalTypes.String))
+        match fixedFormat culture format with
+        | Some(digits, grouped) when (t = typeof<double> || t = typeof<float32>) && digits <= 999 -> text digits grouped s
+        | Some(digits, grouped) when t = typeof<decimal> && digits <= 18 ->
+            let rounded = ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ s; ScalarExpr.Literal(LiteralValue.Int32 digits) ], LogicalType.Unknown)
+            text digits grouped (ScalarExpr.Cast(rounded, LogicalTypes.decimalOf 38 digits, false))
+        | Some(digits, grouped) when isInteger t && digits <= 18 -> text digits grouped (ScalarExpr.Cast(s, LogicalTypes.decimalOf 38 digits, false))
+        | _ -> None
 
     /// `value.ToString(format, culture)` of a date or time of type `t`; None where the engine does not write it as .NET.
     let tryFormattedDate (culture: CultureInfo) (t: Type) (format: string) (s: ScalarExpr) : ScalarExpr option =

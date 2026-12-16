@@ -222,7 +222,7 @@ public static class Scalars
         F((int a) => a.ToString("X")), F((int a) => a.ToString("x8")), F((int a) => a.ToString("D")), F((int a) => a.ToString("0000")), F((long l) => l.ToString("D2")),
         F((double d) => d.ToString("F0")), F((double d) => d.ToString("E2")), F((double d) => d.ToString("0.##")), F((double d) => d.ToString("R")), F((double d) => d.ToString("G3")),
         F((decimal m) => m.ToString("F2")), F((decimal m) => m.ToString("F0")), F((decimal m) => m.ToString("N2")), F((decimal m) => m.ToString("0.#")), F((float f) => f.ToString("F1")),
-        F((int a) => a.ToString("N0")), F((int a) => a.ToString("P0")), F((double d) => d.ToString("P1")), F((uint u) => u.ToString()), F((short s) => s.ToString()), F((byte b) => b.ToString()),
+        F((int a) => a.ToString("N0")), F((double d) => d.ToString("N3")), F((long l) => l.ToString("N1")), F((double d, int a) => $"{d:F1}|{a:N0}"), F((float f) => string.Format("{0:N2}", f)), F((int a) => a.ToString("P0")), F((double d) => d.ToString("P1")), F((uint u) => u.ToString()), F((short s) => s.ToString()), F((byte b) => b.ToString()),
         F((double? n) => n.ToString()), F((string s) => long.Parse(s)), F((string s) => float.Parse(s)), F((string s) => short.Parse(s)),
         F((double d) => Convert.ToInt64(d)), F((int a) => Convert.ToBoolean(a)), F((int a) => Convert.ToDouble(a)), F((char c) => Convert.ToString(c)), F((string s) => Convert.ToInt32(s)),
         F((bool b) => Convert.ToInt32(b)), F((decimal m) => Convert.ToInt32(m)), F((double d) => Convert.ToDecimal(d)), F((long l) => checked((int)l)), F((int a, int b) => checked(a * b)),

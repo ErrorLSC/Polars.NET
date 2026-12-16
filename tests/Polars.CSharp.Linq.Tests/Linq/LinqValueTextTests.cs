@@ -173,8 +173,90 @@ public class LinqValueTextTests
         Same(r => r.Price.ToString("f1"));
         Same(r => r.Price.ToString("F"));
         Same(r => r.Price.ToString("F2", CultureInfo.InvariantCulture));
+        Same(r => r.Price.ToString("N2"));
+        Same(r => r.Price.ToString("n0"));
+        Same(r => r.Price.ToString("N"));
+        Same(r => r.Price.ToString("N3", CultureInfo.GetCultureInfo("hi-IN")));
+        Same(r => $"{r.Price:N1}|{r.Price:F3}");
         using var df = DataFrame.From<Optional>(Options);
         Assert.Equal(Options.Select(r => r.Price.ToString("F2x")), df.AsQueryable<Optional>().Select(r => r.Price.ToString("F2x")).ToList());
         Assert.Equal(Options.Select(r => r.Price.ToString("F20")), df.AsQueryable<Optional>().Select(r => r.Price.ToString("F20")).ToList());
     });
+
+    private static readonly string[] Cultures = ["en-US", "de-DE", "fr-FR", "hi-IN", "sv-SE", "ar-SA", "de-CH", "fa-IR"];
+
+    /// <summary>
+    /// "F" and "N" formats of doubles and floats run in the engine: the exact binary value rounded to the digits, ties to even
+    /// (0.125 is "0.12", 2.675 "2.67"), the sign the sign bit's (-0.001 is "-0.00"), a float its own exact value; "N" groups
+    /// the digits as the culture does (hi-IN 12,34,567) and "F" or "N" alone has its digits.
+    /// </summary>
+    [Fact]
+    public void Fixed_point_formats_of_floating_values()
+    {
+        AssertSame(r => r.D.ToString("F2"));
+        AssertSame(r => r.D.ToString("F0", CultureInfo.InvariantCulture));
+        AssertSame(r => r.D.ToString("f", CultureInfo.InvariantCulture));
+        AssertSame(r => r.D.ToString("F17", CultureInfo.InvariantCulture));
+        AssertSame(r => r.D.ToString("N2", CultureInfo.InvariantCulture));
+        AssertSame(r => r.D.ToString("n0", CultureInfo.InvariantCulture));
+        AssertSame(r => r.F.ToString("F3", CultureInfo.InvariantCulture));
+        AssertSame(r => r.F.ToString("N12", CultureInfo.InvariantCulture));
+        AssertSame(r => r.ND.GetValueOrDefault().ToString("F1", CultureInfo.InvariantCulture));
+        foreach (var name in Cultures)
+        {
+            var culture = CultureInfo.GetCultureInfo(name);
+            AssertSame(r => r.D.ToString("N2", culture));
+            AssertSame(r => r.F.ToString("F", culture));
+            InCulture(name, () => AssertSame(r => r.D.ToString("N")));
+        }
+    }
+
+    /// <summary>
+    /// A culture of one's own: any negative pattern of "N" ("(n)", "- n", "n-", "n -") and any group sizes ([3, 0]: the rest
+    /// is one group; [0] and []: none). Clones of one culture are told apart.
+    /// </summary>
+    [Fact]
+    public void Fixed_point_formats_of_an_edited_culture()
+    {
+        (int Pattern, int[] Sizes)[] edits = [(0, [3]), (2, [3]), (3, [3, 0]), (4, [0]), (1, []), (1, [2, 1])];
+        foreach (var (pattern, sizes) in edits)
+        {
+            var culture = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+            culture.NumberFormat.NumberNegativePattern = pattern;
+            culture.NumberFormat.NumberGroupSizes = sizes;
+            culture.NumberFormat.NumberGroupSeparator = "_";
+            culture.NumberFormat.NegativeSign = "~";
+            culture.NumberFormat.NumberDecimalSeparator = ";";
+            AssertSame(r => r.D.ToString("N2", culture));
+            AssertSame(r => r.L.ToString("N1", culture));
+            AssertSame(r => r.F.ToString("F1", culture));
+        }
+    }
+
+    /// <summary>Integers in the "F" and "N" formats: their digits, then zeros.</summary>
+    [Fact]
+    public void Fixed_point_formats_of_integers()
+    {
+        AssertSame(r => r.I.ToString("N0", CultureInfo.InvariantCulture));
+        AssertSame(r => r.L.ToString("N2", CultureInfo.InvariantCulture));
+        AssertSame(r => r.L.ToString("F3", CultureInfo.InvariantCulture));
+        AssertSame(r => r.L.ToString("F18", CultureInfo.InvariantCulture));
+        foreach (var name in Cultures)
+            InCulture(name, () => AssertSame(r => r.L.ToString("N")));
+    }
+
+    /// <summary>A format specifier in an interpolation or string.Format is the value's ToString(specifier, culture): it ran as a callback.</summary>
+    [Fact]
+    public void Format_specifiers_in_interpolation()
+    {
+        AssertSame(r => $"{r.D:F2} / {r.I:N0} / {r.ND:N1}.");
+        AssertSame(r => string.Format(CultureInfo.GetCultureInfo("de-DE"), "{0:N2}|{1:F3}|{2}|{0}", r.D, r.F, r.I));
+        AssertSame(r => string.Format("{0 :x}-{1:D5}", r.I, r.L));
+        InCulture("hi-IN", () => AssertSame(r => $"{r.L:N3}"));
+        // A specifier the engine does not write as .NET keeps the callback.
+        AssertSame(r => $"{r.D:E3}", native: false);
+        AssertSame(r => $"{r.ND:E3}|{r.ND:0.00}", native: false);
+        AssertSame(r => $"{r.ND:F2}|{r.T:yyyy/MM/dd HH:mm}", native: false);
+        AssertSame(r => $"{r.D,8:F2}", native: false);
+    }
 }
