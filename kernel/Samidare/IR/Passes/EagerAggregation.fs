@@ -23,7 +23,8 @@ open Kaminari.Samidare.IR
 /// - Min and Max (of either NaN order), Count and Len.
 /// - The mean of integers read as doubles, from a partial sum and count.
 /// - A sum guarded by a test on dimension columns (see `decompose`).
-/// - Nothing that may fail the query (ScalarExprOps.raises): it would see fact rows the joins remove.
+/// - A checked sum (.NET's Sum of int and long): partial sums in its wider type, the overflow check on the total.
+/// - Nothing else that may fail the query (ScalarExprOps.raises): it would see fact rows the joins remove.
 ///
 /// When two dimensions supply the grouping columns, the fact table can still be aggregated before the unfiltered one, on
 /// its join key and the other dimension's column: `GROUP BY c.name, d.year` first groups on `(f.customer, d.year)`, which
@@ -245,6 +246,15 @@ module internal EagerAggregation =
         | LogicalType.Arrow(:? Int8Type | :? Int16Type | :? Int32Type | :? Int64Type | :? UInt8Type | :? UInt16Type | :? UInt32Type | :? UInt64Type) -> true
         | _ -> false
 
+    /// Whether `wide` is a type a checked sum of `argument` adds in (EnumResolution's checked sums) without overflowing
+    /// over fewer than 2^32 rows: Int64 for integers of 32 bits or fewer, DECIMAL(38, 0) for 64 bits.
+    let private widensToSum (schema: LogicalSchema) (argument: ScalarExpr) (wide: LogicalType) =
+        match SchemaInference.inferScalarType schema argument, wide with
+        | LogicalType.Arrow(:? Int8Type | :? Int16Type | :? Int32Type | :? UInt8Type | :? UInt16Type | :? UInt32Type), LogicalType.Arrow(:? Int64Type) -> true
+        | LogicalType.Arrow(:? Int8Type | :? Int16Type | :? Int32Type | :? Int64Type | :? UInt8Type | :? UInt16Type | :? UInt32Type | :? UInt64Type),
+          LogicalType.Arrow(:? Decimal128Type as d) -> d.Precision = 38 && d.Scale = 0
+        | _ -> false
+
     /// The expression over partial results, adding the partial aggregates it needs to `partials`.
     /// A sum guarded by a test on dimension columns is summed unguarded, and the test applied to the partial sums after
     /// the join: `SUM(CASE WHEN d.day = 'Sun' THEN f.v END)` needs the test once per partial sum rather than once per fact
@@ -272,6 +282,12 @@ module internal EagerAggregation =
             | ScalarExpr.Binary(op, left, right) -> ScalarExpr.Binary(op, final left, final right)
             | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> ScalarExpr.Conditional(final test, final ifTrue, final ifFalse)
             | ScalarExpr.Coalesce items -> ScalarExpr.Coalesce(items |> List.map final)
+            // A checked sum, as .NET sums int and long: a sum in a wider integer type narrowed back, raising on overflow.
+            // The partial sums in the wider type cannot overflow, and the check runs on the group's total, as before.
+            | ScalarExpr.Function(ScalarFunction.CheckedNarrow, [ ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(argument, wide, _)), false) as total; ScalarExpr.Literal _ as guard ], target) when
+                widensToSum schema argument wide
+                ->
+                ScalarExpr.Function(ScalarFunction.CheckedNarrow, [ final total; guard ], target)
             // A widening cast of the guarded value (SQL sums decimals in a wider type): cast inside the guard, the same
             // values, since the cast keeps every value and cannot fail.
             | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull as kind), Some(ScalarExpr.Cast(ScalarExpr.Conditional(test, value, ScalarExpr.Literal(LiteralValue.Null _)), target, strict)), false) when

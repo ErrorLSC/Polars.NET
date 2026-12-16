@@ -181,6 +181,43 @@ public class LinqRelationalRewriteParityTests
     }
 
     [Fact]
+    public void Checked_sum_of_ints_aggregates_before_the_dimension_join()
+    {
+        using var dfS = DataFrame.FromRows(Sales);
+        using var dfC = DataFrame.FromRows(Customers);
+
+        var query = from s in dfS.AsQueryable(Sales)
+                      join c in dfC.AsQueryable(Customers) on s.Customer equals c.CustomerId
+                      group s by c.Name into g
+                      select new { g.Key, Total = g.Sum(s => s.Date), Tickets = g.Sum(s => s.Ticket) };
+        var expected = (from s in Sales
+                        join c in Customers on s.Customer equals c.CustomerId
+                        group s by c.Name into g
+                        select new { g.Key, Total = g.Sum(s => s.Date), Tickets = g.Sum(s => s.Ticket) }).ToList();
+
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Count(query.Explain(), "AGGREGATE"));
+        Assert.Equal(expected, query.ToList());
+    }
+
+    [Fact]
+    public void Checked_sum_aggregated_early_overflows_on_the_total()
+    {
+        // Each customer's sum fits an int; "ann" has two customers, whose total does not.
+        Sale[] sales = [.. Enumerable.Range(0, 40).Select(i => new Sale(i % 2 == 0 ? 1 : 6, int.MaxValue / 30, i, null, 0m))];
+        using var dfS = DataFrame.FromRows(sales);
+        using var dfC = DataFrame.FromRows(Customers);
+
+        var query = from s in dfS.AsQueryable(sales)
+                      join c in dfC.AsQueryable(Customers) on s.Customer equals c.CustomerId
+                      group s by c.Name into g
+                      select new { g.Key, Total = g.Sum(s => s.Date) };
+
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Count(query.Explain(), "AGGREGATE"));
+        Assert.Throws<OverflowException>(() => sales.Join(Customers, s => s.Customer, c => c.CustomerId, (s, c) => new { s, c }).GroupBy(p => p.c.Name).Select(g => g.Sum(p => p.s.Date)).ToList());
+        Assert.Throws<OverflowException>(() => query.ToList());
+    }
+
+    [Fact]
     public void Grouping_on_keys_of_two_dimensions_keeps_first_appearance_order()
     {
         using var dfS = DataFrame.FromRows(Sales);

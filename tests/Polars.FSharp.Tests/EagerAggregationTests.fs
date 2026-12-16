@@ -118,6 +118,30 @@ module EagerAggregationTests =
               ScalarExpr.Aggregation(AggKind.Count, Some(col "f_v"), true) ] do
             assertUnchanged (LogicalPlan.GroupBy(inner facts dims "f_k" "d_k", [ col "d_a" ], [ "total", aggregate ], None, true))
 
+    let private checkedSum target column wide =
+        ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded (ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(col column, wide, false)), false))
+
+    [<Fact>]
+    let ``A checked sum adds partial sums in its wider type and checks the total`` () =
+        let decimal38 = LogicalTypes.decimalOf 38 0
+        for target, column, wide in [ LogicalTypes.Int32, "f_d", LogicalTypes.Int64; LogicalTypes.Int64, "f_v", decimal38 ] do
+            let plan = LogicalPlan.GroupBy(inner facts dims "f_k" "d_k", [ col "d_a" ], [ "total", checkedSum target column wide ], None, true)
+
+            let partialSum = ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(col column, wide, false)), false)
+            let pre = LogicalPlan.GroupBy(facts, [ col "f_k" ], [ partial 0, partialSum ], None, true)
+            let total = ScalarExprOps.checkedNarrow target ScalarExprOps.unguarded (agg AggKind.Sum (partial 0))
+            Assert.Equal(LogicalPlan.GroupBy(inner pre dims "f_k" "d_k", [ col "d_a" ], [ "total", total ], None, true), apply plan)
+
+    [<Fact>]
+    let ``A checked sum in a type its partial sums may overflow, or checked under a guard, is left alone`` () =
+        let guarded =
+            ScalarExprOps.checkedNarrow
+                LogicalTypes.Int32
+                (ScalarExpr.Binary(BinaryOp.Eq, col "d_a", ScalarExpr.Literal(LiteralValue.String "x")))
+                (ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(col "f_d", LogicalTypes.Int64, false)), false))
+        for aggregate in [ checkedSum LogicalTypes.Int32 "f_v" LogicalTypes.Int64; guarded ] do
+            assertUnchanged (LogicalPlan.GroupBy(inner facts dims "f_k" "d_k", [ col "d_a" ], [ "total", aggregate ], None, true))
+
     [<Fact>]
     let ``An aggregate reading the dimension is left alone`` () =
         assertUnchanged (LogicalPlan.GroupBy(inner facts dims "f_k" "d_k", [ col "d_a" ], [ "n", agg AggKind.Max "d_a" ], None, true))
