@@ -953,6 +953,12 @@ module internal PipelineStageParser =
                             ->
                             peel steps' ((step, l) :: steps)
                         | core -> core, steps
+                    // The row itself (a group) or a member of it (a list column, `x.L`).
+                    let rec isOfRow (e: Expression) =
+                        match ExpressionPatterns.unwrap e with
+                        | :? ParameterExpression as p -> obj.ReferenceEquals(p, row)
+                        | :? MemberExpression as m when not (isNull m.Expression) -> isOfRow m.Expression
+                        | _ -> false
                     let core, steps = peel outer.Body []
                     let steps, core = if steps.IsEmpty || outerResult.IsEmpty then steps, core else [], ExpressionPatterns.unwrap outer.Body
                     let following (flattened: Expression) =
@@ -964,7 +970,7 @@ module internal PipelineStageParser =
                     match core, singleLambda outerResult with
                     | MethodCall(inner, null, items :: CleanLambda more :: innerResult), Some result when
                         inner.DeclaringType = typeof<Enumerable> && inner.Name = "SelectMany" && more.Parameters.Count = 1
-                        && (match sequenceRoot items with :? ParameterExpression as p -> obj.ReferenceEquals(p, row) | _ -> false)
+                        && isOfRow (sequenceRoot items)
                         && (singleLambda innerResult).IsSome
                         ->
                         let itemType = ClrTypeHelper.TryGetEnumerableElementType items.Type

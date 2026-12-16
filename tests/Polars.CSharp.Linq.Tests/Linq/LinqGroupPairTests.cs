@@ -72,6 +72,20 @@ public class LinqGroupPairTests
             rows.AsQueryable<X>().GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id && g.Key > 1 select a.Id).ToList());
     }
 
+    /// <summary>Pairs of the items of a list column written with methods, `x.L.SelectMany(a => x.L, ..)`: they were refused.</summary>
+    [Fact]
+    public void Pairs_of_a_list_column_written_with_methods()
+    {
+        Same((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => a * b)).ToList());
+        Same((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => a * b).Where(v => v > 2)).ToList());
+        Same((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => new { x.Id, a, b })).ToList());
+        Same((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L.Where(b => b > a), (a, b) => a + b)).ToList());
+        Same((q, y) => q.SelectMany(x => from a in x.L from b in x.L where a != b select a + b).ToList());
+        using var rows = DataFrame.From<X>(Rows);
+        var plan = ((Kaminari.Samidare.IQueryExplainable)rows.AsQueryable<X>().SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => a * b).Where(v => v > 2))).InspectPlan(true);
+        Assert.False(plan.HasUdf || plan.HasClientProjection || plan.HasClientPredicates || plan.IsFullFallback, plan.FormatReport());
+    }
+
     [Fact]
     public void Pairs_within_a_group()
     {
