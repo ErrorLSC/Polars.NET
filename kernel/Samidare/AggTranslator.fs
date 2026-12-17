@@ -327,7 +327,22 @@ module AggTranslator =
                 targetOf collections
                 |> Option.map (fun lists ->
                     let lists = ListTranslator.asElements collectionSelector.Body.Type lists
-                    let flat = ScalarExpr.Function(ScalarFunction.ListElements, [ through collections.Steps lists ], LogicalType.Unknown)
+                    // Typed where every element is a number of a .NET type that cannot be null (int, double, ..): a backend
+                    // may then reduce each row's list first, which an engine does fast only over lists without nulls.
+                    let elementType =
+                        match ClrTypeHelper.TryGetEnumerableElementType collectionSelector.Body.Type with
+                        | t when t = typeof<sbyte> -> LogicalTypes.Int8
+                        | t when t = typeof<byte> -> LogicalTypes.UInt8
+                        | t when t = typeof<int16> -> LogicalTypes.Int16
+                        | t when t = typeof<uint16> -> LogicalTypes.UInt16
+                        | t when t = typeof<int> -> LogicalTypes.Int32
+                        | t when t = typeof<uint32> -> LogicalTypes.UInt32
+                        | t when t = typeof<int64> -> LogicalTypes.Int64
+                        | t when t = typeof<uint64> -> LogicalTypes.UInt64
+                        | t when t = typeof<float32> -> LogicalTypes.Float32
+                        | t when t = typeof<float> -> LogicalTypes.Float64
+                        | _ -> LogicalType.Unknown
+                    let flat = ScalarExpr.Function(ScalarFunction.ListElements, [ through collections.Steps lists ], elementType)
                     { Selection = None; Steps = []; Elements = { prev.Elements with Scalar = None; Whole = Some flat; AreRows = false } }))
 
     /// The elements of a resolved sequence, after its steps.

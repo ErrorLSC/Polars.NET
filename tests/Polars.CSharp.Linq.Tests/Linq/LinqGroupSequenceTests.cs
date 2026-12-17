@@ -158,50 +158,98 @@ public class LinqGroupSequenceTests
         Assert.Throws<OverflowException>(() => counters.AsQueryable<Counters>().GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Values).Sum()).ToList());
     }
 
-    private record Bag(int Id, int Kind, int?[] Opts, long[] Longs, double[] Reals);
+    private record Bag(int Id, int Kind, int[] Ints, int?[] Opts, long[] Longs, double[] Reals, long?[] Wide = null);
+
+    private static readonly Bag[] Bags =
+    [
+        new(1, 1, [3, 1], [1, null, 3], [long.MaxValue, -2], [0.5, 1.25]), new(2, 1, [], [null, null], [long.MaxValue - 5, 3], []),
+        new(3, 2, [7], [], [], [2.5]), new(4, 3, [-2, 9], [int.MaxValue, -5], [long.MinValue, 7], [-1, double.NaN]),
+        new(5, 3, [4], [-int.MaxValue], [long.MaxValue - 9], [0.25], [long.MaxValue, null]), new(6, 4, [0], [null], [1], [1e300, 1e300], [null, -1]),
+    ];
 
     /// <summary>
-    /// Sums and counts of the elements of a group's lists are each row's list summed or measured, then the rows: null
-    /// elements counted, not summed, the widened sums of int and long as wide as LINQ's.
+    /// Sums, counts and extremes of the elements of a group's lists of numbers that are never null are each row's list
+    /// summed, measured or reduced, then the rows: the widened sums of int and long as wide as LINQ's, Max skipping NaN as
+    /// LINQ's does.
     /// </summary>
     [Fact]
-    public void Sums_and_counts_of_a_groups_list_elements_are_linqs()
+    public void Reductions_of_a_groups_lists_of_numbers_are_linqs()
     {
-        Bag[] bags =
-        [
-            new(1, 1, [1, null, 3], [long.MaxValue, -2], [0.5, 1.25]), new(2, 1, [null, null], [long.MaxValue - 5, 3], []),
-            new(3, 2, [], [], [2.5]), new(4, 3, [int.MaxValue, -5], [long.MinValue, 7], [-1, double.NaN]),
-            new(5, 3, [-int.MaxValue], [long.MaxValue - 9], [0.25]), new(6, 4, [null], [1], [1e300, 1e300]),
-        ];
-        using var frame = DataFrame.From<Bag>(bags);
+        using var frame = DataFrame.From<Bag>(Bags);
         var q = frame.AsQueryable<Bag>();
-        var expected = bags.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Text(new
+        var expected = Bags.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Text(new
         {
             g.Key,
-            Sum = g.SelectMany(x => x.Opts).Sum(),
-            Count = g.SelectMany(x => x.Opts).Count(),
+            Sum = g.SelectMany(x => x.Ints).Sum(),
+            Count = g.SelectMany(x => x.Ints).Count(),
             LongCount = g.SelectMany(x => x.Longs).LongCount(),
             Longs = g.Where(x => x.Id != 2).SelectMany(x => x.Longs).Sum(),
             Reals = g.SelectMany(x => x.Reals).Sum(),
-            Some = g.Where(x => x.Id > 2).SelectMany(x => x.Opts).Count(),
+            Max = g.SelectMany(x => x.Ints).Max(),
+            Min = g.SelectMany(x => x.Ints).Min(),
+            MaxReal = g.SelectMany(x => x.Reals).Max(),
+            Some = g.Where(x => x.Id > 2).SelectMany(x => x.Ints).Count(),
             Any = g.SelectMany(x => x.Reals).Any(),
         }));
         var query = q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new
         {
             g.Key,
-            Sum = g.SelectMany(x => x.Opts).Sum(),
-            Count = g.SelectMany(x => x.Opts).Count(),
+            Sum = g.SelectMany(x => x.Ints).Sum(),
+            Count = g.SelectMany(x => x.Ints).Count(),
             LongCount = g.SelectMany(x => x.Longs).LongCount(),
             Longs = g.Where(x => x.Id != 2).SelectMany(x => x.Longs).Sum(),
             Reals = g.SelectMany(x => x.Reals).Sum(),
-            Some = g.Where(x => x.Id > 2).SelectMany(x => x.Opts).Count(),
+            Max = g.SelectMany(x => x.Ints).Max(),
+            Min = g.SelectMany(x => x.Ints).Min(),
+            MaxReal = g.SelectMany(x => x.Reals).Max(),
+            Some = g.Where(x => x.Id > 2).SelectMany(x => x.Ints).Count(),
             Any = g.SelectMany(x => x.Reals).Any(),
         });
         Assert.Equal(expected, query.ToList().Select(Text));
-        // The lists are summed and measured where they are, never spread into the group's values first.
+        // The lists are reduced where they are, never spread into the group's values first.
         Assert.DoesNotContain("explode", query.Explain());
         // Kind 1's longs add up to about twice long.MaxValue.
         Assert.Throws<OverflowException>(() => q.GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Longs).Sum()).ToList());
+    }
+
+    /// <summary>
+    /// Over lists that hold nulls, and for the Min of floating values (NaN as soon as one is, where the engine's min of a list
+    /// skips it), the elements are a group's values first; their counts are still the lists' lengths.
+    /// </summary>
+    [Fact]
+    public void Reductions_of_a_groups_lists_with_nulls_or_nan_are_linqs()
+    {
+        using var frame = DataFrame.From<Bag>(Bags);
+        var q = frame.AsQueryable<Bag>();
+        var expected = Bags.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Text(new
+        {
+            g.Key,
+            Sum = g.SelectMany(x => x.Opts).Sum(),
+            Max = g.SelectMany(x => x.Opts).Max(),
+            Min = g.SelectMany(x => x.Opts).Min(),
+            MinReal = g.SelectMany(x => x.Reals).DefaultIfEmpty(-9).Min(),
+            Wide = g.SelectMany(x => x.Wide ?? []).Sum(),
+        }));
+        var query = q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new
+        {
+            g.Key,
+            Sum = g.SelectMany(x => x.Opts).Sum(),
+            Max = g.SelectMany(x => x.Opts).Max(),
+            Min = g.SelectMany(x => x.Opts).Min(),
+            MinReal = g.SelectMany(x => x.Reals).DefaultIfEmpty(-9).Min(),
+            Wide = g.SelectMany(x => x.Wide).Sum(),
+        });
+        Assert.Equal(expected, query.ToList().Select(Text));
+        var groups = q.GroupBy(x => x.Kind);
+        Assert.Contains("explode", groups.Select(g => g.SelectMany(x => x.Opts).Sum()).Explain());
+        Assert.Contains("explode", groups.Select(g => g.SelectMany(x => x.Opts).Max()).Explain());
+        Assert.Contains("explode", groups.Select(g => g.SelectMany(x => x.Opts).Min()).Explain());
+        Assert.Contains("explode", groups.Select(g => g.SelectMany(x => x.Reals).Min()).Explain());
+        Assert.Contains("explode", groups.Select(g => g.SelectMany(x => x.Wide).Sum()).Explain());
+        var counts = q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new { g.Key, N = g.SelectMany(x => x.Opts).Count(), Some = g.Where(x => x.Id > 2).SelectMany(x => x.Opts).Count() });
+        Assert.Equal(Bags.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => (g.Key, g.SelectMany(x => x.Opts).Count(), g.Where(x => x.Id > 2).SelectMany(x => x.Opts).Count())),
+            counts.ToList().Select(c => (c.Key, c.N, c.Some)));
+        Assert.DoesNotContain("explode", counts.Explain());
     }
 
     [Fact]

@@ -508,17 +508,25 @@ internal static class PolarsScalarLowerer
     }
 
     /// <summary>
-    /// The sum or count of the elements of the rows' lists (a group's <c>SelectMany</c>) as the sum of each row's list sum
-    /// or length: the same values, several times faster than spreading the lists into a group's values first. Null when the
-    /// aggregation is not one of those.
+    /// The sum, count, max or min of the elements of the rows' lists (a group's <c>SelectMany</c>) as the sum, max or min of
+    /// each row's list sum, length, max or min: the same values, several times faster than spreading the lists into a group's
+    /// values first, for counts always, for the others where the elements are numbers that are never null (the
+    /// <c>ListElements</c> typed): over lists with nulls, of decimals or of texts the engine reduces each list slower. Null
+    /// when the aggregation is not one of those.
     /// </summary>
     private static ExprHandle? TryReduceLists(AggKind kind, ScalarExpr argument) => (kind.Tag, argument) switch
     {
-        (AggKind.Tags.Sum, ScalarExpr.Function { func.IsListElements: true, args: [var lists] }) =>
+        (AggKind.Tags.Sum, ScalarExpr.Function { func.IsListElements: true, args: [var lists], returnType: LogicalType.Arrow }) =>
             PolarsWrapper.Sum(PolarsWrapper.ListSum(LowerPerRow(lists))),
         // A widened element (Sum of int in Int64) is widened in its list, where each row's sum cannot overflow.
-        (AggKind.Tags.Sum, ScalarExpr.Cast { expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists] } } cast) =>
+        (AggKind.Tags.Sum, ScalarExpr.Cast { expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists], returnType: LogicalType.Arrow } } cast) =>
             PolarsWrapper.Sum(PolarsWrapper.ListSum(LowerPerRow(ScalarExpr.NewCast(lists, LogicalType.NewListOf(cast.targetType), cast.isStrict)))),
+        // IR Max skips NaN, as the engine's max of each list does; IR Min (NaN as soon as one is) is the engine's min over
+        // integers only. A null or empty list has none.
+        (AggKind.Tags.Max, ScalarExpr.Function { func.IsListElements: true, args: [var lists], returnType: LogicalType.Arrow }) =>
+            PolarsWrapper.Max(PolarsWrapper.ListMax(LowerPerRow(lists))),
+        (AggKind.Tags.Min, ScalarExpr.Function { func.IsListElements: true, args: [var lists], returnType: LogicalType.Arrow { arrowType: not (FloatType or DoubleType) } }) =>
+            PolarsWrapper.Min(PolarsWrapper.ListMin(LowerPerRow(lists))),
         // Null elements are counted, as LINQ does; a null list has none. The engine's count is an index (UInt32).
         (AggKind.Tags.Count, ScalarExpr.Unary { op.IsIsNotNull: true, expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists] } }) =>
             CastTo(PolarsWrapper.Sum(PolarsWrapper.ListLen(LowerPerRow(lists))), PlDataType.UInt32),
@@ -597,7 +605,7 @@ internal static class PolarsScalarLowerer
             } sum)
         {
             using var int128 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int128);
-            if (!sum.isDistinct && integers is ScalarExpr.Cast { expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists] } } listed)
+            if (!sum.isDistinct && integers is ScalarExpr.Cast { expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists], returnType: LogicalType.Arrow } } listed)
             {
                 // The elements of the rows' lists (TryReduceLists): each row's list summed in Int128, then the rows.
                 using var int128s = PolarsWrapper.NewListType(int128);
