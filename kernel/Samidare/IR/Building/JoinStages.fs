@@ -424,6 +424,25 @@ module internal JoinStages =
                 }.Visit(resSel.Body)
             Some(Expression.Lambda(newBody, [| resSel.Parameters.[0]; rParam |]))
 
+    /// The group of a GroupJoin's row, or a sequence made of it (F#'s `leftOuterJoin .. into xs` holds `xs.DefaultIfEmpty()`).
+    let rec private isOfGroupIn (group: ParameterExpression) (e: Expression) =
+        obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
+        || (match ExpressionPatterns.unwrap e with
+            | :? MethodCallExpression as call when
+                isNull call.Object && call.Arguments.Count > 0 && call.Type <> typeof<string> && typeof<System.Collections.IEnumerable>.IsAssignableFrom call.Type
+                ->
+                isOfGroupIn group call.Arguments.[0]
+            | _ -> false)
+
+    /// Whether a body reads a value of the group (`xs.Count()`), beside holding it (or a sequence of it) as a member.
+    let private readsGroupIn (group: ParameterExpression) (body: Expression) =
+        let held (e: Expression) = if isOfGroupIn group e then Expression.Constant(null, e.Type) :> Expression else e
+        let unheld =
+            { new ExpressionVisitor() with
+                override this.VisitNew node = node.Update(node.Arguments |> Seq.map (held >> this.Visit)) :> Expression
+                override this.VisitMemberAssignment node = node.Update(this.Visit(held node.Expression)) }.Visit body
+        FSharpAst.referencesParameter group unheld
+
     /// The stages of a SelectMany over the group of a GroupJoin, the clauses `before` it (`let n = g.Count() where n > 1`) and
     /// the `tail` after it, as one over the outer rows: the group
     /// is the inner rows that match (`o => inner.Where(b => innerKey(b) == outerKey(o)).OrderBy(..).Take(1)`), and the key of
@@ -450,15 +469,16 @@ module internal JoinStages =
                 override _.VisitMember node =
                     if node.Member.Name = "Key" && not (isNull node.Expression) && isGroup node.Expression then outer else base.VisitMember node
                 override _.VisitParameter p = if isGroup p then matches else p }.Visit body
-        /// Whether a result holds the group itself, as a value of its own.
+        let isOfGroup = isOfGroupIn group
+        /// Whether a result holds the group itself, or a sequence of it, as a value of its own.
         let keepsGroup (body: Expression) =
-            let mutable keeps = isGroup body
+            let mutable keeps = isOfGroup body
             { new ExpressionVisitor() with
                 override _.VisitNew node =
-                    if node.Arguments |> Seq.exists isGroup then keeps <- true
+                    if node.Arguments |> Seq.exists isOfGroup then keeps <- true
                     base.VisitNew node
                 override _.VisitMemberAssignment node =
-                    if isGroup node.Expression then keeps <- true
+                    if isOfGroup node.Expression then keeps <- true
                     base.VisitMemberAssignment node }.Visit body |> ignore
             keeps
         let elementType = ClrTypeHelper.TryGetEnumerableElementType collection.ReturnType
@@ -541,8 +561,27 @@ module internal JoinStages =
                 | LinqStage.Explode(collection, flattenSel) :: next when not clauses.IsEmpty ->
                     tryOverOuterRows innerExpr outerKey innerKey resSelOpt clauses collection flattenSel next
                 | _ -> None)
+        // A result after `from x in xs.DefaultIfEmpty()` that reads the group itself (`xs.Count()`): a join gives each row its
+        // match, not its group; the rows of the outer side with the matches of each read as a subquery do.
+        // F# holds the group in every row after it: only a value read of it counts, there or in a stage after it.
+        let readsGroup =
+            match resSelOpt, tail with
+            // Not where a grouping after it reads the group: the rows of the outer side with their matches are not grouped so.
+            | Some resSel, LinqStage.Explode(_, Some flattenSel) :: after when
+                resSel.Parameters.Count = 2 && flattenSel.Parameters.Count = 2
+                && not (after |> List.exists (function LinqStage.GroupByKey _ | LinqStage.GroupByWithResult _ | LinqStage.GroupByWithElementAndResult _ -> true | _ -> false))
+                ->
+                let group = resSel.Parameters.[1]
+                let result = inlineRows [ inlineRows [ resSel.Parameters.[0]; group ] resSel; flattenSel.Parameters.[1] ] flattenSel
+                let mutable reads = readsGroupIn group result
+                let read (body: Expression) =
+                    if readsGroupIn group body then reads <- true
+                    Some(Expression.Lambda(Expression.Constant 0, Expression.Parameter(typeof<obj>, "__read")))
+                writeOverParts read result after |> ignore
+                reads
+            | _ -> false
         match tail with
-        | LinqStage.Explode(collection, flattenSel) :: nextTail when resSelOpt.IsNone || (tryExtractDefaultIfEmpty collection.Body).IsNone ->
+        | LinqStage.Explode(collection, flattenSel) :: nextTail when resSelOpt.IsNone || (tryExtractDefaultIfEmpty collection.Body).IsNone || readsGroup ->
             match tryOverOuterRows innerExpr outerKey innerKey resSelOpt [] collection flattenSel nextTail with
             | Some stages -> continueWith state rowShape stages
             | None -> continueWith (fallback state) rowShape tail

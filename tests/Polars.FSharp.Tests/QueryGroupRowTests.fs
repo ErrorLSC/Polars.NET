@@ -359,3 +359,11 @@ module QueryGroupRowTests =
         assertNative (fun sales shops -> query { for shop in shops do join g in (query { for s in sales do groupBy s.Shop into g; select g }) on (shop.No = g.Key); select (shop.City, g.Count()) })
         assertNative (fun sales shops -> query { for shop in shops do join g in (query { for s in sales do groupBy s.Shop into g; select g }) on (shop.No = g.Key); where (g.Count() > 1); sortBy (g.Sum(fun s -> s.Price)); select (shop.City, g.Max(fun s -> s.Price)) })
         assertNative (fun sales _ -> query { for t in sales do join g in (query { for s in sales do groupBy s.Shop into g; select g }) on (t.Shop = g.Key); select (t.Id, g.Count()) })
+
+    /// The rows of `leftOuterJoin .. into xs; for x in xs do` read the group (a shop without sales has one, its default),
+    /// as a subquery of the outer rows. It was refused.
+    [<Fact>]
+    let ``The rows of a left outer join read their group`` () =
+        assertNative (fun sales shops -> query { for z in shops do leftOuterJoin x in sales on (z.No = x.Shop) into xs; for x in xs do select (z.City, Seq.length xs) })
+        assertNative (fun sales shops -> query { for z in shops do leftOuterJoin x in (query { for s in sales do where (s.Shop <> 4); select s }) on (z.No = x.Shop) into xs; for x in xs do select (z.City, Seq.length xs, (if isNull (box x) then 0 else x.Id)) })
+        assertNative (fun sales shops -> query { for z in shops do leftOuterJoin x in sales on (z.No = x.Shop) into xs; for x in xs do where (Seq.length xs > 1); select (z.City, x.Id) })

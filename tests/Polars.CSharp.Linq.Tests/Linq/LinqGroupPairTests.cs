@@ -384,4 +384,17 @@ public class LinqGroupPairTests
         Assert.Throws<PolarsPushdownException>(() =>
             names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g.Count() }).ToList());
     }
+
+    /// <summary>
+    /// The rows of a left join's groups (`from x in xs.DefaultIfEmpty()`) beside a value of the whole group (`xs.Count()`): the
+    /// outer rows with the matches of each, the group read as a subquery of them; a row without matches has an empty group.
+    /// It was refused.
+    /// </summary>
+    [Fact]
+    public void The_rows_of_a_left_join_read_their_group()
+    {
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs.DefaultIfEmpty() select new { z.Name, N = xs.Count(), I = x == null ? 0 : x.Id });
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs.DefaultIfEmpty() where xs.Count() != 2 select new { z.Id, S = xs.Sum(v => v.V), D = xs.DefaultIfEmpty().Count() });
+        Native((q, y) => from z in y join x in q.Where(x => x.V > 2) on z.Id equals x.K into xs from x in xs.DefaultIfEmpty() orderby xs.Count() descending, z.Id select new { z.Name, M = xs.Max(v => (int?)v.V) });
+    }
 }

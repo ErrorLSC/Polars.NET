@@ -127,6 +127,8 @@ let ends: End[] =
         J.T(fun q o y l -> query { for x in q do join z in o on (struct (x.M * 1.0m, x.B) = struct (z.M * 1.000m, z.B)); select (x.Id, z.Id) })
         J.T(fun q o y l -> query { for x in q do leftOuterJoin z in o on (x.M = z.M * 0.50m * 2m) into zs; for z in zs do select (x.Id, (if isNull (box z) then None else Some z.Id)) })
         J.T(fun q o y l -> query { for x in q do groupBy (x.M * 1.0m) into g; join z in o on (g.Key = z.M * 1.00m); select (g.Key, g.Count(), z.Id) })
+        // The rows of a left join's groups beside a value of the group.
+        J.T(fun q o y l -> query { for k in y do leftOuterJoin x in q on (k.Id = x.K) into xs; for x in xs do where (Seq.length xs > 1 || k.W.IsSome); select (k.Id, Seq.length xs, (if isNull (box x) then -1 else x.Id)) })
         // The groups of another query as a join's inner side.
         J.T(fun q o y l -> query { for k in y do join g in (query { for z in o do groupBy z.K into g; select g }) on (k.Id = g.Key); where (g.Count() > 1 || k.W.IsSome); select (k.Id, g.Count(), g.Max(fun z -> z.Id)) })
         // A group held in a join's rows, read by the steps after it.
