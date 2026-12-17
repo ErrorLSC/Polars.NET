@@ -177,62 +177,67 @@ public static partial class LinqExtensions
             keyed = keyed.WithColumns([.. elemExprs.Select((e, i) => e.Expr.Alias(elements[i].Temp))]);
         }
 
-        // 5. Native partition via Rust engine directly to DataFrame[]
-        var partitionColumns = singleKeyCol is not null ? [singleKeyCol] : tempKeyCols;
-        var partitions = keyed.PartitionBy(
-            partitionColumns.Select(c => (IntoSelector)c),
-            maintainOrder: true,
-            includeKey: true);
-
-        // 6. Groups in the order their keys first appear (partitions keep that order)
-        var folding = QueryCompiler.MaySelectMissing(source.Expression, elementSelector) ? NullFolding.All : NullFolding.Nested;
-        var groups = new List<PolarsGrouping<TKey, TElement>>(partitions.Length);
-
-        foreach (var partDf in partitions)
+        // 5. The rows in the order of their groups (groups in the order their keys first appear, rows in theirs), and each
+        //    group's key and size: a few passes of the engine, whatever the number of groups (a frame of each group cost
+        //    native calls for each: 50k groups took 7 s).
+        List<string> partitionColumns = singleKeyCol is not null ? [singleKeyCol] : tempKeyCols;
+        string Unused(string name)
         {
-            if (partDf.Height == 0L) continue;
+            while (schema.Contains(name) || partitionColumns.Contains(name)) name = "_" + name;
+            return name;
+        }
+        string rowName = Unused("__polars_lookup_row"), firstName = Unused("__polars_lookup_first"), sizeName = Unused("__polars_lookup_size");
+        IntoExprColumn[] keyColumns = [.. partitionColumns.Select(c => (IntoExprColumn)Polars.Col(c))];
+        using var keyedLazy = keyed.Lazy();
+        using var numbered = keyedLazy.WithRowIndex(rowName);
+        using var withFirst = numbered.WithColumns(Polars.Col(rowName).First().Over(keyColumns).Alias(firstName));
+        using var ordered = withFirst.Sort(firstName, maintainOrder: true);
+        using var trimmed = ordered.Drop(rowName, firstName);
+        var sorted = trimmed.Collect();
+        using var sizes = sorted.GroupBy(keyColumns, maintainOrder: true).Agg(Polars.Len().Alias(sizeName));
+        using var sizeColumn = sizes[sizeName];
+        var groupSizes = sizeColumn.ToArray<uint>();
 
-            TKey key;
-            if (compositeMembers is not null)
-            {
-                // Rebuild the composite key from its member columns, named as the key type's members.
-                using var keyRow = partDf.Head(1);
-                using var keyDf = keyRow.Select(
-                    [.. compositeMembers.Select((m, i) => (IntoExprColumn)Polars.Col(tempKeyCols[i]).Alias(m.Name))]);
-                // The row mapper folds an all-null row to a null object (outer-join semantics); a composite key
-                // is never null, so such a row is the key whose members are all null.
-                key = RowMapper<TKey>.ReadRow(keyDf, 0L) ?? AllNullCompositeKey<TKey>(compositeMembers.Count);
-            }
-            else if (IsHeldEntity(typeof(TKey)))
-            {
-                // An entity key (`t => t.Customer`) is one struct column: read back as the element of an entity is, a
-                // missing one null and a present one whose members are all null the entity.
-                using var keyRow = partDf.Head(1);
-                using var keyDf = keyRow.Select([.. EntityFields<TKey>(Polars.Col(singleKeyCol ?? tempKeyCols[0])).Select(f => (IntoExprColumn)f.Expr.Alias(f.Name))]);
-                using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle, NullFolding.All);
-                key = cursor.ReadRow(0);
-            }
-            else
-            {
-                using var col = partDf[singleKeyCol ?? tempKeyCols[0]];
-                var rawKey = col.GetValue<object>(0L, uncheck: true);
-                if (rawKey is TKey exact) key = exact;
-                else if (rawKey is null && default(TKey) is null) key = default!;
-                else
-                {
-                    // A value held otherwise than as its type (a Guid as bytes, an enum as its name or number): read as the
-                    // rows' values are.
-                    using var keyRow = partDf.Head(1);
-                    using var keyDf = keyRow.Select([Polars.Col(singleKeyCol ?? tempKeyCols[0])]);
-                    using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle);
-                    key = cursor.ReadRow(0);
-                }
-            }
+        // 6. The keys, read once: a composite key from its member columns, an entity's from its struct, a value as the rows'
+        //    values are read.
+        TKey[] keys = new TKey[groupSizes.Length];
+        if (compositeMembers is not null)
+        {
+            using var keyDf = sizes.Select([.. compositeMembers.Select((m, i) => (IntoExprColumn)Polars.Col(tempKeyCols[i]).Alias(m.Name))]);
+            using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle);
+            // The row mapper folds an all-null row to a null object (outer-join semantics); a composite key is never null,
+            // so such a row is the key whose members are all null.
+            for (int i = 0; i < keys.Length; i++) keys[i] = cursor.ReadRow(i) ?? AllNullCompositeKey<TKey>(compositeMembers.Count);
+        }
+        else if (IsHeldEntity(typeof(TKey)))
+        {
+            // An entity key (`t => t.Customer`) is one struct column: read back as the element of an entity is, a missing
+            // one null and a present one whose members are all null the entity.
+            using var keyDf = sizes.Select([.. EntityFields<TKey>(Polars.Col(singleKeyCol ?? tempKeyCols[0])).Select(f => (IntoExprColumn)f.Expr.Alias(f.Name))]);
+            using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle, NullFolding.All);
+            for (int i = 0; i < keys.Length; i++) keys[i] = cursor.ReadRow(i);
+        }
+        else
+        {
+            using var keyDf = sizes.Select([Polars.Col(singleKeyCol ?? tempKeyCols[0])]);
+            using var cursor = DataFrameRowMapper<TKey>.CreateCursor(keyDf.Handle);
+            for (int i = 0; i < keys.Length; i++) keys[i] = cursor.ReadRow(i);
+        }
 
-            var finalDf = elements is not null
-                ? partDf.Select([.. elements.Select(e => (IntoExprColumn)Polars.Col(e.Temp).Alias(e.Name))])
-                : tempKeyCols.Count > 0 ? partDf.Drop([.. tempKeyCols]) : partDf;
-            groups.Add(new PolarsGrouping<TKey, TElement>(key, finalDf, folding));
+        // 7. Groups in the order their keys first appear, each a run of the rows.
+        var finalDf = elements is not null
+            ? sorted.Select([.. elements.Select(e => (IntoExprColumn)Polars.Col(e.Temp).Alias(e.Name))])
+            : tempKeyCols.Count > 0 ? sorted.Drop([.. tempKeyCols]) : sorted;
+        if (!ReferenceEquals(finalDf, sorted)) sorted.Dispose();
+        var folding = QueryCompiler.MaySelectMissing(source.Expression, elementSelector) ? NullFolding.All : NullFolding.Nested;
+        var rows = new GroupedRows<TElement>(finalDf, folding);
+        var groups = new List<PolarsGrouping<TKey, TElement>>(keys.Length);
+        int offset = 0;
+        for (int i = 0; i < keys.Length; i++)
+        {
+            int size = checked((int)groupSizes[i]);
+            groups.Add(new PolarsGrouping<TKey, TElement>(keys[i], rows, offset, size));
+            offset = checked(offset + size);
         }
 
         return new PolarsLookup<TKey, TElement>(groups, comparer);

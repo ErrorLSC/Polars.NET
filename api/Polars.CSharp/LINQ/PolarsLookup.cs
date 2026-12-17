@@ -10,26 +10,18 @@ namespace Polars.CSharp.Linq;
 /// Lightweight, non-ref-struct enumerator for lazy row hydration within a partition DataFrame.
 /// Avoids CS4013 yield/await boundary restrictions on ref structs.
 /// </summary>
-internal sealed class PolarsPartitionEnumerator<TElement> : IEnumerator<TElement>
+internal sealed class PolarsPartitionEnumerator<TElement>(ArrowBatchCursor<TElement> cursor, int offset, int count) : IEnumerator<TElement>
 {
-    private readonly ArrowBatchCursor<TElement> _cursor;
-    private readonly long _height;
-    private long _index = -1L;
+    private int _index = -1;
     private TElement? _current;
-
-    internal PolarsPartitionEnumerator(ArrowBatchCursor<TElement> cursor)
-    {
-        _cursor = cursor;
-        _height = cursor.Length;
-    }
 
     public bool MoveNext()
     {
-        long next = _index + 1L;
-        if (next < _height)
+        int next = _index + 1;
+        if (next < count)
         {
             _index = next;
-            _current = _cursor.ReadRow((int)next);
+            _current = cursor.ReadRow(offset + next);
             return true;
         }
 
@@ -39,54 +31,64 @@ internal sealed class PolarsPartitionEnumerator<TElement> : IEnumerator<TElement
 
     public TElement Current => _current!;
     object? IEnumerator.Current => Current;
-    public void Reset() { _index = -1L; _current = default; }
+    public void Reset() { _index = -1; _current = default; }
     public void Dispose() { }
 }
 
 /// <summary>
-/// Represents a group partition backed by a sliced Polars DataFrame.
+/// The rows of all the groups of a lookup, group after group, and the one cursor its groups read their elements with.
+/// </summary>
+internal sealed class GroupedRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement>(DataFrame frame, NullFolding folding)
+{
+    private ArrowBatchCursor<TElement>? _cursor;
+    private object? _lock;
+
+    public DataFrame Frame => frame;
+
+    public ArrowBatchCursor<TElement> Cursor =>
+        LazyInitializer.EnsureInitialized(ref _cursor, ref _lock, () => DataFrameRowMapper<TElement>.CreateCursor(frame.Handle, folding));
+}
+
+/// <summary>
+/// Represents a group of a lookup: a run of the rows of all its groups.
 /// </summary>
 public sealed class PolarsGrouping<TKey, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement> : IGrouping<TKey, TElement>, IReadOnlyList<TElement>
 {
-    private readonly NullFolding _folding;
-    private ArrowBatchCursor<TElement>? _cursor;
+    private readonly GroupedRows<TElement> _rows;
+    private readonly int _offset;
+    private DataFrame? _frame;
 
     public TKey Key { get; }
 
     /// <summary>
-    /// Gets the underlying partition DataFrame representing this group.
+    /// Gets the DataFrame of this group's rows (a slice of the rows of all the groups, made when first read).
     /// </summary>
-    public DataFrame DataFrame { get; }
+    public DataFrame DataFrame => _frame ??= _rows.Frame.Slice(_offset, (ulong)Count);
 
     /// <summary>
     /// Gets the total number of elements in this group partition in O(1).
     /// </summary>
-    public int Count => checked((int)DataFrame.Height);
-
-    private ArrowBatchCursor<TElement> EnsureCursor()
-        => _cursor ??= DataFrameRowMapper<TElement>.CreateCursor(DataFrame.Handle, _folding);
+    public int Count { get; }
 
     public TElement this[int index]
     {
         get
         {
-            if ((uint)index >= (uint)DataFrame.Height)
-                throw new ArgumentOutOfRangeException(nameof(index), $"Index {index} is out of bounds for partition height {DataFrame.Height}.");
-            return EnsureCursor().ReadRow(index);
+            if ((uint)index >= (uint)Count)
+                throw new ArgumentOutOfRangeException(nameof(index), $"Index {index} is out of bounds for partition height {Count}.");
+            return _rows.Cursor.ReadRow(_offset + index);
         }
     }
 
-    internal PolarsGrouping(TKey key, DataFrame df, NullFolding folding)
+    internal PolarsGrouping(TKey key, GroupedRows<TElement> rows, int offset, int count)
     {
-        _folding = folding;
         Key = key;
-        DataFrame = df;
+        _rows = rows;
+        _offset = offset;
+        Count = count;
     }
 
-    public IEnumerator<TElement> GetEnumerator()
-    {
-        return new PolarsPartitionEnumerator<TElement>(EnsureCursor());
-    }
+    public IEnumerator<TElement> GetEnumerator() => new PolarsPartitionEnumerator<TElement>(_rows.Cursor, _offset, Count);
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 }

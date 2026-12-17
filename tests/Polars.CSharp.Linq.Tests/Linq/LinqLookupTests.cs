@@ -160,4 +160,37 @@ public class LinqLookupTests
         Assert.Contains("The key selector", refusal.Message);
         Assert.Contains("'.AsEnumerable()'", refusal.Message);
     }
+
+    public record LkMany(int Id, int? K, double D);
+
+    /// <summary>
+    /// Many groups, in the order their keys first appear (null and NaN keys among them), each the run of its rows: its
+    /// elements, its count, an element by its index and its DataFrame (2026-12-17: one frame of all the rows, not one each).
+    /// </summary>
+    [Fact]
+    public void Many_Groups_Are_Runs_Of_One_Frame()
+    {
+        LkMany[] rows = [.. Enumerable.Range(0, 20_000).Select(i => new LkMany(i, i % 7 == 0 ? null : (int)((i * 2654435761L) % 3001), i % 11 == 0 ? double.NaN : i % 5))];
+        using var df = DataFrame.From<LkMany>(rows);
+        var lookup = df.AsQueryable<LkMany>().ToLookup(r => r.K);
+        var expected = rows.ToLookup(r => r.K);
+        Assert.Equal(Format(expected), Format(lookup));
+        foreach (var group in lookup)
+        {
+            var own = expected[group.Key].ToArray();
+            Assert.Equal(own.Length, group.Count);
+            Assert.Equal(own[^1], group[group.Count - 1]);
+            Assert.Equal(own.Select(r => r.Id), group.DataFrame["Id"].ToArray<int>());
+            Assert.Throws<ArgumentOutOfRangeException>(() => group[group.Count]);
+        }
+
+        // NaN keys are one group, as in LINQ to Objects; so are the elements a selector makes.
+        var byD = df.AsQueryable<LkMany>().ToLookup(r => r.D, r => r.Id);
+        Assert.Equal(Format(rows.ToLookup(r => r.D, r => r.Id)), Format(byD));
+        foreach (var group in byD)
+        {
+            Assert.Equal(["element"], group.DataFrame.ColumnNames);
+            Assert.Equal(group, group.DataFrame["element"].ToArray<int>());
+        }
+    }
 }
