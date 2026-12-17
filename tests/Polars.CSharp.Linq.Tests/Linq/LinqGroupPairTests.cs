@@ -14,6 +14,8 @@ public class LinqGroupPairTests
     private enum E { C = 0, A = 5, B = 2 }
     private record X(int Id, int K, string N, int V, double D, int? O, E E, char C, int[] L);
     private record Y(int Id, string Name);
+    private record KeyRec(int K, string N);
+    private record Two(int A, int B);
 
     private static readonly X[] Rows =
     [
@@ -374,6 +376,15 @@ public class LinqGroupPairTests
         // A selection that keeps the group (as a let does) reads it where it is made, keys of nulls and NaNs too.
         Native((q, y) => q.GroupBy(x => x.O).Select(g => new { g.Key, G = g }).SelectMany(p => p.G.Where(x => x.V > p.G.Count()), (p, x) => new { p.Key, x.Id }));
         Native((q, y) => q.GroupBy(x => x.D).Select(g => new { g.Key, G = g }).SelectMany(p => p.G, (p, x) => new { p.Key, x.Id }));
+        // A key of a record's members, and keys of one group as grouping has them (nulls, NaNs), joined by another value.
+        Native((q, y) => q.GroupBy(x => new KeyRec(x.K, x.N)).Join(y, g => g.Key.K, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g, (p, x) => new { p.z.Name, x.Id }));
+        Native((q, y) => q.GroupBy(x => x.O).Join(y, g => g.Count(), z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g, (p, x) => new { p.z.Name, x.Id }));
+        Native((q, y) => q.GroupBy(x => x.O).Join(y, g => g.Count(), z => z.Id, (g, z) => new { g, z }).Select(p => new { p.z.Name, C = p.g.Count(x => x.V > p.z.Id) }));
+        Native((q, y) => q.GroupBy(x => x.D).Join(y, g => g.Count(), z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g, (p, x) => new { p.z.Name, x.Id }));
+        Native((q, y) => q.GroupBy(x => x.D).Join(y, g => g.Count(), z => z.Id, (g, z) => new { g, z }).Select(p => new { p.z.Name, C = p.g.Count(x => x.V > p.z.Id) }));
+        // Rows of the other side that meet a group several times.
+        Native((q, y) => q.GroupBy(x => x.K).Join(q, g => g.Key, z => z.K, (g, z) => new { g, z }).SelectMany(p => p.g, (p, x) => new { Z = p.z.Id, x.Id }));
+        Native((q, y) => q.GroupBy(x => x.K).Join(q, g => g.Key, z => z.K, (g, z) => new { g, z }).Select(p => new { p.z.Id, C = p.g.Count(x => x.V > p.z.V) }));
         // The rows of another group each time they are read.
         Refused((q, y) => q.Shuffle().GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g).Select(x => x.Id).ToList());
     }
@@ -399,6 +410,8 @@ public class LinqGroupPairTests
         // A left join: a group it leaves out is null, read where a test says it is there; elsewhere .NET fails, and so is it refused.
         Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count(), M = g != null ? g.Max(x => x.V) : -1, Missing = g == null }));
         Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K).Where(g => g.Count() > 1), z => z.Id, g => g.Key, (z, g) => new { z.Name, S = g == null ? (int?)null : g.Sum(x => x.V) }).Where(p => p.S != null));
+        // In an inner join the group is there.
+        Native((q, y) => y.Join(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count(), There = g != null }));
         Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
             names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g.Count() }).ToList()).Message);
         // A value of the group that reads the outer row is no value of the group alone.
@@ -438,8 +451,24 @@ public class LinqGroupPairTests
         Native((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let n = ks.Count() group n by x.K into h select new { h.Key, S = h.Sum() });
         Native((q, y) => q.GroupBy(x => x.K, x => y.Count(z => z.Id <= x.V)).Select(h => new { h.Key, S = h.Sum() }));
         Native((q, y) => q.GroupBy(x => y.Count(z => z.Id <= x.K), x => x.V).Select(h => new { h.Key, S = h.Sum() }));
+        Native((q, y) => q.GroupBy(x => x.K, x => y.Count(z => z.Id <= x.V), (k, vs) => new { k, S = vs.Sum() }));
+        Native((q, y) => q.GroupBy(x => y.Count(z => z.Id <= x.K), x => x.V, (k, vs) => new { k, S = vs.Sum() }));
+        Native((q, y) => q.GroupBy(x => y.Count(z => z.Id <= x.K)).Select(h => new { h.Key, C = h.Count() }));
         // Groups as the result.
         Same((q, y) => q.GroupBy(x => x.K, x => y.Count(z => z.Id <= x.V)).ToList());
         Same((q, y) => q.GroupBy(x => y.Count(z => z.Id <= x.K)).ToList());
+    }
+
+    /// <summary>
+    /// A count (the engine's u32) in a choice with a literal (`g == null ? 0 : g.Count()`), read into an object a set operation
+    /// compares: the object's int, as a count read directly is. The engine failed ("datatypes of join keys don't match").
+    /// </summary>
+    [Fact]
+    public void A_count_in_a_choice_is_of_its_declared_type()
+    {
+        Native((q, y) => q.GroupBy(x => x.K).Select(g => new { Id = g.Key, n = g.Count() }).Select(p => new { p.Id, G = new Two(p.Id, p.Id == 0 ? 0 : p.n) }).Except(y.Select(z => new { z.Id, G = (Two)null })));
+        Native((q, y) => q.GroupBy(x => x.K).Select(g => Tuple.Create(g.Key, g.Count())).Select(p => new { Id = p.Item1, G = new Two(p.Item1, p.Item1 == 0 ? 0 : p.Item2) }).Except(y.Select(z => new { z.Id, G = (Two)null })));
+        Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, n = g == null ? 0 : g.Count() }).Select(p => new { p.z.Id, G = new Two(p.z.Id, p.n) }).Except(y.Select(z => new { z.Id, G = (Two)null })));
+        Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, n = g != null ? g.Count() : -1 }).Select(p => new { p.z.Id, G = new Two(p.z.Id, p.n) }).Intersect(y.Select(z => new { z.Id, G = new Two(z.Id, -1) })));
     }
 }

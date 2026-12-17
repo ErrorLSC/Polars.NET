@@ -38,6 +38,15 @@ module internal SchemaInference =
     /// branches): as the engine's supertype, decimals of two scales hold both, at the larger scale, also as the elements of
     /// lists and the fields of structs; else the first. A scale the IR reports must never be below one a value has: a
     /// product or quotient widened to it would drop the places the value has beyond it (EnumResolution).
+    /// An integer literal's value.
+    let private (|IntegerLiteral|_|) (value: LiteralValue) : int64 option =
+        match value with
+        | LiteralValue.Int8 v -> Some(int64 v)
+        | LiteralValue.Int16 v -> Some(int64 v)
+        | LiteralValue.Int32 v -> Some(int64 v)
+        | LiteralValue.Int64 v -> Some v
+        | _ -> None
+
     let rec wider (a: LogicalType) (b: LogicalType) : LogicalType =
         match a, b with
         | LogicalType.Unknown, _ -> b
@@ -329,6 +338,15 @@ module internal SchemaInference =
             match inferScalarType schema other with
             | LogicalType.Unknown -> inferScalarType schema none
             | known -> known
+        // An integer literal beside a value of an integer type it fits takes that type, as the engine's literals do
+        // (`g == null ? 0 : count` is the count's u32).
+        | ScalarExpr.Conditional(_, ScalarExpr.Literal(IntegerLiteral value), other)
+        | ScalarExpr.Conditional(_, other, ScalarExpr.Literal(IntegerLiteral value)) when
+            (let t = inferScalarType schema other
+             (t = LogicalTypes.Int64) || (t = LogicalTypes.Int32 && value >= int64 Int32.MinValue && value <= int64 Int32.MaxValue)
+             || (t = LogicalTypes.UInt64 && value >= 0L) || (t = LogicalTypes.UInt32 && value >= 0L && value <= int64 UInt32.MaxValue))
+            ->
+            inferScalarType schema other
         | ScalarExpr.Conditional(_, ifTrue, ifFalse) -> wider (inferScalarType schema ifTrue) (inferScalarType schema ifFalse)
 
         | ScalarExpr.Coalesce exprs ->

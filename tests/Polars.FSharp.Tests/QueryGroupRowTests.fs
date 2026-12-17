@@ -14,6 +14,7 @@ type SaleLevel =
 type SaleRow = { Id: int; Shop: int; Item: string; Price: int; Rate: float; Level: SaleLevel }
 type ShopRow = { No: int; City: string }
 type SaleTop = { Best: int; Count: int }
+type ShopItemKey = { FK: int; FI: string }
 
 /// A row that holds a tuple.
 type PairedSale = { Id: int; Pair: int * string }
@@ -384,3 +385,4 @@ module QueryGroupRowTests =
     let ``The rows of a group after a join of groups`` () =
         assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join z in shops on (g.Key = z.No); for x in g do select (z.City, x.Id) })
         assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join z in shops on (g.Key = z.No); select (z.City, g.Count(fun x -> x.Price > z.No)) })
+        assertNative (fun sales shops -> query { for x in sales do groupBy { FK = x.Shop; FI = x.Item } into g; join z in shops on (g.Key.FK = z.No); for y in g do select (z.City, y.Id) })

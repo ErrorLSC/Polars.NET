@@ -228,7 +228,7 @@ module internal GroupRows =
         let types = [| for e in held -> e.Type |]
         if types.Length >= 1 && types.Length <= 7 then
             let rowType = Type.GetType($"System.Tuple`{types.Length}").MakeGenericType types
-            Some(rowType, Expression.New(rowType.GetConstructor types, held, [| for i in 1 .. types.Length -> rowType.GetProperty($"Item{i}") :> MemberInfo |]) :> Expression)
+            Some(rowType, Expression.New(rowType.GetConstructor types, held) :> Expression)
         else
             rowOf held
 
@@ -420,7 +420,9 @@ module internal GroupRows =
                         let isMissing (isEqual: bool) =
                             let missing = Expression.Equal(row, Expression.Constant(null, rowType)) :> Expression
                             if isEqual then missing else Expression.Not missing :> Expression
-                        let over (body: Expression) = values.Write (fun i _ -> item i) (fun p -> p :> Expression) (tests isMissing body)
+                        // An inner join's group is there.
+                        let answer = if isLeft then isMissing else fun isEqual -> Expression.Constant(not isEqual) :> Expression
+                        let over (body: Expression) = values.Write (fun i _ -> item i) (fun p -> p :> Expression) (tests answer body)
                         match over keyBody, over resultBody with
                         | Some key, Some body ->
                             let selector = Expression.Lambda(make, group)

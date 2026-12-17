@@ -72,6 +72,10 @@ public static class Joins
         B(s => from x in s.Q join t in s.Q.GroupBy(x => new { x.K, x.B }).Select(g => new GSum(g.Key.K, g.Count(), g.Sum(x => x.D), g.Key.B ? 1 : 0)) on new { x.K, B = x.B ? 1 : 0 } equals new { K = t.K ?? -1, B = t.M ?? -1 } select new R4(x, null, null, null, t)),
         // The rows of a group held in a join's rows, and a value of it that reads the other side.
         B(s => from g in s.Q.GroupBy(x => x.K) join k in s.Y on g.Key equals k.Id from x in g where x.D > g.Count(z => z.Id > k.Id) select new R4(x, k, null, null, new GSum(g.Key, g.Count(z => z.N > k.W), g.Sum(z => z.D), g.Max(z => z.N)))),
+        // A grouping that reads the group of a left join.
+        B(s => from x in s.Q join k in s.Y on x.K equals k.Id into ks from k in ks.DefaultIfEmpty() group new { x, n = ks.Count() } by x.K into h select new R4(h.OrderBy(e => e.x.Id).First().x, null, null, null, new GSum(h.Key, h.Sum(e => e.n), h.Sum(e => e.x.D), h.Max(e => e.x.N)))),
+        // A LeftJoin of groups, read where it is there.
+        B(s => s.Y.LeftJoin(s.Q.GroupBy(x => x.K), k => k.Id, g => g.Key, (k, g) => new { k, n = g == null ? 0 : g.Count(), m = g == null ? null : g.Max(z => z.N) }).Join(s.Q, p => p.k.Id, x => x.K, (p, x) => new R4(x, p.k, null, null, new GSum(p.k.Id, p.n, 0, p.m)))),
         // Pairs within a group whose step reads the group.
         B(s => s.Q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id && (g.Count() > 2 || g.Key == 1) select new R4(a, null, b, null, new GSum(g.Key, g.Count(), g.Sum(z => z.D), g.Max(z => z.N))))),
         // The rows of a left join's groups beside a value of the group.

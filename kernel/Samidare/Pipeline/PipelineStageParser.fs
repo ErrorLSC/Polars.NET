@@ -1089,11 +1089,14 @@ module internal PipelineStageParser =
                     if ClrTypeHelper.IsScalarType key.ReturnType then
                         [ ExpressionPatterns.sameKeyValue keyOf groupKey ]
                     else
-                        match ExpressionPatterns.unwrap keyOf with
-                        | :? NewExpression as made when made.Arguments.Count > 0 && made.Arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type) ->
-                            [ for i in 0 .. made.Arguments.Count - 1 ->
-                                let name = if isNull made.Members then $"Item{i + 1}" else made.Members.[i].Name
-                                ExpressionPatterns.sameKeyValue made.Arguments.[i] (ExpressionPatterns.memberNamed groupKey name) ]
+                        // A key built of single values (an anonymous object, a tuple, a record): member by member, each a member of
+                        // the key's type.
+                        let isMemberOfKey (name: string) =
+                            let flags = BindingFlags.Public ||| BindingFlags.Instance
+                            not (isNull (key.ReturnType.GetProperty(name, flags))) || not (isNull (key.ReturnType.GetField(name, flags)))
+                        match tryExtractMemberBindings (ExpressionPatterns.unwrap keyOf) with
+                        | Some(_ :: _ as members) when members |> List.forall (fun (name, value) -> ClrTypeHelper.IsScalarType value.Type && isMemberOfKey name) ->
+                            [ for name, value in members -> ExpressionPatterns.sameKeyValue value (ExpressionPatterns.memberNamed groupKey name) ]
                         | _ -> [ None ]
                 if conditions |> List.forall Option.isSome then
                     let condition = conditions |> List.map Option.get |> List.reduce (fun a b -> Expression.AndAlso(a, b))
