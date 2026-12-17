@@ -64,7 +64,7 @@ module internal ScopeNavigation =
             true
         else
             let memberName = m.Name
-            // A list of single values (an array, a List<T>, an F# list of numbers, texts, dates..) is one column, not a
+            // A list (an array, a List<T>, an F# list of numbers, texts, dates.. or of objects, structs) is one column, not a
             // scope to navigate: only objects, groups and other sequences are.
             let isListOfValues (t: Type) =
                 let element =
@@ -72,7 +72,9 @@ module internal ScopeNavigation =
                     elif t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.List<_>> || t.GetGenericTypeDefinition() = typedefof<list<_>>) then
                         t.GetGenericArguments().[0]
                     else null
-                not (isNull element) && (element = typeof<string> || ClrTypeHelper.IsScalarType element)
+                not (isNull element)
+                && (element = typeof<string> || ClrTypeHelper.IsScalarType element
+                    || element <> typeof<obj> && isNull (ClrTypeHelper.TryGetEnumerableElementType element))
             let isNonScalarMember =
                 match m with
                 | :? PropertyInfo as p -> not (ClrTypeHelper.IsScalarType p.PropertyType) && not (isListOfValues p.PropertyType)

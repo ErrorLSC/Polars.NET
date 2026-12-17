@@ -240,6 +240,8 @@ module internal GroupByPlanning =
                 match e with
                 | MemberAccess(:? ParameterExpression as p, mem) when p.Name = keyParam.Name ->
                     Some(ScalarExpr.Column mem.Name)
+                // A list written out of objects (an F# list of records; arrays are refused as keys before).
+                | _ when (ListTranslator.tryObjectListLiteral (ExpressionPatterns.unwrap e)).IsSome -> EntityPacking.tryTranslateMember keyCtx basePlan e
                 | _ -> None
 
         let keyPairsOpt: (string * Expression) list option =

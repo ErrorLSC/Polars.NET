@@ -70,9 +70,8 @@ module internal ListTranslator =
         if clrType = typeof<byte[]> then ScalarExpr.Cast(list, LogicalType.ListOf LogicalTypes.UInt8, true) else list
 
     /// A list written out in a query, as its element type and items: C#'s `new[] { a, b }` and `new List<T> { a, b }`, F#'s
-    /// `[ a; b ]` (Cons cells ending in Empty) and `[| a; b |]`. Only of single values (not bytes: a `byte[]` is a binary
-    /// value; not collections: an engine would concatenate them; not enums, whose layout is the column's).
-    let internal tryListLiteral (expr: Expression) : (Type * Expression list) option =
+    /// `[ a; b ]` (Cons cells ending in Empty) and `[| a; b |]`.
+    let internal tryListItems (expr: Expression) : (Type * Expression list) option =
         let isFSharpList (t: Type) = not (isNull t) && t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<_>>
         let rec fsharpItems (e: Expression) (items: Expression list) =
             match e with
@@ -108,12 +107,26 @@ module internal ListTranslator =
                 Some((if c.Type.IsArray then c.Type.GetElementType() else c.Type.GetGenericArguments().[0]), [])
             | _ -> None
         literal
+
+    /// A list written out of single values (not bytes: a `byte[]` is a binary value; not collections: an engine would
+    /// concatenate them; not enums, whose layout is the column's): its element type and items.
+    let internal tryListLiteral (expr: Expression) : (Type * Expression list) option =
+        tryListItems expr
         |> Option.filter (fun (element, _) ->
             let core = ClrTypeHelper.UnwrapCoreType element
             (element = typeof<string> || ClrTypeHelper.IsScalarType element)
             && not core.IsEnum
             && core <> typeof<byte>
             && (LogicalTypes.tryOfClrType element).IsSome)
+
+    /// A list written out of objects (records, classes, anonymous objects, tuples): its element type and items.
+    let internal tryObjectListLiteral (expr: Expression) : (Type * Expression list) option =
+        tryListItems expr
+        |> Option.filter (fun (element, _) ->
+            not (ClrTypeHelper.IsScalarType element)
+            && element <> typeof<obj>
+            && isNull (ClrTypeHelper.TryGetEnumerableElementType element)
+            && not (element.IsGenericType && (element.GetGenericTypeDefinition() = typedefof<option<_>> || element.GetGenericTypeDefinition() = typedefof<voption<_>>)))
 
     /// A dictionary is enumerable but keyed: `d[k]` and `d.Count` are not list operations.
     let internal isDictionary (t: Type) =
@@ -145,6 +158,83 @@ module internal ListTranslator =
         && not (typeof<System.Text.RegularExpressions.MatchCollection>.IsAssignableFrom t)
         && not (isDictionary t)
         && (t.IsArray || typeof<System.Collections.IEnumerable>.IsAssignableFrom t)
+
+    /// A list function over a list written out of objects, whose lambda reads members of its element only
+    /// (`new[] { new P(x.A, x.S), new P(x.B, "k") }.Max(e => e.V)`), as the function over the values the lambda gives for
+    /// each (`new[] { x.A, x.B }.Max()`): the objects are never made. Each object built in place of members it keeps (an
+    /// anonymous object, a tuple, a record whose constructor keeps its arguments, an object of its setters), or one of
+    /// constants evaluated before.
+    let internal tryUnfoldObjectList (expr: Expression) : Expression option =
+        match expr with
+        | :? MethodCallExpression as call when
+            isNull call.Object && call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count = 2
+            ->
+            match tryObjectListLiteral (ExpressionPatterns.unwrap call.Arguments.[0]), ExpressionPatterns.unwrap call.Arguments.[1] with
+            | Some(element, (_ :: _ as items)), (:? LambdaExpression as lam) when lam.Parameters.Count = 1 ->
+                let membersOf (item: Expression) =
+                    let keeps =
+                        match ExpressionPatterns.unwrap item with
+                        | :? NewExpression as made ->
+                            ScopeNavigation.isTupleOrAnonType made.Type
+                            || not (isNull made.Constructor) && ConstructorMembers.keepsArguments made.Constructor = Some true
+                        | :? MemberInitExpression as init -> init.NewExpression.Arguments.Count = 0
+                        | :? MethodCallExpression as made -> RowExpressions.buildsTuple made
+                        // An object of constants, already evaluated: its members' values.
+                        | :? ConstantExpression as c -> not (isNull c.Value)
+                        | _ -> false
+                    match ExpressionPatterns.unwrap item with
+                    // A tuple of constants: its items (fields, which the bindings of an object's properties leave out).
+                    | :? ConstantExpression as c when (c.Value :? System.Runtime.CompilerServices.ITuple) && c.Type.IsGenericType ->
+                        let tuple = c.Value :?> System.Runtime.CompilerServices.ITuple
+                        let types = c.Type.GetGenericArguments()
+                        if tuple.Length > 7 then None
+                        else Some(Map.ofList [ for i in 0 .. tuple.Length - 1 -> $"Item{i + 1}", Expression.Constant(tuple.[i], types.[i]) :> Expression ])
+                    | unwrapped when keeps -> RowExpressions.tryExtractMemberBindings unwrapped |> Option.map Map.ofList
+                    | _ -> None
+                let parameter = lam.Parameters.[0]
+                // The lambda's body for one object: each member it reads, that object's argument; None where it reads the
+                // element otherwise, or a member the object was not given.
+                let bodyFor (members: Map<string, Expression>) =
+                    let mutable whole = false
+                    let visitor =
+                        { new ExpressionVisitor() with
+                            override _.VisitMember(node: MemberExpression) =
+                                if obj.ReferenceEquals(node.Expression, parameter) then
+                                    match members.TryFind node.Member.Name with
+                                    | Some value when value.Type = node.Type -> value
+                                    | Some value -> Expression.Convert(value, node.Type) :> Expression
+                                    | None -> whole <- true; node :> Expression
+                                else base.VisitMember node
+                            override _.VisitParameter(node: ParameterExpression) =
+                                if obj.ReferenceEquals(node, parameter) then whole <- true
+                                node :> Expression }
+                    let body = visitor.Visit lam.Body
+                    if whole then None else Some body
+                let bodies = items |> List.map (membersOf >> Option.bind bodyFor)
+                if element = parameter.Type && bodies |> List.forall Option.isSome then
+                    let values = Expression.NewArrayInit(lam.ReturnType, bodies |> List.map Option.get) :> Expression
+                    let sequence = typedefof<System.Collections.Generic.IEnumerable<_>>.MakeGenericType lam.ReturnType
+                    let enumerable (name: string) (arguments: Expression list) =
+                        typeof<System.Linq.Enumerable>.GetMethods()
+                        |> Seq.filter (fun m -> m.Name = name && m.GetParameters().Length = arguments.Length)
+                        |> Seq.choose (fun m ->
+                            let m = if m.IsGenericMethodDefinition then (if m.GetGenericArguments().Length = 1 then (try Some(m.MakeGenericMethod lam.ReturnType) with _ -> None) else None) else Some m
+                            m |> Option.filter (fun m ->
+                                let ps = m.GetParameters()
+                                ps.[0].ParameterType = sequence
+                                && Seq.forall2 (fun (p: Reflection.ParameterInfo) (a: Expression) -> p.ParameterType.IsAssignableFrom a.Type) ps.[1..] arguments.Tail))
+                        |> Seq.tryHead
+                        |> Option.map (fun m -> Expression.Call(m, arguments) :> Expression)
+                    let itself = let v = Expression.Parameter(lam.ReturnType, "v") in Expression.Lambda(v, v) :> Expression
+                    match call.Method.Name with
+                    | "Select" -> Some values
+                    | "Sum" | "Average" | "Min" | "Max" -> enumerable call.Method.Name [ values ]
+                    | "Count" | "Any" | "All" when lam.ReturnType = typeof<bool> -> enumerable call.Method.Name [ values; itself ]
+                    | _ -> None
+                else
+                    None
+            | _ -> None
+        | _ -> None
 
     /// One element taken out of a list: `l[i]`, `l.First()`, `l.Last()`, `l.ElementAt(i)` (and their OrDefault forms).
     let internal isTakenFromList (e: Expression) =

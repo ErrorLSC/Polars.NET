@@ -134,6 +134,9 @@ module internal ProjectionExtraction =
             | _ when isEntity && ListTranslator.isTakenFromList unwrappedBody && not (Array.isEmpty (ClrTypeHelper.GetModelProperties unwrappedBody.Type)) ->
                 let element = ExprTranslator.tryTranslateToScalar ctx unwrappedBody
                 if EntityPacking.hasTellingMember unwrappedBody.Type then element |> Option.map membersOf else element |> Option.map withPresence
+            // A list written out of objects: one list column of their structs.
+            | _ when (ListTranslator.tryObjectListLiteral unwrappedBody).IsSome ->
+                EntityPacking.tryTranslateMember ctx plan unwrappedBody |> Option.map (fun s -> [ "value", s ])
             // The whole element of a subquery: the row would be one struct column, not the element's members.
             | _ when isSubqueryElement body -> None
             // No entity (`(Line)null`): rows without members, missing by their presence marker.

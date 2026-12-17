@@ -342,4 +342,12 @@ let ends: End[] =
         Q.T(fun q o y -> query { for x in q do where (x.M * 1.0m = 1.50m); select x.Id })
         Q.T(fun q o y -> query { for x in q do select (struct (x.Id, {| K = x.K; N = x.N |})) })
         Q.T(fun q o y -> query { for x in q do select (x.Id, Set.ofList [ x.Day; DateOnly(2024, 2, 1) ], [ x.E; Level.Mid ]) })
+        // Lists of records, anonymous records and tuples made in a query, then read.
+        Q.T(fun q o y -> query { for x in q do select (x.Id, [ { X = x.K; Y = x.T }; { X = x.Id; Y = None } ]) })
+        Q.T(fun q o y -> query { for x in q do select [| {| K = x.K; N = x.N |}; {| K = 0; N = Some x.Id |} |] })
+        Q.T(fun q o y -> query { for x in q do select (x.Id, [ (x.K, x.S); (x.Id, "k") ]) })
+        Q.T(fun q o y -> query { for x in q do select ([ { X = x.K; Y = x.T }; { X = x.Id; Y = None } ] |> List.sumBy (fun p -> p.X)) })
+        Q.T(fun q o y -> query { for x in q do let ps = [ { X = x.K; Y = x.T }; { X = x.Id; Y = Some x.S } ] in where (ps |> List.exists (fun p -> p.Y = Some "1")); select (x.Id, ps) })
+        Q.T(fun q o y -> query { for x in q do groupBy [ { X = x.K; Y = None } ] into g; select (g.Key, g.Count()) })
+        Q.T(fun q o y -> query { for x in q do select [ { X = x.K; Y = x.T } ]; distinct })
     |]

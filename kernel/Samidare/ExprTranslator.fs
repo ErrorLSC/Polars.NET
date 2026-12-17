@@ -29,6 +29,7 @@ module internal ExprTranslator =
     /// translated 2^k times.
     let private (|ListLiteral|_|) (expr: Expression) = ListTranslator.tryListLiteral expr
     let private (|SpanAsEnumerable|_|) (expr: Expression) = ListTranslator.tryAsEnumerableCall expr
+    let private (|ObjectListUnfold|_|) (expr: Expression) = ListTranslator.tryUnfoldObjectList expr
 
     /// A member of an object a list holds (a record, a class, an anonymous object or a tuple: a struct element): of the
     /// element a list function's lambda is given (`e.V` in `x.L.Count(e => e.V > 2)`), of one taken out of a list
@@ -102,6 +103,8 @@ module internal ExprTranslator =
             // 1. Regex operations
             | RegexInvocation invocation -> RegexTranslator.translateRegexInvocation eval ctx invocation
 
+            // 1a. A list function over objects written out in place: the function over the values its lambda reads.
+            | ObjectListUnfold unfolded -> eval ctx unfolded
             // 1b. Row-level List / Array method or property invocations
             | ListInvocation invocation -> ListTranslator.translateListInvocation eval ctx invocation
             // A span method over an array or list (`array.Max()` in C# 14) as Enumerable's.

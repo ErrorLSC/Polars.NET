@@ -321,6 +321,8 @@ module internal EntityPacking =
 
     let private isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
 
+    let private (|ObjectListLiteral|_|) (e: Expression) = ListTranslator.tryObjectListLiteral e
+
     /// Whether an object a `let` names is there in every row, and of plain members: built in place by a constructor that keeps its arguments (`new Y(x.Id, "a")`), or one
     /// of objects that are (`k ?? new Y(0, "-")`, `k == null ? new Y(0, "-") : k`). The row holds it as its members' values,
     /// each `(value).Member`; an object that may be null is not one (its members' nulls would read as an object of nulls).
@@ -411,6 +413,21 @@ module internal EntityPacking =
                         |> List.map (fun (name, value) -> translate ctx cols nullExtended value |> Option.map (fun (s, _) -> ScalarExpr.Alias(ofDeclaredType cols.Value value.Type s, name)))
                     if fields |> List.forall Option.isSome then
                         Some(ScalarExpr.Function(ScalarFunction.AsStruct, fields |> List.map Option.get, LogicalType.Unknown), true)
+                    else
+                        None
+                // A list written out of objects (`new[] { new P(x.A), new P(x.B) }`, F#'s `[ { V = x.A }; .. ]`): a list of
+                // their structs, a null item a null one. (An empty one is a constant, made in .NET.)
+                | ObjectListLiteral(_, (_ :: _ as items)) ->
+                    let item (i: Expression) =
+                        if isNullConstant i then
+                            Some(ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Null))
+                        else
+                            // An object, or one a row holds in a struct column (`x.Address`), read as that column.
+                            let readFromRow = match ExpressionPatterns.unwrap i with :? MemberExpression | :? ParameterExpression -> true | _ -> false
+                            translate ctx cols nullExtended i |> Option.filter (fun (_, isObject) -> isObject || readFromRow) |> Option.map fst
+                    let translated = items |> List.map item
+                    if translated |> List.forall Option.isSome then
+                        Some(ScalarExpr.Function(ScalarFunction.ListOf, List.map Option.get translated, LogicalType.Unknown), true)
                     else
                         None
                 | _ when isChoice e -> translateChoice ctx cols nullExtended e |> Option.orElseWith (fun () -> ExprTranslator.tryTranslateToScalar ctx expr) |> Option.map (fun s -> s, true)

@@ -257,6 +257,14 @@ public static class Scalars
         F((decimal m, decimal n) => new[] { m, n }.Sum()), F((decimal m, decimal n) => new[] { m, n, 0.125m }.Max()), F((string s, string t) => string.Join("|", new[] { s, t })),
         F((string s, string n) => new List<string> { s, n }.Contains("a")), F((string s, string n) => new[] { s, n }.Count(w => w == null)), F((DateOnly d, DateOnly e) => new[] { d, e }.Max()),
         F((bool b, bool c) => new[] { b, c }.Count(v => v)), F((Guid g, Guid h) => new[] { g, h, Guid.Empty }.Contains(g)), F((DateTime t, DateTime u) => new[] { t, u }.Min()),
+        // Lists written out of objects, taken apart by list operations over their members
+        F((int a, int b, string s) => new[] { new { V = a, W = s }, new { V = b, W = "k" } }.Max(e => e.V)),
+        F((int a, string s, string t) => new[] { new { V = a, W = s }, new { V = 2, W = t } }.Count(e => e.W == null || e.V > 1)),
+        F((int a, int? n) => new[] { new { V = a, N = n }, new { V = 2, N = (int?)null } }.Sum(e => e.N ?? e.V)),
+        F((decimal m, decimal n) => new[] { new { M = m }, new { M = n }, new { M = 0.125m } }.Max(e => e.M)),
+        F((string s, string t) => string.Join(",", new[] { ValueTuple.Create(s, 1), ValueTuple.Create(t, 2) }.Select(e => e.Item1))),
+        F((double d, double e) => new[] { ValueTuple.Create(d, e), ValueTuple.Create(e, d) }.Any(p => p.Item1 < p.Item2)),
+        F((DateOnly d, int a) => new[] { new { D = d, A = a }, new { D = d.AddDays(1), A = 0 } }.Min(e => e.D)),
     ];
 
     /// <summary>The kinds of values, each with its columns and some constants.</summary>
