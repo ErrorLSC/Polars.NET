@@ -232,14 +232,68 @@ module internal GroupRows =
         else
             rowOf held
 
+    /// `g == null` or `g != null` of the group (F#'s `isNull g` once rewritten): Some true for the first.
+    let private (|NullTestOf|_|) (group: ParameterExpression) (e: Expression) =
+        let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
+        let isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
+        match e with
+        | :? BinaryExpression as b when (b.NodeType = ExpressionType.Equal || b.NodeType = ExpressionType.NotEqual)
+                                       && (isGroup b.Left && isNullConstant b.Right || isGroup b.Right && isNullConstant b.Left) ->
+            Some(b.NodeType = ExpressionType.Equal)
+        | _ -> None
+
+    /// Whether a body reads the values of a group a left join may leave out (null) only where a null test says it is there
+    /// (`g == null ? 0 : g.Count()`): .NET fails on the others.
+    let private readsOnlyWhereThere (group: ParameterExpression) (body: Expression) : bool =
+        let mutable isGuarded = true
+        // Whether the condition being true (`g != null && ..`), or false (`g == null || ..`), says the group is there.
+        let rec thereIfTrue (e: Expression) =
+            match e with
+            | NullTestOf group isEqual -> not isEqual
+            | :? BinaryExpression as b when b.NodeType = ExpressionType.AndAlso -> thereIfTrue b.Left || thereIfTrue b.Right
+            | _ -> false
+        let rec thereIfFalse (e: Expression) =
+            match e with
+            | NullTestOf group isEqual -> isEqual
+            | :? BinaryExpression as b when b.NodeType = ExpressionType.OrElse -> thereIfFalse b.Left || thereIfFalse b.Right
+            | _ -> false
+        let rec guard (isThere: bool) (e: Expression) =
+            match e with
+            | null -> ()
+            | :? ConditionalExpression as c ->
+                guard isThere c.Test
+                guard (isThere || thereIfTrue c.Test) c.IfTrue
+                guard (isThere || thereIfFalse c.Test) c.IfFalse
+            // The right side runs only where the left one is true (&&) or false (||).
+            | :? BinaryExpression as b when b.NodeType = ExpressionType.AndAlso ->
+                guard isThere b.Left
+                guard (isThere || thereIfTrue b.Left) b.Right
+            | :? BinaryExpression as b when b.NodeType = ExpressionType.OrElse ->
+                guard isThere b.Left
+                guard (isThere || thereIfFalse b.Left) b.Right
+            | NullTestOf group _ -> ()
+            | _ when not isThere && (isKeyOf group e || isValueOfGroup group e) -> isGuarded <- false
+            | _ ->
+                { new ExpressionVisitor() with
+                    override _.Visit node =
+                        if obj.ReferenceEquals(node, e) then base.Visit node
+                        else
+                            guard isThere node
+                            node }.Visit e |> ignore
+        guard false body
+        isGuarded
+
     /// The values of a group (its key, aggregates) that bodies read, each in one place: `write` puts `place i` for the i-th
     /// value, collecting it unless frozen; None where a body still reads the group in another way.
     type private GroupValues(group: ParameterExpression) =
         let values = ResizeArray<Expression>()
         member val IsFrozen = false with get, set
+        /// Whether `g == null` is a value too (a left join's group, which the row of its values tells).
+        member val ReadsNullTests = false with get, set
         member _.Values = List.ofSeq values
         member this.Write (place: int -> Expression -> Expression) (other: ParameterExpression -> Expression) (body: Expression) : Expression option =
             let mutable isKnown = true
+            let readsNullTests = this.ReadsNullTests
             let placeOf (e: Expression) =
                 match values.FindIndex(fun known -> known.Type = e.Type && ExpressionEqualityComparer.Instance.Equals(known, e)) with
                 | -1 when not this.IsFrozen ->
@@ -278,6 +332,7 @@ module internal GroupRows =
                                 else Expression.New(made, values, [ for name in names -> made.DeclaringType.GetProperty name :> MemberInfo ]) :> Expression
                             | None -> value node
                         | _ when isKeyOf group node || isValueOfGroup group node -> value node
+                        | NullTestOf group _ when readsNullTests -> value node
                         | _ -> base.Visit node
                     override _.VisitParameter p = if obj.ReferenceEquals(p, group) then p else other p }.Visit body
             if isKnown && not (FSharpAst.referencesParameter group written) then Some written else None
@@ -288,10 +343,20 @@ module internal GroupRows =
     /// the stages then read as members. None where a stage reads the group whole (`select p.g`, `from x in p.g`); a value that
     /// reads another row (`p.g.Count(x => x.V > p.z.V)`) is no value of the group alone, which the lifting of the result
     /// refuses.
-    let private carryResult (result: LambdaExpression) (groupAt: int) (rest: LinqStage list) : (LambdaExpression * LinqStage list) option =
+    /// A left join's group (`mayMiss`) carries its null tests as values too, and `unguarded` tells a stage that reads it
+    /// where it may be null. None too where a stage reads a parameter of `unread` (the groups of a group join).
+    let private carryResult
+        (result: LambdaExpression)
+        (groupAt: int)
+        (rest: LinqStage list)
+        (mayMiss: bool)
+        (unguarded: bool ref)
+        (unread: ParameterExpression list)
+        : (LambdaExpression * LinqStage list) option =
         let group = result.Parameters.[groupAt]
         let others = result.Parameters |> Seq.indexed |> Seq.filter (fun (i, _) -> i <> groupAt) |> Seq.map snd |> List.ofSeq
         let values = GroupValues group
+        values.ReadsNullTests <- mayMiss
         // A value of all the rows (`s.Average().Over(1)`, `Rank`, `Shift` of the public API) in a `let` that the stages after
         // it read where they stand: past the join and the conditions, which change the rows it is of. Refused.
         let readsAllRows (body: Expression) =
@@ -303,7 +368,8 @@ module internal GroupRows =
             reads
         // First the values the stages read; then the stages over the row made of them.
         let collect (body: Expression) =
-            if readsAllRows body then None
+            if mayMiss && not (readsOnlyWhereThere group body) then unguarded.Value <- true
+            if readsAllRows body || unread |> List.exists (fun p -> FSharpAst.referencesParameter p body) then None
             else
             values.Write (fun i e -> Expression.Parameter(e.Type, $"__carried{i}")) (fun p -> p :> Expression) body
             |> Option.map (fun body -> Expression.Lambda(body, Expression.Parameter(typeof<obj>, "__carriedRow")))
@@ -325,39 +391,42 @@ module internal GroupRows =
     let private tryCarry (reader: LinqStage) (rest: LinqStage list) : (LinqStage * LinqStage list) option =
         match reader with
         | LinqStage.Join(m, inner, outerKey, innerKey, Some result) when holdsGroup result.Parameters.[0] result.Body ->
-            carryResult result 0 rest |> Option.map (fun (result, rest) -> LinqStage.Join(m, inner, outerKey, innerKey, Some result), rest)
+            carryResult result 0 rest false (ref false) [] |> Option.map (fun (result, rest) -> LinqStage.Join(m, inner, outerKey, innerKey, Some result), rest)
         | LinqStage.Project l when l.Parameters.Count = 1 && holdsGroup l.Parameters.[0] l.Body ->
-            carryResult l 0 rest |> Option.map (fun (l, rest) -> LinqStage.Project l, rest)
+            carryResult l 0 rest false (ref false) [] |> Option.map (fun (l, rest) -> LinqStage.Project l, rest)
         | _ -> None
 
-    /// A join whose inner side is groups (`rows.Join(sales.GroupBy(s => s.Shop), r => r.Id, g => g.Key, (r, g) => new {
-    /// r.Name, N = g.Count() })`): the inner side made of the values of each group its key and result read (and the stages
-    /// after it, where the result holds the group whole), which they then read as members. A group then has its values, not
-    /// its rows. In a left join a group left out is null (`g == null`, the row of its values null): Error where the result
-    /// reads it unguarded by such a test, which fails in .NET.
-    let tryInnerGroups (stage: LinqStage) (rest: LinqStage list) : Result<LinqStage * LinqStage list, string> option =
-        match stage with
-        | LinqStage.Join(m, inner, outerKey, innerKey, Some result) when
-            (m.Name = "Join" || m.Name = "LeftJoin") && m.IsGenericMethod
-            && isGroupingType (ClrTypeHelper.TryGetEnumerableElementType inner.Type |> Option.ofObj |> Option.defaultValue typeof<obj>)
-            ->
+    /// The join of groups `inner` (left where `isLeft`) with the result `result` of the outer row and a group, and the stages
+    /// after it: the inner side made of the values of each group, given to `emit` (the rows, their type, the key and result
+    /// over them, the stages after it) to make the join.
+    let private rewriteInnerGroups
+        (isLeft: bool)
+        (inner: Expression)
+        (innerKey: LambdaExpression)
+        (result: LambdaExpression)
+        (rest: LinqStage list)
+        (unread: ParameterExpression list)
+        (emit: Expression -> Type -> LambdaExpression -> LambdaExpression -> LinqStage list -> LinqStage list)
+        : Result<LinqStage list, string> option =
             let groupType = innerKey.Parameters.[0].Type
-            let isLeft = m.Name = "LeftJoin"
             // `g == null` of a left join reads whether the group is there, not the group.
             let withoutNullTests (own: ParameterExpression) (body: Expression) =
-                let isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
-                let isOwn (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, own)
                 { new ExpressionVisitor() with
-                    override _.VisitBinary node =
-                        if (node.NodeType = ExpressionType.Equal || node.NodeType = ExpressionType.NotEqual)
-                           && (isOwn node.Left && isNullConstant node.Right || isOwn node.Right && isNullConstant node.Left) then
-                            Expression.Constant true :> Expression
-                        else
-                            base.VisitBinary node }.Visit body
+                    override _.Visit node =
+                        match node with
+                        | NullTestOf own _ -> Expression.Constant true :> Expression
+                        | _ -> base.Visit node }.Visit body
+            // The stages after a result that holds the group (query syntax's clauses) read the values carried in its rows; a
+            // left join's null tests too, each read where it says the group is there.
+            let unguarded = ref false
+            let isCarried = holdsGroup result.Parameters.[1] (withoutNullTests result.Parameters.[1] result.Body)
+            let reads (body: Expression) = unread |> List.exists (fun p -> FSharpAst.referencesParameter p body)
             let carried =
-                if not (holdsGroup result.Parameters.[1] (withoutNullTests result.Parameters.[1] result.Body)) then Some(result, rest)
-                elif isLeft then None
-                else carryResult result 1 rest
+                if isCarried then carryResult result 1 rest isLeft unguarded unread
+                elif reads result.Body then None
+                else Some(result, rest)
+            let unguardedReason = $"A group a left join leaves out is null, and reading it there fails in .NET: test it first, `g == null ? 0 : g.Count()` ({result.Body})."
+            if unguarded.Value then Some(Error unguardedReason) else
             carried
             |> Option.bind (fun (result, rest) ->
                 let group = Expression.Parameter(groupType, "__group")
@@ -368,45 +437,14 @@ module internal GroupRows =
                         override _.VisitParameter p = if obj.ReferenceEquals(p, own) then group else p }.Visit lambda.Body
                 let keyBody, resultBody = asGroup innerKey 0, asGroup result 1
                 // A group a left join leaves out is null: `g == null` tells it (the row of its values is null then), and its
-                // values are read only where that test says it is there; .NET fails on the others.
-                let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
-                let isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
-                let (|NullTest|_|) (e: Expression) =
-                    match e with
-                    | :? BinaryExpression as b when (b.NodeType = ExpressionType.Equal || b.NodeType = ExpressionType.NotEqual)
-                                                   && (isGroup b.Left && isNullConstant b.Right || isGroup b.Right && isNullConstant b.Left) ->
-                        Some(b.NodeType = ExpressionType.Equal)
-                    | _ -> None
+                // values are read only where that test says it is there; .NET fails on the others. Carried values were checked
+                // where the stages read them.
+                let (|NullTest|_|) (e: Expression) = (|NullTestOf|_|) group e
                 let tests (answer: bool -> Expression) (body: Expression) =
                     { new ExpressionVisitor() with
                         override this.Visit node = match node with NullTest isEqual -> answer isEqual | _ -> base.Visit node }.Visit body
-                let mutable isGuarded = true
-                if isLeft then
-                    let rec guard (isThere: bool) (e: Expression) =
-                        match e with
-                        | null -> ()
-                        | :? ConditionalExpression as c ->
-                            match c.Test with
-                            | NullTest isEqual ->
-                                guard (isThere || not isEqual) c.IfTrue
-                                guard (isThere || isEqual) c.IfFalse
-                            | _ ->
-                                guard isThere c.Test
-                                guard isThere c.IfTrue
-                                guard isThere c.IfFalse
-                        | NullTest _ -> ()
-                        | _ when not isThere && (isKeyOf group e || isValueOfGroup group e) -> isGuarded <- false
-                        | _ ->
-                            { new ExpressionVisitor() with
-                                override _.Visit node =
-                                    if obj.ReferenceEquals(node, e) then base.Visit node
-                                    else
-                                        guard isThere node
-                                        node }.Visit e |> ignore
-                    guard false resultBody
-                if not isGuarded then
-                    Some(Error $"A group a left join leaves out is null, and reading it there fails in .NET: test it first, `g == null ? 0 : g.Count()` ({result.Body}).")
-                else
+                let isGuarded = not isLeft || isCarried || readsOnlyWhereThere group resultBody
+                if not isGuarded then Some(Error unguardedReason) else
                 let collect (body: Expression) =
                     values.Write (fun i e -> Expression.Parameter(e.Type, $"__inner{i}")) (fun p -> p :> Expression) (tests (fun _ -> Expression.Constant true) body)
                 match collect keyBody, collect resultBody with
@@ -431,13 +469,55 @@ module internal GroupRows =
                                     Expression.Call(typeof<Queryable>, "Select", [| groupType; rowType |], inner, Expression.Quote selector) :> Expression
                                 else
                                     Expression.Call(typeof<Enumerable>, "Select", [| groupType; rowType |], inner, selector) :> Expression
-                            let types = m.GetGenericArguments()
-                            let m = m.GetGenericMethodDefinition().MakeGenericMethod [| types.[0]; rowType; types.[2]; result.ReturnType |]
-                            let innerKey = Expression.Lambda(key, row)
-                            let result = Expression.Lambda(body, result.Parameters.[0], row)
-                            Some(Ok(LinqStage.Join(m, made, outerKey, innerKey, Some result), rest))
+                            Some(Ok(emit made rowType (Expression.Lambda(key, row)) (Expression.Lambda(body, result.Parameters.[0], row)) rest))
                         | _ -> None)
                 | _ -> None)
+
+    /// A join whose inner side is groups (`rows.Join(sales.GroupBy(s => s.Shop), r => r.Id, g => g.Key, (r, g) => new {
+    /// r.Name, N = g.Count() })`): the inner side made of the values of each group its key and result read (and the stages
+    /// after it, where the result holds the group whole), which they then read as members. A group then has its values, not
+    /// its rows. In a left join a group left out is null (`g == null`, the row of its values null): Error where the result
+    /// reads it unguarded by such a test, which fails in .NET. The group join form of a left join (`join g in groups on ..
+    /// into gs from g in gs.DefaultIfEmpty()`, F#'s leftOuterJoin) alike: a group join of the rows of values, each outer row
+    /// with its match or null.
+    let tryInnerGroups (stage: LinqStage) (rest: LinqStage list) : Result<LinqStage list, string> option =
+        let isOfGroups (inner: Expression) =
+            isGroupingType (ClrTypeHelper.TryGetEnumerableElementType inner.Type |> Option.ofObj |> Option.defaultValue typeof<obj>)
+        match stage, rest with
+        | LinqStage.Join(m, inner, outerKey, innerKey, Some result), _ when (m.Name = "Join" || m.Name = "LeftJoin") && m.IsGenericMethod && isOfGroups inner ->
+            rewriteInnerGroups (m.Name = "LeftJoin") inner innerKey result rest [] (fun made rowType innerKey result rest ->
+                let types = m.GetGenericArguments()
+                let m = m.GetGenericMethodDefinition().MakeGenericMethod [| types.[0]; rowType; types.[2]; result.ReturnType |]
+                LinqStage.Join(m, made, outerKey, innerKey, Some result) :: rest)
+        | LinqStage.GroupJoin(m, inner, outerKey, innerKey, Some pair), LinqStage.Explode(collection, Some flatten) :: after when
+            m.IsGenericMethod && isOfGroups inner && pair.Parameters.Count = 2 && collection.Parameters.Count = 1 && flatten.Parameters.Count = 2
+            ->
+            let outer, groups = pair.Parameters.[0], pair.Parameters.[1]
+            let made = inlineRows [ outer; groups ] pair
+            // F# holds the groups with their default already (`gs.DefaultIfEmpty()`), which it takes again.
+            let rec isTheGroups (e: Expression) =
+                match ExpressionPatterns.unwrap e with
+                | MethodCall(d, null, [ source ]) when d.Name = "DefaultIfEmpty" -> isTheGroups source
+                | e -> obj.ReferenceEquals(e, groups)
+            match ExpressionPatterns.unwrap (inlineRows [ made ] collection) with
+            | MethodCall(d, null, [ source ]) when d.Name = "DefaultIfEmpty" && isTheGroups source ->
+                let group = flatten.Parameters.[1]
+                let body = inlineRows [ made; group ] flatten
+                // A result or a stage after it that reads the groups whole (`gs.Count()`) is read as a subquery of the outer
+                // rows (JoinStages); clauses only hold them in their rows (`new { <>h__TransparentIdentifier0, g }`).
+                rewriteInnerGroups true inner innerKey (Expression.Lambda(body, outer, group)) after [ groups ] (fun made rowType innerKey result rest ->
+                    let rowsType = typedefof<IEnumerable<_>>.MakeGenericType rowType
+                    let pairType = typedefof<Tuple<_, _>>.MakeGenericType [| outer.Type; rowsType |]
+                    let rows = Expression.Parameter(rowsType, "__rows")
+                    let pair = Expression.Lambda(Expression.New(pairType.GetConstructor [| outer.Type; rowsType |], outer, rows), outer, rows)
+                    let paired = Expression.Parameter(pairType, "__pair")
+                    let collection = Expression.Lambda(Expression.Call(typeof<Enumerable>, "DefaultIfEmpty", [| rowType |], Expression.Property(paired, "Item2")), paired)
+                    let row = result.Parameters.[1]
+                    let flatten = Expression.Lambda(inlineRows [ Expression.Property(paired, "Item1"); row ] result, paired, row)
+                    let types = m.GetGenericArguments()
+                    let m = m.GetGenericMethodDefinition().MakeGenericMethod [| types.[0]; rowType; types.[2]; pairType |]
+                    LinqStage.GroupJoin(m, made, outerKey, innerKey, Some pair) :: LinqStage.Explode(collection, Some flatten) :: rest)
+            | _ -> None
         | _ -> None
 
     /// Whether the stages after a GroupBy are not what the fold of them into the grouping (GroupStages.slurp) knows:

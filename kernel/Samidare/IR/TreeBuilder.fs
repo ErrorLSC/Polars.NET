@@ -187,9 +187,9 @@ module internal TreeBuilder =
                         GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt elementOpt groups
 
                     // A join of the groups of another query: of the values of each group its stages read.
-                    | LinqStage.Join _ when (GroupRows.tryInnerGroups stage tail).IsSome ->
+                    | LinqStage.Join _ | LinqStage.GroupJoin _ when (GroupRows.tryInnerGroups stage tail).IsSome ->
                         match (GroupRows.tryInnerGroups stage tail).Value with
-                        | Ok(stage, tail) -> processStages state rowShape (stage :: tail)
+                        | Ok stages -> processStages state rowShape stages
                         | Error reason ->
                             CompilationScope.Current.FallbackReason <- Some reason
                             processStages (fallback state) rowShape tail

@@ -263,3 +263,19 @@ module QueryShapeTests =
         let all (s: IQueryable<QshRow>) = query { for x in s do groupBy x.K into g; select (g.Key, g.Count()) }
         let some (s: IQueryable<QshRow>) = query { for x in s do groupBy x.K into g; select (g.Key, g.Count(fun x -> x.N.IsSome)) }
         check (fun s _ -> (all s).Except(some s).OrderBy(fun c -> c))
+
+    [<Fact>]
+    let ``A left outer join of the groups of another query reads a group where it is there`` () =
+        let groups (s: IQueryable<QshRow>) = query { for x in s do groupBy x.K into g; select g }
+        check (fun s y -> query { for z in y do leftOuterJoin g in groups s on (z.Id = g.Key) into gs; for g in gs.DefaultIfEmpty() do select (z.Name, (if isNull g then 0 else g.Count())) })
+        check (fun s y ->
+            query {
+                for z in y do
+                leftOuterJoin g in groups s on (z.Id = g.Key) into gs
+                for g in gs.DefaultIfEmpty() do
+                let n = if isNull g then -1 else g.Max(fun x -> x.Id)
+                where (n <> 2)
+                sortBy z.Name
+                select (z.Name, n)
+            })
+

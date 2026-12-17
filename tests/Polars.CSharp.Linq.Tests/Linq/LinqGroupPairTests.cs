@@ -420,6 +420,33 @@ public class LinqGroupPairTests
     }
 
     /// <summary>
+    /// The group join form of a left join of the groups of another query (`join g in groups on .. into gs from g in
+    /// gs.DefaultIfEmpty()`), and a left join whose result holds the group for the clauses after it: a group the join leaves out
+    /// is null, read where a test says it is there (`?:`, `&&`, `||`, in any clause). They were refused.
+    /// </summary>
+    [Fact]
+    public void A_left_join_of_groups_in_the_group_join_form_and_held_for_later_clauses()
+    {
+        Native((q, y) => from z in y join g in q.GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() select new { z.Name, N = g == null ? 0 : g.Count() });
+        Native((q, y) => y.GroupJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, gs) => new { z, gs }).SelectMany(p => p.gs.DefaultIfEmpty(), (p, g) => new { p.z.Name, M = g != null ? g.Max(x => x.V) : -1 }));
+        Native((q, y) => from z in y join g in q.GroupBy(x => x.K).Where(g => g.Count() > 1) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() where z.Id != 3 orderby z.Name select new { z.Name, S = g == null ? (int?)null : g.Sum(x => x.V), Missing = g == null, K = g != null ? g.Key : -1 });
+        Native((q, y) => from z in y join g in q.GroupBy(x => new { x.K, x.N }) on new { K = z.Id, N = "b" } equals g.Key into gs from g in gs.DefaultIfEmpty() select new { z.Name, C = g == null ? 0 : g.Count() });
+        Native((q, y) => from z in y join g in q.GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() let n = g == null ? 0 : g.Count() where n != 1 select new { z.Name, n });
+        Native((q, y) => from z in y join g in q.GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() join h in q.GroupBy(x => x.V) on z.Id equals h.Key into hs from h in hs.DefaultIfEmpty() select new { z.Name, N = g == null ? 0 : g.Count(), M = h == null ? 0 : h.Count() });
+        Native((q, y) => from z in y join g in q.GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() let k = g == null ? 0 : g.Key orderby k descending, z.Id select new { z.Name, k, M = g == null ? (int?)null : g.Max(x => x.O) });
+        Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, g }).Where(p => p.g == null || p.g.Count() > 1).OrderBy(p => p.z.Id).Select(p => new { p.z.Name, N = p.g != null && p.g.Count() > 2 ? 1 : 0 }));
+        // The whole group beside its rows is read as a subquery, as for any group join.
+        Native((q, y) => from z in y join g in q.GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() where z.Id > 1 select new { z.Name, N = gs.Count() });
+        // Read where it may be null, a group fails in .NET; so is it refused, in any clause (a `where g != null` before is not known).
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
+            (from z in names.AsQueryable<Y>() join g in rows.AsQueryable<X>().GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() orderby z.Id select new { z.Name, N = g.Count() }).ToList()).Message);
+        Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
+            (from z in names.AsQueryable<Y>() join g in rows.AsQueryable<X>().GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() where g != null select new { z.Name, N = g.Count() }).ToList()).Message);
+    }
+
+    /// <summary>
     /// The rows of a left join's groups (`from x in xs.DefaultIfEmpty()`) beside a value of the whole group (`xs.Count()`): the
     /// outer rows with the matches of each, the group read as a subquery of them; a row without matches has an empty group.
     /// It was refused.
