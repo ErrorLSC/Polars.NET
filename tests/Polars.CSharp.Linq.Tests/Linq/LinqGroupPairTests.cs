@@ -407,6 +407,14 @@ public class LinqGroupPairTests
         using var names = DataFrame.From<Y>(Names);
         // A group taken whole: the rows of the source of its key.
         Native((q, y) => y.Join(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, g }).SelectMany(p => p.g));
+        // Operators over its rows taken out (`from x in g.Where(..)`), which may read the other side: those over the rows of its
+        // key, for each row of the join. They were refused.
+        Native((q, y) => from g in q.GroupBy(x => x.K) join z in y on g.Key equals z.Id from x in g.Where(x => x.V > 2) select new { z.Name, x.Id });
+        Native((q, y) => from g in q.GroupBy(x => x.K) join z in y on g.Key equals z.Id from x in g.OrderByDescending(x => x.V).Take(1) select new { z.Name, x.Id });
+        Native((q, y) => from g in q.GroupBy(x => x.K) join z in y on g.Key equals z.Id from x in g.Where(x => x.V > z.Id * 2).OrderBy(x => x.Id).Skip(1) select new { z.Name, x.Id });
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g.Where(x => x.O != null).Select(x => x.O), (p, o) => new { p.z.Name, o }));
+        Native((q, y) => from g in q.GroupBy(x => x.N) join z in y on g.Key.Length equals z.Id from x in g.OrderBy(x => x.V).ThenByDescending(x => x.Id).Take(2) select new { g.Key, x.Id });
+        Native((q, y) => from g in q.GroupBy(x => new { x.K, x.N }) join z in y on g.Key.K equals z.Id from x in g.Where(x => x.V > 1) select new { g.Key.N, z.Name, x.Id });
         // A left join: a group it leaves out is null, read where a test says it is there; elsewhere .NET fails, and so is it refused.
         Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count(), M = g != null ? g.Max(x => x.V) : -1, Missing = g == null }));
         Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K).Where(g => g.Count() > 1), z => z.Id, g => g.Key, (z, g) => new { z.Name, S = g == null ? (int?)null : g.Sum(x => x.V) }).Where(p => p.S != null));

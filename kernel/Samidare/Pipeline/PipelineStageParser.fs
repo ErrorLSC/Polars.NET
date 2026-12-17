@@ -1030,10 +1030,77 @@ module internal PipelineStageParser =
                 | visited -> visited
         }.Visit expr
 
+    /// The query with a member read of a tuple or an anonymous object built in place (`new { K = z.Id }.K`, a
+    /// `ValueTuple.Create(z.Id, 3).Item1` that tupleCreationsAsNew made a `new`) written as the value it is built of. A
+    /// subquery's lambda over rows of tuples read such a member as its own row's member of that name: `t.Item1 == new
+    /// ValueTuple<int, int>(z.Id, 3).Item1` was always true.
+    let builtMembersRead (expr: Expression) : Expression =
+        { new ExpressionVisitor() with
+            override this.VisitMember node =
+                let target = this.Visit node.Expression
+                let isBuilt =
+                    match target with
+                    | :? NewExpression | :? MemberInitExpression -> ClrTypeHelper.IsTupleOrAnonymousType target.Type
+                    | _ -> false
+                let value =
+                    if isBuilt then tryExtractMemberBindings target |> Option.bind (List.tryFind (fun (name, _) -> name = node.Member.Name)) else None
+                match value with
+                | Some(_, value) when value.Type = node.Type -> value
+                | _ -> node.Update target }.Visit expr
+
+    /// The query with `Contains` of a row that a query reads (`g.Contains(x)`, `others.Contains(x)`) of a type equal by its
+    /// values (a record, an anonymous object, a tuple) written as `Any` of an element whose members are those of the row, each
+    /// as a key's (nulls and NaNs are equal, as the type's Equals has them), so that the engine finds it. Not of a type equal
+    /// by reference, which no row of the engine is, nor of one with a member the engine cannot compare (an array); a row
+    /// that is a constant the engine compares already.
+    let rowContainsAsAny (expr: Expression) : Expression =
+        let flags = BindingFlags.Public ||| BindingFlags.Instance
+        let isEqualByValue (t: Type) =
+            not (ClrTypeHelper.IsScalarType t)
+            && (match t.GetMethod("Equals", [| typeof<obj> |]) with null -> false | m -> m.DeclaringType <> typeof<obj> && m.DeclaringType <> typeof<ValueType>)
+        /// The members of the type, which its Equals compares.
+        let membersOf (t: Type) : MemberInfo list =
+            let properties = t.GetProperties flags |> Array.filter (fun p -> p.CanRead && p.GetIndexParameters().Length = 0) |> Array.map (fun p -> p :> MemberInfo)
+            let members = if properties.Length > 0 then properties else t.GetFields flags |> Array.map (fun f -> f :> MemberInfo)
+            List.ofArray members
+        { new ExpressionVisitor() with
+            override this.VisitMethodCall node =
+                let node = base.VisitMethodCall node :?> MethodCallExpression
+                match node.Method, List.ofSeq node.Arguments with
+                | m, [ source; item ] when
+                    m.Name = "Contains" && (m.DeclaringType = typeof<Enumerable> || m.DeclaringType = typeof<Queryable>)
+                    && isEqualByValue item.Type && not (ExpressionPatterns.freeParameters item).IsEmpty
+                    ->
+                    let element = Expression.Parameter(item.Type, "__element")
+                    // A member of a row built in place (`new { K = z.Id, N = "b" }`) is the value it is built of.
+                    let ofItem (mem: MemberInfo) =
+                        let it = Expression.Parameter(item.Type, "__item")
+                        inlineRows [ item ] (Expression.Lambda(Expression.MakeMemberAccess(it, mem), it))
+                    let equal =
+                        membersOf item.Type
+                        |> List.map (fun mem ->
+                            let ofElement = Expression.MakeMemberAccess(element, mem) :> Expression
+                            if ClrTypeHelper.IsScalarType ofElement.Type then ExpressionPatterns.sameKeyValue ofElement (ofItem mem) else None)
+                    if equal.IsEmpty || equal |> List.exists Option.isNone then
+                        node :> Expression
+                    else
+                        let condition = equal |> List.map Option.get |> List.reduce (fun a b -> Expression.AndAlso(a, b))
+                        // No element is null: a null row is in none. A row built in place is not null.
+                        let condition =
+                            if item.Type.IsValueType || (tryExtractMemberBindings (ExpressionPatterns.unwrap item)).IsSome then condition
+                            else Expression.AndAlso(Expression.NotEqual(item, Expression.Constant(null, item.Type)), condition) :> Expression
+                        let predicate = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(item.Type, typeof<bool>), condition, [| element |])
+                        if m.DeclaringType = typeof<Queryable> then
+                            Expression.Call(LinqReflectionCache.GetQueryableMethod("Any", 2, [| item.Type |]), source, Expression.Quote predicate) :> Expression
+                        else
+                            Expression.Call(LinqReflectionCache.GetEnumerableMethod("Any", 2, [| item.Type |]), source, predicate) :> Expression
+                | _ -> node :> Expression }.Visit expr
+
     /// <summary>
-    /// The query with a group held in the rows of a join after a GroupBy (`(g, z) => new { g, z }`)
-    /// read where its values cannot be made once a group: its elements taken out (`from x in p.g`, `SelectMany(p => p.g)`)
-    /// or an operator over them whose lambda reads another value (`p.g.Count(x => x.V > p.z.Id)`). There the group is the
+    /// The query with a group held in the rows of a join after a GroupBy (`(g, z) => new { g, z }`), or beside the rows of
+    /// another query (`from g in groups from z in rows`), read where its values cannot be made once a group: its elements
+    /// taken out (`from x in p.g`, `SelectMany(p => p.g)`, also through operators, `from x in p.g.Where(..).Take(2)`) or an
+    /// operator over them whose lambda reads another value (`p.g.Count(x => x.V > p.z.Id)`). There the group is the
     /// rows of the source of its key, `src.Where(x => k(x) == p.g.Key)` (nulls and NaNs of one group, as keys are), which the
     /// engine reads as the rows of another query. Only for a GroupBy of this group type alone in the query, over a source
     /// of its own and a key of single values; its values read otherwise (`p.g.Count()`) stay as they are.
@@ -1052,11 +1119,17 @@ module internal PipelineStageParser =
         // The groupings whose groups a join puts in its rows; the group types of any other are left alone (pairs within a
         // group, and a selection that keeps it, `let n = g.Count()`, read theirs where they are made).
         let carried = HashSet<Expression>(HashIdentity.Reference)
+        let besideRows = HashSet<ParameterExpression>(HashIdentity.Reference)
         { new ExpressionVisitor() with
             override _.VisitMethodCall node =
                 if node.Method.DeclaringType = typeof<Queryable> then
                     match node.Method.Name, List.ofSeq node.Arguments with
                     | ("Join" | "GroupJoin"), outer :: inner :: _ -> carried.Add(ExpressionPatterns.unwrap outer) |> ignore; carried.Add(ExpressionPatterns.unwrap inner) |> ignore
+                    // Rows of another query beside each group (`from g in groups from x in rows`), as a join puts them; the result
+                    // reads the group as its parameter.
+                    | "SelectMany", outer :: CleanLambda collection :: CleanLambda result :: _ when not (FSharpAst.referencesParameter collection.Parameters.[0] collection.Body) ->
+                        carried.Add(ExpressionPatterns.unwrap outer) |> ignore
+                        besideRows.Add result.Parameters.[0] |> ignore
                     | _ -> ()
                 if node.Method.DeclaringType = typeof<Queryable> && node.Method.Name = "GroupBy" then
                     let group = ClrTypeHelper.TryGetEnumerableElementType node.Type
@@ -1110,7 +1183,18 @@ module internal PipelineStageParser =
         /// A group held in a row: a member of one.
         let isHeld (e: Expression) =
             let e = ExpressionPatterns.unwrap e
-            groupings.ContainsKey e.Type && (e :? MemberExpression)
+            groupings.ContainsKey e.Type && (e :? MemberExpression || (match e with :? ParameterExpression as p -> besideRows.Contains p | _ -> false))
+        // The rows written for a group held in a row, where an operator over them reads another value: a SelectMany over more
+        // operators after it reads them as the group.
+        let written = HashSet<Expression>(HashIdentity.Reference)
+        /// The group held in a row that a sequence is, or the operators of LINQ to Objects over its elements are over.
+        let rec heldUnder (e: Expression) : Expression option =
+            match ExpressionPatterns.unwrap e with
+            | _ when written.Contains e -> Some e
+            | e when isHeld e -> Some e
+            | :? MethodCallExpression as call when isNull call.Object && call.Method.DeclaringType = typeof<Enumerable> && call.Arguments.Count > 0 ->
+                heldUnder call.Arguments.[0]
+            | _ -> None
         { new ExpressionVisitor() with
             override this.VisitMethodCall node =
                 let node = base.VisitMethodCall node :?> MethodCallExpression
@@ -1124,17 +1208,40 @@ module internal PipelineStageParser =
                     | Some rows ->
                         let element = ClrTypeHelper.TryGetEnumerableElementType group.Type
                         let rows = Expression.Convert(rows, typedefof<IEnumerable<_>>.MakeGenericType element) :> Expression
+                        written.Add rows |> ignore
                         node.Update(null, rows :: rest) :> Expression
                     | None -> node :> Expression
-                // The elements taken out of it.
+                // The elements taken out of it, or out of operators over them (`from x in p.g.Where(x => x.V > 2)`).
                 | source :: CleanLambda collection :: rest when
                     isNull node.Object && node.Method.DeclaringType = typeof<Queryable> && node.Method.Name = "SelectMany" && collection.Parameters.Count = 1
-                    && isHeld collection.Body
+                    && (heldUnder collection.Body).IsSome
                     ->
-                    match elementsOf (ExpressionPatterns.unwrap collection.Body) with
-                    | Some rows ->
-                        let rows = Expression.Convert(rows, collection.ReturnType) :> Expression
-                        node.Update(null, source :: (Expression.Quote(Expression.Lambda(collection.Type, rows, collection.Parameters)) :> Expression) :: rest) :> Expression
+                    let held = (heldUnder collection.Body).Value
+                    // The operators over the rows, which are a query: of Queryable, so that the engine plans them.
+                    let rec over (rows: Expression) (e: Expression) : Expression option =
+                        match ExpressionPatterns.unwrap e with
+                        | unwrapped when obj.ReferenceEquals(e, held) || obj.ReferenceEquals(unwrapped, held) -> Some rows
+                        | :? MethodCallExpression as call ->
+                            over rows call.Arguments.[0]
+                            |> Option.bind (fun source ->
+                                let types = call.Method.GetGenericArguments()
+                                FSharpAst.toQueryableMethod call.Method types
+                                |> Option.map (fun m ->
+                                    let parameters = m.GetParameters()
+                                    let args =
+                                        call.Arguments
+                                        |> Seq.mapi (fun i arg ->
+                                            if i = 0 then source
+                                            else
+                                                match ExpressionPatterns.unwrap arg with
+                                                | :? LambdaExpression as l ->
+                                                    Expression.Quote(Expression.Lambda(parameters.[i].ParameterType.GetGenericArguments().[0], l.Body, l.Parameters)) :> Expression
+                                                | _ -> arg)
+                                    Expression.Call(m, args) :> Expression))
+                        | _ -> None
+                    let rows = if written.Contains held then Some (held :?> UnaryExpression).Operand else elementsOf held
+                    match rows |> Option.bind (fun rows -> over rows collection.Body) with
+                    | Some body -> node.Update(null, source :: (Expression.Quote(Expression.Lambda(collection.Type, body, collection.Parameters)) :> Expression) :: rest) :> Expression
                     | None -> node :> Expression
                 | _ -> node :> Expression }.Visit expr
 

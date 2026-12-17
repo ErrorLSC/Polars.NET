@@ -279,3 +279,7 @@ module QueryShapeTests =
                 select (z.Name, n)
             })
 
+    [<Fact>]
+    let ``Operators over the rows of a group held in a join's rows`` () =
+        check (fun s y -> query { for g in query { for x in s do groupBy x.K into g; select g } do join z in y on (g.Key = z.Id); for x in g.Where(fun x -> x.D > 0.6) do select (z.Name, x.Id) })
+        check (fun s y -> query { for g in query { for x in s do groupBy x.K into g; select g } do join z in y on (g.Key = z.Id); for x in g.OrderByDescending(fun x -> x.Id).Take(1) do select (z.Name, x.Id) })
