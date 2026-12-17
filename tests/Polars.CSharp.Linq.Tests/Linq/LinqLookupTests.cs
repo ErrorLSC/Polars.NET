@@ -142,6 +142,8 @@ public class LinqLookupTests
         AssertMatches(r => new LkPair(r.Opt, r.Name), r => r.Id);
         AssertMatches(r => new LkPair(r.Age, null), r => new LkPair(r.Opt, r.Name));
         AssertMatches(r => r.Shade, r => new LkPair(null, null));
+        // A list written out (its constructor reads no row, its items do).
+        AssertMatches(r => new List<int> { r.Age, 1 }.Sum(), r => r.Id);
         // One whose constructor computes its member is not read as its arguments.
         using var df = DataFrame.FromRows(Rows);
         var refusal = Assert.Throws<NotSupportedException>(() => df.AsQueryable<LkRow>().ToLookup(r => new LkDoubled(r.Age), r => r.Id));

@@ -1,0 +1,107 @@
+#nullable enable annotations
+using Polars.CSharp.Linq;
+using Polars.NET.Core.Exceptions;
+
+namespace Polars.CSharp.Tests.Linq;
+
+public record LlRow(int Id, int A, int B, int? N, string? S, decimal M, DateOnly Day);
+public record LlListRow(int Id, int[] L);
+
+/// <summary>
+/// Lists a query writes out of each row's values (<c>new[] { x.A, x.B }</c>, <c>new List&lt;int&gt; { .. }</c>) are lists the
+/// engine makes: selected, read by a later step, and taken apart by the list operations, as LINQ to Objects gives them.
+/// An array or List is compared by reference in .NET, by its elements in the engine: as a key, in a Distinct, a set
+/// operation or an equality it is refused.
+/// </summary>
+public class LinqListLiteralTests
+{
+    private static readonly LlRow[] Rows =
+    [
+        new(1, 3, 2, null, "a", 1.5m, new DateOnly(2024, 1, 3)), new(2, 0, 5, 7, null, 2.25m, new DateOnly(2024, 2, 1)),
+        new(3, 2, 2, 2, "c", 0.1m, new DateOnly(2023, 12, 31)),
+    ];
+
+    private static string Text<T>(IEnumerable<T> values) =>
+        string.Join(";", values.Select(v => v is System.Collections.IEnumerable e && v is not string ? "[" + string.Join(",", e.Cast<object>()) + "]" : $"{v}"));
+
+    /// <summary>The query in the engine alone, its result as LINQ to Objects gives it.</summary>
+    private static void Native<T>(Func<IQueryable<LlRow>, IQueryable<T>> query)
+    {
+        using var frame = DataFrame.From(Rows);
+        var rows = frame.AsQueryable<LlRow>();
+        Assert.Contains("100% Native Pushdown", query(rows).Explain());
+        Assert.Equal(Text(query(Rows.AsQueryable())), Text(query(rows).ToList()));
+    }
+
+    [Fact]
+    public void Lists_Of_Each_Rows_Values_Are_Selected()
+    {
+        Native(q => q.Select(x => new[] { x.A, x.B }));
+        Native(q => q.Select(x => new int?[] { x.A, x.N }));
+        Native(q => q.Select(x => new List<int> { x.A, x.B, 1 }));
+        Native(q => q.Select(x => new[] { x.S, "z" }));
+        Native(q => q.Select(x => new[] { x.Day, DateOnly.MinValue }));
+        Native(q => q.Select(x => new long[] { x.A, (long)x.B * 1_000_000_000_000 }));
+        // An empty one is a constant, selected in .NET.
+        using var frame = DataFrame.From(Rows);
+        Assert.Equal(Text(Rows.Select(x => new { x.Id, E = new int[0] }.E)), Text(frame.AsQueryable<LlRow>().Select(x => new { x.Id, E = new int[0] }).ToList().Select(p => p.E)));
+    }
+
+    [Fact]
+    public void List_Operations_Read_Them()
+    {
+        Native(q => q.Where(x => new[] { x.A, x.B }.Contains(2)).Select(x => x.Id));
+        Native(q => q.Select(x => new[] { x.A, x.B }.Max()));
+        Native(q => q.Select(x => new int?[] { x.N, x.A }.Min()));
+        Native(q => q.Select(x => new List<int> { x.A, x.B, 1 }.Sum()));
+        Native(q => q.Select(x => new[] { x.A, x.B }.Average()));
+        Native(q => q.Select(x => new[] { x.A, x.B, x.Id }.Count(v => v > 1)));
+        Native(q => q.Where(x => new[] { x.A, x.B }.Any(v => v > 4)).Select(x => x.Id));
+        Native(q => q.Select(x => new[] { x.A, x.B }[1]));
+        Native(q => q.Select(x => new[] { x.A, x.B }.Length));
+        Native(q => q.Select(x => string.Join(",", new[] { x.S, "z" })));
+        Native(q => q.OrderBy(x => new[] { x.A, x.B }.Max()).ThenBy(x => x.Id).Select(x => x.Id));
+        Native(q => q.GroupBy(x => new[] { x.A, x.B }.Max()).Select(g => g.Key));
+        // Decimals of two scales hold both (the values are equal; their text keeps the column's places).
+        using var frame = DataFrame.From(Rows);
+        Assert.Equal(Rows.Select(x => new[] { x.M, 0.125m }.Sum()), frame.AsQueryable<LlRow>().Select(x => new[] { x.M, 0.125m }.Sum()).ToList());
+    }
+
+    [Fact]
+    public void A_Later_Step_Reads_A_List_Member()
+    {
+        Native(q => q.Select(x => new { x.Id, L = new[] { x.A, x.B } }).Where(p => p.L.Contains(2)).Select(p => p.L.Length));
+        Native(q => q.Select(x => ValueTuple.Create(x.Id, new[] { x.A, x.B })).Where(p => p.Item2.Max() > 2).Select(p => p.Item1));
+        // Also one of a list column (it was read in .NET).
+        LlListRow[] lists = [new(1, [3, 2]), new(2, [0])];
+        using var frame = DataFrame.From(lists);
+        var query = frame.AsQueryable<LlListRow>().Select(p => new { p.Id, M = p.L }).Where(p => p.M.Length > 1).Select(p => p.Id);
+        Assert.Contains("100% Native Pushdown", query.Explain());
+        Assert.Equal([1], query.ToList());
+    }
+
+    [Fact]
+    public void Arrays_And_Lists_Compared_By_Reference_Are_Refused()
+    {
+        using var frame = DataFrame.From(Rows);
+        var q = frame.AsQueryable<LlRow>();
+        void Refused(Action run, string what)
+        {
+            var refusal = Assert.Throws<PolarsPushdownException>(run);
+            Assert.Contains($"{what} holding an array or a List", refusal.Message);
+            Assert.Contains("by reference", refusal.Message);
+        }
+        Refused(() => q.GroupBy(x => new[] { x.A }).Select(g => g.Count()).ToList(), "A key");
+        Refused(() => q.GroupBy(x => new List<int> { x.A }).Select(g => g.Count()).ToList(), "A key");
+        Refused(() => q.GroupBy(x => new { x.Id, L = new[] { x.A } }).Select(g => g.Count()).ToList(), "A key");
+        Refused(() => q.GroupBy(x => ValueTuple.Create(x.Id, new[] { x.A })).Select(g => g.Count()).ToList(), "A key");
+        Refused(() => q.DistinctBy(x => new[] { x.B }).ToList(), "A key");
+        Refused(() => q.Join(q, a => new[] { a.A }, b => new[] { b.B }, (a, b) => a.Id).ToList(), "A key");
+        Refused(() => q.Select(x => new { L = new[] { x.B } }).Distinct().ToList(), "A Distinct of elements");
+        Refused(() => q.Select(x => new[] { x.B }).Union(q.Select(x => new[] { x.A })).ToList(), "A set operation of elements");
+        Assert.Throws<PolarsPushdownException>(() => q.Where(x => new[] { x.A } == new[] { x.B }).ToList());
+        // A null test and a concatenation compare nothing.
+        Assert.Equal(3, q.Select(x => new { L = new[] { x.A } }).Where(p => p.L != null).Count());
+        Assert.Equal(6, q.Select(x => new[] { x.B }).Concat(q.Select(x => new[] { x.A })).ToList().Count);
+    }
+}

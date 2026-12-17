@@ -149,6 +149,15 @@ public partial class LinqSemanticsRegressionTests
             items.Select(x => x.Id == 2 ? 0m : Math.Round(x.Price * x.Rate / 3m, 18)),
             rows.Select(x => new { x.Id, V = x.Price * x.Rate }).Select(p => p.Id == 2 ? 0m : p.V / 3m).ToList());
 
+        // A list of decimals of several places holds them at the largest: one too large for that fails as .NET's
+        // overflow (the engine cast it silently, wrapping), the others keep their values.
+        Assert.Equal(
+            items.Where(x => x.Id != 2).Select(x => new[] { x.Price * x.Rate, 0.000000000000000001m }.Max()),
+            rows.Where(x => x.Id != 2).Select(x => new[] { x.Price * x.Rate, 0.000000000000000001m }.Max()).ToList());
+        Assert.Throws<OverflowException>(() => rows.Select(x => new[] { x.Price * x.Rate, 0.000000000000000001m }.Max()).ToList());
+        // The mean of their sums is a decimal's (it was a double's).
+        Assert.Equal(Math.Round(items.Average(x => new[] { x.Price, 0.125m }.Sum()), 18), rows.Average(x => new[] { x.Price, 0.125m }.Sum()));
+
         // An operand of more than 18 places keeps them (a product or quotient, at its 20, rounds half to even).
         TinyText[] texts = [new(1, "3", "0.00000000000000000007"), new(2, "0.5", "0.00000000000000000123")];
         using var textFrame = DataFrame.From(texts);

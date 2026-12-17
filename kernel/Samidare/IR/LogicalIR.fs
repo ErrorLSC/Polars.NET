@@ -531,6 +531,10 @@ type ScalarFunction =
     /// A map of the entries given as arguments (key, value, key, value, ...): a key repeated keeps its first position
     /// and its last value; a null key fails.
     | MapOf
+    /// A list of the arguments, each row's (`new[] { x.A, x.B }`, F#'s `[ x.A; x.B ]`), as the function's list type: an
+    /// argument that is a literal is the same in every row, a null one a null element. No argument is a list (an engine
+    /// would concatenate it).
+    | ListOf
     /// Whether a list holds an item; `nullsEqual` decides whether a null item matches a null element.
     | ListContains of nullsEqual: bool
     | ListLen
@@ -820,6 +824,7 @@ type ScalarFunction =
         | ScalarFunction.MapKeys -> "map_keys"
         | ScalarFunction.MapValues -> "map_values"
         | ScalarFunction.MapOf -> "map_of"
+        | ScalarFunction.ListOf -> "list_of"
         | ScalarFunction.ListContains _ -> "list_contains"
         | ScalarFunction.ListLen -> "list_len"
         | ScalarFunction.IsIn _ -> "is_in"
@@ -1007,6 +1012,7 @@ type ScalarFunction =
         | "map_keys" -> ScalarFunction.MapKeys
         | "map_values" -> ScalarFunction.MapValues
         | "map_of" -> ScalarFunction.MapOf
+        | "list_of" -> ScalarFunction.ListOf
         | "list_contains" -> ScalarFunction.ListContains true
         | "list_len" -> ScalarFunction.ListLen
         | "is_in" -> ScalarFunction.IsIn false

@@ -247,6 +247,19 @@ module internal OperatorAndUdfTranslator =
         (resultType: Type)
         : ScalarExpr option =
         let left, right = asCharacters op left right
+        // Two C# arrays or Lists are equal where they are one object: no two rows' are, which the engine (comparing their
+        // elements) does not know. A comparison with null is a null test.
+        let isReferenceList (t: Type) = (t.IsArray && t <> typeof<byte[]>) || (t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.List<_>>)
+        if (op = ExpressionType.Equal || op = ExpressionType.NotEqual)
+           && (isReferenceList left.Type || isReferenceList right.Type)
+           && not (isNullConstantExpr left || isNullConstantExpr right) then
+            let scope = CompilationScope.Current
+            if scope.FallbackReason.IsNone then
+                let operator = if op = ExpressionType.Equal then "==" else "!="
+                scope.FallbackReason <-
+                    Some $"'{left} {operator} {right}' compares arrays or Lists by reference, which the engine does not: compare their elements (SequenceEqual), or insert '.AsEnumerable()' before the step to run it in .NET."
+            None
+        else
         let translateNullCheckTarget targetExpr =
             eval ctx targetExpr
             |> Option.orElseWith (fun () -> tryResolveEntityNullTarget ctx targetExpr)

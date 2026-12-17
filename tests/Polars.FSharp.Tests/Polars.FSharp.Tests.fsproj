@@ -75,6 +75,7 @@
     <Compile Include="QueryCoreFunctionTests.fs" />
     <Compile Include="QueryGroupResultTests.fs" />
     <Compile Include="QueryGroupRowTests.fs" />
+    <Compile Include="QueryListLiteralTests.fs" />
     <Compile Include="QueryConstantAggregateTests.fs" />
     <Compile Include="QueryFunctionTests.fs" />
     <Compile Include="DisplayTests.fs" />

@@ -233,6 +233,16 @@ module internal PartialEvaluator =
 
             node :> Expression
 
+        /// The same for a list initializer (`new List<int> { x.A, 1 }`): its constructor without arguments reads no row
+        /// but stays the NewExpression the initializer needs; its items are nominated.
+        override this.VisitListInit(node: ListInitExpression) =
+            for arg in node.NewExpression.Arguments do
+                ignore (this.Visit arg)
+            for init in node.Initializers do
+                for arg in init.Arguments do
+                    ignore (this.Visit arg)
+            node :> Expression
+
     /// A rewriting whose result for a node depends on the node alone: a node in several places (an Expression instance an
     /// expression builder reuses) is rewritten once, into one node, not into a copy per path to it. Subclasses override
     /// VisitOnce, not Visit.
@@ -417,7 +427,11 @@ module internal PartialEvaluator =
                             try Expression.Constant(evaluateSubtree node, node.Type) :> Expression
                             with _ -> base.Visit node
                         else
-                            base.Visit node }
+                            base.Visit node
+                    // A list initializer keeps its constructor (`new List<int>()` reads no row but must stay a
+                    // NewExpression); its items fold.
+                    override this.VisitListInit(node: ListInitExpression) =
+                        node.Update(node.NewExpression, [ for i in node.Initializers -> i.Update [ for a in i.Arguments -> this.Visit a ] ]) :> Expression }
             folder.Visit expr
 
 /// The argument of `Take(range)`.

@@ -27,6 +27,9 @@ module internal ExprTranslator =
     /// in the same context (an Expression instance in several places, as expression builders make) gives the
     /// translation made the first time, the same object: written out per path, k levels of a value read twice would be
     /// translated 2^k times.
+    let private (|ListLiteral|_|) (expr: Expression) = ListTranslator.tryListLiteral expr
+    let private (|SpanAsEnumerable|_|) (expr: Expression) = ListTranslator.tryAsEnumerableCall expr
+
     let rec tryTranslateToScalar (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         match expr, CompilationScope.TryCurrent with
         | (:? ConstantExpression | :? ParameterExpression), _
@@ -84,6 +87,8 @@ module internal ExprTranslator =
 
             // 1b. Row-level List / Array method or property invocations
             | ListInvocation invocation -> ListTranslator.translateListInvocation eval ctx invocation
+            // A span method over an array or list (`array.Max()` in C# 14) as Enumerable's.
+            | SpanAsEnumerable call -> eval ctx call
 
             // 1c. JSON operations (System.Text.Json)
             | JsonInvocation invocation -> JsonTranslator.translateJsonInvocation eval ctx invocation
@@ -93,6 +98,21 @@ module internal ExprTranslator =
                 match eval ctx parentExpr with
                 | Some parentS -> Some(ScalarExpr.Function(ScalarFunction.StructFieldByName, [ parentS; ScalarExpr.Literal(LiteralValue.String fieldName) ], LogicalType.Unknown))
                 | None -> None
+
+            // 2b. A list written out of each row's values (`new[] { x.A, x.B }`, `[ x.A; x.B ]`): ListOf them; none, the
+            // empty list of their type.
+            | ListLiteral(element, items) ->
+                let elementType = (LogicalTypes.tryOfClrType element).Value
+                match items with
+                | [] -> Some(ScalarExpr.Literal(LiteralValue.EmptyList elementType))
+                | _ ->
+                    let translated = items |> List.map (eval ctx)
+                    if translated |> List.forall Option.isSome then
+                        // The type a column of such lists has (an Arrow list), as ingestion gives it.
+                        let listType = LogicalTypes.tryOfClrType (element.MakeArrayType()) |> Option.defaultValue (LogicalType.ListOf elementType)
+                        Some(ScalarExpr.Function(ScalarFunction.ListOf, List.map Option.get translated, listType))
+                    else
+                        None
 
             // 3. Constants and Literals
             | :? ConstantExpression as constExpr ->

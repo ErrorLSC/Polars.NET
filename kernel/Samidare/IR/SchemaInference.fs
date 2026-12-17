@@ -63,6 +63,10 @@ module internal SchemaInference =
             let element = widerArrow x.ValueDataType y.ValueDataType
             if obj.ReferenceEquals(element, x.ValueDataType) then a
             else Apache.Arrow.Types.ListType(Apache.Arrow.Field(x.ValueField.Name, element, x.ValueField.IsNullable))
+        | (:? Apache.Arrow.Types.LargeListType as x), (:? Apache.Arrow.Types.LargeListType as y) ->
+            let element = widerArrow x.ValueDataType y.ValueDataType
+            if obj.ReferenceEquals(element, x.ValueDataType) then a
+            else Apache.Arrow.Types.LargeListType(Apache.Arrow.Field(x.ValueField.Name, element, x.ValueField.IsNullable))
         | (:? Apache.Arrow.Types.StructType as x), (:? Apache.Arrow.Types.StructType as y) when
             x.Fields.Count = y.Fields.Count && Seq.forall2 (fun (f: Apache.Arrow.Field) (g: Apache.Arrow.Field) -> f.Name = g.Name) x.Fields y.Fields
             ->
@@ -204,6 +208,23 @@ module internal SchemaInference =
                     match args with
                     | left :: _ -> inferScalarType schema left
                     | [] -> LogicalType.Unknown
+                // The sum, least or greatest element of a list of decimals is a decimal of their scale (an Average of
+                // such values is then a decimal's).
+                | ScalarFunction.ListSum
+                | ScalarFunction.ListMin
+                | ScalarFunction.ListMax ->
+                    let element =
+                        match args with
+                        | list :: _ ->
+                            match inferScalarType schema list with
+                            | LogicalType.ListOf element -> element
+                            | LogicalType.Arrow(:? Apache.Arrow.Types.ListType as l) -> LogicalType.Arrow l.ValueDataType
+                            | LogicalType.Arrow(:? Apache.Arrow.Types.LargeListType as l) -> LogicalType.Arrow l.ValueDataType
+                            | _ -> LogicalType.Unknown
+                        | [] -> LogicalType.Unknown
+                    match element with
+                    | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> LogicalTypes.decimalOf 38 d.Scale
+                    | _ -> LogicalType.Unknown
                 // An object of columns: its fields keep their types, an Enum above all.
                 | ScalarFunction.AsStruct ->
                     let fieldOf (field: ScalarExpr) =

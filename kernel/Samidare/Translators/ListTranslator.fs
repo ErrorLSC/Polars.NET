@@ -69,6 +69,52 @@ module internal ListTranslator =
     let internal asElements (clrType: Type) (list: ScalarExpr) : ScalarExpr =
         if clrType = typeof<byte[]> then ScalarExpr.Cast(list, LogicalType.ListOf LogicalTypes.UInt8, true) else list
 
+    /// A list written out in a query, as its element type and items: C#'s `new[] { a, b }` and `new List<T> { a, b }`, F#'s
+    /// `[ a; b ]` (Cons cells ending in Empty) and `[| a; b |]`. Only of single values (not bytes: a `byte[]` is a binary
+    /// value; not collections: an engine would concatenate them; not enums, whose layout is the column's).
+    let internal tryListLiteral (expr: Expression) : (Type * Expression list) option =
+        let isFSharpList (t: Type) = not (isNull t) && t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<_>>
+        let rec fsharpItems (e: Expression) (items: Expression list) =
+            match e with
+            | :? MethodCallExpression as mc when isNull mc.Object && isFSharpList mc.Method.DeclaringType ->
+                match mc.Method.Name, List.ofSeq mc.Arguments with
+                | "Cons", [ head; tail ] -> fsharpItems tail (head :: items)
+                | "get_Empty", [] -> Some(List.rev items)
+                | _ -> None
+            | :? MemberExpression as me when isNull me.Expression && isFSharpList me.Type && me.Member.Name = "Empty" -> Some(List.rev items)
+            // A tail already a value (`[]` evaluated before the query is read): its elements, as constants.
+            | :? ConstantExpression as c when isFSharpList c.Type && not (isNull c.Value) ->
+                let element = c.Type.GetGenericArguments().[0]
+                let constants = [ for v in (c.Value :?> System.Collections.IEnumerable) -> Expression.Constant(v, element) :> Expression ]
+                Some(List.rev items @ constants)
+            | _ -> None
+        let literal =
+            match expr with
+            | :? NewArrayExpression as nae when nae.NodeType = ExpressionType.NewArrayInit -> Some(nae.Type.GetElementType(), List.ofSeq nae.Expressions)
+            | :? ListInitExpression as li when
+                li.Type.IsGenericType
+                && li.Type.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.List<_>>
+                && li.NewExpression.Arguments.Count = 0
+                && li.Initializers |> Seq.forall (fun i -> i.AddMethod.Name = "Add" && i.Arguments.Count = 1)
+                ->
+                Some(li.Type.GetGenericArguments().[0], [ for i in li.Initializers -> i.Arguments.[0] ])
+            | e when isFSharpList e.Type && not (e :? ConstantExpression) -> fsharpItems e [] |> Option.map (fun items -> e.Type.GetGenericArguments().[0], items)
+            // An empty one, already a value (F#'s `[]` in a branch): the empty list of its type.
+            | :? ConstantExpression as c when
+                not (isNull c.Value)
+                && (c.Type.IsArray || isFSharpList c.Type || c.Type.IsGenericType && c.Type.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.List<_>>)
+                && not ((c.Value :?> System.Collections.IEnumerable).GetEnumerator().MoveNext())
+                ->
+                Some((if c.Type.IsArray then c.Type.GetElementType() else c.Type.GetGenericArguments().[0]), [])
+            | _ -> None
+        literal
+        |> Option.filter (fun (element, _) ->
+            let core = ClrTypeHelper.UnwrapCoreType element
+            (element = typeof<string> || ClrTypeHelper.IsScalarType element)
+            && not core.IsEnum
+            && core <> typeof<byte>
+            && (LogicalTypes.tryOfClrType element).IsSome)
+
     /// A dictionary is enumerable but keyed: `d[k]` and `d.Count` are not list operations.
     let internal isDictionary (t: Type) =
         typeof<System.Collections.IDictionary>.IsAssignableFrom t
@@ -99,6 +145,38 @@ module internal ListTranslator =
         && not (typeof<System.Text.RegularExpressions.MatchCollection>.IsAssignableFrom t)
         && not (isDictionary t)
         && (t.IsArray || typeof<System.Collections.IEnumerable>.IsAssignableFrom t)
+
+    /// A MemoryExtensions call over an array or list as a span (C# 14 binds `array.Max()`, `array.Contains(x)` so) as the
+    /// Enumerable method of its name over the array: the same result for the methods both have.
+    let internal tryAsEnumerableCall (expr: Expression) : Expression option =
+        match expr with
+        | :? MethodCallExpression as mc when
+            isNull mc.Object
+            && mc.Arguments.Count >= 1
+            && not (isNull mc.Method.DeclaringType)
+            && mc.Method.DeclaringType.Name = "MemoryExtensions"
+            ->
+            let source = unwrapSpanOrArray mc.Arguments.[0]
+            let element = if isNull source then null else ClrTypeHelper.TryGetEnumerableElementType source.Type
+            if obj.ReferenceEquals(source, mc.Arguments.[0]) || isNull element || not (isListContainer source.Type) then
+                None
+            else
+                let rest = mc.Arguments |> Seq.skip 1 |> List.ofSeq
+                let sequenceType = typedefof<System.Collections.Generic.IEnumerable<_>>.MakeGenericType element
+                let fits (m: Reflection.MethodInfo) =
+                    let ps = m.GetParameters()
+                    ps.Length = rest.Length + 1
+                    && ps.[0].ParameterType = sequenceType
+                    && Seq.forall2 (fun (p: Reflection.ParameterInfo) (a: Expression) -> p.ParameterType.IsAssignableFrom a.Type) ps.[1..] rest
+                typeof<System.Linq.Enumerable>.GetMethods()
+                |> Seq.filter (fun m -> m.Name = mc.Method.Name)
+                |> Seq.choose (fun m ->
+                    if not m.IsGenericMethodDefinition then Some m
+                    elif m.GetGenericArguments().Length = 1 then (try Some(m.MakeGenericMethod element) with _ -> None)
+                    else None)
+                |> Seq.tryFind fits
+                |> Option.map (fun m -> Expression.Call(m, (if sequenceType.IsAssignableFrom source.Type then source else Expression.Convert(source, sequenceType) :> Expression) :: rest) :> Expression)
+        | _ -> None
 
     /// Pattern matching indexed string split: target.Split(sep)[idx]
     let internal (|SplitIndexAccess|_|) (expr: Expression) : (Expression * string * int) option =

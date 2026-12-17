@@ -323,13 +323,22 @@ module QueryGroupRowTests =
             for s in sales do
             select (best.Id, s.Id) })
 
-    // A value a .NET callback makes (a list built in the query), read by a step that runs in .NET: refused with the member
-    // it reads and where to read it instead.
+    // A list built in the query is a list the engine makes; a value a .NET callback makes (a set), read by a step that
+    // runs in .NET, is refused with the member it reads and where to read it instead.
     [<Fact>]
-    let ``A step over a list built in the query is refused with what it reads`` () =
+    let ``A list built in the query is a value of the row a later step reads`` () =
+        use saleFrame = DataFrame.ofRecords sales
+        let got =
+            query { for s in saleFrame.AsQueryable<SaleRow>() do let ps = [ s.Price; s.Shop ] in where (List.contains 5 ps); select (s.Id, List.max ps) }
+            |> List.ofSeq
+        let want = [ for s in sales do let ps = [ s.Price; s.Shop ] in if List.contains 5 ps then s.Id, List.max ps ]
+        Assert.Equal<(int * int) list>(want, got)
+
+    [<Fact>]
+    let ``A step over a set built in the query is refused with what it reads`` () =
         use saleFrame = DataFrame.ofRecords sales
         let refusal =
             Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
-                query { for s in saleFrame.AsQueryable<SaleRow>() do let ps = [ s.Price; s.Shop ] in where (List.contains 5 ps); select s.Id }
+                query { for s in saleFrame.AsQueryable<SaleRow>() do let ps = set [ s.Price; s.Shop ] in where (Set.contains 5 ps); select s.Id }
                 |> List.ofSeq |> ignore)
         Assert.Contains("reads members of its rows (Item2) that the engine does not hold as columns", refusal.Message)

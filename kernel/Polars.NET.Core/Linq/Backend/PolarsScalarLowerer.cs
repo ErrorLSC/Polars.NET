@@ -842,6 +842,9 @@ internal static class PolarsScalarLowerer
                     items[i] = PolarsWrapper.AsStruct([PolarsWrapper.Alias(L(entries[2 * i]), "key"), PolarsWrapper.Alias(L(entries[2 * i + 1]), "value")]);
                 return PolarsWrapper.ListToMap(PolarsWrapper.ConcatList(items));
             }
+            // Each row's items as a list (a literal item is the same in every row).
+            case ({ IsListOf: true }, var items) when items.Length > 0:
+                return PolarsWrapper.ConcatList([.. items.Select(L)]);
             case (ScalarFunction.IsIn i, [var a, var b]): return PolarsWrapper.IsIn(L(a), L(b), nullsEqual: i.nullsEqual);
             case ({ IsListSum: true }, [var a]): return PolarsWrapper.ListSum(L(a));
             case ({ IsListMean: true }, [var a]): return PolarsWrapper.ListMean(L(a));

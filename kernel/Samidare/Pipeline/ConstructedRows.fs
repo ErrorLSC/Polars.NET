@@ -87,6 +87,31 @@ module internal ConstructedRows =
                 let place = if asKey then "A key holding" else "A selection of"
                 $"{place} an option of an option ({nameOf option}) is not translated: the engine has one null for a value, which would read Some None as None. Where Option.map is given a function that gives an option (x.Address |> Option.map (fun a -> a.Street)), Option.bind gives the inner option. Else select the inner option and whether the outer one is Some (o.IsSome) apart, or insert '.AsSeq()' before the step to run it in .NET.")
 
+    /// A C# array or List<T> a value of `t` compares by reference: itself, or a member of a C# anonymous object or a tuple,
+    /// whose Equals compares members by their own. Not inside an entity (a row of the source is compared by its columns,
+    /// as documented), nor F#'s records, unions and lists, which compare arrays element by element, as the engine does.
+    /// Not a byte[], a binary value.
+    let referenceListIn (t: Type) : Type option =
+        let comparesMembers (t: Type) =
+            (t.Name.Contains "AnonymousType" && t.IsDefined(typeof<System.Runtime.CompilerServices.CompilerGeneratedAttribute>, false))
+            || (t.Namespace = "System" && t.IsGenericType && (t.Name.StartsWith("Tuple`", StringComparison.Ordinal) || t.Name.StartsWith("ValueTuple`", StringComparison.Ordinal)))
+        let rec find (seen: Type list) (t: Type) : Type option =
+            if isNull t || List.contains t seen then None
+            elif t.IsArray && t <> typeof<byte[]> then Some t
+            elif isGeneric typedefof<System.Collections.Generic.List<_>> t then Some t
+            elif not (isNull (Nullable.GetUnderlyingType t)) then find seen (Nullable.GetUnderlyingType t)
+            elif ClrTypeHelper.IsScalarType t || not (comparesMembers t) then None
+            else
+                let seen = t :: seen
+                [ for p in ClrTypeHelper.GetModelProperties t -> p.PropertyType ] @ [ for f in t.GetFields() -> f.FieldType ]
+                |> List.tryPick (find seen)
+        find [] t
+
+    let private referenceListRefusal (what: string) (list: Type) =
+        let name = if list.IsArray then $"{list.GetElementType().Name}[]" else $"List<{list.GetGenericArguments().[0].Name}>"
+        LinqStage.Refused
+            $"{what} holding an array or a List ({name}) is not translated: .NET compares one by reference (every row's is another), the engine by its elements. Use the values themselves (a tuple of them, or string.Join of them), an F# list, or insert '.AsEnumerable()' (F#: '.AsSeq()') before the step to run it in .NET."
+
     /// The object made by the lambda of a key or a result, if its constructor computes its members.
     let private altering (l: LambdaExpression) = ConstructorMembers.tryAltering l.Body
 
@@ -113,14 +138,26 @@ module internal ConstructedRows =
             function
             | LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse | LinqStage.Shuffle | LinqStage.Chunk _ | LinqStage.Cast _ -> true
             | _ -> false
-        let rec walk (stages: LinqStage list) =
+        let elementOf (source: Expression) = ClrTypeHelper.TryGetEnumerableElementType source.Type |> Option.ofObj
+        let rec walk (element: Type option) (stages: LinqStage list) =
             match stages with
             | [] -> []
             | stage :: rest ->
                 let key, result = keyLambda stage, resultLambda stage
+                // What compares elements or keys: a key, Distinct of the elements, a set operation of both sides'.
+                let compared =
+                    match stage, key with
+                    | _, Some k -> Some("A key", k.ReturnType)
+                    | LinqStage.Distinct, _ -> element |> Option.map (fun t -> "A Distinct of elements", t)
+                    | (LinqStage.Union(other, None) | LinqStage.SetOp(_, other, None, _)), _ -> elementOf other |> Option.map (fun t -> "A set operation of elements", t)
+                    | _ -> None
+                let element = match result with Some l -> Some l.ReturnType | None -> element
                 let returnedUnheld (l: LambdaExpression) = unheldIn l.ReturnType
                 // What a selection makes that a later one leaves out (a let's value) is never read.
                 let makesResult = rest |> List.forall (fun later -> (resultLambda later).IsNone)
+                match compared |> Option.bind (fun (what, t) -> referenceListIn t |> Option.map (fun list -> what, list)) with
+                | Some(what, list) -> referenceListRefusal what list :: stage :: rest
+                | None ->
                 match Option.bind returnedUnheld key, result |> Option.filter (fun _ -> makesResult) |> Option.bind returnedUnheld with
                 | Some what, _ -> unheldRefusal what true :: stage :: rest
                 | None, Some what -> unheldRefusal what false :: stage :: rest
@@ -128,8 +165,8 @@ module internal ConstructedRows =
                     match Option.bind altering key, Option.bind altering result with
                     | Some made, _ -> refusal made :: stage :: rest
                     | None, Some made when not (List.forall keepsRows rest) -> refusal made :: stage :: rest
-                    | _ -> stage :: walk rest
-        walk stages
+                    | _ -> stage :: walk element rest
+        walk None stages
 
     /// Whether the elements of a query are such objects.
     let rec areElementsOf (source: Expression) : bool =

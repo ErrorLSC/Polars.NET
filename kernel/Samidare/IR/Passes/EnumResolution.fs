@@ -574,6 +574,17 @@ module internal EnumResolution =
                 ScalarExpr.Binary(BinaryOp.Multiply, widened typeOf (max a product) left', right')
             else
                 ScalarExpr.Binary(BinaryOp.Multiply, left', widened typeOf (max b product) right')
+        // A list of decimals of several scales: each widened to the largest (an engine casts them to one type silently,
+        // a value too large for it wrapping), checked where its digits may not fit.
+        | ScalarExpr.Function(ScalarFunction.ListOf, items, t) ->
+            let items' = items |> List.map resolve
+            let scales = items' |> List.choose (typeOf >> scaleOf)
+            if scales.IsEmpty || List.distinct scales |> List.length = 1 && scales.Length = items'.Length then
+                ScalarExpr.Function(ScalarFunction.ListOf, items', t)
+            else
+                let scale = List.max scales
+                let widen item = match scaleOf (typeOf item) with Some s when s = scale -> item | _ -> widened typeOf scale item
+                ScalarExpr.Function(ScalarFunction.ListOf, items' |> List.map widen, t)
         | ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ dividend; divisor ], _) ->
             let dividend' = resolve dividend
             // The null that stands for a zero divisor has the divisor's type: one of more places would widen it (and fail

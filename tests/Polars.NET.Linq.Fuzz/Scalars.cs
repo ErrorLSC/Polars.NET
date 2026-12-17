@@ -249,6 +249,14 @@ public static class Scalars
         F((double? n) => n.GetValueOrDefault()), F((double? n) => n.GetValueOrDefault(-1)), F((bool? n) => n.GetValueOrDefault(true)), F((Level? e) => e.GetValueOrDefault()),
         F((int? a, int? b) => Nullable.Compare(a, b)), F((int? a, int? b) => Nullable.Equals(a, b)), F((int? n) => n.HasValue ? n.Value : 0), F((int? n) => n.Equals(2)),
         F((int? n) => (n ?? 0).CompareTo(1)), F((Level e, Level f) => e.CompareTo(f)), F((Level e) => Enum.IsDefined(e)), F((Level e) => e.ToString("D")), F((Level e) => e.HasFlag(Level.Low)),
+        // Lists written out of the values (made in the engine), taken apart by list operations
+        F((int a, int b) => new[] { a, b }.Max()), F((int a, int b, int c) => new[] { a, b, c }.Min()), F((int a, int b) => new[] { a, b, 7 }.Contains(a)),
+        F((int a, int b, int c) => new List<int> { a, b, c }.Count(v => v > 1)), F((int a, int b) => new[] { a, b }.Any(v => v < 0)), F((int a, int b) => new[] { a, b }.All(v => v != 2)),
+        F((int a, int b) => new[] { a, b }.Average()), F((long l, int a) => new[] { l, a }.Sum()), F((int a, int b) => new[] { b, a }[1]), F((int a, int b) => new[] { a, b }.Length),
+        F((int? n, int a) => new int?[] { n, a }.Min()), F((int? n, int? m) => new[] { n, m, 3 }.Max()), F((double a, double b) => new[] { a, b, 0.5 }.Sum()),
+        F((decimal m, decimal n) => new[] { m, n }.Sum()), F((decimal m, decimal n) => new[] { m, n, 0.125m }.Max()), F((string s, string t) => string.Join("|", new[] { s, t })),
+        F((string s, string n) => new List<string> { s, n }.Contains("a")), F((string s, string n) => new[] { s, n }.Count(w => w == null)), F((DateOnly d, DateOnly e) => new[] { d, e }.Max()),
+        F((bool b, bool c) => new[] { b, c }.Count(v => v)), F((Guid g, Guid h) => new[] { g, h, Guid.Empty }.Contains(g)), F((DateTime t, DateTime u) => new[] { t, u }.Min()),
     ];
 
     /// <summary>The kinds of values, each with its columns and some constants.</summary>

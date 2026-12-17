@@ -64,10 +64,19 @@ module internal ScopeNavigation =
             true
         else
             let memberName = m.Name
+            // A list of single values (an array, a List<T>, an F# list of numbers, texts, dates..) is one column, not a
+            // scope to navigate: only objects, groups and other sequences are.
+            let isListOfValues (t: Type) =
+                let element =
+                    if t.IsArray then t.GetElementType()
+                    elif t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.List<_>> || t.GetGenericTypeDefinition() = typedefof<list<_>>) then
+                        t.GetGenericArguments().[0]
+                    else null
+                not (isNull element) && (element = typeof<string> || ClrTypeHelper.IsScalarType element)
             let isNonScalarMember =
                 match m with
-                | :? PropertyInfo as p -> not (ClrTypeHelper.IsScalarType p.PropertyType)
-                | :? FieldInfo as f -> not (ClrTypeHelper.IsScalarType f.FieldType)
+                | :? PropertyInfo as p -> not (ClrTypeHelper.IsScalarType p.PropertyType) && not (isListOfValues p.PropertyType)
+                | :? FieldInfo as f -> not (ClrTypeHelper.IsScalarType f.FieldType) && not (isListOfValues f.FieldType)
                 | _ -> false
 
             memberName.Contains "TransparentIdentifier"

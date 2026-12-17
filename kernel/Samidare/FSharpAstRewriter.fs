@@ -435,7 +435,15 @@ module internal FSharpAst =
             && modules |> List.exists (fun name -> mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections." + name)
         let exists = mc.Method.Name = "Exists" || mc.Method.Name = "ForAll"
         let isString = not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Core.StringModule"
-        if not (isOf [ "SeqModule" ] || (isOf [ "ListModule"; "ArrayModule" ] || isString) && exists) then
+        // F#'s String.concat is String.Join (a null item an empty text).
+        if isString && mc.Method.Name = "Concat" && mc.Arguments.Count = 2 && typeof<seq<string>>.IsAssignableFrom mc.Arguments.[1].Type then
+            let join = typeof<string>.GetMethod("Join", [| typeof<string>; typeof<seq<string>> |])
+            Some(Expression.Call(join, mc.Arguments.[0], Expression.Convert(mc.Arguments.[1], typeof<seq<string>>)) :> Expression)
+        else
+        // List and Array functions that give a value (List.length, List.max ks), not a list, are those of Seq: a list
+        // the query writes out (`let ks = [ x.A; x.B ]`) is a list value of the row.
+        let givesValue = not (typeof<System.Collections.IEnumerable>.IsAssignableFrom mc.Type) || mc.Type = typeof<string>
+        if not (isOf [ "SeqModule" ] || isOf [ "ListModule"; "ArrayModule" ] && (exists || givesValue) || isString && exists) then
             None
         else
             // The inlined ones pass the operations of their type first.
@@ -2056,12 +2064,15 @@ module internal FSharpAst =
                || isNestedSelectMany mc
                || mc.Method.Name = "Invoke"
                || isFSharpContains mc.Method
-               || not (isNull mc.Method.DeclaringType) && mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.SeqModule"
+               || not (isNull mc.Method.DeclaringType)
+                  && (mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.SeqModule"
+                      || mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.ListModule"
+                      || mc.Method.DeclaringType.FullName = "Microsoft.FSharp.Collections.ArrayModule")
                || ReflectedMembers.isExpandable mc.Method
                || isCoreMethod "Operators" mc.Method
                || isCoreMethod "OptionModule" mc.Method
                || isCoreMethod "ValueOption" mc.Method
-               || isCoreMethod "StringModule" mc.Method && (mc.Method.Name = "Exists" || mc.Method.Name = "ForAll")
+               || isCoreMethod "StringModule" mc.Method && (mc.Method.Name = "Exists" || mc.Method.Name = "ForAll" || mc.Method.Name = "Concat")
                || mc.Method.Name = "GroupBy" && mc.Method.GetGenericArguments().Length = 3 then
                 true
             else
