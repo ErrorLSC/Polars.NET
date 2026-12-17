@@ -944,12 +944,11 @@ module internal PipelineStageParser =
                     m.DeclaringType = typeof<System.Linq.Queryable> && m.Name = "SelectMany" && outer.Parameters.Count = 1
                     ->
                     let row = outer.Parameters.[0]
-                    // Where and Select after the inner SelectMany, innermost first, when none reads the row.
+                    // Where and Select after the inner SelectMany, innermost first.
                     let rec peel (e: Expression) (steps: (System.Reflection.MethodInfo * LambdaExpression) list) =
                         match ExpressionPatterns.unwrap e with
                         | MethodCall(step, null, [ steps'; CleanLambda l ]) when
                             step.DeclaringType = typeof<Enumerable> && (step.Name = "Where" || step.Name = "Select") && l.Parameters.Count = 1
-                            && not (FSharpAst.referencesParameter row l)
                             ->
                             peel steps' ((step, l) :: steps)
                         | core -> core, steps
@@ -961,12 +960,36 @@ module internal PipelineStageParser =
                         | _ -> false
                     let core, steps = peel outer.Body []
                     let steps, core = if steps.IsEmpty || outerResult.IsEmpty then steps, core else [], ExpressionPatterns.unwrap outer.Body
+                    // Steps that read the row (`where a.Id < b.Id && g.Key > 1`) have it beside each element: (row, element).
+                    let readsRow = steps |> List.exists (fun (_, l) -> FSharpAst.referencesParameter row l)
+                    let beside (value: Expression) =
+                        let carried = typedefof<ValueTuple<_, _>>.MakeGenericType(row.Type, value.Type)
+                        Expression.New(carried.GetConstructor [| row.Type; value.Type |], row, value) :> Expression
                     let following (flattened: Expression) =
-                        steps
-                        |> List.fold (fun (acc: Expression) (step, l) ->
-                            let element = ClrTypeHelper.TryGetEnumerableElementType acc.Type
-                            let types = if step.Name = "Select" then [| element; l.ReturnType |] else [| element |]
-                            Expression.Call(typeof<System.Linq.Queryable>, step.Name, types, acc, Expression.Quote l) :> Expression) flattened
+                        let queryable (name: string) (types: Type array) (source: Expression) (l: LambdaExpression) =
+                            Expression.Call(typeof<System.Linq.Queryable>, name, types, source, Expression.Quote l) :> Expression
+                        if not readsRow then
+                            steps
+                            |> List.fold (fun (acc: Expression) (step, l) ->
+                                let element = ClrTypeHelper.TryGetEnumerableElementType acc.Type
+                                queryable step.Name (if step.Name = "Select" then [| element; l.ReturnType |] else [| element |]) acc l) flattened
+                        else
+                            let over (carried: Type) (l: LambdaExpression) =
+                                let t = Expression.Parameter(carried, "__beside")
+                                t, replaced [ l.Parameters.[0], Expression.Field(t, "Item2") :> Expression; row, Expression.Field(t, "Item1") :> Expression ] l.Body
+                            let stepped =
+                                steps
+                                |> List.fold (fun (acc: Expression) (step, l) ->
+                                    let carried = ClrTypeHelper.TryGetEnumerableElementType acc.Type
+                                    let t, body = over carried l
+                                    if step.Name = "Where" then
+                                        queryable "Where" [| carried |] acc (Expression.Lambda(body, t))
+                                    else
+                                        let next = beside body
+                                        queryable "Select" [| carried; next.Type |] acc (Expression.Lambda(replaced [ row, Expression.Field(t, "Item1") :> Expression ] next, t))) flattened
+                            let carried = ClrTypeHelper.TryGetEnumerableElementType stepped.Type
+                            let t = Expression.Parameter(carried, "__beside")
+                            queryable "Select" [| carried; carried.GetGenericArguments().[1] |] stepped (Expression.Lambda(Expression.Field(t, "Item2"), t))
                     match core, singleLambda outerResult with
                     | MethodCall(inner, null, items :: CleanLambda more :: innerResult), Some result when
                         inner.DeclaringType = typeof<Enumerable> && inner.Name = "SelectMany" && more.Parameters.Count = 1
@@ -996,6 +1019,7 @@ module internal PipelineStageParser =
                             match result with
                             | Some r -> replaced [ r.Parameters.[0], Expression.Field(pair, "Item1") :> Expression; r.Parameters.[1], innerValue ] r.Body
                             | None -> innerValue
+                        let value = if readsRow then replaced [ row, Expression.Field(pair, "Item1") :> Expression ] (beside value) else value
                         Expression.Call(
                             selectMany pairType moreType value.Type,
                             paired,

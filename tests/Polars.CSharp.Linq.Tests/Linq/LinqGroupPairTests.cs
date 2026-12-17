@@ -57,7 +57,7 @@ public class LinqGroupPairTests
 
     /// <summary>
     /// Pairs within a group written with methods, `GroupBy(..).SelectMany(g => from a in g from b in g ..)`: the steps after the
-    /// inner SelectMany follow the flattened one. They were refused; a step that reads the group still is.
+    /// inner SelectMany follow the flattened one, also one that reads the group. They were refused.
     /// </summary>
     [Fact]
     public void Pairs_within_a_group_written_with_methods()
@@ -67,9 +67,10 @@ public class LinqGroupPairTests
         Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.SelectMany(a => g.Where(b => b.Id > a.Id), (a, b) => new { a.Id, B = b.Id }).Select(p => p.Id + p.B)).ToList());
         Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.V > b.V select new { a.Id, b.V }).OrderBy(p => p.Id).ThenBy(p => p.V).ToList());
         Same((q, y) => q.GroupBy(x => x.K).SelectMany(g => (from a in g from b in g where a.Id != b.Id select a.Id + b.Id).Where(s => s > 5)).ToList());
-        using var rows = DataFrame.From<X>(Rows);
-        Assert.Throws<PolarsPushdownException>(() =>
-            rows.AsQueryable<X>().GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id && g.Key > 1 select a.Id).ToList());
+        // A step after it may read the group too: its key, an aggregate.
+        Native((q, y) => q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id && g.Key > 1 select a.Id));
+        Native((q, y) => q.GroupBy(x => x.K).SelectMany(g => (from a in g from b in g where a.Id != b.Id select new { a, b }).Where(p => p.a.V + p.b.V > g.Count()).Select(p => p.a.Id * 10 + p.b.Id)));
+        Native((q, y) => q.GroupBy(x => x.K).SelectMany(g => (from a in g from b in g select a.V - b.V).Select(d => d + g.Key).Where(d => d > g.Min(x => x.V))));
     }
 
     /// <summary>Pairs of the items of a list column written with methods, `x.L.SelectMany(a => x.L, ..)`: they were refused.</summary>
@@ -81,6 +82,7 @@ public class LinqGroupPairTests
         Same((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => new { x.Id, a, b })).ToList());
         Same((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L.Where(b => b > a), (a, b) => a + b)).ToList());
         Same((q, y) => q.SelectMany(x => from a in x.L from b in x.L where a != b select a + b).ToList());
+        Native((q, y) => q.SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => a * b).Where(v => v > x.K).Select(v => v + x.Id)));
         using var rows = DataFrame.From<X>(Rows);
         var plan = ((Kaminari.Samidare.IQueryExplainable)rows.AsQueryable<X>().SelectMany(x => x.L.SelectMany(a => x.L, (a, b) => a * b).Where(v => v > 2))).InspectPlan(true);
         Assert.False(plan.HasUdf || plan.HasClientProjection || plan.HasClientPredicates || plan.IsFullFallback, plan.FormatReport());
