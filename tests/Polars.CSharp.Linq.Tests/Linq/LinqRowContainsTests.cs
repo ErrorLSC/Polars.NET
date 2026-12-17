@@ -64,14 +64,22 @@ public class LinqRowContainsTests
     }
 
     [Fact]
-    public void Contains_of_a_row_equal_by_reference_or_of_an_array_stays_refused()
+    public void Contains_of_a_row_equal_by_reference_or_of_an_array_stays_refused_with_the_way_around()
     {
+        // The refusal says why and how to compare instead.
         Plain[] plain = [new(1), new(2)];
         using var frame = DataFrame.From<Plain>(plain);
-        Assert.Throws<PolarsPushdownException>(() => frame.AsQueryable<Plain>().Where(p => frame.AsQueryable<Plain>().Contains(p)).ToList());
+        var byReference = Assert.Throws<PolarsPushdownException>(() => frame.AsQueryable<Plain>().Where(p => frame.AsQueryable<Plain>().Contains(p)).ToList());
+        Assert.Contains("Plain equals another by reference", byReference.Message);
+        Assert.Contains(".Any(e => e.Id == x.Id)", byReference.Message);
         WithArray[] arrays = [new(1, [1]), new(2, [])];
         using var withArrays = DataFrame.From<WithArray>(arrays);
-        Assert.Throws<PolarsPushdownException>(() => withArrays.AsQueryable<WithArray>().Where(p => withArrays.AsQueryable<WithArray>().Contains(p)).ToList());
+        var ofArray = Assert.Throws<PolarsPushdownException>(() => withArrays.AsQueryable<WithArray>().Where(p => withArrays.AsQueryable<WithArray>().Contains(p)).ToList());
+        Assert.Contains("compares its member L (Int32[])", ofArray.Message);
+        // A lambda over a text's characters that reads another value of the row: the text's own test is suggested.
+        using var rows = DataFrame.From<R>(Rows);
+        var characters = Assert.Throws<PolarsPushdownException>(() => rows.AsQueryable<R>().Where(r => r.N!.Any(c => c == (char)('a' + r.K))).ToList());
+        Assert.Contains("`s.Any(c => c == x.C)` is `s.Contains(x.C)`", characters.Message);
     }
 
     [Fact]

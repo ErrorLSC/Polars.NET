@@ -73,6 +73,55 @@ module internal PipelineStageParser =
         else
             None
 
+    /// How a row of the type `t` equals another as its Equals has it, member by member: Ok its members (a record, an
+    /// anonymous object, a tuple, each member a single value), or Error what keeps the engine from comparing it so.
+    let rowEquality (t: Type) : Result<MemberInfo list, string> =
+        let flags = BindingFlags.Public ||| BindingFlags.Instance
+        let equals = t.GetMethod("Equals", [| typeof<obj> |])
+        if isNull equals || equals.DeclaringType = typeof<obj> || equals.DeclaringType = typeof<ValueType> then
+            Error $"{t.Name} equals another by reference (it overrides no Equals), which no row the engine reads does"
+        else
+            let properties = t.GetProperties flags |> Array.filter (fun p -> p.CanRead && p.GetIndexParameters().Length = 0) |> Array.map (fun p -> p :> MemberInfo)
+            let members = if properties.Length > 0 then properties else t.GetFields flags |> Array.map (fun f -> f :> MemberInfo)
+            let typeOf (m: MemberInfo) =
+                match m with
+                | :? PropertyInfo as p -> p.PropertyType
+                | :? FieldInfo as f -> f.FieldType
+                | _ -> typeof<obj>
+            match members |> Array.tryFind (typeOf >> ClrTypeHelper.IsScalarType >> not) with
+            | Some m -> Error $"{t.Name}'s Equals compares its member {m.Name} ({(typeOf m).Name}), which the engine cannot compare as .NET does"
+            | None when members.Length = 0 -> Error $"{t.Name} has no members to compare"
+            | None -> Ok(List.ofArray members)
+
+    /// What keeps a known shape of a predicate from the engine, and the way around it: Contains of a row the engine cannot
+    /// compare as .NET does, a lambda over the characters of a text that reads another value of the row.
+    let predicateAdvice (predicate: LambdaExpression) : string option =
+        let mutable advice = None
+        let readsOtherValues (arguments: Expression list) =
+            arguments |> List.exists (function CleanLambda l -> not (ExpressionPatterns.freeParameters l).IsEmpty | _ -> false)
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                if advice.IsNone then
+                    match node.Method, List.ofSeq node.Arguments with
+                    | m, [ _; item ] when
+                        m.Name = "Contains" && (m.DeclaringType = typeof<Enumerable> || m.DeclaringType = typeof<Queryable>)
+                        && not (ClrTypeHelper.IsScalarType item.Type)
+                        ->
+                        match rowEquality item.Type with
+                        | Error why -> advice <- Some $"Contains of a row compares it as its Equals does: {why}. Compare by its key instead: `.Any(e => e.Id == x.Id)`."
+                        | Ok _ -> ()
+                    | m, text :: rest when m.DeclaringType = typeof<Enumerable> && text.Type = typeof<string> && readsOtherValues rest ->
+                        advice <-
+                            Some(
+                                $"A lambda over the characters of a text that reads another value of the row ({node}) is not translated: the engine runs it "
+                                + "within the text alone. A test of one character is the text's own (`s.Any(c => c == x.C)` is `s.Contains(x.C)`); else insert "
+                                + "'.AsEnumerable()' (F#: '.AsSeq()') before the step."
+                            )
+                    | _ -> ()
+                base.VisitMethodCall node }.Visit predicate.Body
+        |> ignore
+        advice
+
     /// Enforces client evaluation policy on unpushed scalar/terminal predicates (e.g. First(pred), Any(pred))
     let enforceClientPredicatePolicy (stage: string, predLambdaOpt: LambdaExpression option) : unit =
         let policy = SamidareConfig.ClientEvaluationPolicy
@@ -85,7 +134,8 @@ module internal PipelineStageParser =
         | ClientEvaluationPolicy.Strict
         | _ ->
             let text = match predLambdaOpt with Some p -> p.ToString() | None -> "Predicate"
-            raise (CompilationScope.Current.Backend.CreatePushdownFailure(stage, text, $"Predicate in '%s{stage}' could not be pushed down to the execution engine."))
+            let advice = predLambdaOpt |> Option.bind predicateAdvice |> Option.map (sprintf " %s") |> Option.defaultValue ""
+            raise (CompilationScope.Current.Backend.CreatePushdownFailure(stage, text, $"Predicate in '%s{stage}' could not be pushed down to the execution engine.{advice}"))
 
     /// Enforces the ClientEvaluationPolicy against client predicates and full fallbacks
     let enforcePipelinePolicy
@@ -127,7 +177,8 @@ module internal PipelineStageParser =
                     backend.CreatePushdownFailure(
                         stage,
                         firstPred.ToString(),
-                        sprintf "Method, member, or operator in predicate '%s' cannot be pushed down to the execution engine." (firstPred.ToString())
+                        sprintf "Method, member, or operator in predicate '%s' cannot be pushed down to the execution engine.%s" (firstPred.ToString())
+                            (predicateAdvice firstPred |> Option.map (sprintf " %s") |> Option.defaultValue "")
                     )
                 )
 
@@ -1054,22 +1105,14 @@ module internal PipelineStageParser =
     /// by reference, which no row of the engine is, nor of one with a member the engine cannot compare (an array); a row
     /// that is a constant the engine compares already.
     let rowContainsAsAny (expr: Expression) : Expression =
-        let flags = BindingFlags.Public ||| BindingFlags.Instance
-        let isEqualByValue (t: Type) =
-            not (ClrTypeHelper.IsScalarType t)
-            && (match t.GetMethod("Equals", [| typeof<obj> |]) with null -> false | m -> m.DeclaringType <> typeof<obj> && m.DeclaringType <> typeof<ValueType>)
-        /// The members of the type, which its Equals compares.
-        let membersOf (t: Type) : MemberInfo list =
-            let properties = t.GetProperties flags |> Array.filter (fun p -> p.CanRead && p.GetIndexParameters().Length = 0) |> Array.map (fun p -> p :> MemberInfo)
-            let members = if properties.Length > 0 then properties else t.GetFields flags |> Array.map (fun f -> f :> MemberInfo)
-            List.ofArray members
         { new ExpressionVisitor() with
             override this.VisitMethodCall node =
                 let node = base.VisitMethodCall node :?> MethodCallExpression
                 match node.Method, List.ofSeq node.Arguments with
                 | m, [ source; item ] when
                     m.Name = "Contains" && (m.DeclaringType = typeof<Enumerable> || m.DeclaringType = typeof<Queryable>)
-                    && isEqualByValue item.Type && not (ExpressionPatterns.freeParameters item).IsEmpty
+                    && not (ClrTypeHelper.IsScalarType item.Type) && not (ExpressionPatterns.freeParameters item).IsEmpty
+                    && (match rowEquality item.Type with Ok _ -> true | Error _ -> false)
                     ->
                     let element = Expression.Parameter(item.Type, "__element")
                     // A member of a row built in place (`new { K = z.Id, N = "b" }`) is the value it is built of.
@@ -1077,7 +1120,7 @@ module internal PipelineStageParser =
                         let it = Expression.Parameter(item.Type, "__item")
                         inlineRows [ item ] (Expression.Lambda(Expression.MakeMemberAccess(it, mem), it))
                     let equal =
-                        membersOf item.Type
+                        (match rowEquality item.Type with Ok members -> members | Error _ -> [])
                         |> List.map (fun mem ->
                             let ofElement = Expression.MakeMemberAccess(element, mem) :> Expression
                             if ClrTypeHelper.IsScalarType ofElement.Type then ExpressionPatterns.sameKeyValue ofElement (ofItem mem) else None)
@@ -1119,12 +1162,19 @@ module internal PipelineStageParser =
         // The groupings whose groups a join puts in its rows; the group types of any other are left alone (pairs within a
         // group, and a selection that keeps it, `let n = g.Count()`, read theirs where they are made).
         let carried = HashSet<Expression>(HashIdentity.Reference)
+        // The parameters of results that read a group whole beside another row.
         let besideRows = HashSet<ParameterExpression>(HashIdentity.Reference)
         { new ExpressionVisitor() with
             override _.VisitMethodCall node =
                 if node.Method.DeclaringType = typeof<Queryable> then
                     match node.Method.Name, List.ofSeq node.Arguments with
-                    | ("Join" | "GroupJoin"), outer :: inner :: _ -> carried.Add(ExpressionPatterns.unwrap outer) |> ignore; carried.Add(ExpressionPatterns.unwrap inner) |> ignore
+                    | ("Join" | "GroupJoin"), outer :: inner :: rest ->
+                        carried.Add(ExpressionPatterns.unwrap outer) |> ignore
+                        carried.Add(ExpressionPatterns.unwrap inner) |> ignore
+                        // A result that reads a group as its parameter (`(z, g) => g.Count(x => x.V > z.Id)`).
+                        match List.tryLast rest with
+                        | Some(CleanLambda result) when rest.Length = 3 -> for parameter in result.Parameters do besideRows.Add parameter |> ignore
+                        | _ -> ()
                     // Rows of another query beside each group (`from g in groups from x in rows`), as a join puts them; the result
                     // reads the group as its parameter.
                     | "SelectMany", outer :: CleanLambda collection :: CleanLambda result :: _ when not (FSharpAst.referencesParameter collection.Parameters.[0] collection.Body) ->

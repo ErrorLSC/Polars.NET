@@ -386,7 +386,15 @@ public class LinqGroupPairTests
         Native((q, y) => q.GroupBy(x => x.K).Join(q, g => g.Key, z => z.K, (g, z) => new { g, z }).SelectMany(p => p.g, (p, x) => new { Z = p.z.Id, x.Id }));
         Native((q, y) => q.GroupBy(x => x.K).Join(q, g => g.Key, z => z.K, (g, z) => new { g, z }).Select(p => new { p.z.Id, C = p.g.Count(x => x.V > p.z.V) }));
         // The rows of another group each time they are read.
-        Refused((q, y) => q.Shuffle().GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g).Select(x => x.Id).ToList());
+        using (var shuffled = DataFrame.From<X>(Rows))
+        using (var others = DataFrame.From<Y>(Names))
+        {
+            var refusal = Assert.Throws<PolarsPushdownException>(() =>
+                shuffled.AsQueryable<X>().Shuffle().GroupBy(x => x.K).Join(others.AsQueryable<Y>(), g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g).Select(x => x.Id).ToList());
+            // It says why, and what to select instead.
+            Assert.Contains("as Shuffle does", refusal.Message);
+            Assert.Contains("Select what you read of the group first", refusal.Message);
+        }
     }
 
     /// <summary>
@@ -420,11 +428,12 @@ public class LinqGroupPairTests
         Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K).Where(g => g.Count() > 1), z => z.Id, g => g.Key, (z, g) => new { z.Name, S = g == null ? (int?)null : g.Sum(x => x.V) }).Where(p => p.S != null));
         // In an inner join the group is there.
         Native((q, y) => y.Join(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count(), There = g != null }));
-        Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
+        Assert.Contains("test it where it is read", Assert.Throws<PolarsPushdownException>(() =>
             names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g.Count() }).ToList()).Message);
-        // A value of the group that reads the outer row is no value of the group alone.
-        Assert.Contains("Select what it reads of them first", Assert.Throws<PolarsPushdownException>(() =>
-            names.AsQueryable<Y>().Join(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, C = g.Count(x => x.V > z.Id) }).ToList()).Message);
+        // A value of the group that reads the outer row: over the rows of the source with its key, for each row of the join
+        // (it was refused).
+        Native((q, y) => y.Join(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, C = g.Count(x => x.V > z.Id), S = g.Sum(x => x.V) }));
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { z.Name, M = g.Where(x => x.Id != z.Id).Max(x => (int?)x.V) }).Where(p => p.M != null));
     }
 
     /// <summary>
@@ -448,9 +457,9 @@ public class LinqGroupPairTests
         // Read where it may be null, a group fails in .NET; so is it refused, in any clause (a `where g != null` before is not known).
         using var rows = DataFrame.From<X>(Rows);
         using var names = DataFrame.From<Y>(Names);
-        Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
+        Assert.Contains("test it where it is read", Assert.Throws<PolarsPushdownException>(() =>
             (from z in names.AsQueryable<Y>() join g in rows.AsQueryable<X>().GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() orderby z.Id select new { z.Name, N = g.Count() }).ToList()).Message);
-        Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
+        Assert.Contains("test it where it is read", Assert.Throws<PolarsPushdownException>(() =>
             (from z in names.AsQueryable<Y>() join g in rows.AsQueryable<X>().GroupBy(x => x.K) on z.Id equals g.Key into gs from g in gs.DefaultIfEmpty() where g != null select new { z.Name, N = g.Count() }).ToList()).Message);
     }
 

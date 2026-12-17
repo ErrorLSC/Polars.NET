@@ -179,7 +179,13 @@ module internal GroupRows =
                         | _ -> base.Visit node
                 override _.VisitParameter p =
                     if obj.ReferenceEquals(p, group) then
-                        failure <- Some $"The group is read whole in {l.Body}."
+                        failure <-
+                            Some(
+                                $"The group is read whole in {l.Body}: its rows, or the group itself as a value, where they cannot be read again from its "
+                                + "source (a source that gives other rows each time, as Shuffle does, or reads another row, a key not made of single values, "
+                                + "another grouping of the same element type). Select what you read of the group first (`new { g.Key, N = g.Count(), "
+                                + "Top = g.Max(x => x.V) }`), or insert '.AsEnumerable()' (F#: '.AsSeq()') before the step."
+                            )
                     p }.Visit body
 
     /// Whether a stage is a step that leaves groups (chooses or orders them).
@@ -425,7 +431,9 @@ module internal GroupRows =
                 if isCarried then carryResult result 1 rest isLeft unguarded unread
                 elif reads result.Body then None
                 else Some(result, rest)
-            let unguardedReason = $"A group a left join leaves out is null, and reading it there fails in .NET: test it first, `g == null ? 0 : g.Count()` ({result.Body})."
+            let unguardedReason =
+                $"A group a left join leaves out is null, and reading it there fails in .NET: test it where it is read, `g == null ? 0 : g.Count()` or "
+                + $"`g != null && g.Count() > 1` (a `where g != null` before is not known to the clauses after it) ({result.Body})."
             if unguarded.Value then Some(Error unguardedReason) else
             carried
             |> Option.bind (fun (result, rest) ->
