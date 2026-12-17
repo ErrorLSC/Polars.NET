@@ -60,3 +60,20 @@ module QueryListLiteralTests =
             Assert.Throws<Polars.NET.Core.Exceptions.PolarsPushdownException>(fun () ->
                 query { for x in rowFrame.AsQueryable<ListRow>() do groupBy [| x.K |] into g; select (g.Count()) } |> List.ofSeq |> ignore)
         Assert.Contains("A key holding an array or a List", refusal.Message)
+
+    [<Fact>]
+    let ``List.map and List.filter give lists the engine makes`` () =
+        assertNative (fun q _ -> query { for x in q do select (List.map (fun v -> v * 2) [ x.K; x.Id ]) })
+        assertNative (fun q _ -> query { for x in q do select (List.filter (fun v -> v > 1) [ x.K; x.Id ]) })
+        assertNative (fun q _ -> query { for x in q do select (Array.filter (fun v -> v > 1) [| x.K; x.Id |], Array.map string [| x.K |]) })
+        assertNative (fun q _ -> query { for x in q do let ks = List.map (fun v -> v * 2) [ x.K; x.Id ] in select (List.sum (List.filter (fun v -> v > 2) ks)) })
+        assertNative (fun q _ -> query { for x in q do select (List.map (Option.map ((+) 1)) [ x.N; Some x.K ], List.filter Option.isSome [ x.N; None ]) })
+        assertNative (fun q _ -> query { for x in q do select (List.filter (fun s -> s <> "1") [ x.S; "z" ]) })
+
+    [<Fact>]
+    let ``A list the query folds to a value is selected`` () =
+        use rowFrame = DataFrame.ofRecords rows
+        let selected = query { for x in rowFrame.AsQueryable<ListRow>() do select (x.Id, List.map (fun v -> v + 1) [ 1; 2 ]) } |> List.ofSeq
+        Assert.Equal<(int * int list) list>([ for x in rows -> x.Id, [ 2; 3 ] ], selected)
+        let alone = query { for x in rowFrame.AsQueryable<ListRow>() do select (List.map (fun v -> v + 1) [ 1; 2 ]) } |> List.ofSeq
+        Assert.Equal<int list list>([ for _ in rows -> [ 2; 3 ] ], alone)

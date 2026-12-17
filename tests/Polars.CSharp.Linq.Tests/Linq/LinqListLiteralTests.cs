@@ -40,6 +40,8 @@ public class LinqListLiteralTests
         Native(q => q.Select(x => new int?[] { x.A, x.N }));
         Native(q => q.Select(x => new List<int> { x.A, x.B, 1 }));
         Native(q => q.Select(x => new[] { x.S, "z" }));
+        Native(q => q.Select(x => new[] { x.A, x.B }.Where(v => v > 1).ToArray()));
+        Native(q => q.Select(x => new List<string?> { x.S, null }.Where(s => s != null).Select(s => s + "!").ToList()));
         Native(q => q.Select(x => new[] { x.Day, DateOnly.MinValue }));
         Native(q => q.Select(x => new long[] { x.A, (long)x.B * 1_000_000_000_000 }));
         // An empty one is a constant, selected in .NET.

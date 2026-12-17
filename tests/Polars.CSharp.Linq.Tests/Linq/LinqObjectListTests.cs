@@ -54,6 +54,9 @@ public class LinqObjectListTests
         Native(q => q.Select(x => x.L.Select(e => e!.In.A + e.V).ToList()));
         Native(q => q.Select(x => x.L.Count(e => e!.S != null && e.S.Length > 0)));
         Native(q => q.Select(x => x.T.Count(e => e.Item2 != null)));
+        Native(q => q.Select(x => x.L.Where(e => e!.V > 1).ToArray()));
+        Native(q => q.Select(x => x.L.Where(e => e!.S == null).Select(e => e!.In.B).ToList()));
+        Native(q => q.Select(x => x.L.Where(e => e!.V > 1).Sum(e => e!.V)));
     }
 
     [Fact]

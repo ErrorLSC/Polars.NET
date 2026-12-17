@@ -34,6 +34,8 @@ module internal ListTranslator =
         /// `Count(predicate)`, also `Where(predicate).Count()`.
         | ListCount of target: Expression * predicateLambda: LambdaExpression
         | ListSelect of target: Expression * mapperLambda: LambdaExpression
+        /// `Where(predicate)`: the elements it holds for, in order.
+        | ListWhere of target: Expression * predicateLambda: LambdaExpression
         /// `a.SequenceEqual(b)`: the same elements in the same order.
         | ListSequenceEqual of target: Expression * otherExpr: Expression
 
@@ -429,6 +431,7 @@ module internal ListTranslator =
             | "All", [ AsLambda lam ] -> Some(ListAll(target, lam))
             | "Count", [ AsLambda lam ] when lam.Parameters.Count = 1 -> Some(ListCount(target, lam))
             | "Select", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
+            | "Where", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListWhere(target, lam))
             // An aggregate of what a selector gives: the aggregate of the list it selects (Enumerable's own definition).
             | ("Sum" | "Average" | "Min" | "Max"), [ AsLambda lam ] when lam.Parameters.Count = 1 ->
                 let selected =
@@ -463,7 +466,7 @@ module internal ListTranslator =
             | ListLen t | ListContains(t, _) | ListGet(t, _) | ListFirst t | ListLast t | ListSum t | ListMean t | ListMin t
             | ListMax t | ListJoin(t, _) | ListHead(t, _) | ListTail(t, _) | ListSlice(t, _, _) | ListUnique t | ListReverse t
             | ListSort(t, _) | ListSetIntersection(t, _) | ListSetUnion(t, _) | ListSetDifference(t, _) | ListAny(t, _)
-            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListSequenceEqual(t, _) -> t
+            | ListAll(t, _) | ListCount(t, _) | ListSelect(t, _) | ListWhere(t, _) | ListSequenceEqual(t, _) -> t
         // Characters the engine keeps as text (`s.Take(2)`): counted by their characters; any other list operation is not one
         // of text, so the expression is left to a callback.
         // The text a target is: `s.ToCharArray()` and `s` seen as a sequence of chars (an F# `Seq.exists p s`) count as `s`.
@@ -624,6 +627,16 @@ module internal ListTranslator =
                 |> Option.map (fun mapperExpr -> ScalarExpr.Function(ScalarFunction.ListEval, [ t; mapperExpr ], LogicalTypes.ListOfUnknown))
             | None -> None
         | ListSelect _ -> None
+
+        // The elements a predicate holds for (a null answer: not), of a list; a text's characters are not a list here.
+        | ListWhere(target, lam) when lam.Parameters.Count = 1 && (textOf target).Type <> typeof<string> ->
+            match elementsOf target with
+            | Some t ->
+                let innerCtx = TranslationContext.ListElement lam.Parameters.[0].Name
+                eval innerCtx lam.Body
+                |> Option.map (fun condition -> ScalarExpr.Function(ScalarFunction.ListFilter, [ t; condition ], LogicalTypes.ListOfUnknown))
+            | None -> None
+        | ListWhere _ -> None
 
         // Lists, or two byte[]'s binary values, equal as values. Bytes of the query's own (a constant) are compared as their
         // hexadecimal text, which the IR has a literal for.

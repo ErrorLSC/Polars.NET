@@ -44,6 +44,7 @@ module internal CommonSubexpressions =
     let private hasElementLambda (fn: ScalarFunction) =
         match fn with
         | ScalarFunction.ListEval
+        | ScalarFunction.ListFilter
         | ScalarFunction.ListAny
         | ScalarFunction.ListAll -> true
         | _ -> false

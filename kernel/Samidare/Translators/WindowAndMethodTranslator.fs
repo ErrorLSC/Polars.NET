@@ -844,9 +844,10 @@ module internal WindowAndMethodTranslator =
             | _ -> None
         elif not (isNull effectiveTarget) && m.Name = "Shift" then
             translateShiftMethod eval ctx effectiveTarget effectiveArgs
-        // A sequence listed is the same list; not F#'s Option.toList, whose target is an option.
+        // A sequence listed is the same list (also F#'s List.ofSeq, Array.ofSeq); not F#'s Option.toList, whose target is an option.
         elif
-            (m.Name = "ToArray" || m.Name = "ToList" || m.Name = "AsEnumerable")
+            (m.Name = "ToArray" || m.Name = "ToList" || m.Name = "AsEnumerable"
+             || m.Name = "OfSeq" && isNull target && (m.DeclaringType.Name = "ListModule" || m.DeclaringType.Name = "ArrayModule"))
             && effectiveArgs.IsEmpty
             && not (isNull effectiveTarget)
             && not (isOptionType effectiveTarget.Type)

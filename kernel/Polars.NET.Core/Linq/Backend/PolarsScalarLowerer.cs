@@ -871,6 +871,8 @@ internal static class PolarsScalarLowerer
             case ({ IsListAll: true }, [var t, var condition]):
                 return PolarsWrapper.ListGet(PolarsWrapper.ListEval(L(t), PolarsWrapper.All(L(condition), ignoreNulls: false)), PolarsWrapper.Lit(0), nullOnOob: true);
             case ({ IsListEval: true }, [var t, var mapper]): return PolarsWrapper.ListEval(L(t), L(mapper));
+            case ({ IsListFilter: true }, [var t, var condition]):
+                return PolarsWrapper.ListEval(L(t), PolarsWrapper.Filter(PolarsWrapper.Col(""), L(condition)));
 
             // JSON
             case ({ IsStrJsonPathMatch: true }, [var a, var b]): return PolarsWrapper.StrJsonPathMatch(L(a), L(b));

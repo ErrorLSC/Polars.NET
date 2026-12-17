@@ -557,6 +557,8 @@ type ScalarFunction =
     | ListDifference
     | ListAny
     | ListAll
+    /// The elements of a list (the first argument) a condition of each (the second, read as `Column ""`) holds for.
+    | ListFilter
     | ListEval
 
     // --- JSON ---
@@ -844,6 +846,7 @@ type ScalarFunction =
         | ScalarFunction.ListDifference -> "list_difference"
         | ScalarFunction.ListAny -> "list_any"
         | ScalarFunction.ListAll -> "list_all"
+        | ScalarFunction.ListFilter -> "list_filter"
         | ScalarFunction.ListEval -> "list_eval"
         | ScalarFunction.StrJsonPathMatch -> "str_json_path_match"
         | ScalarFunction.StructJsonEncode -> "struct_json_encode"
@@ -1032,6 +1035,7 @@ type ScalarFunction =
         | "list_difference" -> ScalarFunction.ListDifference
         | "list_any" -> ScalarFunction.ListAny
         | "list_all" -> ScalarFunction.ListAll
+        | "list_filter" -> ScalarFunction.ListFilter
         | "list_eval" -> ScalarFunction.ListEval
         | "str_json_path_match" -> ScalarFunction.StrJsonPathMatch
         | "struct_json_encode" -> ScalarFunction.StructJsonEncode

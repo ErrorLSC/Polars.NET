@@ -73,7 +73,9 @@ module internal RowExpressions =
         | :? NewExpression as ne when ne.Type.Name.StartsWith "KeyValuePair" && ne.Arguments.Count = 2 ->
             Some [ "Key", ne.Arguments.[0]; "Value", ne.Arguments.[1] ]
         | :? ConstantExpression as ce when not (isNull ce.Value) && not (ClrTypeHelper.IsScalarType ce.Type) ->
-            let props = ce.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
+            // An indexer (a list's `Item`, of a list the query folded: `List.map f [ 1; 2 ]`) is no member of it.
+            let props =
+                ce.Type.GetProperties(BindingFlags.Public ||| BindingFlags.Instance) |> Array.filter (fun p -> p.GetIndexParameters().Length = 0)
             if props.Length > 0 then
                 let bindings =
                     props

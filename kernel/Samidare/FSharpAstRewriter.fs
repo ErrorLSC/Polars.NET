@@ -443,7 +443,9 @@ module internal FSharpAst =
         // List and Array functions that give a value (List.length, List.max ks), not a list, are those of Seq: a list
         // the query writes out (`let ks = [ x.A; x.B ]`) is a list value of the row.
         let givesValue = not (typeof<System.Collections.IEnumerable>.IsAssignableFrom mc.Type) || mc.Type = typeof<string>
-        if not (isOf [ "SeqModule" ] || isOf [ "ListModule"; "ArrayModule" ] && (exists || givesValue) || isString && exists) then
+        // List.map and List.filter (and Array's) give the list of what LINQ's Select and Where give: `List.ofSeq` of it.
+        let lists = isOf [ "ListModule"; "ArrayModule" ] && (mc.Method.Name = "Map" || mc.Method.Name = "Filter")
+        if not (isOf [ "SeqModule" ] || isOf [ "ListModule"; "ArrayModule" ] && (exists || givesValue || lists) || isString && exists) then
             None
         else
             // The inlined ones pass the operations of their type first.
@@ -510,6 +512,12 @@ module internal FSharpAst =
                     | "Sum", [ _ ] -> call "Sum" [] [ source ]
                     | "Average", [ _ ] -> call "Average" [] [ source ]
                     | _ -> None)
+                |> Option.map (fun e ->
+                    if lists then
+                        let listed = e.Type.GetGenericArguments().[0]
+                        Expression.Call(mc.Method.DeclaringType.GetMethod("OfSeq").MakeGenericMethod listed, e) :> Expression
+                    else
+                        e)
                 |> Option.filter (fun e -> mc.Type.IsAssignableFrom e.Type)
 
     /// The method of Math or MathF of exactly these parameter types that gives a `result`.
