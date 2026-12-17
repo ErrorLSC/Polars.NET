@@ -43,6 +43,23 @@ public partial class LinqSemanticsRegressionTests
         AssertDecimalOverflow(() => ReadAsync(rows.Select(x => x.Big + x.Big)).GetAwaiter().GetResult(), "addition");
     }
 
+    [Fact]
+    public void A_Decimal_Sum_Past_The_Digits_And_A_Lookups_Key_Throw_An_OverflowException_Too()
+    {
+        using var frame = DataFrame.From(DecRows);
+        var rows = frame.AsQueryable<DecRow>().Where(x => x.Id < 2);
+        // A sum of the column's values (also the one an Average divides, and a group's) said the engine's words.
+        foreach (var run in (Action[])[() => rows.Sum(x => x.Big), () => rows.Average(x => x.Big), () => rows.GroupBy(x => 1).Select(g => g.Sum(x => x.Big)).ToList()])
+        {
+            var e = Assert.Throws<OverflowException>(run);
+            Assert.Contains("A decimal sum", e.Message);
+            Assert.Contains("(double)", e.Message);
+            Assert.IsType<PolarsException>(e.InnerException);
+        }
+        // ToLookup computes its key apart from the query's plan.
+        AssertDecimalOverflow(() => frame.AsQueryable<DecRow>().ToLookup(x => x.Big * 10m), "multiplication");
+    }
+
     private static async Task ReadAsync(IQueryable<decimal> query)
     {
         await foreach (var _ in (IAsyncEnumerable<decimal>)query) { }

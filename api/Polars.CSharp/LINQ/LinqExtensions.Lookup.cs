@@ -5,7 +5,9 @@ using Microsoft.FSharp.Core;
 using Polars.NET.Core;
 using Polars.NET.Core.Data;
 using Polars.NET.Core.Helpers;
+using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Linq;
+using Polars.NET.Core.Linq.Execution;
 using Kaminari.Samidare;
 using Polars.NET.Core.Linq.Backend;
 using Kaminari.Samidare.IR;
@@ -44,6 +46,23 @@ public static partial class LinqExtensions
         ArgumentNullException.ThrowIfNull(keySelector);
         ArgumentNullException.ThrowIfNull(elementSelector);
 
+        // The engine's failures that .NET has its own exception for (a decimal past the query's digits) are those.
+        try
+        {
+            return LookupOf(source, keySelector, elementSelector, comparer);
+        }
+        catch (PolarsException e) when (EngineErrors.AsDotNet(e) is { } translated)
+        {
+            throw translated;
+        }
+    }
+
+    private static PolarsLookup<TKey, TElement> LookupOf<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TSource, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TKey, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement>(
+        IQueryable<TSource> source,
+        Expression<Func<TSource, TKey>> keySelector,
+        Expression<Func<TSource, TElement>> elementSelector,
+        IEqualityComparer<TKey>? comparer)
+    {
         // 1. Evaluate preceding LINQ pipeline down to a DataFrame: its rows, which say where an element is missing.
         var df = source is PolarsQuery<TSource> query ? new DataFrame(query.CompileToRowsHandle()) : source.ToDataFrame();
 
