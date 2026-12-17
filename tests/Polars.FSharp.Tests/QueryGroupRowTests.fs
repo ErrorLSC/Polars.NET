@@ -352,3 +352,10 @@ module QueryGroupRowTests =
         assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); sortByDescending (g.Sum(fun s -> s.Price)); thenBy shop.No; select (g.Key, shop.City) })
         assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); join other in shops on (shop.No + 1 = other.No); select (g.Key, g.Count(), other.City) })
         assertNative (fun sales _ -> query { for s in sales do groupBy s.Shop into g; join t in sales on (g.Key = t.Shop); where (g.Count() > 1); select (t.Id, g.Count(), g.Sum(fun s -> s.Price)) })
+
+    /// A join whose inner side is the groups of another query reads their key and aggregates. It was refused.
+    [<Fact>]
+    let ``A join of the groups of another query`` () =
+        assertNative (fun sales shops -> query { for shop in shops do join g in (query { for s in sales do groupBy s.Shop into g; select g }) on (shop.No = g.Key); select (shop.City, g.Count()) })
+        assertNative (fun sales shops -> query { for shop in shops do join g in (query { for s in sales do groupBy s.Shop into g; select g }) on (shop.No = g.Key); where (g.Count() > 1); sortBy (g.Sum(fun s -> s.Price)); select (shop.City, g.Max(fun s -> s.Price)) })
+        assertNative (fun sales _ -> query { for t in sales do join g in (query { for s in sales do groupBy s.Shop into g; select g }) on (t.Shop = g.Key); select (t.Id, g.Count()) })

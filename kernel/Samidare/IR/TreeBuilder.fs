@@ -150,6 +150,11 @@ module internal TreeBuilder =
                     | LinqStage.GroupPartitionSlice(keySelector, innerStages, resSelOpt, elementOpt, groups) ->
                         GroupStages.partitionSlice env processStages state rowShape tail keySelector innerStages resSelOpt elementOpt groups
 
+                    // A join of the groups of another query: of the values of each group its stages read.
+                    | LinqStage.Join _ when (GroupRows.tryInnerGroups stage tail).IsSome ->
+                        let stage, tail = (GroupRows.tryInnerGroups stage tail).Value
+                        processStages state rowShape (stage :: tail)
+
                     | LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, resSelOpt) ->
                         JoinStages.join env processStages state rowShape tail methodInfo innerExpr outerKey innerKey resSelOpt
 

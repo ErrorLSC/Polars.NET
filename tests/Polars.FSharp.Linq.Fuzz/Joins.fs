@@ -127,6 +127,8 @@ let ends: End[] =
         J.T(fun q o y l -> query { for x in q do join z in o on (struct (x.M * 1.0m, x.B) = struct (z.M * 1.000m, z.B)); select (x.Id, z.Id) })
         J.T(fun q o y l -> query { for x in q do leftOuterJoin z in o on (x.M = z.M * 0.50m * 2m) into zs; for z in zs do select (x.Id, (if isNull (box z) then None else Some z.Id)) })
         J.T(fun q o y l -> query { for x in q do groupBy (x.M * 1.0m) into g; join z in o on (g.Key = z.M * 1.00m); select (g.Key, g.Count(), z.Id) })
+        // The groups of another query as a join's inner side.
+        J.T(fun q o y l -> query { for k in y do join g in (query { for z in o do groupBy z.K into g; select g }) on (k.Id = g.Key); where (g.Count() > 1 || k.W.IsSome); select (k.Id, g.Count(), g.Max(fun z -> z.Id)) })
         // A group held in a join's rows, read by the steps after it.
         J.T(fun q o y l -> query { for x in q do groupBy x.K into g; join z in o on (g.Key = z.K); where (g.Count() > 1 || z.B); select (z.Id, g.Key, g.Count(), g.Sum(fun x -> x.D)) })
         J.T(fun q o y l -> query { for x in q do groupBy x.K into g; join k in y on (g.Key = k.Id); sortByDescending (g.Max(fun x -> x.Id)); thenBy k.Id; join z in o on (k.Id = z.K); select (z.Id, k.Name, g.Count()) })

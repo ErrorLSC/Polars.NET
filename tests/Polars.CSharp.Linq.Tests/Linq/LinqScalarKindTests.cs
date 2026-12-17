@@ -50,15 +50,11 @@ public class LinqScalarKindTests
     }
 
     [Fact]
-    public void Groups_Of_Another_Query_Are_Refused()
+    public void Groups_Of_Another_Query_Are_Joined()
     {
         AssertSame((q, r) => from g in q.GroupBy(x => x.T.Month) join y in r on g.Key equals y.Month select new { y.Id, g.Key });
         AssertSame((q, r) => from y in r join g in q.GroupBy(x => x.T.Month).Select(g => new { g.Key, N = g.Count() }) on y.Month equals g.Key select new { y.Id, g.Key, g.N });
-        using var rows = DataFrame.From<SkRow>(Rows);
-        using var others = DataFrame.From<SkOther>(Others);
-        var (q, r) = (rows.AsQueryable<SkRow>(), others.AsQueryable<SkOther>());
-        var refusal = Assert.ThrowsAny<Exception>(() => (from y in r join g in q.GroupBy(x => x.T.Month) on y.Month equals g.Key select new { y.Id, g.Key }).ToList());
-        Assert.Contains("Select what it reads of them first", refusal.Message);
+        AssertSame((q, r) => from y in r join g in q.GroupBy(x => x.T.Month) on y.Month equals g.Key select new { y.Id, g.Key });
     }
 
     [Fact]

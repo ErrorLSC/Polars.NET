@@ -208,79 +208,152 @@ module internal GroupRows =
     let private isBuilt (value: Expression) =
         not (ClrTypeHelper.IsScalarType value.Type) && ((tryExtractMemberBindings (ExpressionPatterns.unwrap value)).IsSome || EntityPacking.isChoice value)
 
-    /// A reader whose result holds the group whole (`(g, z) => new { g, z }` of a join, `g => new { g.Key, G = g }`), and the
-    /// stages after it that read the group in its rows (`p.g.Count()`), up to the selection that drops it: the result made of
-    /// the values of the group these stages read (its key, aggregates) beside the reader's other values, which the stages
-    /// then read as members, made before the join, once a group. None where a stage reads the group whole (`select p.g`,
-    /// `from x in p.g`); a value that reads another row (`p.g.Count(x => x.V > p.z.V)`) is no value of the group alone,
-    /// which the lifting of the reader's result refuses.
-    let private tryCarry (reader: LinqStage) (rest: LinqStage list) : (LinqStage * LinqStage list) option =
-        let carry (result: LambdaExpression) (remake: LambdaExpression -> LinqStage) =
-            let group = result.Parameters.[0]
-            let others = List.ofSeq (Seq.skip 1 result.Parameters)
-            let values = ResizeArray<Expression>()
-            let mutable isFrozen = false
+    /// A row of these values for lambdas to read (`ItemN`), and the expression that makes it: a ValueTuple, or for more than 7
+    /// a transparent identifier. None for more than 17.
+    let private rowOf (held: Expression list) : (Type * Expression) option =
+        let types = [| for e in held -> e.Type |]
+        if types.Length > 17 then
+            None
+        elif types.Length <= 7 then
+            let rowType = Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+            Some(rowType, Expression.New(rowType.GetConstructor types, held) :> Expression)
+        else
+            let rowType = typedefof<GroupTransparentIdentifier<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType(Array.append types (Array.create (17 - types.Length) typeof<bool>))
+            let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
+            Some(rowType, Expression.MemberInit(Expression.New rowType, held |> List.mapi (fun i value -> Expression.Bind(rowType.GetProperty($"Item{i + 1}", flags), value) :> MemberBinding)) :> Expression)
+
+    /// The values of a group (its key, aggregates) that bodies read, each in one place: `write` puts `place i` for the i-th
+    /// value, collecting it unless frozen; None where a body still reads the group in another way.
+    type private GroupValues(group: ParameterExpression) =
+        let values = ResizeArray<Expression>()
+        member val IsFrozen = false with get, set
+        member _.Values = List.ofSeq values
+        member this.Write (place: int -> Expression -> Expression) (other: ParameterExpression -> Expression) (body: Expression) : Expression option =
+            let mutable isKnown = true
             let placeOf (e: Expression) =
                 match values.FindIndex(fun known -> known.Type = e.Type && ExpressionEqualityComparer.Instance.Equals(known, e)) with
-                | -1 when not isFrozen ->
+                | -1 when not this.IsFrozen ->
                     values.Add e
                     Some(values.Count - 1)
                 | -1 -> None
                 | known -> Some known
-            let isValue (e: Expression) = isKeyOf group e || isValueOfGroup group e
-            // The body with each value of the group in its place and the other values of the result as `other` gives them;
-            // None where it still reads the group.
-            let write (place: int -> Expression -> Expression) (other: int -> Expression) (body: Expression) =
-                let mutable isKnown = true
-                let written =
-                    { new ExpressionVisitor() with
-                        override _.Visit node =
-                            if isNull node || not (isValue node) then
-                                base.Visit node
-                            else
-                                match placeOf node with
-                                | Some i -> place i node
-                                | None ->
-                                    isKnown <- false
-                                    node
-                        override _.VisitParameter p =
-                            match others |> List.tryFindIndex (fun o -> obj.ReferenceEquals(o, p)) with
-                            | Some i -> other i
-                            | None -> p }.Visit body
-                if isKnown && not (FSharpAst.referencesParameter group written) then Some written else None
-            // First the values the stages read; then the stages over the row made of them.
-            let collect (body: Expression) =
-                write (fun i e -> Expression.Parameter(e.Type, $"__carried{i}")) (fun i -> others.[i]) body
-                |> Option.map (fun body -> Expression.Lambda(body, Expression.Parameter(typeof<obj>, "__carriedRow")))
-            match writeOverParts collect result.Body rest with
-            | None -> None
-            | Some _ ->
-                isFrozen <- true
-                let held = [ yield! others |> List.map (fun o -> o :> Expression); yield! values ]
-                let types = [| for e in held -> e.Type |]
-                if types.Length > 17 then
-                    None
-                else
-                    let isTuple = types.Length <= 7
-                    let rowType =
-                        if isTuple then Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
-                        else typedefof<GroupTransparentIdentifier<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType(Array.append types (Array.create (17 - types.Length) typeof<bool>))
-                    let made = Expression.Parameter(rowType, "__carried")
-                    let item (i: int) = memberNamed made $"Item{i + 1}" :> Expression
-                    let over (body: Expression) =
-                        write (fun i _ -> item (others.Length + i)) item body |> Option.map (fun body -> Expression.Lambda(body, made))
-                    let make: Expression =
-                        if isTuple then
-                            Expression.New(rowType.GetConstructor types, held)
-                        else
-                            let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
-                            Expression.MemberInit(Expression.New rowType, held |> List.mapi (fun i value -> Expression.Bind(rowType.GetProperty($"Item{i + 1}", flags), value) :> MemberBinding))
-                    writeOverParts over result.Body rest
-                    |> Option.map (fun rest -> remake (Expression.Lambda(make, result.Parameters)), rest)
+            let value (node: Expression) =
+                match placeOf node with
+                | Some i -> place i node
+                | None ->
+                    isKnown <- false
+                    node
+            // A key of several values (an anonymous object, a tuple) whole: the object of its members, each a value, so a
+            // join reads its parts.
+            let keyOfParts (key: Expression) =
+                let t = key.Type
+                match t.GetConstructors() with
+                | [| made |] when ClrTypeHelper.IsTupleOrAnonymousType t && made.GetParameters().Length > 0 ->
+                    let isAnonymous = not (t.Name.Contains "Tuple")
+                    let names = made.GetParameters() |> Array.mapi (fun i p -> if isAnonymous then p.Name else $"Item{i + 1}")
+                    let parts = [ for name in names -> memberNamed key name :> Expression ]
+                    if parts |> List.forall (fun part -> ClrTypeHelper.IsScalarType part.Type) then Some(made, names, parts) else None
+                | _ -> None
+            let written =
+                { new ExpressionVisitor() with
+                    override this.Visit node =
+                        match node with
+                        | null -> node
+                        | MemberAccess(target, _) when isKeyOf group target && ClrTypeHelper.IsScalarType node.Type -> value node
+                        | _ when isKeyOf group node && not (ClrTypeHelper.IsScalarType node.Type) ->
+                            match keyOfParts node with
+                            | Some(made, names, parts) ->
+                                let values = parts |> List.map value
+                                if isNull (made.DeclaringType.GetProperty names.[0]) then Expression.New(made, values) :> Expression
+                                else Expression.New(made, values, [ for name in names -> made.DeclaringType.GetProperty name :> MemberInfo ]) :> Expression
+                            | None -> value node
+                        | _ when isKeyOf group node || isValueOfGroup group node -> value node
+                        | _ -> base.Visit node
+                    override _.VisitParameter p = if obj.ReferenceEquals(p, group) then p else other p }.Visit body
+            if isKnown && not (FSharpAst.referencesParameter group written) then Some written else None
+
+    /// A result whose parameter `groupAt` is a group it holds whole (`(g, z) => new { g, z }` of a join, `g => new { g.Key,
+    /// G = g }`), and the stages after it that read the group in its rows (`p.g.Count()`), up to the selection that drops it:
+    /// the result made of the values of the group these stages read (its key, aggregates) beside its other parameters, which
+    /// the stages then read as members. None where a stage reads the group whole (`select p.g`, `from x in p.g`); a value that
+    /// reads another row (`p.g.Count(x => x.V > p.z.V)`) is no value of the group alone, which the lifting of the result
+    /// refuses.
+    let private carryResult (result: LambdaExpression) (groupAt: int) (rest: LinqStage list) : (LambdaExpression * LinqStage list) option =
+        let group = result.Parameters.[groupAt]
+        let others = result.Parameters |> Seq.indexed |> Seq.filter (fun (i, _) -> i <> groupAt) |> Seq.map snd |> List.ofSeq
+        let values = GroupValues group
+        // First the values the stages read; then the stages over the row made of them.
+        let collect (body: Expression) =
+            values.Write (fun i e -> Expression.Parameter(e.Type, $"__carried{i}")) (fun p -> p :> Expression) body
+            |> Option.map (fun body -> Expression.Lambda(body, Expression.Parameter(typeof<obj>, "__carriedRow")))
+        writeOverParts collect result.Body rest
+        |> Option.bind (fun _ ->
+            values.IsFrozen <- true
+            rowOf [ yield! others |> List.map (fun o -> o :> Expression); yield! values.Values ])
+        |> Option.bind (fun (rowType, make) ->
+            let made = Expression.Parameter(rowType, "__carried")
+            let item (i: int) = memberNamed made $"Item{i + 1}" :> Expression
+            let other (p: ParameterExpression) =
+                match others |> List.tryFindIndex (fun o -> obj.ReferenceEquals(o, p)) with
+                | Some i -> item i
+                | None -> p
+            let over (body: Expression) = values.Write (fun i _ -> item (others.Length + i)) other body |> Option.map (fun body -> Expression.Lambda(body, made))
+            writeOverParts over result.Body rest |> Option.map (fun rest -> Expression.Lambda(make, result.Parameters), rest))
+
+    /// A reader of the groups whose result holds the group whole, and the stages after it, as carryResult writes them.
+    let private tryCarry (reader: LinqStage) (rest: LinqStage list) : (LinqStage * LinqStage list) option =
         match reader with
         | LinqStage.Join(m, inner, outerKey, innerKey, Some result) when holdsGroup result.Parameters.[0] result.Body ->
-            carry result (fun result -> LinqStage.Join(m, inner, outerKey, innerKey, Some result))
-        | LinqStage.Project l when l.Parameters.Count = 1 && holdsGroup l.Parameters.[0] l.Body -> carry l LinqStage.Project
+            carryResult result 0 rest |> Option.map (fun (result, rest) -> LinqStage.Join(m, inner, outerKey, innerKey, Some result), rest)
+        | LinqStage.Project l when l.Parameters.Count = 1 && holdsGroup l.Parameters.[0] l.Body ->
+            carryResult l 0 rest |> Option.map (fun (l, rest) -> LinqStage.Project l, rest)
+        | _ -> None
+
+    /// A join whose inner side is groups (`rows.Join(sales.GroupBy(s => s.Shop), r => r.Id, g => g.Key, (r, g) => new {
+    /// r.Name, N = g.Count() })`): the inner side made of the values of each group its key and result read (and the stages
+    /// after it, where the result holds the group whole), which they then read as members. A group then has its values, not
+    /// its rows. An inner join only: a group a left join leaves out is null, which only a whole group tells.
+    let tryInnerGroups (stage: LinqStage) (rest: LinqStage list) : (LinqStage * LinqStage list) option =
+        match stage with
+        | LinqStage.Join(m, inner, outerKey, innerKey, Some result) when
+            m.Name = "Join" && m.IsGenericMethod && isGroupingType (ClrTypeHelper.TryGetEnumerableElementType inner.Type |> Option.ofObj |> Option.defaultValue typeof<obj>)
+            ->
+            let groupType = innerKey.Parameters.[0].Type
+            let carried =
+                if holdsGroup result.Parameters.[1] result.Body then carryResult result 1 rest else Some(result, rest)
+            carried
+            |> Option.bind (fun (result, rest) ->
+                let group = Expression.Parameter(groupType, "__group")
+                let values = GroupValues group
+                let asGroup (lambda: LambdaExpression) (at: int) =
+                    let own = lambda.Parameters.[at]
+                    { new ExpressionVisitor() with
+                        override _.VisitParameter p = if obj.ReferenceEquals(p, own) then group else p }.Visit lambda.Body
+                let keyBody, resultBody = asGroup innerKey 0, asGroup result 1
+                let collect (body: Expression) = values.Write (fun i e -> Expression.Parameter(e.Type, $"__inner{i}")) (fun p -> p :> Expression) body
+                match collect keyBody, collect resultBody with
+                | Some _, Some _ ->
+                    values.IsFrozen <- true
+                    rowOf values.Values
+                    |> Option.bind (fun (rowType, make) ->
+                        let row = Expression.Parameter(rowType, "__groups")
+                        let item (i: int) = memberNamed row $"Item{i + 1}" :> Expression
+                        let over (body: Expression) = values.Write (fun i _ -> item i) (fun p -> p :> Expression) body
+                        match over keyBody, over resultBody with
+                        | Some key, Some body ->
+                            let selector = Expression.Lambda(make, group)
+                            let made =
+                                if typeof<IQueryable>.IsAssignableFrom inner.Type then
+                                    Expression.Call(typeof<Queryable>, "Select", [| groupType; rowType |], inner, Expression.Quote selector) :> Expression
+                                else
+                                    Expression.Call(typeof<Enumerable>, "Select", [| groupType; rowType |], inner, selector) :> Expression
+                            let types = m.GetGenericArguments()
+                            let m = m.GetGenericMethodDefinition().MakeGenericMethod [| types.[0]; rowType; types.[2]; result.ReturnType |]
+                            let innerKey = Expression.Lambda(key, row)
+                            let result = Expression.Lambda(body, result.Parameters.[0], row)
+                            Some(LinqStage.Join(m, made, outerKey, innerKey, Some result), rest)
+                        | _ -> None)
+                | _ -> None)
         | _ -> None
 
     /// Whether the stages after a GroupBy are not what the fold of them into the grouping (GroupStages.slurp) knows:
