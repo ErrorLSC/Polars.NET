@@ -33,6 +33,7 @@ module QueryObjectListTests =
         assertNative (fun q -> query { for x in q do select (x.A |> Array.sumBy (fun e -> e.V * 2)) })
         assertNative (fun q -> query { for x in q do select (x.L |> List.filter (fun e -> e.V > 1), x.L |> List.map (fun e -> e.W)) })
         assertNative (fun q -> query { for x in q do select (x.L |> List.filter (fun e -> e.W.IsNone) |> List.map (fun e -> e.V + 1)) })
+        assertNative (fun q -> query { for x in q do select (x.L |> List.choose (fun e -> e.W), x.A |> Array.choose (fun e -> if e.V > 1 then Some e.V else None)) })
 
     [<Fact>]
     let ``A record taken out of a list is read`` () =

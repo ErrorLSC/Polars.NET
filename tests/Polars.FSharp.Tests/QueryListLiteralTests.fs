@@ -69,6 +69,10 @@ module QueryListLiteralTests =
         assertNative (fun q _ -> query { for x in q do let ks = List.map (fun v -> v * 2) [ x.K; x.Id ] in select (List.sum (List.filter (fun v -> v > 2) ks)) })
         assertNative (fun q _ -> query { for x in q do select (List.map (Option.map ((+) 1)) [ x.N; Some x.K ], List.filter Option.isSome [ x.N; None ]) })
         assertNative (fun q _ -> query { for x in q do select (List.filter (fun s -> s <> "1") [ x.S; "z" ]) })
+        // List.choose: the values of the Somes.
+        assertNative (fun q _ -> query { for x in q do select (List.choose (fun v -> if v > 1 then Some(v * 2) else None) [ x.K; x.Id ]) })
+        assertNative (fun q _ -> query { for x in q do select (List.choose (fun o -> o) [ x.N; Some x.K ], Array.choose (fun (o: int option) -> o |> Option.map string) [| x.N |]) })
+        assertNative (fun q _ -> query { for x in q do select (List.sum (List.choose (fun o -> o) [ x.N; None; Some 1 ])) })
 
     [<Fact>]
     let ``A list the query folds to a value is selected`` () =

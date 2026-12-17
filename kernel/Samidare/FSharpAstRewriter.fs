@@ -444,7 +444,7 @@ module internal FSharpAst =
         // the query writes out (`let ks = [ x.A; x.B ]`) is a list value of the row.
         let givesValue = not (typeof<System.Collections.IEnumerable>.IsAssignableFrom mc.Type) || mc.Type = typeof<string>
         // List.map and List.filter (and Array's) give the list of what LINQ's Select and Where give: `List.ofSeq` of it.
-        let lists = isOf [ "ListModule"; "ArrayModule" ] && (mc.Method.Name = "Map" || mc.Method.Name = "Filter")
+        let lists = isOf [ "ListModule"; "ArrayModule" ] && (mc.Method.Name = "Map" || mc.Method.Name = "Filter" || mc.Method.Name = "Choose")
         if not (isOf [ "SeqModule" ] || isOf [ "ListModule"; "ArrayModule" ] && (exists || givesValue || lists) || isString && exists) then
             None
         else
@@ -492,6 +492,18 @@ module internal FSharpAst =
                     match name, args with
                     | "Filter", [ RowFunction f; _ ] -> call "Where" [ element ] [ source; lambda f ]
                     | "Map", [ RowFunction f; _ ] -> call "Select" [ element; f.ReturnType ] [ source; lambda f ]
+                    // The values of the Somes a function gives: a None is null.
+                    | "Choose", [ RowFunction f; _ ] when f.ReturnType.IsGenericType && f.ReturnType.GetGenericTypeDefinition() = typedefof<option<_>> ->
+                        let chosen = f.ReturnType
+                        let value = chosen.GetGenericArguments().[0]
+                        let o = Expression.Parameter(chosen, "__chosen")
+                        call "Select" [ element; chosen ] [ source; lambda f ]
+                        |> Option.bind (fun options ->
+                            let some = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(chosen, typeof<bool>), Expression.NotEqual(o, Expression.Constant(null, chosen)), o)
+                            call "Where" [ chosen ] [ options; some ])
+                        |> Option.bind (fun somes ->
+                            let ofSome = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(chosen, value), Expression.Property(o, "Value"), o)
+                            call "Select" [ chosen; value ] [ somes; ofSome ])
                     | "Exists", [ RowFunction f; _ ] -> call "Any" [ element ] [ source; lambda f ]
                     | "ForAll", [ RowFunction f; _ ] -> call "All" [ element ] [ source; lambda f ]
                     | "SumBy", [ RowFunction f; _ ] -> call "Sum" [ element ] [ source; lambda f ]
