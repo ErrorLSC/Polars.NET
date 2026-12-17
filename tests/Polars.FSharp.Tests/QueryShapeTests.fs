@@ -251,3 +251,15 @@ module QueryShapeTests =
     let ``Steps within a group by a value for each element`` () =
         check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g.OrderBy(fun x -> g.Count(fun z -> z.Id > x.Id)).Select(fun x -> x.Id) |> List.ofSeq) })
         check (fun s _ -> query { for x in s do groupBy x.K into g; select (g.Key, g |> Seq.filter (fun x -> g.Count(fun z -> z.D > x.D) = 0) |> Seq.map (fun x -> x.Id) |> List.ofSeq) })
+
+    [<Fact>]
+    let ``A count is the int its method returns, whatever the engine counts`` () =
+        use frame = DataFrame.ofRecords rows
+        let counts (s: IQueryable<QshRow>) =
+            query { for x in s do groupBy x.K into g; sortBy g.Key; select (g.Key, g.Count(), g.LongCount(), g.Count(fun x -> x.D > 1.0), g |> Seq.length, query { for z in s do where (z.K = g.Key && z.Id > 3); count }) }
+        use counted = counts (frame.AsQueryable<QshRow>()) |> Query.toDataFrame
+        Assert.Equal<string list>([ "i32"; "i32"; "i64"; "i32"; "i32"; "i32" ], counted.DataTypes |> List.map string)
+        check (fun s _ -> counts s)
+        let all (s: IQueryable<QshRow>) = query { for x in s do groupBy x.K into g; select (g.Key, g.Count()) }
+        let some (s: IQueryable<QshRow>) = query { for x in s do groupBy x.K into g; select (g.Key, g.Count(fun x -> x.N.IsSome)) }
+        check (fun s _ -> (all s).Except(some s).OrderBy(fun c -> c))

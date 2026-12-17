@@ -49,12 +49,7 @@ module internal GroupByPlanning =
 
         match argExpr with
         | MethodCall(m, target, callArgs) when isGroupCountCall m target callArgs ->
-            let core =
-                if m.Name = "LongCount" then
-                    ScalarExpr.Cast(ScalarExpr.Aggregation(AggKind.Len, None, false), LogicalTypes.Int64, false)
-                else
-                    ScalarExpr.Aggregation(AggKind.Len, None, false)
-            Some core
+            Some(ScalarExprOps.typedCount m.ReturnType (ScalarExpr.Aggregation(AggKind.Len, None, false)))
 
         | MethodCall(m, target, callArgs) when
             isGroupReductionCall target callArgs && targetColExprOpt.IsSome && (ScalarExprOps.translateReduction m targetColExprOpt.Value).IsSome

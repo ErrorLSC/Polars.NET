@@ -301,7 +301,7 @@ module internal WindowAndMethodTranslator =
 
         | "Count", [] ->
             eval ctx effectiveTarget
-            |> Option.map (fun s -> ScalarExpr.Aggregation(AggKind.Count, Some s, false))
+            |> Option.map (fun s -> ScalarExprOps.typedCount m.ReturnType (ScalarExpr.Aggregation(AggKind.Count, Some s, false)))
 
         | ("Std" | "StdDev"), [] ->
             eval ctx effectiveTarget

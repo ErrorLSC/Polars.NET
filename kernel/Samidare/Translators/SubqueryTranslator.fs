@@ -355,7 +355,7 @@ module internal SubqueryTranslator =
                             |> Option.map (fun v -> ScalarExpr.Aggregation(kind, Some v, false))
                         let aggregate =
                             match agg.MethodName with
-                            | "Count" | "LongCount" -> Some(ScalarExpr.Aggregation(AggKind.Len, None, false))
+                            | "Count" | "LongCount" -> Some(ScalarExprOps.typedCount expr.Type (ScalarExpr.Aggregation(AggKind.Len, None, false)))
                             | "Sum" -> over AggKind.Sum
                             | "Average" | "Mean" -> over AggKind.Mean
                             | "Min" | "Max" when ScalarExprOps.isGuid expr.Type || ScalarExprOps.missingIsLeast expr.Type ->

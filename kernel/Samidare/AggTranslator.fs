@@ -505,11 +505,7 @@ module AggTranslator =
             seqOpt
             |> Option.bind (evalGroupSeq elements)
             |> Option.bind countRows
-            |> Option.map (fun count ->
-                match count with
-                // The sum of a condition is an Int64 already.
-                | ScalarExpr.Aggregation(AggKind.Sum, _, _) | ScalarExpr.Aggregation(AggKind.Len, _, _) -> count
-                | _ -> castCountExpr (m.Name = "LongCount") count)
+            |> Option.map (ScalarExprOps.typedCount m.ReturnType)
             |> Option.orElseWith (fun () -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr)
 
         // ---------------------------------------------------------------------

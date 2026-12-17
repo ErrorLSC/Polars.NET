@@ -74,6 +74,15 @@ module ScalarExprOps =
     let checkedCast (target: LogicalType) (guard: ScalarExpr) (value: ScalarExpr) : ScalarExpr =
         ScalarExpr.Function(ScalarFunction.CheckedCast, [ value; guard ], target)
 
+    /// A count (`Count`, `LongCount`) as the type its method returns, Int32 or Int64, where the engine counts in an unsigned
+    /// integer of its own: a strict Cast, so that a count past Int32's range fails the query as .NET's Count throws
+    /// (SEMANTICS.md, Casts). A count of another type is left as it is.
+    let typedCount (returnType: Type) (count: ScalarExpr) : ScalarExpr =
+        match returnType with
+        | t when t = typeof<int> -> ScalarExpr.Cast(count, LogicalTypes.Int32, true)
+        | t when t = typeof<int64> -> ScalarExpr.Cast(count, LogicalTypes.Int64, true)
+        | _ -> count
+
     /// ISO 8601 date-times as .NET formats: a date, then a time after `T` or a space, seconds and their fraction optional.
     let isoDateTimeFormats =
         [ "yyyy-MM-ddTHH:mm:ss.FFFFFFF"; "yyyy-MM-dd HH:mm:ss.FFFFFFF"; "yyyy-MM-ddTHH:mm"; "yyyy-MM-dd HH:mm"; "yyyy-MM-dd" ]

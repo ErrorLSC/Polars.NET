@@ -125,7 +125,9 @@ operation in a type that holds every result (`Int64` for `int`, `Decimal(38, 0)`
 but its product, which the frontend leaves to .NET), narrowed back by `CheckedNarrow`.
 
 **Casts.** A strict `Cast` is one its frontend knows cannot fail (a widening, a decimal result its type holds, an
-enum's name), so passes treat it as any pure expression. A conversion that may fail is `CheckedCast` (`[value;
+enum's name), so passes treat it as any pure expression. One exception: LINQ casts a count (`Count`, `LongCount`) to the
+`Int32` or `Int64` its method returns, strictly, and a count past `Int32`'s range (more than 2^31 rows) fails the query,
+as .NET's `Count` throws. A count's value is its rows', wherever a pass puts it, so it fails where it would in place. A conversion that may fail is `CheckedCast` (`[value;
 guard]`): on a guarded row a value that does not convert (text that is no number or date, a value beyond the target's
 range) fails the query with `QueryErrorKind.InvalidCast`, its message naming the value; elsewhere it is null (see
 Guards). Text converts to a temporal type by the ISO 8601 forms of that type, after trimming it: a timestamp is a
