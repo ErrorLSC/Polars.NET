@@ -130,7 +130,15 @@ module internal ExprTranslator =
                     if translated |> List.forall Option.isSome then
                         // The type a column of such lists has (an Arrow list), as ingestion gives it.
                         let listType = LogicalTypes.tryOfClrType (element.MakeArrayType()) |> Option.defaultValue (LogicalType.ListOf elementType)
-                        Some(ScalarExpr.Function(ScalarFunction.ListOf, List.map Option.get translated, listType))
+                        // An item computed of literals (`ts.CompareTo(x.S)`, a choice of -1, 0 and 1) may keep an engine's
+                        // literal type, of which no list is made: each is given the element's. Not decimals, whose
+                        // scales are their own (widened to the largest after).
+                        let typed (item: ScalarExpr) =
+                            match item with
+                            | ScalarExpr.Column _ | ScalarExpr.Literal _ -> item
+                            | _ when ClrTypeHelper.UnwrapCoreType element = typeof<decimal> -> item
+                            | _ -> ScalarExpr.Cast(item, elementType, false)
+                        Some(ScalarExpr.Function(ScalarFunction.ListOf, translated |> List.map (Option.get >> typed), listType))
                     else
                         None
 

@@ -68,6 +68,20 @@ public class LinqListLiteralTests
     }
 
     [Fact]
+    public void Items_Computed_Of_Literals_Are_Of_The_Lists_Type()
+    {
+        // The engine keeps such a value in a literal type of its own, of which it made no list (it failed).
+        Native(q => q.Select(x => new[] { 1, x.Day.CompareTo(new DateOnly(2024, 1, 3)), 7 }));
+        Native(q => q.Select(x => new[] { 1, Math.Sign(x.A - 2), 7 }.Contains(1)));
+        Native(q => q.Select(x => new[] { string.Compare("b", x.S), 7 }.Max()));
+        Native(q => q.Select(x => new[] { x.A > 1 ? 1 : 2, x.B }.Sum()));
+        Native(q => q.Select(x => new long[] { x.A > 1 ? 1 : 2, 7 }.Sum()));
+        Native(q => q.Select(x => new int?[] { x.A > 1 ? 1 : null, 7 }.Max()));
+        // Over no rows too.
+        Native(q => q.Where(x => x.Id > 9).Select(x => new[] { 1, x.Day.CompareTo(new DateOnly(2024, 1, 3)), 7 }.Contains(1)).Distinct());
+    }
+
+    [Fact]
     public void A_Later_Step_Reads_A_List_Member()
     {
         Native(q => q.Select(x => new { x.Id, L = new[] { x.A, x.B } }).Where(p => p.L.Contains(2)).Select(p => p.L.Length));
