@@ -308,6 +308,21 @@ module QueryGroupRowTests =
         assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); select (g.Key, g.Count(), shop.City) })
         assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); select {| Shop = shop; Best = g.Max(fun s -> s.Price) |} })
 
+    // The row of a group a step picks (Seq.maxBy) is held whole, one struct column; crossed with rows that have members
+    // of the same names, a step after reads its own (it read the other side's `Id`: F# names the pair's parameters _argN,
+    // which were passed over as scope names).
+    [<Fact>]
+    let ``A picked row of a group crossed with rows reads its own members`` () =
+        assertNative (fun sales _ -> query {
+            for best in query { for s in sales do groupBy s.Shop into g; select (g |> Seq.maxBy (fun s -> s.Price)) } do
+            for s in sales do
+            where (s.Shop = best.Shop)
+            select (best.Id, s.Id, best.Price) })
+        assertNative (fun sales _ -> query {
+            for best in query { for s in sales do groupBy s.Level into g; select (g |> Seq.maxBy (fun s -> s.Id)) } do
+            for s in sales do
+            select (best.Id, s.Id) })
+
     // A value a .NET callback makes (a list built in the query), read by a step that runs in .NET: refused with the member
     // it reads and where to read it instead.
     [<Fact>]

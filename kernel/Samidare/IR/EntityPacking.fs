@@ -278,7 +278,7 @@ module internal EntityPacking =
                 |> Option.bind (RowScope.Path >> fieldsOf)
                 |> Option.orElseWith (fun () ->
                     if rowShape.HasPathScopes then None else
-                    ColumnResolver.tryExtractScopeName e |> Option.bind (RowScope.Named >> fieldsOf))
+                    ColumnResolver.tryScopeNameIn rowShape e |> Option.bind (RowScope.Named >> fieldsOf))
                 |> Option.filter (snd >> isWhole)
                 |> Option.map (fun (scope, fields) ->
                     match scopePresence rowShape scope with

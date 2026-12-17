@@ -64,6 +64,13 @@ module internal ColumnResolver =
             tryExtractScopeName arg
         | _ -> None
 
+    /// The scope `expr` names in `rowShape`: a parameter the shape has a scope of (a join's result selector registers its
+    /// parameters, F#'s `_arg4` too, which tryExtractScopeName passes over as a compiler's name), else tryExtractScopeName's.
+    let internal tryScopeNameIn (rowShape: RowShape) (expr: Expression) : string option =
+        match unwrap expr with
+        | :? ParameterExpression as p when not (isNull p.Name) && rowShape.HasScope(RowScope.Named p.Name) -> Some p.Name
+        | _ -> tryExtractScopeName expr
+
     /// The column of member `memberName` of the entity at `entityExpr`'s path in a transparent row, whose
     /// parameter is `rowParam`. The path identifies the entity exactly, also where member names repeat
     /// (F# rows are Item1..ItemN at every level).
