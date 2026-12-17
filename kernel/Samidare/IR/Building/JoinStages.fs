@@ -424,15 +424,13 @@ module internal JoinStages =
                 }.Visit(resSel.Body)
             Some(Expression.Lambda(newBody, [| resSel.Parameters.[0]; rParam |]))
 
-    /// The group of a GroupJoin's row, or a sequence made of it (F#'s `leftOuterJoin .. into xs` holds `xs.DefaultIfEmpty()`).
+    /// The group of a GroupJoin's row, or it with its default (F#'s `leftOuterJoin .. into xs` holds `xs.DefaultIfEmpty()`).
+    /// Not another sequence made of it (`xs.Select(v => v.Id).ToList()`), which a row holds as a list.
     let rec private isOfGroupIn (group: ParameterExpression) (e: Expression) =
-        obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
-        || (match ExpressionPatterns.unwrap e with
-            | :? MethodCallExpression as call when
-                isNull call.Object && call.Arguments.Count > 0 && call.Type <> typeof<string> && typeof<System.Collections.IEnumerable>.IsAssignableFrom call.Type
-                ->
-                isOfGroupIn group call.Arguments.[0]
-            | _ -> false)
+        match ExpressionPatterns.unwrap e with
+        | :? ParameterExpression as p -> obj.ReferenceEquals(p, group)
+        | :? MethodCallExpression as call when isNull call.Object && call.Method.Name = "DefaultIfEmpty" && call.Arguments.Count = 1 -> isOfGroupIn group call.Arguments.[0]
+        | _ -> false
 
     /// Whether a body reads a value of the group (`xs.Count()`), beside holding it (or a sequence of it) as a member.
     let private readsGroupIn (group: ParameterExpression) (body: Expression) =

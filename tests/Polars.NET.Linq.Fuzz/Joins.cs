@@ -70,6 +70,8 @@ public static class Joins
         B(s => from x in s.Q join t in s.O.GroupBy(z => z.N).Where(g => g.Count() > 1).Select(g => new GSum(g.Key, g.Count(), g.Max(z => z.D), g.Min(z => (int?)z.K))) on x.N equals t.K into ts from t in ts.DefaultIfEmpty() select new R4(x, null, null, null, t)),
         B(s => from t in s.Q.GroupBy(x => x.E).Select(g => new GSum((int)g.Key, g.Count(), g.Sum(x => x.D), g.Sum(x => x.N))) from x in s.Q.Where(x => (int)x.E == t.K).OrderBy(x => x.Id).Take(1) select new R4(x, null, null, null, t)),
         B(s => from x in s.Q join t in s.Q.GroupBy(x => new { x.K, x.B }).Select(g => new GSum(g.Key.K, g.Count(), g.Sum(x => x.D), g.Key.B ? 1 : 0)) on new { x.K, B = x.B ? 1 : 0 } equals new { K = t.K ?? -1, B = t.M ?? -1 } select new R4(x, null, null, null, t)),
+        // Pairs within a group whose step reads the group.
+        B(s => s.Q.GroupBy(x => x.K).SelectMany(g => from a in g from b in g where a.Id < b.Id && (g.Count() > 2 || g.Key == 1) select new R4(a, null, b, null, new GSum(g.Key, g.Count(), g.Sum(z => z.D), g.Max(z => z.N))))),
         // The rows of a left join's groups beside a value of the group.
         B(s => from k in s.Y join x in s.Q on k.Id equals x.K into xs from x in xs.DefaultIfEmpty() where xs.Count() != 1 select new R4(x ?? Extra, k, null, null, new GSum(k.Id, xs.Count(), xs.Sum(z => z.D), xs.Max(z => z.N)))),
         // The groups of another query as a join's inner side.

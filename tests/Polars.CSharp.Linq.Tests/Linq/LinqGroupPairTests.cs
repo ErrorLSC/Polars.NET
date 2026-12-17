@@ -383,6 +383,9 @@ public class LinqGroupPairTests
             names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count() }).ToList());
         Assert.Throws<PolarsPushdownException>(() =>
             names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g.Count() }).ToList());
+        // A value of the group that reads the outer row is no value of the group alone.
+        Assert.Contains("Select what it reads of them first", Assert.Throws<PolarsPushdownException>(() =>
+            names.AsQueryable<Y>().Join(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, C = g.Count(x => x.V > z.Id) }).ToList()).Message);
     }
 
     /// <summary>
@@ -396,5 +399,9 @@ public class LinqGroupPairTests
         Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs.DefaultIfEmpty() select new { z.Name, N = xs.Count(), I = x == null ? 0 : x.Id });
         Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs.DefaultIfEmpty() where xs.Count() != 2 select new { z.Id, S = xs.Sum(v => v.V), D = xs.DefaultIfEmpty().Count() });
         Native((q, y) => from z in y join x in q.Where(x => x.V > 2) on z.Id equals x.K into xs from x in xs.DefaultIfEmpty() orderby xs.Count() descending, z.Id select new { z.Name, M = xs.Max(v => (int?)v.V) });
+        // A list made of the group stays a list of the row.
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs select new { z.Name, x.Id, Ids = xs.Select(v => v.Id).ToList() });
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs where x.V > 2 select new { z.Name, x.Id, Ids = xs.Select(v => v.Id).ToList() });
+        Same((q, y) => (from z in y join x in q on z.Id equals x.K into xs from x in xs select new { z.Name, x.Id, All = xs.ToList() }).ToList());
     }
 }

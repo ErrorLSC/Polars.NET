@@ -255,6 +255,25 @@ public partial class LinqSemanticsRegressionTests
         Assert.All(rows, r => Assert.Equal(3.0, r.avgAll));
     }
 
+    /// <summary>
+    /// A window in a let before a join of the groups is of every group; read after the join and the where it would be of the
+    /// rows left (4.5, not 3), so the query is refused.
+    /// </summary>
+    [Fact]
+    public void Window_In_A_Let_Before_A_Join_Of_Groups_Is_Refused()
+    {
+        using var df = DataFrame.From(Groups);
+        using var twice = DataFrame.From<KnV>([.. Groups, .. Groups]);
+        var query = from x in df.AsQueryable<KnV>()
+                    group x by x.K into g
+                    let s = g.Sum(x => x.V)
+                    let avgAll = s.Average().Over(1)
+                    join z in twice.AsQueryable<KnV>() on g.Key equals z.K
+                    where s > avgAll
+                    select new { k = g.Key, avgAll };
+        Assert.Throws<PolarsPushdownException>(() => query.ToList());
+    }
+
     [Fact]
     public void Filter_Is_Not_Pushed_Below_A_Rank_Projection()
     {

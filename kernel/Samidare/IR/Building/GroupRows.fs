@@ -282,8 +282,19 @@ module internal GroupRows =
         let group = result.Parameters.[groupAt]
         let others = result.Parameters |> Seq.indexed |> Seq.filter (fun (i, _) -> i <> groupAt) |> Seq.map snd |> List.ofSeq
         let values = GroupValues group
+        // A value of all the rows (`s.Average().Over(1)`, `Rank`, `Shift` of the public API) in a `let` that the stages after
+        // it read where they stand: past the join and the conditions, which change the rows it is of. Refused.
+        let readsAllRows (body: Expression) =
+            let mutable reads = false
+            { new ExpressionVisitor() with
+                override _.VisitMethodCall node =
+                    if not (isNull node.Method.DeclaringType) && node.Method.DeclaringType.Name = "LinqExtensions" then reads <- true
+                    base.VisitMethodCall node }.Visit body |> ignore
+            reads
         // First the values the stages read; then the stages over the row made of them.
         let collect (body: Expression) =
+            if readsAllRows body then None
+            else
             values.Write (fun i e -> Expression.Parameter(e.Type, $"__carried{i}")) (fun p -> p :> Expression) body
             |> Option.map (fun body -> Expression.Lambda(body, Expression.Parameter(typeof<obj>, "__carriedRow")))
         writeOverParts collect result.Body rest
@@ -332,7 +343,8 @@ module internal GroupRows =
                 let keyBody, resultBody = asGroup innerKey 0, asGroup result 1
                 let collect (body: Expression) = values.Write (fun i e -> Expression.Parameter(e.Type, $"__inner{i}")) (fun p -> p :> Expression) body
                 match collect keyBody, collect resultBody with
-                | Some _, Some _ ->
+                // A value that reads the outer row too (`g.Count(x => x.V > z.Id)`) is no value of the group alone.
+                | Some _, Some _ when values.Values |> List.forall (fun v -> ExpressionPatterns.freeParameters v |> Set.forall ((=) group.Name)) ->
                     values.IsFrozen <- true
                     rowOf values.Values
                     |> Option.bind (fun (rowType, make) ->
