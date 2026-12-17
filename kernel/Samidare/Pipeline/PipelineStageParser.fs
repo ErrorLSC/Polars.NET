@@ -1096,7 +1096,12 @@ module internal PipelineStageParser =
                                 Expression.New(tupleType.GetConstructor types, [| yield Expression.Property(groupParameter, "Key") :> Expression; yield element :> Expression; for v in made -> ofGroup v |]),
                                 groupParameter, element)))
                 let pair = Expression.Parameter(tupleType, "__pair")
-                let regrouped = Expression.Call(typeof<Queryable>, "GroupBy", [| tupleType; keyType |], pairs, Expression.Quote(Expression.Lambda(Expression.Field(pair, "Item1"), pair)))
+                // A key of several values (a tuple, an anonymous object) is made again of the element, as the key was written:
+                // the engine takes such a key apart, not one held whole in a column.
+                let regroupKey =
+                    if ClrTypeHelper.IsScalarType keyType then Expression.Field(pair, "Item1") :> Expression
+                    else inlineRows [ Expression.Field(pair, "Item2") ] key
+                let regrouped = Expression.Call(typeof<Queryable>, "GroupBy", [| tupleType; keyType |], pairs, Expression.Quote(Expression.Lambda(regroupKey, pair)))
                 let again = Expression.Parameter(groupingOf tupleType, group.Name)
                 // Named apart from the lambdas over a tuple: what reads a value of the whole group reads no element.
                 let elementsOf (tuples: Expression) =

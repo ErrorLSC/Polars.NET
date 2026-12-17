@@ -306,6 +306,16 @@ public class LinqGroupPairTests
         Same((q, y) => q.GroupBy(x => x.O).Select(g => new { g.Key, Ids = g.Where(x => g.Count(z => z.V >= x.V) * 2 > g.Count()).OrderBy(x => x.Id).Select(x => x.Id).ToList() }).ToList());
     }
 
+    /// <summary>A key of several values (a tuple, an anonymous object) with such steps: the engine failed ("Item1" not found).</summary>
+    [Fact]
+    public void Steps_by_a_value_for_each_element_with_a_key_of_several_values()
+    {
+        Native((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.N)).Select(h => new { h.Key, Ids = h.OrderBy(x => h.Count(z => z.V > x.V)).ThenBy(x => x.Id).Select(x => x.Id).ToList() }));
+        Native((q, y) => q.GroupBy(x => ValueTuple.Create(x.K, x.V > 4)).Select(h => new { h.Key, S = h.Sum(x => h.Count(z => z.D < x.D)), W = h.Where(x => h.Count(z => z.K >= x.K) * 2 > h.Count()).Select(x => x.Id).ToList() }));
+        Native((q, y) => q.GroupBy(x => Tuple.Create(x.K, x.O)).Select(h => new { h.Key.Item1, Ids = h.Where(x => h.Count(z => z.V > x.V) < 2).Select(x => x.Id).ToList() }));
+        Native((q, y) => q.GroupBy(x => new { x.K, M = x.V % 2 }).Select(h => new { h.Key.K, h.Key.M, F = h.OrderBy(x => h.Count(z => z.V > x.V)).ThenBy(x => x.Id).First().Id }));
+    }
+
     [Fact]
     public void Steps_by_a_value_for_each_element_run_in_the_engine()
     {
