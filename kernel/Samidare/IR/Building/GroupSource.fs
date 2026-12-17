@@ -10,14 +10,6 @@ open Kaminari.Sazanami.Marshalling
 /// a group): the rows that are grouped, those whose key is the key of the element's row. A join gives them, not a list per group.
 module internal GroupSource =
 
-    /// Whether two values of a key are of one group: nulls are equal, and so are NaNs, which `==` tells apart.
-    let private isSame (a: Expression) (b: Expression) : Expression option =
-        match ClrTypeHelper.UnwrapCoreType a.Type with
-        | core when core = typeof<float> || core = typeof<float32> ->
-            Some(Expression.Call(typeof<obj>, "Equals", [||], Expression.Convert(a, typeof<obj>), Expression.Convert(b, typeof<obj>)))
-        // None for a type without an equality the engine knows.
-        | _ -> try Some(Expression.Equal(a, b)) with :? InvalidOperationException -> None
-
     /// Whether a query gives the same rows each time it is read.
     let private isRepeatable (source: Expression) =
         let mutable isOne = true
@@ -36,7 +28,7 @@ module internal GroupSource =
             | flat -> Some [ inlineRows [ row ] flat ]
         match values other, values row with
         | Some(_ :: _ as others), Some own when isRepeatable source ->
-            let same = List.map2 isSame others own
+            let same = List.map2 ExpressionPatterns.sameKeyValue others own
             if same |> List.forall Option.isSome then
                 let condition = same |> List.map Option.get |> List.reduce (fun a b -> Expression.AndAlso(a, b))
                 Some(Expression.Call(typeof<Queryable>, "Where", [| row.Type |], source, Expression.Quote(Expression.Lambda(condition, other))))

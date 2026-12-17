@@ -357,17 +357,25 @@ public class LinqGroupPairTests
         Native((q, y) => from x in q group x by x.K into g let s = g.Sum(v => v.V) join z in y on g.Key equals z.Id where s > 5 select new { z.Name, s, n = g.Count() });
     }
 
-    /// <summary>A group held in a row and read whole after it, or by a value that reads another row, is refused by name.</summary>
+    /// <summary>
+    /// A group held in a row whose elements are taken out after it (`from x in g`, `SelectMany(p => p.g)`), or read by a value
+    /// that reads another row (`p.g.Count(x => x.V > p.z.Id)`): the rows of the source of its key. They were refused.
+    /// </summary>
     [Fact]
-    public void A_group_held_in_a_row_read_whole_is_refused()
+    public void A_group_held_in_a_row_is_read_whole_after_it()
     {
-        using var rows = DataFrame.From<X>(Rows);
-        using var names = DataFrame.From<Y>(Names);
-        var q = rows.AsQueryable<X>();
-        var y = names.AsQueryable<Y>();
-        Assert.Contains("read whole", Assert.Throws<PolarsPushdownException>(() =>
-            q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Select(p => new { p.z.Name, C = p.g.Count(x => x.V > p.z.Id) }).ToList()).Message);
-        Assert.Throws<PolarsPushdownException>(() => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Where(p => p.z.Id > 1).SelectMany(p => p.g).ToList());
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g));
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Where(p => p.z.Id > 1).SelectMany(p => p.g, (p, x) => new { p.z.Name, x.Id }));
+        Native((q, y) => from g in q.GroupBy(x => x.K) join z in y on g.Key equals z.Id from x in g select new { z.Name, x.Id, n = g.Count() });
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Select(p => new { p.z.Name, C = p.g.Count(x => x.V > p.z.Id) }));
+        Native((q, y) => from g in q.GroupBy(x => x.K) join z in y on g.Key equals z.Id where g.Any(x => x.Id == z.Id) select new { z.Name, M = g.Max(x => x.V + z.Id) });
+        Native((q, y) => from g in q.GroupBy(x => new { x.K, M = x.V % 2 }) join z in y on g.Key.K equals z.Id from x in g select new { z.Name, g.Key.M, x.Id });
+        Native((q, y) => q.GroupBy(x => x.K, x => x.V).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g, (p, v) => new { p.z.Name, v }));
+        // A selection that keeps the group (as a let does) reads it where it is made, keys of nulls and NaNs too.
+        Native((q, y) => q.GroupBy(x => x.O).Select(g => new { g.Key, G = g }).SelectMany(p => p.G.Where(x => x.V > p.G.Count()), (p, x) => new { p.Key, x.Id }));
+        Native((q, y) => q.GroupBy(x => x.D).Select(g => new { g.Key, G = g }).SelectMany(p => p.G, (p, x) => new { p.Key, x.Id }));
+        // The rows of another group each time they are read.
+        Refused((q, y) => q.Shuffle().GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).SelectMany(p => p.g).Select(x => x.Id).ToList());
     }
 
     /// <summary>
@@ -386,9 +394,9 @@ public class LinqGroupPairTests
         Native((q, y) => q.Join(q.GroupBy(x => x.K), x => x.K, g => g.Key, (x, g) => new { x.Id, n = g.Count(), s = g.Sum(v => v.V) }));
         using var rows = DataFrame.From<X>(Rows);
         using var names = DataFrame.From<Y>(Names);
-        // A group taken whole, and one a left join may leave out, still are refused.
-        Assert.Throws<PolarsPushdownException>(() =>
-            names.AsQueryable<Y>().Join(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, g }).SelectMany(p => p.g).ToList());
+        // A group taken whole: the rows of the source of its key.
+        Native((q, y) => y.Join(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, g }).SelectMany(p => p.g));
+        // One a left join may leave out still is refused.
         Assert.Throws<PolarsPushdownException>(() =>
             names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count() }).ToList());
         Assert.Throws<PolarsPushdownException>(() =>

@@ -1030,6 +1030,111 @@ module internal PipelineStageParser =
                 | visited -> visited
         }.Visit expr
 
+    /// <summary>
+    /// The query with a group held in the rows of a join after a GroupBy (`(g, z) => new { g, z }`)
+    /// read where its values cannot be made once a group: its elements taken out (`from x in p.g`, `SelectMany(p => p.g)`)
+    /// or an operator over them whose lambda reads another value (`p.g.Count(x => x.V > p.z.Id)`). There the group is the
+    /// rows of the source of its key, `src.Where(x => k(x) == p.g.Key)` (nulls and NaNs of one group, as keys are), which the
+    /// engine reads as the rows of another query. Only for a GroupBy of this group type alone in the query, over a source
+    /// of its own and a key of single values; its values read otherwise (`p.g.Count()`) stay as they are.
+    /// </summary>
+    let carriedGroupsAsRows (expr: Expression) : Expression =
+        let groupings = Dictionary<Type, ResizeArray<Expression * LambdaExpression * LambdaExpression option>>()
+        let others = HashSet<Type>()
+        // Whether a query gives the same rows each time it is read.
+        let isRepeatable (source: Expression) =
+            let mutable isOne = true
+            { new ExpressionVisitor() with
+                override _.VisitMethodCall node =
+                    if node.Method.Name = "Shuffle" then isOne <- false
+                    base.VisitMethodCall node }.Visit source |> ignore
+            isOne
+        // The groupings whose groups a join puts in its rows; the group types of any other are left alone (pairs within a
+        // group, and a selection that keeps it, `let n = g.Count()`, read theirs where they are made).
+        let carried = HashSet<Expression>(HashIdentity.Reference)
+        { new ExpressionVisitor() with
+            override _.VisitMethodCall node =
+                if node.Method.DeclaringType = typeof<Queryable> then
+                    match node.Method.Name, List.ofSeq node.Arguments with
+                    | ("Join" | "GroupJoin"), outer :: inner :: _ -> carried.Add(ExpressionPatterns.unwrap outer) |> ignore; carried.Add(ExpressionPatterns.unwrap inner) |> ignore
+                    | _ -> ()
+                if node.Method.DeclaringType = typeof<Queryable> && node.Method.Name = "GroupBy" then
+                    let group = ClrTypeHelper.TryGetEnumerableElementType node.Type
+                    let found =
+                        match List.ofSeq node.Arguments with
+                        | [ source; CleanLambda key ] -> Some(source, key, None)
+                        | [ source; CleanLambda key; CleanLambda element ] when element.Parameters.Count = 1 -> Some(source, key, Some element)
+                        | _ -> None
+                    match found with
+                    | Some grouping when not (isNull group) && carried.Contains node ->
+                        match groupings.TryGetValue group with
+                        | true, known -> known.Add grouping
+                        | _ -> groupings.[group] <- ResizeArray [ grouping ]
+                    | _ -> if not (isNull group) then others.Add group |> ignore
+                base.VisitMethodCall node }.Visit expr |> ignore
+        // A group type of another grouping too is not known to be this one's.
+        for t in others do groupings.Remove t |> ignore
+        if groupings.Count = 0 then
+            expr
+        else
+        /// The rows of the group `group` (an expression of the group, held in a row) from the source of its key.
+        let elementsOf (group: Expression) : Expression option =
+            match groupings.TryGetValue group.Type with
+            | true, known when known.Count = 1 && (let (source, _, _) = known.[0] in (ExpressionPatterns.freeParameters source).IsEmpty && isRepeatable source) ->
+                let source, key, element = known.[0]
+                let row = Expression.Parameter(key.Parameters.[0].Type, "__member")
+                let keyOf = inlineRows [ row ] key
+                let groupKey = Expression.Property(group, "Key") :> Expression
+                let conditions =
+                    if ClrTypeHelper.IsScalarType key.ReturnType then
+                        [ ExpressionPatterns.sameKeyValue keyOf groupKey ]
+                    else
+                        match ExpressionPatterns.unwrap keyOf with
+                        | :? NewExpression as made when made.Arguments.Count > 0 && made.Arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type) ->
+                            [ for i in 0 .. made.Arguments.Count - 1 ->
+                                let name = if isNull made.Members then $"Item{i + 1}" else made.Members.[i].Name
+                                ExpressionPatterns.sameKeyValue made.Arguments.[i] (ExpressionPatterns.memberNamed groupKey name) ]
+                        | _ -> [ None ]
+                if conditions |> List.forall Option.isSome then
+                    let condition = conditions |> List.map Option.get |> List.reduce (fun a b -> Expression.AndAlso(a, b))
+                    let rows = Expression.Call(typeof<Queryable>, "Where", [| row.Type |], source, Expression.Quote(Expression.Lambda(condition, row))) :> Expression
+                    match element with
+                    | Some element -> Some(Expression.Call(typeof<Queryable>, "Select", [| row.Type; element.ReturnType |], rows, Expression.Quote element) :> Expression)
+                    | None -> Some rows
+                else
+                    None
+            | _ -> None
+        /// A group held in a row: a member of one.
+        let isHeld (e: Expression) =
+            let e = ExpressionPatterns.unwrap e
+            groupings.ContainsKey e.Type && (e :? MemberExpression)
+        { new ExpressionVisitor() with
+            override this.VisitMethodCall node =
+                let node = base.VisitMethodCall node :?> MethodCallExpression
+                match List.ofSeq node.Arguments with
+                // An operator over the elements whose lambda reads another value.
+                | group :: rest when
+                    isNull node.Object && node.Method.DeclaringType = typeof<Enumerable> && isHeld group
+                    && rest |> List.exists (function CleanLambda l -> not (ExpressionPatterns.freeParameters l).IsEmpty | _ -> false)
+                    ->
+                    match elementsOf (ExpressionPatterns.unwrap group) with
+                    | Some rows ->
+                        let element = ClrTypeHelper.TryGetEnumerableElementType group.Type
+                        let rows = Expression.Convert(rows, typedefof<IEnumerable<_>>.MakeGenericType element) :> Expression
+                        node.Update(null, rows :: rest) :> Expression
+                    | None -> node :> Expression
+                // The elements taken out of it.
+                | source :: CleanLambda collection :: rest when
+                    isNull node.Object && node.Method.DeclaringType = typeof<Queryable> && node.Method.Name = "SelectMany" && collection.Parameters.Count = 1
+                    && isHeld collection.Body
+                    ->
+                    match elementsOf (ExpressionPatterns.unwrap collection.Body) with
+                    | Some rows ->
+                        let rows = Expression.Convert(rows, collection.ReturnType) :> Expression
+                        node.Update(null, source :: (Expression.Quote(Expression.Lambda(collection.Type, rows, collection.Parameters)) :> Expression) :: rest) :> Expression
+                    | None -> node :> Expression
+                | _ -> node :> Expression }.Visit expr
+
     /// The query with `src.GroupBy(k).Select(h => R)`, where a step within a group reads a value of the group for each of its
     /// elements (`h.OrderBy(x => h.Count(z => z.V > x.V))`), written as those values computed beside the elements first, and
     /// the groups made again of them: `src.GroupBy(k).SelectMany(h => h, (h, x) => (h.Key, x, F1(h, x), ..)).GroupBy(t =>

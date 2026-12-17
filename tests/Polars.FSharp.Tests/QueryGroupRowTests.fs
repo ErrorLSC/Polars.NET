@@ -378,3 +378,9 @@ module QueryGroupRowTests =
     [<Fact>]
     let ``A grouping reads the group of a left outer join`` () =
         assertNative (fun sales shops -> query { for z in shops do leftOuterJoin x in sales on (z.No = x.Shop) into xs; for x in xs do let n = Seq.length xs in groupValBy n z.City into h; select (h.Key, h.Sum()) })
+
+    /// The rows of a group after a join of groups (`for x in g do`), and an aggregate that reads the other side. They were refused.
+    [<Fact>]
+    let ``The rows of a group after a join of groups`` () =
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join z in shops on (g.Key = z.No); for x in g do select (z.City, x.Id) })
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join z in shops on (g.Key = z.No); select (z.City, g.Count(fun x -> x.Price > z.No)) })

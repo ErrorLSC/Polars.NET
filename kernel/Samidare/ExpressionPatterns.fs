@@ -192,3 +192,11 @@ module internal ExpressionPatterns =
         |> ignore
         read.ExceptWith declared
         Set.ofSeq read
+
+    /// Whether two values of a key are of one group: nulls are equal, and so are NaNs, which `==` tells apart. None for a type
+    /// without an equality the engine knows.
+    let internal sameKeyValue (a: Expression) (b: Expression) : Expression option =
+        match ClrTypeHelper.UnwrapCoreType a.Type with
+        | core when core = typeof<float> || core = typeof<float32> ->
+            Some(Expression.Call(typeof<obj>, "Equals", [||], Expression.Convert(a, typeof<obj>), Expression.Convert(b, typeof<obj>)))
+        | _ -> try Some(Expression.Equal(a, b)) with :? InvalidOperationException -> None

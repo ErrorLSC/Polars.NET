@@ -140,6 +140,9 @@ module internal StageContext =
             | LinqStage.CrossJoin(inner, Some result) :: rest -> paired result rest (fun result -> LinqStage.CrossJoin(inner, Some result))
             | LinqStage.Lateral(sequence, keepsUnmatched, None, Some result) :: rest ->
                 over sequence |> Option.bind (fun sequence -> paired result rest (fun result -> LinqStage.Lateral(sequence, keepsUnmatched, None, Some result)))
+            // The rows of another query alone: the row, and the group it holds, are gone after it.
+            | LinqStage.Lateral(sequence, keepsUnmatched, unmatched, None) :: rest ->
+                over sequence |> Option.map (fun sequence -> LinqStage.Lateral(sequence, keepsUnmatched, unmatched, None) :: rest)
             | LinqStage.Explode(collection, result) :: rest ->
                 let elements = inlineRows [ row ] collection
                 // The elements of the group the row holds (`from b in t.g`).
