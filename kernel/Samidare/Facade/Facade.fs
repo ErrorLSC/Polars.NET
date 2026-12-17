@@ -153,6 +153,10 @@ type QueryCompiler =
                             else
                             Some $"A step over the groups would run the query {query} once for each group. Select what it reads of the groups first: .Select(g => new {{ g.Key, Count = g.Count() }}), in query syntax 'select new {{ g.Key, Count = g.Count() }} into g'."
                     | None -> ()
+                // A query run whole in .NET without a reason of its own: a known shape within it tells why (Contains of a row
+                // equal by reference, in a selection as in a predicate).
+                if compiled.Residual = ClientResidual.LinqToObjects && scope.FallbackReason.IsNone then
+                    scope.FallbackReason <- expressionAdvice bound
                 let pipeline =
                     {
                         Compiled =

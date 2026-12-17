@@ -93,9 +93,9 @@ module internal PipelineStageParser =
             | None when members.Length = 0 -> Error $"{t.Name} has no members to compare"
             | None -> Ok(List.ofArray members)
 
-    /// What keeps a known shape of a predicate from the engine, and the way around it: Contains of a row the engine cannot
-    /// compare as .NET does, a lambda over the characters of a text that reads another value of the row.
-    let predicateAdvice (predicate: LambdaExpression) : string option =
+    /// What keeps a known shape within an expression from the engine, and the way around it: Contains of a row the engine
+    /// cannot compare as .NET does, a lambda over the characters of a text that reads another value of the row.
+    let expressionAdvice (expr: Expression) : string option =
         let mutable advice = None
         let readsOtherValues (arguments: Expression list) =
             arguments |> List.exists (function CleanLambda l -> not (ExpressionPatterns.freeParameters l).IsEmpty | _ -> false)
@@ -118,9 +118,12 @@ module internal PipelineStageParser =
                                 + "'.AsEnumerable()' (F#: '.AsSeq()') before the step."
                             )
                     | _ -> ()
-                base.VisitMethodCall node }.Visit predicate.Body
+                base.VisitMethodCall node }.Visit expr
         |> ignore
         advice
+
+    /// What keeps a known shape of a predicate from the engine (expressionAdvice).
+    let predicateAdvice (predicate: LambdaExpression) : string option = expressionAdvice predicate.Body
 
     /// Enforces client evaluation policy on unpushed scalar/terminal predicates (e.g. First(pred), Any(pred))
     let enforceClientPredicatePolicy (stage: string, predLambdaOpt: LambdaExpression option) : unit =
@@ -1103,15 +1106,37 @@ module internal PipelineStageParser =
     /// values (a record, an anonymous object, a tuple) written as `Any` of an element whose members are those of the row, each
     /// as a key's (nulls and NaNs are equal, as the type's Equals has them), so that the engine finds it. Not of a type equal
     /// by reference, which no row of the engine is, nor of one with a member the engine cannot compare (an array); a row
-    /// that is a constant the engine compares already.
+    /// that is a constant the engine compares already, except in the elements of a group (`g.Contains(new R(..))`). Over
+    /// the elements of a group a single value too (`g.Select(x => x.V).Contains(7)`), equal as a key (nulls, NaNs), which
+    /// was a call of .NET's Contains for each group.
     let rowContainsAsAny (expr: Expression) : Expression =
+        // Whether a sequence is a group's elements, after steps that keep them in .NET's sequence operators.
+        let rec isOfGroup (source: Expression) =
+            match source with
+            | :? MethodCallExpression as call when call.Method.DeclaringType = typeof<Enumerable> && call.Arguments.Count > 0 -> isOfGroup call.Arguments.[0]
+            | _ -> ScopeNavigation.isGroupingType source.Type
+        let any (m: MethodInfo) (source: Expression) (elementType: Type) (condition: Expression) (element: ParameterExpression) =
+            let predicate = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(elementType, typeof<bool>), condition, [| element |])
+            if m.DeclaringType = typeof<Queryable> then
+                Expression.Call(LinqReflectionCache.GetQueryableMethod("Any", 2, [| elementType |]), source, Expression.Quote predicate) :> Expression
+            else
+                Expression.Call(LinqReflectionCache.GetEnumerableMethod("Any", 2, [| elementType |]), source, predicate) :> Expression
         { new ExpressionVisitor() with
             override this.VisitMethodCall node =
                 let node = base.VisitMethodCall node :?> MethodCallExpression
                 match node.Method, List.ofSeq node.Arguments with
                 | m, [ source; item ] when
+                    m.Name = "Contains" && m.DeclaringType = typeof<Enumerable> && ClrTypeHelper.IsScalarType item.Type
+                    && item.Type = m.GetGenericArguments().[0] && isOfGroup source
+                    ->
+                    let element = Expression.Parameter(item.Type, "__element")
+                    match ExpressionPatterns.sameKeyValue element item with
+                    | Some condition -> any m source item.Type condition element
+                    | None -> node :> Expression
+                | m, [ source; item ] when
                     m.Name = "Contains" && (m.DeclaringType = typeof<Enumerable> || m.DeclaringType = typeof<Queryable>)
-                    && not (ClrTypeHelper.IsScalarType item.Type) && not (ExpressionPatterns.freeParameters item).IsEmpty
+                    && not (ClrTypeHelper.IsScalarType item.Type)
+                    && (not (ExpressionPatterns.freeParameters item).IsEmpty || (m.DeclaringType = typeof<Enumerable> && isOfGroup source))
                     && (match rowEquality item.Type with Ok _ -> true | Error _ -> false)
                     ->
                     let element = Expression.Parameter(item.Type, "__element")
@@ -1132,11 +1157,7 @@ module internal PipelineStageParser =
                         let condition =
                             if item.Type.IsValueType || (tryExtractMemberBindings (ExpressionPatterns.unwrap item)).IsSome then condition
                             else Expression.AndAlso(Expression.NotEqual(item, Expression.Constant(null, item.Type)), condition) :> Expression
-                        let predicate = Expression.Lambda(typedefof<Func<_, _>>.MakeGenericType(item.Type, typeof<bool>), condition, [| element |])
-                        if m.DeclaringType = typeof<Queryable> then
-                            Expression.Call(LinqReflectionCache.GetQueryableMethod("Any", 2, [| item.Type |]), source, Expression.Quote predicate) :> Expression
-                        else
-                            Expression.Call(LinqReflectionCache.GetEnumerableMethod("Any", 2, [| item.Type |]), source, predicate) :> Expression
+                        any m source item.Type condition element
                 | _ -> node :> Expression }.Visit expr
 
     /// <summary>

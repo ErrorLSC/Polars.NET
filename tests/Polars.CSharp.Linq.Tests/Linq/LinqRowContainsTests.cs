@@ -63,6 +63,25 @@ public class LinqRowContainsTests
         Native((q, y) => y.Where(z => q.Select(x => ValueTuple.Create(x.K, x.V)).Contains(ValueTuple.Create(z.Id, 3))).Select(z => z.Name));
     }
 
+    /// <summary>
+    /// Contains over the elements of a group of a constant row or of a single value is Any of an equal element: it was a
+    /// call of .NET's Contains for each group.
+    /// </summary>
+    [Fact]
+    public void Contains_of_a_constant_or_a_value_in_a_group_is_an_element_equal_to_it()
+    {
+        var known = new R(6, 1, null, 2, double.NaN, 2);
+        Native((q, y) => q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new { g.Key, Has = g.Contains(new R(5, 2, "b", 1, -1, 4)) }));
+        Native((q, y) => q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new { g.Key, Has = g.Contains(known) }));
+        // Values, NaN and null equal to themselves, as Equals has them; also after steps and from the row or the key.
+        Native((q, y) => q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new { g.Key, Has = g.Select(x => x.V).Contains(5) }));
+        Native((q, y) => q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new { g.Key, NaN = g.Select(x => x.D).Contains(double.NaN), Null = g.Select(x => x.O).Contains(null) }));
+        Native((q, y) => q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new { g.Key, B = g.Select(x => x.N).Contains("b"), None = g.Select(x => x.N).Contains(null) }));
+        Native((q, y) => q.GroupBy(x => x.K).Where(g => g.Where(x => x.Id > 1).Select(x => x.V).Contains(5)).Select(g => g.Key));
+        Native((q, y) => q.GroupBy(x => x.K).OrderBy(g => g.Key).Select(g => new { g.Key, Has = g.Select(x => x.V).Contains(g.Key * 4) }));
+        Native((q, y) => q.GroupBy(x => x.K).SelectMany(g => g.Where(x => g.Select(z => z.V).Contains(x.V + 3)), (g, x) => new { g.Key, x.Id }).OrderBy(p => p.Id));
+    }
+
     [Fact]
     public void Contains_of_a_row_equal_by_reference_or_of_an_array_stays_refused_with_the_way_around()
     {
@@ -72,6 +91,12 @@ public class LinqRowContainsTests
         var byReference = Assert.Throws<PolarsPushdownException>(() => frame.AsQueryable<Plain>().Where(p => frame.AsQueryable<Plain>().Contains(p)).ToList());
         Assert.Contains("Plain equals another by reference", byReference.Message);
         Assert.Contains(".Any(e => e.Id == x.Id)", byReference.Message);
+        // In a selection too, where the whole query was refused without a reason.
+        var selected = Assert.Throws<PolarsPushdownException>(() => (
+            from g in frame.AsQueryable<Plain>().GroupBy(p => p.Id)
+            from p in frame.AsQueryable<Plain>()
+            select new { g.Key, p.Id, In = g.Contains(p) }).ToList());
+        Assert.Contains("Plain equals another by reference", selected.Message);
         WithArray[] arrays = [new(1, [1]), new(2, [])];
         using var withArrays = DataFrame.From<WithArray>(arrays);
         var ofArray = Assert.Throws<PolarsPushdownException>(() => withArrays.AsQueryable<WithArray>().Where(p => withArrays.AsQueryable<WithArray>().Contains(p)).ToList());
