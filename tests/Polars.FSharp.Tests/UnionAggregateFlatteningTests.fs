@@ -90,18 +90,20 @@ module UnionAggregateFlatteningTests =
         Assert.Equal(expected, UnionAggregateFlattening.apply plan)
 
     [<Fact>]
-    let ``The column keeps the type the union's first branch gave it`` () =
+    let ``The column keeps the type the union gave it`` () =
         let priceSchema = LogicalSchema.OfFields [ ("p_k", LogicalTypes.Int32); ("p_v", LogicalTypes.decimalOf 7 2) ]
         let priceScan slot = LogicalPlan.Scan(LogicalPlanSource.Slot slot, priceSchema)
-        let decimalZero = ScalarExpr.Literal(LiteralValue.Decimal 0m)
         let group slot aggs = LogicalPlan.GroupBy(priceScan slot, [ keyAs "p_k" "k" ], aggs, None, true)
-        let guardedPrice = ScalarExpr.Coalesce [ agg AggKind.Sum "p_v"; decimalZero ]
-        let plan = outer (union (group 0 [ "a", decimalZero ]) (group 1 [ "a", guardedPrice ])) [ "a", agg AggKind.Sum "a" ]
-
-        match UnionAggregateFlattening.apply plan with
-        | LogicalPlan.GroupBy(_, _, [ "a", ScalarExpr.Cast(ScalarExpr.Coalesce _, target, true) ], None, _) ->
-            Assert.Equal(LogicalTypes.Decimal, target)
-        | other -> failwithf "unexpected plan %s" (LogicalPlanOps.formatPlan other)
+        let typeOfA plan = (SchemaInference.inferPlanSchema plan).TryFindField("a").Value.DataType
+        // A zero of no places and one of 18 beside a sum of 2: the union's column holds the places of both branches, and
+        // so does the flattened sum (cast to them where its arguments have fewer).
+        for zero in [ 0m; 0.000000000000000000m ] do
+            let decimalZero = ScalarExpr.Literal(LiteralValue.Decimal zero)
+            let guardedPrice = ScalarExpr.Coalesce [ agg AggKind.Sum "p_v"; decimalZero ]
+            let plan = outer (union (group 0 [ "a", decimalZero ]) (group 1 [ "a", guardedPrice ])) [ "a", agg AggKind.Sum "a" ]
+            let flattened = UnionAggregateFlattening.apply plan
+            Assert.NotEqual(plan, flattened)
+            Assert.Equal(typeOfA plan, typeOfA flattened)
 
     [<Fact>]
     let ``A floating sum is left alone`` () =

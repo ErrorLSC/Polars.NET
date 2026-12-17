@@ -34,6 +34,43 @@ module internal SchemaInference =
     // 1. Scalar Type Inference
     // =========================================================================
 
+    /// The type of values that come from either of two expressions of these types (a union's sides, a conditional's
+    /// branches): as the engine's supertype, decimals of two scales hold both, at the larger scale, also as the elements of
+    /// lists and the fields of structs; else the first. A scale the IR reports must never be below one a value has: a
+    /// product or quotient widened to it would drop the places the value has beyond it (EnumResolution).
+    let rec wider (a: LogicalType) (b: LogicalType) : LogicalType =
+        match a, b with
+        | LogicalType.Unknown, _ -> b
+        | LogicalType.Arrow x, LogicalType.Arrow y -> LogicalType.Arrow(widerArrow x y)
+        | LogicalType.ListOf x, LogicalType.ListOf y -> LogicalType.ListOf(wider x y)
+        | LogicalType.ListOf x, LogicalType.Arrow(:? Apache.Arrow.Types.ListType as y) -> LogicalType.ListOf(wider x (LogicalType.Arrow y.ValueDataType))
+        | LogicalType.StructOf xs, LogicalType.StructOf ys when List.map fst xs = List.map fst ys ->
+            LogicalType.StructOf(List.map2 (fun (name, x) (_, y) -> name, wider x y) xs ys)
+        | LogicalType.StructOf xs, LogicalType.Arrow(:? Apache.Arrow.Types.StructType as y) when
+            List.map fst xs = [ for f in y.Fields -> f.Name ]
+            ->
+            LogicalType.StructOf(List.map2 (fun (name, x) (f: Apache.Arrow.Field) -> name, wider x (LogicalType.Arrow f.DataType)) xs (List.ofSeq y.Fields))
+        | _ -> a
+
+    and private widerArrow (a: Apache.Arrow.Types.IArrowType) (b: Apache.Arrow.Types.IArrowType) : Apache.Arrow.Types.IArrowType =
+        match a, b with
+        | (:? Apache.Arrow.Types.Decimal128Type as x), (:? Apache.Arrow.Types.Decimal128Type as y) when
+            x.Scale <> y.Scale || x.Precision <> y.Precision
+            ->
+            let scale = max x.Scale y.Scale
+            Apache.Arrow.Types.Decimal128Type(min 38 (max (x.Precision - x.Scale) (y.Precision - y.Scale) + scale), scale)
+        | (:? Apache.Arrow.Types.ListType as x), (:? Apache.Arrow.Types.ListType as y) ->
+            let element = widerArrow x.ValueDataType y.ValueDataType
+            if obj.ReferenceEquals(element, x.ValueDataType) then a
+            else Apache.Arrow.Types.ListType(Apache.Arrow.Field(x.ValueField.Name, element, x.ValueField.IsNullable))
+        | (:? Apache.Arrow.Types.StructType as x), (:? Apache.Arrow.Types.StructType as y) when
+            x.Fields.Count = y.Fields.Count && Seq.forall2 (fun (f: Apache.Arrow.Field) (g: Apache.Arrow.Field) -> f.Name = g.Name) x.Fields y.Fields
+            ->
+            let fields = [ for f, g in Seq.zip x.Fields y.Fields -> f, widerArrow f.DataType g.DataType ]
+            if fields |> List.forall (fun (f, t) -> obj.ReferenceEquals(f.DataType, t)) then a
+            else Apache.Arrow.Types.StructType([ for f, t in fields -> Apache.Arrow.Field(f.Name, t, f.IsNullable) ])
+        | _ -> a
+
     let rec inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType = inferShared (ref null) schema expr
 
     /// The type of `expr` over `schema`, for a caller asking about many subtrees of one tree over `schema`: `known`
@@ -107,11 +144,28 @@ module internal SchemaInference =
                 | _ ->
                     let leftType = inferScalarType schema left
                     let rightType = inferScalarType schema right
+                    let scaleOf t =
+                        match t with
+                        | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> ValueSome d.Scale
+                        | _ -> ValueNone
                     let t =
                         if leftType = LogicalTypes.Float64 || rightType = LogicalTypes.Float64 then
                             LogicalTypes.Float64
                         elif leftType = LogicalTypes.Float32 || rightType = LogicalTypes.Float32 then
                             LogicalTypes.Float32
+                        // The engine's arithmetic of decimals (and of a decimal with an integer) keeps the larger scale, at
+                        // the largest precision.
+                        elif
+                            (match op with
+                             | BinaryOp.Add | BinaryOp.Subtract | BinaryOp.Multiply | BinaryOp.Divide | BinaryOp.Modulo
+                             | BinaryOp.TruncatedDivide | BinaryOp.FloorDivide -> true
+                             | _ -> false)
+                            && ((scaleOf leftType).IsSome || (scaleOf rightType).IsSome)
+                        then
+                            match scaleOf leftType, scaleOf rightType with
+                            | ValueSome a, ValueSome b -> LogicalTypes.decimalOf 38 (max a b)
+                            | ValueSome a, _ | _, ValueSome a -> LogicalTypes.decimalOf 38 a
+                            | ValueNone, ValueNone -> leftType
                         elif leftType = LogicalTypes.Int64 || rightType = LogicalTypes.Int64 then
                             LogicalTypes.Int64
                         elif leftType = LogicalTypes.Int32 || rightType = LogicalTypes.Int32 then
@@ -254,11 +308,11 @@ module internal SchemaInference =
             match inferScalarType schema other with
             | LogicalType.Unknown -> inferScalarType schema none
             | known -> known
-        | ScalarExpr.Conditional(_, ifTrue, _) -> inferScalarType schema ifTrue
+        | ScalarExpr.Conditional(_, ifTrue, ifFalse) -> wider (inferScalarType schema ifTrue) (inferScalarType schema ifFalse)
 
         | ScalarExpr.Coalesce exprs ->
             match exprs with
-            | first :: _ -> inferScalarType schema first
+            | first :: rest -> rest |> List.fold (fun t e -> wider t (inferScalarType schema e)) (inferScalarType schema first)
             | [] -> LogicalType.Unknown
 
         | ScalarExpr.ItemAccess(target, _) ->
@@ -484,7 +538,21 @@ module internal SchemaInference =
                     })
             { Fields = fields }
 
-        | LogicalPlan.Union(left, _, _) -> inferPlanSchema left
+        // The left side's columns, of types that hold the right side's values too (matched by name where the sides have
+        // the same names, else by position, as the backend aligns them).
+        | LogicalPlan.Union(left, right, _) ->
+            let l, r = inferPlanSchema left, inferPlanSchema right
+            if l.Fields.Length <> r.Fields.Length then
+                l
+            else
+                let byName = Set.ofList l.ColumnNames = Set.ofList r.ColumnNames
+                {
+                    Fields =
+                        l.Fields
+                        |> List.mapi (fun i f ->
+                            let other = if byName then (r.TryFindField f.Name).Value else r.Fields.[i]
+                            { f with DataType = wider f.DataType other.DataType })
+                }
 
         | LogicalPlan.Unpivot(input, idx, _, varName, valName) ->
             let inSchema = inferPlanSchema input

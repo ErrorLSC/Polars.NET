@@ -11,7 +11,7 @@ namespace Polars.NET.Linq.Fuzz;
 /// <summary>A row of one column of each kind of value a query computes with.</summary>
 public record Val(
     int Id, int I, int? NI, long L, short Sh, byte By, uint U, float F, double D, double? ND, decimal M, string S, string? NS, char C,
-    bool B, bool? NB, Level E, Level? NE, DateOnly Day, DateTime At, DateTime? NAt, TimeOnly Time, TimeSpan Span, Guid G);
+    bool B, bool? NB, Level E, Level? NE, DateOnly Day, DateTime At, DateTime? NAt, TimeOnly Time, TimeSpan Span, Guid G, decimal P);
 
 /// <summary>A row's id and a value computed of it.</summary>
 public record Out<T>(int Id, T V);
@@ -263,7 +263,7 @@ public static class Scalars
         [typeof(float)] = (["F"], [0f, -0f, 1.5f, -2.25f, float.NaN, float.PositiveInfinity, 3.4e38f, 1e-7f]),
         [typeof(double)] = (["D"], [0.0, -0.0, 0.5, -2.5, 1.5, 2.5, 0.1, 1e300, -1e-300, double.NaN, double.PositiveInfinity, double.NegativeInfinity]),
         [typeof(double?)] = (["ND"], [null, 0.5, double.NaN, -1.0]),
-        [typeof(decimal)] = (["M"], [0m, 1.5m, -2.25m, 0.125m, 100m, 12345.6789m, -0.5m]),
+        [typeof(decimal)] = (["M", "P"], [0m, 1.5m, -2.25m, 0.125m, 100m, 12345.6789m, -0.5m]),
         [typeof(string)] = (["S", "S", "S", "NS"], ["", "a", "ab", "Ab", " a ", "abc", "ba", "é", "10", "a,b", "2.5"]),
         [typeof(char)] = (["C"], ['a', 'A', '0', ' ', 'é', 'z', '_']),
         [typeof(bool)] = (["B"], [true, false]),
@@ -446,6 +446,16 @@ public static class Scalars
         _ => throw new NotSupportedException(),
     };
 
+    /// <summary>The values of P, a column of two places (a file's DECIMAL(15, 2)): its products and quotients have their own scales.</summary>
+    private static readonly decimal[] Places = [0m, 1.5m, -2.25m, 0.07m, 100m, 12345678901.99m, -0.01m, 99999999999.99m];
+
+    /// <summary>The rows as a frame, P as DECIMAL(15, 2).</summary>
+    internal static DataFrame Frame(Val[] rows)
+    {
+        using var built = DataFrame.From<Val>(rows);
+        return built.WithColumns(Polars.CSharp.Polars.Col("P").Cast(DataType.Decimal(15, 2)));
+    }
+
     private static Val Row(Random r, int id)
     {
         T Pick<T>(Type t) => (T)Kinds[t].Values[r.Next(Kinds[t].Values.Length)];
@@ -454,7 +464,8 @@ public static class Scalars
             Pick<uint>(typeof(uint)), Pick<float>(typeof(float)), Pick<double>(typeof(double)), Pick<double?>(typeof(double?)), Pick<decimal>(typeof(decimal)),
             text, r.Next(4) == 0 ? null : Pick<string>(typeof(string)), Pick<char>(typeof(char)), r.Next(2) == 0, Pick<bool?>(typeof(bool?)),
             Pick<Level>(typeof(Level)), Pick<Level?>(typeof(Level?)), Pick<DateOnly>(typeof(DateOnly)), Pick<DateTime>(typeof(DateTime)),
-            Pick<DateTime?>(typeof(DateTime?)), Pick<TimeOnly>(typeof(TimeOnly)), Pick<TimeSpan>(typeof(TimeSpan)), Pick<Guid>(typeof(Guid)));
+            Pick<DateTime?>(typeof(DateTime?)), Pick<TimeOnly>(typeof(TimeOnly)), Pick<TimeSpan>(typeof(TimeSpan)), Pick<Guid>(typeof(Guid)),
+            Places[r.Next(Places.Length)]);
     }
 
     private enum Kind { Same, Refused, Throws, Order, Differs, RefThrows }
@@ -467,7 +478,7 @@ public static class Scalars
         string want;
         try { want = Steps.Text(run.Invoke(null, [rows.AsQueryable(), lambda])); }
         catch (Exception e) { return (Kind.RefThrows, Steps.Cause(e).GetType().Name, ""); }
-        using var frame = DataFrame.From<Val>(rows);
+        using var frame = Frame(rows);
         try
         {
             string got = Steps.Text(run.Invoke(null, [frame.AsQueryable<Val>(), lambda]));
@@ -639,7 +650,7 @@ public static class Scalars
         ];
         foreach (var (name, data, run) in probes.Where(p => Environment.GetEnvironmentVariable("FUZZ_PROBE") is not { } only || p.Name == only))
         {
-            using var frame = DataFrame.From<Val>(data);
+            using var frame = Frame(data);
             var watch = System.Diagnostics.Stopwatch.StartNew();
             string got;
             try { got = Steps.Text(run(frame.AsQueryable<Val>())); } catch (Exception ex) { got = $"{Steps.Cause(ex).GetType().Name}: {Steps.Cause(ex).Message[..Math.Min(200, Steps.Cause(ex).Message.Length)]}"; }
@@ -705,7 +716,7 @@ public static class Scalars
             string how = listener.Count > 0 ? "callback" : null;
             if (each && kind != Kind.RefThrows)
             {
-                using var explained = DataFrame.From<Val>(rows);
+                using var explained = Frame(rows);
                 var v = Expression.Parameter(typeof(Val), "x");
                 string plan = (string)typeof(Scalars).GetMethod(nameof(Explained), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(node.Type)
                     .Invoke(null, [explained.AsQueryable<Val>(), Expression.Lambda(node.Build(v), v)]);

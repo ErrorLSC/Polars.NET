@@ -1,3 +1,4 @@
+using System.Globalization;
 #nullable enable annotations
 using Polars.CSharp.Linq;
 using Polars.NET.Core.Exceptions;
@@ -67,5 +68,97 @@ public partial class LinqSemanticsRegressionTests
         Assert.Equal(DecRows.Select(x => (x.Id > 0 ? 0.125m : 0.25m) * 1.5m), rows.Select(x => (x.Id > 0 ? 0.125m : 0.25m) * 1.5m).ToList());
         Assert.Equal(DecRows.Select(x => 0.5m * (x.Id > 1 ? 0.125m : 0.3m)), rows.Select(x => 0.5m * (x.Id > 1 ? 0.125m : 0.3m)).ToList());
         Assert.Equal(DecRows.Select(x => (decimal)x.Id * 0.125m * 0.5m), rows.Select(x => (decimal)x.Id * 0.125m * 0.5m).ToList());
+        // A column's 18 places and a literal's 1 stay 18 (System.Decimal's 19 would leave 19 integer digits, too few here).
+        Assert.Equal(DecRows.Select(x => Math.Round(x.Big * 0.5m, 18)), rows.Select(x => x.Big * 0.5m).ToList());
+    }
+
+    public record TinyText(int Id, string Price, string Rate);
+    public record Tiny(int Id, decimal Price, decimal Rate);
+
+    public record Priced(int Id, decimal Price, decimal Rate, decimal? Tax, int Count);
+
+    /// <summary>
+    /// A product of columns of few places (a file's DECIMAL(15, 2)) is exact at the sum of their places, and holds as many
+    /// integer digits as that leaves: 99999999999.99 * 99999999999.99 needs 22 (Decimal(38, 18) holds 20).
+    /// </summary>
+    [Fact]
+    public void Decimal_Products_Keep_The_Places_Of_Both_Operands()
+    {
+        Priced[] items =
+        [
+            new(1, 12345678901.25m, 0.07m, 3.5m, 2), new(2, 99999999999.99m, 99999999999.99m, null, -4),
+            new(3, 0.05m, 0.05m, 0.01m, 7),
+        ];
+        using var built = DataFrame.From(items);
+        using var frame = built.WithColumns(
+            Polars.Col("Price").Cast(DataType.Decimal(15, 2)), Polars.Col("Rate").Cast(DataType.Decimal(15, 2)),
+            Polars.Col("Tax").Cast(DataType.Decimal(15, 2)));
+        var rows = frame.AsQueryable<Priced>();
+        Assert.Equal(items.Select(x => x.Price * x.Rate), rows.Select(x => x.Price * x.Rate).ToList());
+        Assert.Equal(items.Select(x => x.Price * x.Tax), rows.Select(x => x.Price * x.Tax).ToList());
+        Assert.Equal(items.Select(x => x.Price * x.Rate + x.Price), rows.Select(x => x.Price * x.Rate + x.Price).ToList());
+        Assert.Equal(items.Select(x => x.Count * x.Price), rows.Select(x => x.Count * x.Price).ToList());
+        Assert.Equal(items.Select(x => x.Price * 0.125m), rows.Select(x => x.Price * 0.125m).ToList());
+        Assert.Equal(items.Where(x => x.Id != 2).Select(x => x.Rate * x.Rate * x.Rate), rows.Where(x => x.Id != 2).Select(x => x.Rate * x.Rate * x.Rate).ToList());
+        Assert.Equal(items.Sum(x => x.Price * x.Rate), rows.Sum(x => x.Price * x.Rate));
+        Assert.Equal(items.ToLookup(x => x.Id, x => x.Price * x.Rate).SelectMany(g => g), rows.ToLookup(x => x.Id, x => x.Price * x.Rate).SelectMany(g => g));
+        // The places of a choice or a fallback: the larger of its branches' (the IR took the first's, 0 and 2: the
+        // product rounded the other's away).
+        Assert.Equal(items.Select(x => (x.Id > 1 ? 2m : x.Price + 0.125m) * x.Rate), rows.Select(x => (x.Id > 1 ? 2m : x.Price + 0.125m) * x.Rate).ToList());
+        Assert.Equal(items.Select(x => (x.Tax ?? 0.00125m) * x.Rate), rows.Select(x => (x.Tax ?? 0.00125m) * x.Rate).ToList());
+        // A field of the objects, or an element of the lists, of a union holds the places of both sides (2 and 4).
+        var small = items.Where(x => x.Id == 3).ToArray();
+        Assert.Equal(
+            small.Select(x => x.Price).Concat(small.Select(x => x.Price * x.Rate)).Select(a => a * 1000000000000000m),
+            rows.Where(x => x.Id == 3).Select(x => new { P = new { A = x.Price } }).Concat(rows.Where(x => x.Id == 3).Select(x => new { P = new { A = x.Price * x.Rate } }))
+                .Select(r => r.P.A * 1000000000000000m).ToList());
+        Assert.Equal(
+            small.Select(x => x.Price).Concat(small.Select(x => x.Price * x.Rate)).Select(a => a * 1000000000000000m),
+            rows.Where(x => x.Id == 3).GroupBy(x => x.Id).Select(g => new { L = g.Select(x => x.Price).ToList() })
+                .Concat(rows.Where(x => x.Id == 3).GroupBy(x => x.Id).Select(g => new { L = g.Select(x => x.Price * x.Rate).ToList() }))
+                .Select(r => r.L.Max() * 1000000000000000m).ToList());
+        // The places of an operand that is itself a sum of others: the larger of theirs (3 here, the literal's).
+        Assert.Equal(items.Select(x => (x.Price + 0.125m) * x.Rate), rows.Select(x => (x.Price + 0.125m) * x.Rate).ToList());
+
+        // Quotients and means of such values: 18 places where their integer digits leave room, 12 for a product of two
+        // DECIMAL(15, 2) (26 integer digits). They gave null, or failed as an empty sequence, beyond 20 integer digits.
+        Assert.Equal(items.Select(x => Math.Round(x.Price * x.Rate / 3m, 12)), rows.Select(x => x.Price * x.Rate / 3m).ToList());
+        Assert.Equal(items.Select(x => Math.Round(x.Price / 7m, 18)), rows.Select(x => x.Price / 7m).ToList());
+        // The digits of a choice, a fallback, a negation or a sum of such products: the most of theirs (one more for a sum).
+        Assert.Equal(items.Select(x => Math.Round((x.Id > 0 ? x.Price * x.Rate : 0m) / 3m, 12)), rows.Select(x => (x.Id > 0 ? x.Price * x.Rate : 0m) / 3m).ToList());
+        Assert.Equal(items.Select(x => Math.Round((x.Tax * x.Rate ?? x.Price * x.Rate) / 3m, 12)), rows.Select(x => (x.Tax * x.Rate ?? x.Price * x.Rate) / 3m).ToList());
+        Assert.Equal(items.Select(x => Math.Round(-(x.Price * x.Rate) / 3m, 12)), rows.Select(x => -(x.Price * x.Rate) / 3m).ToList());
+        Assert.Equal(items.Select(x => Math.Round((x.Price * x.Rate + x.Price) / 3m, 11)), rows.Select(x => (x.Price * x.Rate + x.Price) / 3m).ToList());
+        Assert.Equal(items.Select(x => Math.Round(x.Price / x.Rate, 18)), rows.Select(x => x.Price / x.Rate).ToList());
+        // A divisor of 22 integer digits (the null for a zero divisor has its type: it widened it to 18 places).
+        Assert.Equal(items.Select(x => Math.Round(x.Price / (x.Price * x.Rate), 18)), rows.Select(x => x.Price / (x.Price * x.Rate)).ToList());
+        Assert.Equal(Math.Round(items.Average(x => x.Price * x.Rate), 12), rows.Average(x => x.Price * x.Rate));
+        Assert.Equal(Math.Round(items.Average(x => x.Price), 18), rows.Average(x => x.Price));
+
+        // A product whose places one operand has already is not widened: 22 integer digits times 18 places fit (to 18).
+        Assert.Equal(items.Select(x => Math.Round(x.Price * x.Price * 0.000000000000000001m, 18)), rows.Select(x => x.Price * x.Price * 0.000000000000000001m).ToList());
+        // A quotient of a value the query made in an earlier step (whose digits it does not know) keeps 18 places; one
+        // with more than 20 integer digits fails as .NET's overflow (a row a condition keeps out does not).
+        Assert.Throws<OverflowException>(() => rows.Select(x => new { x.Id, V = x.Price * x.Rate }).Select(p => p.V / 3m).ToList());
+        Assert.Equal(
+            items.Select(x => x.Id == 2 ? 0m : Math.Round(x.Price * x.Rate / 3m, 18)),
+            rows.Select(x => new { x.Id, V = x.Price * x.Rate }).Select(p => p.Id == 2 ? 0m : p.V / 3m).ToList());
+
+        // An operand of more than 18 places keeps them (a product or quotient, at its 20, rounds half to even).
+        TinyText[] texts = [new(1, "3", "0.00000000000000000007"), new(2, "0.5", "0.00000000000000000123")];
+        using var textFrame = DataFrame.From(texts);
+        using var tinyFrame = textFrame.WithColumns(
+            Polars.Col("Price").Cast(DataType.Decimal(38, 1)), Polars.Col("Rate").Cast(DataType.Decimal(38, 20)));
+        var tiny = texts.Select(t => new Tiny(t.Id, decimal.Parse(t.Price, CultureInfo.InvariantCulture), decimal.Parse(t.Rate, CultureInfo.InvariantCulture))).ToArray();
+        Assert.Equal(tiny.Select(x => Math.Round(x.Rate / 3m, 20)), tinyFrame.AsQueryable<Tiny>().Select(x => x.Rate / 3m).ToList());
+        Assert.Equal(tiny.Select(x => Math.Round(x.Rate * x.Price, 20)), tinyFrame.AsQueryable<Tiny>().Select(x => x.Rate * x.Price).ToList());
+
+        // Two operands of 10 places: their product keeps 18 (System.Decimal's columns), not 20.
+        TinyText[] tens = [new(1, "0.0000000003", "0.0000000007"), new(2, "12345678.0123456789", "-0.0000000001")];
+        using var tensText = DataFrame.From(tens);
+        using var tensFrame = tensText.WithColumns(
+            Polars.Col("Price").Cast(DataType.Decimal(38, 10)), Polars.Col("Rate").Cast(DataType.Decimal(38, 10)));
+        var tenRows = tens.Select(t => new Tiny(t.Id, decimal.Parse(t.Price, CultureInfo.InvariantCulture), decimal.Parse(t.Rate, CultureInfo.InvariantCulture))).ToArray();
+        Assert.Equal(tenRows.Select(x => Math.Round(x.Price * x.Rate, 18)), tensFrame.AsQueryable<Tiny>().Select(x => x.Price * x.Rate).ToList());
     }
 }

@@ -156,8 +156,8 @@ module internal OperatorAndUdfTranslator =
             // .NET integer division truncates toward zero.
             | Some l, Some r when op = ExpressionType.Divide && isIntegralClrType leftType && isIntegralClrType rightType ->
                 Some(ScalarExpr.Binary(BinaryOp.TruncatedDivide, l, r))
-            // .NET decimal division keeps up to 28 significant digits; a fixed-point engine keeps the dividend's
-            // scale, so the dividend is widened to the scale System.Decimal maps to (18).
+            // .NET decimal division keeps up to 28 significant digits; a fixed-point engine keeps the larger of the
+            // operands' scales, so EnumResolution widens the dividend (to 18 places, as many as its digits leave room for).
             // A zero divisor gives null, as for integers (the engine raises on a decimal division by zero).
             | Some l, Some r when op = ExpressionType.Divide && (isDecimalClrType leftType || isDecimalClrType rightType) ->
                 let divisor =
@@ -168,11 +168,11 @@ module internal OperatorAndUdfTranslator =
                             ScalarExpr.Binary(BinaryOp.Eq, r, ScalarExpr.Literal(LiteralValue.Int32 0)),
                             ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Decimal),
                             r)
-                Some(ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(l, LogicalTypes.Decimal, false), divisor))
+                Some(ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ l; divisor ], LogicalTypes.Decimal))
             // A product of decimals keeps the larger of the operands' scales in the engine (`(c ? 0.125m : 0.25m) * 1.5m` gave
-            // 0.188): one operand is widened to the scale System.Decimal maps to (18), as a column's, which the product keeps.
+            // 0.188), .NET the places of both: EnumResolution picks the scale from the operands' types.
             | Some l, Some r when op = ExpressionType.Multiply && (isDecimalClrType leftType || isDecimalClrType rightType) ->
-                Some(ScalarExpr.Binary(BinaryOp.Multiply, ScalarExpr.Cast(l, LogicalTypes.Decimal, true), r))
+                Some(ScalarExpr.Function(ScalarFunction.DecimalProduct, [ l; r ], LogicalTypes.Decimal))
             | Some l, Some r when
                 (op = ExpressionType.AddChecked || op = ExpressionType.SubtractChecked || op = ExpressionType.MultiplyChecked)
                 && isIntegralClrType leftType && isIntegralClrType rightType

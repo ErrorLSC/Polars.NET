@@ -47,7 +47,8 @@ type LiteralValue =
             | UInt64 _ -> LogicalTypes.UInt64
             | Float32 _ -> LogicalTypes.Float32
             | Float64 _ -> LogicalTypes.Float64
-            | Decimal _ -> LogicalTypes.Decimal
+            // At its own places, as the engine's literal of it.
+            | Decimal d -> LogicalTypes.decimalOf 38 (int d.Scale)
             | String _ -> LogicalTypes.String
             | Date _ -> LogicalTypes.Date
             | DateTime _ -> LogicalTypes.Datetime
@@ -694,6 +695,14 @@ type ScalarFunction =
     /// `[value]` over decimals: the value as the function's floating type (Float32 or Float64), correctly rounded
     /// once to it, as .NET 11's (float)decimal and (double)decimal. Null stays null.
     | DecimalToFloating
+    /// `[left; right]` over decimals: .NET's product of System.Decimal values, which keeps the places of both operands
+    /// (to 18). Translators emit it; EnumResolution, which knows the operands' scales, makes it a product the engine
+    /// computes at that scale (an engine keeps the larger of the two). Null stays null. Pure.
+    | DecimalProduct
+    /// `[dividend; divisor]` over decimals: .NET's quotient of System.Decimal values, to 18 places where the dividend's
+    /// integer digits leave room for them. EnumResolution widens the dividend to that scale (an engine keeps the larger
+    /// of the operands' scales). A zero divisor is the translator's: null. Pure.
+    | DecimalQuotient
     /// `[value]` over floating values: .NET 11's (decimal)value (the exact binary value, rounded half to even where
     /// System.Decimal's 28-29 significant digits end) as the function's decimal type, rounded half to even at its
     /// scale; null on NaN, an infinity or a value beyond its precision, where .NET throws (see NarrowOrNull). Null
@@ -872,6 +881,8 @@ type ScalarFunction =
         | ScalarFunction.CheckedCast -> "checked_cast"
         | ScalarFunction.NarrowOrNull -> "narrow_or_null"
         | ScalarFunction.DecimalToFloating -> "decimal_to_floating"
+        | ScalarFunction.DecimalProduct -> "decimal_product"
+        | ScalarFunction.DecimalQuotient -> "decimal_quotient"
         | ScalarFunction.FloatingToDecimal -> "floating_to_decimal"
         | ScalarFunction.RequireListed _ -> "require_listed"
         | ScalarFunction.FloatOrderKey -> "float_order_key"

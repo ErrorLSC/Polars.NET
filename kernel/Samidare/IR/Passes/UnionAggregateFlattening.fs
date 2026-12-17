@@ -214,7 +214,7 @@ module internal UnionAggregateFlattening =
                             |> List.mapi (fun index ((name, original), (kind, _, finish)) ->
                                 let final = finish (ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column(argumentName index)), false))
                                 let originalType = SchemaInference.inferScalarType originalSchema original
-                                // The union's first branch set the column's type; the arguments may be narrower.
+                                // The union set the column's type (of values from all its branches); the arguments may be narrower.
                                 if originalType = LogicalType.Unknown || originalType = SchemaInference.inferScalarType unionSchema final then
                                     name, final
                                 else

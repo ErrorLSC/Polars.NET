@@ -234,6 +234,8 @@ public static class Steps
         return new(rows, others, [.. Enumerable.Range(0, r.Next(0, 5)).Select(i => new Shop(i, Pick(["one", "two", "three"]), Pick<int?>([null, 1, 2, 3])))]);
     }
 
+    private static readonly bool StrictDecimals = Environment.GetEnvironmentVariable("FUZZ_DECIMAL_PLACES") == "14";
+
     internal static string Text(object? value) => value switch
     {
         null => "null",
@@ -241,7 +243,11 @@ public static class Steps
         double d => d == 0 ? "0" : d.ToString("G12"),
         _ when value.GetType() is { IsGenericType: true } t && value is IEnumerable e && t.GetInterfaces().FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IGrouping<,>)) is { } grouping => $"{Text(grouping.GetProperty("Key")!.GetValue(value))}:{List(e)}",
         // A column has one scale for all its values.
-        decimal d => decimal.Round(d, 14).ToString("G29", System.Globalization.CultureInfo.InvariantCulture),
+        // To 14 places and 17 significant digits: a quotient keeps 18 places, which a product with a large value (a
+        // DECIMAL(15, 2) column) moves up. FUZZ_DECIMAL_PLACES=14: 14 places only (then every difference of a large value
+        // should come of a quotient or a double).
+        decimal d => decimal.Round(d, StrictDecimals ? 14 : Math.Clamp(17 - decimal.Truncate(Math.Abs(d)).ToString(System.Globalization.CultureInfo.InvariantCulture).Length, 0, 14))
+            .ToString("G29", System.Globalization.CultureInfo.InvariantCulture),
         // A date-time column holds microseconds.
         DateTime t => t.ToString("yyyy-MM-ddTHH:mm:ss.ffffff"),
         float f => f == 0 ? "0" : f.ToString(System.Globalization.CultureInfo.InvariantCulture),

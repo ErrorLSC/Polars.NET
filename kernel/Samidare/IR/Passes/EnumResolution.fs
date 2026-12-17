@@ -6,7 +6,8 @@ open Kaminari.Sazanami.Marshalling
 /// Resolves the expressions whose translation depends on the types of the columns they read: EnumConvert nodes,
 /// the mean of decimals (a decimal Sum / Count, as .NET's Average of decimals), the checked sums of integers
 /// (OverflowException, as .NET's Sum of int / long and Average of long), and the conversions between decimals and
-/// floating values (DecimalToFloating, FloatingToDecimal: .NET 11's, on every runtime), and the non-strict casts of
+/// floating values (DecimalToFloating, FloatingToDecimal: .NET 11's, on every runtime), the products of decimals
+/// (DecimalProduct: at the scale of both operands), and the non-strict casts of
 /// text to a temporal type (read by the ISO 8601 forms, ScalarExprOps.isoTextAs), and the instants (DateTimeOffset
 /// constants) beside a column without a time zone, or of another than UTC.
 ///
@@ -278,6 +279,57 @@ module internal EnumResolution =
                 ScalarExpr.Cast(literal, LogicalType.Arrow(Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, timestamp.Timezone)), true)
         | _ -> literal
 
+    /// The scale of a decimal type.
+    let private scaleOf (t: LogicalType) =
+        match t with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> Some d.Scale
+        | _ -> None
+
+    /// How many integer digits the values of `expr` have at most, from what reads them: a decimal's declared precision,
+    /// an integer type's, a literal's digits, the sum of a product's operands', one more than the larger of a sum's.
+    /// `assumed`: a decimal of precision 38 (the IR's own: a column of System.Decimal, a value the engine computed) is
+    /// taken as Decimal(38, 18)'s 20, which picks a quotient's places (one that is too low fails the query, never loses
+    /// a value); else it is a bound, which decides whether a widening can fail. Looks `depth` levels down.
+    let rec private integerDigits (assumed: bool) (typeOf: ScalarExpr -> LogicalType) (depth: int) (expr: ScalarExpr) : int =
+        let ofType (t: LogicalType) =
+            match t with
+            | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) when d.Precision < 38 || not assumed -> d.Precision - d.Scale
+            | LogicalType.Arrow(:? Apache.Arrow.Types.Int8Type | :? Apache.Arrow.Types.UInt8Type) -> 3
+            | LogicalType.Arrow(:? Apache.Arrow.Types.Int16Type | :? Apache.Arrow.Types.UInt16Type) -> 5
+            | LogicalType.Arrow(:? Apache.Arrow.Types.Int32Type | :? Apache.Arrow.Types.UInt32Type) -> 10
+            | LogicalType.Arrow(:? Apache.Arrow.Types.Int64Type | :? Apache.Arrow.Types.UInt64Type) -> 20
+            | _ -> if assumed then 20 else 38
+        let digits = integerDigits assumed typeOf (depth - 1)
+        let n =
+            match expr with
+            | _ when depth <= 0 -> ofType (typeOf expr)
+            | ScalarExpr.Literal(LiteralValue.Decimal d) -> (Decimal.Truncate(abs d)).ToString(Globalization.CultureInfo.InvariantCulture).Length
+            | ScalarExpr.Function(ScalarFunction.DecimalProduct, [ a; b ], _)
+            | ScalarExpr.Binary(BinaryOp.Multiply, a, b) -> digits a + digits b
+            | ScalarExpr.Binary((BinaryOp.Add | BinaryOp.Subtract), a, b) -> max (digits a) (digits b) + 1
+            // A value cast to a decimal (or checked to it) holds its type's integer digits, and no more than it had.
+            | ScalarExpr.Cast(inner, LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d), _)
+            | ScalarExpr.Function(ScalarFunction.CheckedRescale, [ inner; _ ], LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d)) ->
+                min (ofType (LogicalType.Arrow d)) (digits inner)
+            | ScalarExpr.Conditional(_, a, b) -> max (digits a) (digits b)
+            | ScalarExpr.Coalesce exprs when not exprs.IsEmpty -> exprs |> List.map digits |> List.max
+            | ScalarExpr.Unary((UnaryOp.Negate | UnaryOp.Abs), inner) -> digits inner
+            | _ -> ofType (typeOf expr)
+        max 1 (min 38 n)
+
+    /// `value` as Decimal(38, `scale`): a strict cast where its integer digits surely fit (it cannot fail), else checked
+    /// (RaisingGuards guards it: a row a condition keeps out does not fail the query).
+    let private widened (typeOf: ScalarExpr -> LogicalType) (scale: int) (value: ScalarExpr) =
+        let target = LogicalTypes.decimalOf 38 scale
+        if integerDigits false typeOf 8 value + scale <= 38 then ScalarExpr.Cast(value, target, true)
+        else ScalarExprOps.checkedRescale target ScalarExprOps.unguarded value
+
+    /// The scale a dividend of `typeOf dividend` is widened to: 18 places (System.Decimal's columns), as many as its integer
+    /// digits leave room for, never fewer than it has.
+    let private quotientScale (typeOf: ScalarExpr -> LogicalType) (dividend: ScalarExpr) =
+        let own = scaleOf (typeOf dividend) |> Option.defaultValue 18
+        max own (min 18 (38 - integerDigits true typeOf 8 dividend))
+
     /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`.
     let rec resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =
         let types = SchemaInference.inferScalarTypeKnown (ref null) schema
@@ -507,6 +559,30 @@ module internal EnumResolution =
                 when not strict && (ScalarExprOps.isoTextAs t inner').IsSome ->
                 (ScalarExprOps.isoTextAs t inner').Value
             | _ -> ScalarExpr.Cast(inner', t, strict)
+        // .NET's product of decimals keeps the places of both operands, the engine's the larger of their scales: one
+        // operand is widened to their sum (to 18, as a column of `decimal` has; never below its own), which the product
+        // keeps. TPC-H's `l_extendedprice * l_discount` (two places each) is exact at 4, and holds 34 digits before the
+        // point. A scale the IR does not know is taken as 18. The operand of fewer integer digits is widened (the other
+        // may not fit the scale), and places come before integer digits: a product too large for them fails the query
+        // (OverflowException), one rounded would be silent.
+        | ScalarExpr.Function(ScalarFunction.DecimalProduct, [ left; right ], _) ->
+            let left', right' = resolve left, resolve right
+            let a, b = scaleOf (typeOf left') |> Option.defaultValue 18, scaleOf (typeOf right') |> Option.defaultValue 18
+            let product = min (a + b) 18
+            if integerDigits false typeOf 8 left' <= integerDigits false typeOf 8 right' then
+                ScalarExpr.Binary(BinaryOp.Multiply, widened typeOf (max a product) left', right')
+            else
+                ScalarExpr.Binary(BinaryOp.Multiply, left', widened typeOf (max b product) right')
+        | ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ dividend; divisor ], _) ->
+            let dividend' = resolve dividend
+            // The null that stands for a zero divisor has the divisor's type: one of more places would widen it (and fail
+            // where its integer digits do not fit them).
+            let divisor' =
+                match resolve divisor with
+                | ScalarExpr.Conditional(zero, ScalarExpr.Literal(LiteralValue.Null _), other) when (scaleOf (typeOf other)).IsSome ->
+                    ScalarExpr.Conditional(zero, ScalarExpr.Literal(LiteralValue.Null(typeOf other)), other)
+                | other -> other
+            ScalarExpr.Binary(BinaryOp.Divide, widened typeOf (quotientScale typeOf dividend') dividend', divisor')
         // A checked sum resolved before (a plan resolved again under a scalar terminal).
         | ScalarExpr.Function(ScalarFunction.AssertCount check, _, _) when check.TooMany = overflow -> expr
         | ScalarExpr.Function(fn, args, t) -> ScalarExpr.Function(fn, args |> List.map resolve, t)
@@ -519,7 +595,8 @@ module internal EnumResolution =
             let wide = ScalarExpr.Aggregation(kind, Some(ScalarExpr.Cast(resolve inner, LogicalTypes.Float64, false)), distinct)
             ScalarExpr.Cast(wide, LogicalTypes.Float32, false)
         // .NET Average of decimals is a decimal; the engine's mean of decimals is a float. Sum / count keeps it
-        // decimal (18 fractional digits), and no values divide by a null count rather than by zero.
+        // decimal (18 fractional digits, as many as the sum's integer digits leave room for), and no values divide by a
+        // null count rather than by zero.
         | ScalarExpr.Aggregation(AggKind.Mean, Some inner, false) when
             (match typeOf inner with
              | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type) -> true
@@ -530,12 +607,10 @@ module internal EnumResolution =
             let nullIfZero =
                 ScalarExpr.Conditional(
                     ScalarExpr.Binary(BinaryOp.Eq, count, ScalarExpr.Literal(LiteralValue.UInt32 0u)),
-                    ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Decimal),
-                    ScalarExpr.Cast(count, LogicalTypes.Decimal, false))
-            ScalarExpr.Binary(
-                BinaryOp.Divide,
-                ScalarExpr.Cast(ScalarExpr.Aggregation(AggKind.Sum, Some inner', false), LogicalTypes.Decimal, false),
-                nullIfZero)
+                    ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.decimalOf 38 0)),
+                    ScalarExpr.Cast(count, LogicalTypes.decimalOf 38 0, false))
+            let sum = ScalarExpr.Aggregation(AggKind.Sum, Some inner', false)
+            ScalarExpr.Binary(BinaryOp.Divide, widened typeOf (quotientScale typeOf inner') sum, nullIfZero)
         // .NET sums integers in checked arithmetic: Sum of int / long, and the long sum behind Average of long,
         // throw OverflowException where the engine wraps. The sum is taken exactly in a wider type and checked
         // against the range of the summed type (a strict cast without assertions: the query still fails; an

@@ -751,13 +751,16 @@ For `double`, `float` and `Half`:
   .NET 11: `(int)double.NaN == 0`, `(int)double.PositiveInfinity == int.MaxValue`, `(byte)-2.7 == 0` and
   `(byte)300.5 == 255`. On .NET 10 and earlier, LINQ to Objects wraps for targets narrower than `int`
   (`(byte)-2.7 == 254`); the provider deliberately follows .NET 11 on every runtime.
-* `decimal` values are fixed-point in Polars. A decimal division keeps 18 fractional digits (C# keeps up to 28
-  significant digits), and a value carries its column's scale, so `ToString()` may print `2.500` for `2.5m`. A value
-  with more digits than `System.Decimal` holds (twenty integer digits and eighteen places) is read with the places
-  that fit, rounded half to even, as .NET rounds a decimal result. A sum, difference or product past twenty integer
-  digits, which `System.Decimal` still holds (up to 7.9e28), throws `OverflowException` saying so: compute it as a
-  `double` (`(double)x.Quantity * x.Price`) or scale the operands down. Rows a condition (`?:`) or a `Where` keeps
-  out are not computed.
+* `decimal` values are fixed-point in Polars: a column of `decimal` has 18 places and twenty integer digits, one of a
+  file or a database its declared precision and scale (`DECIMAL(15, 2)`), and a value carries its column's scale, so
+  `ToString()` may print `2.500` for `2.5m`. A product keeps the places of both operands, to 18
+  (`price * discount` of two `DECIMAL(15, 2)` columns is exact at 4 places and holds 34 integer digits). A division
+  keeps 18 places where the dividend's integer digits leave room for them, fewer where they do not (12 for such a
+  product: 26 integer digits); C# keeps up to 28 significant digits. A value with more digits than `System.Decimal`
+  holds is read with the places that fit, rounded half to even, as .NET rounds a decimal result. A sum, difference,
+  product or quotient past the integer digits its places leave (twenty for 18 places), which `System.Decimal` may
+  still hold (up to 7.9e28), throws `OverflowException`: compute it as a `double` (`(double)x.Quantity * x.Price`)
+  or scale the operands down. Rows a condition (`?:`) or a `Where` keeps out are not computed.
 * Conversions between `decimal` and `double` / `float` follow .NET 11 on every runtime. `(double)m` and `(float)m`
   give the nearest value, rounded once. `(decimal)x` converts the exact binary value of `x` (`(decimal)0.1f` is
   `0.100000001490116119`, where .NET 10 gave `0.1`) and keeps 18 fractional digits, rounded as

@@ -143,6 +143,12 @@ public class LinqStepChainTests
         Same((q, y) => q.Select(x => x.K * 1.5m).Prepend(3m).Select(v => v == 1.5m));
         Same((q, y) => q.Select(x => x.K * 1.5m).Append(3.25m).Count(v => v > 3.1m));
         Same((q, y) => y.Select(k => 2m).Union(q.Select(x => x.K * 1.5m)).Select(v => v * 4 == 6));
+        // A product of the union's values keeps the places of the side with more (1.25: 2, times 0.5: 3).
+        Same((q, y) => y.Select(k => 2.5m).Union(q.Select(x => x.K * 1.25m)).Select(v => (int)(v * 0.5m * 1000)));
+        // The same for a field of an object and an element of a list.
+        Same((q, y) => q.Select(x => new { P = new { A = x.K > 1 ? 2.5m : 3.5m } }).Concat(q.Select(x => new { P = new { A = x.K * 1.25m } })).Select(r => (int)(r.P.A * 0.5m * 1000)));
+        Same((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, L = g.Select(x => x.K > 1 ? 2.5m : 3.5m).ToList() })
+            .Concat(q.GroupBy(x => x.K).Select(g => new { g.Key, L = g.Select(x => x.K * 1.25m).ToList() })).Select(r => (int)(r.L.Max() * 0.5m * 1000)));
         Same((q, y) => y.Select(k => new { A = 2m }).Concat(q.Select(x => new { A = x.K * 1.25m })).Select(p => (int)(p.A * 100)));
         Same((q, y) => q.Select(x => x.K * 1.5m).Prepend(3m).Except(q.Select(x => x.K * 1.5m)).Count());
     }
