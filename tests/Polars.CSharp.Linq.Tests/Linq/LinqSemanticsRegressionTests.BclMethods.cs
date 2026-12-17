@@ -91,6 +91,12 @@ public partial class LinqSemanticsRegressionTests
         AssertNative(x => Math.Round(x.D * 1.37, 2, MidpointRounding.ToPositiveInfinity));
         AssertNative(x => Math.Round(x.M, 1, MidpointRounding.ToNegativeInfinity));
         AssertNative(x => Math.Round(x.M, 2, MidpointRounding.ToPositiveInfinity));
+        AssertNative(x => Math.Round(x.M * 3, 0, MidpointRounding.ToNegativeInfinity));
+        AssertNative(x => Math.Round(-x.M, 3, MidpointRounding.ToPositiveInfinity));
+        // Near the twenty integer digits a frame's decimals have: no scaling up, which overflowed.
+        AssertNative(x => Math.Round(x.M + 12345678901234567890m, 3, MidpointRounding.ToNegativeInfinity));
+        AssertNative(x => Math.Round(x.M - 12345678901234567890m, 18, MidpointRounding.ToNegativeInfinity));
+        AssertNative(x => Math.Round(x.M - 12345678901234567890m, 2, MidpointRounding.ToPositiveInfinity));
     }
 
     [Fact]

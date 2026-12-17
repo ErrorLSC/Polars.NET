@@ -185,12 +185,18 @@ module internal BclAliases =
                     let small = Expression.LessThan(Expression.Call(typeof<Math>.GetMethod("Abs", [| typeof<double> |]), x), constant 1e16 typeof<double>)
                     Some(Expression.Condition(small, scaled, x))
                 | _ -> None
+            // Of a decimal: cut toward zero at the places (MidpointRounding.ToZero), then a step of the last place away from
+            // it where the cut went the other way. Never scaled up, which could leave the integer digits a decimal has.
             | "Round", null, [ x; digits; mode ] when declaring = typeof<Math> && x.Type = typeof<decimal> ->
                 match PartialEvaluator.tryEvaluate digits, PartialEvaluator.tryEvaluate mode with
                 | Some(:? int as n), Some(:? MidpointRounding as r) when n >= 0 && n <= 18 && (r = MidpointRounding.ToNegativeInfinity || r = MidpointRounding.ToPositiveInfinity) ->
-                    let power = constant (Decimal.Parse("1" + String('0', n))) typeof<decimal>
-                    let rounding = typeof<Math>.GetMethod((if r = MidpointRounding.ToNegativeInfinity then "Floor" else "Ceiling"), [| typeof<decimal> |])
-                    Some(Expression.Divide(Expression.Call(rounding, Expression.Multiply(x, power)), power))
+                    let round = typeof<Math>.GetMethod("Round", [| typeof<decimal>; typeof<int>; typeof<MidpointRounding> |])
+                    let cut = Expression.Call(round, x, constant n typeof<int>, constant MidpointRounding.ToZero typeof<MidpointRounding>)
+                    let step = constant (Decimal(1, 0, 0, false, byte n)) typeof<decimal>
+                    if r = MidpointRounding.ToNegativeInfinity then
+                        Some(Expression.Condition(Expression.LessThan(x, cut), Expression.Subtract(cut, step), cut))
+                    else
+                        Some(Expression.Condition(Expression.GreaterThan(x, cut), Expression.Add(cut, step), cut))
                 | _ -> None
             // --- Text ---
             // s.Insert(i, t): what comes before i, t, and the rest; Substring throws where Insert does (i outside the text).
