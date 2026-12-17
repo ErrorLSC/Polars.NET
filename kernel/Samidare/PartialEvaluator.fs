@@ -177,13 +177,19 @@ module internal PartialEvaluator =
     type private Nominator(canBeEvaluated: Expression -> bool) =
         inherit ExpressionVisitor()
         let candidates = HashSet<Expression>()
-        let verdicts = Dictionary<Expression, bool>(HashIdentity.Reference)
+        // For each node met: whether it cannot be evaluated for a reason of its own (a query source), and the parameters
+        // it reads that no lambda inside it declares. A lambda's own parameters do not keep the call it is given to from
+        // being evaluated (`new[] { "a", "b" }.Count(w => w == null)` reads no row); a row's do.
+        let verdicts = Dictionary<Expression, struct (bool * ParameterExpression list)>(HashIdentity.Reference)
         let mutable cannotBeEvaluated = false
+        let mutable free: ParameterExpression list = []
+        let union (a: ParameterExpression list) (b: ParameterExpression list) = a @ (b |> List.filter (fun p -> not (List.exists (fun q -> obj.ReferenceEquals(p, q)) a)))
 
         member _.Nominate(expr: Expression) : HashSet<Expression> =
             candidates.Clear()
             verdicts.Clear()
             cannotBeEvaluated <- false
+            free <- []
             ignore (base.Visit expr)
             candidates
 
@@ -192,20 +198,31 @@ module internal PartialEvaluator =
                 null
             else
                 match verdicts.TryGetValue node with
-                | true, cannot -> cannotBeEvaluated <- cannotBeEvaluated || cannot
+                | true, struct (cannot, reads) ->
+                    cannotBeEvaluated <- cannotBeEvaluated || cannot
+                    free <- union free reads
                 | _ ->
-                    let saveCannotBeEvaluated = cannotBeEvaluated
+                    let saveCannotBeEvaluated, saveFree = cannotBeEvaluated, free
                     cannotBeEvaluated <- false
+                    free <- []
                     ignore (base.Visit node)
 
-                    if not cannotBeEvaluated then
+                    match node with
+                    | :? ParameterExpression as p -> free <- union free [ p ]
+                    | :? LambdaExpression as l -> free <- free |> List.filter (fun p -> not (Seq.exists (fun q -> obj.ReferenceEquals(p, q)) l.Parameters))
+                    | _ -> ()
+
+                    // A lambda (quoted for a query operator or not) is no value of its own, nor does it keep the call it is
+                    // given to from being one.
+                    if not cannotBeEvaluated && List.isEmpty free && node.NodeType <> ExpressionType.Lambda && node.NodeType <> ExpressionType.Quote then
                         if canBeEvaluated node then
                             candidates.Add node |> ignore
                         else
                             cannotBeEvaluated <- true
 
-                    verdicts.[node] <- cannotBeEvaluated
+                    verdicts.[node] <- struct (cannotBeEvaluated, free)
                     cannotBeEvaluated <- cannotBeEvaluated || saveCannotBeEvaluated
+                    free <- union free saveFree
                 node
 
         /// Overrides MemberInit visiting: prevents the underlying NewExpression node from being

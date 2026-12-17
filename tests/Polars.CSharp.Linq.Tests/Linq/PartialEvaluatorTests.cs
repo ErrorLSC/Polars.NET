@@ -173,4 +173,76 @@ public class PartialEvaluatorTests
         Shared(((LambdaExpression)PartialEvaluator.substituteExtracted(extracted.NormalizedExpression, extracted.Parameters)).Body);
         Assert.IsAssignableFrom<BinaryExpression>(normalized);
     }
+
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void Eval_A_Lambdas_Own_Parameters_Do_Not_Keep_A_Value_From_Being_Evaluated()
+    {
+        Expression<Func<int, int>> expr = x => x + new[] { "0", null, "7" }.Count(w => w == null);
+        var evaluated = (LambdaExpression)PartialEvaluator.eval(expr);
+
+        var binary = Assert.IsType<BinaryExpression>(evaluated.Body, exactMatch: false);
+        Assert.Equal(1, Assert.IsType<ConstantExpression>(binary.Right).Value);
+    }
+
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void Eval_A_Lambda_That_Reads_The_Row_Is_Not_Evaluated()
+    {
+        Expression<Func<int, int>> expr = x => new[] { 1, 2 }.Count(a => new[] { 3, 4 }.Any(b => b > a + x));
+        var evaluated = (LambdaExpression)PartialEvaluator.eval(expr);
+
+        var count = Assert.IsType<MethodCallExpression>(evaluated.Body, exactMatch: false);
+        Assert.Equal("Count", count.Method.Name);
+        // The list itself reads no row: a value.
+        Assert.IsType<ConstantExpression>(count.Arguments[0]);
+    }
+
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void Eval_A_Query_Operators_Lambda_Stays_A_Lambda()
+    {
+        Expression<Func<IQueryable<int>, IQueryable<int>>> expr = q => q.Where(v => v > 1);
+        var evaluated = (LambdaExpression)PartialEvaluator.eval(expr);
+
+        var where = Assert.IsType<MethodCallExpression>(evaluated.Body, exactMatch: false);
+        Assert.Equal(ExpressionType.Quote, where.Arguments[1].NodeType);
+    }
+
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void Extract_A_Value_Computed_With_A_Lambda_Is_A_Parameter()
+    {
+        List<int> local = [1, 2, 3];
+        Expression<Func<int, int>> expr = x => x + local.Count(l => l > 1);
+        var result = PartialEvaluator.extract(expr);
+
+        Assert.Equal(2, Assert.Single(result.Parameters).Value.Value);
+    }
+
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void Extract_A_Value_Beside_One_That_Reads_The_Row_Is_The_Only_Parameter()
+    {
+        var threshold = 3;
+        Expression<Func<string, bool>> expr = s => s.Length > threshold;
+        var result = PartialEvaluator.extract(expr);
+
+        Assert.Equal(3, Assert.Single(result.Parameters).Value.Value);
+        var binary = Assert.IsType<BinaryExpression>(((LambdaExpression)result.NormalizedExpression).Body, exactMatch: false);
+        Assert.IsType<MemberExpression>(binary.Left, exactMatch: false);
+    }
+
+    [Fact]
+    [Trait("LINQ", "PartialEvaluator")]
+    public void Extract_A_Node_Met_Again_Still_Reads_The_Row()
+    {
+        // One instance in two places, as expression builders make: met the second time, it still reads x.
+        var x = Expression.Parameter(typeof(string), "x");
+        var length = Expression.Property(x, nameof(string.Length));
+        var expr = Expression.Lambda<Func<string, int>>(Expression.Add(length, Expression.Negate(length)), x);
+        var result = PartialEvaluator.extract(expr);
+
+        Assert.Empty(result.Parameters);
+    }
 }

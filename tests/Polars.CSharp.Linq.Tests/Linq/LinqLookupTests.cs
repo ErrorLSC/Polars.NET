@@ -41,6 +41,15 @@ public class LinqLookupTests
     private static string Upper(string s) => s.ToUpperInvariant() + "!";
 
     [Fact]
+    public void A_Key_Of_A_Value_Its_Query_Computes_Without_A_Row()
+    {
+        // A list function of constants (with a lambda) is a value, evaluated before: the key is the engine's. It was
+        // refused, ToLookup calling no callback.
+        AssertMatches(r => r.Age + new[] { "0", null, "7" }.Count(w => w == null), r => r.Id);
+        AssertMatches(r => new TimeOnly(new[] { false, true }.Count(v => v), r.Age % 60), r => r.Id);
+    }
+
+    [Fact]
     public void Column_Keys()
     {
         AssertMatches(r => r.Age, r => r.Id);
