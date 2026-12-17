@@ -43,6 +43,21 @@ public partial class LinqSemanticsRegressionTests
         AssertScalars(q => q.Select(x => x.I > 5 ? x.Day : x.Day.AddMonths(x.NI.GetValueOrDefault(-1) % 24)));
     }
 
+    private static int Zero = 0;
+
+    [Fact]
+    public void A_Key_Computed_Of_No_Column_Groups_No_Rows_Into_No_Group()
+    {
+        // A list operation over constants .NET does not evaluate first (it throws) is one value in the engine, which took
+        // the rows of none for one group.
+        ScRow[] none = [];
+        AssertScalars(q => q.GroupBy(x => "abca".Count(c => c == (char)(97 + 1 / Zero))).Select(g => g.Count()), none);
+        AssertScalars(q => q.GroupBy(x => new { x.S, K = "ab".Count(c => c > (char)(97 + 1 / Zero)) }).Select(g => g.Key.S), none);
+        // A key of a column, or a constant one, as before.
+        AssertScalars(q => q.GroupBy(x => 1).Select(g => g.Count()), none);
+        AssertScalars(q => q.GroupBy(x => x.S.Length + "abca".Count(c => c == 'a')).Select(g => new { g.Key, N = g.Count() }));
+    }
+
     [Fact]
     public void A_Shift_Or_An_Enum_Of_A_Comparison_Has_A_Type()
     {

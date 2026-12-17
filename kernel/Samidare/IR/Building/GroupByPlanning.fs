@@ -865,7 +865,28 @@ module internal GroupByPlanning =
                             @ (extraHavingAggs |> Seq.map (fun (_, c, s) -> c, s) |> Seq.toList)
                             @ (countChecks |> Seq.map (fun (_, column, count, _) -> column, count) |> Seq.toList)
 
-                        let groupPlan = LogicalPlan.GroupBy(basePlan, keyAliasedExprs, allAggs, None, true)
+                        // A key the engine computes without reading a column (a list operation over constants that .NET
+                        // could not evaluate before, as it throws) is one value, which a grouping of no rows would take
+                        // for one group: it is a column of the rows first, as many as they are.
+                        let rec readsRow (e: ScalarExpr) =
+                            match e with
+                            | ScalarExpr.Column c -> c <> ""
+                            | ScalarExpr.OuterColumn _ | ScalarExpr.Subquery _ -> true
+                            | _ -> ScalarExprOps.children e |> List.exists readsRow
+                        let keyBase, groupKeys =
+                            let unread =
+                                keyAliasedExprs
+                                |> List.mapi (fun i key ->
+                                    match key with
+                                    | ScalarExpr.Alias(value, name) when (match value with ScalarExpr.Literal _ -> false | _ -> not (readsRow value)) ->
+                                        Some(sprintf "__group_key_unread_%d" i, value, name)
+                                    | _ -> None)
+                            if unread |> List.forall Option.isNone then
+                                basePlan, keyAliasedExprs
+                            else
+                                LogicalPlan.WithColumns(basePlan, unread |> List.choose (Option.map (fun (column, value, _) -> column, value))),
+                                List.map2 (fun key made -> match made with Some(column, _, name) -> ScalarExpr.Alias(ScalarExpr.Column column, name) | None -> key) keyAliasedExprs unread
+                        let groupPlan = LogicalPlan.GroupBy(keyBase, groupKeys, allAggs, None, true)
 
                         let afterEarlySortPlan =
                             if earlySortOrders.IsEmpty then groupPlan
