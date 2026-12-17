@@ -607,6 +607,16 @@ module internal OperatorAndUdfTranslator =
                     | None -> "Invoke"
 
                 if rawArgs.IsEmpty || not (rawArgs |> List.exists (exprDependsOnContext ctx)) then
+                    // A call that reads no row is a constant computed in .NET before the query runs; one left here
+                    // could not be computed: say why, should the query be refused for it.
+                    let scope = CompilationScope.Current
+                    if scope.FallbackReason.IsNone && methodInfoOpt.IsSome && PartialEvaluator.isClosed expr then
+                        try
+                            PartialEvaluator.evaluateSubtree expr |> ignore
+                        with e ->
+                            let e = match e with :? Reflection.TargetInvocationException as t when not (isNull t.InnerException) -> t.InnerException | _ -> e
+                            scope.FallbackReason <-
+                                Some $"'{expr}' reads no row of the query, and computing it in .NET throws {e.GetType().Name}: {e.Message}"
                     None
                 else
                     // Collect all argument expressions that depend on the row context

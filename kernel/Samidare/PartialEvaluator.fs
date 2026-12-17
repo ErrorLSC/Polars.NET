@@ -389,7 +389,7 @@ module internal PartialEvaluator =
             visitor.Visit expr
 
     /// Whether an expression reads no parameter (of its own lambdas' or around it): its value is the same for every row.
-    let private isClosed (expr: Expression) : bool =
+    let internal isClosed (expr: Expression) : bool =
         let mutable reads = false
         let finder =
             { new ExpressionVisitor() with

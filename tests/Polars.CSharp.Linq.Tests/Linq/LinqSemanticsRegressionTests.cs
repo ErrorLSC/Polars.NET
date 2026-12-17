@@ -1187,6 +1187,21 @@ public partial class LinqSemanticsRegressionTests
         Assert.True(q.Select(x => new { A = x.Id }).Contains(new { A = 2 }));
     }
 
+    /// <summary>
+    /// A part that reads no row is computed in .NET before the query runs. One that throws there (`float.Parse("Ab")`)
+    /// stays a step in .NET; where that step cannot run in .NET (a Take after it), the refusal says what threw.
+    /// </summary>
+    [Fact]
+    public void A_Constant_That_Throws_Is_Named_In_The_Refusal()
+    {
+        using var df = DataFrame.From(Powers);
+        var q = df.AsQueryable<Pw>();
+        var refusal = Assert.Throws<PolarsPushdownException>(() => q.Select(x => float.Parse("Ab")).Take(4).ToList());
+        Assert.Contains("Parse(\"Ab\")' reads no row", refusal.Message);
+        Assert.Contains("FormatException", refusal.Message);
+        Assert.Empty(q.Where(x => x.Id > 99).Select(x => float.Parse("Ab")).ToList());
+    }
+
     [Fact]
     public void Single_First_And_ElementAt_In_A_Filter_Are_Plan_Joins()
     {

@@ -70,7 +70,10 @@ public static partial class LinqExtensions
             var compiled = PolarsExprCompiler.TryCompile(ctx, schema, body);
             if (compiled is null)
             {
-                throw new NotSupportedException($"{role} selector '{selector}' could not be translated to a Polars expression.");
+                throw new NotSupportedException(
+                    $"The {role} selector '{selector}' of ToLookup cannot be computed by the engine, and ToLookup does not "
+                    + "call back into .NET: compute that value in a Select before ToLookup, or insert '.AsEnumerable()' before "
+                    + "ToLookup to group in .NET.");
             }
             return new Expr(compiled);
         }
@@ -120,13 +123,13 @@ public static partial class LinqExtensions
                 for (int i = 0; i < compositeMembers.Count; i++)
                 {
                     tempKeyCols.Add(TempName(i));
-                    keyExprs.Add(Compile(keyCtx, compositeMembers[i].Expr, keySelector, "Key").Alias(tempKeyCols[i]));
+                    keyExprs.Add(Compile(keyCtx, compositeMembers[i].Expr, keySelector, "key").Alias(tempKeyCols[i]));
                 }
             }
             else
             {
                 tempKeyCols.Add(TempName(0));
-                keyExprs.Add(Compile(keyCtx, evaluatedKeyBody, keySelector, "Key").Alias(tempKeyCols[0]));
+                keyExprs.Add(Compile(keyCtx, evaluatedKeyBody, keySelector, "key").Alias(tempKeyCols[0]));
             }
 
             keyed = df.WithColumns([.. keyExprs]);
@@ -142,9 +145,9 @@ public static partial class LinqExtensions
             var evaluatedElemBody = QueryCompiler.EvaluateCapturedValues(elementSelector.Body);
             var elemCtx = CreateContext(elementSelector.Parameters[0].Name ?? "x");
             (Expr Expr, string Name)[] elemExprs = TryCompositeKeyMembers(evaluatedElemBody) is { } elemMembers
-                ? [.. elemMembers.Select(m => (Compile(elemCtx, m.Expr, elementSelector, "Element"), m.Name))]
-                : IsHeldEntity(typeof(TElement)) ? EntityFields<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"))
-                : [(Compile(elemCtx, evaluatedElemBody, elementSelector, "Element"), "element")];
+                ? [.. elemMembers.Select(m => (Compile(elemCtx, m.Expr, elementSelector, "element"), m.Name))]
+                : IsHeldEntity(typeof(TElement)) ? EntityFields<TElement>(Compile(elemCtx, evaluatedElemBody, elementSelector, "element"))
+                : [(Compile(elemCtx, evaluatedElemBody, elementSelector, "element"), "element")];
             string ElementName(int i)
             {
                 var name = $"__polars_lookup_element_{i}";

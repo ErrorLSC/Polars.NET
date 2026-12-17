@@ -144,6 +144,9 @@ public class LinqLookupTests
         AssertMatches(r => r.Shade, r => new LkPair(null, null));
         // One whose constructor computes its member is not read as its arguments.
         using var df = DataFrame.FromRows(Rows);
-        Assert.Throws<NotSupportedException>(() => df.AsQueryable<LkRow>().ToLookup(r => new LkDoubled(r.Age), r => r.Id));
+        var refusal = Assert.Throws<NotSupportedException>(() => df.AsQueryable<LkRow>().ToLookup(r => new LkDoubled(r.Age), r => r.Id));
+        // The refusal says where it can be computed instead.
+        Assert.Contains("The key selector", refusal.Message);
+        Assert.Contains("'.AsEnumerable()'", refusal.Message);
     }
 }
