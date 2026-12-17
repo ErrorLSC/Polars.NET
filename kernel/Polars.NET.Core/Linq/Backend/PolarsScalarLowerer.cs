@@ -464,6 +464,7 @@ internal static class PolarsScalarLowerer
     {
         // The count of a constant that is not null is the engine's own row count, which its grouping computes on its fast path.
         if (kind.IsCount && !isDistinct && argument.OrNull() is ScalarExpr.Literal { value: not LiteralValue.Null }) return PolarsWrapper.Len();
+        if (!isDistinct && argument.OrNull() is { } elements && TryReduceLists(kind, elements) is { } reduced) return reduced;
         ExprHandle input;
         if (argument.OrNull() is { } e)
         {
@@ -504,6 +505,30 @@ internal static class PolarsScalarLowerer
             AggKind.Tags.Len => PolarsWrapper.Len(),
             _ => throw new ArgumentOutOfRangeException(nameof(kind)),
         };
+    }
+
+    /// <summary>
+    /// The sum or count of the elements of the rows' lists (a group's <c>SelectMany</c>) as the sum of each row's list sum
+    /// or length: the same values, several times faster than spreading the lists into a group's values first. Null when the
+    /// aggregation is not one of those.
+    /// </summary>
+    private static ExprHandle? TryReduceLists(AggKind kind, ScalarExpr argument) => (kind.Tag, argument) switch
+    {
+        (AggKind.Tags.Sum, ScalarExpr.Function { func.IsListElements: true, args: [var lists] }) =>
+            PolarsWrapper.Sum(PolarsWrapper.ListSum(LowerPerRow(lists))),
+        // A widened element (Sum of int in Int64) is widened in its list, where each row's sum cannot overflow.
+        (AggKind.Tags.Sum, ScalarExpr.Cast { expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists] } } cast) =>
+            PolarsWrapper.Sum(PolarsWrapper.ListSum(LowerPerRow(ScalarExpr.NewCast(lists, LogicalType.NewListOf(cast.targetType), cast.isStrict)))),
+        // Null elements are counted, as LINQ does; a null list has none. The engine's count is an index (UInt32).
+        (AggKind.Tags.Count, ScalarExpr.Unary { op.IsIsNotNull: true, expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists] } }) =>
+            CastTo(PolarsWrapper.Sum(PolarsWrapper.ListLen(LowerPerRow(lists))), PlDataType.UInt32),
+        _ => null,
+    };
+
+    private static ExprHandle CastTo(ExprHandle input, PlDataType type)
+    {
+        using var dt = PolarsWrapper.NewPrimitiveType((int)type);
+        return PolarsWrapper.ExprCast(input, PolarsWrapper.DataTypeExprFromDataType(dt), strict: false, wrapNumerical: false);
     }
 
     private static ExprHandle LowerWindow(ScalarExpr.Window w)
@@ -572,8 +597,19 @@ internal static class PolarsScalarLowerer
             } sum)
         {
             using var int128 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int128);
-            var cast = PolarsWrapper.ExprCast(LowerPerRow(integers), PolarsWrapper.DataTypeExprFromDataType(int128), strict: false, wrapNumerical: false);
-            valueH = PolarsWrapper.Sum(sum.isDistinct ? PolarsWrapper.ExprUnique(cast) : cast);
+            if (!sum.isDistinct && integers is ScalarExpr.Cast { expr: ScalarExpr.Function { func.IsListElements: true, args: [var lists] } } listed)
+            {
+                // The elements of the rows' lists (TryReduceLists): each row's list summed in Int128, then the rows.
+                using var int128s = PolarsWrapper.NewListType(int128);
+                var longs = LowerPerRow(ScalarExpr.NewCast(lists, LogicalType.NewListOf(listed.targetType), listed.isStrict));
+                var wide = PolarsWrapper.ExprCast(longs, PolarsWrapper.DataTypeExprFromDataType(int128s), strict: false, wrapNumerical: false);
+                valueH = PolarsWrapper.Sum(PolarsWrapper.ListSum(wide));
+            }
+            else
+            {
+                var cast = PolarsWrapper.ExprCast(LowerPerRow(integers), PolarsWrapper.DataTypeExprFromDataType(int128), strict: false, wrapNumerical: false);
+                valueH = PolarsWrapper.Sum(sum.isDistinct ? PolarsWrapper.ExprUnique(cast) : cast);
+            }
         }
         else valueH = Lower(value);
         return PolarsWrapper.DotNetCheckedNarrow(Guarded(valueH, guard, ReadsNoRow(value)), target, nullOnOverflow: nullOnOverflow);

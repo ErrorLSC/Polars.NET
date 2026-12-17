@@ -158,6 +158,52 @@ public class LinqGroupSequenceTests
         Assert.Throws<OverflowException>(() => counters.AsQueryable<Counters>().GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Values).Sum()).ToList());
     }
 
+    private record Bag(int Id, int Kind, int?[] Opts, long[] Longs, double[] Reals);
+
+    /// <summary>
+    /// Sums and counts of the elements of a group's lists are each row's list summed or measured, then the rows: null
+    /// elements counted, not summed, the widened sums of int and long as wide as LINQ's.
+    /// </summary>
+    [Fact]
+    public void Sums_and_counts_of_a_groups_list_elements_are_linqs()
+    {
+        Bag[] bags =
+        [
+            new(1, 1, [1, null, 3], [long.MaxValue, -2], [0.5, 1.25]), new(2, 1, [null, null], [long.MaxValue - 5, 3], []),
+            new(3, 2, [], [], [2.5]), new(4, 3, [int.MaxValue, -5], [long.MinValue, 7], [-1, double.NaN]),
+            new(5, 3, [-int.MaxValue], [long.MaxValue - 9], [0.25]), new(6, 4, [null], [1], [1e300, 1e300]),
+        ];
+        using var frame = DataFrame.From<Bag>(bags);
+        var q = frame.AsQueryable<Bag>();
+        var expected = bags.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => Text(new
+        {
+            g.Key,
+            Sum = g.SelectMany(x => x.Opts).Sum(),
+            Count = g.SelectMany(x => x.Opts).Count(),
+            LongCount = g.SelectMany(x => x.Longs).LongCount(),
+            Longs = g.Where(x => x.Id != 2).SelectMany(x => x.Longs).Sum(),
+            Reals = g.SelectMany(x => x.Reals).Sum(),
+            Some = g.Where(x => x.Id > 2).SelectMany(x => x.Opts).Count(),
+            Any = g.SelectMany(x => x.Reals).Any(),
+        }));
+        var query = q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => new
+        {
+            g.Key,
+            Sum = g.SelectMany(x => x.Opts).Sum(),
+            Count = g.SelectMany(x => x.Opts).Count(),
+            LongCount = g.SelectMany(x => x.Longs).LongCount(),
+            Longs = g.Where(x => x.Id != 2).SelectMany(x => x.Longs).Sum(),
+            Reals = g.SelectMany(x => x.Reals).Sum(),
+            Some = g.Where(x => x.Id > 2).SelectMany(x => x.Opts).Count(),
+            Any = g.SelectMany(x => x.Reals).Any(),
+        });
+        Assert.Equal(expected, query.ToList().Select(Text));
+        // The lists are summed and measured where they are, never spread into the group's values first.
+        Assert.DoesNotContain("explode", query.Explain());
+        // Kind 1's longs add up to about twice long.MaxValue.
+        Assert.Throws<OverflowException>(() => q.GroupBy(x => x.Kind).Select(g => g.SelectMany(x => x.Longs).Sum()).ToList());
+    }
+
     [Fact]
     public void What_the_engine_has_no_expression_for_is_computed_of_the_elements()
     {
