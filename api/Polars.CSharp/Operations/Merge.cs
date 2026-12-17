@@ -205,7 +205,8 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
     /// <remarks>
     /// It concerns matched rows updated without setters only (<see cref="WhenMatchedUpdate"/> without <c>set</c>, a typed
     /// <c>Update()</c>): columns given a value by a setter take it, null included, and inserted rows take the source's
-    /// values as they are. For SQL <c>MERGE</c>'s <c>UPDATE SET *</c>, which writes nulls, call it.
+    /// values as they are. For SQL <c>MERGE</c>'s <c>UPDATE SET *</c>, which writes nulls, call it. A merge into a Delta
+    /// or Iceberg table writes the source's nulls, as Spark does, and has no such setting.
     /// </remarks>
     /// <example>
     /// <code>

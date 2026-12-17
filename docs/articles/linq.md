@@ -629,7 +629,8 @@ let mergedDf =
 > [!NOTE]
 > `then.Update()` without setters copies every property the source has, but passes over its nulls: the target keeps its
 > value there, as Polars' `update` does. To write them, as SQL's `UPDATE SET *` does, call `.IncludeNulls()` on the
-> builder; a property given a value by `Set` takes it, null included.
+> builder; a property given a value by `Set` takes it, null included. A merge into a Delta or Iceberg table
+> (`Delta.Table<T>(…).Merge(…)`) writes the source's nulls, as Spark does.
 >
 > ```csharp
 > using DataFrame current = table.Merge(latest, t => t.Id, s => s.Id)
