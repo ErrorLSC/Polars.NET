@@ -43,6 +43,21 @@ public partial class LinqSemanticsRegressionTests
         AssertDecimalOverflow(() => ReadAsync(rows.Select(x => x.Big + x.Big)).GetAwaiter().GetResult(), "addition");
     }
 
+    public record DecPair(int Id, decimal A, decimal B);
+
+    [Fact]
+    public void A_Value_Past_The_Digits_Its_Quotient_Is_Widened_To_Is_Named()
+    {
+        // A product of two DECIMAL(15, 2) columns an earlier step selects is divided at 18 places (its column is taken for
+        // one of twenty integer digits): a product of 22 fails, naming itself (it said "Arithmetic operation resulted in an
+        // overflow."). A fixed-point engine cannot follow System.Decimal's floating places; the message says so.
+        using var built = DataFrame.From<DecPair>([new(1, 99999999999.99m, 99999999999.99m)]);
+        using var frame = built.WithColumns(Polars.Col("A").Cast(DataType.Decimal(15, 2)), Polars.Col("B").Cast(DataType.Decimal(15, 2)));
+        var e = Assert.Throws<OverflowException>(() => frame.AsQueryable<DecPair>().Select(x => new { P = x.A * x.B }).Select(p => p.P / 3).ToList());
+        Assert.Contains("The decimal 9999999999998000000000.0001 does not fit Decimal(38, 18)", e.Message);
+        Assert.Contains("as a double", e.Message);
+    }
+
     [Fact]
     public void A_Decimal_Sum_Past_The_Digits_And_A_Lookups_Key_Throw_An_OverflowException_Too()
     {

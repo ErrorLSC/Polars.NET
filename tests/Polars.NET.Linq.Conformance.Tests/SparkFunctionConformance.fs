@@ -10,7 +10,10 @@ open Kaminari.Samidare.IR
 
 type RD = { K: int64; D: Nullable<decimal> }
 
-let private overflow = "Arithmetic operation resulted in an overflow."
+/// The overflow of a decimal that does not fit its target, as the checked kernels name it.
+let private decimalOverflow (value: string) (precision: int) (scale: int) =
+    $"The decimal {value} does not fit Decimal({precision}, {scale}), the type the query gives it ({precision - scale} integer digits and {scale} places), "
+    + "where System.Decimal holds up to 7.9e28: the engine's decimals are fixed-point. Compute it as a double, or scale the values down first."
 let private rescale p s guard value = ScalarExprOps.checkedRescale (LogicalTypes.decimalOf p s) guard value
 let private asDecimal p s e = ScalarExpr.Cast(e, LogicalTypes.decimalOf p s, false)
 
@@ -39,13 +42,13 @@ let ``CheckedRescale rounds half away from zero at the target's scale`` () =
 [<Fact>]
 let ``CheckedRescale fails beyond the target's precision on a guarded row only`` () =
     let d = asDecimal 6 4 (col "D")
-    for plan in [ (fun (t: Tables) -> project (t.Scan rows) [ "r", rescale 2 0 ScalarExprOps.unguarded d ])
-                  // 99.9949 rounds to 99.995 at scale 3: five digits, beyond DECIMAL(4, 3).
-                  (fun (t: Tables) -> project (t.Scan rows) [ "r", rescale 4 3 ScalarExprOps.unguarded d ]) ] do
+    for plan, message in [ (fun (t: Tables) -> project (t.Scan rows) [ "r", rescale 2 0 ScalarExprOps.unguarded d ]), decimalOverflow "99.9949" 2 0
+                           // 99.9949 rounds to 99.995 at scale 3: five digits, beyond DECIMAL(4, 3).
+                           (fun (t: Tables) -> project (t.Scan rows) [ "r", rescale 4 3 ScalarExprOps.unguarded d ]), decimalOverflow "99.9949" 4 3 ] do
         let t = Tables()
-        Conformance.raises<OverflowException> t (plan t) overflow
+        Conformance.raises<OverflowException> t (plan t) message
         let t2 = Tables()
-        Conformance.raises<OverflowException> t2 (LogicalOptimizer.optimize (plan t2)) overflow
+        Conformance.raises<OverflowException> t2 (LogicalOptimizer.optimize (plan t2)) message
     let t = Tables()
     let small = bin BinaryOp.Lt (ScalarExpr.Unary(UnaryOp.Abs, col "D")) (ScalarExpr.Literal(LiteralValue.Decimal 10m))
     let guarded = RaisingGuards.ofExpr (ScalarExpr.Conditional(small, rescale 2 0 ScalarExprOps.unguarded d, ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.decimalOf 2 0))))

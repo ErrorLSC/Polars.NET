@@ -2881,8 +2881,9 @@ fn checked_decimal_division(xs: &Series, ys: &Series, kind: CheckedDivision, pre
     };
     let (sx, sy, so) = (*sx as u32, *sy as u32, scale as u32);
     let limit = pow10_wide(precision as u32);
-    let (mut zero, mut overflow) = (false, false);
+    let (mut zero, mut overflow) = (false, None::<(i128, i128)>);
     let mut divide = |l: i128, r: i128| -> Option<i128> {
+        let operands = (l, r);
         let (l, r) = (ethnum::I256::from(l), ethnum::I256::from(r));
         let result = match kind {
             CheckedDivision::Divide => {
@@ -2904,7 +2905,7 @@ fn checked_decimal_division(xs: &Series, ys: &Series, kind: CheckedDivision, pre
         match result {
             Some(v) if v.unsigned_abs() < limit.unsigned_abs() => Some(v.as_i128()),
             _ => {
-                overflow = true;
+                overflow = overflow.or(Some(operands));
                 None
             }
         }
@@ -2920,8 +2921,35 @@ fn checked_decimal_division(xs: &Series, ys: &Series, kind: CheckedDivision, pre
         }
     });
     polars_ensure!(!zero, ComputeError: "{}", DOTNET_DIVIDE_BY_ZERO);
-    polars_ensure!(!overflow, ComputeError: "{}", DOTNET_OVERFLOW);
+    if let Some((l, r)) = overflow {
+        // The first value that does not fit, named: the value itself where the division is by 1 (a widening of its scale,
+        // as a quotient's dividend is widened), else the quotient or remainder of its operands.
+        let what = if r == 1 && sy == 0 && kind == CheckedDivision::Divide {
+            format!("The decimal {}", decimal_text(l, sx))
+        } else {
+            let name = if kind == CheckedDivision::Divide { "quotient" } else { "remainder" };
+            format!("The decimal {} of {} by {}", name, decimal_text(l, sx), decimal_text(r, sy))
+        };
+        return Err(DotNetError {
+            kind: 2,
+            message: format!(
+                "{what} does not fit Decimal({precision}, {scale}), the type the query gives it ({} integer digits and {scale} places), \
+                 where System.Decimal holds up to 7.9e28: the engine's decimals are fixed-point. Compute it as a double, or scale \
+                 the values down first.",
+                precision - scale
+            ),
+        }
+        .raise());
+    }
     Ok(out.into_decimal_unchecked(precision, scale).into_series())
+}
+
+/// The text of a decimal's unscaled value at `scale` (`-12.50` for -1250 at 2).
+fn decimal_text(unscaled: i128, scale: u32) -> String {
+    let digits = format!("{:0>width$}", unscaled.unsigned_abs(), width = scale as usize + 1);
+    let (integer, fraction) = digits.split_at(digits.len() - scale as usize);
+    let sign = if unscaled < 0 { "-" } else { "" };
+    if scale == 0 { format!("{sign}{integer}") } else { format!("{sign}{integer}.{fraction}") }
 }
 
 /// ANSI SQL's checked division of a dividend by a divisor column (see `pl_expr_checked_div`). Integer and floating
@@ -3493,14 +3521,18 @@ mod tests {
         // A divisor of a finer scale than the result: 1 / 0.003 = 333.33 at scale 2.
         let fine = divide(decimals(&[Some(1)], 3, 0), decimals(&[Some(3)], 4, 3), CheckedDivision::Divide, Some((10, 2))).unwrap();
         assert_eq!(unscaled(&fine), [Some(33_333)]);
-        // Beyond the result's precision: Overflow; the largest values still divide in 256 bits.
+        // Beyond the result's precision: Overflow, naming the operands; the largest values still divide in 256 bits.
         let e = divide(decimals(&[Some(99_999)], 5, 2), decimals(&[Some(1)], 5, 4), CheckedDivision::Divide, Some((6, 2))).unwrap_err().to_string();
-        assert!(e.contains(DOTNET_OVERFLOW), "{e}");
+        assert!(e.contains("[[polars-net-raise:2]]The decimal quotient of 999.99 by 0.0001 does not fit Decimal(6, 2), the type the query gives it (4 integer digits and 2 places)"), "{e}");
         let max = 10i128.pow(38) - 1;
         let big = divide(decimals(&[Some(max)], 38, 0), decimals(&[Some(max)], 38, 0), CheckedDivision::Divide, Some((38, 37))).unwrap();
         assert_eq!(unscaled(&big), [Some(10i128.pow(37))]);
         let e = divide(decimals(&[Some(max)], 38, 0), decimals(&[Some(1)], 38, 38), CheckedDivision::Divide, Some((38, 38))).unwrap_err().to_string();
-        assert!(e.contains(DOTNET_OVERFLOW), "{e}");
+        assert!(e.contains("[[polars-net-raise:2]]The decimal quotient of 99999999999999999999999999999999999999 by 0.00000000000000000000000000000000000001 does not fit"), "{e}");
+        // A widening of the scale (a division by 1) names the value alone.
+        let e = divide(decimals(&[Some(1), Some(-3_333_333_333_332_666_666_666_666_667)], 38, 6), decimals(&[Some(1)], 1, 0), CheckedDivision::Divide, Some((38, 18))).unwrap_err().to_string();
+        assert!(e.contains("[[polars-net-raise:2]]The decimal -3333333333332666666666.666667 does not fit Decimal(38, 18), the type the query gives it (20 integer digits and 18 places)"), "{e}");
+        assert!(!e.contains('\n'), "one line: {e}");
         // Remainder at the wider scale: 7.5 % 2 = 1.5, -7.5 % 2 = -1.5, 7.5 % 0.4 = 0.3.
         let r = divide(decimals(&[Some(75), Some(-75), Some(75)], 3, 1), decimals(&[Some(2), Some(2), Some(0)], 3, 0), CheckedDivision::Remainder, Some((3, 1)));
         assert!(r.unwrap_err().to_string().contains(DOTNET_DIVIDE_BY_ZERO));
