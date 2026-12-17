@@ -126,6 +126,10 @@ public class LinqGroupSequenceTests
         using var rows = DataFrame.From<Row>(Rows);
         var groups = rows.AsQueryable<Row>().GroupBy(x => x.Kind);
         Assert.Throws<InvalidOperationException>(() => groups.Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Max()).ToList());
+        // A row of the group read in the selection (`x.Id`) is no element of an outer join: the failure names the member.
+        var empty = Assert.Throws<InvalidOperationException>(() => groups.Select(g => new { g.Key, M = g.Where(x => x.Id < 0).SelectMany(x => x.Tags).Max() }).ToList());
+        Assert.DoesNotContain("outer join", empty.Message);
+        Assert.Contains("'M'", empty.Message);
         Assert.Throws<InvalidOperationException>(() => groups.Select(g => g.Where(x => x.Tags.Length == 0).SelectMany(x => x.Tags).Average()).ToList());
         // As today without SelectMany.
         Assert.Throws<InvalidOperationException>(() => groups.Select(g => g.Where(x => x.Id < 0).Max(x => x.Value)).ToList());

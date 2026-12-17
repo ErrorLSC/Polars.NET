@@ -279,11 +279,23 @@ module internal MissingRows =
                 | _ -> []
             let selected = if selected.IsEmpty then [ selector.Body ] else selected
             let reads = ResizeArray<MemberExpression>()
+            // The parameters of lambdas within the selection (`g.Where(x => x.Id == 2)`) are elements of a group or of a
+            // subquery, not rows an outer join leaves missing.
+            let inner = Collections.Generic.HashSet<ParameterExpression>()
+            let rec root (e: Expression) =
+                match e with
+                | :? MemberExpression as m when not (isNull m.Expression) -> root m.Expression
+                | _ -> e
             let finder =
                 { new ExpressionVisitor() with
+                    override _.VisitLambda<'T>(node: Expression<'T>) =
+                        for p in node.Parameters do inner.Add p |> ignore
+                        base.VisitLambda node
                     override _.VisitMember(m) =
                         if not (isNull m.Expression) && m.Type.IsValueType && isNull (Nullable.GetUnderlyingType m.Type)
-                           && not m.Expression.Type.IsValueType && (ofExpression scope m.Expression).MayBeMissing then
+                           && not m.Expression.Type.IsValueType
+                           && not (match root m.Expression with :? ParameterExpression as p -> inner.Contains p | _ -> false)
+                           && (ofExpression scope m.Expression).MayBeMissing then
                             reads.Add m
                         base.VisitMember m }
             selected |> List.iter (finder.Visit >> ignore)
