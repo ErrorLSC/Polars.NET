@@ -98,7 +98,7 @@ public class LinqMissingKeyTests
 
     /// <summary>
     /// An object a `let` names after a left join that is there in every row (`let m = k ?? new Y(0, "none")`, one built in
-    /// place) is held as its members' values: it was refused. One that may be null (`k == null ? null : ..`) stays refused.
+    /// place) is held as its members' values: it was refused.
     /// </summary>
     [Fact]
     public void An_object_a_let_names_after_a_left_join()
@@ -114,11 +114,50 @@ public class LinqMissingKeyTests
         Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") group x by m.Name into g select new { g.Key, n = g.Count() }).ToList());
         Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(x.Id * 10, "none") select m.Id).ToList());
         Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = new Y(x.Id, "a") select m.Name).ToList());
+    }
+
+    /// <summary>
+    /// An object a `let` names after a left join that may be null (`let m = k == null ? null : new Y(..)`) is one value of
+    /// the row, a struct: null where it is not there, apart from an object of nulls. It was refused.
+    /// </summary>
+    [Fact]
+    public void An_object_a_let_names_after_a_left_join_that_may_be_null()
+    {
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id, k.Name) select m == null ? "-" : m.Name).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id, k.Name) select new { x.Id, m }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id * 2, k.Name) where m != null && m.Id > 4 select x.Id).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id, k.Name) orderby m == null ? "" : m.Name, x.Id select x.Id).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id, k.Name) let n = m == null ? 0 : m.Id select new { x.Id, n }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id, k.Name) select m ?? new Y(0, "none")).ToList());
+        // An object of nulls (One(null)) is one, a null is none.
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null || k.Id > 2 ? null : new One(null) select m).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null || k.Id > 2 ? null : new One(null) select m).Distinct().ToList());
         using var rows = DataFrame.From<X>(Rows);
         using var names = DataFrame.From<Y>(Names);
-        Assert.Throws<PolarsPushdownException>(() =>
-            (from x in rows.AsQueryable<X>() join k in names.AsQueryable<Y>() on x.V equals k.Id into ks from k in ks.DefaultIfEmpty()
-             let m = k == null ? null : new Y(k.Id, k.Name) select m == null ? "-" : m.Name).ToList());
+        var query = from x in rows.AsQueryable<X>() join k in names.AsQueryable<Y>() on x.V equals k.Id into ks from k in ks.DefaultIfEmpty()
+                    let m = k == null ? null : new Y(k.Id, k.Name) select new { x.Id, m };
+        Assert.Equal("[Query Plan - 100% Native Pushdown]", query.Explain().Split('\n')[0].TrimEnd());
+    }
+
+    /// <summary>
+    /// An object built of the entities of a left join's row (`new { x.Id, Inner = new { k } }`, a tuple of them, deeper) is
+    /// one value: it failed to build ("Member 'Inner' has no column"), or ran in .NET beside a `let`'s object.
+    /// </summary>
+    [Fact]
+    public void An_object_of_a_left_joins_entities_is_one_value()
+    {
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, Inner = new { k } }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, Inner = ValueTuple.Create(x, k) }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, A = new { B = new { k } } }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, Inner = new { k } }).Where(r => r.Inner.k != null).Select(r => r.Inner.k.Name).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { Inner = new { k } }).Distinct().ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k == null ? null : new Y(k.Id, k.Name) select new { x.Id, Inner = new { m, k } }).ToList());
+        Same((q, y) => (from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let m = k ?? new Y(0, "none") select new { x.Id, Inner = new { m } }).ToList());
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        var query = from x in rows.AsQueryable<X>() join k in names.AsQueryable<Y>() on x.V equals k.Id into ks from k in ks.DefaultIfEmpty()
+                    select new { x.Id, Inner = new { k } };
+        Assert.Equal("[Query Plan - 100% Native Pushdown]", query.Explain().Split('\n')[0].TrimEnd());
     }
 
     /// <summary>Members that differ in case alone beside an entity of a join: they were looked up ignoring case, and failed as ambiguous.</summary>

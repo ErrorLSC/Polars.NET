@@ -359,9 +359,12 @@ module internal EntityPacking =
         | _ -> false
 
     /// Whether a member value is an anonymous object, a record, an object of its setters or a tuple built in place, of plain
-    /// values, lists and such objects.
+    /// values, lists, such objects, and entities the row holds (`new { y }` of a join's side, `let m` of the row).
     let rec private isBuiltInPlace (expr: Expression) : bool =
-        let ofValues (arguments: Expression seq) = arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type || not (isNull (ClrTypeHelper.TryGetEnumerableElementType a.Type)) || isBuiltInPlace a || isChoice a)
+        let readFromRow (a: Expression) =
+            isEntityType a.Type && (match ExpressionPatterns.unwrap a with :? MemberExpression | :? ParameterExpression -> true | _ -> false)
+        let ofValues (arguments: Expression seq) =
+            arguments |> Seq.forall (fun a -> ClrTypeHelper.IsScalarType a.Type || not (isNull (ClrTypeHelper.TryGetEnumerableElementType a.Type)) || isBuiltInPlace a || isChoice a || readFromRow a)
         match ExpressionPatterns.unwrap expr with
         | :? NewExpression as ne -> ne.Arguments.Count > 0 && (isAnonymousType ne.Type && not (isNull ne.Members) || buildsTuple ne || isEntityType ne.Type && takesMembers ne.Constructor) && ofValues ne.Arguments
         | :? MemberInitExpression as init when init.NewExpression.Arguments.Count = 0 && isEntityType init.Type ->
@@ -526,22 +529,24 @@ module internal EntityPacking =
         let previous = rowShape.PathEntries
         let named = rowShape.WithoutPathScopes
 
-        let entriesFor (memberName: string) (expr: Expression) =
+        // The entries of an entity or a subtree of the previous row placed at `at` (a member's path in the new row).
+        let entriesAt (at: string list) (expr: Expression) =
             sides
             |> List.tryPick (fun (param, side) -> tryMemberPath param expr |> Option.map (fun path -> side, path))
             |> Option.bind (fun (side, path) ->
                 match side, path with
-                | RowSide.Entity cols, [] -> Some [ for m, phys in cols -> (RowScope.Path [ memberName ], m), phys ]
+                | RowSide.Entity cols, [] -> Some [ for m, phys in cols -> (RowScope.Path at, m), phys ]
                 | RowSide.Row, _ ->
                     let moved =
                         previous
                         |> List.choose (fun ((p, m), phys) ->
                             if p.Length >= path.Length && List.take path.Length p = path then
-                                Some((RowScope.Path(memberName :: List.skip path.Length p), m), phys)
+                                Some((RowScope.Path(at @ List.skip path.Length p), m), phys)
                             else
                                 None)
                     if moved.IsEmpty then None else Some moved
                 | _ -> None)
+        let entriesFor (memberName: string) (expr: Expression) = entriesAt [ memberName ] expr
 
         // An entity built in place stays one at its new path.
         let composites =
@@ -575,11 +580,27 @@ module internal EntityPacking =
                     | _ -> None)
             | _ -> None
 
+        // An object built in place of entities and values the previous row passes on (`new { y }`, `(x, y)` of a join's
+        // sides): each at its path under the member, so the object stays one at materialization.
+        let rec builtAt (at: string list) (expr: Expression) =
+            match ExpressionPatterns.unwrap expr with
+            | :? NewExpression | :? MethodCallExpression as built when isTransparentRowType built.Type ->
+                tryExtractMemberBindings built
+                |> Option.bind (fun members ->
+                    let placed =
+                        members
+                        |> List.map (fun (name, value) ->
+                            if holdsEntities value then entriesAt (at @ [ name ]) value |> Option.orElseWith (fun () -> builtAt (at @ [ name ]) value)
+                            else valueOf value |> Option.map (fun phys -> [ (RowScope.Path at, name), phys ]))
+                    if not members.IsEmpty && placed |> List.forall Option.isSome then Some(List.collect Option.get placed) else None)
+            | _ -> None
+        let builtOf (memberName: string) (expr: Expression) = builtAt [ memberName ] expr
+
         let rec collect acc remaining =
             match remaining with
             | [] -> Some acc
             | (memberName, expr) :: rest when holdsEntities expr ->
-                match entriesFor memberName expr with
+                match entriesFor memberName expr |> Option.orElseWith (fun () -> builtOf memberName expr) with
                 | Some entries -> collect (entries @ acc) rest
                 | None -> None
             | (memberName, expr) :: rest ->

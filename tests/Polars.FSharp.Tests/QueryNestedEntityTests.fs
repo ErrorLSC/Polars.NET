@@ -407,3 +407,21 @@ module QueryNestedEntityTests =
                 thenByDescending (if isNull (box e) then "" else e.Name)
                 select (if isNull (box e) then "-" else e.Name)
             })
+
+    /// The query over the frames runs whole in the engine and agrees with the arrays.
+    let private assertNative (query: IQueryable<NeEmp> -> IQueryable<NeDept> -> IQueryable<'T>) =
+        use de = DataFrame.ofRecords emps
+        use dd = DataFrame.ofRecords depts
+        let native = query (de.AsQueryable<NeEmp>()) (dd.AsQueryable<NeDept>())
+        let report = (native :?> Kaminari.Samidare.IQueryExplainable).InspectPlan true
+        Assert.False(report.IsFullFallback || report.HasClientPredicates || report.HasClientProjection || report.HasUdf, report.FormatReport())
+        Assert.Equal<string list>(query (emps.AsQueryable()) (depts.AsQueryable()) |> Seq.map (sprintf "%A") |> List.ofSeq, native |> Seq.map (sprintf "%A") |> List.ofSeq)
+
+    /// A `let` after `for e in es do` and a step after it: F# carries the group `es` in the row beside it, no value of
+    /// the row (it fell back to .NET). An option of a record the `let` names, also one of constants, is one value.
+    [<Fact>]
+    let ``A let after a left join and a step after it`` () =
+        assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let k = d.DeptId * 2 in where (k > 2); select d.Name })
+        assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let k = d.DeptId * 2 in sortByDescending k; thenBy d.Name; select (d.Name, k) })
+        assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let m = (if isNull (box e) then None else Some { NeFloor.Floor = e.Name; City = d.Floor }) in where m.IsSome; select m.Value.Floor })
+        assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let m = (if isNull (box e) || e.Salary > 10 then None else Some { NeFloor.Floor = "f"; City = "c" }) in select (d.Name, m) })

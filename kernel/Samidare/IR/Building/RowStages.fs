@@ -73,6 +73,16 @@ module internal RowStages =
                     // well: its members are the columns they read, or computed columns under names of their own.
                     // So is an object that is there in every row (`let m = k ?? new Y(0, "-")`): its members are `(value).Member`.
                     let composites, bindings = bindings |> List.partition (fun (_, e) -> EntityPacking.isCompositeValue e || EntityPacking.isObjectAlwaysThere e)
+                    // An object that may be null (`let m = y == null ? null : new Y(y.A)`) is one value, a struct column
+                    // under its name: null where it is not there, apart from an object of nulls.
+                    let isHeldChoice (e: Expression) = EntityPacking.isChoice e
+                    // A group a row carries on after its rows are taken one by one (F#'s `for n in ns do` keeps `ns` beside them):
+                    // no value of the row, as a reshaping leaves it out.
+                    let isCarriedGroup (e: Expression) =
+                        e.Type.IsGenericType
+                        && e.Type.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.IEnumerable<_>>
+                        && (match ExpressionPatterns.unwrap e with :? MemberExpression -> true | _ -> false)
+                    let bindings = bindings |> List.filter (snd >> isCarriedGroup >> not)
                     let membersOf (e: Expression) =
                         match ExpressionPatterns.unwrap e with
                         | :? NewExpression as built ->
@@ -95,20 +105,21 @@ module internal RowStages =
                     // change the entity it belongs to.
                     let ownBindings =
                         bindings
-                        |> List.filter (fun (_, e) -> not (EntityPacking.holdsEntities e))
+                        |> List.filter (fun (_, e) -> not (EntityPacking.holdsEntities e) || isHeldChoice e)
                         |> List.map (fun (name, e) -> name, (if List.contains name rowCols then CompilationScope.Current.FreshName name else name), e)
                     let computedBindings =
                         (ownBindings |> List.map (fun (_, column, e) -> column, e)) @ (compositeMembers |> List.choose (fun (_, _, column, value) -> value |> Option.map (fun v -> column, v)))
                     if ownBindings.Length = bindings.Length then
                         None
                     else
-                        match EntityPacking.tryReshapeRow named sides bindings with
+                        match EntityPacking.tryReshapeRow named sides (bindings |> List.filter (snd >> isHeldChoice >> not)) with
                         | Some reshaped ->
                             let translate () =
                                 let translated =
                                     computedBindings
                                     |> List.choose (fun (name, expr) ->
-                                        ExprTranslator.tryTranslateToScalar ctx expr |> Option.map (fun s -> name, s))
+                                        (if isHeldChoice expr then EntityPacking.tryTranslateMember ctx state.Plan expr else ExprTranslator.tryTranslateToScalar ctx expr)
+                                        |> Option.map (fun s -> name, s))
                                 if translated.Length = computedBindings.Length then Some translated else None
                             let shape =
                                 // Each value is a column under its member's name.

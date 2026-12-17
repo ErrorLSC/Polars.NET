@@ -141,6 +141,17 @@ module internal ExpressionPatterns =
         | :? UnaryExpression as u when (u.NodeType = ExpressionType.Convert || u.NodeType = ExpressionType.ConvertChecked) && not (changesValue u) -> unwrap u.Operand
         // F#'s `Some x` of an object: the object, whose None is a null.
         | :? MethodCallExpression as some when isFSharpSomeOfObject some -> unwrap some.Arguments.[0]
+        // The same evaluated before (a `Some { V = 0 }` of constants): its object.
+        | :? ConstantExpression as c when
+            not (isNull c.Value)
+            && c.Type.IsGenericType
+            && c.Type.GetGenericTypeDefinition() = typedefof<option<_>>
+            && (let inner = c.Type.GetGenericArguments().[0]
+                not inner.IsValueType && not (Kaminari.Sazanami.Marshalling.ClrTypeHelper.IsScalarType inner)
+                && (match Kaminari.Sazanami.Marshalling.ClrTypeHelper.GetOptionalInfo inner with
+                    | struct (_, kind) -> kind = Kaminari.Sazanami.Marshalling.OptionalKind.None))
+            ->
+            Expression.Constant(c.Type.GetProperty("Value").GetValue c.Value, c.Type.GetGenericArguments().[0]) :> Expression
         | other -> other
 
     /// Checks if an expression represents a null literal (or wrapped null constant).
