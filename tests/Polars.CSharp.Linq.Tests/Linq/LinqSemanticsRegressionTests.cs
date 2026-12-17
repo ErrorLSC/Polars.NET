@@ -2693,4 +2693,26 @@ public partial class LinqSemanticsRegressionTests
         Assert.Equal(Filtered(COuter.AsQueryable(), CInner.AsQueryable()).ToList(), Filtered(lo.AsQueryable<CorrOuter>(), li.AsQueryable<CorrInner>()).ToList());
         Assert.Equal(Counted(COuter.AsQueryable(), CInner.AsQueryable()).ToList(), Counted(lo.AsQueryable<CorrOuter>(), li.AsQueryable<CorrInner>()).ToList());
     }
+
+    private record Readings(int Id, double[] D, float[] F, double?[] O);
+
+    /// <summary>
+    /// .NET's Min of a list of floating values is NaN as soon as one is (Max passes NaN over); the engine's min of the list
+    /// passed it over, silently (2026-12-17).
+    /// </summary>
+    [Fact]
+    public void Min_Of_A_List_Of_Floating_Values_Is_NaN_As_Soon_As_One_Is()
+    {
+        Readings[] rows =
+        [
+            new(1, [1.5, double.NaN, -2], [1.5f, float.NaN], [null, double.NaN, 3]), new(2, [double.NaN], [float.NaN], [null]),
+            new(3, [0.5, double.PositiveInfinity], [2f], [4, 1]), new(4, [], [], []),
+        ];
+        using var frame = DataFrame.From<Readings>(rows);
+        static IQueryable<string> Query(IQueryable<Readings> q) => q.Where(x => x.Id != 4).OrderBy(x => x.Id).Select(x =>
+            $"{x.Id}:{x.D.Min()},{x.D.Max()},{x.F.Min()},{x.O.Min()},{x.D.Min(v => v * 2)},{x.D.Select(v => v + 1).Min()}");
+        Assert.Equal(Query(rows.AsQueryable()).ToList(), Query(frame.AsQueryable<Readings>()).ToList());
+        // A list without elements has no Min: null where nulls are allowed.
+        Assert.Equal([null], frame.AsQueryable<Readings>().Where(x => x.Id == 4).Select(x => x.O.Min()).ToList());
+    }
 }

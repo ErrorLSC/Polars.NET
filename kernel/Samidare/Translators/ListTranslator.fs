@@ -534,7 +534,24 @@ module internal ListTranslator =
             |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalType.Unknown))
         | ListSum target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
         | ListMean target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], LogicalTypes.Float64))
-        | ListMin target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMin, [ t ], LogicalType.Unknown))
+        // .NET's Min of floating values is NaN as soon as one is; the engine's min of a list passes NaN over.
+        | ListMin target ->
+            elementsOf target
+            |> Option.map (fun t ->
+                let least = ScalarExpr.Function(ScalarFunction.ListMin, [ t ], LogicalType.Unknown)
+                let nan =
+                    match ClrTypeHelper.TryGetEnumerableElementType target.Type with
+                    | null -> None
+                    | element ->
+                        match ClrTypeHelper.UnwrapCoreType element with
+                        | e when e = typeof<float> -> Some(LiteralValue.Float64 Double.NaN)
+                        | e when e = typeof<float32> -> Some(LiteralValue.Float32 Single.NaN)
+                        | _ -> None
+                match nan with
+                | Some nan ->
+                    let holdsNaN = ScalarExpr.Function(ScalarFunction.ListAny, [ t; ScalarExpr.Unary(UnaryOp.IsNan, ScalarExpr.Column "") ], LogicalTypes.Boolean)
+                    ScalarExpr.Conditional(holdsNaN, ScalarExpr.Literal nan, least)
+                | None -> least)
         | ListMax target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMax, [ t ], LogicalType.Unknown))
 
         | ListJoin(target, separatorExpr) ->
