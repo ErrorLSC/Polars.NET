@@ -140,11 +140,25 @@ module internal ListTranslator =
             | _ -> None
         | _ -> None
 
-    let private isListContainer (t: Type) =
+    let internal isListContainer (t: Type) =
         t <> typeof<string>
         && not (typeof<System.Text.RegularExpressions.MatchCollection>.IsAssignableFrom t)
         && not (isDictionary t)
         && (t.IsArray || typeof<System.Collections.IEnumerable>.IsAssignableFrom t)
+
+    /// One element taken out of a list: `l[i]`, `l.First()`, `l.Last()`, `l.ElementAt(i)` (and their OrDefault forms).
+    let internal isTakenFromList (e: Expression) =
+        match e with
+        | :? BinaryExpression as b when b.NodeType = ExpressionType.ArrayIndex -> isListContainer b.Left.Type
+        | :? MethodCallExpression as call ->
+            match call.Method.Name, (if isNull call.Object then Seq.tryHead call.Arguments else Some call.Object) with
+            | "get_Item", Some source -> not (isNull call.Object) && call.Arguments.Count = 1 && isListContainer source.Type
+            | ("First" | "Last" | "FirstOrDefault" | "LastOrDefault"), Some source ->
+                call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count = 1 && isListContainer source.Type
+            | ("ElementAt" | "ElementAtOrDefault"), Some source ->
+                call.Method.DeclaringType = typeof<System.Linq.Enumerable> && call.Arguments.Count = 2 && call.Arguments.[1].Type = typeof<int> && isListContainer source.Type
+            | _ -> false
+        | _ -> false
 
     /// A MemoryExtensions call over an array or list as a span (C# 14 binds `array.Max()`, `array.Contains(x)` so) as the
     /// Enumerable method of its name over the array: the same result for the methods both have.
@@ -325,6 +339,15 @@ module internal ListTranslator =
             | "All", [ AsLambda lam ] -> Some(ListAll(target, lam))
             | "Count", [ AsLambda lam ] when lam.Parameters.Count = 1 -> Some(ListCount(target, lam))
             | "Select", [ :? LambdaExpression as lam ] when lam.Parameters.Count = 1 -> Some(ListSelect(target, lam))
+            // An aggregate of what a selector gives: the aggregate of the list it selects (Enumerable's own definition).
+            | ("Sum" | "Average" | "Min" | "Max"), [ AsLambda lam ] when lam.Parameters.Count = 1 ->
+                let selected =
+                    Expression.Call(typeof<System.Linq.Enumerable>, "Select", [| lam.Parameters.[0].Type; lam.ReturnType |], target, lam) :> Expression
+                match m.Name with
+                | "Sum" -> Some(ListSum selected)
+                | "Average" -> Some(ListMean selected)
+                | "Min" -> Some(ListMin selected)
+                | _ -> Some(ListMax selected)
             | _ -> None
 
         | _ -> None

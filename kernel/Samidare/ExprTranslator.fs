@@ -30,6 +30,23 @@ module internal ExprTranslator =
     let private (|ListLiteral|_|) (expr: Expression) = ListTranslator.tryListLiteral expr
     let private (|SpanAsEnumerable|_|) (expr: Expression) = ListTranslator.tryAsEnumerableCall expr
 
+    /// A member of an object a list holds (a record, a class, an anonymous object or a tuple: a struct element): of the
+    /// element a list function's lambda is given (`e.V` in `x.L.Count(e => e.V > 2)`), of one taken out of a list
+    /// (`x.L[0].V`, `x.L.First().V`). The object and the member it reads (a member of a member is a struct field of it).
+    let private (|ElementObjectMember|_|) (ctx: TranslationContext) (expr: Expression) : (Expression * string) option =
+        let isObject (t: Type) =
+            (ClrTypeHelper.IsStructType t || ClrTypeHelper.IsTupleOrAnonymousType t)
+            && not (NullSemantics.isFSharpOptional t)
+            && not (t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<Nullable<_>>)
+        let isElementObject (e: Expression) =
+            match ExpressionPatterns.unwrap e with
+            | :? ParameterExpression as p -> (match ctx with TranslationContext.ListElement name -> p.Name = name | _ -> false)
+            | e -> ListTranslator.isTakenFromList e
+        match expr with
+        | :? MemberExpression as m when not (isNull m.Expression) && isObject m.Expression.Type && isElementObject m.Expression ->
+            Some(m.Expression, m.Member.Name)
+        | _ -> None
+
     let rec tryTranslateToScalar (ctx: TranslationContext) (expr: Expression) : ScalarExpr option =
         match expr, CompilationScope.TryCurrent with
         | (:? ConstantExpression | :? ParameterExpression), _
@@ -124,7 +141,8 @@ module internal ExprTranslator =
 
             // 4a. A member of one of two objects (`(k ?? other).Name`): one of their members. That of none is null.
             | MemberAccess(target, m) when not (isNull target) && (match unwrap target with
-                                                                   | :? ConditionalExpression | :? BinaryExpression as e -> not (ClrTypeHelper.IsScalarType e.Type) && isNull (ClrTypeHelper.TryGetEnumerableElementType e.Type)
+                                                                   | :? ConditionalExpression as e -> not (ClrTypeHelper.IsScalarType e.Type) && isNull (ClrTypeHelper.TryGetEnumerableElementType e.Type)
+                                                                   | :? BinaryExpression as e when e.NodeType = ExpressionType.Coalesce -> not (ClrTypeHelper.IsScalarType e.Type) && isNull (ClrTypeHelper.TryGetEnumerableElementType e.Type)
                                                                    | _ -> false) ->
                 let memberOf (e: Expression) : Expression =
                     match unwrap e with
@@ -142,6 +160,13 @@ module internal ExprTranslator =
                 | :? BinaryExpression as b when b.NodeType = ExpressionType.Coalesce && not (nothingIn b.Right) ->
                     eval ctx (Expression.Condition(Expression.Equal(b.Left, Expression.Constant(null, b.Left.Type)), memberOf b.Right, memberOf b.Left))
                 | _ -> None
+
+            // 4b. A member of an object a list holds: the field of its struct.
+            | ElementObjectMember ctx (target, name) ->
+                eval ctx target
+                |> Option.map (fun element ->
+                    let fieldType = LogicalTypes.tryOfClrType expr.Type |> Option.defaultValue LogicalType.Unknown
+                    ScalarExpr.Function(ScalarFunction.StructFieldByName, [ element; ScalarExpr.Literal(LiteralValue.String name) ], fieldType))
 
             // 4. Member / Property Access
             | MemberAccess _ as memberExpr -> MemberAccessTranslator.translateMemberAccess eval ctx memberExpr
