@@ -652,8 +652,11 @@ module AggTranslator =
 
         // ---------------------------------------------------------------------
         // Standard Reductions (with or without selector): e.g. g.Sum(x => x.Field), g.Sum()
+        // Of a sequence of the group only: `Math.Max(a, b)` is no reduction (it was a callback of the whole group).
         // ---------------------------------------------------------------------
-        | MethodCall(m, null, args) when isNativeReductionMethod m.Name ->
+        | MethodCall(m, null, args) when
+            isNativeReductionMethod m.Name && (match args with GroupSeqChain groupParamName _ :: _ -> true | _ -> false)
+            ->
             let seqOpt =
                 match args with
                 | [ GroupSeqChain groupParamName seq; CleanLambda selector ] -> Some(Select(seq, selector))
@@ -718,7 +721,14 @@ module AggTranslator =
             Some(toLiteral v t)
 
         | _ ->
-            tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr
+            // A method that means an expression known here (`int.Max(a, b)` is `Math.Max(a, b)`), as that expression, as
+            // in a row's.
+            let aliased =
+                match cleanExpr with
+                | MethodCall(m, target, args) ->
+                    BclAliases.tryRewrite m target args |> Option.bind (tryTranslateAggCore groupParamName scalarColOpt wholeRowStructOpt rowShape)
+                | _ -> None
+            aliased |> Option.orElseWith (fun () -> tryTranslateGroupUdf groupParamName scalarColOpt wholeRowStructOpt rowShape cleanExpr)
 
     /// Whether an expression reads the group's key, which the elements a callback gets do not tell.
     and private readsKey (groupParamName: string) (expr: Expression) : bool =

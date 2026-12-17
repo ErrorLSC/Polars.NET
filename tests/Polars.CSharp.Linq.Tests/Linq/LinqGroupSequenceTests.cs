@@ -76,6 +76,23 @@ public class LinqGroupSequenceTests
         Same((q, _) => q.GroupBy(x => x.Kind).OrderBy(g => g.Key).Select(g => g.ToLookup(x => x.Name).Count));
     }
 
+    /// <summary>
+    /// <c>Math.Max</c> and <c>Math.Min</c> of a group's values were taken for the reductions of that name where the selection
+    /// also held an aggregate of filtered rows (<c>g.Where(..).Sum(..)</c>, no <c>OrderBy</c> after the grouping): a callback
+    /// of the whole group. The generic-math statics (<c>int.Max</c>) were a callback there too.
+    /// </summary>
+    [Fact]
+    public void Math_of_a_groups_values_beside_a_filtered_aggregate_is_the_engines()
+    {
+        Native(q => from x in q group x by x.Kind into g select new { g.Key, M = g.Where(x => x.Id > 2).Sum(x => x.Value) + Math.Max(5 - g.Max(x => x.Value), 0) });
+        Native(q => from x in q group x by x.Kind into g select new { g.Key, M = g.Where(x => x.Id > 2).Count() + Math.Min(5 - g.Max(x => x.Value), 0) });
+        Native(q => from x in q group x by x.Kind into g select new { g.Key, M = Math.Max(g.Where(x => x.Id > 2).Count(), g.Count(x => x.Value > 4)) });
+        Native(q => from x in q group x by x.Kind into g select new { g.Key, M = g.Where(x => x.Id > 2).Sum(x => x.Value) + MathF.Max((float)g.Max(x => x.Value), 6f) });
+        Native(q => from x in q group x by x.Kind into g select new { g.Key, M = g.Where(x => x.Id > 2).Count() + int.Max(5 - g.Max(x => x.Value), 0) + double.Min(g.Average(x => x.Value), 4) });
+        Native(q => q.GroupBy(x => x.Kind, (k, g) => new { k, M = g.Where(x => x.Id > 2).Sum(x => x.Value) + Math.Max(5 - g.Max(x => x.Value), 0) }));
+        Native(q => q.GroupBy(x => x.Kind).Where(g => g.Where(x => x.Id > 2).Count() + Math.Max(5 - g.Max(x => x.Value), 0) > 1).Select(g => g.Key));
+    }
+
     /// <summary>The elements of the lists a group's rows hold were computed by a callback of every row of the group, as objects.</summary>
     [Fact]
     public void The_elements_of_a_groups_lists_are_the_engines()
