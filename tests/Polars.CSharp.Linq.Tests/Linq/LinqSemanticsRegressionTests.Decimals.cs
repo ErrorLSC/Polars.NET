@@ -124,6 +124,11 @@ public partial class LinqSemanticsRegressionTests
         // DECIMAL(15, 2) (26 integer digits). They gave null, or failed as an empty sequence, beyond 20 integer digits.
         Assert.Equal(items.Select(x => Math.Round(x.Price * x.Rate / 3m, 12)), rows.Select(x => x.Price * x.Rate / 3m).ToList());
         Assert.Equal(items.Select(x => Math.Round(x.Price / 7m, 18)), rows.Select(x => x.Price / 7m).ToList());
+        // A product of three such columns (39 integer digits, more than a decimal holds) still has 9 places (a value .NET
+        // holds, at most 29 integer digits, fits them), not its own 6.
+        Assert.Equal(
+            items.Where(x => x.Id != 2).Select(x => Math.Round(x.Rate * x.Rate * x.Rate / 3m, 9)),
+            rows.Where(x => x.Id != 2).Select(x => x.Rate * x.Rate * x.Rate / 3m).ToList());
         // The digits of a choice, a fallback, a negation or a sum of such products: the most of theirs (one more for a sum).
         Assert.Equal(items.Select(x => Math.Round((x.Id > 0 ? x.Price * x.Rate : 0m) / 3m, 12)), rows.Select(x => (x.Id > 0 ? x.Price * x.Rate : 0m) / 3m).ToList());
         Assert.Equal(items.Select(x => Math.Round((x.Tax * x.Rate ?? x.Price * x.Rate) / 3m, 12)), rows.Select(x => (x.Tax * x.Rate ?? x.Price * x.Rate) / 3m).ToList());

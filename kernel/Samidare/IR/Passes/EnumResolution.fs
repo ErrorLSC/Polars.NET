@@ -325,10 +325,11 @@ module internal EnumResolution =
         else ScalarExprOps.checkedRescale target ScalarExprOps.unguarded value
 
     /// The scale a dividend of `typeOf dividend` is widened to: 18 places (System.Decimal's columns), as many as its integer
-    /// digits leave room for, never fewer than it has.
+    /// digits leave room for, never fewer than it has, nor than 9 (38 digits less System.Decimal's 29 integer digits: a
+    /// value .NET can hold fits them).
     let private quotientScale (typeOf: ScalarExpr -> LogicalType) (dividend: ScalarExpr) =
         let own = scaleOf (typeOf dividend) |> Option.defaultValue 18
-        max own (min 18 (38 - integerDigits true typeOf 8 dividend))
+        max own (min 18 (max 9 (38 - integerDigits true typeOf 8 dividend)))
 
     /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`.
     let rec resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =

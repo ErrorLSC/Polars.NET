@@ -756,7 +756,7 @@ For `double`, `float` and `Half`:
   `ToString()` may print `2.500` for `2.5m`. A product keeps the places of both operands, to 18
   (`price * discount` of two `DECIMAL(15, 2)` columns is exact at 4 places and holds 34 integer digits). A division
   keeps 18 places where the dividend's integer digits leave room for them, fewer where they do not (12 for such a
-  product: 26 integer digits); C# keeps up to 28 significant digits. A value with more digits than `System.Decimal`
+  product: 26 integer digits), and at least 9; C# keeps up to 28 significant digits. A value with more digits than `System.Decimal`
   holds is read with the places that fit, rounded half to even, as .NET rounds a decimal result. A sum, difference,
   product or quotient past the integer digits its places leave (twenty for 18 places), which `System.Decimal` may
   still hold (up to 7.9e28), throws `OverflowException`: compute it as a `double` (`(double)x.Quantity * x.Price`)
