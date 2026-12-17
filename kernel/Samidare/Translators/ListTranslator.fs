@@ -121,14 +121,16 @@ module internal ListTranslator =
             && core <> typeof<byte>
             && (LogicalTypes.tryOfClrType element).IsSome)
 
-    /// A list written out of objects (records, classes, anonymous objects, tuples): its element type and items.
+    /// A list written out of objects (records, classes, anonymous objects, tuples), also of F# options of them (`[ Some
+    /// { V = x.K }; None ]`, a None a null item): its element type and items.
     let internal tryObjectListLiteral (expr: Expression) : (Type * Expression list) option =
-        tryListItems expr
-        |> Option.filter (fun (element, _) ->
-            not (ClrTypeHelper.IsScalarType element)
-            && element <> typeof<obj>
-            && isNull (ClrTypeHelper.TryGetEnumerableElementType element)
-            && not (element.IsGenericType && (element.GetGenericTypeDefinition() = typedefof<option<_>> || element.GetGenericTypeDefinition() = typedefof<voption<_>>)))
+        let isObject (t: Type) =
+            not (ClrTypeHelper.IsScalarType t)
+            && t <> typeof<obj>
+            && isNull (ClrTypeHelper.TryGetEnumerableElementType t)
+            && not (t.IsGenericType && (t.GetGenericTypeDefinition() = typedefof<option<_>> || t.GetGenericTypeDefinition() = typedefof<voption<_>>))
+        let isOptionOfObject (t: Type) = t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<option<_>> && isObject (t.GetGenericArguments().[0])
+        tryListItems expr |> Option.filter (fun (element, _) -> isObject element || isOptionOfObject element)
 
     /// A dictionary is enumerable but keyed: `d[k]` and `d.Count` are not list operations.
     let internal isDictionary (t: Type) =

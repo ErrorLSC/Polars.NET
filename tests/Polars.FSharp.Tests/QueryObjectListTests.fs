@@ -62,3 +62,10 @@ module QueryObjectListTests =
         assertBuilt (fun q -> query { for x in q do let ps = [ { V = x.K; W = x.T }; { V = x.Id; W = None } ] in where (ps |> List.exists (fun e -> e.V > 3)); select x.Id })
         assertBuilt (fun q -> query { for x in q do groupBy [ { V = x.K; W = None } ] into g; select (g.Key, g.Count()) })
         assertBuilt (fun q -> query { for x in q do select [ { V = x.K; W = None } ]; distinct })
+
+    [<Fact>]
+    let ``Lists of options of records are made in the engine, a None a null item`` () =
+        assertBuilt (fun q -> query { for x in q do select [ Some { V = x.K; W = x.T }; None ] })
+        assertBuilt (fun q -> query { for x in q do select [ (if x.K = 0 then None else Some { V = x.Id; W = None }); Some { V = 7; W = x.T } ] })
+        assertBuilt (fun q -> query { for x in q do let ps = [ Some { V = x.K; W = x.T }; None ] in where (x.Id > 1); select (x.Id, ps) })
+        assertBuilt (fun q -> query { for x in q do groupBy [ (if x.K = 0 then None else Some { V = x.K; W = None }) ] into g; select (g.Key, g.Count()) })

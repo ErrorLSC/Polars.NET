@@ -425,3 +425,8 @@ module QueryNestedEntityTests =
         assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let k = d.DeptId * 2 in sortByDescending k; thenBy d.Name; select (d.Name, k) })
         assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let m = (if isNull (box e) then None else Some { NeFloor.Floor = e.Name; City = d.Floor }) in where m.IsSome; select m.Value.Floor })
         assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let m = (if isNull (box e) || e.Salary > 10 then None else Some { NeFloor.Floor = "f"; City = "c" }) in select (d.Name, m) })
+
+    /// An option of a record a `let` names after a left join is an item of a list.
+    [<Fact>]
+    let ``An option a let names after a left join in a list`` () =
+        assertNative (fun eq dq -> query { for d in dq do leftOuterJoin e in eq on (d.DeptId = e.DeptId) into es; for e in es do let m = (if isNull (box e) then None else Some { NeFloor.Floor = e.Name; City = d.Floor }) in select [ m; None ] })
