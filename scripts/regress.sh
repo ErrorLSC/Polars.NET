@@ -36,10 +36,11 @@
 # is non-zero when a build failed, a test failed (also alone), or a test assembly's native leak check did not run.
 #
 # Durations are results (AGENTS.md): each run's test durations are recorded (~/.cache/polars-regress, per
-# configuration, by group and CPU cap: a test or group is compared only with its runs under the same conditions) and
-# compared with the last run's; tests 3x slower or faster, and groups that moved, are listed. A
-# group's time limit is 1.3 times its longest recorded duration (at least 2 minutes, 3 with containers); without one,
-# 20 minutes.
+# configuration, by group and condition: the CPU cap and the other groups of the same run, which share it; a test or
+# group is compared only with its runs under the same condition) and compared with the last run's; tests 3x slower or
+# faster, and groups that moved, are listed. A group's time limit is 1.3 times its longest recorded duration under its
+# condition (at least 2 minutes, 3 with containers); before its first run beside these groups, its longest beside any;
+# without one, 20 minutes.
 #
 # Limits (environment): REGRESS_JOBS (3), REGRESS_UNIT_MEM (8G), REGRESS_INT_MEM (8G), REGRESS_CPU (the shared cap,
 # 1400%: two of the machine's 16 threads left to the rest of it), REGRESS_TIMEOUT (overrides every group's limit). Not
@@ -152,6 +153,14 @@ for whole in fsharp csharp; do
     selected=("${kept[@]}")
 done
 
+# A group's condition: the CPU cap and the other groups of this run, which share it (LINQ takes 70 s alone, 100 s
+# beside TPC-DS). Durations are recorded and compared by it.
+condition() {
+    local g others
+    others=$(for g in "${selected[@]}"; do [ "$g" = "$1" ] || echo "$g"; done | sort | paste -sd, -)
+    echo "$cpu with ${others:-nothing else}"
+}
+
 field() { local IFS='|'; local -a f; read -r -a f <<<"${G[$1]}"; local n=${#f[@]}
     case $2 in lane) echo "${f[0]}" ;; project) echo "${f[1]}" ;; title) echo "${f[n-1]}" ;;
         filter) local out=; for ((i = 2; i < n - 1; i++)); do out+="${out:+|}${f[i]}"; done; echo "$out" ;; esac; }
@@ -199,7 +208,8 @@ run() {
     if [ -z "$limit" ]; then
         local floor=120
         [ "$lane" = int ] && floor=180
-        limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$cpu" "$floor")
+        limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$(condition "$g")" "$floor")
+        [[ "$limit" == *" beside" ]] && { limit=${limit% beside}; note=" (from its runs beside other groups)"; }
         # Until the shared cap has durations of its own, the runs' own quota's (400%, until 2026-12-16): no faster.
         [ -n "$limit" ] || { limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g@400%" "$floor"); [ -z "$limit" ] || note=" (from the 400% runs)"; }
         if [ -n "$limit" ]; then limit="${limit}s"; else limit=20m; note=" (no recorded duration)"; fi
@@ -217,7 +227,7 @@ run() {
     [ -z "$result" ] && result="exit $rc"
     grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
     # Tab-separated: a filter (in the title and the group) may hold '|'.
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" "$cpu" >"$logs/status/$name"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" "$(condition "$g")" >"$logs/status/$name"
     echo "== done  $title ($((SECONDS - start)) s): $result"
 }
 
@@ -227,7 +237,8 @@ longest_first() {
     local g d
     for g in "${selected[@]}"; do
         [ "$(field "$g" lane)" = unit ] || continue
-        d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$cpu" 0)
+        d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$(condition "$g")" 0)
+        d=${d% beside}
         [ -n "$d" ] || d=$(python3 -I "$durations" limit "$store" "$configuration" "$g@400%" 0)
         printf '%s\t%s\n' "${d:-0}" "$g"
     done | sort -t$'\t' -k1,1nr -s | cut -f2

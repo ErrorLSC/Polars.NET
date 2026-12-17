@@ -3,16 +3,19 @@
 How long a test takes is part of what it tests (AGENTS.md, "Durations are results"): a test that took 1 s and now
 takes 10 is a regression to look into, and one 10 times faster may have stopped doing its work.
 
-  regress-durations.py limit  <store> <configuration> <group> <floor-seconds>
-      prints the group's time limit in seconds (1.3 times its longest recorded duration, at least the floor), or nothing when no
-      duration is recorded
+  regress-durations.py limit  <store> <configuration> <group@condition> <floor-seconds>
+      prints the group's time limit in seconds (1.3 times its longest recorded duration under the condition, at least the
+      floor); without one under the condition, that of its longest under the same CPU cap beside any groups, followed by
+      " beside", or nothing when no duration is recorded
   regress-durations.py report <store> <configuration> <status-dir> <trx-dir>
       compares the run's groups and tests with the last recorded durations, prints what moved, then records the run
 
-The store holds one JSON file per configuration: {"groups": {group@cpu: [seconds...]}, "tests": {group@cpu|test:
-[seconds...]}}, the last HISTORY durations of each, newest last: a group, and a test, keyed by the group it ran in and
-the CPU quota it ran under (a test runs slower among Spark sessions than alone, every test slower under half the CPU),
-so a run is compared only with runs under the same conditions. A test's duration is recorded when it passed; a group's when its run
+The store holds one JSON file per configuration: {"groups": {group@condition: [seconds...]}, "tests":
+{group@condition|test: [seconds...]}}, the last HISTORY durations of each, newest last: a group, and a test, keyed by the
+group it ran in and its condition, the CPU cap it ran under and the groups run beside it (`shared1400% with
+conformance,fsharp`, `shared1400% with nothing else`): a test runs slower among Spark sessions than alone, every test
+slower under half the CPU, and LINQ beside TPC-DS 100 s where alone 70 s. A run is compared only with runs under the
+same condition; keys of the CPU cap alone (`group@shared1400%`, before 2026-12-17) give limits, never comparisons. A test's duration is recorded when it passed; a group's when its run
 passed. A run is compared with the range of the recorded ones: tests run side by side (projects in parallel, and xunit
 runs a project's classes in parallel), so a single test's wall time jitters by seconds; a move counts only when it
 leaves the range by a factor AND by enough seconds.
@@ -82,11 +85,17 @@ def trx_tests(trx_dir):
     return tests
 
 
-def limit(store, configuration, group, floor):
+def limit(store, configuration, key, floor):
     _, data = load(store, configuration)
-    history = data["groups"].get(group)
+    history = data["groups"].get(key)
     if history:
         print(int(max(floor, LIMIT_FACTOR * max(history))))
+        return
+    # Not yet run beside these groups: its longest under the same CPU cap, beside any (or recorded by the cap alone).
+    cap = key.split(" with ", 1)[0]
+    others = [d for k, h in data["groups"].items() if k == cap or k.startswith(cap + " with ") for d in h]
+    if others:
+        print(int(max(floor, LIMIT_FACTOR * max(others))), "beside")
 
 
 def report(store, configuration, status_dir, trx_dir):
@@ -118,7 +127,11 @@ def report(store, configuration, status_dir, trx_dir):
     moved_tests.sort(reverse=True)
 
     known = sum(1 for t in tests if t in data["tests"])
-    print(f"Durations ({configuration}): {len(tests)} passed tests, {known} with a recorded duration.")
+    print(f"Durations ({configuration}): {len(tests)} passed tests, {known} with a recorded duration under the same condition.")
+    first = sorted(g for g in groups if g not in data["groups"])
+    if first:
+        print("First run under its condition (recorded, not compared):")
+        print("\n".join(f"    {g}" for g in first))
     if moved_groups:
         print("Groups whose time moved (look into it):")
         print("\n".join(moved_groups))
