@@ -193,8 +193,11 @@ module internal TreeBuilder =
 
                     // A join of the groups of another query: of the values of each group its stages read.
                     | LinqStage.Join _ when (GroupRows.tryInnerGroups stage tail).IsSome ->
-                        let stage, tail = (GroupRows.tryInnerGroups stage tail).Value
-                        processStages state rowShape (stage :: tail)
+                        match (GroupRows.tryInnerGroups stage tail).Value with
+                        | Ok(stage, tail) -> processStages state rowShape (stage :: tail)
+                        | Error reason ->
+                            CompilationScope.Current.FallbackReason <- Some reason
+                            processStages (fallback state) rowShape tail
 
                     | LinqStage.Join(methodInfo, innerExpr, outerKey, innerKey, resSelOpt) ->
                         JoinStages.join env processStages state rowShape tail methodInfo innerExpr outerKey innerKey resSelOpt

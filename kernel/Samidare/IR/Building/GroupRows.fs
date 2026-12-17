@@ -222,6 +222,16 @@ module internal GroupRows =
             let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
             Some(rowType, Expression.MemberInit(Expression.New rowType, held |> List.mapi (fun i value -> Expression.Bind(rowType.GetProperty($"Item{i + 1}", flags), value) :> MemberBinding)) :> Expression)
 
+    /// A row of these values that may be null (a group a left join leaves out): a System.Tuple, or for more than 7 a
+    /// transparent identifier.
+    let private rowOfObjects (held: Expression list) : (Type * Expression) option =
+        let types = [| for e in held -> e.Type |]
+        if types.Length >= 1 && types.Length <= 7 then
+            let rowType = Type.GetType($"System.Tuple`{types.Length}").MakeGenericType types
+            Some(rowType, Expression.New(rowType.GetConstructor types, held, [| for i in 1 .. types.Length -> rowType.GetProperty($"Item{i}") :> MemberInfo |]) :> Expression)
+        else
+            rowOf held
+
     /// The values of a group (its key, aggregates) that bodies read, each in one place: `write` puts `place i` for the i-th
     /// value, collecting it unless frozen; None where a body still reads the group in another way.
     type private GroupValues(group: ParameterExpression) =
@@ -323,15 +333,31 @@ module internal GroupRows =
     /// A join whose inner side is groups (`rows.Join(sales.GroupBy(s => s.Shop), r => r.Id, g => g.Key, (r, g) => new {
     /// r.Name, N = g.Count() })`): the inner side made of the values of each group its key and result read (and the stages
     /// after it, where the result holds the group whole), which they then read as members. A group then has its values, not
-    /// its rows. An inner join only: a group a left join leaves out is null, which only a whole group tells.
-    let tryInnerGroups (stage: LinqStage) (rest: LinqStage list) : (LinqStage * LinqStage list) option =
+    /// its rows. In a left join a group left out is null (`g == null`, the row of its values null): Error where the result
+    /// reads it unguarded by such a test, which fails in .NET.
+    let tryInnerGroups (stage: LinqStage) (rest: LinqStage list) : Result<LinqStage * LinqStage list, string> option =
         match stage with
         | LinqStage.Join(m, inner, outerKey, innerKey, Some result) when
-            m.Name = "Join" && m.IsGenericMethod && isGroupingType (ClrTypeHelper.TryGetEnumerableElementType inner.Type |> Option.ofObj |> Option.defaultValue typeof<obj>)
+            (m.Name = "Join" || m.Name = "LeftJoin") && m.IsGenericMethod
+            && isGroupingType (ClrTypeHelper.TryGetEnumerableElementType inner.Type |> Option.ofObj |> Option.defaultValue typeof<obj>)
             ->
             let groupType = innerKey.Parameters.[0].Type
+            let isLeft = m.Name = "LeftJoin"
+            // `g == null` of a left join reads whether the group is there, not the group.
+            let withoutNullTests (own: ParameterExpression) (body: Expression) =
+                let isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
+                let isOwn (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, own)
+                { new ExpressionVisitor() with
+                    override _.VisitBinary node =
+                        if (node.NodeType = ExpressionType.Equal || node.NodeType = ExpressionType.NotEqual)
+                           && (isOwn node.Left && isNullConstant node.Right || isOwn node.Right && isNullConstant node.Left) then
+                            Expression.Constant true :> Expression
+                        else
+                            base.VisitBinary node }.Visit body
             let carried =
-                if holdsGroup result.Parameters.[1] result.Body then carryResult result 1 rest else Some(result, rest)
+                if not (holdsGroup result.Parameters.[1] (withoutNullTests result.Parameters.[1] result.Body)) then Some(result, rest)
+                elif isLeft then None
+                else carryResult result 1 rest
             carried
             |> Option.bind (fun (result, rest) ->
                 let group = Expression.Parameter(groupType, "__group")
@@ -341,16 +367,60 @@ module internal GroupRows =
                     { new ExpressionVisitor() with
                         override _.VisitParameter p = if obj.ReferenceEquals(p, own) then group else p }.Visit lambda.Body
                 let keyBody, resultBody = asGroup innerKey 0, asGroup result 1
-                let collect (body: Expression) = values.Write (fun i e -> Expression.Parameter(e.Type, $"__inner{i}")) (fun p -> p :> Expression) body
+                // A group a left join leaves out is null: `g == null` tells it (the row of its values is null then), and its
+                // values are read only where that test says it is there; .NET fails on the others.
+                let isGroup (e: Expression) = obj.ReferenceEquals(ExpressionPatterns.unwrap e, group)
+                let isNullConstant (e: Expression) = match ExpressionPatterns.unwrap e with :? ConstantExpression as c -> isNull c.Value | _ -> false
+                let (|NullTest|_|) (e: Expression) =
+                    match e with
+                    | :? BinaryExpression as b when (b.NodeType = ExpressionType.Equal || b.NodeType = ExpressionType.NotEqual)
+                                                   && (isGroup b.Left && isNullConstant b.Right || isGroup b.Right && isNullConstant b.Left) ->
+                        Some(b.NodeType = ExpressionType.Equal)
+                    | _ -> None
+                let tests (answer: bool -> Expression) (body: Expression) =
+                    { new ExpressionVisitor() with
+                        override this.Visit node = match node with NullTest isEqual -> answer isEqual | _ -> base.Visit node }.Visit body
+                let mutable isGuarded = true
+                if isLeft then
+                    let rec guard (isThere: bool) (e: Expression) =
+                        match e with
+                        | null -> ()
+                        | :? ConditionalExpression as c ->
+                            match c.Test with
+                            | NullTest isEqual ->
+                                guard (isThere || not isEqual) c.IfTrue
+                                guard (isThere || isEqual) c.IfFalse
+                            | _ ->
+                                guard isThere c.Test
+                                guard isThere c.IfTrue
+                                guard isThere c.IfFalse
+                        | NullTest _ -> ()
+                        | _ when not isThere && (isKeyOf group e || isValueOfGroup group e) -> isGuarded <- false
+                        | _ ->
+                            { new ExpressionVisitor() with
+                                override _.Visit node =
+                                    if obj.ReferenceEquals(node, e) then base.Visit node
+                                    else
+                                        guard isThere node
+                                        node }.Visit e |> ignore
+                    guard false resultBody
+                if not isGuarded then
+                    Some(Error $"A group a left join leaves out is null, and reading it there fails in .NET: test it first, `g == null ? 0 : g.Count()` ({result.Body}).")
+                else
+                let collect (body: Expression) =
+                    values.Write (fun i e -> Expression.Parameter(e.Type, $"__inner{i}")) (fun p -> p :> Expression) (tests (fun _ -> Expression.Constant true) body)
                 match collect keyBody, collect resultBody with
                 // A value that reads the outer row too (`g.Count(x => x.V > z.Id)`) is no value of the group alone.
-                | Some _, Some _ when values.Values |> List.forall (fun v -> ExpressionPatterns.freeParameters v |> Set.forall ((=) group.Name)) ->
+                | Some _, Some _ when isGuarded && values.Values |> List.forall (fun v -> ExpressionPatterns.freeParameters v |> Set.forall ((=) group.Name)) ->
                     values.IsFrozen <- true
-                    rowOf values.Values
+                    (if isLeft then rowOfObjects values.Values else rowOf values.Values)
                     |> Option.bind (fun (rowType, make) ->
                         let row = Expression.Parameter(rowType, "__groups")
                         let item (i: int) = memberNamed row $"Item{i + 1}" :> Expression
-                        let over (body: Expression) = values.Write (fun i _ -> item i) (fun p -> p :> Expression) body
+                        let isMissing (isEqual: bool) =
+                            let missing = Expression.Equal(row, Expression.Constant(null, rowType)) :> Expression
+                            if isEqual then missing else Expression.Not missing :> Expression
+                        let over (body: Expression) = values.Write (fun i _ -> item i) (fun p -> p :> Expression) (tests isMissing body)
                         match over keyBody, over resultBody with
                         | Some key, Some body ->
                             let selector = Expression.Lambda(make, group)
@@ -363,7 +433,7 @@ module internal GroupRows =
                             let m = m.GetGenericMethodDefinition().MakeGenericMethod [| types.[0]; rowType; types.[2]; result.ReturnType |]
                             let innerKey = Expression.Lambda(key, row)
                             let result = Expression.Lambda(body, result.Parameters.[0], row)
-                            Some(LinqStage.Join(m, made, outerKey, innerKey, Some result), rest)
+                            Some(Ok(LinqStage.Join(m, made, outerKey, innerKey, Some result), rest))
                         | _ -> None)
                 | _ -> None)
         | _ -> None

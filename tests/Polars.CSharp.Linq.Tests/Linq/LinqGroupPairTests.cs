@@ -396,11 +396,11 @@ public class LinqGroupPairTests
         using var names = DataFrame.From<Y>(Names);
         // A group taken whole: the rows of the source of its key.
         Native((q, y) => y.Join(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z, g }).SelectMany(p => p.g));
-        // One a left join may leave out still is refused.
-        Assert.Throws<PolarsPushdownException>(() =>
-            names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count() }).ToList());
-        Assert.Throws<PolarsPushdownException>(() =>
-            names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g.Count() }).ToList());
+        // A left join: a group it leaves out is null, read where a test says it is there; elsewhere .NET fails, and so is it refused.
+        Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g == null ? 0 : g.Count(), M = g != null ? g.Max(x => x.V) : -1, Missing = g == null }));
+        Native((q, y) => y.LeftJoin(q.GroupBy(x => x.K).Where(g => g.Count() > 1), z => z.Id, g => g.Key, (z, g) => new { z.Name, S = g == null ? (int?)null : g.Sum(x => x.V) }).Where(p => p.S != null));
+        Assert.Contains("test it first", Assert.Throws<PolarsPushdownException>(() =>
+            names.AsQueryable<Y>().LeftJoin(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, N = g.Count() }).ToList()).Message);
         // A value of the group that reads the outer row is no value of the group alone.
         Assert.Contains("Select what it reads of them first", Assert.Throws<PolarsPushdownException>(() =>
             names.AsQueryable<Y>().Join(rows.AsQueryable<X>().GroupBy(x => x.K), z => z.Id, g => g.Key, (z, g) => new { z.Name, C = g.Count(x => x.V > z.Id) }).ToList()).Message);
