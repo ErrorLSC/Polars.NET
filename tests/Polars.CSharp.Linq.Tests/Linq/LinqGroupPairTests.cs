@@ -504,6 +504,26 @@ public class LinqGroupPairTests
     }
 
     /// <summary>
+    /// A grouping right after a group join (`join .. into ks` with no `from k in ks`), also after a `let`, whose key or elements
+    /// read the group: the outer rows grouped by those values. It was refused with an internal reason ("Failed projection
+    /// bindings"); the rows grouped whole stay refused, with what to group instead.
+    /// </summary>
+    [Fact]
+    public void A_grouping_after_a_group_join_reads_its_group()
+    {
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into ks group new { z.Id, n = ks.Count() } by z.Name.Length into h orderby h.Key select new { h.Key, S = h.Sum(t => t.n) });
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into ks let n = ks.Count(x => x.V > 2) group new { z.Id, n } by z.Name.Length into h orderby h.Key select new { h.Key, S = h.Sum(t => t.n), M = h.Max(t => t.Id) });
+        Native((q, y) => from z in y join x in q on z.Id equals x.K into ks where ks.Any() group z.Name by ks.Count() into h orderby h.Key select new { h.Key, C = h.Count() });
+        Native((q, y) => y.GroupJoin(q, z => z.Id, x => x.K, (z, ks) => new { z, ks }).GroupBy(t => t.z.Name.Length, t => t.ks.Sum(x => x.V)).OrderBy(h => h.Key).Select(h => new { h.Key, S = h.Sum() }));
+        Native((q, y) => y.GroupJoin(q, z => z.Id, x => x.K, (z, ks) => new { z, ks }).GroupBy(t => t.z.Name.Length, t => t.ks.Count(), (k, ns) => new { k, S = ns.Sum() }).OrderBy(p => p.k));
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        var whole = Assert.Throws<PolarsPushdownException>(() => names.AsQueryable<Y>().GroupJoin(rows.AsQueryable<X>(), z => z.Id, x => x.K, (z, ks) => new { z, ks })
+            .GroupBy(t => t.z.Name.Length).Select(h => new { h.Key, S = h.Sum(t => t.ks.Count()) }).ToList());
+        Assert.Contains("are not grouped whole", whole.Message);
+    }
+
+    /// <summary>
     /// A count (the engine's u32) in a choice with a literal (`g == null ? 0 : g.Count()`), read into an object a set operation
     /// compares: the object's int, as a count read directly is. The engine failed ("datatypes of join keys don't match").
     /// </summary>

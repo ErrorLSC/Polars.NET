@@ -641,25 +641,52 @@ module internal JoinStages =
                     | Some bindings when (projection.Body :? NewExpression || projection.Body :? MemberInitExpression) ->
                         bindings |> List.exists (fun (_, e) -> obj.ReferenceEquals(e, group))
                     | _ -> false
-                let rec defer (stages: LinqStage list) : LinqStage list =
+                // Whether a value is the group, or a row built in place that holds it at any depth (a `let` wraps the row again).
+                let rec holds (e: Expression) =
+                    obj.ReferenceEquals(e, group)
+                    || (match e with
+                        | :? NewExpression | :? MemberInitExpression -> tryExtractMemberBindings e |> Option.exists (List.exists (snd >> holds))
+                        | _ -> false)
+                // `l` over the rows of `projection`, over the outer rows: a member of the row is the value it is built of.
+                let composeInto (projection: LambdaExpression) (l: LambdaExpression) =
+                    let others = l.Parameters |> Seq.skip 1 |> List.ofSeq
+                    Expression.Lambda(inlineRows (projection.Body :: (others |> List.map (fun p -> p :> Expression))) l, projection.Parameters.[0] :: others)
+                let rec defer (projection: LambdaExpression) (stages: LinqStage list) : LinqStage list =
                     let compose (l: LambdaExpression) = tryComposeWithProjection projection l
                     match stages with
                     | LinqStage.Project p :: rest ->
                         match compose p with
-                        | Some p' -> LinqStage.Project p' :: rest
-                        | None -> LinqStage.Project projection :: stages
+                        | Some p' when not (holds p'.Body) -> LinqStage.Project p' :: rest
+                        // A `let` (`let n = ks.Count()`) wraps the row holding the group again: the next stages read it.
+                        | _ ->
+                            let p' = composeInto projection p
+                            if holds p'.Body then defer p' rest else LinqStage.Project p' :: rest
                     | LinqStage.Filter f :: rest ->
                         match compose f with
-                        | Some f' -> LinqStage.Filter f' :: defer rest
+                        | Some f' -> LinqStage.Filter f' :: defer projection rest
                         | None -> LinqStage.Project projection :: stages
                     | LinqStage.Sort(k, isDesc, nullsLast, breaksTies) :: rest ->
                         match compose k with
-                        | Some k' -> LinqStage.Sort(k', isDesc, nullsLast, breaksTies) :: defer rest
+                        | Some k' -> LinqStage.Sort(k', isDesc, nullsLast, breaksTies) :: defer projection rest
                         | None -> LinqStage.Project projection :: stages
                     | (LinqStage.Take _ | LinqStage.Skip _ | LinqStage.TakeLast _ | LinqStage.SkipLast _ | LinqStage.Reverse as s) :: rest ->
-                        s :: defer rest
+                        s :: defer projection rest
+                    // A grouping whose key and elements read values of the group (`group new { z.Id, N = ks.Count() } by z.Name`)
+                    // groups the outer rows by them, as a projection would make them.
+                    | (LinqStage.GroupByWithResult(k, e) as stage) :: rest when e.Parameters.Count = 1 ->
+                        let k', e' = composeInto projection k, composeInto projection e
+                        if holds k'.Body || holds e'.Body then LinqStage.Project projection :: stages
+                        else LinqStage.GroupByWithResult(k', e') :: rest
+                    | LinqStage.GroupByWithElementAndResult(k, e, r) :: rest ->
+                        let k', e' = composeInto projection k, composeInto projection e
+                        if holds k'.Body || holds e'.Body then LinqStage.Project projection :: stages
+                        else LinqStage.GroupByWithElementAndResult(k', e', r) :: rest
+                    | (LinqStage.GroupByKey _ | LinqStage.GroupByWithResult _) :: _ ->
+                        CompilationScope.Current.FallbackReason <-
+                            Some "Rows that hold the group of a join (`join .. into ks`) are not grouped whole. Group what is read of them: `group new { z.Id, N = ks.Count() } by z.Name`."
+                        LinqStage.Project projection :: stages
                     | _ -> LinqStage.Project projection :: stages
-                let stages = if holdsGroup then defer tail else LinqStage.Project projection :: tail
+                let stages = if holdsGroup then defer projection tail else LinqStage.Project projection :: tail
                 continueWith state rowShape stages
             | None when env.IsGrouping && tail.IsEmpty ->
                 // The groups are the result: pairs of an outer row and an inner one (or none), with the outer row's number,

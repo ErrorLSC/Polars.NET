@@ -88,7 +88,9 @@ module internal ProjectionExtraction =
                     Some(exprOpts |> List.map (fun (name, _, opt) -> name, opt.Value))
                 else
                     let reasons = failed |> List.map (fun (n, e, _) -> sprintf "%s = %s (%s)" n (e.ToString()) (e.GetType().Name))
-                    scope.FallbackReason <- Some(sprintf "Failed projection bindings: %s" (String.concat "; " reasons))
+                    // A stage that knew why the binding fails said so first (a row holding a join's group, grouped whole).
+                    if scope.FallbackReason.IsNone then
+                        scope.FallbackReason <- Some(sprintf "Failed projection bindings: %s" (String.concat "; " reasons))
                     None
             finally
                 scope.SplitIndexHints <- None
