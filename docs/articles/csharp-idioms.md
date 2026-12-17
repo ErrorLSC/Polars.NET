@@ -208,6 +208,11 @@ using var resultDf = targetDf.Merge(sourceDf, "Id") // Or composite: new[] { "Te
     .WhenNotMatchedBySourceDelete(m => m.Target("IsTemporary"))
     .Execute(); // Or .ToLazyFrame() for LazyFrame!
 ```
+> [!NOTE]
+> An update of whole rows (`WhenMatchedUpdate()` without `set`) passes over the source's nulls: the target keeps its value
+> there, as Polars' `update` does. Call `.IncludeNulls()` on the merge to write them, as SQL's `UPDATE SET *` does. A column
+> given a value by `Set` takes it, null included.
+
 *(For strongly-typed LINQ Merge directly on DataFrames or in-memory `List<T>`, see [LINQ & Query CE](./linq#7-polarsnet-exclusive-strongly-typed-linq-merge-typedmerge).)*
 
 ---

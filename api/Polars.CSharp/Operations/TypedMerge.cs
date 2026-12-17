@@ -267,6 +267,11 @@ public class MergeMatchedAction<TTarget, TSource>
     /// <summary>
     /// Updates matched target rows. Optionally configures column-level overrides.
     /// </summary>
+    /// <remarks>
+    /// Without <paramref name="set"/>, every property the source has takes the source's value, except where that value
+    /// is null: the target keeps its own unless the merge has <see cref="MergeBuilderBase{TBuilder}.IncludeNulls"/>.
+    /// A property set by <paramref name="set"/> takes its value, null included.
+    /// </remarks>
     public void Update(Action<TypedMergeUpdateSetterBuilder<TTarget, TSource>>? set = null)
     {
         ActionType = MergeActionType.MatchedUpdate;

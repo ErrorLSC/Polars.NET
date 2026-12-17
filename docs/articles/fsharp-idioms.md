@@ -300,6 +300,9 @@ use result =
     |> Merge.executeEager Engine.Auto
 ```
 
+`Merge.whenMatchedUpdateAll` passes over the source's nulls: the target keeps its value there, as Polars' `update` does.
+Add `|> Merge.includeNulls true` to write them, as SQL's `UPDATE SET *` does.
+
 ---
 
 ## 8. Asynchronous Streaming (`RowsAsync`)

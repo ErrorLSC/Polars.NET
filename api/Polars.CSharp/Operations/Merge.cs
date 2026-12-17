@@ -120,6 +120,11 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
     /// <summary>
     /// Update the matched target row. Optionally filtered by a condition and targeting specific columns.
     /// </summary>
+    /// <remarks>
+    /// Without <paramref name="set"/>, every column the source has takes the source's value, except where that value
+    /// is null: the target keeps its own, as Polars' <c>update</c> does, unless the merge has
+    /// <see cref="IncludeNulls"/>. A column set by <paramref name="set"/> takes its value, null included.
+    /// </remarks>
     public TBuilder WhenMatchedUpdate(
         Func<MergeContext, Expr>? condition = null,
         Action<MergeSetterBuilder>? set = null)
@@ -193,6 +198,24 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
         return (TBuilder)this;
     }
 
+    /// <summary>
+    /// Whether an update of whole rows writes the source's nulls (<paramref name="include"/> true) or passes over them,
+    /// keeping the target's value (the default, as Polars' <c>update</c> without <c>include_nulls</c>).
+    /// </summary>
+    /// <remarks>
+    /// It concerns matched rows updated without setters only (<see cref="WhenMatchedUpdate"/> without <c>set</c>, a typed
+    /// <c>Update()</c>): columns given a value by a setter take it, null included, and inserted rows take the source's
+    /// values as they are. For SQL <c>MERGE</c>'s <c>UPDATE SET *</c>, which writes nulls, call it.
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// targetDf.Merge(sourceDf, "Id")
+    ///     .WhenMatchedUpdate()
+    ///     .WhenNotMatchedInsert()
+    ///     .IncludeNulls() // a source null clears the target's value
+    ///     .Execute();
+    /// </code>
+    /// </example>
     public TBuilder IncludeNulls(bool include = true)
     {
         _includeNulls = include;

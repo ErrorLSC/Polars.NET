@@ -626,6 +626,19 @@ let mergedDf =
 
 :::
 
+> [!NOTE]
+> `then.Update()` without setters copies every property the source has, but passes over its nulls: the target keeps its
+> value there, as Polars' `update` does. To write them, as SQL's `UPDATE SET *` does, call `.IncludeNulls()` on the
+> builder; a property given a value by `Set` takes it, null included.
+>
+> ```csharp
+> using DataFrame current = table.Merge(latest, t => t.Id, s => s.Id)
+>     .WhenMatched((t, s) => t.Price != s.Price || t.Note != s.Note, then => then.Update())
+>     .WhenNotMatchedByTarget(then => then.Insert())
+>     .IncludeNulls() // a Note that became null is cleared
+>     .ToDataFrame();
+> ```
+
 ### Direct In-Memory Collection Merge (`List<T>.Merge(...)`)
 
 The strongly-typed `Merge` builder can also be initiated directly on standard in-memory collections (`List<T>`, arrays, `IEnumerable<T>`), merging against another in-memory list or a Polars queryable:
