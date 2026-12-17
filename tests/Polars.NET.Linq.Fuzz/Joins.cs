@@ -70,6 +70,10 @@ public static class Joins
         B(s => from x in s.Q join t in s.O.GroupBy(z => z.N).Where(g => g.Count() > 1).Select(g => new GSum(g.Key, g.Count(), g.Max(z => z.D), g.Min(z => (int?)z.K))) on x.N equals t.K into ts from t in ts.DefaultIfEmpty() select new R4(x, null, null, null, t)),
         B(s => from t in s.Q.GroupBy(x => x.E).Select(g => new GSum((int)g.Key, g.Count(), g.Sum(x => x.D), g.Sum(x => x.N))) from x in s.Q.Where(x => (int)x.E == t.K).OrderBy(x => x.Id).Take(1) select new R4(x, null, null, null, t)),
         B(s => from x in s.Q join t in s.Q.GroupBy(x => new { x.K, x.B }).Select(g => new GSum(g.Key.K, g.Count(), g.Sum(x => x.D), g.Key.B ? 1 : 0)) on new { x.K, B = x.B ? 1 : 0 } equals new { K = t.K ?? -1, B = t.M ?? -1 } select new R4(x, null, null, null, t)),
+        // A group held in a join's rows, read by the steps after it.
+        B(s => from g in s.Q.GroupBy(x => x.K) join x in s.Q on g.Key equals x.K where g.Count() > 1 select new R4(x, null, null, null, new GSum(g.Key, g.Count(), g.Sum(z => z.D), g.Max(z => z.N)))),
+        B(s => from g in s.Q.GroupBy(x => x.K) join k in s.Y on g.Key equals k.Id orderby g.Sum(z => z.D) descending, k.Id join x in s.Q on k.Id equals x.K select new R4(x, k, null, null, new GSum(g.Key, g.Count(), g.Max(z => z.D), g.Min(z => z.N)))),
+        B(s => s.L.GroupBy(d => d.SaleId).Select(g => new { g.Key, G = g }).Join(s.Q, p => p.Key, x => x.Id, (p, x) => new { p, x }).Where(t => t.p.G.Count() > 1 || t.x.B).Select(t => new R4(t.x, null, null, null, new GSum(t.p.Key, t.p.G.Count(), t.p.G.Sum(d => d.Amount), t.p.G.Max(d => d.ShopId))))),
     ];
 
     internal enum Way { Inner, GroupLeft, LeftJoin, Correlated, Theta, Lateral, Semi, Anti }

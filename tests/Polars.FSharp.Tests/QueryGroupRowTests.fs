@@ -342,3 +342,13 @@ module QueryGroupRowTests =
                 query { for s in saleFrame.AsQueryable<SaleRow>() do let ps = set [ s.Price; s.Shop ] in where (Set.contains 5 ps); select s.Id }
                 |> List.ofSeq |> ignore)
         Assert.Contains("reads members of its rows (Item2) that the engine does not hold as columns", refusal.Message)
+
+    /// The steps after a join of groups (`groupBy .. into g; join ..`) read the group's key and aggregates, made once a
+    /// group before the join, also where the other side meets a group several times. They were refused.
+    [<Fact>]
+    let ``Steps after a join of groups read the group`` () =
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); where (g.Count() > 1); select (g.Key, shop.City) })
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); where (shop.No > 1); select (g.Key, g.Count()) })
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); sortByDescending (g.Sum(fun s -> s.Price)); thenBy shop.No; select (g.Key, shop.City) })
+        assertNative (fun sales shops -> query { for s in sales do groupBy s.Shop into g; join shop in shops on (g.Key = shop.No); join other in shops on (shop.No + 1 = other.No); select (g.Key, g.Count(), other.City) })
+        assertNative (fun sales _ -> query { for s in sales do groupBy s.Shop into g; join t in sales on (g.Key = t.Shop); where (g.Count() > 1); select (t.Id, g.Count(), g.Sum(fun s -> s.Price)) })

@@ -306,7 +306,7 @@ module internal GroupStages =
                     attempt
         let rows () = GroupRows.compile continueWith state rowShape key element tail
         let fold () = slurp env continueWith state (withOneGroupParameter tail) { KeyLambda = key; ElemLambdaOpt = element; HavingPreds = []; SortStages = []; EarlierSorts = []; PreFilterLets = [] } Map.empty rowShape
-        let forms = if GroupRows.isNeeded tail then [ rows ] elif GroupRows.buildsObjects tail then [ rows; fold ] elif GroupRows.isPossible tail then [ fold; rows ] else [ fold ]
+        let forms = if GroupRows.isNeeded tail then [ rows ] elif GroupRows.buildsObjects tail then [ rows; fold ] elif GroupRows.isPossible tail || GroupRows.carries tail then [ fold; rows ] else [ fold ]
         // What the engine has no expression for, a callback computes of the group's elements.
         let withCallbacks (form: unit -> CompiledLogicalQuery) () =
             scope.WholeGroupCallbacks <- true

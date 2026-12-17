@@ -208,6 +208,81 @@ module internal GroupRows =
     let private isBuilt (value: Expression) =
         not (ClrTypeHelper.IsScalarType value.Type) && ((tryExtractMemberBindings (ExpressionPatterns.unwrap value)).IsSome || EntityPacking.isChoice value)
 
+    /// A reader whose result holds the group whole (`(g, z) => new { g, z }` of a join, `g => new { g.Key, G = g }`), and the
+    /// stages after it that read the group in its rows (`p.g.Count()`), up to the selection that drops it: the result made of
+    /// the values of the group these stages read (its key, aggregates) beside the reader's other values, which the stages
+    /// then read as members, made before the join, once a group. None where a stage reads the group whole (`select p.g`,
+    /// `from x in p.g`); a value that reads another row (`p.g.Count(x => x.V > p.z.V)`) is no value of the group alone,
+    /// which the lifting of the reader's result refuses.
+    let private tryCarry (reader: LinqStage) (rest: LinqStage list) : (LinqStage * LinqStage list) option =
+        let carry (result: LambdaExpression) (remake: LambdaExpression -> LinqStage) =
+            let group = result.Parameters.[0]
+            let others = List.ofSeq (Seq.skip 1 result.Parameters)
+            let values = ResizeArray<Expression>()
+            let mutable isFrozen = false
+            let placeOf (e: Expression) =
+                match values.FindIndex(fun known -> known.Type = e.Type && ExpressionEqualityComparer.Instance.Equals(known, e)) with
+                | -1 when not isFrozen ->
+                    values.Add e
+                    Some(values.Count - 1)
+                | -1 -> None
+                | known -> Some known
+            let isValue (e: Expression) = isKeyOf group e || isValueOfGroup group e
+            // The body with each value of the group in its place and the other values of the result as `other` gives them;
+            // None where it still reads the group.
+            let write (place: int -> Expression -> Expression) (other: int -> Expression) (body: Expression) =
+                let mutable isKnown = true
+                let written =
+                    { new ExpressionVisitor() with
+                        override _.Visit node =
+                            if isNull node || not (isValue node) then
+                                base.Visit node
+                            else
+                                match placeOf node with
+                                | Some i -> place i node
+                                | None ->
+                                    isKnown <- false
+                                    node
+                        override _.VisitParameter p =
+                            match others |> List.tryFindIndex (fun o -> obj.ReferenceEquals(o, p)) with
+                            | Some i -> other i
+                            | None -> p }.Visit body
+                if isKnown && not (FSharpAst.referencesParameter group written) then Some written else None
+            // First the values the stages read; then the stages over the row made of them.
+            let collect (body: Expression) =
+                write (fun i e -> Expression.Parameter(e.Type, $"__carried{i}")) (fun i -> others.[i]) body
+                |> Option.map (fun body -> Expression.Lambda(body, Expression.Parameter(typeof<obj>, "__carriedRow")))
+            match writeOverParts collect result.Body rest with
+            | None -> None
+            | Some _ ->
+                isFrozen <- true
+                let held = [ yield! others |> List.map (fun o -> o :> Expression); yield! values ]
+                let types = [| for e in held -> e.Type |]
+                if types.Length > 17 then
+                    None
+                else
+                    let isTuple = types.Length <= 7
+                    let rowType =
+                        if isTuple then Type.GetType($"System.ValueTuple`{types.Length}").MakeGenericType types
+                        else typedefof<GroupTransparentIdentifier<_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _>>.MakeGenericType(Array.append types (Array.create (17 - types.Length) typeof<bool>))
+                    let made = Expression.Parameter(rowType, "__carried")
+                    let item (i: int) = memberNamed made $"Item{i + 1}" :> Expression
+                    let over (body: Expression) =
+                        write (fun i _ -> item (others.Length + i)) item body |> Option.map (fun body -> Expression.Lambda(body, made))
+                    let make: Expression =
+                        if isTuple then
+                            Expression.New(rowType.GetConstructor types, held)
+                        else
+                            let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
+                            Expression.MemberInit(Expression.New rowType, held |> List.mapi (fun i value -> Expression.Bind(rowType.GetProperty($"Item{i + 1}", flags), value) :> MemberBinding))
+                    writeOverParts over result.Body rest
+                    |> Option.map (fun rest -> remake (Expression.Lambda(make, result.Parameters)), rest)
+        match reader with
+        | LinqStage.Join(m, inner, outerKey, innerKey, Some result) when holdsGroup result.Parameters.[0] result.Body ->
+            carry result (fun result -> LinqStage.Join(m, inner, outerKey, innerKey, Some result))
+        | LinqStage.Project l when l.Parameters.Count = 1 && holdsGroup l.Parameters.[0] l.Body -> carry l LinqStage.Project
+        | _ -> None
+
     /// Whether the stages after a GroupBy are not what the fold of them into the grouping (GroupStages.slurp) knows:
     /// conditions and orders, then a selection.
     let isNeeded (stages: LinqStage list) : bool =
@@ -223,6 +298,13 @@ module internal GroupRows =
             |> Option.defaultValue []
             |> List.exists (fun (_, value) -> not (ClrTypeHelper.IsScalarType value.Type) && (isKeyOf l.Parameters.[0] value || isBuilt value && not (holdsGroup l.Parameters.[0] l.Body))) -> true
         | LinqStage.Project l :: _ -> EntityPacking.isChoice l.Body && not (isElementOfGroup l.Body) || steps |> List.exists (folds >> not)
+        | _ -> false
+
+    /// Whether a selection holds the group for the stages after it (`new { g.Key, G = g }`, then `p.G.Count()`), which rows of
+    /// the groups can read where the fold does not (a join after it). The fold is tried first: it knows query syntax's `let`.
+    let carries (stages: LinqStage list) : bool =
+        match splitSteps stages with
+        | _, (LinqStage.Project _ as reader) :: after -> (tryCarry reader after).IsSome
         | _ -> false
 
     /// Whether the query ends with a selection that builds objects within its rows (`new { g.Key, Of = new { N = g.Count() } }`):
@@ -396,6 +478,7 @@ module internal GroupRows =
             | Ok rows -> overElements continueWith rows l.Body rest
             | Error reason -> refuse reason
         | reader :: rest ->
+            let reader, rest = tryCarry reader rest |> Option.defaultValue (reader, rest)
             match tryRows continueWith state rowShape key element (fun _ -> []) (steps @ [ reader ]) with
             | Ok result -> continueWith result result.RowShape rest
             | Error reason -> refuse reason

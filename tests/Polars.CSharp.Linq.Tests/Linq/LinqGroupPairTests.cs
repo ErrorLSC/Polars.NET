@@ -312,4 +312,49 @@ public class LinqGroupPairTests
         var plan = ((Kaminari.Samidare.IQueryExplainable)ranked).InspectPlan(true);
         Assert.False(plan.IsFullFallback || plan.HasClientPredicates || plan.HasClientProjection || plan.HasUdf, plan.FormatReport());
     }
+
+    /// <summary>The query in the engine alone, without a callback, its result as LINQ to Objects gives it.</summary>
+    private static void Native<T>(Func<IQueryable<X>, IQueryable<Y>, IQueryable<T>> query, [CallerArgumentExpression(nameof(query))] string shape = "")
+    {
+        Same((q, y) => query(q, y).ToList(), shape);
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        var plan = ((Kaminari.Samidare.IQueryExplainable)query(rows.AsQueryable<X>(), names.AsQueryable<Y>())).InspectPlan(true);
+        Assert.False(plan.IsFullFallback || plan.HasClientPredicates || plan.HasClientProjection || plan.HasUdf, $"{shape}\n{plan.FormatReport()}");
+    }
+
+    /// <summary>
+    /// A group held in the rows of a join (`(g, z) => new { g, z }`) or of a selection (`new { g.Key, G = g }`), read by the
+    /// steps after it: its key and its aggregates, made once a group before the join. They were refused.
+    /// </summary>
+    [Fact]
+    public void A_group_held_in_a_row_is_read_by_the_steps_after_it()
+    {
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Select(p => new { p.g.Key, C = p.g.Count(), p.z.Name }));
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Where(p => p.g.Count() > 1).Select(p => new { p.g.Key, p.z.Name }));
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Where(p => p.z.Id > 1).Select(p => new { p.g.Key, S = p.g.Sum(x => x.V) }));
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).OrderBy(p => p.g.Max(x => x.V)).ThenBy(p => p.z.Id).Select(p => new { p.g.Key, p.z.Name }));
+        Native((q, y) => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Join(y, p => p.z.Id + 1, w => w.Id, (p, w) => new { p.g.Key, C = p.g.Count(), w.Name }));
+        Native((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, G = g }).Join(y, p => p.Key, z => z.Id, (p, z) => new { p.Key, C = p.G.Count(), z.Name }));
+        Native((q, y) => q.GroupBy(x => x.K).Select(g => new { g.Key, G = g }).Where(p => p.G.Average(x => x.V) > 3).Select(p => new { p.Key, F = p.G.OrderBy(x => x.Id).First().N }));
+        Native((q, y) => from g in q.GroupBy(x => new { x.K, M = x.V % 2 }) join z in y on g.Key.K equals z.Id where g.Count() > 1 || z.Id == 4 select new { g.Key.M, z.Name, n = g.Count() });
+        // Rows of the other side that meet a group several times: its values are made once a group, before the join.
+        Native((q, y) => q.GroupBy(x => x.K).Join(q, g => g.Key, z => z.K, (g, z) => new { g, z }).Where(p => p.g.Count() > 1).Select(p => new { p.z.Id, C = p.g.Count(), S = p.g.Sum(x => x.V) }));
+        Native((q, y) => from x in q group x by x.K into g join z in q on g.Key equals z.K orderby g.Sum(v => v.V) descending, z.Id select new { z.Id, n = g.Count() });
+        // Query syntax's `let` before the join holds the group beside its value.
+        Native((q, y) => from x in q group x by x.K into g let s = g.Sum(v => v.V) join z in y on g.Key equals z.Id where s > 5 select new { z.Name, s, n = g.Count() });
+    }
+
+    /// <summary>A group held in a row and read whole after it, or by a value that reads another row, is refused by name.</summary>
+    [Fact]
+    public void A_group_held_in_a_row_read_whole_is_refused()
+    {
+        using var rows = DataFrame.From<X>(Rows);
+        using var names = DataFrame.From<Y>(Names);
+        var q = rows.AsQueryable<X>();
+        var y = names.AsQueryable<Y>();
+        Assert.Contains("read whole", Assert.Throws<PolarsPushdownException>(() =>
+            q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Select(p => new { p.z.Name, C = p.g.Count(x => x.V > p.z.Id) }).ToList()).Message);
+        Assert.Throws<PolarsPushdownException>(() => q.GroupBy(x => x.K).Join(y, g => g.Key, z => z.Id, (g, z) => new { g, z }).Where(p => p.z.Id > 1).SelectMany(p => p.g).ToList());
+    }
 }
