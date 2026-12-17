@@ -414,4 +414,24 @@ public class LinqGroupPairTests
         Native((q, y) => from z in y join x in q on z.Id equals x.K into xs from x in xs where x.V > 2 select new { z.Name, x.Id, Ids = xs.Select(v => v.Id).ToList() });
         Same((q, y) => (from z in y join x in q on z.Id equals x.K into xs from x in xs select new { z.Name, x.Id, All = xs.ToList() }).ToList());
     }
+
+    /// <summary>
+    /// A grouping after a group join whose key or elements read the group (`group new { x.Id, n = ks.Count() } by x.K`), and an
+    /// element of each row that holds a subquery: the value is made beside the row first, then the rows are grouped. Both
+    /// were refused without a reason.
+    /// </summary>
+    [Fact]
+    public void A_grouping_reads_the_group_of_a_join_and_subqueries()
+    {
+        Native((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks group new { x.Id, n = ks.Count() } by x.K into h select new { h.Key, S = h.Sum(e => e.n) });
+        Native((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group new { x.Id, n = ks.Count() } by x.K into h select new { h.Key, S = h.Sum(e => e.n) });
+        Native((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks group x.Id by ks.Count() into h select new { h.Key, C = h.Count() });
+        Native((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x.Id by ks.Count() into h select new { h.Key, C = h.Count() });
+        Native((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() let n = ks.Count() group n by x.K into h select new { h.Key, S = h.Sum() });
+        Native((q, y) => q.GroupBy(x => x.K, x => y.Count(z => z.Id <= x.V)).Select(h => new { h.Key, S = h.Sum() }));
+        Native((q, y) => q.GroupBy(x => y.Count(z => z.Id <= x.K), x => x.V).Select(h => new { h.Key, S = h.Sum() }));
+        // Groups as the result.
+        Same((q, y) => q.GroupBy(x => x.K, x => y.Count(z => z.Id <= x.V)).ToList());
+        Same((q, y) => q.GroupBy(x => y.Count(z => z.Id <= x.K)).ToList());
+    }
 }

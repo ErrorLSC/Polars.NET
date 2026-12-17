@@ -48,6 +48,24 @@ module internal TreeBuilder =
         let mayBeMissingBefore (tail: LinqStage list) =
             MissingRows.mayBeRows false ClientResidual.None (List.take (max 0 (stages.Length - tail.Length - 1)) stages)
 
+        /// The row beside its key (`x => (x, key)`), and the key and the element (the row, or `element` of it) over that pair.
+        let keyApart (key: LambdaExpression) (element: LambdaExpression option) : LambdaExpression * LambdaExpression * LambdaExpression =
+            let row = key.Parameters.[0]
+            let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(row.Type, key.ReturnType)
+            let made = Expression.Lambda(Expression.New(pairType.GetConstructor [| row.Type; key.ReturnType |], row, key.Body), row)
+            let pair = Expression.Parameter(pairType, "__withKey")
+            let ofRow = Expression.Field(pair, "Item1") :> Expression
+            let element = match element with Some e -> inlineRows [ ofRow ] e | None -> ofRow
+            made, Expression.Lambda(Expression.Field(pair, "Item2"), pair), Expression.Lambda(element, pair)
+
+        /// The row beside its element (`x => (x, element)`), and the key and the element over that pair.
+        let elementApart (key: LambdaExpression) (element: LambdaExpression) : LambdaExpression * LambdaExpression * LambdaExpression =
+            let row = element.Parameters.[0]
+            let pairType = typedefof<ValueTuple<_, _>>.MakeGenericType(row.Type, element.ReturnType)
+            let made = Expression.Lambda(Expression.New(pairType.GetConstructor [| row.Type; element.ReturnType |], row, element.Body), row)
+            let pair = Expression.Parameter(pairType, "__withElement")
+            made, Expression.Lambda(inlineRows [ Expression.Field(pair, "Item1") ] key, pair), Expression.Lambda(Expression.Field(pair, "Item2"), pair)
+
         /// Compiles the remaining stages onto the state: natively while the rows stay native, as client row
         /// operations once a client step has run, and not at all once LINQ-to-Objects has taken over.
         let rec processStages (state: CompiledLogicalQuery) (rowShape: RowShape) (remainingStages: LinqStage list) : CompiledLogicalQuery =
@@ -128,6 +146,29 @@ module internal TreeBuilder =
 
                     | LinqStage.Reverse ->
                         processStages { state with Plan = LogicalPlan.Reverse state.Plan } rowShape tail
+
+                    // A key that holds a subquery, made beside the row first; the rows are then grouped by it.
+                    | LinqStage.GroupByKey keyLam when SubqueryPatterns.containsSubquery keyLam.Body ->
+                        let made, key, element = keyApart keyLam None
+                        processStages state rowShape (LinqStage.Project made :: LinqStage.GroupByWithResult(key, element) :: tail)
+
+                    | LinqStage.GroupByWithResult(keyLam, elemLam) when elemLam.Parameters.Count = 1 && SubqueryPatterns.containsSubquery keyLam.Body ->
+                        let made, key, element = keyApart keyLam (Some elemLam)
+                        processStages state rowShape (LinqStage.Project made :: LinqStage.GroupByWithResult(key, element) :: tail)
+
+                    | LinqStage.GroupByWithElementAndResult(keyLam, elemLam, resLam) when elemLam.Parameters.Count = 1 && SubqueryPatterns.containsSubquery keyLam.Body ->
+                        let made, key, element = keyApart keyLam (Some elemLam)
+                        processStages state rowShape (LinqStage.Project made :: LinqStage.GroupByWithElementAndResult(key, element, resLam) :: tail)
+
+                    // An element of each row that holds a subquery (`GroupBy(x => x.K, x => orders.Count(o => o.Id == x.Id))`): made
+                    // beside the row first, as a `let` is, then grouped.
+                    | LinqStage.GroupByWithResult(keyLam, elemLam) when elemLam.Parameters.Count = 1 && SubqueryPatterns.containsSubquery elemLam.Body ->
+                        let made, key, element = elementApart keyLam elemLam
+                        processStages state rowShape (LinqStage.Project made :: LinqStage.GroupByWithResult(key, element) :: tail)
+
+                    | LinqStage.GroupByWithElementAndResult(keyLam, elemLam, resLam) when elemLam.Parameters.Count = 1 && SubqueryPatterns.containsSubquery elemLam.Body ->
+                        let made, key, element = elementApart keyLam elemLam
+                        processStages state rowShape (LinqStage.Project made :: LinqStage.GroupByWithElementAndResult(key, element, resLam) :: tail)
 
                     | LinqStage.GroupByKey keyLambda ->
                         GroupStages.groupByKey env processStages state rowShape tail keyLambda

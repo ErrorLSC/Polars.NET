@@ -564,11 +564,7 @@ module internal JoinStages =
         // F# holds the group in every row after it: only a value read of it counts, there or in a stage after it.
         let readsGroup =
             match resSelOpt, tail with
-            // Not where a grouping after it reads the group: the rows of the outer side with their matches are not grouped so.
-            | Some resSel, LinqStage.Explode(_, Some flattenSel) :: after when
-                resSel.Parameters.Count = 2 && flattenSel.Parameters.Count = 2
-                && not (after |> List.exists (function LinqStage.GroupByKey _ | LinqStage.GroupByWithResult _ | LinqStage.GroupByWithElementAndResult _ -> true | _ -> false))
-                ->
+            | Some resSel, LinqStage.Explode(_, Some flattenSel) :: after when resSel.Parameters.Count = 2 && flattenSel.Parameters.Count = 2 ->
                 let group = resSel.Parameters.[1]
                 let result = inlineRows [ inlineRows [ resSel.Parameters.[0]; group ] resSel; flattenSel.Parameters.[1] ] flattenSel
                 let mutable reads = readsGroupIn group result
@@ -580,7 +576,20 @@ module internal JoinStages =
             | _ -> false
         match tail with
         | LinqStage.Explode(collection, flattenSel) :: nextTail when resSelOpt.IsNone || (tryExtractDefaultIfEmpty collection.Body).IsNone || readsGroup ->
+            // Groups as the result are grouped on the client of the rows as they are written: a key or an element that reads the
+            // group of the join (`group x by ks.Count()`) has no value there.
+            let groupsReadTheGroup (stages: LinqStage list) =
+                env.IsGrouping
+                && (match List.tryLast stages with
+                    | Some(LinqStage.GroupByKey key) -> SubqueryPatterns.containsSubquery key.Body
+                    | Some(LinqStage.GroupByWithResult(key, element) | LinqStage.GroupByWithElementAndResult(key, element, _)) ->
+                        SubqueryPatterns.containsSubquery key.Body || SubqueryPatterns.containsSubquery element.Body
+                    | _ -> false)
             match tryOverOuterRows innerExpr outerKey innerKey resSelOpt [] collection flattenSel nextTail with
+            | Some stages when groupsReadTheGroup stages ->
+                CompilationScope.Current.FallbackReason <-
+                    Some "Groups as the result whose key or elements read the group of a join (`group x by ks.Count()`) are not translated. Select what they read first: `select new { x, N = ks.Count() } into t group t by t.N`, or select from the groups (`into g select new { g.Key, .. }`)."
+                continueWith (fallback state) rowShape tail
             | Some stages -> continueWith state rowShape stages
             | None -> continueWith (fallback state) rowShape tail
         | LinqStage.Explode(collSelector, explodeResSelOpt) :: nextTail when (tryExtractDefaultIfEmpty collSelector.Body).IsSome ->

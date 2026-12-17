@@ -410,12 +410,18 @@ public class LinqMissingKeyTests
 
     private static string Own(int a, int b) => $"{a}-{b}";
 
-    /// <summary>The sequence of the join has no column.</summary>
+    /// <summary>
+    /// Groups as the result are grouped on the client of the rows as they are written, where the sequence of the join has no
+    /// column: refused with the way to write it, which runs.
+    /// </summary>
     [Fact]
     public void Groups_that_read_the_sequence_of_the_join_are_refused()
     {
-        Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group new { x.Id, n = ks.Count() } by x.K));
-        Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x.Id by ks.Count()));
+        Assert.Contains("Select what they read first", Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group new { x.Id, n = ks.Count() } by x.K)).Message);
+        Assert.Contains("Select what they read first", Assert.Throws<PolarsPushdownException>(() => InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() group x.Id by ks.Count())).Message);
+        Assert.Equal(
+            Text((from x in Rows.AsQueryable() join k in Names.AsQueryable() on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, N = ks.Count() } into t group t by t.N).ToList()),
+            InEngine((q, y) => from x in q join k in y on x.V equals k.Id into ks from k in ks.DefaultIfEmpty() select new { x.Id, N = ks.Count() } into t group t by t.N));
     }
 
     [Fact]

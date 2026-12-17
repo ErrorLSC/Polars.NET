@@ -373,3 +373,8 @@ module QueryGroupRowTests =
     let ``Steps by a value of each element under a tuple key`` () =
         assertNative (fun sales _ -> query { for s in sales do groupBy (s.Shop, s.Item) into g; select (g.Key, g.Where(fun x -> g.Count(fun z -> z.Price > x.Price) < 1).Select(fun x -> x.Id).ToList()) })
         assertNative (fun sales _ -> query { for s in sales do groupBy (struct (s.Shop, s.Level)) into g; select (g.Key, g.Sum(fun x -> g.Count(fun z -> z.Price < x.Price))) })
+
+    /// A grouping after `leftOuterJoin .. into zs` whose elements read the group (`let n = Seq.length zs`). It was refused.
+    [<Fact>]
+    let ``A grouping reads the group of a left outer join`` () =
+        assertNative (fun sales shops -> query { for z in shops do leftOuterJoin x in sales on (z.No = x.Shop) into xs; for x in xs do let n = Seq.length xs in groupValBy n z.City into h; select (h.Key, h.Sum()) })
