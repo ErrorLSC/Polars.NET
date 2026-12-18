@@ -151,12 +151,16 @@ let ``Scenario 3: Delta Lake Advanced MERGE Semantics`` () =
         // ==========================================
         let updateCond = Delta.Source "price" .> Delta.Target "price"
         
-        sourceDf.MergeDeltaOrdered(
-            testPath,
-            mergeKeys = ["id"]
-        ).WhenMatchedUpdate(updateCond)
-         .WhenNotMatchedInsert(pl.lit true)
-         .Execute()
+        let counts =
+            sourceDf.MergeDeltaOrdered(
+                testPath,
+                mergeKeys = ["id"]
+            ).WhenMatchedUpdate(updateCond)
+             .WhenNotMatchedInsert(pl.lit true)
+             .Execute()
+
+        // Bob updated (25 > 20), Charlie kept (15 < 30), Dave inserted.
+        Assert.Equal({ Inserted = 1L; Updated = 1L; Deleted = 0L }, counts)
 
         let finalDf = LazyFrame.ScanDelta(testPath).Collect().Sort("id")
         
@@ -623,12 +627,16 @@ let ``Delta merge clauses set named columns and update rows no source row matche
         let source = DataFrame.create [| Series.create("id", [ 2L; 9L ]); Series.create("name", [ "B"; "N" ]); Series.create("price", [ 20.0; 90.0 ]) |]
 
         // 2: price set from the source, name kept. 9: inserted with id and name only. 1 and 3 (no source row): price doubled where id = 3.
-        source
-            .MergeDeltaOrdered(testPath, mergeKeys = [ "id" ])
-            .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("price", m.SourceCol "price") ]))
-            .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("id", m.SourceCol "id"); ("name", m.SourceCol "name") ]))
-            .WhenNotMatchedBySourceUpdate(SetterSpec.Dynamic(fun m -> Map [ ("price", m.TargetCol "price" * pl.lit 2.0) ]), (fun m -> m.TargetCol "id" .== pl.lit 3L))
-            .Execute()
+        let counts =
+            source
+                .MergeDeltaOrdered(testPath, mergeKeys = [ "id" ])
+                .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("price", m.SourceCol "price") ]))
+                .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("id", m.SourceCol "id"); ("name", m.SourceCol "name") ]))
+                .WhenNotMatchedBySourceUpdate(SetterSpec.Dynamic(fun m -> Map [ ("price", m.TargetCol "price" * pl.lit 2.0) ]), (fun m -> m.TargetCol "id" .== pl.lit 3L))
+                .Execute()
+
+        // 2 and 3 updated, 9 inserted; 1 no clause takes.
+        Assert.Equal({ Inserted = 1L; Updated = 2L; Deleted = 0L }, counts)
 
         let read = LazyFrame.ScanDelta(testPath).Collect().Sort("id")
         Assert.Equal<int64 list>([ 1L; 2L; 3L; 9L ], read.["id"].ToArray<int64>() |> List.ofArray)

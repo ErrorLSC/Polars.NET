@@ -188,7 +188,7 @@ public class DeltaMergeClauseTests
             };
             if (expected is null)
             {
-                string message = Assert.Throws<DeltaException>(merge.Execute).Message;
+                string message = Assert.Throws<DeltaException>(() => merge.Execute()).Message;
                 Assert.Contains("matched a target row (id=2) with 2 source rows, more than one source row", message);
                 Assert.Equal(versions, Versions(path));
                 return;

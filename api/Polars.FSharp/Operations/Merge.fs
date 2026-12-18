@@ -2,6 +2,25 @@ namespace Polars.FSharp
 
 open System
 
+/// <summary>
+/// The target rows a merge inserted, updated and deleted: those its insert, update and delete clauses took, as SQL's MERGE
+/// counts them. A row an update clause takes counts as updated whether or not its values change; a row no clause takes is
+/// not counted.
+/// </summary>
+type MergeCounts =
+    { /// <summary>The rows the insert clauses added (source rows no target row matches).</summary>
+      Inserted: int64
+      /// <summary>The target rows the update clauses changed, matched or not matched by the source.</summary>
+      Updated: int64
+      /// <summary>The target rows the delete clauses removed, matched or not matched by the source.</summary>
+      Deleted: int64 }
+
+    /// <summary>The rows inserted, updated and deleted, together.</summary>
+    member this.Affected = this.Inserted + this.Updated + this.Deleted
+
+    static member internal Of(counts: Polars.NET.Core.Merging.MergeRowCounts) =
+        { Inserted = counts.Inserted; Updated = counts.Updated; Deleted = counts.Deleted }
+
 [<RequireQualifiedAccess>]
 type SetterSpec =
     | Explicit of Map<string, Expr>
@@ -260,7 +279,9 @@ module Merge =
                 System.IO.InvalidDataException $"""Duplicate keys found in source for: {String.Join(", ", plan.On)}"""
             )
 
-    let private buildAst (plan: MergePlan) : LazyFrame =
+    /// The merged rows; with counted, also one row of the rows the insert, update and delete clauses took (MergeCounts),
+    /// over the joined rows before those deleted and those no clause takes are dropped.
+    let private buildAstCounted (counted: bool) (plan: MergePlan) : LazyFrame * LazyFrame option =
         let sfx = plan.TmpSuffix
         let actionColName = plan.ActionCol
         let tgtValCol = targetFlagName
@@ -422,7 +443,7 @@ module Merge =
                 yield pl.col actionColName
             ]
 
-        let readyforDrop =
+        let withActions =
             tgt.Join(
                 other = src,
                 leftOn = leftOn,
@@ -432,10 +453,36 @@ module Merge =
                 maintainOrder = plan.MaintainOrder
             )
             |> LazyFrame.withColumns [ actionCol |> pl.alias actionColName ]
+
+        let readyforDrop =
+            withActions
             |> LazyFrame.withColumns columnUpdateExprs
             |> LazyFrame.filter keepCond
 
-        readyforDrop.Drop dropExprs
+        // The rows the clauses of a kind took.
+        let taken (isKind: MergeAction -> bool) (name: string) =
+            actionsWithId
+            |> List.filter (snd >> isKind)
+            |> List.fold (fun any (pid, _) -> any .|| (pl.col actionColName .== pl.lit pid)) (pl.lit false)
+            |> fun took -> took.Cast(DataType.Int64).Sum() |> pl.alias name
+
+        let counts =
+            if counted then
+                Some(
+                    withActions
+                    |> LazyFrame.select
+                        [ taken (function MergeAction.NotMatchedInsert _ -> true | _ -> false) (nameof Unchecked.defaultof<MergeCounts>.Inserted)
+                          taken (function MergeAction.MatchedUpdate _ | MergeAction.NotMatchedBySourceUpdate _ -> true | _ -> false)
+                              (nameof Unchecked.defaultof<MergeCounts>.Updated)
+                          taken (function MergeAction.MatchedDelete _ | MergeAction.NotMatchedBySourceDelete _ -> true | _ -> false)
+                              (nameof Unchecked.defaultof<MergeCounts>.Deleted) ]
+                )
+            else
+                None
+
+        readyforDrop.Drop dropExprs, counts
+
+    let private buildAst (plan: MergePlan) : LazyFrame = buildAstCounted false plan |> fst
 
     let private replaceSuffix (suffix: string) (s: string) = s.Replace(suffix, ".Source")
 
@@ -613,6 +660,26 @@ module Merge =
     /// <returns>A materialized DataFrame containing the merged data.</returns>
     let executeEager (engine: Engine) (plan: MergePlan) : DataFrame =
         execute plan |> LazyFrame.collectWithEngine engine
+
+    /// <summary>
+    /// Executes the merge plan eagerly, as executeEager, with the rows its clauses inserted, updated and deleted. The join
+    /// both read runs once.
+    /// </summary>
+    /// <param name="engine">The Polars execution engine to use (e.g., Engine.Auto).</param>
+    /// <param name="plan">The fully constructed MergePlan.</param>
+    /// <returns>The merged rows and the MergeCounts of the merge.</returns>
+    let executeEagerCounted (engine: Engine) (plan: MergePlan) : DataFrame * MergeCounts =
+        validate plan
+        let rows, counts = buildAstCounted true plan
+        use rows = rows
+        use counts = counts.Value
+        let collected = pl.collectAll engine [ rows; counts ]
+        use totals = collected.[1]
+        let read (column: string) = Convert.ToInt64(totals.[0, column])
+        collected.[0],
+        { Inserted = read (nameof Unchecked.defaultof<MergeCounts>.Inserted)
+          Updated = read (nameof Unchecked.defaultof<MergeCounts>.Updated)
+          Deleted = read (nameof Unchecked.defaultof<MergeCounts>.Deleted) }
 
 
 /// <summary>

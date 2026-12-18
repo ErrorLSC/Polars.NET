@@ -3726,14 +3726,15 @@ and DeltaMergeBuilder private (
     /// <summary>
     /// Executes the constructed merge operation against the Delta Table.
     /// </summary>
-    member this.Execute() = this.ExecuteCore(false, CancellationToken.None).GetAwaiter().GetResult()
+    /// <returns>The table rows its clauses inserted, updated and deleted.</returns>
+    member this.Execute() : MergeCounts = this.ExecuteCore(false, CancellationToken.None).GetAwaiter().GetResult()
 
     /// <summary>Executes the constructed merge operation against the Delta Table, asynchronously.</summary>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    member this.ExecuteAsync(?cancellationToken: CancellationToken) : Task<unit> =
+    member this.ExecuteAsync(?cancellationToken: CancellationToken) : Task<MergeCounts> =
         this.ExecuteCore(true, defaultArg cancellationToken CancellationToken.None)
 
-    member internal this.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<unit> =
+    member internal this.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<MergeCounts> =
       task {
         // The target frame is opened only for setters that ask for it.
         let frame = lazy (target ())
@@ -3762,7 +3763,7 @@ and DeltaMergeBuilder private (
 
         match catalog with
         | Some cat ->
-            do! PolarsWrapper.CatalogMergeOrderedAsync(
+            let! counts = PolarsWrapper.CatalogMergeOrderedAsync(
                 cat.Handle,
                 catalogName.Value,
                 schemaName.Value,
@@ -3772,12 +3773,14 @@ and DeltaMergeBuilder private (
                 made,
                 canEvolve,
                 cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken).ConfigureAwait(false)
+            return MergeCounts.Of counts
         | None ->
-            do! PolarsWrapper.DeltaMergeOrderedAsync(
+            let! counts = PolarsWrapper.DeltaMergeOrderedAsync(
                 sourceLf.CloneHandle(),
                 path.Value,
                 mergeKeys,
                 made,
                 canEvolve,
                 cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, async, cancellationToken).ConfigureAwait(false)
+            return MergeCounts.Of counts
       }

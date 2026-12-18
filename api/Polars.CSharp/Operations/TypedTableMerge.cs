@@ -69,7 +69,7 @@ public sealed class IcebergTable<TRow>
 /// A table's merge of <paramref name="source"/> by <paramref name="keys"/> with <paramref name="clauses"/> (consumed), blocking
 /// or asynchronous (<paramref name="async"/>; cancelled until its commit is sent).
 /// </summary>
-internal delegate ValueTask TableMerge(LazyFrame source, string[] keys, IReadOnlyList<MergeClause> clauses, bool async, CancellationToken cancellationToken);
+internal delegate ValueTask<MergeRowCounts> TableMerge(LazyFrame source, string[] keys, IReadOnlyList<MergeClause> clauses, bool async, CancellationToken cancellationToken);
 
 /// <summary>
 /// Where a typed table's operations go: its rows (for the column types expressions are compiled against), the suffix its
@@ -171,16 +171,17 @@ public sealed class TypedTableMergeBuilder<TTarget, TSource>
         NotMatchedBySource(Pl.Lit(true), then);
 
     /// <summary>Runs the merge, as one commit of the table.</summary>
+    /// <returns>The table rows its clauses inserted, updated and deleted.</returns>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">For a Delta table: the merge is not valid for it, a
     /// target row is matched by more than one source row, or the commit failed.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">For an Iceberg table: likewise.</exception>
-    public void Execute() => DualMode.Sync(ExecuteCore(async: false, default));
+    public MergeCounts Execute() => DualMode.Sync(ExecuteCore(async: false, default));
 
     /// <inheritdoc cref="Execute"/>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    public Task ExecuteAsync(CancellationToken cancellationToken = default) => ExecuteCore(async: true, cancellationToken).AsTask();
+    public Task<MergeCounts> ExecuteAsync(CancellationToken cancellationToken = default) => ExecuteCore(async: true, cancellationToken).AsTask();
 
-    private async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
+    private async ValueTask<MergeCounts> ExecuteCore(bool async, CancellationToken cancellationToken)
     {
         // A clause of whole rows sets the table's columns the source has (its type's properties may be fewer than the
         // table's): the others keep their value in an update and take their default in an insert, as named columns do.
@@ -193,7 +194,7 @@ public sealed class TypedTableMergeBuilder<TTarget, TSource>
             : c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert
                 ? [.. _shared.Select(column => new MergeAssignment(column, Pl.Col(column + _suffix).CloneHandle()))]
                 : null))];
-        await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false);
+        return MergeCounts.Of(await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false));
     }
 
     private TypedTableMergeBuilder<TTarget, TSource> Matched(Expr condition, Action<MergeMatchedAction<TTarget, TSource>> then)

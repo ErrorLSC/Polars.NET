@@ -354,7 +354,7 @@ type LazyFrameDeltaExtensions =
     ) : unit =
         let keysArr = mergeKeys |> Seq.toArray
         let builder = new DeltaMergeBuilder(this, path, keysArr, false, cloudOptions)
-        builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).Execute()
+        builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).Execute() |> ignore
 
     /// <summary>Updates the target rows that match a row of this frame on the merge keys, with that row's values, asynchronously.</summary>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
@@ -369,7 +369,10 @@ type LazyFrameDeltaExtensions =
     ) : Task<unit> =
         let keysArr = mergeKeys |> Seq.toArray
         let builder = new DeltaMergeBuilder(this, path, keysArr, false, cloudOptions)
-        builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).ExecuteAsync(?cancellationToken = cancellationToken)
+        task {
+            let! _ = builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).ExecuteAsync(?cancellationToken = cancellationToken).ConfigureAwait(false)
+            return ()
+        }
 
 [<Extension>]
 type DataFrameDeltaExtensions =
@@ -420,7 +423,7 @@ type DataFrameDeltaExtensions =
     ) : unit =
         let keysArr = mergeKeys |> Seq.toArray
         let builder = new DeltaMergeBuilder(this.Lazy(), path, keysArr, false, cloudOptions)
-        builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).Execute()
+        builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).Execute() |> ignore
 
     /// <summary>Updates the target rows that match a row of this frame on the merge keys, with that row's values, asynchronously.</summary>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
@@ -435,4 +438,7 @@ type DataFrameDeltaExtensions =
     ) : Task<unit> =
         let keysArr = mergeKeys |> Seq.toArray
         let builder = new DeltaMergeBuilder(this.Lazy(), path, keysArr, false, cloudOptions)
-        builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).ExecuteAsync(?cancellationToken = cancellationToken)
+        task {
+            let! _ = builder.WhenMatchedUpdateOfSourceColumns(?condition = condition).ExecuteAsync(?cancellationToken = cancellationToken).ConfigureAwait(false)
+            return ()
+        }

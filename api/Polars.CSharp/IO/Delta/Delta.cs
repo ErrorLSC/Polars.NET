@@ -1758,14 +1758,15 @@ public class DeltaMergeBuilder
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">The merge is not valid for the table (a key or a
     /// column set is not its own, a clause of rows no source row matches reads the source), a target row is matched by
     /// more than one source row, a generated column set does not hold, or the commit failed.</exception>
-    public void Execute() =>
+    /// <returns>The table rows its clauses inserted, updated and deleted.</returns>
+    public MergeCounts Execute() =>
         DualMode.Sync(ExecuteCore(async: false, default));
 
     /// <inheritdoc cref="Execute()"/>
-    public Task ExecuteAsync(CancellationToken cancellationToken = default) =>
+    public Task<MergeCounts> ExecuteAsync(CancellationToken cancellationToken = default) =>
         ExecuteCore(async: true, cancellationToken).AsTask();
 
-    internal async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
+    internal async ValueTask<MergeCounts> ExecuteCore(bool async, CancellationToken cancellationToken)
     {
         List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
             c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
@@ -1775,7 +1776,7 @@ public class DeltaMergeBuilder
 
         if (_catalog != null)
         {
-            await PolarsWrapper.CatalogMergeOrderedAsync(
+            return MergeCounts.Of(await PolarsWrapper.CatalogMergeOrderedAsync(
                 _catalog.Handle,
                 _catalogName!,
                 _schemaName!,
@@ -1786,11 +1787,11 @@ public class DeltaMergeBuilder
                 _canEvolve,
                 provider.ToNative(),
                 retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values, async, cancellationToken
-            ).ConfigureAwait(false);
+            ).ConfigureAwait(false));
         }
         else
         {
-            await PolarsWrapper.DeltaMergeOrderedAsync(
+            return MergeCounts.Of(await PolarsWrapper.DeltaMergeOrderedAsync(
                 _sourceLf.CloneHandle(),
                 _path!,
                 _mergeKeys,
@@ -1798,7 +1799,7 @@ public class DeltaMergeBuilder
                 _canEvolve,
                 provider.ToNative(),
                 retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values, async, cancellationToken
-            ).ConfigureAwait(false);
+            ).ConfigureAwait(false));
         }
     }
 

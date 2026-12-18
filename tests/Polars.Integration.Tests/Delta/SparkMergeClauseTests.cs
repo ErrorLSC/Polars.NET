@@ -412,7 +412,7 @@ public class SparkMergeClauseTests
             {
                 Assert.Contains("DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE", sparkError.Message);
                 int versions = Versions(ours);
-                Assert.Contains("more than one source row", Assert.Throws<DeltaException>(merge.Execute).Message);
+                Assert.Contains("more than one source row", Assert.Throws<DeltaException>(() => merge.Execute()).Message);
                 Assert.Equal(versions, Versions(ours));
                 return;
             }

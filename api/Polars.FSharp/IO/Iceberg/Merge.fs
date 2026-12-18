@@ -19,7 +19,7 @@ open Polars.NET.Core.Merging
 /// </para>
 /// </summary>
 type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table: unit -> LazyFrame,
-                                   merge: LazyFrame -> string array -> IReadOnlyList<MergeClause> -> bool -> CancellationToken -> ValueTask) =
+                                   merge: LazyFrame -> string array -> IReadOnlyList<MergeClause> -> bool -> CancellationToken -> ValueTask<MergeRowCounts>) =
     let clauses = ResizeArray<MergeClauseKind * (MergeContext -> Expr) * SetterSpec option>()
     let always: MergeContext -> Expr = fun _ -> pl.lit true
 
@@ -56,14 +56,15 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
     member this.WhenNotMatchedBySourceDelete(?condition: MergeContext -> Expr) = add MergeClauseKind.NotMatchedBySourceDelete condition None this
 
     /// <summary>Runs the merge, as one snapshot of the table.</summary>
-    member this.Execute() : unit = this.ExecuteCore(false, CancellationToken.None).GetAwaiter().GetResult()
+    /// <returns>The table rows its clauses inserted, updated and deleted.</returns>
+    member this.Execute() : MergeCounts = this.ExecuteCore(false, CancellationToken.None).GetAwaiter().GetResult()
 
     /// <summary>Runs the merge, as one snapshot of the table, asynchronously.</summary>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    member this.ExecuteAsync(?cancellationToken: CancellationToken) : Task<unit> =
+    member this.ExecuteAsync(?cancellationToken: CancellationToken) : Task<MergeCounts> =
         this.ExecuteCore(true, defaultArg cancellationToken CancellationToken.None)
 
-    member internal _.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<unit> =
+    member internal _.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<MergeCounts> =
       task {
         let ctx =
             { SourceCol = fun name -> pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
@@ -85,7 +86,8 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
             |> Seq.map (fun (kind, condition, set) -> new MergeClause(kind, (condition ctx).CloneHandle(), assignments set))
             |> ResizeArray
 
-        do! (merge source keys made async cancellationToken).ConfigureAwait(false)
+        let! counts = (merge source keys made async cancellationToken).ConfigureAwait(false)
+        return MergeCounts.Of counts
       }
 
 [<AutoOpen>]

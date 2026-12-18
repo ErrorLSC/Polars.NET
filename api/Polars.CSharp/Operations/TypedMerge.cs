@@ -480,6 +480,18 @@ public class TypedMergeBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     }
 
     /// <summary>
+    /// Executes the merge operation eagerly and materializes as a DataFrame, with the rows its clauses inserted, updated
+    /// and deleted.
+    /// </summary>
+    public DataFrame ToDataFrame(out MergeCounts counts, Engine engine = Engine.Auto)
+    {
+        _srcSchemaCache = _source.CollectSchema().ToFrozenDictionary();
+        _tgtSchemaCache = _target.Schema.ToFrozenDictionary();
+        ValidateMergePhase();
+        return Collect(engine, out counts);
+    }
+
+    /// <summary>
     /// Executes the merge operation and materializes directly into strongly-typed target entities.
     /// </summary>
     public List<TTarget> ToList(Engine engine = Engine.Auto)
@@ -487,6 +499,16 @@ public class TypedMergeBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMe
         using var df = ToDataFrame(engine);
         var cursor = df.Rows<TTarget>();
         return cursor.ToList();
+    }
+
+    /// <summary>
+    /// Executes the merge operation and materializes directly into strongly-typed target entities, with the rows its
+    /// clauses inserted, updated and deleted.
+    /// </summary>
+    public List<TTarget> ToList(out MergeCounts counts, Engine engine = Engine.Auto)
+    {
+        using var df = ToDataFrame(out counts, engine);
+        return df.Rows<TTarget>().ToList();
     }
     /// <summary>
     /// Compiles the merge plan into an IQueryable pipeline for further native LINQ queries.

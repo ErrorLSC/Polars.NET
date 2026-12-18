@@ -31,6 +31,7 @@ public class TypedTableMergeTests
 
     // 1 deleted; 2's price raised (its name kept); 4's lower price left; 9 inserted whole (Deleted passed over, Discontinued
     // none); 10 not inserted; 3 (seasonal, no source row) discontinued.
+    private static readonly MergeCounts ExpectedCounts = new(Inserted: 1, Updated: 2, Deleted: 1);
     private static readonly Product[] Expected =
     [
         new(2, "b", "core", 25, false), new(3, "c", "seasonal", 30, true), new(4, "d", "core", 40, false), new(9, "n", "new", 9, null),
@@ -72,7 +73,7 @@ public class TypedTableMergeTests
     }
 
     /// <summary>The typed merge of <see cref="Changes"/>, every kind of clause.</summary>
-    private static void Typed(TypedTableMergeBuilder<Product, Change> merge) => merge
+    private static MergeCounts Typed(TypedTableMergeBuilder<Product, Change> merge) => merge
         .WhenMatched((t, s) => s.Deleted, m => m.Delete())
         .WhenMatched((t, s) => s.Price > t.Price, m => m.Update(set => set.Set(t => t.Price, (t, s) => s.Price)))
         .WhenNotMatchedByTarget(s => s.Price > 0, n => n.Insert())
@@ -118,9 +119,10 @@ public class TypedTableMergeTests
             DeltaTableAt(typed);
             DeltaTableAt(untyped);
 
-            Typed(Delta.Table<Product>(typed).Merge(Changes, t => t.Id, s => s.ProductId));
+            MergeCounts typedCounts = Typed(Delta.Table<Product>(typed).Merge(Changes, t => t.Id, s => s.ProductId));
+            MergeCounts untypedCounts;
             using (DataFrame source = UntypedSource())
-                source.MergeDeltaOrdered(untyped, ["Id"])
+                untypedCounts = source.MergeDeltaOrdered(untyped, ["Id"])
                     .WhenMatchedDelete(m => m.Source("Deleted"))
                     .WhenMatchedUpdate(m => m.Source("Price") > m.Target("Price"), s => s.Set("Price", m => m.Source("Price")))
                     // The source has no Discontinued: its insert names the columns (Spark's INSERT * refuses such a source).
@@ -132,6 +134,10 @@ public class TypedTableMergeTests
             Assert.Equal(Expected, Rows(DataFrame.ReadDelta(typed)));
             Assert.Equal(Rows(DataFrame.ReadDelta(untyped)), Rows(DataFrame.ReadDelta(typed)));
             Assert.Equal(DeltaCounts(untyped), DeltaCounts(typed));
+            // What the merge tells is what its commit records.
+            Assert.Equal(ExpectedCounts, typedCounts);
+            Assert.Equal(ExpectedCounts, untypedCounts);
+            Assert.Contains("numTargetRowsDeleted=1 numTargetRowsInserted=1", DeltaCounts(typed));
             using DataFrame columns = DataFrame.ReadDelta(typed);
             Assert.Equal(["Id", "Name", "Category", "Price", "Discontinued"], columns.Columns);
         });
@@ -148,9 +154,10 @@ public class TypedTableMergeTests
             IcebergTableAt(typed, mode);
             IcebergTableAt(untyped, mode);
 
-            Typed(Iceberg.Table<Product>(typed).Merge(Changes, t => t.Id, s => s.ProductId));
+            MergeCounts typedCounts = Typed(Iceberg.Table<Product>(typed).Merge(Changes, t => t.Id, s => s.ProductId));
+            MergeCounts untypedCounts;
             using (DataFrame source = UntypedSource())
-                source.MergeIceberg(untyped, ["Id"])
+                untypedCounts = source.MergeIceberg(untyped, ["Id"])
                     .WhenMatchedDelete(m => m.Source("Deleted"))
                     .WhenMatchedUpdate(m => m.Source("Price") > m.Target("Price"), s => s.Set("Price", m => m.Source("Price")))
                     // The source has no Discontinued: its insert names the columns (Spark's INSERT * refuses such a source).
@@ -162,6 +169,8 @@ public class TypedTableMergeTests
             Assert.Equal(Expected, Rows(DataFrame.ReadIceberg(typed)));
             Assert.Equal(Rows(DataFrame.ReadIceberg(untyped)), Rows(DataFrame.ReadIceberg(typed)));
             Assert.Equal(IcebergCounts(untyped), IcebergCounts(typed));
+            Assert.Equal(ExpectedCounts, typedCounts);
+            Assert.Equal(ExpectedCounts, untypedCounts);
         });
     }
 

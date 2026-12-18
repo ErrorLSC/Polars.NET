@@ -1148,6 +1148,32 @@ type ``Complex Query Tests`` () =
 
     [<Fact>]
     [<Trait("DataFrame", "Merge")>]
+    member _.``DataFrame: Merge counted gives the rows of the merge and what its clauses took`` () =
+        let target = pl.dataframe [
+            pl.series "key" [1;2;3]
+            pl.series "value" ["A";"B";"C"]
+        ]
+        let source = pl.dataframe [
+            pl.series "key" [2;3;4]
+            pl.series "value" ["B_new";"C";"D"]
+        ]
+        let plan () =
+            target.Merge(source, pl.col "key")
+            |> Merge.whenMatchedDelete (Some (fun ctx -> ctx.SourceCol "value" .== pl.lit "B_new"))
+            |> Merge.whenMatchedUpdate (Some (fun ctx -> ctx.SourceCol "value" .!= ctx.TargetCol "value")) None
+            |> Merge.whenNotMatchedInsertAll
+
+        let result, counts = plan () |> Merge.executeEagerCounted Engine.Auto
+        use result = result
+        use plain = plan () |> Merge.executeEager Engine.Auto
+
+        // 2 deleted, 3 unchanged (no clause takes it), 4 inserted.
+        Assert.Equal({ Inserted = 1L; Updated = 0L; Deleted = 1L }, counts)
+        Assert.Equal(2L, counts.Affected)
+        Assert.Equal<int64 list>(plain.["key"].ToArray<int64>() |> List.ofArray, result.["key"].ToArray<int64>() |> List.ofArray)
+
+    [<Fact>]
+    [<Trait("DataFrame", "Merge")>]
     member _.``DataFrame: Merge includeNulls = true`` () =
         let target = pl.dataframe [
             pl.series "id" [1;2;3];

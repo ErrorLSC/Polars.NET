@@ -288,7 +288,8 @@ public static class IcebergKernelWrite
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table is not one this writer writes, the merge is not valid for it, a
     /// table row is matched by more than one source row with an update of matched rows, or the commit failed.</exception>
-    internal static void Merge(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
+    /// <returns>The rows the clauses took, by kind.</returns>
+    internal static MergeRowCounts Merge(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
         string? branch = null, string? wapId = null) =>
         DualMode.Sync(MergeAsync(location, source, keys, clauses, canEvolve, cloud, async: false, default, branch, wapId));
 
@@ -298,7 +299,7 @@ public static class IcebergKernelWrite
     /// <param name="canEvolve">Whether a clause of whole rows evolves the table's schema (see <see cref="IcebergMerge.MergeAsync"/>).</param>
     /// <param name="branch">The branch merged into (null: <c>main</c>).</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
-    internal static async ValueTask MergeAsync(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
+    internal static async ValueTask<MergeRowCounts> MergeAsync(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
         CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -312,7 +313,7 @@ public static class IcebergKernelWrite
             using var target = new PathTarget(t.Store, table, t.Root);
             using DataFrameHandle rows = await CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
             source = null!;
-            await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, Branch(branch), StagedUnder(target, wapId)).ConfigureAwait(false);
+            return await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, Branch(branch), StagedUnder(target, wapId)).ConfigureAwait(false);
         }
         finally
         {

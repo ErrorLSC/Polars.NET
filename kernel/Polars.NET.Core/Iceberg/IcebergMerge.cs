@@ -43,7 +43,7 @@ internal static class IcebergMerge
     /// <returns>The snapshot committed; null when the merge changed nothing.</returns>
     /// <exception cref="IcebergException">A key or a column set is not the table's, a clause of rows not matched by the
     /// source reads the source, or a table row is matched by more than one source row with an update of matched rows.</exception>
-    public static Snapshot? Merge(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses,
+    public static MergeRowCounts Merge(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses,
         bool canEvolve = false) =>
         DualMode.Sync(MergeAsync(t, target, source, keys, clauses, canEvolve, async: false, default));
 
@@ -55,7 +55,8 @@ internal static class IcebergMerge
     /// lack fields (as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>).</param>
     /// <param name="branch">The branch merged into (its snapshot read, the snapshot committed to it).</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
-    public static async ValueTask<Snapshot?> MergeAsync(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys,
+    /// <returns>The rows the clauses took, by kind (none committed: all 0 but those of rows no clause changes).</returns>
+    public static async ValueTask<MergeRowCounts> MergeAsync(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys,
         IReadOnlyList<MergeClause> clauses, bool canEvolve, bool async, CancellationToken cancellationToken, string branch = "main", string? wapId = null)
     {
         if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
@@ -64,6 +65,8 @@ internal static class IcebergMerge
         bool bySource = clauses.Any(static c => c.Kind is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate);
         // The source columns that evolve the schema (as Spark's MERGE WITH SCHEMA EVOLUTION takes them).
         HashSet<string> evolving = canEvolve ? MergeEvolution.Columns(clauses, sourceColumns) : [];
+        // Counted by each attempt's plan: those of the attempt committed are given.
+        MergeRowCounts counts = MergeRowCounts.None;
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
@@ -88,8 +91,8 @@ internal static class IcebergMerge
             try
             {
                 SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
-                if (operation is null) return null;
-                return await operation.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
+                if (operation is not null) await operation.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
+                return counts;
             }
             catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
             {
@@ -137,6 +140,7 @@ internal static class IcebergMerge
                                                + "update of matched rows would take it more than once: make the source's keys unique among the rows that match.");
                 }
                 token.ThrowIfCancellationRequested();
+                counts = MergeJoin.Counts(Joined(), clauses);
 
                 // The table rows the clauses replace or delete, by data file; the rows they write (updated, inserted).
                 touched = IcebergMergeOnRead.PositionsOf(PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses,

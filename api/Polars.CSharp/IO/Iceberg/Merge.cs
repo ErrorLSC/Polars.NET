@@ -75,17 +75,18 @@ public sealed class IcebergMergeBuilder
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The merge is not valid for the table (a key or
     /// a column set is not its own, a clause of rows no source row matches reads the source), a table row is matched by
     /// more than one source row with an update of matched rows, or the commit failed.</exception>
-    public void Execute() => DualMode.Sync(ExecuteCore(async: false, default));
+    /// <returns>The table rows its clauses inserted, updated and deleted.</returns>
+    public MergeCounts Execute() => DualMode.Sync(ExecuteCore(async: false, default));
 
     /// <inheritdoc cref="Execute"/>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    public Task ExecuteAsync(CancellationToken cancellationToken = default) => ExecuteCore(async: true, cancellationToken).AsTask();
+    public Task<MergeCounts> ExecuteAsync(CancellationToken cancellationToken = default) => ExecuteCore(async: true, cancellationToken).AsTask();
 
-    private async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
+    private async ValueTask<MergeCounts> ExecuteCore(bool async, CancellationToken cancellationToken)
     {
         List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
             c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
-        await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false);
+        return MergeCounts.Of(await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false));
     }
 
     private IcebergMergeBuilder Add(MergeClauseKind kind, Func<MergeContext, Expr>? condition, Action<MergeSetterBuilder>? set)

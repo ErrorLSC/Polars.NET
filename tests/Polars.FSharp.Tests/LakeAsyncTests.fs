@@ -31,12 +31,13 @@ let ``Delta members awaited leave the table as the blocking ones`` () =
             first().WriteDelta(blocking)
             Delta.Delete(blocking, pl.col "id" .== pl.lit 1L)
             Delta.Update(blocking, [ ("price", pl.col "price" * pl.lit 2.0) ], predicate = (pl.col "id" .== pl.lit 3L))
-            source().MergeDeltaOrdered(blocking, mergeKeys = [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+            let counts = source().MergeDeltaOrdered(blocking, mergeKeys = [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
 
             do! first().WriteDeltaAsync(asynchronous)
             do! Delta.DeleteAsync(asynchronous, pl.col "id" .== pl.lit 1L)
             do! Delta.UpdateAsync(asynchronous, [ ("price", pl.col "price" * pl.lit 2.0) ], predicate = (pl.col "id" .== pl.lit 3L))
-            do! source().MergeDeltaOrdered(asynchronous, mergeKeys = [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync()
+            let! awaited = source().MergeDeltaOrdered(asynchronous, mergeKeys = [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync()
+            Assert.Equal(counts, awaited)
             let! detail = Delta.DetailAsync asynchronous
             let! scanned = LazyFrame.ScanDeltaAsync asynchronous
 
@@ -56,12 +57,13 @@ let ``Iceberg members awaited leave the table as the blocking ones, and a cancel
             first().WriteIceberg(blocking)
             Iceberg.Delete(blocking, pl.col "id" .== pl.lit 1L)
             Iceberg.Update(blocking, Map [ ("price", pl.col "price" * pl.lit 2.0) ], predicate = (pl.col "id" .== pl.lit 3L))
-            source().MergeIceberg(blocking, [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+            let counts = source().MergeIceberg(blocking, [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
 
             do! first().WriteIcebergAsync(asynchronous)
             do! Iceberg.DeleteAsync(asynchronous, pl.col "id" .== pl.lit 1L)
             do! Iceberg.UpdateAsync(asynchronous, Map [ ("price", pl.col "price" * pl.lit 2.0) ], predicate = (pl.col "id" .== pl.lit 3L))
-            do! source().MergeIceberg(asynchronous, [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync()
+            let! awaited = source().MergeIceberg(asynchronous, [ "id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync()
+            Assert.Equal(counts, awaited)
             let! scanned = LazyFrame.ScanIcebergAsync asynchronous
 
             Assert.Equal<(int64 * string * float) list>(expected, rows (DataFrame.ReadIceberg blocking))

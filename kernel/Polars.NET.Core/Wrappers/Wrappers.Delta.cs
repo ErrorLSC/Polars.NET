@@ -394,7 +394,8 @@ public readonly partial struct PolarsWrapper
     }
 
     /// <summary>Merges into the Delta table at <paramref name="path"/> with <paramref name="clauses"/> in order (consumed, as the source).</summary>
-    internal static async ValueTask DeltaMergeOrderedAsync(LazyFrameHandle sourceLf, string path, string[] mergeKeys, IReadOnlyList<Merging.MergeClause> clauses,
+    /// <returns>The rows the clauses took, by kind.</returns>
+    internal static async ValueTask<Merging.MergeRowCounts> DeltaMergeOrderedAsync(LazyFrameHandle sourceLf, string path, string[] mergeKeys, IReadOnlyList<Merging.MergeClause> clauses,
         bool canEvolve, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
     {
@@ -402,8 +403,9 @@ public readonly partial struct PolarsWrapper
         {
             throw new ArgumentException("Merge keys cannot be null or empty.", nameof(mergeKeys));
         }
-        await Delta.DeltaKernelMerge.MergeAsync(path, sourceLf, mergeKeys, clauses, canEvolve, new Storage.CloudArgs(cloudProvider, cloudRetries,
+        Delta.DeltaMergeResult merged = await Delta.DeltaKernelMerge.MergeAsync(path, sourceLf, mergeKeys, clauses, canEvolve, new Storage.CloudArgs(cloudProvider, cloudRetries,
             cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), async, cancellationToken).ConfigureAwait(false);
+        return new(merged.InsertedRows, merged.UpdatedRows, merged.DeletedRows);
     }
 
     public static ValueTask<LazyFrameHandle> DeltaReadCdcAsync(string path, long startVersion, long endVersion, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,

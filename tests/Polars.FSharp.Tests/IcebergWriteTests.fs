@@ -311,19 +311,23 @@ let ``MergeIceberg takes each row by the first clause that holds, with named col
     rows.WriteIceberg(table, properties = Map [ "write.merge.mode", "merge-on-read" ])
     use source = frame [ reading 1L "gone"; reading 2L "US"; reading 9L "new" ]
 
-    source
-        .MergeIceberg(table, [ "Id" ])
-        .WhenMatchedDelete(fun ctx -> ctx.SourceCol "Region" .== pl.lit "gone")
-        .WhenMatchedUpdate(set = SetterSpec.Explicit(Map [ "Region", pl.col ("Region" + "_src_tmp") ]))
-        .WhenNotMatchedInsert()
-        .WhenNotMatchedBySourceUpdate(SetterSpec.Dynamic(fun ctx -> Map [ "Region", ctx.TargetCol "Region" + pl.lit "!" ]), fun ctx -> ctx.TargetCol "Id" .== pl.lit 3L)
-        .Execute()
+    let counts =
+        source
+            .MergeIceberg(table, [ "Id" ])
+            .WhenMatchedDelete(fun ctx -> ctx.SourceCol "Region" .== pl.lit "gone")
+            .WhenMatchedUpdate(set = SetterSpec.Explicit(Map [ "Region", pl.col ("Region" + "_src_tmp") ]))
+            .WhenNotMatchedInsert()
+            .WhenNotMatchedBySourceUpdate(SetterSpec.Dynamic(fun ctx -> Map [ "Region", ctx.TargetCol "Region" + pl.lit "!" ]), fun ctx -> ctx.TargetCol "Id" .== pl.lit 3L)
+            .Execute()
+
+    // 1 deleted, 2 and 3 updated, 9 inserted; 4 no clause takes.
+    Assert.Equal({ Inserted = 1L; Updated = 2L; Deleted = 1L }, counts)
 
     Assert.Equal<(int64 * string) list>([ 2L, "US"; 3L, "eu!"; 4L, "eu"; 9L, "new" ], rowsOf table)
 
     // A source row that would update a table row two source rows match is refused.
     use repeated = frame [ reading 2L "a"; reading 2L "b" ]
-    Assert.Throws<IcebergException>(fun () -> repeated.MergeIceberg(table, [ "Id" ]).Execute()) |> ignore
+    Assert.Throws<IcebergException>(fun () -> repeated.MergeIceberg(table, [ "Id" ]).Execute() |> ignore) |> ignore
 
 [<Fact>]
 let ``ExpireSnapshots keeps the newest snapshots, and orphan files are found and removed`` () =
@@ -556,7 +560,7 @@ let ``Writes, deletes, updates and merges go to the branch they name and main st
     Iceberg.Delete(table, pl.col "Id" .== pl.lit 1L, branch = "dev")
     Iceberg.Update(table, Map [ "Region", pl.lit "ap" ], predicate = (pl.col "Id" .== pl.lit 2L), branch = "dev")
     use source = frame [ reading 3L "sa"; reading 4L "af" ]
-    source.MergeIceberg(table, [ "Id" ], branch = "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+    source.MergeIceberg(table, [ "Id" ], branch = "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute() |> ignore
     Iceberg.DeleteAsync(table, pl.col "Id" .== pl.lit 4L, branch = "dev").GetAwaiter().GetResult()
 
     use dev = DataFrame.ReadIceberg(table, reference = "dev")
@@ -589,7 +593,7 @@ let ``Writes staged under a write-audit-publish id stay off main until published
     let published = (Iceberg.Detail table).CurrentSnapshotId
     Iceberg.Update(table, Map [ "Region", pl.lit "ap" ], predicate = (pl.col "Id" .== pl.lit 2L), wapId = "u1")
     use merged = frame [ reading 7L "sa" ]
-    merged.MergeIceberg(table, [ "Id" ], wapId = "m1").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+    merged.MergeIceberg(table, [ "Id" ], wapId = "m1").WhenMatchedUpdate().WhenNotMatchedInsert().Execute() |> ignore
     use sunk = frame [ reading 8L "af" ]
     use sunkLazy = sunk.Lazy()
     sunkLazy.SinkIceberg(table, wapId = "s1")

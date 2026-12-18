@@ -88,6 +88,27 @@ internal static class MergeJoin
     /// <summary>Whether a joined row takes a clause (any).</summary>
     public static ExprHandle TakingAny() => PolarsWrapper.Gt(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(-1));
 
+    /// <summary>The rows of <paramref name="joined"/> (consumed; with <see cref="ClauseColumn"/>) the clauses take, by kind.</summary>
+    public static MergeRowCounts Counts(LazyFrameHandle joined, IReadOnlyList<MergeClause> clauses)
+    {
+        using DataFrameHandle totals = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(joined,
+        [
+            Taken(nameof(MergeRowCounts.Inserted), MergeClauseKind.NotMatchedInsert),
+            Taken(nameof(MergeRowCounts.Updated), MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate),
+            Taken(nameof(MergeRowCounts.Deleted), MergeClauseKind.MatchedDelete, MergeClauseKind.NotMatchedBySourceDelete),
+        ]), PlEngine.Auto);
+        return new(Read(nameof(MergeRowCounts.Inserted)), Read(nameof(MergeRowCounts.Updated)), Read(nameof(MergeRowCounts.Deleted)));
+
+        ExprHandle Taken(string name, params MergeClauseKind[] kinds) =>
+            PolarsWrapper.Alias(PolarsWrapper.Sum(EngineExprs.Int64(Taking(clauses, kinds))), name);
+
+        long Read(string name)
+        {
+            using SeriesHandle total = PolarsWrapper.DataFrameGetColumn(totals, name);
+            return PolarsWrapper.SeriesGetInt64Fast(total, 0);
+        }
+    }
+
     /// <summary>
     /// Refuses what Spark refuses of clauses: a column set that is not one of <paramref name="tableColumns"/> (or set twice
     /// by a clause); a clause of target rows no source row matches that reads source columns, or that updates without

@@ -307,7 +307,27 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
         }
     }
     // --- AST Compile Engine  ---
-    protected LazyFrame BuildAst()
+    protected LazyFrame BuildAst() => BuildAst(counted: false, out _);
+
+    /// <summary>
+    /// The merged rows and what the clauses did, from one run of the plan: the join both read is computed once.
+    /// </summary>
+    protected DataFrame Collect(Engine engine, out MergeCounts counts)
+    {
+        using LazyFrame rows = BuildAst(counted: true, out LazyFrame? tally);
+        using LazyFrame taken = tally!;
+        DataFrame[] collected = Pl.CollectAll([rows, taken], engine);
+        using DataFrame totals = collected[1];
+        counts = new(Convert.ToInt64(totals[0, 0]), Convert.ToInt64(totals[0, 1]), Convert.ToInt64(totals[0, 2]));
+        return collected[0];
+    }
+
+    /// <param name="counted">Whether to give <paramref name="counts"/> too.</param>
+    /// <param name="counts">
+    /// With <paramref name="counted"/>, one row of the rows the insert, update and delete clauses took (see
+    /// <see cref="MergeCounts"/>), over the joined rows before those deleted and those no clause takes are dropped.
+    /// </param>
+    private LazyFrame BuildAst(bool counted, out LazyFrame? counts)
     {
         if (_actions.Count == 0)
         {
@@ -357,6 +377,12 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
             actionExpr = Pl.When(cond).Then(action.ActionId).Otherwise(actionExpr);
         }
         joined = joined.WithColumns(actionExpr.Alias(_actionCol));
+        counts = counted
+            ? joined.Select(
+                Taken(MergeActionType.NotMatchedInsert).Alias(nameof(MergeCounts.Inserted)),
+                Taken(MergeActionType.MatchedUpdate, MergeActionType.NotMatchedBySourceUpdate).Alias(nameof(MergeCounts.Updated)),
+                Taken(MergeActionType.MatchedDelete, MergeActionType.NotMatchedBySourceDelete).Alias(nameof(MergeCounts.Deleted)))
+            : null;
 
         // Column-level Update Arbitration
         var updateExprs = new List<IntoExprColumn>(allCols.Count);
@@ -417,6 +443,13 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
             srcVal,
             _actionCol
         );
+
+        // The rows the clauses of these kinds took.
+        Expr Taken(params MergeActionType[] kinds) =>
+            _actions.Where(a => kinds.Contains(a.Type))
+                .Aggregate(Pl.Lit(false), (any, a) => any | (Pl.Col(_actionCol) == a.ActionId))
+                .Cast(DataType.Int64)
+                .Sum();
     }
     /// <summary>
     /// Returns a formatted string describing the high-level logical merge plan.
@@ -591,6 +624,18 @@ public class DataFrameMergeBuilder : MergeBuilderBase<DataFrameMergeBuilder>
         _tgtSchemaCache = _target.Schema.ToFrozenDictionary();
         ValidateMergePhase();
         return BuildAst().Collect(engine);
+    }
+
+    /// <summary>
+    /// Executes the merge operation eagerly and returns a materialized DataFrame, with the rows its clauses inserted,
+    /// updated and deleted.
+    /// </summary>
+    public DataFrame Execute(out MergeCounts counts, Engine engine = Engine.Auto)
+    {
+        _srcSchemaCache = _source.CollectSchema().ToFrozenDictionary();
+        _tgtSchemaCache = _target.Schema.ToFrozenDictionary();
+        ValidateMergePhase();
+        return Collect(engine, out counts);
     }
 
 }

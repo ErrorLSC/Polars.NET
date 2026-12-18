@@ -359,12 +359,13 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The merge is not valid for the table, or the commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    internal void Merge(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
+    /// <returns>The rows the clauses took, by kind.</returns>
+    internal MergeRowCounts Merge(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
         string? branch = null, string? wapId = null) =>
         DualMode.Sync(MergeAsync(ns, table, source, keys, clauses, canEvolve, cloud, async: false, default, branch, wapId));
 
     /// <inheritdoc cref="Merge"/>
-    internal async ValueTask MergeAsync(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
+    internal async ValueTask<MergeRowCounts> MergeAsync(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
         CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -376,7 +377,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             using var target = new RestTarget(_client, ns, table, loaded);
             using DataFrameHandle rows = await IcebergKernelWrite.CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
             source = null!;
-            await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+            return await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, IcebergKernelWrite.Branch(branch),
                 IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
         }
         catch (Exception e) when (Denied(e))

@@ -312,7 +312,8 @@ public readonly partial struct PolarsWrapper
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
     }
 
-    internal static void CatalogMergeOrdered(CatalogHandle handle, string catalogName, string schemaName, string tableName, LazyFrameHandle sourceLf,
+    /// <returns>The rows the clauses took, by kind.</returns>
+    internal static Merging.MergeRowCounts CatalogMergeOrdered(CatalogHandle handle, string catalogName, string schemaName, string tableName, LazyFrameHandle sourceLf,
         string[] mergeKeys, IReadOnlyList<Merging.MergeClause> clauses, bool can_evolve, PlCloudProvider cloudProvider, nuint cloudRetries,
             ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys,
                 string[]? cloudValues) =>
@@ -321,7 +322,7 @@ public readonly partial struct PolarsWrapper
                 default));
 
     /// <inheritdoc cref="CatalogMergeOrdered"/>
-    internal static async ValueTask CatalogMergeOrderedAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
+    internal static async ValueTask<Merging.MergeRowCounts> CatalogMergeOrderedAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         LazyFrameHandle sourceLf, string[] mergeKeys, IReadOnlyList<Merging.MergeClause> clauses, bool can_evolve, PlCloudProvider cloudProvider,
             nuint cloudRetries, ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl,
                 string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken)
@@ -330,7 +331,7 @@ public readonly partial struct PolarsWrapper
             cloudKeys, cloudValues,
             null, allowMissing: false, async, cancellationToken).ConfigureAwait(false);
         using CatalogTable access = resolved!.Entered();
-        await DeltaMergeOrderedAsync(sourceLf, access.Location, mergeKeys, clauses, can_evolve, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+        return await DeltaMergeOrderedAsync(sourceLf, access.Location, mergeKeys, clauses, can_evolve, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
     }
 

@@ -191,8 +191,8 @@ let ``A blocking merge runs its body on the caller's thread`` () =
                     threads.Add Environment.CurrentManagedThreadId
                     Map [ "Price", ctx.SourceCol "Price" ])
 
-            frame().MergeDeltaOrdered(delta, mergeKeys = [ "Id" ]).WhenMatchedUpdate(set = set).Execute()
-            frame().MergeIceberg(iceberg, [ "Id" ]).WhenMatchedUpdate(set = set).Execute()
+            frame().MergeDeltaOrdered(delta, mergeKeys = [ "Id" ]).WhenMatchedUpdate(set = set).Execute() |> ignore
+            frame().MergeIceberg(iceberg, [ "Id" ]).WhenMatchedUpdate(set = set).Execute() |> ignore
             Assert.Equal<int list>([ Environment.CurrentManagedThreadId; Environment.CurrentManagedThreadId ], List.ofSeq threads)
             Assert.False posted.IsCompleted))
 

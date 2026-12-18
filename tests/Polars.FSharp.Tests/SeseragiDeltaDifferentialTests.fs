@@ -155,6 +155,7 @@ let ``Kernel agrees after merge and optimize`` () =
               .WhenMatchedUpdate(Delta.Source "price" .> Delta.Target "price")
               .WhenNotMatchedInsert(pl.lit true)
               .Execute()
+        |> ignore
 
         Delta.Optimize(path, targetSizeMb = 128L) |> ignore
 
