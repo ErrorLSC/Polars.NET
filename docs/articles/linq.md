@@ -640,6 +640,34 @@ let mergedDf =
 >     .ToDataFrame();
 > ```
 
+The rows the merge's clauses inserted, updated and deleted come with its rows from `ToDataFrame(out MergeCounts counts)`,
+`ToList(out ..)` or (for the untyped builder) `Execute(out ..)`, counted as SQL's `MERGE` counts them: a row an update clause
+takes is updated whether or not its values change, a row no clause takes is not counted. The join they read runs once.
+F#'s `Merge.executeEagerCounted` gives both as a pair; a merge into a Delta or Iceberg table returns them from `Execute()`.
+
+::: code-group
+
+```csharp [C#]
+using DataFrame current = table.Merge(latest, t => t.Id, s => s.Id)
+    .WhenMatched((t, s) => t.Price != s.Price, then => then.Update()) // only rows whose price changed
+    .WhenNotMatchedByTarget(then => then.Insert())
+    .ToDataFrame(out MergeCounts counts);
+
+Console.WriteLine($"{counts.Inserted} new, {counts.Updated} changed");
+```
+
+```fsharp [F#]
+let current, counts =
+    targetDf.Merge(sourceDf, pl.col "Id")
+    |> Merge.whenMatchedUpdate (Some(fun ctx -> ctx.SourceCol "Price" .!= ctx.TargetCol "Price")) None
+    |> Merge.whenNotMatchedInsertAll
+    |> Merge.executeEagerCounted Engine.Auto
+
+printfn "%d new, %d changed" counts.Inserted counts.Updated
+```
+
+:::
+
 ### Direct In-Memory Collection Merge (`List<T>.Merge(...)`)
 
 The strongly-typed `Merge` builder can also be initiated directly on standard in-memory collections (`List<T>`, arrays, `IEnumerable<T>`), merging against another in-memory list or a Polars queryable:

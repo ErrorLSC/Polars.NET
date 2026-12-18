@@ -395,7 +395,7 @@ Iceberg.CreateBranch(table, "dev", minSnapshotsToKeep = 5)
 
 // Staged on dev: main does not see them.
 let fixes = DataFrame.ofRecords [ { Id = 42L; Region = "eu"; Value = 17.5 } ]
-fixes.MergeIceberg(table, [ "Id" ], branch = "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+let merged = fixes.MergeIceberg(table, [ "Id" ], branch = "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
 Iceberg.Delete(table, pl.col "Value" .< pl.lit 0.0, branch = "dev")
 let staged = DataFrame.ReadIceberg(table, reference = "dev")
 
@@ -555,13 +555,14 @@ var corrections = DataFrame.From<Correction>([
     new(2, "north", new DateTime(2026, 3, 2, 9, 30, 0), 0, true),
     new(20, "east", new DateTime(2026, 3, 4, 9, 0, 0), 8.0, false),
 ]);
-corrections.MergeIceberg("./lake/readings", ["Id"])
+MergeCounts counts = corrections.MergeIceberg("./lake/readings", ["Id"])
     .WhenMatchedDelete(m => m.Source("Retracted"))
     .WhenMatchedUpdate(set: s => s.Set("Value", m => m.Source("Value")))
     .WhenNotMatchedInsert(set: s => s
         .Set("Id", m => m.Source("Id")).Set("Site", m => m.Source("Site"))
         .Set("At", m => m.Source("At")).Set("Value", m => m.Source("Value")))
     .Execute();
+Console.WriteLine($"{counts.Inserted} inserted, {counts.Updated} updated, {counts.Deleted} deleted");
 
 record Correction(long Id, string Site, DateTime At, double Value, bool Retracted);
 ```
@@ -582,15 +583,20 @@ let corrections =
         { Id = 2L; Site = "north"; At = DateTime(2026, 3, 2, 9, 30, 0); Value = 0.0; Retracted = true }
         { Id = 20L; Site = "east"; At = DateTime(2026, 3, 4, 9, 0, 0); Value = 8.0; Retracted = false } ]
 
-corrections
-    .MergeIceberg("./lake/readings", [ "Id" ])
-    .WhenMatchedDelete(fun m -> m.SourceCol "Retracted")
-    .WhenMatchedUpdate(set = SetterSpec.Dynamic(fun m -> Map [ ("Value", m.SourceCol "Value") ]))
-    .WhenNotMatchedInsert(set = SetterSpec.Dynamic(fun m -> Map [ for c in [ "Id"; "Site"; "At"; "Value" ] -> c, m.SourceCol c ]))
-    .Execute()
+let counts =
+    corrections
+        .MergeIceberg("./lake/readings", [ "Id" ])
+        .WhenMatchedDelete(fun m -> m.SourceCol "Retracted")
+        .WhenMatchedUpdate(set = SetterSpec.Dynamic(fun m -> Map [ ("Value", m.SourceCol "Value") ]))
+        .WhenNotMatchedInsert(set = SetterSpec.Dynamic(fun m -> Map [ for c in [ "Id"; "Site"; "At"; "Value" ] -> c, m.SourceCol c ]))
+        .Execute()
+
+printfn "%d inserted, %d updated, %d deleted" counts.Inserted counts.Updated counts.Deleted
 ```
 
 :::
+
+`Execute` (and `ExecuteAsync`) returns the rows the merge's clauses inserted, updated and deleted, as SQL's `MERGE` counts them (`MergeCounts`: `Inserted`, `Updated`, `Deleted`, `Affected`). A row an update clause takes counts as updated whether or not its values change; a row no clause takes is not counted.
 
 In C#, `Iceberg.Table<T>(location)` (and `IcebergRestCatalog.Table<T>(ns, table)`) names a table by the type of its rows; its `Merge` takes a source of any rows (a list, an array, a LINQ query over a frame) and key selectors, and the clauses are lambdas over those types, compiled to the engine as LINQ queries are. Keys may have different names on the two sides. A clause of whole rows (`m.Update()`, `n.Insert()`, or no clause) sets the table's columns the source's type has: the others keep their values in an update and take their write defaults in an insert. The rules above apply:
 

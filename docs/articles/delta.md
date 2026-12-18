@@ -306,7 +306,7 @@ Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANS
 var sourceBatch = DataFrame.From<IncomingReading>([new(2, "A", 85.0, false), new(4, "B", 95.5, true), new(5, "C", 33.1, false)]);
 
 // Chain merge actions in strict evaluation order
-sourceBatch.MergeDeltaOrdered(
+MergeCounts counts = sourceBatch.MergeDeltaOrdered(
     path: "./lake/devices",
     mergeKeys: ["Id"],
     canEvolve: true // Enable automatic schema evolution
@@ -323,6 +323,8 @@ sourceBatch.MergeDeltaOrdered(
 // 4. Atomically commit the transaction
 .Execute();
 
+Console.WriteLine($"{counts.Inserted} inserted, {counts.Updated} updated, {counts.Deleted} deleted");
+
 record IncomingReading(int Id, string Device, double Reading, bool IsDeleted);
 ```
 
@@ -335,14 +337,19 @@ let sourceBatch =
         pl.series "IsDeleted" [ false; true; false ]
     ]
 
-sourceBatch.MergeDeltaOrdered("./lake/devices", [| "Id" |], canEvolve = true)
-    .WhenMatchedDelete(Delta.Source("IsDeleted") .== pl.lit true)
-    .WhenMatchedUpdate(Delta.Source("Reading") .> Delta.Target("Reading"))
-    .WhenNotMatchedInsert()
-    .Execute()
+let counts =
+    sourceBatch.MergeDeltaOrdered("./lake/devices", [| "Id" |], canEvolve = true)
+        .WhenMatchedDelete(Delta.Source("IsDeleted") .== pl.lit true)
+        .WhenMatchedUpdate(Delta.Source("Reading") .> Delta.Target("Reading"))
+        .WhenNotMatchedInsert()
+        .Execute()
+
+printfn "%d inserted, %d updated, %d deleted" counts.Inserted counts.Updated counts.Deleted
 ```
 
 :::
+
+`Execute` (and `ExecuteAsync`) returns the rows the merge's clauses inserted, updated and deleted, as SQL's `MERGE` counts them (`MergeCounts`: `Inserted`, `Updated`, `Deleted`, `Affected`): those its commit records as `numTargetRowsInserted`, `numTargetRowsUpdated` and `numTargetRowsDeleted`. A row an update clause takes counts as updated whether or not its values change; a row no clause takes is not counted.
 
 Clauses can name the columns they set, as SQL `UPDATE SET col = …` and `INSERT (cols) VALUES (…)`; values see both sides. `WhenNotMatchedBySourceUpdate` updates the target rows no source row matches, from the target's columns only (it reads the whole table). A column a clause gives no value keeps the target's value in an update, and takes its default (else null, or an identity column's next value) in an insert; generated columns are computed from the new row, and checked where a clause sets them:
 
@@ -371,11 +378,12 @@ let readings =
         pl.series "Reading" [ 86.5; 12.0 ]
     ]
 
-readings.MergeDeltaOrdered("./lake/devices", [| "Id" |])
-    .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("Reading", m.SourceCol "Reading") ]))
-    .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("Id", m.SourceCol "Id"); ("Reading", m.SourceCol "Reading") ]))
-    .WhenNotMatchedBySourceUpdate(SetterSpec.Explicit(Map [ ("IsDeleted", pl.lit true) ]), (fun m -> m.TargetCol "Reading" .< pl.lit 0.0))
-    .Execute()
+let counts =
+    readings.MergeDeltaOrdered("./lake/devices", [| "Id" |])
+        .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("Reading", m.SourceCol "Reading") ]))
+        .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("Id", m.SourceCol "Id"); ("Reading", m.SourceCol "Reading") ]))
+        .WhenNotMatchedBySourceUpdate(SetterSpec.Explicit(Map [ ("IsDeleted", pl.lit true) ]), (fun m -> m.TargetCol "Reading" .< pl.lit 0.0))
+        .Execute()
 ```
 
 :::

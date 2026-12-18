@@ -259,6 +259,7 @@ F# developers have three complementary styles that interoperate seamlessly:
   - C# Fluent: `targetDf.Merge(sourceDf, "Id").WhenMatchedUpdate(...).Execute()`.
   - C# Strongly-Typed LINQ: `targetQuery.Merge(sourceQuery, t => t.Id, s => s.Id).WhenMatched((t, s) => ...).ToDataFrame()`.
   - F# Pipeline Functions: `target.Merge(source, pl.col "id") |> Merge.whenMatchedUpdateAll |> Merge.executeEager`.
+  - Rows inserted/updated/deleted (`MergeCounts`): frame merges `ToDataFrame(out MergeCounts counts)` / `ToList(out ..)` / `Execute(out ..)`, F# `Merge.executeEagerCounted` (a pair); Delta and Iceberg merges return them from `Execute()` / `ExecuteAsync()`.
 
 ---
 
