@@ -126,4 +126,53 @@ public class LinqAsOfOrderTests
 
         Assert.Equal([expected], values);
     }
+
+    // Sides larger than the engine's batches, shuffled: the sorts and the outer's order hold across them.
+    [Theory]
+    [InlineData(AsofStrategy.Backward)]
+    [InlineData(AsofStrategy.Forward)]
+    [InlineData(AsofStrategy.Nearest)]
+    public void Large_Shuffled_Sides_By_Group(AsofStrategy strategy)
+    {
+        const int rows = 200_000;
+        var random = new Random(2026);
+        string[] groups = [.. Enumerable.Range(0, 50).Select(g => $"g{g}")];
+        var outer = Enumerable.Range(0, rows).Select(i => new AsOfProbe(i, groups[random.Next(groups.Length)], 2L * random.Next(0, 8_200))).ToArray();
+        var inner = Enumerable.Range(0, rows)
+            .Select(i => new AsOfChange(groups[i % groups.Length], 1L + 4 * (i / groups.Length), i))
+            .OrderBy(_ => random.Next())
+            .ToArray();
+
+        var byGroup = inner.GroupBy(c => c.K).ToDictionary(g => g.Key, g => g.OrderBy(c => c.At).ToArray());
+        var expected = outer.Select(o => new { o.Id, Value = Match(o, byGroup[o.K], strategy) }).ToList();
+
+        var query = outer.AsPolarsQueryable()
+            .JoinAsOf(inner, o => o.At, c => c.At, o => o.K, c => c.K, (o, c) => new { o.Id, Value = c == null ? -1 : c.Value }, strategy: strategy);
+        Assert.Contains("100% Native Pushdown", query.Explain());
+        Assert.Equal(expected, query.ToList());
+
+        var sum = outer.AsPolarsQueryable()
+            .JoinAsOf(inner, o => o.At, c => c.At, o => o.K, c => c.K, (o, c) => c == null ? -1L : c.Value, strategy: strategy)
+            .Sum();
+        Assert.Equal(expected.Sum(e => e.Value), sum);
+
+        static long Match(AsOfProbe o, AsOfChange[] sorted, AsofStrategy strategy)
+        {
+            var (lo, hi) = (0, sorted.Length);
+            while (lo < hi)
+            {
+                var mid = (lo + hi) / 2;
+                if (sorted[mid].At < o.At) lo = mid + 1; else hi = mid;
+            }
+            // Keys are odd and the outer's even: sorted[lo] is the first after, sorted[lo - 1] the last before.
+            long? before = lo > 0 ? sorted[lo - 1].At : null, after = lo < sorted.Length ? sorted[lo].At : null;
+            var pick = strategy switch
+            {
+                AsofStrategy.Backward => before is null ? -1 : lo - 1,
+                AsofStrategy.Forward => after is null ? -1 : lo,
+                _ => before is null ? (after is null ? -1 : lo) : after is null ? lo - 1 : (o.At - before <= after - o.At ? lo - 1 : lo),
+            };
+            return pick < 0 ? -1 : sorted[pick].Value;
+        }
+    }
 }
