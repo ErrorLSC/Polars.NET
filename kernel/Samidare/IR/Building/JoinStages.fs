@@ -867,11 +867,21 @@ module internal JoinStages =
                         Strategy = strategy
                         Tolerance = tolerance
                         AllowEq = true
-                        CheckSorted = true
+                        CheckSorted = false
                         Suffix = Some uniqueSuffix
                         Coalesce = JoinKeyCoalescing.KeepBoth
                     }
-                let asOfPlan = LogicalPlan.JoinAsOf(state.Plan, rightPlan, spec)
+                // The engine searches both sides by their key, so it needs them in key order; a query's sequences hold
+                // no order, and by groups it cannot even check one (a wrong match, without a word). Both are sorted
+                // (stably: of equal inner keys the last one before, the first one after, as they came), and the outer
+                // rows return to their order after.
+                let asOfPlan =
+                    let ascending (key: ScalarExpr) = [ { Expr = key; Descending = false; NullsLast = false } ]
+                    let position = CompilationScope.Current.FreshName "outer"
+                    let outer = LogicalPlan.Sort(LogicalPlan.WithRowIndex(state.Plan, position, Some 0u), ascending leftOn)
+                    let joined = LogicalPlan.JoinAsOf(outer, LogicalPlan.Sort(rightPlan, ascending rightOn), spec)
+                    let columns = (SchemaInference.inferPlanSchema (LogicalPlan.JoinAsOf(state.Plan, rightPlan, spec))).ColumnNames
+                    LogicalPlan.Project(LogicalPlan.Sort(joined, ascending (ScalarExpr.Column position)), columns |> List.map (fun c -> c, ScalarExpr.Column c))
                 let leftScope = outerKey.Parameters.[0].Name
                 let rightScope =
                     match resSelOpt with
