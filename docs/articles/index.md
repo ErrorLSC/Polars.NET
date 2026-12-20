@@ -23,6 +23,9 @@ Welcome to the Polars.NET documentation and user guides. Here you will find quic
 - [LINQ & Query Expressions](/articles/linq) - Execution tiers, managed UDF pushdown, the BCL mapping tables, query settings, the IR optimizer, and F# `query { ... }` computation expressions.
 - [LINQ Semantics Contract](/articles/linq-semantics) - The normative rules for nulls, NaN, arithmetic, strings, ordering and joins that every query plan follows.
 
+## Example Application
+- [QMS](https://github.com/ErrorLSC/QMS) - A supply planning system whose core queries are all LINQ: an Apache Iceberg lake and SQLite, ASP.NET Core Minimal APIs, and a Blazor frontend.
+
 ## Interoperability & Platform
 - [Ecosystem & Native Interop](/articles/interop) - Native runtime package distribution, Arrow C Data Interface, ADBC, ADO.NET, ML.NET DataView, and Tensors.
 

@@ -518,6 +518,39 @@ var report = df.AsQueryable<Sale>()
 
 Each operator also has a form without a result selector, such as `.Cube().Select(g => new { g.Key.Category, Total = g.Sum(s => s.Amount) })` or `from g in q.Cube() select ...`. That form returns a `GroupingSetsQuery<TKey, TSource>`, whose only operation is `Select`, so the projection has to come right after the operator. Filter, sort or page after that `Select`.
 
+### As-of Joins (`JoinAsOf`)
+
+`JoinAsOf` gives each outer row the nearest inner row by a key such as a time, where an equal key is not to be expected: the last quote before each trade, the next change after a date. The second pair of selectors, if given, limits the match to inner rows of the same group:
+
+```csharp
+using Polars.CSharp;
+using Polars.CSharp.Linq;
+
+Trade[] trades = [new("A", 10, 100), new("B", 12, 50), new("A", 2, 30)];
+Quote[] quotes = [new("A", 9, 1.5), new("A", 5, 1.4), new("B", 20, 2.0)];
+
+var priced = trades.AsPolarsQueryable()
+    .JoinAsOf(quotes,
+        t => t.Time, q => q.Time,       // the nearest key
+        t => t.Symbol, q => q.Symbol,   // of the same group
+        (t, q) => new { t.Symbol, t.Time, Price = q == null ? (double?)null : q.Price },
+        tolerance: 5,
+        strategy: AsofStrategy.Backward);
+
+foreach (var row in priced) Console.WriteLine(row);
+// { Symbol = A, Time = 10, Price = 1.5 }
+// { Symbol = B, Time = 12, Price =  }
+// { Symbol = A, Time = 2, Price =  }
+
+record Trade(string Symbol, long Time, int Quantity);
+record Quote(string Symbol, long Time, double Price);
+```
+
+* `Backward` (the default) takes the last inner key at or before the outer key, `Forward` the first at or after it, `Nearest` the closest. `tolerance` is the greatest distance allowed (a number, a `TimeSpan`, or text such as `"2h"`).
+* Every outer row comes back once, in the outer's order. Where nothing matches, the inner row is null.
+* Neither side has to be sorted: the query sorts both by their key. (`DataFrame.JoinAsOf` and `LazyFrame.JoinAsOf` expect sorted input.)
+* An equal key matches. For keys strictly before, lower the outer key by its smallest step: `t => t.Time - 1`.
+
 ---
 
 ## 6. The Bidirectional Escape Hatch

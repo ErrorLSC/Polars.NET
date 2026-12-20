@@ -22,6 +22,8 @@ features:
     details: Fluent API, LINQ query provider, C# 12 collection expressions, alongside native F# pipeline combinators and query computation expressions.
   - title: Deep Ecosystem Interoperability
     details: Seamless bridges to Arrow C Data Interface, ADBC, ADO.NET DbDataReader, ML.NET IDataView, TorchSharp / System.Numerics Tensor, and IAsyncEnumerable.
+  - title: Lakehouse in Managed Code
+    details: Delta Lake and Apache Iceberg tables read, written, merged and maintained from .NET, on local disks and cloud object stores, with no JVM and no Spark.
 ---
 
 ## Unified Across Paradigms
@@ -134,9 +136,17 @@ let result =
 | **Query Optimization**| None (client-side execution) | Logical plan optimization, Predicate & Projection pushdown |
 | **Out-of-Core Processing** | Out of Memory (OOM) on large files | Streaming engine & Chunked memory |
 | **Language Paradigms** | Basic C# collection methods | C# Fluent API, F# Pipelines, C# LINQ, and F# Query CE |
-| **Lakehouse & Big Data** | Requires Spark / JVM wrappers | Native Delta Lake ACID storage, ADBC, & Arrow IPC |
+| **Lakehouse & Big Data** | Requires Spark / JVM wrappers | Delta Lake and Apache Iceberg read and written in managed code, ADBC, & Arrow IPC |
 
 Ready to build blazingly fast data pipelines? Read the [Quick Start Guide](/articles/quickstart) or explore the [Core Concepts](/articles/expressions).
+
+---
+
+## Showcase: QMS
+
+[QMS](https://github.com/ErrorLSC/QMS) is an open-source supply planning system for a spare parts business, the demo project of Polars.NET and its proving ground. All its core queries are LINQ, run by the native engine, over an Apache Iceberg lake and SQLite, behind ASP.NET Core Minimal APIs and a Blazor frontend. One command makes an invented business to try it on.
+
+[![QMS: the warehouse week by week, on its test data](https://raw.githubusercontent.com/ErrorLSC/QMS/main/docs/images/warehouse.png)](https://github.com/ErrorLSC/QMS)
 
 ---
 
