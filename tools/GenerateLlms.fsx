@@ -27,7 +27,7 @@ let llmsTxtContent =
 Polars.NET provides idiomatic, zero-copy bindings across multiple .NET programming paradigms:
 - **Polars.CSharp**: Object-oriented Fluent API, C# 12 collection expressions, and disposable lifetime management.
 - **Polars.FSharp**: Functional pipeline combinators (`pl.*`), sequence modules, and zero-allocation struct enumerators (`series.As<'T>()`, `df.Rows<'T>()`).
-- **Polars.NET.Linq**: Native LINQ Query Provider compiling C# LINQ syntax and F# `query {{ }}` computation expressions into an optimized logical plan that runs as a native Rust Polars `LazyFrame`, with .NET null, NaN and arithmetic semantics. Runs all 22 TPC-H and 99 TPC-DS queries natively.
+- **LINQ provider** (`Polars.CSharp.Linq`, part of Polars.NET.Core; there is no separate package): Native LINQ Query Provider compiling C# LINQ syntax and F# `query {{ }}` computation expressions into an optimized logical plan that runs as a native Rust Polars `LazyFrame`, with .NET null, NaN and arithmetic semantics. Runs all 22 TPC-H and 99 TPC-DS queries natively.
 - **Polars.NET.Core**: Low-level FFI bridges, Arrow C Data Interface interop, and native Lakehouse storage engines.
 
 ## Core Concepts & Getting Started
@@ -40,7 +40,7 @@ Polars.NET provides idiomatic, zero-copy bindings across multiple .NET programmi
 - [Delta Lake & ACID Lakehouse]({baseUrl}/articles/delta): Managed Delta kernel (checked against Spark): ACID transactions, Time Travel, metadata history, file vacuuming/compaction, Change Data Feed, and SQL MERGE.
 - [Delta Lake: Advanced Table Features]({baseUrl}/articles/delta-advanced): Identity columns, row tracking, liquid clustering, and column changes (rename, drop, type widening).
 - [Delta Lake: Compatibility & Known Limitations]({baseUrl}/articles/delta-limitations): Supported table features, what cannot be written yet, and deliberate differences from Spark.
-- [Apache Iceberg Tables]({baseUrl}/articles/iceberg): Managed Iceberg kernel (checked against Spark and pyiceberg): reads of format versions 1 to 3 with deletes and pruning, v2 writes (append, overwrite, overwrite by predicate or partition, delete, update and merge, copy-on-write or merge-on-read), time travel, snapshots, and REST catalogs.
+- [Apache Iceberg Tables]({baseUrl}/articles/iceberg): Managed Iceberg kernel (checked against Spark and pyiceberg): reads of format versions 1 to 3 with deletes and pruning, v2 and v3 writes (append, overwrite, overwrite by predicate or partition, delete, update and merge, copy-on-write or merge-on-read), time travel, snapshots, and REST catalogs.
 
 ## Language Paradigms & Idioms
 
@@ -49,6 +49,10 @@ Polars.NET provides idiomatic, zero-copy bindings across multiple .NET programmi
 - [LINQ & Query Computation Expressions]({baseUrl}/articles/linq): C# LINQ and F# `query {{ }}` compiled to native plans, managed UDF pushdown, the mapped BCL table, query settings (`UseRelationalNulls`, `AllowUnstableOrdering`, `DisallowUdfPushdown`) and the IR optimizer.
 - [LINQ Semantics Contract]({baseUrl}/articles/linq-semantics): Normative rules for nulls, NaN, arithmetic, strings, ordering and joins that every query plan follows.
 - [Ecosystem & Native Interop]({baseUrl}/articles/interop): Zero-copy Apache Arrow C Data Interface, Arrow Flight, ADBC, ADO.NET DbDataReader ingestion, ML.NET `IDataView`, TorchSharp / System.Numerics Tensor bridges, off-heap `NativeBuffer` writes (`WriteIpcStreamNativeMemory` and siblings), and `PipeWriter` streaming.
+
+## Example Application
+
+- [QMS](https://github.com/ErrorLSC/QMS): Open-source supply planning system whose core queries are all Polars.NET LINQ, over an Apache Iceberg lake and SQLite, with ASP.NET Core Minimal APIs and a Blazor frontend.
 
 ## Complete Context & LLM Ingestion
 

@@ -1,6 +1,6 @@
 # Polars.NET LINQ (`Polars.CSharp.Linq`) & F# Query CE (`Polars.FSharp.Query`)
 
-Polars.NET includes a full expression-tree compiler (`Polars.NET.Linq`, built on `Kaminari.Samidare`) that compiles C# `IQueryable<T>` pipelines and F# `query { }` computation expressions into a logical plan (IR), optimizes it, and runs it as a native Rust Polars `LazyFrame`, with query plan caching, subquery decorrelation, and zero-allocation Arrow row materialization. All 22 TPC-H and 99 TPC-DS queries are written as LINQ in the test suite and run without client-side fallback. Results follow .NET semantics, not SQL semantics, unless a setting says otherwise: see [Section 7](#7-semantics-cheat-sheet).
+Polars.NET includes a full expression-tree compiler (in `Polars.NET.Core`, built on `Kaminari.Samidare`) that compiles C# `IQueryable<T>` pipelines and F# `query { }` computation expressions into a logical plan (IR), optimizes it, and runs it as a native Rust Polars `LazyFrame`, with query plan caching, subquery decorrelation, and zero-allocation Arrow row materialization. All 22 TPC-H and 99 TPC-DS queries are written as LINQ in the test suite and run without client-side fallback. Results follow .NET semantics, not SQL semantics, unless a setting says otherwise: see [Section 7](#7-semantics-cheat-sheet).
 
 ---
 
@@ -55,7 +55,7 @@ Polars.NET includes a full expression-tree compiler (`Polars.NET.Linq`, built on
 2. **Mapped BCL members**: see [Section 6](#6-mapped-bcl-members). Anything else that reads row values runs as a managed UDF.
 3. **Joins & Set Operations**:
    - Inner `Join`, multi-key `Join` (`on new { a.K1, a.K2 } equals new { b.K1, b.K2 }`), `GroupJoin` + `DefaultIfEmpty()` (compiled to native Polars **Left Outer Join**), Cross Join (multiple `from` / `for` clauses), `Zip`, `Concat`, `Union`, `Distinct`, `DistinctBy`, `Except`, `Intersect`.
-   - `.JoinAsOf(...)` on `IQueryable`. There is no `.SemiJoin(...)` or `.AntiJoin(...)` on `IQueryable`: write a semi-join as `.Where(a => others.Any(b => b.K == a.K))` and an anti-join as `.Where(a => !others.Any(b => b.K == a.K))`, or use `lf.Join(other, on, JoinType.Semi)` / `JoinType.Anti` on a `LazyFrame`. The .NET 11 `LeftJoin`, `RightJoin` and `FullJoin` operators are translated, with or without a result selector.
+   - `.JoinAsOf(...)` on `IQueryable` (neither side has to be sorted). There is no `.SemiJoin(...)` or `.AntiJoin(...)` on `IQueryable`: write a semi-join as `.Where(a => others.Any(b => b.K == a.K))` and an anti-join as `.Where(a => !others.Any(b => b.K == a.K))`, or use `lf.Join(other, on, JoinType.Semi)` / `JoinType.Anti` on a `LazyFrame`. The .NET 11 `LeftJoin`, `RightJoin` and `FullJoin` operators are translated, with or without a result selector.
 4. **GroupBy, Having, Window Functions & Correlated Subqueries**:
    - `GroupBy` followed by `.Where(g => g.Sum(...) > X)` (compiled to native Polars `Having`), `.Select(...)` with `Count`, `LongCount`, `Sum`, `Average`, `Min`, `Max`, `First`, `Last`, `MinBy`, `MaxBy`, `.ToList()` / `.ToArray()` (compiled to native Polars `Implode` list aggregation!).
    - Correlated subqueries inside `Select` or `Where` (e.g. `orders.Where(o => o.CustomerId == c.Id).Sum(o => o.Amount)`) are automatically decorrelated into native Polars joins!

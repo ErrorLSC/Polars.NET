@@ -2,7 +2,7 @@
 name: polars-dotnet
 description: >-
   Idiomatic usage guide, architecture routing, and anti-hallucination reference for Polars.NET
-  (Polars.CSharp, Polars.FSharp, and Polars.NET.Linq). Use this skill whenever writing, reviewing,
+  (Polars.CSharp, Polars.FSharp, and the LINQ provider). Use this skill whenever writing, reviewing,
   migrating, or debugging Polars.NET code, DataFrame/LazyFrame/Expr/Series pipelines, C# LINQ
   queries, or F# query computation expressions.
 ---
