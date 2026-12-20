@@ -32,10 +32,11 @@ I really dreamed that we can play with DataFrames in .NET just like python, now 
 
 ## Highlights
 
-* **Native Pushdown LINQ**: Compiles C# LINQ and F# query { } directly into Rust Polars physical plans then be optimized & executed natively. Verified with all 22 TPC-H benchmark and 99 TPCDS queries implemented in native LINQ without client-side fallback. Includes .Explain(), .ToDataFrame(), and joins between in-memory collections and DataFrames.
+* **Native Pushdown LINQ**: Compiles C# LINQ and F# query { } directly into Rust Polars physical plans then be optimized & executed natively. Verified with all 22 TPC-H and 99 TPC-DS queries, written in LINQ and run without client-side fallback. Includes .Explain(), .ToDataFrame(), and joins between in-memory collections and DataFrames.
 * **High Performance**: Built on the Rust Polars engine and Apache Arrow columnar memory format. Delivers vectorized SIMD execution, query optimization (predicate and projection pushdown, common subplan elimination), and out-of-core streaming execution for larger-than-memory datasets.
 * **Deep .NET Ecosystem Integration**: First-class bridges to standard .NET abstractions, including `IAsyncEnumerable<T>` streaming, ADO.NET `IDataReader` / `DbDataReader` ingestion, ML.NET `IDataView` pipelines, and direct extraction into `System.Numerics.Tensors` (`ReadOnlyTensorSpan`) for numerical computing and model inference.
-* **Universal I/O & Storage**: Reads and writes Parquet, CSV, JSON/NDJSON, Arrow IPC, Excel, and Avro. Native integration with Arrow Database Connectivity (ADBC), Delta Lake (ACID transactions, time travel, and SQL MERGE) and Apache Iceberg (reads, writes of format versions 2 and 3 with row lineage, deletion vectors, nanosecond timestamps, variants and geospatial types, deletes, updates and merges, schema and partition evolution, column defaults, sort orders, branches and tags, write-audit-publish, table maintenance, time travel and REST catalogs), targeting both local filesystems and cloud object storage (Amazon S3, Azure Blob, Google Cloud Storage).
+* **Universal I/O**: Reads and writes Parquet, CSV, JSON/NDJSON, Arrow IPC, Excel, and Avro, on local filesystems and cloud object storage (Amazon S3, Azure Blob, Google Cloud Storage), and connects to databases through ADO.NET and Arrow Database Connectivity (ADBC).
+* **Lakehouse in Managed Code**: Delta Lake (ACID transactions, time travel, change data feed, and SQL MERGE) and Apache Iceberg (reads, writes of format versions 2 and 3 with row lineage, deletion vectors, nanosecond timestamps, variants and geospatial types, deletes, updates and merges, schema and partition evolution, column defaults, sort orders, branches and tags, write-audit-publish, table maintenance, time travel and REST catalogs), implemented in C# with no JVM and no Spark, and checked against Spark.
 
 ---
 
@@ -53,6 +54,8 @@ dotnet add package Polars.NET
 dotnet add package Polars.NET.Native.win-x64
 # dotnet add package Polars.NET.Native.linux-x64
 # dotnet add package Polars.NET.Native.linux-arm64
+# dotnet add package Polars.NET.Native.linux-musl-x64
+# dotnet add package Polars.NET.Native.linux-musl-arm64
 # dotnet add package Polars.NET.Native.osx-arm64
 
 # Optional: ML.NET integration
@@ -176,6 +179,23 @@ using DataFrame mergedDf = inMemoryTarget.Merge(incomingUpdates, t => t.Id, s =>
 
 ---
 
+## Showcase: QMS
+
+[**QMS**](https://github.com/ErrorLSC/QMS) is an open-source supply planning system for a spare parts business: demand classification and forecasts, safety stock, lead times, MRP, container loading and a warehouse drawn bin by bin. It is the demo project of Polars.NET and its proving ground: new features are tried there on real work.
+
+<div align="center">
+  <a href="https://github.com/ErrorLSC/QMS"><img alt="QMS: the warehouse week by week, on its test data" src="https://raw.githubusercontent.com/ErrorLSC/QMS/main/docs/images/warehouse.png" width="750" /></a>
+</div>
+
+* **Queries**: all core queries are LINQ over plain C# records, run by the native engine; its tests assert `100% Native Pushdown`.
+* **Storage**: an Apache Iceberg lake for the plans, read and written by Polars.NET, and SQLite for the source data and the planners' decisions.
+* **Backend**: ASP.NET Core Minimal APIs that serve plans as Arrow IPC streams.
+* **Frontend**: Blazor, on the same LINQ queries.
+
+It needs no data of your own: one command makes an invented business to plan (see [its README](https://github.com/ErrorLSC/QMS#a-test-environment)).
+
+---
+
 ## Documentation & Guides
 
 Comprehensive documentation, architecture references, and API catalogs are available on our documentation portal:
@@ -186,7 +206,7 @@ Comprehensive documentation, architecture references, and API catalogs are avail
 | **LINQ Provider** | [LINQ & Query CE](https://errorlsc.github.io/Polars.NET/articles/linq) | 3-tier compiler, BCL mappings, and pushdown architecture |
 | **Expressions** | [Expressions & Column Ops](https://errorlsc.github.io/Polars.NET/articles/expressions) | Vectorized computations, string, date/time, and math functions |
 | **Lazy Execution** | [LazyFrame & Streaming](https://errorlsc.github.io/Polars.NET/articles/lazy) | Predicate pushdown, projection pruning, and streaming engine |
-| **Lakehouse** | [Delta Lake & ACID Storage](https://errorlsc.github.io/Polars.NET/articles/delta) | Parquet scanning, Delta ACID transactions, and time-travel |
+| **Lakehouse** | [Delta Lake & ACID Storage](https://errorlsc.github.io/Polars.NET/articles/delta) | Managed Delta reads and writes, ACID transactions, merges, table maintenance, and time travel |
 | **Lakehouse** | [Apache Iceberg Tables](https://errorlsc.github.io/Polars.NET/articles/iceberg) | Managed Iceberg reads and writes, merges, schema evolution, branches and tags, write-audit-publish and cherry-picks, table maintenance, time travel, and REST catalogs |
 | **Time Series** | [Time Series & Analytics](https://errorlsc.github.io/Polars.NET/articles/timeseries) | Dynamic groupby, rolling windows, and interpolation |
 | **Ecosystem** | [Ecosystem & Native Interop](https://errorlsc.github.io/Polars.NET/articles/interop) | Apache Arrow, ADO.NET, ML.NET, Tensor, and Spans |
@@ -201,31 +221,35 @@ Comprehensive documentation, architecture references, and API catalogs are avail
 Polars.NET uses a modular layered architecture that keeps the query compiler independent of the execution engine and isolates upstream breaking changes:
 
 ```text
-
-+-----------------------------------------------------------------+
-| Polars.NET User API Layer                                       |
-|   - Polars.CSharp                                               |
-|   - Polars.FSharp                                               |
-+-----------------------------------------------------------------+
-               |                                  |
-               v                                  v
-+------------------------------+   +------------------------------+
-| Kaminari.Samidare            |   | Polars.NET.Core              |
-|   - LINQ query compiler (F#) |<--|   - LINQ provider (C#), the  |
-|   - Logical IR and optimizer |   |     compiler's Polars backend|
-|   - Query plan cache         |   |   - P/Invoke bindings        |
-|                              |   |   - Arrow C Data Interface   |
-|                              |   |   - Native Series and config |
-|                              |   |   - Uses Kaminari.Sazanami   |
-+------------------------------+   +------------------------------+
-               |                                  |
-               v                                  v
-+------------------------------+   +------------------------------+
-| Kaminari.Sazanami            |   | Rust polars & delta-rs       |
-|   - Arrow conversion         |   |   - Execution engine         |
-|   - Row/column transposition |   |   - Physical query planner   |
-|   - Type and tensor interop  |   |   - delta-rs integration     |
-+------------------------------+   +------------------------------+
++----------------------------------------------------------------------------+
+| Polars.NET User API Layer                                                  |
+|   - Polars.CSharp (package Polars.NET)                                     |
+|   - Polars.FSharp                                                          |
++----------------------------------------------------------------------------+
+                                      |
+                                      v
++----------------------------------------------------------------------------+
+| Polars.NET.Core                                                            |
+|   - LINQ provider (C#), the compiler's Polars backend                      |
+|   - P/Invoke bindings, native Series and config                            |
++----------------------------------------------------------------------------+
+            |                         |                         |
+            v                         v                         v
++----------------------+   +----------------------+   +----------------------+
+| Kaminari.Samidare    |<--| Kaminari.Seseragi    |   | Rust Polars          |
+| - LINQ and SQL       |   | - Files: Parquet,    |   | (native package)     |
+|   query compiler     |   |   CSV, JSON, IPC,    |   | - Query optimizer    |
+| - Logical IR and     |   |   Avro, Excel, ORC   |   | - Execution engine   |
+|   optimizer          |   | - Lakehouse: Delta   |   | - Streaming engine   |
+| - Query plan cache   |   |   Lake and Iceberg   |   |                      |
++----------------------+   +----------------------+   +----------------------+
+            |                         |
+            v                         v
++----------------------------------------------------------------------------+
+| Kaminari.Sazanami: infrastructure the managed packages share               |
+|   - Arrow conversion, builders and the C Data Interface                    |
+|   - Native memory, codecs, kernels, type and tensor interop                |
++----------------------------------------------------------------------------+
 ```
 
 ---
