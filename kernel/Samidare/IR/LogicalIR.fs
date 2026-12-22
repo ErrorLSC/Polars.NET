@@ -88,7 +88,7 @@ type LiteralValue =
         static member OfObject(raw: obj) : LiteralValue =
             match LiteralValue.TryOfObject raw with
             | Some literal -> literal
-            | None -> failwithf "Unsupported literal value type: %s" (raw.GetType().FullName)
+            | None -> failwith $"Unsupported literal value type: {raw.GetType().FullName}"
 
         /// Converts a dynamic runtime object into a strongly-typed LiteralValue, or None for a value of a type
         /// without a literal form.

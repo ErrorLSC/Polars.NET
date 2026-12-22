@@ -169,7 +169,7 @@ module internal GroupingSetsPlanning =
                         match ExpressionPatterns.unwrap arg with
                         | ExtractColumnName col -> col
                         | MemberAccess(_, m) -> m.Name
-                        | _ -> sprintf "Item%d" (i + 1))
+                        | _ -> $"Item{i + 1}")
                     |> Seq.toList
                 Some(List.zip names (ne.Arguments |> Seq.toList))
             | _ ->
@@ -361,7 +361,7 @@ module internal GroupingSetsPlanning =
                         | None ->
                             tryTranslateSingleAgg node
                             |> Option.map (fun s ->
-                                let c = sprintf "__gs_agg_%d" hiddenAggs.Count
+                                let c = $"__gs_agg_{hiddenAggs.Count}"
                                 hiddenAggs.Add((unwrapped, c, s))
                                 c)
 
@@ -369,7 +369,7 @@ module internal GroupingSetsPlanning =
                     match groupingCols |> Seq.tryPick (fun (k, c) -> if k = idxs then Some c else None) with
                     | Some c -> c
                     | None ->
-                        let c = sprintf "__grouping_%d" groupingCols.Count
+                        let c = $"__grouping_{groupingCols.Count}"
                         groupingCols.Add((idxs, c))
                         c
 

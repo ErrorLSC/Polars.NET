@@ -129,7 +129,18 @@ module internal LinqStageTraits =
         match stage with
         | LinqStage.Chunk _ -> "Chunk"
         | LinqStage.AggregateBy _ -> "AggregateBy"
-        | other -> other.ToString()
+        | _ -> "an operator"
+
+    /// The call of a stage over the elements of a group, for the reason a query falls back.
+    let operatorCall (stage: LinqStage) : string =
+        match stage with
+        | LinqStage.Filter l -> $"Where({l})"
+        | LinqStage.Project l -> $"Select({l})"
+        | LinqStage.Sort(l, isDescending, _, breaksTies) ->
+            let name = if breaksTies then "ThenBy" else "OrderBy"
+            let direction = if isDescending then "Descending" else ""
+            $"{name}{direction}({l})"
+        | _ -> operatorName stage
 
     /// Stages whose materialization is not a flat row stream. Client row operations (a client Where / Select)
     /// stream over flat native rows, so once one is present these stages are only correct under LINQ-to-Objects.

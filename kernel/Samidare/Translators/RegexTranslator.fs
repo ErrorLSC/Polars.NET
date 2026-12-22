@@ -262,7 +262,7 @@ module internal RegexTranslator =
                 if String.IsNullOrEmpty flags then
                     pat
                 else
-                    sprintf "(?%s:%s)" flags pat
+                    $"(?{flags}:{pat})"
 
             // Ask the backend whether its native regex engine reads the candidate (Rust regex rejects lookaround)
             if CompilationScope.Current.Backend.IsRegexPatternSupported candidate then

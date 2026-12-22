@@ -330,7 +330,7 @@ module internal JsonTranslator =
                     |> Seq.mapi (fun i argExpr ->
                         match eval ctx argExpr with
                         | Some s ->
-                            let fieldName = if i < memberNames.Length then memberNames.[i] else sprintf "field_%d" i
+                            let fieldName = if i < memberNames.Length then memberNames.[i] else $"field_{i}"
                             Some(ScalarExpr.Alias(s, fieldName))
                         | None -> None)
                     |> Seq.toList

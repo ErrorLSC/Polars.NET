@@ -69,7 +69,7 @@ module internal StringTemporalTranslator =
 
     let private buildCharClassRegex (chars: char array) : string =
         let escaped = chars |> Array.map (fun c -> Regex.Escape(string c))
-        sprintf "(%s)" (String.concat "|" escaped)
+        "(" + String.concat "|" escaped + ")"
 
 
     /// Characters of a text that the engine keeps as text: the text, or Take / TakeLast / Reverse of such characters
@@ -454,7 +454,7 @@ module internal StringTemporalTranslator =
             | Some t, Some n, Some true ->
                 match PartialEvaluator.tryEvaluate oldExpr with
                 | Some(:? string as oldStr) ->
-                    let escapedPattern = sprintf "(?i)%s" (Regex.Escape oldStr)
+                    let escapedPattern = "(?i)" + Regex.Escape oldStr
                     Some(ScalarExpr.Function(ScalarFunction.ReplaceAll, [ perRow t [ n ]; ScalarExpr.Literal(LiteralValue.String escapedPattern); n; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.String))
                 | _ -> None
             | _ -> None

@@ -18,7 +18,7 @@ module internal JoinStages =
     /// The first of `base`, `base2`, `base3`, ... that gives none of the right's columns a name the left has.
     let private uniqueJoinSuffix (baseSuffix: string) (leftColSet: Set<string>) (rightCols: string list) =
         let rec find (cnt: int) =
-            let candidate = if cnt = 1 then baseSuffix else sprintf "%s%d" baseSuffix cnt
+            let candidate = if cnt = 1 then baseSuffix else $"{baseSuffix}{cnt}"
             if rightCols |> List.exists (fun rc -> leftColSet.Contains(rc + candidate)) then find (cnt + 1) else candidate
         find 1
 
@@ -183,7 +183,7 @@ module internal JoinStages =
                 (SchemaInference.inferPlanSchema left).ColumnNames @ (SchemaInference.inferPlanSchema right).ColumnNames
                 |> Set.ofList
             let rec fresh (name: string) (n: int) =
-                let candidate = if n = 0 then name else sprintf "%s%d" name n
+                let candidate = if n = 0 then name else $"{name}{n}"
                 if taken.Contains candidate then fresh name (n + 1) else candidate
             let leftMarker = fresh "__outer_matched" 0
             let rightMarker = fresh "__inner_matched" 0

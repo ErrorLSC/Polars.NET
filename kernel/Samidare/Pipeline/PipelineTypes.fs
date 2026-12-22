@@ -90,12 +90,12 @@ type PlanInspection =
 
             match this.FallbackReason with
             | Some reason ->
-                sb.AppendLine(sprintf "   Diagnostic reason: %s" reason) |> ignore
+                sb.AppendLine($"   Diagnostic reason: {reason}") |> ignore
             | None -> ()
 
             match this.FallbackBoundary with
             | Some boundary ->
-                sb.AppendLine(sprintf "   The pipeline runs natively up to '%s'; from there on it is executed in managed memory via LINQ-to-Objects." boundary)
+                sb.AppendLine($"   The pipeline runs natively up to '{boundary}'; from there on it is executed in managed memory via LINQ-to-Objects.")
                 |> ignore
             | None ->
                 sb.AppendLine "   The entire pipeline will be executed in managed memory via LINQ-to-Objects."
@@ -148,7 +148,7 @@ type PlanInspection =
                 sb.AppendLine " Client-side Projection: Expression could not be translated natively."
                 |> ignore
                 match this.FallbackReason with
-                | Some r -> sb.AppendLine(sprintf "   Reason: %s" r) |> ignore
+                | Some r -> sb.AppendLine($"   Reason: {r}") |> ignore
                 | None -> ()
 
         sb.ToString().TrimEnd()

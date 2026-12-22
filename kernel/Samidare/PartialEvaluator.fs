@@ -342,7 +342,7 @@ module internal PartialEvaluator =
                     let value = evaluateSubtree node
 
                     if containsDynamicReference node then
-                        let paramName = sprintf "@p%d" counter
+                        let paramName = $"@p{counter}"
                         counter <- counter + 1
 
                         parameters.[paramName] <-

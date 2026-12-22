@@ -14,7 +14,7 @@ open Kaminari.Sazanami.Marshalling
 module internal WindowAndMethodTranslator =
 
     let private invalidEnumArgument (what: string) (value: obj) =
-        InvalidQueryArgumentException(what, sprintf "%O is not a valid %s." value what) |> raise
+        InvalidQueryArgumentException(what, $"{value} is not a valid {what}.") |> raise
 
     /// The integer value of a method-enum argument. Each public enum of a method argument numbers its members as
     /// the decoders below do. A value none of them defines is rejected: silently substituting a default method

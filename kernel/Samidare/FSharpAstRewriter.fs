@@ -235,7 +235,7 @@ module internal FSharpAst =
                     if i = 7 && not (isNull ne.Type) && (ne.Type.Name.StartsWith "Tuple`8" || ne.Type.Name.StartsWith "ValueTuple`8") then
                         "Rest"
                     else
-                        sprintf "Item%d" (i + 1)
+                        $"Item{i + 1}"
                 name, arg)
             |> Map.ofSeq
         else
@@ -1440,10 +1440,10 @@ module internal FSharpAst =
                             | _ ->
                                 let values = keys |> List.map part
                                 let keyType =
-                                    Type.GetType(sprintf "Microsoft.FSharp.Linq.RuntimeHelpers.AnonymousObject`%d, FSharp.Core" values.Length)
+                                    Type.GetType($"Microsoft.FSharp.Linq.RuntimeHelpers.AnonymousObject`{values.Length}, FSharp.Core")
                                         .MakeGenericType([| for v in values -> v.Type |])
                                 Expression.New(keyType.GetConstructor [| for v in values -> v.Type |], values,
-                                    [| for i in 1 .. values.Length -> keyType.GetProperty(sprintf "Item%d" i) :> MemberInfo |]) :> Expression
+                                    [| for i in 1 .. values.Length -> keyType.GetProperty($"Item{i}") :> MemberInfo |]) :> Expression
                         let outerKey = Expression.Lambda(key fst, [| a |])
                         let innerKey = Expression.Lambda(key snd, [| y |]) // an Equal's operands share their type
                         let groupType = typedefof<IEnumerable<_>>.MakeGenericType elemType

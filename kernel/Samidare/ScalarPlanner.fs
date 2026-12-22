@@ -327,7 +327,7 @@ module internal ScalarPlanner =
                             HasRowScopes = not compiled.RowShape.IsEmpty
                             RowsMayBeMissing = compiled.RowsMayBeMissing
                         }
-                    | _ -> failwithf "Unable to extract a logical plan from query source: %A" src
+                    | _ -> failwith $"Unable to extract a logical plan from query source: {src}"
                 sourceCache.[src] <- resolved
                 resolved
 
@@ -657,7 +657,7 @@ module internal ScalarPlanner =
                 match PartialEvaluator.tryEvaluate indexExpr with
                 | Some(:? Index as idx) -> idx.IsFromEnd, int64 idx.Value
                 | Some idxVal -> false, Convert.ToInt64 idxVal
-                | None -> failwithf "Failed to evaluate index for %s." m.Name
+                | None -> failwith $"Failed to evaluate index for {m.Name}."
 
             let outOfRange () : 'TResult =
                 if isOrDefault then
@@ -856,11 +856,11 @@ module internal ScalarPlanner =
                     let invoker = LinqReflectionCache.GetAggregateWithResultSelectorInvoker(elemType, func.ReturnType, targetType)
                     invoker.Invoke(rawRows, evalSeed seedExpr, func.Compile(), resSel.Compile())
 
-                | _ -> failwithf "Unsupported Aggregate overload: %A" expression
+                | _ -> failwith $"Unsupported Aggregate overload: {expression}"
 
             { Terminal = ScalarTerminal.Deferred compute; Finish = castFinish<'TResult> }
 
-        | _ -> failwithf "Scalar execution for expression is not supported: %A" expression
+        | _ -> failwith $"Scalar execution for expression is not supported: {expression}"
 
     /// Plans a scalar / single-row LINQ terminal expression into a backend-agnostic ScalarQuery.
     /// Opens a compilation scope for the duration of expression translation.

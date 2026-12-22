@@ -66,7 +66,7 @@ module internal RowExpressions =
         | MethodCall(m, null, args) when
             buildsTuple expr
             ->
-            let names = [ for i in 1 .. args.Length -> sprintf "Item%d" i ]
+            let names = [ for i in 1 .. args.Length -> $"Item{i}" ]
             Some(List.zip names args)
         | MethodCall(m, null, [ k; v ]) when m.Name = "Create" && not (isNull m.DeclaringType) && m.DeclaringType.Name = "KeyValuePair" ->
             Some [ "Key", k; "Value", v ]

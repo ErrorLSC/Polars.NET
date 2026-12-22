@@ -189,7 +189,7 @@ module ScalarExprOps =
     let toLiteral (value: obj) (t: Type) : ScalarExpr =
         match tryToLiteral value t with
         | Some literal -> literal
-        | None -> failwithf "Unsupported literal value type: %s" (value.GetType().FullName)
+        | None -> failwith $"Unsupported literal value type: {value.GetType().FullName}"
 
     /// Pure symbolic translation of type casting to ScalarExpr.Cast nodes.
     let tryTranslateCast (targetType: Type) (operand: ScalarExpr) : ScalarExpr option =

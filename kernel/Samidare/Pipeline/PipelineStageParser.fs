@@ -133,12 +133,12 @@ module internal PipelineStageParser =
         | ClientEvaluationPolicy.Warn ->
             let text = match predLambdaOpt with Some p -> p.ToString() | None -> "Predicate"
             System.Diagnostics.Trace.TraceWarning
-                $"[Kaminari Warning] Predicate in '%s{stage}' (%s{text}) could not be pushed down and is evaluated on client."
+                $"[Kaminari Warning] Predicate in '{stage}' ({text}) could not be pushed down and is evaluated on client."
         | ClientEvaluationPolicy.Strict
         | _ ->
             let text = match predLambdaOpt with Some p -> p.ToString() | None -> "Predicate"
-            let advice = predLambdaOpt |> Option.bind predicateAdvice |> Option.map (sprintf " %s") |> Option.defaultValue ""
-            raise (CompilationScope.Current.Backend.CreatePushdownFailure(stage, text, $"Predicate in '%s{stage}' could not be pushed down to the execution engine.{advice}"))
+            let advice = predLambdaOpt |> Option.bind predicateAdvice |> Option.map (fun advice -> $" {advice}") |> Option.defaultValue ""
+            raise (CompilationScope.Current.Backend.CreatePushdownFailure(stage, text, $"Predicate in '{stage}' could not be pushed down to the execution engine.{advice}"))
 
     /// Enforces the ClientEvaluationPolicy against client predicates and full fallbacks
     let enforcePipelinePolicy
@@ -155,14 +155,14 @@ module internal PipelineStageParser =
         | ClientEvaluationPolicy.Warn ->
             if requiresClientFallback then
                 System.Diagnostics.Trace.TraceWarning
-                    $"[Kaminari Warning] Query pipeline at stage '%s{stage}' fell back to full client-side in-memory LINQ: %s{expressionText.Value}"
+                    $"[Kaminari Warning] Query pipeline at stage '{stage}' fell back to full client-side in-memory LINQ: {expressionText.Value}"
             elif not clientPredsWithAst.IsEmpty then
                 let predTexts =
                     clientPredsWithAst
                     |> List.map (fun (_, l) -> l.ToString())
                     |> String.concat "; "
                 System.Diagnostics.Trace.TraceWarning
-                    $"[Kaminari Warning] Query predicate at stage '%s{stage}' fell back to client-side evaluation: %s{predTexts}"
+                    $"[Kaminari Warning] Query predicate at stage '{stage}' fell back to client-side evaluation: {predTexts}"
         | ClientEvaluationPolicy.Strict
         | _ ->
             if requiresClientFallback then
@@ -180,8 +180,8 @@ module internal PipelineStageParser =
                     backend.CreatePushdownFailure(
                         stage,
                         firstPred.ToString(),
-                        sprintf "Method, member, or operator in predicate '%s' cannot be pushed down to the execution engine.%s" (firstPred.ToString())
-                            (predicateAdvice firstPred |> Option.map (sprintf " %s") |> Option.defaultValue "")
+                        $"Method, member, or operator in predicate '{firstPred}' cannot be pushed down to the execution engine."
+                        + (predicateAdvice firstPred |> Option.map (fun advice -> $" {advice}") |> Option.defaultValue "")
                     )
                 )
 
@@ -591,7 +591,7 @@ module internal PipelineStageParser =
             raise (
                 InvalidQueryArgumentException(
                     "tolerance",
-                    sprintf "AsOf tolerance of type %s is not supported; use AsOfTolerance, TimeSpan, string, int, long or double." (objVal.GetType().Name)
+                    $"AsOf tolerance of type {objVal.GetType().Name} is not supported; use AsOfTolerance, TimeSpan, string, int, long or double."
                 )
             )
 
@@ -614,7 +614,7 @@ module internal PipelineStageParser =
         | Some 0L -> AsofStrategy.Backward
         | Some 1L -> AsofStrategy.Forward
         | Some 2L -> AsofStrategy.Nearest
-        | _ -> raise (InvalidQueryArgumentException("strategy", sprintf "%O is not a valid AsOf strategy." objVal))
+        | _ -> raise (InvalidQueryArgumentException("strategy", $"{objVal} is not a valid AsOf strategy."))
 
     /// Canonical classification of null-checking predicate expressions for sort fusion
     [<RequireQualifiedAccess>]
@@ -828,9 +828,7 @@ module internal PipelineStageParser =
         | _ ->
             raise (
                 InvalidOperationException(
-                    sprintf
-                        "'%s()' must be followed immediately by '.Select(...)', which projects each group of every grouping level (keys, aggregates, Grouping() / GroupingId()). Filter, sort or page after that Select, or use the '%s(resultSelector)' overload, e.g. '.GroupBy(x => new { x.A, x.B }).%s((key, g) => new { key.A, key.B, Total = g.Sum(x => x.V) })'."
-                        operatorName operatorName operatorName))
+                    $"'{operatorName}()' must be followed immediately by '.Select(...)', which projects each group of every grouping level (keys, aggregates, Grouping() / GroupingId()). Filter, sort or page after that Select, or use the '{operatorName}(resultSelector)' overload, e.g. '.GroupBy(x => new {{ x.A, x.B }}).{operatorName}((key, g) => new {{ key.A, key.B, Total = g.Sum(x => x.V) }})'."))
 
     /// The result selector a .NET 11 tuple join (`Join`/`LeftJoin`/`RightJoin`/`FullJoin` without a result
     /// selector, yielding `(TOuter Outer, TInner Inner)`) implies: `(o, i) => new ValueTuple<O, I>(o, i)`. Tuple
@@ -845,8 +843,8 @@ module internal PipelineStageParser =
             if m.ReturnType.IsGenericType && m.ReturnType.GetGenericArguments().Length = 1 then m.ReturnType.GetGenericArguments().[0]
             else null
         if elementType = tupleType then
-            let pO = Expression.Parameter(o, sprintf "__tupleOuter%d" stageIndex)
-            let pI = Expression.Parameter(i, sprintf "__tupleInner%d" stageIndex)
+            let pO = Expression.Parameter(o, $"__tupleOuter{stageIndex}")
+            let pI = Expression.Parameter(i, $"__tupleInner{stageIndex}")
             Some(Expression.Lambda(Expression.New(tupleType.GetConstructor([| o; i |]), pO, pI), [| pO; pI |]))
         else
             None
@@ -1798,7 +1796,7 @@ module internal PipelineStageParser =
                             match ExpressionPatterns.unwrap arg with
                             | MemberAccess(:? ParameterExpression as pe, mem) when
                                 pe.Name = p.Name
-                                && (mem.Name = sprintf "Item%d" (idx + 1)
+                                && (mem.Name = $"Item{idx + 1}"
                                     || mem.Name = "Outer" && idx = 0
                                     || mem.Name = "Inner" && idx = 1)
                                 && (isNull ne.Members || ne.Members.[idx].Name = mem.Name)
@@ -2141,7 +2139,7 @@ module internal PipelineStageParser =
                     raise (ArgumentOutOfRangeException("size", "Chunk size must be positive."))
 
                 flattenStages source (LinqStage.Chunk size :: acc)
-            | None -> failwithf "Could not evaluate Chunk size argument: %A" sizeExpr
+            | None -> failwith $"Could not evaluate Chunk size argument: {sizeExpr}"
 
         | MethodCall(m, null, [ source; elemExpr ]) when m.Name = "Append" || m.Name = "Prepend" ->
             let stage = if m.Name = "Append" then LinqStage.Append elemExpr else LinqStage.Prepend elemExpr
@@ -2251,7 +2249,7 @@ module internal PipelineStageParser =
                     | LinqStage.Project l -> overRow l |> Option.map LinqStage.Project
                     | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> overRow l |> Option.map (fun l -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies))
                     | other -> Some other
-                written |> Option.defaultValue (LinqStage.Unsupported(string stage)))
+                written |> Option.defaultValue (LinqStage.Unsupported(LinqStageTraits.operatorCall stage)))
         let isSelected = stages |> List.exists (function LinqStage.Project _ -> true | _ -> false)
         // The elements, where no other selection follows them.
         let stages = match element with Some element when not isSelected -> stages @ [ LinqStage.Project element ] | _ -> stages

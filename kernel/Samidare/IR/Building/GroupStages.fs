@@ -495,7 +495,7 @@ module internal GroupStages =
                     | LinqStage.Project l -> overElements l |> Option.map LinqStage.Project
                     | LinqStage.Sort(l, isDesc, nullsLast, breaksTies) -> overElements l |> Option.map (fun l -> LinqStage.Sort(l, isDesc, nullsLast, breaksTies))
                     | other -> Some other
-                written |> Option.defaultValue (LinqStage.Unsupported(string stage)))
+                written |> Option.defaultValue (LinqStage.Unsupported(LinqStageTraits.operatorCall stage)))
         let scalarColumn = match columns with [ column ] when ClrTypeHelper.IsSupportedSimpleType row.Type -> Some column | _ -> None
         // Beside the values of the group, the one column of rows that are a single value needs its name.
         let named (l: LambdaExpression) =

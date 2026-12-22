@@ -94,7 +94,7 @@ module internal TreeBuilder =
                     match CompositeKeys.writeOut rowShape stage with
                     | LinqStage.Unsupported operatorCall ->
                         CompilationScope.Current.FallbackReason <-
-                            Some(sprintf "Query operator not translated (an overload with a comparer, a count read from a row, or an unknown operator): %s" operatorCall)
+                            Some $"Query operator not translated (an overload with a comparer, a count read from a row, or an unknown operator): {operatorCall}"
                         processStages (fallback state) rowShape tail
 
                     | LinqStage.Refused reason ->

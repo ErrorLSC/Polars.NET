@@ -709,7 +709,7 @@ module internal OperatorAndUdfTranslator =
                                 let scalarArgs = (dynArgs |> List.map snd) @ [ guard ]
 
                                 ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                                CompilationScope.Current.RecordUdf(sprintf "%s: %s" methodName (expr.ToString()))
+                                CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
                                 Some(wrapResult (ScalarExpr.Udf(methodName, scalarArgs, retPlType, UdfInvoker.MultiBatch(box arrowCallback, udfReturnType))))
 
                             | _ ->
@@ -719,7 +719,7 @@ module internal OperatorAndUdfTranslator =
                                 let resultFunc = Func<obj, obj>(fun x -> toUdfResult (userFunc.Invoke x))
                                 let arrowCallback = ArrowUdfBatchAdapter.CreateSingle(resultFunc, argExpr.Type, udfReturnType)
                                 ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                                CompilationScope.Current.RecordUdf(sprintf "%s: %s" methodName (expr.ToString()))
+                                CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
                                 Some(wrapResult (ScalarExpr.Udf(methodName, [ scalarArg ], retPlType, UdfInvoker.SingleBatch(box arrowCallback, udfReturnType))))
 
                             elif dynCount > 1 then
@@ -730,7 +730,7 @@ module internal OperatorAndUdfTranslator =
                                 let scalarArgs = dynArgs |> List.map snd
 
                                 ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                                CompilationScope.Current.RecordUdf(sprintf "%s: %s" methodName (expr.ToString()))
+                                CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
                                 Some(wrapResult (ScalarExpr.Udf(methodName, scalarArgs, retPlType, UdfInvoker.MultiBatch(box arrowCallback, udfReturnType))))
                             else
                                 None

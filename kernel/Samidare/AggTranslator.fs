@@ -849,7 +849,7 @@ module AggTranslator =
                             let expr = OperatorAndUdfTranslator.listed expr
 
                             ArrowUdfBatchAdapter.WarnUdfDetected(methodName, expr.ToString())
-                            CompilationScope.Current.RecordUdf(sprintf "%s: %s" methodName (expr.ToString()))
+                            CompilationScope.Current.RecordUdf($"{methodName}: {expr}")
 
                             // The engine calls the callback with empty inputs over no groups (a query of no rows), to learn the output.
                             // Only a group of GroupBy is never empty, not the sequence of a GroupJoin.

@@ -188,7 +188,7 @@ module internal DotNetText =
             let text = Func<obj, obj>(function :? IFormattable as v -> box (v.ToString(null, culture)) | v -> if isNull v then null else box (v.ToString()))
             let callback = ArrowUdfBatchAdapter.CreateSingle(text, t, typeof<string>)
             ArrowUdfBatchAdapter.WarnUdfDetected("ToString", t.Name)
-            CompilationScope.Current.RecordUdf(sprintf "ToString: the text of a %s" t.Name)
+            CompilationScope.Current.RecordUdf($"ToString: the text of a {t.Name}")
             Some(ScalarExpr.Udf("ToString", [ s ], LogicalTypes.String, UdfInvoker.SingleBatch(box callback, typeof<string>)))
 
     /// The translated value `s`, of type `t`, as .NET's ToString() writes it under `culture`, for a string

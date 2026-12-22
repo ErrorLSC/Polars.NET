@@ -48,7 +48,7 @@ type LinqReflectionCache private () =
     /// Resolves and caches Enumerable methods for in-memory fallbacks
     static member GetEnumerableMethod(name: string, paramCount: int, typeArgs: Type array) : MethodInfo =
         let key =
-            sprintf "%s_%d_%s" name paramCount (String.Join(",", typeArgs |> Array.map (fun t -> t.FullName)))
+            $"{name}_{paramCount}_" + String.Join(",", typeArgs |> Array.map _.FullName)
 
         enumerableGenericCache.GetOrAdd(
             (name, paramCount, key),
@@ -66,7 +66,7 @@ type LinqReflectionCache private () =
     /// Resolves and caches Queryable methods for in-memory fallbacks
     static member GetQueryableMethod(name: string, paramCount: int, typeArgs: Type array) : MethodInfo =
         let key =
-            sprintf "%s_%d_%s" name paramCount (String.Join(",", typeArgs |> Array.map (fun t -> t.FullName)))
+            $"{name}_{paramCount}_" + String.Join(",", typeArgs |> Array.map _.FullName)
 
         queryableGenericCache.GetOrAdd(
             (name, paramCount, key),

@@ -249,7 +249,7 @@ module internal GroupByPlanning =
                         match ExpressionPatterns.unwrap arg with
                         | ExtractColumnName col -> col
                         | MemberAccess(_, m) -> m.Name
-                        | _ -> sprintf "Item%d" (i + 1))
+                        | _ -> $"Item{i + 1}")
                     |> Seq.toList
                 let args = ne.Arguments |> Seq.toList
                 Some(List.zip names args)
@@ -371,11 +371,11 @@ module internal GroupByPlanning =
                                 match arg with
                                 | MemberAccess(MemberAccess(owner, k), m) when keyIsComposite && k.Name = "Key" && isThisGroup owner ->
                                     if m.Name = origKeyName then Some memName
-                                    elif m.Name = sprintf "Item%d" (keyIdx + 1) || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
+                                    elif m.Name = $"Item{keyIdx + 1}" || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
                                     else None
                                 | MemberAccess(p, m) when keyIsComposite && isKeyArg p ->
                                     if m.Name = origKeyName then Some memName
-                                    elif m.Name = sprintf "Item%d" (keyIdx + 1) || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
+                                    elif m.Name = $"Item{keyIdx + 1}" || (m.Name = "Fst" && keyIdx = 0) || (m.Name = "Snd" && keyIdx = 1) then Some memName
                                     else None
                                 | _ when isKeyArg arg && not keyIsComposite -> Some memName
                                 | _ -> None)
@@ -455,7 +455,7 @@ module internal GroupByPlanning =
                         None
                     else
                         tryResolveKeyPropertyCol node
-                        |> Option.map (fun colName -> Expression.Parameter(node.Type, sprintf "__key_col_%s" colName) :> Expression)
+                        |> Option.map (fun colName -> Expression.Parameter(node.Type, $"__key_col_{colName}") :> Expression)
 
                 let tryTranslateDerivedKeyExpr (rawArgExpr: Expression) : ScalarExpr option =
                     let rewritten =
@@ -463,7 +463,7 @@ module internal GroupByPlanning =
                             override _.VisitMember(node: MemberExpression) =
                                 match tryResolveKeyPropertyCol node with
                                 | Some colName ->
-                                    Expression.Parameter(node.Type, sprintf "__key_col_%s" colName) :> Expression
+                                    Expression.Parameter(node.Type, $"__key_col_{colName}") :> Expression
                                 | None -> base.VisitMember node
                             override _.VisitParameter(node: ParameterExpression) =
                                 match tryKeyColumnParameter node with
@@ -475,7 +475,7 @@ module internal GroupByPlanning =
                 /// The group's key read inside a lambda over its rows (`g.Sum(fun r -> r.N * g.Key)`), as a placeholder
                 /// column per part of the key: each row of the group has the key's value, so withInnerKeys then puts the
                 /// expression the rows are grouped by in its place.
-                let innerKeyColumn (index: int) = sprintf "__group_key_value_%d" index
+                let innerKeyColumn (index: int) = $"__group_key_value_{index}"
                 let rewriteInnerKeys (expr: Expression) : Expression =
                     let placeholder (t: Type) index = Expression.Parameter(t, "__key_col_" + innerKeyColumn index) :> Expression
                     // The parameters of the lambdas around a node: one of them may share the key parameter's name.
@@ -565,7 +565,7 @@ module internal GroupByPlanning =
                         match windowAggs |> Seq.tryPick (fun (expr, c, _) -> if ExpressionEqualityComparer.Instance.Equals(expr, unwrappedNode) then Some c else None) with
                         | Some c -> Some c
                         | None ->
-                            let colName = sprintf "__win_agg_%d" windowAggs.Count
+                            let colName = $"__win_agg_{windowAggs.Count}"
                             match tryTranslateSingleAgg node with
                             | Some aggS ->
                                 windowAggs.Add((unwrappedNode, colName, aggS))
@@ -604,7 +604,7 @@ module internal GroupByPlanning =
                                                 None)
                                     match matchingColOpt with
                                     | Some colName ->
-                                        Expression.Parameter(node.Type, sprintf "__key_col_%s" colName) :> Expression
+                                        Expression.Parameter(node.Type, $"__key_col_{colName}") :> Expression
                                     | None ->
                                         base.Visit node
                                 | None ->
@@ -613,7 +613,7 @@ module internal GroupByPlanning =
                             if isGroupAggCall node then
                                 match findOrAddWindowAgg node with
                                 | Some colName ->
-                                    Expression.Parameter(node.Type, sprintf "__key_col_%s" colName) :> Expression
+                                    Expression.Parameter(node.Type, $"__key_col_{colName}") :> Expression
                                 | None ->
                                     base.VisitMethodCall node
                             else
@@ -621,11 +621,11 @@ module internal GroupByPlanning =
                         override _.VisitMember(node: MemberExpression) =
                             match tryResolveKeyPropertyCol node with
                             | Some colName ->
-                                Expression.Parameter(node.Type, sprintf "__key_col_%s" colName) :> Expression
+                                Expression.Parameter(node.Type, $"__key_col_{colName}") :> Expression
                             | None ->
                                 match findOrAddWindowAgg node with
                                 | Some colName ->
-                                    Expression.Parameter(node.Type, sprintf "__key_col_%s" colName) :> Expression
+                                    Expression.Parameter(node.Type, $"__key_col_{colName}") :> Expression
                                 | None ->
                                     base.VisitMember node
                         override _.VisitParameter(node: ParameterExpression) =
@@ -698,7 +698,7 @@ module internal GroupByPlanning =
                             match extraHavingAggs |> Seq.tryPick (fun (expr, c, _) -> if ExpressionEqualityComparer.Instance.Equals(expr, unwrappedAgg) then Some c else None) with
                             | Some c -> Some c
                             | None ->
-                                let colName = sprintf "__having_agg_%d" extraHavingAggs.Count
+                                let colName = $"__having_agg_{extraHavingAggs.Count}"
                                 match tryTranslateSingleAgg aggCall with
                                 | Some s ->
                                     extraHavingAggs.Add((unwrappedAgg, colName, s))
@@ -874,7 +874,7 @@ module internal GroupByPlanning =
                                 |> List.mapi (fun i key ->
                                     match key with
                                     | ScalarExpr.Alias(value, name) when (match value with ScalarExpr.Literal _ -> false | _ -> not (readsRow value)) ->
-                                        Some(sprintf "__group_key_unread_%d" i, value, name)
+                                        Some($"__group_key_unread_{i}", value, name)
                                     | _ -> None)
                             if unread |> List.forall Option.isNone then
                                 basePlan, keyAliasedExprs
