@@ -589,10 +589,13 @@ internal sealed class PlanBinder
     /// </summary>
     private bool ReadsLeftFirst(LogicalPlan.Join join) =>
         join.maintainOrder && (join.how.IsInner || join.how.IsLeft)
-        && (_build is { } side ? side == JoinSide.Left : FewerBy * _estimates.Rows(join.left) < _estimates.Rows(join.right));
+        && (_build is { } side ? side == JoinSide.Left : _estimates.Rows(join.left) is var rows && rows <= MostHeld && FewerBy * rows < _estimates.Rows(join.right) && _estimates.Knows(join.left));
 
     /// <summary>How many times fewer: the left side is held, and the right one searches a table before it is one.</summary>
     private const double FewerBy = 4;
+
+    /// <summary>And the most rows it may have for that: a limit behind the join no longer stops it, and all of them are in memory.</summary>
+    private const double MostHeld = 4_000_000;
 
     /// <summary>One row of each group of rows equal in <paramref name="subset"/> (null: in every column).</summary>
     private Bound? Distinct(Bound rows, string[]? subset, DistinctKeep keep, bool inOrder)

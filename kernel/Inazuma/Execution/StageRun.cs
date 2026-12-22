@@ -23,9 +23,12 @@ internal sealed class StageRun : IDisposable
     private readonly Workers? _workers; // the one thread's
     private readonly OrderedQueue<List<RecordBatch>?>? _ahead; // the threads'
     private readonly ConcurrentBag<Workers> _lanes = []; // the threads', those not at work: each into a PieceGatherer, or a gathering of its own
+    private readonly ConcurrentBag<IPartialGathering> _full = []; // partitioned, to be combined
     private bool _more = true;
     private ExceptionDispatchInfo? _failedRead;
     private readonly StopFlag _stop = new();
+    private long _most; // the rows one thread's gathering holds before it is looked at
+    private long _held, _mostHeld; // the rows of what is set aside, and how many there may be before it is condensed
     private long _morsels;
     private long _made; // rows in pieces of theirs, by all threads
     private readonly SharedRows?[] _gathered;
@@ -37,12 +40,19 @@ internal sealed class StageRun : IDisposable
     public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options)
     {
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered));
-        // A limit counts rows in order, and a few rows are not worth a thread.
+        // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
-            || stage.Pipelines.All(static p => p.Source is null) && stage.Pipelines.Where(static p => p.Reads >= 0).Sum(p => (long)gathered[p.Reads]!.Count) <= options.BlockRows;
+            || stage.Pipelines.All(static p => p.Source is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows;
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
-        if (alone) _workers = new(stage, gathered, options, (IBlockSink?)_gathering ?? _ordered!, _stop);
+        if (alone) (_gathering as IPartialGathering)?.Begin(0);
+        _most = options.RowsApart;
+        _mostHeld = options.MostApart;
+        if (alone)
+        {
+            _workers = new(stage, gathered, options, (IBlockSink?)_gathering ?? _ordered!, _stop);
+            if (_gathering is IPartialGathering { Partitions: true }) _workers.Appended = Look;
+        }
         else _ahead = new(2 * options.Workers, options.Workers, help: true, opened: stage.Sink is not null, dropped: static pieces => pieces?.ForEach(static p => p.Dispose()));
     }
 
@@ -83,6 +93,26 @@ internal sealed class StageRun : IDisposable
         }
         cancellationToken.ThrowIfCancellationRequested();
         return true;
+    }
+
+    // One thread's gathering took rows. Once full it goes on with one that shrinks, for there is no other thread to work on another part.
+    private void Look()
+    {
+        if (_gathering is not IPartialGathering full || full.Rows <= _most) return;
+        if (full.Shrinks)
+        {
+            _most = 2L * full.Rows; // looked at again when it has twice as many
+            return;
+        }
+        _most = _options.RowsApart;
+        try
+        {
+            SetApart(_workers!, full); // all rows are one run, whose places go on
+        }
+        finally
+        {
+            _gathering = (IGathering)_workers!.Sink;
+        }
     }
 
     private async ValueTask<bool> StepAheadAsync(bool async, CancellationToken cancellationToken)
@@ -140,7 +170,8 @@ internal sealed class StageRun : IDisposable
     {
         try
         {
-            if (!_lanes.TryTake(out Workers? lane)) lane = new(_stage, _gathered, _options, Apart(), _stop);
+            if (!_lanes.TryTake(out Workers? lane)) lane = Lane();
+            lane.Morsel = number;
             try
             {
                 (lane.Sink as IPartialGathering)?.Begin(number);
@@ -150,7 +181,7 @@ internal sealed class StageRun : IDisposable
                 }
                 List<RecordBatch>? pieces = null;
                 if (lane.Sink is PieceGatherer rows) pieces = rows.Take();
-                else if (((IPartialGathering)lane.Sink).Rows > _options.RowsApart) Merge(lane);
+                else if (lane.Sink is IPartialGathering { Partitions: false } apart && apart.Rows > _options.RowsApart) Merge(lane);
                 _lanes.Add(lane);
                 return pieces;
             }
@@ -177,6 +208,62 @@ internal sealed class StageRun : IDisposable
 
     private IBlockSink Apart() => _ordered is not null ? new PieceGatherer(_ordered.Schema, Math.Max(_options.BatchRows, _options.MorselRows), Made) : _stage.Sink!.Start();
 
+    private Workers Lane()
+    {
+        Workers lane = new(_stage, _gathered, _options, Apart(), _stop);
+        if (lane.Sink is IPartialGathering { Partitions: true })
+        {
+            lane.Appended = () =>
+            {
+                // Before it outgrows the thread's cache.
+                if (lane.Sink is IPartialGathering full && full.Rows > _options.RowsApart) SetApart(lane, full);
+            };
+        }
+        return lane;
+    }
+
+    // A full gathering goes to those combined at the end, and the lane begins another one.
+    private void SetApart(Workers lane, IPartialGathering full)
+    {
+        full.Partition();
+        IPartialGathering next = full.Next();
+        next.Begin(lane.Morsel, full);
+        lane.Sink = next;
+        long rows = full.Rows;
+        _full.Add(full);
+        if (Interlocked.Add(ref _held, rows) > Volatile.Read(ref _mostHeld)) Condense();
+    }
+
+    // Much is set aside: what of it is of the same groups becomes one, so that memory follows the groups and not the rows. The other
+    // threads go on meanwhile, until they are far ahead.
+    private void Condense()
+    {
+        if (!_merging.TryEnter())
+        {
+            if (Volatile.Read(ref _held) <= 2 * Volatile.Read(ref _mostHeld)) return;
+            _merging.Enter(); // for a thread that is at work
+        }
+        List<IPartialGathering> parts = [];
+        try
+        {
+            if (Volatile.Read(ref _held) <= _mostHeld) return;
+            while (_full.TryTake(out IPartialGathering? part)) parts.Add(part);
+            if (parts.Count == 0) return;
+            long before = parts.Sum(static p => (long)p.Rows);
+            if (parts[0].Condense(parts, _options.Workers, _stop) is not { } condensed) return; // no one wants them
+            parts = [.. condensed];
+            long after = parts.Sum(static p => (long)p.Rows);
+            // Next when as much again has come: each row is then merged a few times at most.
+            Volatile.Write(ref _mostHeld, after + Math.Max(_options.MostApart, after));
+            Interlocked.Add(ref _held, after - before);
+        }
+        finally
+        {
+            foreach (IPartialGathering part in parts) _full.Add(part);
+            _merging.Exit();
+        }
+    }
+
     // What a lane gathered goes to what is merged already, so that the threads together hold little more than one would.
     private void Merge(Workers lane)
     {
@@ -195,13 +282,29 @@ internal sealed class StageRun : IDisposable
     }
 
     /// <summary>What the stage gathered, once <see cref="StepAsync"/> found its end.</summary>
-    public IRowBlocks Finish()
+    public IRowBlocks Finish(CancellationToken cancellationToken)
     {
-        if (_workers is null && _ordered is null) MergeLanes();
+        using CancellationTokenRegistration stopping = cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop);
+        if (_workers is null && _ordered is null)
+        {
+            if (!Combined(cancellationToken, [.. _lanes.Select(static l => (IPartialGathering)l.Sink)])) MergeLanes();
+        }
+        else if (!_full.IsEmpty) Combined(cancellationToken, [(IPartialGathering)_gathering!]);
         _gathering ??= _stage.Sink!.Start(); // there was no row
         IRowBlocks rows = _gathering.Finish(_options.Workers);
         _gathering = null;
         return rows;
+    }
+
+    // Many rows in all: by partitions.
+    private bool Combined(CancellationToken cancellationToken, IPartialGathering[] rest)
+    {
+        if (rest is not [{ Partitions: true }, ..] || _full.IsEmpty && rest.Sum(static r => (long)r.Rows) <= _options.RowsApart) return false;
+        WorkGroup.For(0, rest.Length, _options.Workers, r => rest[r].Partition());
+        IGathering whole = rest[0].Combine([.. _full, .. rest], _options.Workers, _stop) ?? throw new OperationCanceledException(cancellationToken);
+        _full.Clear();
+        _gathering = whole;
+        return true;
     }
 
     // Two and two side by side, then two and two of those: with many groups in each lane the merging is most of the work.
@@ -222,6 +325,8 @@ internal sealed class StageRun : IDisposable
         _ahead?.Dispose(); // no thread is at work after it
         foreach (Workers lane in _lanes) Free(lane);
         _lanes.Clear();
+        foreach (IPartialGathering full in _full) full.Dispose();
+        _full.Clear();
         _workers?.Dispose();
         _gathering?.Dispose();
         _gathering = null;

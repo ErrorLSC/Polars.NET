@@ -34,8 +34,8 @@ case "$command" in
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/aot/Inazuma.Tests")
         limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
-        limited env T="${T:-1}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
-            perf record -q -F 1000 -D 1500 -o "$work/perf.data" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@"
+        limited env T="${T:-1}" SECS="${SECS:-6}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
+            perf record -q -F 1000 -D 4500 -o "$work/perf.data" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@"
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;

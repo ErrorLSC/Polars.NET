@@ -111,6 +111,7 @@ internal sealed unsafe class Worker : IDisposable
         }
         if (_selection != null) Compact(_pipeline.Output);
         _all.Sink.Append(Gather(_pipeline.Output), Length, Scratch, share);
+        _all.Appended?.Invoke();
     }
 
     /// <summary>How many rows of a join's build side have the key of each row (of one not kept: 0), and where the first is (<see cref="JoinTable.Find"/>).</summary>

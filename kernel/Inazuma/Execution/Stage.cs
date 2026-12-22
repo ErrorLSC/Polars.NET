@@ -14,6 +14,9 @@ internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
     /// <summary>The stages whose rows it reads, or whose tables it probes: each as often as it does.</summary>
     public IEnumerable<int> Reads => Pipelines.Where(static p => p.Reads >= 0).Select(static p => p.Reads).Concat(Pipelines.SelectMany(static p => p.Tables));
 
+    /// <summary>The stages whose tables it needs, not their rows alone: each as often as it does.</summary>
+    public IEnumerable<int> Probes => Pipelines.SelectMany(static p => p.Tables).Concat(Pipelines.Where(static p => p.Part != BuildRows.All).Select(static p => p.Reads));
+
     /// <summary>The pipelines the rows of <paramref name="entry"/> go through, itself the first.</summary>
     public IEnumerable<int> Route(int entry)
     {
@@ -52,8 +55,29 @@ internal interface IPartialGathering : IGathering
     /// <summary>How many rows it holds the state of, about: those it would give, or more.</summary>
     int Rows { get; }
 
-    /// <summary>The rows that come next, up to the next call, are those of morsel <paramref name="number"/>: what the order of all rows is told by.</summary>
-    void Begin(long number) { }
+    /// <summary>The rows that come next, up to the next call, are those of morsel <paramref name="number"/>: what the order of all rows is told by. With <paramref name="after"/>: the rest of them, behind those that one took.</summary>
+    void Begin(long number, IPartialGathering? after = null) { }
+
+    /// <summary>Whether many rows are better held in several gatherings, each partitioned once it is large, that are combined at the end.</summary>
+    bool Partitions => false;
+
+    /// <summary>Puts what it holds in order of partitions, to be combined with others: it takes no more rows.</summary>
+    void Partition() => throw new NotSupportedException();
+
+    /// <summary>Whether it holds much less than the rows it took: one thread then does best to go on with it.</summary>
+    bool Shrinks => false;
+
+    /// <summary>An empty gathering for the rows after those of this one, which is full.</summary>
+    IPartialGathering Next() => throw new NotSupportedException();
+
+    /// <summary>
+    /// What <paramref name="parts"/>, partitioned all, hold together, a partition at a time by several threads; they are disposed then.
+    /// Null, and they are as they were, once <paramref name="stop"/> is set.
+    /// </summary>
+    IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => throw new NotSupportedException();
+
+    /// <summary>As <see cref="Combine"/>, but to be combined with others again: partitioned gatherings that have no row in common.</summary>
+    IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => throw new NotSupportedException();
 
     /// <summary>Takes over what <paramref name="other"/>, of the same sink, gathered: that one starts again.</summary>
     void Merge(IPartialGathering other);

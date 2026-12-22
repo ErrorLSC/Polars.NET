@@ -6,6 +6,7 @@ using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Buffers;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
@@ -269,6 +270,92 @@ public sealed partial class PlanTests
         Row[] rows = [.. Enumerable.Range(0, 200).Select(static i => new Row(i, null, null, null, null, null, null, null, null, null, null, null))];
         List<object?[]> four = WithRows(new Random(8), rows, source => Tables.Run(GroupBy(Scan(), [("k", Int(1))], [("s", Agg(AggKind.Sum, Int(4))), ("n", Agg(AggKind.Count, Lit(LiteralValue.NewNull(LogicalTypes.Int32))))]), source));
         Assert.Equal([1, 800, 0u], four.Single());
+    }
+
+    /// <summary>More groups than a thread keeps in one table, with the options as they are: few rows each, many, first the one and then the other.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public void ManyGroups_AreThoseOfADictionary(int threads)
+    {
+        Random random = new(17);
+        const int count = 400_000;
+        Row[] rows = [.. Enumerable.Range(0, count).Select(i =>
+        {
+            int key = i < count / 2 ? random.Next(300_000) : random.Next(60_000);
+            return new Row(random.Next(50) == 0 ? null : key, key % 7, null, null, null, key % 3, random.Next(9) == 0 ? null : $"key {key} of the strings", null, null, null, null, random.Next(5));
+        })];
+        List<RecordBatch> batches = Tables.Batches(random, rows);
+        try
+        {
+            MemoryBatchSource source = new("rows", batches[0].Schema, batches);
+            foreach (bool text in (bool[])[false, true])
+            {
+                foreach (bool inOrder in (bool[])[false, true])
+                {
+                    LogicalPlan plan = GroupBy(Scan(), [("k", Col(text ? "T" : "I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.SumOrNull, Col("M"))), ("m", Agg(AggKind.Max, Col("L"))), ("a", Agg(AggKind.Mean, Col("D"))), ("d", Agg(AggKind.Count, Col("M"), true)), ("c", Agg(AggKind.Count, Col("I")))], null, inOrder);
+                    var expected = rows.GroupBy(r => text ? (object?)r.T : r.I).Select(static g => (Key: g.Key, Values: (object?[])[g.Key, (uint)g.Count(), g.Sum(static r => r.M), g.Max(static r => r.L), g.Average(static r => r.D), (uint)g.Select(static r => r.M).Distinct().Count(), (uint)g.Count(static r => r.I is not null)])).ToList();
+                    List<object?[]> actual = Tables.Run(plan, source, new(Threads: threads));
+                    Assert.Equal(expected.Count, actual.Count);
+                    Dictionary<object, object?[]> byKey = actual.ToDictionary(static r => r[0] ?? "", static r => r);
+                    for (int g = 0; g < expected.Count; g++)
+                    {
+                        object?[] group = inOrder ? actual[g] : byKey[expected[g].Key ?? ""];
+                        if (!expected[g].Values.SequenceEqual(group)) Assert.Fail($"group {g}: {string.Join(", ", group)}, not {string.Join(", ", expected[g].Values)}");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>What a grouping holds follows its groups: the rows may be any number.</summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(4, true)]
+    public void MemoryFollowsTheGroups(int threads, bool inOrder)
+    {
+        Random random = new(18);
+        const int groups = 20_000, times = 100;
+        // Each key once in a batch: no table of a thread's own shrinks.
+        int[] keys = [.. Enumerable.Range(0, groups)];
+        random.Shuffle(keys);
+        Row[] rows = [.. keys.Select(static k => new Row(k, k, null, null, null, null, null, null, null, null, null, null))];
+        WithRows(random, rows, source =>
+        {
+            Counting many = new(source, times);
+            LogicalPlan plan = GroupBy(Scan(), [("k", Col("I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], null, inOrder);
+            NativeMemoryLedger.ResetPeak();
+            long before = NativeMemoryLedger.Bytes;
+            List<object?[]> result = Tables.Run(plan, many, new(Threads: threads, BlockRows: 512, MorselRows: 4096, RowsApart: 1000, MostApart: 40_000));
+            Assert.Equal(groups, result.Count);
+            Assert.All(result, static r => Assert.Equal(((object?)(uint)times, (object?)((long)(int)r[0]! * times)), (r[1], r[2])));
+            // All the rows as they are take 24 MB, and as groups of tables several times that.
+            Assert.InRange(NativeMemoryLedger.Peak - before, 0, 20_000_000);
+            return 0;
+        });
+    }
+
+    /// <summary>A few rows of which a join makes millions are grouped as they come, not kept.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void WhatAJoinMakesOfARow_IsNotKept(int threads)
+    {
+        // 3,000 rows of one key, and as many keys of a row each, beside 6,000 rows of keys of their own and then 3,000 of that key.
+        Row[] rows = [.. Enumerable.Range(0, 6000).Select(static i => new Row(i, i < 3000 ? 0 : i, null, null, null, null, null, null, null, null, null, null)), .. Enumerable.Range(0, 3000).Select(static i => new Row(-1, 0, null, null, null, null, null, null, null, null, null, null))];
+        WithRows(new Random(19), rows, source =>
+        {
+            LogicalPlan plan = GroupBy(Join(Project(Scan(), ("I", Col("I")), ("L", Col("L"))), Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))), ("k", Col("L")), ("v", Col("I"))), Col("L"), Col("k"), JoinKind.Inner), [("g", Col("I"))], [("n", Agg(AggKind.Len, null))], null, false);
+            List<object?[]> result = Tables.Run(plan, source, new(Threads: threads, RowsApart: 500, Build: JoinSide.Right));
+            Assert.Equal(6001, result.Count);
+            Assert.Equal(9_000_000u, result.Single(static r => (int)r[0]! == -1)[1]);
+            return 0;
+        });
     }
 
     [Fact]

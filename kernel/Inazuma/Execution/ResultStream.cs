@@ -17,6 +17,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private StageRun? _run; // of the stage at hand
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
     private readonly int[] _readers = [.. stages.Select((_, s) => stages.Sum(other => other.Reads.Count(read => read == s)))]; // to come, of each stage
+    private readonly int[] _probers = [.. stages.Select((_, s) => stages.Sum(other => other.Probes.Count(probed => probed == s)))]; // to come, of each stage's table
     private ExceptionDispatchInfo? _failure;
     private bool _finished, _disposed;
 
@@ -40,10 +41,14 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
                 if (_stage == stages.Length - 1) _finished = true;
                 else
                 {
-                    IRowBlocks rows = _run.Finish();
+                    IRowBlocks rows = _run.Finish(cancellationToken);
                     _gathered[_stage] = new(rows, rows.Rows);
                 }
                 CloseRun();
+                foreach (int probed in stages[_stage].Probes)
+                {
+                    if (--_probers[probed] == 0) (_gathered[probed]?.Blocks as JoinRows)?.CloseTable();
+                }
                 foreach (int read in stages[_stage].Reads)
                 {
                     if (--_readers[read] == 0) Release(read);

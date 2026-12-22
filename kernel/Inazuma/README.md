@@ -45,7 +45,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Which side is built:** the one estimated to have fewer rows (Samidare's estimates, from what the sources say; one
   that says nothing counts as a million rows), the right one where they are equal. The rows of the probing side stay in order, so the left one is built only where the plan
   asks for no order, or for a semi or an anti join, whose rows are read from the built side again.
-* **A small left side whose rows must stay in order** (an inner or a left join) is read first, and kept with a table of its keys. The
+* **A small left side whose rows must stay in order** (an inner or a left join; its tables say how many rows they have) is read first, and kept with a table of its keys. The
   right side's rows without a match are left out by it, the rest is built, and the left one probes that, in its order.
 * **Rows of the built side without a match** (of a full join; of a left or an anti join that built the left one; or, of a
   semi join, those with one): the probes mark the keys they find, and a pipeline beside theirs reads those rows once all of
@@ -90,9 +90,14 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
   batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
-  * Aggregates are gathered by each thread in a table of its own; a table of many groups is merged into the common one
-    as soon as it is large, so that memory follows the groups and not the threads; the rest is merged at the end.
-    With many groups that common table is where the time goes, and threads help little.
+  * Aggregates are gathered by each thread in a table of its own, no larger than its cache (`EngineOptions.RowsApart`). A
+    full one is put in order of partitions, by the hash of the keys, and set aside, and another one begun; at the end the
+    threads merge them a range of partitions each, and lay the results side by side. Few groups in all are merged two and two.
+  * What is set aside is merged before the end too, once there is much of it (`EngineOptions.MostApart`): memory follows the
+    groups, not the rows.
+  * Where a full table is hardly smaller than its rows were, the next ones are not grouped but only partitioned
+    (`PartitionedRows`); after a while a table is tried again. One thread sets aside only then: a table that shrinks its
+    rows goes on growing.
   * Groups that must come in order of first appearance are put in it at the end: each thread knows the first row of its
     groups by the number of the morsel and the place in it, and a merge keeps the lesser.
   * One thread runs a stage with a limit (it counts rows in order), a distinct that keeps the first of equal rows, and a

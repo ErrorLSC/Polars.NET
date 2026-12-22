@@ -106,12 +106,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
         _at = next;
         Pipeline pipeline = stage.Pipelines[_at];
         _number = 0;
-        double fanOut = 1;
-        foreach (JoinProbe? probe in stage.Route(_at).Select(p => stage.Pipelines[p].Probe))
-        {
-            if (probe is { Joins: true } && Built(probe.Table).Table is { Rows: > 0 } table) fanOut *= Math.Max(1, (double)table.Rows / table.Distinct);
-        }
-        _fanOut = (int)Math.Min(int.MaxValue, fanOut);
+        _fanOut = (int)Math.Min(int.MaxValue, FanOut(_at));
         if (pipeline.Reads >= 0)
         {
             _rows = gathered[pipeline.Reads]!;
@@ -122,6 +117,17 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
         {
             _source = pipeline.Source?.Open([.. Read(pipeline).Select(static c => c.Ordinal)]);
         }
+    }
+
+    /// <summary>How many rows the joins on the way make of one that enters at <paramref name="entry"/>, about.</summary>
+    public double FanOut(int entry)
+    {
+        double fanOut = 1;
+        foreach (JoinProbe? probe in stage.Route(entry).Select(p => stage.Pipelines[p].Probe))
+        {
+            if (probe is { Joins: true } && Built(probe.Table).Table is { Rows: > 0 } table) fanOut *= Math.Max(1, (double)table.Rows / table.Distinct);
+        }
+        return fanOut;
     }
 
     private JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;

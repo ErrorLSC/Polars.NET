@@ -344,6 +344,18 @@ type RowEstimates(sources: SourceBinding array) =
     /// The rows of `plan`, about.
     member _.Rows(plan: LogicalPlan) : float = fst (JoinReordering.estimate estimates plan)
 
+    /// Whether every table beneath `plan` says how many rows it has: else a guess is among what they are estimated by.
+    member _.Knows(plan: LogicalPlan) : bool =
+        let rec knows (plan: LogicalPlan) =
+            match plan with
+            | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) when slot >= 0 && slot < sources.Length ->
+                match sources.[slot] with
+                | SourceBinding.Table table -> (QueryStatistics.RowCount table).IsSome
+                | SourceBinding.InMemory _ -> true
+            | LogicalPlan.Scan _ -> false
+            | plan -> LogicalPlanOps.getInputs plan |> List.forall knows
+        knows plan
+
 /// The SQL frontend for C# backends (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
 type SqlFrontend =

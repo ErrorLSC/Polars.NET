@@ -23,6 +23,12 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     /// <summary>Takes the rows kept; not its own.</summary>
     public IBlockSink Sink { get; set; } = sink;
 
+    /// <summary>The number of the morsel at hand.</summary>
+    public long Morsel { get; set; }
+
+    /// <summary>Called when <see cref="Sink"/> took rows: of one block a join may make any number.</summary>
+    public Action? Appended { get; set; }
+
     /// <summary>The build side of a join.</summary>
     public JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
 
