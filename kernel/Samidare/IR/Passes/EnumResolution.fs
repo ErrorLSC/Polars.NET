@@ -290,6 +290,8 @@ module internal EnumResolution =
     /// `assumed`: a decimal of precision 38 (the IR's own: a column of System.Decimal, a value the engine computed) is
     /// taken as Decimal(38, 18)'s 20, which picks a quotient's places (one that is too low fails the query, never loses
     /// a value); else it is a bound, which decides whether a widening can fail. Looks `depth` levels down.
+    /// `typeOf` gives totals the digits of the values they add (SchemaInference.inferDigitsKnown): their own type's 38 say
+    /// nothing, and would leave a quotient of totals fewer places than their columns allow.
     let rec private integerDigits (assumed: bool) (typeOf: ScalarExpr -> LogicalType) (depth: int) (expr: ScalarExpr) : int =
         let ofType (t: LogicalType) =
             match t with
@@ -332,32 +334,40 @@ module internal EnumResolution =
         max own (min 18 (max 9 (38 - integerDigits true typeOf 8 dividend)))
 
     /// Resolves the EnumConvert nodes of `expr`, whose columns are those of `schema`.
-    let rec resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr =
+    let rec resolveScalar (schema: LogicalSchema) (expr: ScalarExpr) : ScalarExpr = resolveOver schema (lazy schema) expr
+
+    /// resolveScalar over rows of a plan, whose schema by inferPlanDigits is `digits`.
+    and private resolveOver (schema: LogicalSchema) (digits: Lazy<LogicalSchema>) (expr: ScalarExpr) : ScalarExpr =
         let types = SchemaInference.inferScalarTypeKnown (ref null) schema
-        resolveShared (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) types schema expr
+        let known = ref null
+        let digitsOf (e: ScalarExpr) = SchemaInference.inferDigitsKnown known digits.Value e
+        resolveShared (System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>(HashIdentity.Reference)) types digitsOf schema expr
 
     /// resolveScalar, each node object resolved once: a subtree in several places (a value read twice) stays one
-    /// object, not a copy per path to it. `typeOf` is the type of an expression over `schema`.
+    /// object, not a copy per path to it. `typeOf` is the type of an expression over `schema`,
+    /// `digitsOf` the one integerDigits reads.
     and private resolveShared
         (resolved: System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>)
         (typeOf: ScalarExpr -> LogicalType)
+        (digitsOf: ScalarExpr -> LogicalType)
         (schema: LogicalSchema)
         (expr: ScalarExpr)
         : ScalarExpr =
         match resolved.TryGetValue expr with
         | true, done' -> done'
         | _ ->
-            let result = resolveNode resolved typeOf schema expr
+            let result = resolveNode resolved typeOf digitsOf schema expr
             resolved.[expr] <- result
             result
 
     and private resolveNode
         (resolved: System.Collections.Generic.Dictionary<ScalarExpr, ScalarExpr>)
         (typeOf: ScalarExpr -> LogicalType)
+        (digitsOf: ScalarExpr -> LogicalType)
         (schema: LogicalSchema)
         (expr: ScalarExpr)
         : ScalarExpr =
-        let resolve = resolveShared resolved typeOf schema
+        let resolve = resolveShared resolved typeOf digitsOf schema
 
         /// Resolves an enum literal next to an already resolved sibling: an Enum literal beside an Enum, a name beside
         /// names, else its value.
@@ -570,10 +580,10 @@ module internal EnumResolution =
             let left', right' = resolve left, resolve right
             let a, b = scaleOf (typeOf left') |> Option.defaultValue 18, scaleOf (typeOf right') |> Option.defaultValue 18
             let product = min (a + b) 18
-            if integerDigits false typeOf 8 left' <= integerDigits false typeOf 8 right' then
-                ScalarExpr.Binary(BinaryOp.Multiply, widened typeOf (max a product) left', right')
+            if integerDigits false digitsOf 8 left' <= integerDigits false digitsOf 8 right' then
+                ScalarExpr.Binary(BinaryOp.Multiply, widened digitsOf (max a product) left', right')
             else
-                ScalarExpr.Binary(BinaryOp.Multiply, left', widened typeOf (max b product) right')
+                ScalarExpr.Binary(BinaryOp.Multiply, left', widened digitsOf (max b product) right')
         // A list of decimals of several scales: each widened to the largest (an engine casts them to one type silently,
         // a value too large for it wrapping), checked where its digits may not fit.
         | ScalarExpr.Function(ScalarFunction.ListOf, items, t) ->
@@ -583,7 +593,7 @@ module internal EnumResolution =
                 ScalarExpr.Function(ScalarFunction.ListOf, items', t)
             else
                 let scale = List.max scales
-                let widen item = match scaleOf (typeOf item) with Some s when s = scale -> item | _ -> widened typeOf scale item
+                let widen item = match scaleOf (typeOf item) with Some s when s = scale -> item | _ -> widened digitsOf scale item
                 ScalarExpr.Function(ScalarFunction.ListOf, items' |> List.map widen, t)
         | ScalarExpr.Function(ScalarFunction.DecimalQuotient, [ dividend; divisor ], _) ->
             let dividend' = resolve dividend
@@ -594,7 +604,7 @@ module internal EnumResolution =
                 | ScalarExpr.Conditional(zero, ScalarExpr.Literal(LiteralValue.Null _), other) when (scaleOf (typeOf other)).IsSome ->
                     ScalarExpr.Conditional(zero, ScalarExpr.Literal(LiteralValue.Null(typeOf other)), other)
                 | other -> other
-            ScalarExpr.Binary(BinaryOp.Divide, widened typeOf (quotientScale typeOf dividend') dividend', divisor')
+            ScalarExpr.Binary(BinaryOp.Divide, widened digitsOf (quotientScale digitsOf dividend') dividend', divisor')
         // A checked sum resolved before (a plan resolved again under a scalar terminal).
         | ScalarExpr.Function(ScalarFunction.AssertCount check, _, _) when check.TooMany = overflow -> expr
         | ScalarExpr.Function(fn, args, t) -> ScalarExpr.Function(fn, args |> List.map resolve, t)
@@ -622,7 +632,7 @@ module internal EnumResolution =
                     ScalarExpr.Literal(LiteralValue.Null(LogicalTypes.decimalOf 38 0)),
                     ScalarExpr.Cast(count, LogicalTypes.decimalOf 38 0, false))
             let sum = ScalarExpr.Aggregation(AggKind.Sum, Some inner', false)
-            ScalarExpr.Binary(BinaryOp.Divide, widened typeOf (quotientScale typeOf inner') sum, nullIfZero)
+            ScalarExpr.Binary(BinaryOp.Divide, widened digitsOf (quotientScale digitsOf inner') sum, nullIfZero)
         // .NET sums integers in checked arithmetic: Sum of int / long, and the long sum behind Average of long,
         // throw OverflowException where the engine wraps. The sum is taken exactly in a wider type and checked
         // against the range of the summed type (a strict cast without assertions: the query still fails; an
@@ -734,35 +744,34 @@ module internal EnumResolution =
     and resolvePlan (plan: LogicalPlan) : LogicalPlan =
         let plan' = LogicalPlanOps.mapInputs resolvePlan plan
         let schemaOf = SchemaInference.inferPlanSchema
+        let over (input: LogicalPlan) = resolveOver (schemaOf input) (lazy (SchemaInference.inferPlanDigits input))
 
         match plan' with
         | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffix, coalesce, nullsEqual, joinOrdered) ->
             LogicalPlan.Join(
                 left,
                 right,
-                leftOn |> List.map (resolveScalar (schemaOf left)),
-                rightOn |> List.map (resolveScalar (schemaOf right)),
+                leftOn |> List.map (over left),
+                rightOn |> List.map (over right),
                 how,
                 suffix,
                 coalesce,
                 nullsEqual
             , joinOrdered)
         | LogicalPlan.JoinAsOf(left, right, spec) ->
-            let leftSchema = schemaOf left
-            let rightSchema = schemaOf right
             LogicalPlan.JoinAsOf(
                 left,
                 right,
                 { spec with
-                    LeftOn = resolveScalar leftSchema spec.LeftOn
-                    RightOn = resolveScalar rightSchema spec.RightOn
-                    LeftBy = spec.LeftBy |> List.map (resolveScalar leftSchema)
-                    RightBy = spec.RightBy |> List.map (resolveScalar rightSchema)
+                    LeftOn = over left spec.LeftOn
+                    RightOn = over right spec.RightOn
+                    LeftBy = spec.LeftBy |> List.map (over left)
+                    RightBy = spec.RightBy |> List.map (over right)
                 }
             )
         | _ ->
-            let inputSchema =
+            let merged (schemaOf: LogicalPlan -> LogicalSchema) =
                 match LogicalPlanOps.getInputs plan' with
                 | [] -> LogicalSchema.Empty
                 | first :: rest -> rest |> List.fold (fun (acc: LogicalSchema) p -> acc.Merge(schemaOf p)) (schemaOf first)
-            LogicalPlanOps.mapExpressions (resolveScalar inputSchema) plan'
+            LogicalPlanOps.mapExpressions (resolveOver (merged schemaOf) (lazy (merged SchemaInference.inferPlanDigits))) plan'

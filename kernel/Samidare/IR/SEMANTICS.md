@@ -89,9 +89,26 @@ a constant: a product with the constant's reciprocal is not (49.0 * (1 / 49.0) <
 
 A backend may compute both in one pass.
 
-**Decimals.** Decimals are fixed-point. The frontend widens a decimal dividend to scale 18, so a quotient keeps
-18 fractional digits (.NET keeps up to 28 significant digits). A decimal value has its column's scale, so its
-string form carries that scale (2.500, not 2.5), while its value is the same.
+**Decimals.** Decimals are fixed-point. A decimal value has its column's scale, so its string form carries that
+scale (2.500, not 2.5), while its value is the same.
+
+- `Add`, `Subtract`, `Multiply` and `Divide` of decimals (or of a decimal and an integer) give a decimal of 38 digits
+  with the larger scale of the two; the operands' scales may differ. A product or quotient is rounded to that scale, half
+  to even (`CheckedDivide` and `CheckedRescale` round half away from zero). The frontends widen an operand first where
+  places would be lost: a product keeps the places of both (.NET's up to 18), a LINQ quotient 9 to 18 (.NET keeps up to
+  28 significant digits).
+- A result of more than 38 digits fails the query (`QueryErrorKind.Overflow`), never on account of a null operand, of a
+  row a filter beneath dropped before the expression was evaluated, or of a `Conditional`'s branch the row does not take.
+  It is no raising function (see Exceptional cases): a pass may evaluate it on more rows, those a join or a filter would
+  remove, and every operand of `And`, `Or` and `Coalesce` is evaluated on every row.
+- A cast to a decimal of fewer places rounds half to even. A value beyond the target's precision, also at the same
+  scale, or a decimal beyond an integer type's range, is null in a non-strict cast and fails the query in a strict one.
+- `Sum` and `SumOrNull` have 38 digits and the values' scale. A total of more than 38 digits fails the query
+  (`QueryErrorKind.Overflow`). Only a node's total counts: partial sums beyond 38 digits, which depend on the order of
+  the rows, never fail it. A pass may split a sum into sums of sums, each of them a node of its own.
+
+The Polars backend fails with its own error rather than an overflow's, evaluates in its in-memory engine the branches a
+row does not take, and there does not check a grouped sum; elsewhere a partial sum beyond 128 bits fails it.
 
 **Division by zero and overflow.** Integer or decimal division and remainder by zero give null (.NET
 raises). The frontend guards a decimal divisor, because the engine raises. Integer overflow wraps, as unchecked
@@ -119,7 +136,7 @@ with `QueryErrorKind.Overflow` when the total leaves its range: an `int` sum is 
 integer type). The sum is the engine's own aggregation, so it runs wherever the engine's aggregations run. The
 check is on the total, not on each partial sum, so `[int.MaxValue, 1, -1]` sums to `int.MaxValue` here, where LINQ
 to Objects throws. `CheckedNarrow` raises without assertions too, as for a checked conversion.
-A decimal sum is not checked.
+A decimal sum is checked against the 38 digits a decimal holds (see Decimals).
 Checked integer arithmetic (C#'s `checked(a + b)`, `-`, `*`, negation) is built the same way, row by row: the
 operation in a type that holds every result (`Int64` for `int`, `Decimal(38, 0)` for `uint` and `long`, and for `ulong`
 but its product, which the frontend leaves to .NET), narrowed back by `CheckedNarrow`.
@@ -133,7 +150,7 @@ range) fails the query with `QueryErrorKind.InvalidCast`, its message naming the
 Guards). Text converts to a temporal type by the ISO 8601 forms of that type, after trimming it: a timestamp is a
 date, or a date and a time after `T` or a space (seconds and their fraction optional); a date is the date of such
 text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. Other text
-does not convert (a non-strict `Cast` gives null). A non-strict `Cast` between numeric types wraps on overflow, as .NET's unchecked conversion does:
+does not convert (a non-strict `Cast` gives null). A non-strict `Cast` between numeric types other than decimals (see Decimals) wraps on overflow, as .NET's unchecked conversion does:
 `(byte)300` is 44, where the engine would give null. A floating value converted to an integer truncates and
 saturates to the target's range for every integer type, as .NET 11 does: NaN is 0, and values beyond the
 range give MinValue / MaxValue, so `(byte)-2.7` is 0 and `(byte)300.5` is 255. On .NET 10 and earlier,
@@ -283,7 +300,7 @@ skipped.
   observed and the optimizer may reorder the joins and groupings beneath it.
 - `Union` lists the left rows, then the right. Its inputs have the same column names, which a backend matches by
   name; only single-column inputs are matched by position. A column of two number types takes one that holds the
-  values of both (a count and `-1`); of two other types, the left one's. When an object element's sides assign different
+  values of both (a count and `-1`, an `Int64`); of two other types, the left one's. When an object element's sides assign different
   members, the frontend completes each side with the other members at their type's default.
 - `Distinct` and `GroupBy` keep first-appearance order only with `maintainOrder`. `GroupOrderRelaxation`
   clears that flag where nothing observes the order.
@@ -324,7 +341,11 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
 
 - `Sum` over no values is 0; `SumOrNull` (SQL's `SUM`) is null.
 - `Mean`, `Min`, `Max`, `First`, `Last` and `Median` over no values are null.
-- `Count` counts non-null values. `Len` counts rows.
+- `Count` counts non-null values, `Len` rows, both as a `UInt32`: the frontends cast to the type they promise (LINQ's
+  `Count` is an `Int32`, its `LongCount` an `Int64`, SQL's `COUNT` an `Int64`). A distinct `Count` counts null as one value.
+- `Sum` and `SumOrNull` add integers of 8 and 16 bits as `Int64` and booleans as `UInt32`; other values keep their type
+  (a decimal's precision aside, see Decimals), and integers wrap in it. The last bits of a floating `Sum` or `Mean` may
+  depend on the order of the rows and on how a backend splits them.
 - `First` and `Last` take the first and the last row's value, null or not; `FirstNonNull` and `LastNonNull` (SQL's
   `first_value` / `last_value` `IGNORE NULLS`) the first and the last non-null value, null when there is none.
 - `Std` / `Var` with ddof d are null with at most d values.

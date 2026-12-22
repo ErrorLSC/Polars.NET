@@ -613,6 +613,8 @@ public class FilterLoweringTests
         AssertDropped(Bin(BinaryOp.Eq, Field("s", "zz"), ScalarExpr.NewLiteral(Lit(1))));
         AssertDropped(Bin(BinaryOp.Lt, ScalarExpr.NewCast(Col("i64"), Kaminari.Samidare.IR.LogicalType.NewArrow(Int32Type.Default), true),
             ScalarExpr.NewLiteral(Lit(1))));                                                       // narrowing, strict (the engine raises)
+        foreach (bool strict in (bool[])[false, true])                                             // a decimal to fewer digits: null, or the engine raises
+            AssertDropped(Bin(BinaryOp.Gt, ScalarExpr.NewCast(Col("dec"), Kaminari.Samidare.IR.LogicalType.NewArrow(new Decimal128Type(3, 2)), strict), ScalarExpr.NewLiteral(Lit(1m))));
         AssertDropped(Bin(BinaryOp.Lt, ScalarExpr.NewCast(Col("f64"), Kaminari.Samidare.IR.LogicalType.NewArrow(Int32Type.Default), false),
             ScalarExpr.NewLiteral(Lit(1))));                                                       // floating to integer
         AssertDropped(Bin(BinaryOp.Lt, Bin(BinaryOp.Add, Col("i64"), ScalarExpr.NewLiteral(Lit(1))), ScalarExpr.NewLiteral(Lit(5L)))); // Int64 + Int32: no promotion

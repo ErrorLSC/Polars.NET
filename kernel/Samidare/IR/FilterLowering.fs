@@ -256,11 +256,14 @@ module internal FilterLowering =
         | BinaryOp.Divide -> ValueSome ArithmeticOp.Divide
         | _ -> ValueNone
 
-    /// Whether a cast from `source` to `target` lowers: one type to itself, integers and Float32 / Float64 among
+    /// Whether a cast from `source` to `target` lowers: one type to itself (a decimal to no less precision: beyond a
+    /// smaller one the value is null, or fails the query), integers and Float32 / Float64 among
     /// themselves but floating to integer (a non-strict cast wraps or rounds as .NET's unchecked conversion; a strict
     /// one only where it keeps every value, or an integer to a floating type, which never fails).
     let private castLowers (source: IArrowType) (target: IArrowType) (strict: bool) : bool =
-        ValueTypes.Same(source, target)
+        (match source, target with
+         | (:? Decimal128Type), (:? Decimal128Type) -> FilterShapes.castKeepsValues source target
+         | _ -> ValueTypes.Same(source, target))
         || ValueTypes.IsArithmetic source
            && ValueTypes.IsArithmetic target
            && not (ValueTypes.IsFloating source && not (ValueTypes.IsFloating target))

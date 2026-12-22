@@ -1,3 +1,7 @@
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A constant beside aggregates is one row without them	268263610653	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A constant beside aggregates is one row without them	76DD38DCA6ED	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A constant beside aggregates is one row without them	E6222BA949FD	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A constant beside aggregates is one row without them	F200CD36C7A4	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.A projection over aggregates reads their one row	335DA5506A14	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0)); Project: Len(*)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.A projection over aggregates reads their one row	AA944414468E	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.A projection over aggregates reads their one row	B1A2630842C2	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
@@ -17,6 +21,9 @@ Polars.NET.Linq.Conformance.Tests.AggregationConformance.CheckedNarrow takes an 
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.CheckedNarrow takes an exact sum of all the rows back to the summed type	7A514D2AE90D	Project: Sum(CAST(col("I") AS Int64))
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.CheckedNarrow takes an exact sum of all the rows back to the summed type	E324BC601D8E	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.CheckedNarrow takes an exact sum of all the rows back to the summed type	E837D6CF5386	Project: CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	5F9EB05B5B2C	GroupBy: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	A8DF3076FA3D	GroupBy: the operator; GroupBy: the operator; Union: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	E0CC5B5662FA	GroupBy: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.FirstNonNull and LastNonNull skip nulls, First and Last do not	9D9656EB38CF	GroupBy: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Grouping compares strings ordinally, decimals by value, date-times by instant	896CAE68C3BC	GroupBy: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Grouping compares strings ordinally, decimals by value, date-times by instant	8E36FE60D629	GroupBy: the operator

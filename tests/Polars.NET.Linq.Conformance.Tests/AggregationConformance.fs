@@ -329,3 +329,25 @@ let ``Aggregates of a literal read it once per row`` () =
     Conformance.rowsInOrder t (grouped (Some(bin BinaryOp.Gt (agg AggKind.Sum four) (i64 4L)))) [ first ]
     let windowed = project source [ "k", col "K"; "s", ScalarExpr.Window(agg AggKind.Sum four, [ col "K" ], []) ]
     Conformance.rowsInOrder t windowed [ [ 1L; 8L ]; [ 2L; 4L ]; [ 1L; 8L ] ]
+
+/// A projection of what stands beside aggregates (a constant) still has their one row, also when it reads no aggregate.
+[<Fact>]
+let ``A constant beside aggregates is one row without them`` () =
+    let t = Tables()
+    let rows = [| { K = 1L; V = n 1L }; { K = 2L; V = nul }; { K = 3L; V = n 3L } |]
+    let totals = project (t.Scan rows) [ "s", agg AggKind.Sum (col "V"); "one", i64 1L; "two", i64 2L ]
+    Conformance.rowsInOrder t (project totals [ "x", col "one" ]) [ [ 1L ] ]
+    Conformance.rowsInOrder t (project totals [ "x", bin BinaryOp.Add (col "one") (col "two") ]) [ [ 3L ] ]
+    Conformance.rowsInOrder t (project totals [ "x", col "one"; "s", col "s" ]) [ [ 1L; 4L ] ]
+
+/// A count beside a signed integer: the value takes a type that holds both.
+[<Fact>]
+let ``Counts beside signed integers keep both values`` () =
+    let t = Tables()
+    let rows = [| { K = 1L; V = n -5L }; { K = 1L; V = nul }; { K = 2L; V = n -7L } |]
+    let counted = LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], [ "n", len; "v", agg AggKind.Min (col "V") ], None, true)
+    let either = ScalarExpr.Conditional(bin BinaryOp.Eq (col "K") (i64 1L), col "n", col "v")
+    Conformance.rowsInOrder t (project counted [ "x", either ]) [ [ 2L ]; [ -7L ] ]
+    Conformance.rowsInOrder t (project counted [ "x", ScalarExpr.Coalesce [ col "v"; col "n" ] ]) [ [ -5L ]; [ -7L ] ]
+    let counts = project counted [ "x", col "n" ]
+    Conformance.rowsInOrder t (LogicalPlan.Union(counts, project counted [ "x", col "v" ], true)) [ [ 2L ]; [ 1L ]; [ -5L ]; [ -7L ] ]

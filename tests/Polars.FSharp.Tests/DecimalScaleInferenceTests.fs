@@ -26,7 +26,44 @@ module DecimalScaleInferenceTests =
             LogicalType.StructOf [ "a", dec 38 4 ],
             SchemaInference.wider (LogicalType.StructOf [ "a", dec 15 2 ]) (LogicalType.StructOf [ "a", dec 38 4 ]))
         // Other types: the first.
-        Assert.Equal(LogicalTypes.Int32, SchemaInference.wider LogicalTypes.Int32 LogicalTypes.Int64)
+        Assert.Equal(LogicalTypes.Float64, SchemaInference.wider LogicalTypes.Float64 LogicalTypes.Int64)
+
+    [<Fact>]
+    let ``Integers of two types take one that holds both`` () =
+        let both a b expected =
+            Assert.Equal(expected, SchemaInference.wider a b)
+            Assert.Equal(expected, SchemaInference.wider b a)
+        both LogicalTypes.Int32 LogicalTypes.Int64 LogicalTypes.Int64
+        both LogicalTypes.UInt8 LogicalTypes.UInt32 LogicalTypes.UInt32
+        both LogicalTypes.UInt32 LogicalTypes.Int64 LogicalTypes.Int64
+        both LogicalTypes.UInt32 LogicalTypes.Int32 LogicalTypes.Int64
+        both LogicalTypes.UInt32 LogicalTypes.Int8 LogicalTypes.Int64
+        both LogicalTypes.UInt8 LogicalTypes.Int8 LogicalTypes.Int16
+        both LogicalTypes.UInt16 LogicalTypes.Int16 LogicalTypes.Int32
+        // None holds these: the first.
+        Assert.Equal(LogicalTypes.UInt64, SchemaInference.wider LogicalTypes.UInt64 LogicalTypes.Int64)
+        Assert.Equal(LogicalTypes.Int64, SchemaInference.wider LogicalTypes.Int64 LogicalTypes.UInt64)
+
+    /// A count is a UInt32, as the engine's; beside a signed integer the type holds both. A total has the type it is added in.
+    [<Fact>]
+    let ``Counts and totals infer the types they are computed in`` () =
+        let schema =
+            LogicalSchema.OfFields [ ("d", dec 15 2); ("s", LogicalTypes.Int16); ("b", LogicalTypes.Boolean); ("i", LogicalTypes.Int32); ("l", LogicalTypes.Int64) ]
+        let infer = SchemaInference.inferScalarType schema
+        let column = ScalarExpr.Column
+        let sum name = ScalarExpr.Aggregation(AggKind.Sum, Some(column name), false)
+        let len = ScalarExpr.Aggregation(AggKind.Len, None, false)
+        let minusOne = ScalarExpr.Literal(LiteralValue.Int64 -1L)
+        Assert.Equal(LogicalTypes.UInt32, infer len)
+        Assert.Equal(LogicalTypes.UInt32, infer (ScalarExpr.Aggregation(AggKind.Count, Some(column "d"), false)))
+        Assert.Equal(LogicalTypes.Int64, infer (ScalarExpr.Coalesce [ len; minusOne ]))
+        Assert.Equal(LogicalTypes.Int64, infer (ScalarExpr.Conditional(column "b", len, column "l")))
+        Assert.Equal(LogicalTypes.Int64, infer (ScalarExpr.Binary(BinaryOp.Subtract, len, column "i")))
+        Assert.Equal(dec 38 2, infer (sum "d"))
+        Assert.Equal(dec 38 2, infer (ScalarExpr.Aggregation(AggKind.SumOrNull, Some(column "d"), false)))
+        Assert.Equal(LogicalTypes.Int64, infer (sum "s"))
+        Assert.Equal(LogicalTypes.UInt32, infer (sum "b"))
+        Assert.Equal(LogicalTypes.Int32, infer (sum "i"))
 
     [<Fact>]
     let ``Choices, fallbacks and unions infer the larger scale`` () =

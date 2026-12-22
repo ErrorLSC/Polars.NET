@@ -14,15 +14,24 @@ type internal PlanSchemaCache private () =
     [<ThreadStatic; DefaultValue>]
     static val mutable private current: System.Collections.Generic.Dictionary<LogicalPlan, LogicalSchema>
 
+    /// The schemas whose totals keep the digits of the values they add (SchemaInference.inferPlanDigits).
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private digits: System.Collections.Generic.Dictionary<LogicalPlan, LogicalSchema>
+
     static member Current = PlanSchemaCache.current
+
+    static member Digits = PlanSchemaCache.digits
 
     /// Opens the cache for the current thread unless a compilation already did; disposing the outermost
     /// scope drops it.
     static member Enter() : IDisposable =
         if isNull PlanSchemaCache.current then
             PlanSchemaCache.current <- System.Collections.Generic.Dictionary<LogicalPlan, LogicalSchema>(HashIdentity.Reference)
+            PlanSchemaCache.digits <- System.Collections.Generic.Dictionary<LogicalPlan, LogicalSchema>(HashIdentity.Reference)
             { new IDisposable with
-                member _.Dispose() = PlanSchemaCache.current <- null }
+                member _.Dispose() =
+                    PlanSchemaCache.current <- null
+                    PlanSchemaCache.digits <- null }
         else
             { new IDisposable with
                 member _.Dispose() = () }
@@ -34,10 +43,6 @@ module internal SchemaInference =
     // 1. Scalar Type Inference
     // =========================================================================
 
-    /// The type of values that come from either of two expressions of these types (a union's sides, a conditional's
-    /// branches): as the engine's supertype, decimals of two scales hold both, at the larger scale, also as the elements of
-    /// lists and the fields of structs; else the first. A scale the IR reports must never be below one a value has: a
-    /// product or quotient widened to it would drop the places the value has beyond it (EnumResolution).
     /// An integer literal's value.
     let private (|IntegerLiteral|_|) (value: LiteralValue) : int64 option =
         match value with
@@ -47,6 +52,25 @@ module internal SchemaInference =
         | LiteralValue.Int64 v -> Some v
         | _ -> None
 
+    /// The bits of an integer type and whether it is signed.
+    [<return: Struct>]
+    let private (|IntegerType|_|) (t: Apache.Arrow.Types.IArrowType) : struct (int * bool) voption =
+        match t with
+        | :? Apache.Arrow.Types.Int8Type -> ValueSome(struct (8, true))
+        | :? Apache.Arrow.Types.Int16Type -> ValueSome(struct (16, true))
+        | :? Apache.Arrow.Types.Int32Type -> ValueSome(struct (32, true))
+        | :? Apache.Arrow.Types.Int64Type -> ValueSome(struct (64, true))
+        | :? Apache.Arrow.Types.UInt8Type -> ValueSome(struct (8, false))
+        | :? Apache.Arrow.Types.UInt16Type -> ValueSome(struct (16, false))
+        | :? Apache.Arrow.Types.UInt32Type -> ValueSome(struct (32, false))
+        | :? Apache.Arrow.Types.UInt64Type -> ValueSome(struct (64, false))
+        | _ -> ValueNone
+
+    /// The type of values that come from either of two expressions of these types (a union's sides, a conditional's
+    /// branches): as the engine's supertype, integers of two types take the narrowest that holds both (UInt64 with a
+    /// signed one: none does), decimals of two scales the larger scale, also as the elements of lists and the fields of
+    /// structs; else the first. A scale the IR reports must never be below one a value has: a product or quotient widened
+    /// to it would drop the places the value has beyond it (EnumResolution).
     let rec wider (a: LogicalType) (b: LogicalType) : LogicalType =
         match a, b with
         | LogicalType.Unknown, _ -> b
@@ -63,6 +87,17 @@ module internal SchemaInference =
 
     and private widerArrow (a: Apache.Arrow.Types.IArrowType) (b: Apache.Arrow.Types.IArrowType) : Apache.Arrow.Types.IArrowType =
         match a, b with
+        | IntegerType(struct (x, xSigned)), IntegerType(struct (y, ySigned)) ->
+            if xSigned = ySigned then (if y > x then b else a)
+            // The signed one where it is the wider, else the signed one twice as wide as the other.
+            elif xSigned && x > y then a
+            elif ySigned && y > x then b
+            else
+                match (if xSigned then y else x) with
+                | 8 -> Apache.Arrow.Types.Int16Type.Default
+                | 16 -> Apache.Arrow.Types.Int32Type.Default
+                | 32 -> Apache.Arrow.Types.Int64Type.Default
+                | _ -> a
         | (:? Apache.Arrow.Types.Decimal128Type as x), (:? Apache.Arrow.Types.Decimal128Type as y) when
             x.Scale <> y.Scale || x.Precision <> y.Precision
             ->
@@ -84,25 +119,37 @@ module internal SchemaInference =
             else Apache.Arrow.Types.StructType([ for f, t in fields -> Apache.Arrow.Field(f.Name, t, f.IsNullable) ])
         | _ -> a
 
+    let private isInteger (t: LogicalType) =
+        match t with
+        | LogicalType.Arrow(IntegerType _) -> true
+        | _ -> false
+
     let private narrowIntegers =
         System.Collections.Frozen.FrozenSet.ToFrozenSet [ LogicalTypes.Int8; LogicalTypes.Int16; LogicalTypes.UInt8; LogicalTypes.UInt16 ]
 
-    let rec inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType = inferShared (ref null) schema expr
+    let rec inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType = inferShared false (ref null) schema expr
 
     /// The type of `expr` over `schema`, for a caller asking about many subtrees of one tree over `schema`: `known`
     /// (from `typesOfShared`) keeps what was found for the next question.
     and inferScalarTypeKnown (known: System.Collections.Generic.Dictionary<ScalarExpr, LogicalType> ref) (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType =
-        inferShared known schema expr
+        inferShared false known schema expr
+
+    /// As inferScalarTypeKnown, but a total of decimals has the digits of the values it adds: an estimate of how large its
+    /// values are, where its type (38 digits, which it may need) says nothing. `schema` is of inferPlanDigits.
+    and inferDigitsKnown (known: System.Collections.Generic.Dictionary<ScalarExpr, LogicalType> ref) (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType =
+        inferShared true known schema expr
 
     /// inferScalarType, the types of arithmetic (which reads both operands) found once per node object in `arithmetic`
     /// (made when one is met): a value read twice at each of k levels is one object, but 2^k paths.
     and private inferShared
+        (digits: bool)
         (arithmetic: System.Collections.Generic.Dictionary<ScalarExpr, LogicalType> ref)
         (schema: LogicalSchema)
         (expr: ScalarExpr)
         : LogicalType =
         let inferScalarType (other: LogicalSchema) (e: ScalarExpr) =
-            if obj.ReferenceEquals(other, schema) then inferShared arithmetic other e else inferScalarType other e
+            inferShared digits (if obj.ReferenceEquals(other, schema) then arithmetic else ref null) other e
+        let inferPlanSchema = inferPlan digits
         match expr with
         | ScalarExpr.Column name ->
             match schema.TryFindField name with
@@ -184,6 +231,9 @@ module internal SchemaInference =
                             | ValueNone, ValueNone -> leftType
                         elif leftType = LogicalTypes.Int64 || rightType = LogicalTypes.Int64 then
                             LogicalTypes.Int64
+                        // A count (UInt32) beside an Int32: a type that holds both.
+                        elif isInteger leftType && isInteger rightType then
+                            wider leftType rightType
                         elif leftType = LogicalTypes.Int32 || rightType = LogicalTypes.Int32 then
                             LogicalTypes.Int32
                         elif leftType <> LogicalType.Unknown then
@@ -342,13 +392,23 @@ module internal SchemaInference =
         | ScalarExpr.Aggregation(kind, innerOpt, _) ->
             match kind with
             | AggKind.Count
-            | AggKind.Len -> LogicalTypes.Int64
+            | AggKind.Len -> LogicalTypes.UInt32
             | AggKind.Mean -> LogicalTypes.Float64
             | AggKind.Median -> LogicalTypes.Float64
             | AggKind.Std _
             | AggKind.Var _ -> LogicalTypes.Float64
+            // Integers of 8 and 16 bits are added as Int64, booleans counted; a total of decimals may have any number of
+            // digits before the point.
             | AggKind.Sum
-            | AggKind.SumOrNull
+            | AggKind.SumOrNull ->
+                match innerOpt with
+                | Some inner ->
+                    match inferScalarType schema inner with
+                    | t when narrowIntegers.Contains t -> LogicalTypes.Int64
+                    | t when t = LogicalTypes.Boolean -> LogicalTypes.UInt32
+                    | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) when not digits -> LogicalTypes.decimalOf 38 d.Scale
+                    | t -> t
+                | None -> LogicalType.Unknown
             | AggKind.Min
             | AggKind.Max
             | AggKind.MinNanLargest
@@ -425,18 +485,25 @@ module internal SchemaInference =
     // =========================================================================
 
     /// The schema of a plan's output, inferred once per node within a compilation (see PlanSchemaCache).
-    and inferPlanSchema (plan: LogicalPlan) : LogicalSchema =
-        match PlanSchemaCache.Current with
-        | null -> computePlanSchema plan
+    and inferPlanSchema (plan: LogicalPlan) : LogicalSchema = inferPlan false plan
+
+    /// As inferPlanSchema, with the totals of decimals in the digits of the values they add (see inferDigitsKnown).
+    and inferPlanDigits (plan: LogicalPlan) : LogicalSchema = inferPlan true plan
+
+    and private inferPlan (digits: bool) (plan: LogicalPlan) : LogicalSchema =
+        match (if digits then PlanSchemaCache.Digits else PlanSchemaCache.Current) with
+        | null -> computePlanSchema digits plan
         | cache ->
             match cache.TryGetValue plan with
             | true, schema -> schema
             | _ ->
-                let schema = computePlanSchema plan
+                let schema = computePlanSchema digits plan
                 cache.[plan] <- schema
                 schema
 
-    and private computePlanSchema (plan: LogicalPlan) : LogicalSchema =
+    and private computePlanSchema (digits: bool) (plan: LogicalPlan) : LogicalSchema =
+        let inferPlanSchema = inferPlan digits
+        let inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) = inferShared digits (ref null) schema expr
         match plan with
         | LogicalPlan.Scan(_, schema) -> schema
 

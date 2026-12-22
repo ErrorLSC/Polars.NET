@@ -207,4 +207,45 @@ public partial class LinqSemanticsRegressionTests
         var tenRows = tens.Select(t => new Tiny(t.Id, decimal.Parse(t.Price, CultureInfo.InvariantCulture), decimal.Parse(t.Rate, CultureInfo.InvariantCulture))).ToArray();
         Assert.Equal(tenRows.Select(x => Math.Round(x.Price * x.Rate, 18)), tensFrame.AsQueryable<Tiny>().Select(x => x.Price * x.Rate).ToList());
     }
+
+    public record Added(int K, decimal Amount, decimal Price);
+
+    private static readonly Added[] AddedRows = [new(1, 900.25m, 3m), new(1, 850.50m, 7m), new(2, 10.10m, 3m), new(2, 20.20m, 11m), new(3, 1.11m, 13m)];
+
+    /// <summary>A total may have more digits than the column it adds: beside that column (the empty side of a Concat gives the first types) it stays whole.</summary>
+    [Fact]
+    public void A_Total_Behind_An_Empty_Side_Of_Its_Column_Keeps_Its_Digits()
+    {
+        using var frame = DataFrame.From(AddedRows);
+        using var narrow = frame.WithColumns(Polars.Col("Amount").Cast(DataType.Decimal(5, 2)), Polars.Col("Price").Cast(DataType.Decimal(5, 2)));
+        var q = narrow.AsQueryable<Added>();
+        bool raw = false;
+        var totals = q.GroupBy(x => x.K).Select(g => new { K = g.Key, Total = g.Sum(y => y.Amount) });
+        var expected = AddedRows.GroupBy(x => x.K).Select(g => new { K = g.Key, Total = g.Sum(y => y.Amount) }).ToList(); // 1750.75: past Decimal(5, 2)
+        Assert.Equal(expected, q.Where(x => raw).Select(x => new { x.K, Total = x.Amount }).Concat(totals).OrderBy(x => x.K).ToList());
+        Assert.Equal(expected, q.Take(0).Select(x => new { x.K, Total = x.Amount }).Concat(totals).OrderBy(x => x.K).ToList());
+    }
+
+    /// <summary>A quotient of totals has the places the summed columns' digits leave room for, wherever the totals were made.</summary>
+    [Fact]
+    public void A_Quotient_Of_Totals_Made_In_An_Earlier_Step_Keeps_Its_Places()
+    {
+        using var frame = DataFrame.From(AddedRows);
+        using var narrow = frame.WithColumns(Polars.Col("Amount").Cast(DataType.Decimal(5, 2)), Polars.Col("Price").Cast(DataType.Decimal(5, 2)));
+        var q = narrow.AsQueryable<Added>();
+        var totals = q.GroupBy(x => x.K).Select(g => new { K = g.Key, Total = g.Sum(y => y.Amount), Other = g.Sum(y => y.Price), Top = g.Max(y => y.Price) }).OrderBy(x => x.K);
+        var expected = AddedRows.GroupBy(x => x.K).Select(g => new { K = g.Key, Total = g.Sum(y => y.Amount), Other = g.Sum(y => y.Price), Top = g.Max(y => y.Price) }).ToList();
+        Assert.Equal(expected.Select(x => Math.Round(x.Total * 100m / x.Other, 18)), totals.Select(x => x.Total * 100m / x.Other).ToList());
+        Assert.Equal(expected.Select(x => Math.Round((x.Total - x.Other) / x.Other, 18)), totals.Select(x => (x.Total - x.Other) / x.Other).ToList());
+        Assert.Equal(expected.Select(x => Math.Round(x.Total * x.Top / x.Other, 18)), totals.Select(x => x.Total * x.Top / x.Other).ToList());
+        decimal all = AddedRows.Sum(x => x.Amount);
+        Assert.Equal(AddedRows.Select(x => Math.Round(all * 100m / x.Price, 18)), q.Select(x => q.Sum(y => y.Amount) * 100m / x.Price).ToList());
+
+        // Totals of a wide column (28 integer digits): fewer places, so that they fit.
+        Added[] big = [new(1, 1_000_000_000_000_000_000_000_000m, 1m), new(1, 200_000_000_000_000_000_000_000m, 1m)];
+        using var bigText = DataFrame.From(big.Select(x => new { x.K, Amount = x.Amount.ToString(CultureInfo.InvariantCulture), x.Price }).ToArray());
+        using var wide = bigText.WithColumns(Polars.Col("Amount").Cast(DataType.Decimal(30, 2)));
+        var grand = wide.AsQueryable<Added>().GroupBy(x => x.K).Select(g => new { K = g.Key, Total = g.Sum(y => y.Amount) });
+        Assert.Equal([1_200_000_000_000_000_000_000_000m], grand.GroupBy(x => 1).Select(g => g.Average(y => y.Total)).ToList());
+    }
 }
