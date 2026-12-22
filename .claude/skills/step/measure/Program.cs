@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using Apache.Arrow;
-using Kaminari.Inazuma; using Kaminari.Samidare; using Kaminari.Samidare.IR; using Kaminari.Seseragi.Files.Ipc; using Microsoft.FSharp.Collections; using Microsoft.FSharp.Core;
+using Kaminari.Inazuma; using Kaminari.Samidare; using Kaminari.Samidare.IR; using Kaminari.Samidare.Sql; using Kaminari.Seseragi.Files.Ipc; using Kaminari.Seseragi.Files.Parquet; using Microsoft.FSharp.Collections; using Microsoft.FSharp.Core;
 string data = args[0];
 ScalarExpr C(string n) => ScalarExpr.NewColumn(n);
 ScalarExpr L(LiteralValue v) => ScalarExpr.NewLiteral(v);
@@ -40,7 +40,48 @@ void Case(string name, LogicalPlan p, MemoryBatchSource src, long rows, bool sho
     ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-40} T{o,-3} {m,8:F2} ms {m * 1e6 / rows,7:F2} ns/row"); show = false;
     }
 }
-if (args[1] is "li")
+if (args[1] is "tpch")
+{
+    // Every query's text of a folder over a folder of Parquet tables held in memory. TPCH_OUT: the rows of each into a file, to be compared.
+    string tables = Environment.GetEnvironmentVariable("TPCH_DATA"), texts = Path.Combine(data, "..", "tpch-sql"), outTo = Environment.GetEnvironmentVariable("TPCH_OUT");
+    SqlCatalog catalog = new();
+    foreach (string f in Directory.GetFiles(tables, "*.parquet").Order())
+    {
+        using ParquetFile file = ParquetFile.Open(f);
+        using ParquetReader reader = file.OpenReader();
+        List<RecordBatch> batches = [.. reader.ReadBatches()];
+        catalog.Register(Path.GetFileNameWithoutExtension(f), new MemoryBatchSource(Path.GetFileNameWithoutExtension(f), batches[0].Schema, batches));
+    }
+    double sum = 0, logs = 0; int ran = 0;
+    foreach (string f in Directory.GetFiles(texts, "q*.sql").Order(StringComparer.Ordinal))
+    {
+        string q = Path.GetFileNameWithoutExtension(f);
+        if (args.Length > 2 && q != args[2]) continue;
+        try
+        {
+            long c = Stopwatch.GetTimestamp();
+            var (plan, sources) = SqlFrontend.Plan(catalog, Backend.Instance, File.ReadAllText(f));
+            double planned = Stopwatch.GetElapsedTime(c).TotalMilliseconds;
+            if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
+            List<string> line = [];
+            foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+            {
+                var query = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)));
+                if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q + ".tsv"), Lines(query)); continue; }
+                long rows = Count(query);
+                List<double> ts = [];
+                for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < 1 || ts.Count < 5;) { long t = Stopwatch.GetTimestamp(); Run(query); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+                double m = ts.Skip(ts.Count / 3).Order().ElementAt((ts.Count - ts.Count / 3) / 2);
+                line.Add($"T{o} {m,8:F1} ms"); if (line.Count == 1) line.Insert(0, $"{rows,6} rows");
+                if (o == (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(',')[^1]) { sum += m; logs += Math.Log(m); ran++; }
+            }
+            Console.WriteLine($"{q}  {string.Join("  ", line)}   (planned in {planned:F0} ms)");
+        }
+        catch (UnsupportedPlanException e) { Console.WriteLine($"{q}  refused: {string.Join("; ", e.Parts.Select(static p => p.Length > 110 ? p[..110] : p).Distinct().Take(4)).ReplaceLineEndings(" ")}"); }
+    }
+    if (ran > 0) Console.WriteLine($"{ran} queries, sum {sum:F0} ms, geometric mean {Math.Exp(logs / ran):F1} ms (the last number of threads)");
+}
+else if (args[1] is "li")
 {
     var bs = Load("li.arrow"); long n = bs.Sum(static b => (long)b.Length); MemoryBatchSource src = new("li", bs[0].Schema, bs);
     var scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), src.Schema);
@@ -78,4 +119,26 @@ else
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);
     Case("sort by i0, 12 columns", S(scan, "i0"), src, n);
     Case("sort by s2, i0", S(P(scan, ("s2", C("s2")), ("i0", C("i0"))), "s2", "i0"), src, n);
+}
+long Count(CompiledQuery q) { long n = 0; using var s = q.Execute(); while (s.ReadNextRecordBatch() is { } b) using (b) n += b.Length; return n; }
+IEnumerable<string> Lines(CompiledQuery q)
+{
+    using var s = q.Execute();
+    while (s.ReadNextRecordBatch() is { } b)
+        using (b)
+            for (int i = 0; i < b.Length; i++)
+                yield return string.Join('\t', Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c).IsNull(i) ? "NULL" : b.Column(c) switch { StringViewArray a => a.GetString(i), Decimal128Array a => a.GetString(i), DoubleArray a => a.GetValue(i)!.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture), UInt32Array a => $"{a.GetValue(i)}", Int32Array a => $"{a.GetValue(i)}", Int64Array a => $"{a.GetValue(i)}", Date32Array a => a.GetDateOnly(i)!.Value.ToString("yyyy-MM-dd"), var a => a.Data.DataType.Name }));
+}
+
+// The engine as the SQL front end sees it: it finds no repeated subplans itself.
+sealed class Backend : IQueryBackend
+{
+    public static readonly Backend Instance = new();
+    public bool SupportsAssertions => true;
+    public bool IsRegexPatternSupported(string pattern) => true;
+    public bool IsDateTextSupported(string format, string culture) => true;
+    public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
+    public bool IsEngineAssembly(System.Reflection.Assembly assembly) => false;
+    public FSharpOption<ILogicalTableSource> TryBindExternalSource(object value) => null;
+    public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);
 }

@@ -95,10 +95,10 @@ internal sealed class RowGatherer : IDisposable
     {
         _rows = new(new Schema([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
-        int width = columns.Select(static c => StorageTypes.Size(StorageOf(c.Type))).Append(1).Max();
-        _most = (int.MaxValue - 63) / width;
+        _most = (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
 
-        static StorageType StorageOf(IArrowType type) => ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type);
+        static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not Decimal128Type ? f.ByteWidth
+            : StorageTypes.Size(ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type));
     }
 
     public Schema Schema => _rows.Schema;
@@ -161,6 +161,46 @@ internal sealed class RowGatherer : IDisposable
     public void Dispose()
     {
         Clear();
+        _rows.Dispose();
+    }
+}
+
+/// <summary>Rows gathered into batches of about <paramref name="pieceRows"/>: of a few rows a join may make any number.</summary>
+internal sealed class PieceGatherer(Schema schema, int pieceRows) : ISelectingBlockSink, IDisposable
+{
+    private readonly BlockAppender _rows = new(schema);
+    private List<RecordBatch> _pieces = [];
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+    {
+        _rows.Append(columns, length, scratch, share);
+        Cut();
+    }
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
+    {
+        _rows.Append(columns, length, keep, kept, scratch, share);
+        Cut();
+    }
+
+    private void Cut()
+    {
+        if (_rows.Rows >= pieceRows) _pieces.Add(_rows.Take());
+    }
+
+    /// <summary>The batches, in order (the gatherer starts empty again).</summary>
+    public List<RecordBatch> Take()
+    {
+        if (_rows.Rows > 0) _pieces.Add(_rows.Take());
+        List<RecordBatch> pieces = _pieces;
+        _pieces = [];
+        return pieces;
+    }
+
+    public void Dispose()
+    {
+        foreach (RecordBatch piece in _pieces) piece.Dispose();
+        _pieces.Clear();
         _rows.Dispose();
     }
 }

@@ -2,6 +2,7 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Joining;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -17,6 +18,9 @@ internal sealed unsafe class Worker : IDisposable
     private readonly BlockScratch _literalValues = new();
     private readonly ColumnBlock[] _literals;
     private readonly FilterProgram.State?[] _predicates;
+    private readonly JoinTable.Memory[] _joins;
+    private BlockScratch? _pairs; // the rows a join gives, one block of them after another
+    private long _taken; // of the build side, by the join at the end
     private ulong* _selection; // the rows kept, or null: every row
 
     public Worker(Pipeline pipeline, Workers all, EngineOptions options)
@@ -25,6 +29,7 @@ internal sealed unsafe class Worker : IDisposable
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
+        _joins = new JoinTable.Memory[pipeline.Joins];
         _literals = [.. pipeline.Literals.Select(Load)];
     }
 
@@ -82,6 +87,11 @@ internal sealed unsafe class Worker : IDisposable
             step.Run(this);
             if (Kept == 0) return;
         }
+        if (_pipeline.Probe is { } probe)
+        {
+            Join(probe, _all[_pipeline.Next]);
+            return;
+        }
         if (_pipeline.Next >= 0)
         {
             _all[_pipeline.Next].Run(Gather(_pipeline.Output), Length, _selection, Kept);
@@ -95,6 +105,111 @@ internal sealed unsafe class Worker : IDisposable
         }
         if (_selection != null) Compact(_pipeline.Output);
         _all.Sink.Append(Gather(_pipeline.Output), Length, Scratch, share);
+    }
+
+    /// <summary>How many rows of a join's build side have the key of each row (of one not kept: 0), and where the first is (<see cref="JoinTable.Find"/>).</summary>
+    public int* Find(int table, int[] keys, int number, out int* firsts)
+    {
+        firsts = Scratch.RentPointer<int>(Length);
+        int* counts = Scratch.RentPointer<int>(Length);
+        ReadOnlySpan<ulong> wanted = _selection == null ? default : new(_selection, Masks.Words(Length));
+        _all.Built(table).Table!.Find(Gather(keys), Length, wanted, ref _joins[number], Scratch, firsts, counts);
+        return counts;
+    }
+
+    // The rows kept, each with those of its key on the build side, on to the next pipeline.
+    private void Join(JoinProbe probe, Worker next)
+    {
+        JoinRows build = _all.Built(probe.Table);
+        int* counts = Find(probe.Table, probe.Keys, probe.Number, out int* firsts);
+        if (!build.Table!.IsUnique) Pairs(probe, build, next, firsts, counts);
+        // At most one each: the rows go on where they are.
+        else if (probe.KeepsUnmatched)
+        {
+            bool some = false;
+            for (int i = 0; i < Length; i++)
+            {
+                some |= counts[i] == 0;
+                firsts[i] = counts[i] == 0 ? -1 : firsts[i];
+            }
+            next.Run(Joined(probe, build, Gather(_pipeline.Output), firsts, Length, some, Scratch), Length, _selection, Kept);
+        }
+        else
+        {
+            Span<ulong> matched = Scratch.RentMask(Length);
+            int kept = JoinMasks.Matched(counts, Length, matched);
+            if (kept == 0) return;
+            Kept = kept;
+            fixed (ulong* selection = matched) _selection = kept == Length ? null : selection; // scratch: native memory, whose address holds
+            if (kept <= _options.CompactBelow * Length)
+            {
+                int to = 0;
+                for (int i = 0; i < Length; i++)
+                {
+                    firsts[to] = firsts[i];
+                    to += JoinKeys.One(counts[i] != 0);
+                }
+                Compact(_pipeline.Output);
+            }
+            else if (kept < Length)
+            {
+                for (int i = 0; i < Length; i++) firsts[i] = counts[i] == 0 ? 0 : firsts[i]; // any row: it is not kept
+            }
+            next.Run(Joined(probe, build, Gather(_pipeline.Output), firsts, Length, false, Scratch), Length, _selection, kept);
+        }
+    }
+
+    // Each row as often as it has matches, a block of them at a time.
+    private void Pairs(JoinProbe probe, JoinRows build, Worker next, int* firsts, int* counts)
+    {
+        int* left = Scratch.RentPointer<int>(_options.BlockRows), right = Scratch.RentPointer<int>(_options.BlockRows), rows = build.Table!.RowsOfKeys;
+        int pairs = 0;
+        bool some = false;
+        for (int i = 0; i < Length; i++)
+        {
+            if (counts[i] == 0)
+            {
+                if (!probe.KeepsUnmatched || _selection != null && (_selection[i >> 6] >> (i & 63) & 1) == 0) continue;
+                (left[pairs], right[pairs]) = (i, -1);
+                some = true;
+                if (++pairs == _options.BlockRows && !Flush()) return;
+                continue;
+            }
+            for (int k = firsts[i], end = k + counts[i]; k < end;)
+            {
+                int most = Math.Min(end - k, _options.BlockRows - pairs);
+                for (int n = 0; n < most; n++) (left[pairs + n], right[pairs + n]) = (i, rows[k + n]);
+                k += most;
+                pairs += most;
+                if (pairs == _options.BlockRows && !Flush()) return;
+            }
+        }
+        if (pairs > 0) Flush();
+
+        // False when no more are needed.
+        bool Flush()
+        {
+            _pairs ??= new();
+            _pairs.Reset();
+            Span<ColumnBlock> carried = _pairs.Rent<ColumnBlock>(_pipeline.Output.Length);
+            for (int c = 0; c < carried.Length; c++) carried[c] = BlockKernels.Take(Registers[_pipeline.Output[c]], left, pairs, false, _pairs);
+            next.Run(Joined(probe, build, carried, right, pairs, some, _pairs), pairs, null, pairs);
+            pairs = 0;
+            some = false;
+            return !_all.IsOver(_pipeline.Next);
+        }
+    }
+
+    // The columns carried, then those of the build side's rows (-1: none). Its long strings are copied until an eighth of
+    // its rows were taken: a few rows should not hold all of it.
+    private ReadOnlySpan<ColumnBlock> Joined(JoinProbe probe, JoinRows build, ReadOnlySpan<ColumnBlock> carried, int* rows, int count, bool nullRows, BlockScratch scratch)
+    {
+        _taken += count;
+        bool share = _taken >= build.Rows * ArrowFilter.ShareViewDataFrom;
+        Span<ColumnBlock> joined = scratch.Rent<ColumnBlock>(carried.Length + probe.Built.Length);
+        carried.CopyTo(joined);
+        for (int c = 0; c < probe.Built.Length; c++) joined[carried.Length + c] = BlockKernels.Take(build.Column(probe.Built[c], share), rows, count, nullRows, scratch);
+        return joined;
     }
 
     /// <exception cref="OverflowException">A number is beyond the column's type.</exception>
@@ -187,6 +302,7 @@ internal sealed unsafe class Worker : IDisposable
     public void Dispose()
     {
         Scratch.Dispose();
+        _pairs?.Dispose();
         _literalValues.Dispose();
         foreach (FilterProgram.State? state in _predicates) state?.Dispose();
     }

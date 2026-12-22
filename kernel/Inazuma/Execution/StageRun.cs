@@ -21,11 +21,12 @@ internal sealed class StageRun : IDisposable
     private readonly Lock _merging = new();
     private IGathering? _gathering; // all of it when rows go there in order, else what was merged so far
     private readonly Workers? _workers; // the one thread's
-    private readonly OrderedQueue<RecordBatch?>? _ahead; // the threads'
-    private readonly ConcurrentBag<Workers> _lanes = []; // the threads', those not at work: each into a BlockAppender, or a gathering of its own
+    private readonly OrderedQueue<List<RecordBatch>?>? _ahead; // the threads'
+    private readonly ConcurrentBag<Workers> _lanes = []; // the threads', those not at work: each into a PieceGatherer, or a gathering of its own
     private bool _more = true;
     private ExceptionDispatchInfo? _failedRead;
-    private volatile bool _stopped;
+    private readonly StopFlag _stop = new();
+    private readonly SharedRows?[] _gathered;
 
     /// <param name="stage">The stage.</param>
     /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
@@ -33,14 +34,14 @@ internal sealed class StageRun : IDisposable
     /// <param name="options">How to work.</param>
     public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options)
     {
-        (_stage, _options, _input) = (stage, options, new(stage, gathered));
+        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered));
         // A limit counts rows in order, and a few rows are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
-            || stage.Pipelines.All(static p => p.Source is null) && stage.Reads.Sum(s => (long)gathered[s]!.Count) <= options.BlockRows;
+            || stage.Pipelines.All(static p => p.Source is null) && stage.Pipelines.Where(static p => p.Reads >= 0).Sum(p => (long)gathered[p.Reads]!.Count) <= options.BlockRows;
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
-        if (alone) _workers = new(stage, options, (IBlockSink?)_gathering ?? _ordered!);
-        else _ahead = new(2 * options.Workers, options.Workers, help: true, opened: stage.Sink is not null, dropped: static piece => piece?.Dispose());
+        if (alone) _workers = new(stage, gathered, options, (IBlockSink?)_gathering ?? _ordered!, _stop);
+        else _ahead = new(2 * options.Workers, options.Workers, help: true, opened: stage.Sink is not null, dropped: static pieces => pieces?.ForEach(static p => p.Dispose()));
     }
 
     /// <summary>Works on through the rows; false when there are none left, or no more are needed.</summary>
@@ -89,27 +90,41 @@ internal sealed class StageRun : IDisposable
             _failedRead?.Throw();
             return false;
         }
-        if (await _ahead.TakeAsync(async).ConfigureAwait(false) is { } piece) _ordered!.Append(piece);
+        if (await _ahead.TakeAsync(async).ConfigureAwait(false) is { } pieces)
+        {
+            for (int p = 0; p < pieces.Count; p++)
+            {
+                try
+                {
+                    _ordered!.Append(pieces[p]);
+                }
+                catch
+                {
+                    foreach (RecordBatch left in pieces.Skip(p + 1)) left.Dispose();
+                    throw;
+                }
+            }
+        }
         return true;
     }
 
-    // On any thread: the rows of a morsel as a batch when they are handed on in order (null: none are left of it).
-    private RecordBatch? Run(Morsel morsel)
+    // On any thread: the rows of a morsel as batches when they are handed on in order (null: they are gathered apart).
+    private List<RecordBatch>? Run(Morsel morsel)
     {
         try
         {
-            if (!_lanes.TryTake(out Workers? lane)) lane = new(_stage, _options, Apart());
+            if (!_lanes.TryTake(out Workers? lane)) lane = new(_stage, _gathered, _options, Apart(), _stop);
             try
             {
-                for (int done = 0; done < morsel.Length && !_stopped; done += _options.BlockRows)
+                for (int done = 0; done < morsel.Length && !_stop.IsSet; done += _options.BlockRows)
                 {
                     lane.Run(morsel, done, Math.Min(_options.BlockRows, morsel.Length - done));
                 }
-                RecordBatch? piece = null;
-                if (lane.Sink is BlockAppender rows) piece = rows.Rows > 0 ? rows.Take() : null;
+                List<RecordBatch>? pieces = null;
+                if (lane.Sink is PieceGatherer rows) pieces = rows.Take();
                 else if (((IPartialGathering)lane.Sink).Rows > _options.RowsApart) Merge(lane);
                 _lanes.Add(lane);
-                return piece;
+                return pieces;
             }
             catch
             {
@@ -129,7 +144,7 @@ internal sealed class StageRun : IDisposable
         (lane.Sink as IDisposable)?.Dispose();
     }
 
-    private IBlockSink Apart() => _ordered is not null ? new BlockAppender(_ordered.Schema) : _stage.Sink!.Start();
+    private IBlockSink Apart() => _ordered is not null ? new PieceGatherer(_ordered.Schema, Math.Max(_options.BatchRows, _options.MorselRows)) : _stage.Sink!.Start();
 
     // What a lane gathered goes to what is merged already, so that the threads together hold little more than one would.
     private void Merge(Workers lane)
@@ -172,7 +187,7 @@ internal sealed class StageRun : IDisposable
 
     public void Dispose()
     {
-        _stopped = true;
+        _stop.Set();
         _ahead?.Dispose(); // no thread is at work after it
         foreach (Workers lane in _lanes) Free(lane);
         _lanes.Clear();
@@ -181,4 +196,14 @@ internal sealed class StageRun : IDisposable
         _gathering = null;
         _input.Dispose();
     }
+}
+
+/// <summary>Tells the threads at work that no one wants their rows any more.</summary>
+internal sealed class StopFlag
+{
+    private volatile bool _set;
+
+    public bool IsSet => _set;
+
+    public void Set() => _set = true;
 }

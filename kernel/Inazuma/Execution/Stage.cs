@@ -11,8 +11,8 @@ namespace Kaminari.Inazuma.Execution;
 /// </summary>
 internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
 {
-    /// <summary>The stages whose rows it reads, one for each pipeline that does.</summary>
-    public IEnumerable<int> Reads => Pipelines.Where(static p => p.Reads >= 0).Select(static p => p.Reads);
+    /// <summary>The stages whose rows it reads, or whose tables it probes: each as often as it does.</summary>
+    public IEnumerable<int> Reads => Pipelines.Where(static p => p.Reads >= 0).Select(static p => p.Reads).Concat(Pipelines.SelectMany(static p => p.Tables));
 
     /// <summary>The pipelines the rows of <paramref name="entry"/> go through, itself the first.</summary>
     public IEnumerable<int> Route(int entry)

@@ -55,7 +55,10 @@ internal sealed class DistinctSink(KeptColumn[] columns, GroupKey[] keys, bool f
 
         public int Rows => _groups.Count;
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+        // Long strings are copied, once for each group: a few new rows should not hold the batch they came in.
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => Add(columns, length, scratch, share: false);
+
+        private void Add(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share)
         {
             Span<ColumnBlock> keys = scratch.Rent<ColumnBlock>(_keys.Length);
             for (int k = 0; k < keys.Length; k++) keys[k] = columns[_keys[k]];
@@ -73,7 +76,7 @@ internal sealed class DistinctSink(KeptColumn[] columns, GroupKey[] keys, bool f
                 opens[i >> 6] |= 1UL << (i & 63);
                 next++;
             }
-            _rows.Append(columns, length, opens, added, scratch, share && added >= length / 8);
+            _rows.Append(columns, length, opens, added, scratch, share);
         }
 
         public void Merge(IPartialGathering other)
@@ -90,7 +93,7 @@ internal sealed class DistinctSink(KeptColumn[] columns, GroupKey[] keys, bool f
                 int length = Math.Min(Step, batch.Length - start);
                 Span<ColumnBlock> columns = scratch.Rent<ColumnBlock>(batch.ColumnCount);
                 for (int c = 0; c < columns.Length; c++) columns[c] = blocks.Block(c, start, length, scratch);
-                Append(columns, length, scratch);
+                Add(columns, length, scratch, share: true); // all of them rows kept
             }
         }
 

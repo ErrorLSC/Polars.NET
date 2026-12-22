@@ -86,7 +86,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
                 return false;
             }
         }
-        while (!stage.Pipelines[_at].Enters || workers?.IsFinished(_at) == true);
+        while (!stage.Pipelines[_at].Enters || workers?.IsFinished(_at) == true || MeetsNone(_at));
         Pipeline pipeline = stage.Pipelines[_at];
         _number = 0;
         if (pipeline.Reads >= 0)
@@ -100,6 +100,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
         }
         return true;
     }
+
+    // Whether a join on the way has no rows on its build side, and needs some: then no row gets through.
+    private bool MeetsNone(int entry) => stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => ((JoinRows)gathered[s]!.Blocks).Table!.Rows == 0);
 
     // The columns a source gives: the numbers of its rows are none of them.
     private static IEnumerable<SourceColumn> Read(Pipeline pipeline) => pipeline.Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);

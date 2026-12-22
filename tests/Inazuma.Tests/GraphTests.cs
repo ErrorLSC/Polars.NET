@@ -68,6 +68,61 @@ public sealed partial class PlanTests
             new([(name, LogicalTypes.UInt32), .. model.Columns], [.. model.Rows.Select((r, i) => (object?[])[(first ?? 0) + (uint)i, .. r])]));
     }
 
+    [ThreadStatic]
+    private static Model? s_start; // the table of the plan being grown
+
+    /// <summary>The rows joined with others: of the table again, or of the plan itself.</summary>
+    private static (LogicalPlan, Model) Joined(Random random, LogicalPlan plan, Model model, RandomExpressions expressions)
+    {
+        LogicalPlan left = plan, right;
+        Model other;
+        if (random.Next(4) == 0)
+        {
+            left = right = LogicalPlan.NewShared(Interlocked.Increment(ref s_shared), plan);
+            other = model;
+        }
+        else (right, other) = (Scan(), s_start!);
+        if (random.Next(2) == 0)
+        {
+            ScalarExpr predicate = expressions.Of(LogicalTypes.Boolean, other.Columns, 2);
+            (right, other) = (LogicalPlan.NewFilter(right, predicate), other with { Rows = [.. other.Rows.Where(r => IrEvaluator.Eval(predicate, other.At(r)) is true)] });
+        }
+        if (random.Next(3) == 0) (right, other) = Distinct(random, right, other);
+
+        // Keys of one type each, columns or computed.
+        List<(ScalarExpr Left, ScalarExpr Right)> keys = [];
+        for (int k = random.Next(1, 4); k > 0; k--)
+        {
+            var (name, type) = model.Columns[random.Next(model.Columns.Count)];
+            var same = other.Columns.Where(c => c.Type.Equals(type)).ToArray();
+            if (same.Length == 0) continue;
+            keys.Add((random.Next(5) == 0 ? ScalarExpr.NewCoalesce(ListModule.OfArray([Col(name), Col(name)])) : Col(name), Col(same[random.Next(same.Length)].Name)));
+        }
+        if (keys.Count == 0) return (plan, model);
+        bool nullsEqual = random.Next(2) == 0;
+        JoinKind kind = random.Next(4) switch { 0 => JoinKind.Inner, 1 => JoinKind.Left, 2 => JoinKind.Semi, _ => JoinKind.Anti };
+        JoinKeyCoalescing coalesce = random.Next(3) switch { 0 => JoinKeyCoalescing.Default, 1 => JoinKeyCoalescing.Coalesce, _ => JoinKeyCoalescing.KeepBoth };
+        object?[] Key(Model of, object?[] row, IEnumerable<ScalarExpr> key) => [.. key.Select(k => IrEvaluator.Eval(k, of.At(row)))];
+        ILookup<object?[], object?[]> byKey = other.Rows.ToLookup(r => Key(other, r, keys.Select(static k => k.Right)), new Keys());
+        List<object?[]>[] matches = [.. model.Rows.Select(r => Key(model, r, keys.Select(static k => k.Left)) is var key && !nullsEqual && key.Contains(null) ? [] : byKey[key].ToList())];
+        if (kind.IsInner || kind.IsLeft)
+        {
+            // Not every product: a few thousand rows, and columns that do not double each time.
+            if (matches.Sum(static m => (long)m.Count) > 20_000 || model.Columns.Count > 30) kind = JoinKind.Semi;
+        }
+        FSharpList<ScalarExpr> leftOn = ListModule.OfSeq(keys.Select(static k => k.Left)), rightOn = ListModule.OfSeq(keys.Select(static k => k.Right));
+        string suffix = $"_{model.Columns.Count}";
+        LogicalPlan joined = LogicalPlan.NewJoin(left, right, leftOn, rightOn, kind, FSharpOption<string>.Some(suffix), coalesce, nullsEqual, random.Next(2) == 0);
+        if (kind.IsSemi || kind.IsAnti) return (joined, model with { Rows = [.. model.Rows.Where((_, i) => matches[i].Count > 0 == kind.IsSemi)] });
+        string[] merged = IrOps.CoalescedRightKeys(kind, coalesce, leftOn, rightOn);
+        int[] kept = [.. Enumerable.Range(0, other.Columns.Count).Where(c => !merged.Contains(other.Columns[c].Name))];
+        HashSet<string> names = [.. model.Columns.Select(static c => c.Name)];
+        List<(string Name, LogicalType Type)> columns = [.. model.Columns, .. kept.Select(c => (names.Contains(other.Columns[c].Name) ? other.Columns[c].Name + suffix : other.Columns[c].Name, other.Columns[c].Type))];
+        if (columns.DistinctBy(static c => c.Name).Count() < columns.Count) return (plan, model);
+        return (joined, new(columns, [.. model.Rows.SelectMany((r, i) => matches[i].Select(m => (object?[])[.. r, .. kept.Select(c => m[c])])
+            .DefaultIfEmpty(kind.IsLeft ? [.. r, .. kept.Select(static _ => (object?)null)] : []).Where(static x => x.Length > 0))]) { InOrder = model.InOrder && other.InOrder });
+    }
+
     private static Stage[] StagesOf(LogicalPlan plan) => PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages;
 
     [Fact]
@@ -178,6 +233,87 @@ public sealed partial class PlanTests
             using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], SideBySide with { BatchRows = 1 }).Execute();
             using RecordBatch first = stream.ReadNextRecordBatch()!;
             Assert.True(first.Length > 0);
+            return 0;
+        });
+    }
+
+    private static LogicalPlan Join(LogicalPlan left, LogicalPlan right, ScalarExpr l, ScalarExpr r, JoinKind kind, bool nullsEqual = false) =>
+        LogicalPlan.NewJoin(left, right, ListModule.OfArray([l]), ListModule.OfArray([r]), kind, null, JoinKeyCoalescing.KeepBoth, nullsEqual, true);
+
+    /// <summary>A build side without rows leaves nothing of an inner or a semi join: the other side is not opened. Left and anti joins keep it.</summary>
+    [Fact]
+    public void AnEmptyBuildSide_SparesTheOtherSide()
+    {
+        WithRows(new Random(6), Thousands[..500], source =>
+        {
+            Counting probed = new(source, times: 1);
+            LogicalPlan none = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(0))), other = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), Tables.Schema);
+            foreach (var (kind, rows) in ((JoinKind, int)[])[(JoinKind.Inner, 0), (JoinKind.Semi, 0), (JoinKind.Left, 500), (JoinKind.Anti, 500)])
+            {
+                probed.Closed = 0;
+                using IBatchStream stream = CompiledQuery.Create(Join(other, none, Col("I"), Col("I"), kind), [SourceBinding.NewTable(source), SourceBinding.NewTable(probed)], SideBySide).Execute();
+                int count = 0;
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch) count += batch.Length;
+                }
+                Assert.Equal((rows, rows == 0 ? 0 : 1), (count, probed.Closed));
+            }
+            return 0;
+        });
+    }
+
+    /// <summary>One row beside each, as scalar subqueries are attached: by a constant key.</summary>
+    [Fact]
+    public void AConstantKey_AttachesARow()
+    {
+        WithRows(new Random(7), Thousands[..300], source =>
+        {
+            LogicalPlan total = Project(Scan(), ("n", Agg(AggKind.Count, Col("I"))));
+            List<object?[]> rows = Tables.Run(Project(Join(Scan(), total, Int(1), Int(1), JoinKind.Left), ("I", Col("I")), ("n", Col("n"))), source, SideBySide);
+            Assert.Equal(300, rows.Count);
+            Assert.All(rows, static r => Assert.Equal(300u, r[1]));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void KeysOfTwoNumberTypes_AreEqualByValue()
+    {
+        Row[] rows = [new(3, -1, 3, uint.MaxValue, null, null, null, null, null, null, null, 3m), new(-1, uint.MaxValue, -1, 3, null, null, null, null, null, null, null, 2.5m)];
+        WithRows(new Random(8), rows, source =>
+        {
+            LogicalPlan Pairs(ScalarExpr l, ScalarExpr r) => Project(Join(Scan(), Scan(), l, r, JoinKind.Inner), ("l", Col("I")), ("r", Col("I_right")));
+            Assert.Equal([[3, 3], [-1, -1]], Tables.Run(Pairs(Col("I"), Col("S")), source));
+            Assert.Equal([[3, -1]], Tables.Run(Pairs(Col("I"), Col("U")), source)); // -1 is no 4294967295
+            Assert.Equal([[-1, 3]], Tables.Run(Pairs(Col("L"), Col("U")), source)); // both 4294967295
+            Assert.Equal([[3, 3]], Tables.Run(Pairs(Col("I"), Col("M")), source));
+            Assert.Equal([[3, 3]], Tables.Run(Pairs(ScalarExpr.NewCast(Col("I"), LogicalTypes.UInt64, false), Col("S")), source));
+            Assert.Contains("Join: keys of int32 and double", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(Pairs(Col("I"), Col("D")), source)).Message);
+            Assert.Contains("keeping the rows of both", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(Join(Scan(), Scan(), Col("I"), Col("I"), JoinKind.Full), source)).Message);
+            Assert.Contains("Limit: counted from the end", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(LogicalPlan.NewLimit(Scan(), -3, 3), source)).Message);
+            return 0;
+        });
+    }
+
+    /// <summary>A few rows joined with a large side do not hold its memory; a failure or an early end lets go of the table (the leak check looks).</summary>
+    [Fact]
+    public void FewRowsOfAJoin_DoNotHoldTheBuildSide()
+    {
+        string text = new('x', 1000);
+        Row[] rows = [.. Enumerable.Range(0, 4000).Select(i => new Row(i, i, null, null, null, null, null, text, null, null, null, null))];
+        WithRows(new Random(9), rows, source =>
+        {
+            LogicalPlan few = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(10))), ("k", Col("I"))), all = Project(Scan(), ("I", Col("I")), ("V", Col("V")));
+            using IBatchStream stream = CompiledQuery.Create(Join(few, all, Col("k"), Col("I"), JoinKind.Inner), [SourceBinding.NewTable(source)], SideBySide with { BatchRows = 4000 }).Execute();
+            using RecordBatch batch = stream.ReadNextRecordBatch()!;
+            Assert.Equal(10, batch.Length);
+            Assert.InRange(batch.Column(2).Data.Buffers.Skip(2).Sum(static b => (long)b.Length), 10_000, 100_000);
+            // Every key many times: a consumer that leaves stops the pairs being made.
+            LogicalPlan product = Join(all, all, Int(1), Int(1), JoinKind.Inner);
+            using IBatchStream left = CompiledQuery.Create(product, [SourceBinding.NewTable(source)], SideBySide).Execute();
+            using RecordBatch first = left.ReadNextRecordBatch()!;
+            Assert.Equal(20_000, Tables.Run(LogicalPlan.NewLimit(product, 0, 20_000), source, SideBySide).Count);
             return 0;
         });
     }

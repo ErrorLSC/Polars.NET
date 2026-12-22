@@ -38,6 +38,15 @@ internal sealed class PlanBinder
         /// <summary>When another takes its rows: the registers it reads as its columns.</summary>
         public int[] Given { get; set; } = [];
 
+        /// <summary>The join it ends in, if another takes the rows of one: the end of the build side's stage, the keys, whether rows without a match go on, its number.</summary>
+        public (Draft Build, int[] Keys, bool KeepsUnmatched, int Number)? Probe { get; set; }
+
+        /// <summary>Its steps that keep rows by a join, with the end of the build side's stage.</summary>
+        public List<(JoinStep Step, Draft Build)> Kept { get; } = [];
+
+        /// <summary>How many joins it probes.</summary>
+        public int Joins { get; set; }
+
         /// <summary>What gathers its rows, where a stage ends; null for the last one, and where another takes them.</summary>
         public StageSink? Sink { get; set; }
 
@@ -52,8 +61,11 @@ internal sealed class PlanBinder
         }
 
         /// <summary>Its pipeline when its rows are given as the registers <paramref name="output"/>.</summary>
-        public Pipeline Pipeline(int[] output, int reads) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output, [.. Expressions.Literals],
-            Expressions.Registers, Expressions.Predicates, [.. Limits]), Expressions.StorageOf, Sink is not null);
+        /// <param name="output">The registers.</param>
+        /// <param name="reads">The stage it reads, by number, or -1.</param>
+        /// <param name="probe">The join it ends in.</param>
+        public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, probe), Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -64,17 +76,10 @@ internal sealed class PlanBinder
 
     private readonly IReadOnlyList<SourceBinding> _sources;
     private readonly List<string> _unsupported = [];
-    private readonly List<Draft> _drafts = []; // each after those it gets rows from
     private readonly Dictionary<int, int> _uses = []; // of each Shared subplan, by id
     private readonly Dictionary<int, (Bound Rows, SourceColumn[] Columns)?> _shared = []; // those bound: as the first of its readers has them (null: not supported)
 
     private PlanBinder(IReadOnlyList<SourceBinding> sources) => _sources = sources;
-
-    private Draft Add(Draft draft)
-    {
-        _drafts.Add(draft);
-        return draft;
-    }
 
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources)
@@ -105,26 +110,39 @@ internal sealed class PlanBinder
     /// <summary>The stages that give the rows of <paramref name="last"/>, each after those it reads.</summary>
     private Stage[] Stages(Draft last, int[] result)
     {
-        // What a limit of no rows, say, left unread is not run.
-        HashSet<Draft> needed = [];
-        Need(last);
-        Draft[] drafts = [.. _drafts.Where(needed.Contains)];
+        // Each after those it gets rows from or probes; what nobody reads (beneath a limit of no rows, say) is not among them.
+        List<Draft> drafts = [];
+        HashSet<Draft> seen = [];
+        Visit(last);
         Draft[] ends = [.. drafts.Where(d => d.Sink is not null || d == last)];
         // From the last back: each computes what those behind it read.
         Dictionary<Draft, HashSet<int>> read = ends.ToDictionary(static d => d, static _ => (HashSet<int>)[]);
         Dictionary<Draft, StageSink?> sinks = [];
         Dictionary<Draft, Pipeline> pipelines = [];
         Dictionary<Draft, Draft> next = [];
-        foreach (Draft draft in drafts.Reverse())
+        foreach (Draft draft in Enumerable.Reverse(drafts))
         {
             int[] output;
-            if (next.TryGetValue(draft, out Draft? taker)) output = [.. pipelines[taker].Columns.Select(c => draft.Given[c.Ordinal])];
+            JoinProbe? probe = null;
+            if (next.TryGetValue(draft, out Draft? taker))
+            {
+                // A join's build side gives the columns behind its own.
+                int[] taken = [.. pipelines[taker].Columns.Select(static c => c.Ordinal)];
+                output = [.. taken.Where(o => o < draft.Given.Length).Select(o => draft.Given[o])];
+                if (draft.Probe is var (build, keys, keepsUnmatched, number))
+                {
+                    int[] built = [.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)];
+                    read[build].UnionWith(built);
+                    probe = new(ends.IndexOf(build), keys, keepsUnmatched, built, number);
+                }
+            }
             else
             {
                 sinks[draft] = draft.Sink?.Pruned(read[draft]);
                 output = sinks[draft]?.Inputs ?? result;
             }
-            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads));
+            foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
+            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe);
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
             foreach (Draft input in draft.Inputs) next.Add(input, draft);
             pipelines.Add(draft, pipeline);
@@ -150,11 +168,14 @@ internal sealed class PlanBinder
 
         Draft End(Draft draft) => next.TryGetValue(draft, out Draft? taker) ? End(taker) : draft;
 
-        void Need(Draft draft)
+        void Visit(Draft draft)
         {
-            if (!needed.Add(draft)) return;
-            if (draft.Reads is not null) Need(draft.Reads);
-            foreach (Draft input in draft.Inputs) Need(input);
+            if (!seen.Add(draft)) return;
+            if (draft.Reads is not null) Visit(draft.Reads);
+            foreach (Draft input in draft.Inputs) Visit(input);
+            if (draft.Probe is var (probed, _, _, _)) Visit(probed);
+            foreach (var (_, build) in draft.Kept) Visit(build);
+            drafts.Add(draft);
         }
     }
 
@@ -176,7 +197,7 @@ internal sealed class PlanBinder
 
             case LogicalPlan.Empty empty:
             {
-                Draft none = Add(new(_unsupported));
+                Draft none = new(_unsupported);
                 return new(none, new([.. empty.schema.Fields.Select(f => Column(f, "Empty", none.Expressions.Column))]));
             }
 
@@ -254,11 +275,19 @@ internal sealed class PlanBinder
             {
                 if (Node(limit.input) is not { } input) return null;
                 // Of no rows, nothing beneath needs to run.
-                if (limit.count == 0) return Moved(input, Add(new(_unsupported)), read: false);
-                LimitStep step = new(limit.offset, limit.count, input.Draft.Limits.Count);
-                input.Expressions.Steps.Add(step);
-                input.Draft.Limits.Add(step.Start);
-                return input;
+                if (limit.count == 0) return Moved(input, new Draft(_unsupported), read: false);
+                if (limit.offset < 0)
+                {
+                    _unsupported.Add("Limit: counted from the end");
+                    return null;
+                }
+                return Limited(input, limit.offset, limit.count);
+            }
+
+            case LogicalPlan.Join join:
+            {
+                var (left, right) = (Node(join.left), Node(join.right));
+                return left is null || right is null ? null : Join(join, left, right);
             }
 
             default:
@@ -273,7 +302,7 @@ internal sealed class PlanBinder
     private Draft Follow(Draft draft, StageSink sink)
     {
         draft.Sink = sink;
-        return Add(new(_unsupported) { Reads = draft });
+        return new Draft(_unsupported) { Reads = draft };
     }
 
     /// <summary>
@@ -305,7 +334,7 @@ internal sealed class PlanBinder
         if (_shared.TryGetValue(id, out var known))
         {
             if (known is not var (first, columns)) return null;
-            Draft another = Add(new(_unsupported) { Reads = first.Draft.Reads });
+            Draft another = new(_unsupported) { Reads = first.Draft.Reads };
             Dictionary<int, int> now = [];
             foreach (SourceColumn column in columns)
             {
@@ -324,7 +353,7 @@ internal sealed class PlanBinder
     /// <summary>The rows of <paramref name="left"/>, then those of <paramref name="right"/>, as columns of <paramref name="schema"/>.</summary>
     private Bound Union(Bound left, Bound right, LogicalSchema schema)
     {
-        Draft both = Add(new(_unsupported) { Inputs = [left.Draft, right.Draft] });
+        Draft both = new(_unsupported) { Inputs = [left.Draft, right.Draft] };
         List<(string, int, string?)> columns = [];
         List<int> ofLeft = [], ofRight = [];
         foreach (var (field, i) in schema.Fields.Select(static (f, i) => (f, i)))
@@ -340,7 +369,7 @@ internal sealed class PlanBinder
             }
             (ofLeft, ofRight) = ([.. ofLeft, l], [.. ofRight, r]);
             // Both sides' digits: as many as either has.
-            columns.Add((field.Name, both.Read(both.Expressions.Column(left.Expressions, l, right.Expressions, r)), null));
+            columns.Add((field.Name, both.Read(both.Expressions.Column(left.Expressions, l, right.Expressions, r, ValueTypes.ValueType(((LogicalType.Arrow)field.DataType).arrowType))), null));
         }
         (left.Draft.Given, right.Draft.Given) = ([.. ofLeft], [.. ofRight]);
         return new(both, new(columns));
@@ -351,8 +380,120 @@ internal sealed class PlanBinder
             if (register == ExpressionBinder.None || type is not LogicalType.Arrow { arrowType: var wanted }) return register;
             IArrowType has = side.Expressions.TypeOf(register);
             if (ValueTypes.Same(ResultType(has), ResultType(ValueTypes.ValueType(wanted)))) return register;
+            // A strict cast between integers, or between decimals, fails for a value it would change; others are not to be trusted.
+            bool checks = has is IntegerType && wanted is IntegerType || has is Decimal128Type && wanted is Decimal128Type;
+            if (!checks && has is not NullType && !FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(has), type))
+            {
+                _unsupported.Add($"Union: column '{name}' of {has.Name} beside one of {wanted.Name}");
+                return ExpressionBinder.None;
+            }
             return side.Expressions.Bind(ScalarExpr.NewCast(ScalarExpr.NewColumn(name), type, true), side.Scope, "Union");
         }
+    }
+
+    private static Bound Limited(Bound rows, long offset, long count)
+    {
+        LimitStep step = new(offset, count, rows.Draft.Limits.Count);
+        rows.Expressions.Steps.Add(step);
+        rows.Draft.Limits.Add(step.Start);
+        return rows;
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="left"/> with those of <paramref name="right"/> that have their keys, for a table of which the
+    /// right side ends a stage. The left side's rows stay in order, and the right one's among those of a key.
+    /// </summary>
+    private Bound? Join(LogicalPlan.Join join, Bound left, Bound right)
+    {
+        if (join.how.IsFull || join.how.IsCross || join.leftOn.IsEmpty)
+        {
+            _unsupported.Add($"Join: {(join.how.IsFull ? "keeping the rows of both sides" : "without keys")}");
+            return null;
+        }
+        List<int> ofLeft = [], ofRight = [];
+        foreach (var (l, r) in join.leftOn.Zip(join.rightOn))
+        {
+            if (Key(l, r) is not var (one, other)) return null; // noted
+            (ofLeft, ofRight) = ([.. ofLeft, one], [.. ofRight, other]);
+        }
+        int[] built = Carried(right);
+        KeptColumn[] keys = [.. ofRight.Select(r => ColumnOf(right, r))];
+        IArrowType[] types = [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
+        right.Draft.Sink = new JoinSink([.. built.Select(r => ColumnOf(right, r))], keys, types, join.nullsEqual);
+        if (join.how.IsSemi || join.how.IsAnti)
+        {
+            JoinStep step = new([.. ofLeft], join.how.IsAnti, left.Draft.Joins++);
+            left.Expressions.Steps.Add(step);
+            left.Draft.Kept.Add((step, right.Draft));
+            return left;
+        }
+
+        // The next pipeline's columns: those of the left side, then those of the right.
+        Draft joined = new(_unsupported) { Inputs = [left.Draft] };
+        left.Draft.Given = Carried(left);
+        left.Draft.Probe = (right.Draft, [.. ofLeft], join.how.IsLeft, left.Draft.Joins++);
+        Bound carried = Moved(left, joined), added = Moved(right, joined);
+        string[] merged = IrOps.CoalescedRightKeys(join.how, join.coalesce, join.leftOn, join.rightOn);
+        List<(string Name, int, string?)> columns = [.. carried.Scope.Columns];
+        HashSet<string> names = [.. columns.Select(static c => c.Name)];
+        HashSet<string> leftNames = [.. names];
+        foreach (var column in added.Scope.Columns)
+        {
+            if (merged.Contains(column.Name)) continue;
+            string name = leftNames.Contains(column.Name) ? column.Name + (join.suffix?.Value ?? IrOps.DefaultRightSuffix) : column.Name;
+            if (!names.Add(name))
+            {
+                _unsupported.Add($"Join: two columns named '{name}'");
+                return null;
+            }
+            columns.Add(column with { Name = name });
+        }
+        return new(joined, new(columns));
+
+        // The keys of a pair as registers of one type.
+        (int, int)? Key(ScalarExpr l, ScalarExpr r)
+        {
+            int one = left.Expressions.Bind(l, left.Scope, "Join"), other = right.Expressions.Bind(r, right.Scope, "Join");
+            if (one == ExpressionBinder.None || other == ExpressionBinder.None) return null;
+            IArrowType a = left.Expressions.TypeOf(one), b = right.Expressions.TypeOf(other);
+            if (a is NullType || b is NullType || ValueTypes.Same(ResultType(a), ResultType(b))) return (one, other);
+            if (Common(a, b) is not { } common)
+            {
+                _unsupported.Add($"Join: keys of {a.Name} and {b.Name}");
+                return null;
+            }
+            // A value that the common type does not hold equals none of the other side's: as a null, which matches nothing.
+            bool keeps = Keeps(a, common) && Keeps(b, common);
+            if (!keeps && join.nullsEqual)
+            {
+                _unsupported.Add($"Join: keys of {a.Name} and {b.Name} where nulls are equal");
+                return null;
+            }
+            one = As(left, l, a, common);
+            other = As(right, r, b, common);
+            return one == ExpressionBinder.None || other == ExpressionBinder.None ? null : (one, other);
+        }
+
+        static bool Keeps(IArrowType from, IArrowType to) => FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(from), LogicalType.NewArrow(to));
+
+        static int As(Bound side, ScalarExpr key, IArrowType has, IArrowType wanted) => side.Expressions.Bind(
+            ValueTypes.Same(has, wanted) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wanted), Keeps(has, wanted)), side.Scope, "Join");
+
+        // A type that holds the numbers of both, where they are integers or decimals.
+        static IArrowType? Common(IArrowType a, IArrowType b)
+        {
+            if (a is IntegerType && b is IntegerType)
+                return ((IArrowType[])[a, b, Int16Type.Default, Int32Type.Default, Int64Type.Default]).FirstOrDefault(t => Keeps(a, t) && Keeps(b, t)) ?? new Decimal128Type(20, 0);
+            int? ofA = Places(a), ofB = Places(b);
+            return ofA is { } x && ofB is { } y ? new Decimal128Type(38, Math.Max(x, y)) : null;
+        }
+
+        static int? Places(IArrowType type) => type switch
+        {
+            IntegerType => 0,
+            Decimal128Type d => d.Scale,
+            _ => null,
+        };
     }
 
     /// <summary>One row of each group of rows equal in <paramref name="subset"/> (null: in every column).</summary>
@@ -363,6 +504,8 @@ internal sealed class PlanBinder
             _unsupported.Add($"Distinct: keeping {(keep.IsNone ? "none" : "the last")} of equal rows");
             return null;
         }
+        // Rows without columns are all equal.
+        if (subset is null && rows.Scope.Columns.Count == 0) return Limited(rows, 0, 1);
         if (subset is [])
         {
             _unsupported.Add("Distinct: of no columns");
@@ -485,7 +628,7 @@ internal sealed class PlanBinder
             _unsupported.Add($"Scan: {(_sources[index] is SourceBinding.Table { source: var other } ? $"the source '{other.Name}'" : "an in-memory collection")} (it gives no Arrow batches)");
             return null;
         }
-        Draft draft = Add(new(_unsupported) { Source = source });
+        Draft draft = new(_unsupported) { Source = source };
         Dictionary<string, int> ordinals = source.Schema.Fields.Select(static (f, i) => (f.Name, i)).ToDictionary();
         return new(draft, new([.. schema.Fields.Select(f => !ordinals.ContainsKey(f.Name)
             ? (f.Name, ExpressionBinder.None, $"Scan: the source '{source.Name}' has no column '{f.Name}'")
@@ -505,7 +648,6 @@ internal sealed class PlanBinder
     // The nodes the engine does not run, named without their text (a union's own text fails under Native AOT).
     private static string Name(LogicalPlan plan) => plan switch
     {
-        LogicalPlan.Join => "Join",
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
         LogicalPlan.GroupingSets => "GroupingSets",

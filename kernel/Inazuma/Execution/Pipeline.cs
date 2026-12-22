@@ -30,12 +30,20 @@ internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, i
 /// <param name="Registers">How many registers there are.</param>
 /// <param name="Predicates">How many predicate programs there are (each keeps a state per worker).</param>
 /// <param name="Limits">The limits' starting counts, by number.</param>
+/// <param name="Joins">How many joins it probes.</param>
+/// <param name="Probe">The join it ends in, whose rows the next pipeline takes; null: that one takes its own.</param>
 internal sealed record Pipeline(
     IBatchSource? Source, int Reads, bool Enters, int Next, SourceColumn[] Columns, Step[] Steps, int[] Output, Literal[] Literals, int Registers, int Predicates,
-    (long Skip, long Take)[] Limits)
+    (long Skip, long Take)[] Limits, int Joins, JoinProbe? Probe)
 {
     /// <summary>Whether it leaves some rows out.</summary>
-    public bool Selects { get; } = Steps.Any(static s => s is SelectingStep);
+    public bool Selects => Probe is not null || Steps.Any(static s => s is SelectingStep);
+
+    /// <summary>The stages whose tables it probes.</summary>
+    public IEnumerable<int> Tables => Steps.OfType<JoinStep>().Select(static s => s.Table).Concat(Probe is null ? [] : [Probe.Table]);
+
+    /// <summary>The stages whose tables must have rows for any of this pipeline's to go on.</summary>
+    public IEnumerable<int> Needs => Steps.OfType<JoinStep>().Where(static s => s.NeedsMatch).Select(static s => s.Table).Concat(Probe is { KeepsUnmatched: false } ? [Probe.Table] : []);
 
     /// <summary>
     /// The pipeline without what the result does not need: steps whose register no one reads, source columns no step
@@ -44,7 +52,7 @@ internal sealed record Pipeline(
     /// </summary>
     public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers)
     {
-        HashSet<int> live = [.. whole.Output];
+        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? []];
         List<Step> steps = [];
         NextUse next = NextUse.Result;
         PredicateProgram[] filters = []; // those that come before anything else is computed
@@ -64,6 +72,8 @@ internal sealed record Pipeline(
                     filters = next == NextUse.Filter ? [filter.Predicate, .. filters] : [filter.Predicate];
                     next = NextUse.Filter;
                 }
+                // A join looks only for the rows kept: nothing is gained by leaving the others out before it.
+                else if (step is JoinStep) (filters, next) = ([], NextUse.Filter);
             }
             else if (step.Computes) next = NextUse.Values;
             live.UnionWith(step.Reads);

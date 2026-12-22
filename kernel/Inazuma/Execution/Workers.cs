@@ -4,7 +4,12 @@ using Kaminari.Sazanami.Blocks;
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>What one thread needs to run a <see cref="Stage"/>: a <see cref="Worker"/> per pipeline its rows go through, and what takes them in the end.</summary>
-internal sealed class Workers(Stage stage, EngineOptions options, IBlockSink sink) : IDisposable
+/// <param name="stage">The stage.</param>
+/// <param name="gathered">What the stages before gathered, by number: the tables it probes are there.</param>
+/// <param name="options">How to work.</param>
+/// <param name="sink">Takes the rows kept; not its own.</param>
+/// <param name="stop">Set when no one wants the rows any more.</param>
+internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions options, IBlockSink sink, StopFlag stop) : IDisposable
 {
     private readonly Worker?[] _workers = new Worker?[stage.Pipelines.Length];
     private readonly bool[] _selects = [.. stage.Pipelines.Select((_, p) => stage.Route(p).Any(at => stage.Pipelines[at].Selects))];
@@ -17,6 +22,12 @@ internal sealed class Workers(Stage stage, EngineOptions options, IBlockSink sin
 
     /// <summary>Takes the rows kept; not its own.</summary>
     public IBlockSink Sink { get; set; } = sink;
+
+    /// <summary>The build side of a join.</summary>
+    public JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
+
+    /// <summary>Whether rows on their way to pipeline <paramref name="next"/> are needed no more: a join may give many for one.</summary>
+    public bool IsOver(int next) => stop.IsSet || IsFinished(next);
 
     /// <summary>Whether a pipeline that the rows entering at <paramref name="entry"/> go through needs no more of them.</summary>
     public bool IsFinished(int entry) => stage.Route(entry).Any(p => _workers[p] is { Finished: true });

@@ -69,7 +69,7 @@ public sealed partial class PlanTests
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
         // Which rows a limit keeps, and how they are numbered, depends on their order.
-        switch (random.Next(model.InOrder ? 12 : 9))
+        switch (random.Next(model.InOrder ? 15 : 12))
         {
             case 0 or 1:
             {
@@ -106,7 +106,9 @@ public sealed partial class PlanTests
                 return United(random, plan, model, expressions, depth);
             case 8:
                 return Distinct(random, plan, model);
-            case 9:
+            case 9 or 10 or 11:
+                return Joined(random, plan, model, expressions);
+            case 12:
                 return Numbered(random, plan, model);
             default:
             {
@@ -148,7 +150,8 @@ public sealed partial class PlanTests
         {
             Random random = new(20261222 + round);
             Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
-            var (plan, model) = (Scan(), Start(rows));
+            s_start = Start(rows);
+            var (plan, model) = (Scan(), s_start);
             for (int step = random.Next(1, 5); step > 0; step--) (plan, model) = Grow(random, plan, model);
             EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
             options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 } };

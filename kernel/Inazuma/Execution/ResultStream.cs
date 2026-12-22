@@ -93,39 +93,48 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private sealed class ResultRows(Schema schema, int batchRows) : IOrderedSink, IDisposable
     {
         private readonly BlockAppender _rows = new(schema);
-        private RecordBatch? _whole;
+        private readonly Queue<RecordBatch> _whole = []; // before those in _rows
 
         public Schema Schema => schema;
 
         /// <summary>Whether a batch is there to take.</summary>
-        public bool IsReady => _whole is not null || _rows.Rows >= batchRows;
+        public bool IsReady => _whole.Count > 0;
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+        {
+            _rows.Append(columns, length, scratch, share);
+            Cut();
+        }
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
+        {
             _rows.Append(columns, length, keep, kept, scratch, share);
+            Cut();
+        }
 
         public void Append(RecordBatch piece)
         {
-            if (_rows.Rows == 0 && piece.Length >= batchRows / 2)
+            if (_rows.Rows == 0 && piece.Length >= batchRows / 2 && piece.Length > 0)
             {
-                _whole = piece; // taken before the next one comes
+                _whole.Enqueue(piece);
                 return;
             }
             using (piece) _rows.Append(piece);
+            Cut();
         }
 
-        /// <summary>The rows there are; null without any.</summary>
-        public RecordBatch? Take()
+        private void Cut()
         {
-            if (_whole is not { } whole) return _rows.Rows > 0 ? _rows.Take() : null;
-            _whole = null;
-            return whole;
+            if (_rows.Rows >= batchRows) _whole.Enqueue(_rows.Take());
         }
+
+        /// <summary>The next rows there are; null without any.</summary>
+        public RecordBatch? Take() => _whole.TryDequeue(out RecordBatch? whole) ? whole : _rows.Rows > 0 ? _rows.Take() : null;
 
         public void Dispose()
         {
-            _whole?.Dispose();
+            foreach (RecordBatch whole in _whole) whole.Dispose();
+            _whole.Clear();
             _rows.Dispose();
         }
     }
