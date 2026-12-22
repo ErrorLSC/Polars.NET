@@ -1,4 +1,5 @@
 using Apache.Arrow.Types;
+using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 
 namespace Kaminari.Inazuma.Execution;
@@ -37,6 +38,9 @@ internal sealed record Pipeline(
     IBatchSource? Source, int Reads, bool Enters, int Next, SourceColumn[] Columns, Step[] Steps, int[] Output, Literal[] Literals, int Registers, int Predicates,
     (long Skip, long Take)[] Limits, int Joins, BuildRows Part, JoinProbe? Probe)
 {
+    /// <summary>The rows it asks its source for, which applies this itself (over the source's columns); null: all.</summary>
+    public ScalarExpr? Filter { get; init; }
+
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 

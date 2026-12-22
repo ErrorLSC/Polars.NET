@@ -78,15 +78,21 @@ internal static class Tables
         CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options);
         LogicalSchema schema = IrOps.InferSchema(plan);
         Assert.Equal(schema.Fields.Select(f => f.Name), query.Schema.FieldsList.Select(f => f.Name));
-        List<object?[]> rows = [];
         using IBatchStream stream = query.Execute();
+        return Rows(stream, schema);
+    }
+
+    /// <summary>All rows of a stream; with <paramref name="schema"/>, each batch's columns checked to be of its types.</summary>
+    public static List<object?[]> Rows(IBatchStream stream, LogicalSchema? schema = null)
+    {
+        List<object?[]> rows = [];
         // Awaited or waited for, by turns.
         for (bool async = false; (async ? stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() : stream.ReadNextRecordBatch()) is { } batch; async = !async)
         {
             using (batch)
             {
                 Assert.True(batch.Length > 0);
-                for (int c = 0; c < batch.ColumnCount; c++)
+                for (int c = 0; schema is not null && c < batch.ColumnCount; c++)
                     Assert.True(schema.Fields.ElementAt(c).DataType.Equals(LogicalType.NewArrow(batch.Column(c).Data.DataType)), $"{schema.Fields.ElementAt(c)} came as {batch.Column(c).Data.DataType.Name}");
                 for (int i = 0; i < batch.Length; i++) rows.Add([.. Enumerable.Range(0, batch.ColumnCount).Select(c => Value(batch.Column(c), i))]);
             }

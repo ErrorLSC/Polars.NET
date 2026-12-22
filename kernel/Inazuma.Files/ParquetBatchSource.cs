@@ -1,0 +1,123 @@
+using Apache.Arrow;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files.Parquet;
+using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
+
+namespace Kaminari.Inazuma.Files;
+
+/// <summary>
+/// The files of a <see cref="ParquetDataset"/> as a table: a run reads the columns it needs, and of the rows those that pass the filters the
+/// reader applies itself, decoding the other columns for them alone. Row groups and pages that hold none are not read.
+/// </summary>
+/// <param name="name">The table's name.</param>
+/// <param name="dataset">The files; the caller's.</param>
+internal sealed class ParquetBatchSource(string name, ParquetDataset dataset) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+{
+    private readonly ParquetDatasetStatistics _statistics = new(dataset);
+    private readonly Schema _schema = SchemaOf(dataset);
+
+    /// <summary>The table of the Parquet files at a path, a directory or a glob.</summary>
+    public static ParquetBatchSource Open(string pathOrGlob, ParquetDatasetOptions? options = null) =>
+        new(Path.GetFileNameWithoutExtension(pathOrGlob), ParquetDataset.Open(pathOrGlob, options));
+
+    public string Name => name;
+
+    public LogicalSchema Schema => field ??= new(ListModule.OfSeq(_schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
+
+    public FSharpOption<long>? EstimatedRows => _statistics.EstimatedRows;
+
+    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => _statistics.TryGetColumnStatistics(column);
+
+    public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => _statistics.TryGetColumnRange(column);
+
+    // Partition columns come with the others.
+    private static Schema SchemaOf(ParquetDataset dataset)
+    {
+        using ParquetDatasetReader reader = dataset.OpenReader();
+        return reader.Schema;
+    }
+
+    public bool Filters(ScalarExpr filter)
+    {
+        // The reader takes the numbers of a file's rows by themselves alone.
+        if (dataset.Options.FileRowIndexColumn is { } numbers && ScalarExprOps.collectColumns(filter) is { Count: > 1 } read && read.Contains(numbers)) return false;
+        using ParquetDatasetReader reader = dataset.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true });
+        return reader.FiltersExactly;
+    }
+
+    public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
+
+    public IBatchStream Open(SourceRead read)
+    {
+        string[] names = [.. read.Columns.Select(c => _schema.FieldsList[c].Name)];
+        ParquetDatasetReader reader = dataset.OpenReader(new ParquetReadOptions
+        {
+            Columns = names,
+            Filter = read.Filter,
+            FilterRows = read.Filter is not null,
+            MaxDegreeOfParallelism = read.Threads,
+        });
+        // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.
+        int[] places = [.. names.Select(n => reader.Schema.GetFieldIndex(n))];
+        return new Batches(new Schema([.. read.Columns.Select(c => _schema.FieldsList[c])], null), reader, places);
+    }
+
+    private sealed class Batches(Schema schema, ParquetDatasetReader reader, int[] places) : IBatchStream
+    {
+        private readonly bool _asRead = places.AsSpan().SequenceEqual([.. Enumerable.Range(0, reader.Schema.FieldsList.Count)]);
+        private readonly int[] _others = [.. Enumerable.Range(0, reader.Schema.FieldsList.Count).Except(places)];
+        private IEnumerator<RecordBatch>? _waited;
+        private IAsyncEnumerator<RecordBatch>? _awaited; // the first read says which
+
+        public Schema Schema => schema;
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_awaited is not null) return DualMode.Sync(NextAsync(_awaited));
+            _waited ??= reader.ReadBatches().GetEnumerator();
+            return _waited.MoveNext() ? InOrder(_waited.Current) : null;
+        }
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
+        {
+            if (_waited is not null) return new(ReadNextRecordBatch(cancellationToken));
+            cancellationToken.ThrowIfCancellationRequested();
+            return NextAsync(_awaited ??= reader.ReadBatchesAsync().GetAsyncEnumerator(CancellationToken.None));
+        }
+
+        private async ValueTask<RecordBatch?> NextAsync(IAsyncEnumerator<RecordBatch> batches) =>
+            await batches.MoveNextAsync().ConfigureAwait(false) ? InOrder(batches.Current) : null;
+
+        private RecordBatch InOrder(RecordBatch batch)
+        {
+            if (_asRead) return batch;
+            foreach (int other in _others) batch.Column(other).Dispose();
+            return new(schema, places.Select(batch.Column), batch.Length);
+        }
+
+        public void Dispose()
+        {
+            _waited?.Dispose();
+            if (_awaited is not null) _ = CloseAsync(_awaited, reader);
+            else reader.Dispose();
+        }
+
+        // What was read ahead is let go by the pool's threads: no one waits for them here, where one of them may be the caller.
+        private static async Task CloseAsync(IAsyncEnumerator<RecordBatch> batches, ParquetDatasetReader reader)
+        {
+            try
+            {
+                await batches.DisposeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // A failure of rows no one asked for.
+            }
+            reader.Dispose();
+        }
+    }
+}

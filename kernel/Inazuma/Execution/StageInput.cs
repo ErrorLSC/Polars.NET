@@ -1,7 +1,9 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Microsoft.FSharp.Collections;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -38,7 +40,8 @@ internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, i
 /// </summary>
 /// <param name="stage">The stage.</param>
 /// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
-internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposable
+/// <param name="threads">The threads of the query, for its sources.</param>
+internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int threads) : IDisposable
 {
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
@@ -115,7 +118,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
         }
         else
         {
-            _source = pipeline.Source?.Open([.. Read(pipeline).Select(static c => c.Ordinal)]);
+            _source = pipeline.Source?.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], Asked(pipeline), threads));
         }
     }
 
@@ -129,6 +132,76 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
         }
         return fanOut;
     }
+
+    // What the source is asked to filter by: the plan's filter, and the keys that joins on the way look for where they are few, or their
+    // range. Other rows match none.
+    private ScalarExpr? Asked(Pipeline pipeline)
+    {
+        ScalarExpr? asked = pipeline.Filter;
+        if (pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) return asked;
+        // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
+        Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
+        for (Pipeline at = pipeline; ;)
+        {
+            foreach (Step step in at.Steps)
+            {
+                if (step is LimitStep) return asked; // takes the first of all rows
+                if (step is JoinStep { NeedsMatch: true } join) Add(join.Table, join.Keys);
+            }
+            if (at.Probe is { } probe)
+            {
+                if (!probe.KeepsUnmatched) Add(probe.Table, probe.Keys);
+                if (probe.Marks) return asked; // a row that finds something tells of the build side's
+            }
+            if (at.Next < 0) return asked;
+            Pipeline next = stage.Pipelines[at.Next];
+            known = next.Columns.Where(c => c.Ordinal >= 0 && c.Ordinal < at.Output.Length && known.ContainsKey(at.Output[c.Ordinal])).ToDictionary(static c => c.Register, c => known[at.Output[c.Ordinal]]);
+            at = next;
+        }
+
+        void Add(int built, int[] keys)
+        {
+            if (keys.Length != 1 || Built(built).Table is not { KeyRange: var (least, greatest) } table || !known.TryGetValue(keys[0], out SourceColumn? column)) return;
+            ScalarExpr key = ScalarExpr.NewColumn(column.Name);
+            // The values the source has, where it says so: what it has no others of is not worth asking.
+            Int128 values = Int128.MaxValue;
+            bool inRange = false;
+            if (pipeline.Source is IColumnStatisticsSource source && source.TryGetColumnRange(column.Name)?.Value is var (low, high) && Whole(low) is { } from && Whole(high) is { } to)
+            {
+                values = to - from + 1;
+                inRange = from >= least && to <= greatest;
+            }
+            // Beside a filter of the plan the key column would be decoded for every row, not for those the filter leaves: only worth it for
+            // whole parts of the file left out.
+            if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return;
+            if (2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
+            {
+                Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
+                return;
+            }
+            if (inRange || Literal(least, column.Type) is not { } first || Literal(greatest, column.Type) is not { } last) return;
+            Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last)));
+        }
+
+        void Ask(ScalarExpr more)
+        {
+            if (pipeline.Source!.Filters(more)) asked = asked is null ? more : ScalarExpr.NewBinary(BinaryOp.And, asked, more);
+        }
+
+        static Int128? Whole(LiteralValue value) => value switch { LiteralValue.Int64 v => v.Item, LiteralValue.UInt64 v => v.Item, _ => null };
+
+        static ScalarExpr.Literal? Literal(Int128 value, IArrowType type) => type switch
+        {
+            Date32Type => (long)value + s_epoch is >= 0L and var day && day <= DateOnly.MaxValue.DayNumber ? (ScalarExpr.Literal)ScalarExpr.NewLiteral(LiteralValue.NewDate(DateOnly.FromDayNumber((int)day))) : null,
+            IntegerType => (ScalarExpr.Literal)(value > long.MaxValue ? ScalarExpr.NewLiteral(LiteralValue.NewUInt64((ulong)value)) : ScalarExpr.NewLiteral(LiteralValue.NewInt64((long)value))),
+            _ => null, // times have units of their own
+        };
+    }
+
+    /// <summary>The most keys a source is given one by one, rather than their range.</summary>
+    private const int MostKeys = 4096;
+
+    private static readonly int s_epoch = new DateOnly(1970, 1, 1).DayNumber;
 
     private JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
 

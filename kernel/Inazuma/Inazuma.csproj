@@ -21,6 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Kaminari.Inazuma.Files" />
     <InternalsVisibleTo Include="Inazuma.Tests" />
     <InternalsVisibleTo Include="Polars.Config.Tests" />
     <InternalsVisibleTo Include="Polars.NET.Linq.Conformance.Tests" />

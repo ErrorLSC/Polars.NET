@@ -21,6 +21,7 @@
   <Project Path="kernel/Polars.NET.Core/Polars.NET.Core.csproj" />
   <Project Path="kernel/Sazanami/Sazanami.csproj" />
   <Project Path="kernel/Inazuma/Inazuma.csproj" />
+  <Project Path="kernel/Inazuma.Files/Inazuma.Files.csproj" />
   <Project Path="kernel/Sazanami.Generators/Sazanami.Generators.csproj" />
   <Project Path="kernel/Sazanami.CodeFixes/Sazanami.CodeFixes.csproj" />
   <Project Path="kernel/Seseragi/Lakehouse/Seseragi.Lakehouse.csproj" />

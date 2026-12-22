@@ -47,6 +47,8 @@ if (args[1] is "tpch")
     SqlCatalog catalog = new();
     foreach (string f in Directory.GetFiles(tables, "*.parquet").Order())
     {
+        // FILES=1: read from the files by each run, their pages in the system's cache.
+        if (Environment.GetEnvironmentVariable("FILES") is not null) { catalog.Register(Path.GetFileNameWithoutExtension(f), Kaminari.Inazuma.Files.ParquetBatchSource.Open(f)); continue; }
         using ParquetFile file = ParquetFile.Open(f);
         using ParquetReader reader = file.OpenReader();
         List<RecordBatch> batches = [.. reader.ReadBatches()];

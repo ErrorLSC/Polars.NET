@@ -30,6 +30,9 @@ internal sealed class PlanBinder
         /// <summary>Where its rows come from, if from a source.</summary>
         public IBatchSource? Source { get; init; }
 
+        /// <summary>What the source filters its rows by itself.</summary>
+        public ScalarExpr? Filter { get; set; }
+
         /// <summary>The last pipeline of the stage whose rows it reads, if it reads one's.</summary>
         public Draft? Reads { get; init; }
 
@@ -69,7 +72,7 @@ internal sealed class PlanBinder
         /// <param name="reads">The stage it reads, by number, or -1.</param>
         /// <param name="probe">The join it ends in.</param>
         public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe), Expressions.StorageOf, Sink is not null);
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter }, Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -214,7 +217,8 @@ internal sealed class PlanBinder
             case LogicalPlan.Filter filter:
             {
                 if (Node(filter.input) is not { } input) return null;
-                if (input.Expressions.BindPredicate(filter.predicate, input.Scope, "Filter") is { } predicate) input.Expressions.Steps.Add(new FilterStep(predicate));
+                if (LeftBySource(input, filter.predicate) is not { } left) return input;
+                if (input.Expressions.BindPredicate(left, input.Scope, "Filter") is { } predicate) input.Expressions.Steps.Add(new FilterStep(predicate));
                 return input;
             }
 
@@ -736,6 +740,36 @@ internal sealed class PlanBinder
             if (key != ExpressionBinder.None) keys.Add((ColumnOf(input, key), new(order.Descending, !order.NullsLast)));
         }
         return Moved(input, Follow(input.Draft, new SortSink([.. Carried(input).Select(r => ColumnOf(input, r))], [.. keys])));
+    }
+
+    /// <summary>What is left to do of a filter once the source of <paramref name="rows"/> took the parts it applies itself; null: nothing.</summary>
+    private static ScalarExpr? LeftBySource(Bound rows, ScalarExpr predicate)
+    {
+        Draft draft = rows.Draft;
+        // Which rows a limit takes, and how they are numbered, depends on those before them.
+        if (draft.Source is not { } source || draft.Limits.Count > 0 || draft.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) return predicate;
+        ScalarExpr? left = null;
+        foreach (ScalarExpr part in FilterShapes.conjuncts(predicate))
+        {
+            if (OverSource(part) is { } own && source.Filters(own)) draft.Filter = And(draft.Filter, own);
+            else left = And(left, part);
+        }
+        return left;
+
+        static ScalarExpr And(ScalarExpr? some, ScalarExpr more) => some is null ? more : ScalarExpr.NewBinary(BinaryOp.And, some, more);
+
+        // The same over the source's columns; null where it reads something computed.
+        ScalarExpr? OverSource(ScalarExpr part)
+        {
+            Dictionary<string, ScalarExpr> names = [];
+            foreach (string name in ScalarExprOps.collectColumns(part))
+            {
+                int register = rows.Scope.Find(name);
+                if (register == ExpressionBinder.None || draft.Columns.Find(c => c.Register == register) is not { } column) return null;
+                names.Add(name, ScalarExpr.NewColumn(column.Name));
+            }
+            return ScalarExprOps.substitute(FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => names[name]), part);
+        }
     }
 
     private Bound? Scan(LogicalPlanSource slot, LogicalSchema schema)

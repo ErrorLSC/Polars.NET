@@ -5,7 +5,8 @@
 #   run.sh aot                     builds it with Native AOT too (beside the other; time with AOT=1)
 #   run.sh time <li|syn> [name]    times the cases (li: TPC-H Q1, Q6 and parts; syn: groups, sorts) whose name contains [name]
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
-#                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead
+#                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
+#                                  FILES=1: from the files instead of memory
 #   run.sh prof <li|syn|tpch> <name>    where the time goes (perf, with JIT names)
 #   run.sh polars                  the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
@@ -39,5 +40,5 @@ case "$command" in
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
-    *) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

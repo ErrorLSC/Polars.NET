@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Files as tables of the managed query engine. In development: not packed, used by tests alone. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AssemblyName>Kaminari.Inazuma.Files</AssemblyName>
+    <RootNamespace>Kaminari.Inazuma.Files</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Inazuma.Tests" />
+    <InternalsVisibleTo Include="Polars.Config.Tests" />
+    <InternalsVisibleTo Include="Kaminari.Aot.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Inazuma\Inazuma.csproj" />
+    <ProjectReference Include="..\Seseragi\Files\Seseragi.Files.csproj" />
+  </ItemGroup>
+
+</Project>

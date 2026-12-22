@@ -199,6 +199,8 @@ internal sealed unsafe class JoinStep(int[] keys, bool anti, int number) : Selec
 
     public override IEnumerable<int> Reads => keys;
 
+    public int[] Keys => keys;
+
     public override void Run(Worker worker)
     {
         int length = worker.Length;

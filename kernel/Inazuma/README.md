@@ -15,6 +15,8 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   expressions that are pieces with `.*` between them, null and NaN tests, conditionals, coalesce, the year of a date or
   time, a substring counted from the start, booleans as numbers, checked casts under a guard.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
+* **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
+  footers say of rows and values for the optimizer.
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
 
@@ -112,7 +114,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   that a few rows never hold a whole batch, wherever in it they lie.
 * **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
   in its share of the cache, or threads wait for memory.
-* **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit.
+* **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
+  filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
+  opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
 
 ## Rules
 
