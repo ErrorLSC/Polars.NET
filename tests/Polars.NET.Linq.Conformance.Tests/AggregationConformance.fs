@@ -203,6 +203,10 @@ let ``SumOrNull is null without values`` () =
     Conformance.rowsInOrder t (project none [ "s", sumOrNull (col "V"); "sum", agg AggKind.Sum (col "V") ]) [ [ null; 0L ] ]
     Conformance.rowsInOrder t (LogicalPlan.GroupBy(scan, [ col "K" ], [ "s", sumOrNull (col "V") ], None, true))
         [ [ 1L; 2L ]; [ 2L; null ]; [ 3L; 7L ] ]
+    let twice = t.Scan [| { K = 1L; V = n 2L }; { K = 1L; V = n 2L }; { K = 1L; V = n 3L }; { K = 2L; V = nul } |]
+    let grouped = [ "s", sumOrNull (col "V"); "d", distinctSum (col "V") ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(twice, [ col "K" ], grouped, None, true)) [ [ 1L; 7L; 5L ]; [ 2L; null; null ] ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(twice, [ col "K" ], grouped, Some(bin BinaryOp.Gt (distinctSum (col "V")) (i64 4L)), true)) [ [ 1L; 7L; 5L ] ]
     Conformance.rowsInOrder t (project scan [ "K", col "K"; "w", ScalarExpr.Window(sumOrNull (col "V"), [ col "K" ], []) ])
         [ [ 1L; 2L ]; [ 1L; 2L ]; [ 2L; null ]; [ 3L; 7L ]; [ 3L; 7L ] ]
 
@@ -293,6 +297,41 @@ let ``SumOrNull is aggregated before the join of its dimension`` () =
     | other -> failwithf "not aggregated eagerly: %s" (LogicalPlanOps.formatPlan other)
     for p in [ plan; eager ] do
         Conformance.rowsInOrder t p [ [ "a"; 8L; 3L ]; [ "b"; null; null ]; [ "c"; 28L; null ] ]
+
+/// Counts taken before the join of a dimension are multiplied by its rows: 200,000 facts and 30,000 dimension rows of one
+/// key make 6 billion pairs, more than a count (UInt32) holds. It fails, as counting the pairs would, and does not wrap
+/// to 1,705,032,704; the mean, which counts in Int64, is right.
+[<Fact>]
+let ``Counts beneath a join do not wrap`` () =
+    let t = Tables()
+    let fact = t.Scan(Array.init 200_000 (fun i -> { FK = 1L; FV = n (int64 (i % 2)) }))
+    let dims = t.Scan(Array.init 30_000 (fun _ -> { DK = 1L; DA = "a"; DT = 1L }))
+    let joined = LogicalPlan.Join(fact, dims, [ col "FK" ], [ col "DK" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+    let eager aggs =
+        match Kaminari.Samidare.IR.Passes.EagerAggregation.apply t.Sources (LogicalPlan.GroupBy(joined, [ col "DA" ], aggs, None, true)) with
+        | LogicalPlan.GroupBy(LogicalPlan.Join(LogicalPlan.GroupBy _, _, _, _, _, _, _, _, _), _, _, _, _) as plan -> plan
+        | other -> failwithf "not aggregated eagerly: %s" (LogicalPlanOps.formatPlan other)
+    let asDouble = ScalarExpr.Cast(col "FV", LogicalTypes.Float64, false)
+    Conformance.rowsInOrder t (eager [ "m", agg AggKind.Mean asDouble ]) [ [ "a"; 0.5 ] ]
+    for aggregate in [ len; agg AggKind.Count (col "FV"); ScalarExpr.Cast(len, LogicalTypes.Int64, true) ] do
+        let plan = eager [ "n", aggregate ]
+        for engine in Engines.all do
+            let mutable refused = false
+            let failure = Record.Exception(fun () -> refused <- (Refusals.run engine plan t.Sources).IsNone)
+            Assert.True(refused || not (isNull failure), $"{engine.Name} gave a count")
+
+/// Rows given twice are none of a Distinct that keeps none of them, also where a dimension's columns are read.
+[<Fact>]
+let ``A distinct that keeps no repeated row is not taken before a join`` () =
+    let t = Tables()
+    let fact = t.Scan(Array.init 8 (fun i -> { FK = int64 (i % 2); FV = nul }))
+    let dims = t.Scan [| { DK = 0L; DA = "a"; DT = 1L }; { DK = 1L; DA = "b"; DT = 1L } |]
+    let joined = LogicalPlan.Join(fact, dims, [ col "FK" ], [ col "DK" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+    let names = project joined [ "name", col "DA" ]
+    for keep, expected in [ DistinctKeep.None, []; DistinctKeep.Any, [ [ "a" :> obj ]; [ "b" ] ] ] do
+        let plan = LogicalPlan.Distinct(names, None, keep, true)
+        for p in [ plan; Kaminari.Samidare.IR.Passes.EagerAggregation.apply t.Sources plan ] do
+            Conformance.rowsInOrder t p expected
 
 /// A projection over an aggregating projection (one row) counts and reads that one row: the optimizer does not collapse
 /// the two when the outer one aggregates or reads no inner column.

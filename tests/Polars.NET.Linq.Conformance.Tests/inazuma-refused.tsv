@@ -1,3 +1,6 @@
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A distinct that keeps no repeated row is not taken before a join	00DC2D4CD9DE	Distinct: the operator; Join: the operator; Distinct: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A distinct that keeps no repeated row is not taken before a join	103633786A83	Join: the operator; Distinct: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.A distinct that keeps no repeated row is not taken before a join	65A842E53176	Join: the operator; Distinct: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.A projection over aggregates reads their one row	335DA5506A14	Project: First(checked_narrow(Sum(CAST(CAST(col("V") AS Int64) AS Decimal128(38, 0))), true)) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal read it once per row	36C767ED3868	Project: First(4L) (over Int64); Project: filter(4L, (col("V") > 1L)) (over Int64); Project: 4L[1:6] (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal read it once per row	6B6AEA927E76	Project: Sum(4L) (over Int64)
@@ -7,6 +10,10 @@ Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates over no rows	4714C5963356	Project: First(col("V")) (over Int64); Project: Std 1(col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates over only nulls	C7A1C68186FD	Project: First(col("V")) (over Int64); Project: Std 1(col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates skip nulls	C7A1C68186FD	Project: First(col("V")) (over Int64); Project: Std 1(col("V")) (over Int64)
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beneath a join do not wrap	072C8CD184DD	Join: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beneath a join do not wrap	0C22A43B5213	Join: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beneath a join do not wrap	8834BC500A3A	Join: the operator
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beneath a join do not wrap	A472AE5AF952	Join: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	5F9EB05B5B2C	Project: CASE WHEN (col("K") == 1L) THEN Len(*) ELSE Min(col("V")) END (over UInt32, Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	A8DF3076FA3D	Union: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	E0CC5B5662FA	Project: COALESCE(Min(col("V")), Len(*)) (over Int64, UInt32)
@@ -20,6 +27,8 @@ Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is aggregated
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is aggregated before the join of its dimension	D43A66C1EF1E	Join: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	53B5F7A08ED7	Project: SumOrNull(DISTINCT col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	6B3AC5CA2CD5	Project: SumOrNull(DISTINCT col("V")) (over Int64)
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	9BD26419183A	GroupBy: SumOrNull(DISTINCT col("V")) (over Int64)
+Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	A6E8F1F3BA3F	GroupBy: SumOrNull(DISTINCT col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	DE483E53874F	Project: SumOrNull(col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull levels merge from finer levels	3298CDF376BA	GroupingSets: the operator
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull over a union of groupings flattens into one grouping	BBB270B7140C	Union: the operator
@@ -335,6 +344,10 @@ Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join matches each left
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join matches each left row once, in left order, by its strategy	78C13DC024DE	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join matches each left row once, in left order, by its strategy	7C62E45530CF	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join never matches a null on or by key	78C13DC024DE	JoinAsOf: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	259515207E25	JoinAsOf: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	3FE25518370F	JoinAsOf: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	52D081903846	JoinAsOf: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	78C13DC024DE	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join without AllowEq skips equal keys and by keys partition the match	3FE25518370F	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join without AllowEq skips equal keys and by keys partition the match	78C13DC024DE	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode lists elements in order and handles empty and null lists by its flags	01A0BD0FAFB3	Explode: the operator
@@ -344,6 +357,12 @@ Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns 
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.GroupingSets lists one block per level, each with its own literals	1489E615EA41	GroupingSets: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.GroupingSets without a level of every key	FCD7D9DC5C38	GroupingSets: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Over no rows a grouping has no groups, and a grand-total level still has its row	345C83CB2528	GroupingSets: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	3649860561AF	SkipLast: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	405F6F2EDF9E	SkipLast: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	60000265FC98	SkipLast: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	898B7CDE6362	WithRowIndex: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	B681F50CA841	SkipLast: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	FEAA372B4B47	WithRowIndex: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Unpivot lists one block per on column	3251100A3B8F	Unpivot: the operator
 Polars.NET.Linq.Conformance.Tests.SparkExpressionConformance.A struct's fields are read by name, ignoring case	97B88580C6A9	Project: Scan column 'st' of type Struct<X: Int32, y: StringView>
 Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.CheckedCast converts, and fails naming the value that does not convert	57E28C1D67C0	Project: checked_cast(col("S"), true) (over StringView, Boolean)

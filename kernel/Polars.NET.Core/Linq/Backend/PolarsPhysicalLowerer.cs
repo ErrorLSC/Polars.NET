@@ -268,9 +268,10 @@ internal static class PolarsPhysicalLowerer
         {
             switch (expr)
             {
-                case ScalarExpr.Aggregation { kind.IsSumOrNull: true, isDistinct: false, expr.Value: var argument }:
+                // Of the distinct values too: there is one exactly when a value is counted.
+                case ScalarExpr.Aggregation { kind.IsSumOrNull: true, isDistinct: var distinct, expr.Value: var argument }:
                 {
-                    var total = PlainColumn(ScalarExpr.NewAggregation(AggKind.Sum, argument, false));
+                    var total = PlainColumn(ScalarExpr.NewAggregation(AggKind.Sum, argument, distinct));
                     var counted = PlainColumn(CountOf(schema, argument));
                     var none = ScalarExpr.NewLiteral(LiteralValue.NewNull(IrOps.InferType(inputSchema, expr)));
                     return ScalarExpr.NewConditional(ScalarExpr.NewBinary(BinaryOp.Gt, counted, ScalarExpr.NewLiteral(LiteralValue.NewUInt32(0u))), total, none);
@@ -299,6 +300,39 @@ internal static class PolarsPhysicalLowerer
                 ? Tuple.Create(name, combined.First(c => c.Name == name).Expr)
                 : Tuple.Create(name, ScalarExpr.NewColumn(name)));
         return LogicalPlan.NewProject(grouping, ListModule.OfSeq(columns));
+    }
+
+    /// <summary>
+    /// An as-of join whose computed <c>by</c> keys are columns of its inputs, and the left's of these, which its result still
+    /// has (the engine drops the right side's <c>by</c> columns).
+    /// </summary>
+    private static (LogicalPlan Join, string[] Added) WithByColumns(LogicalPlan left, LogicalPlan right, LogicalAsOfJoinSpec spec)
+    {
+        List<string> added = [];
+        var (leftInput, leftBy) = Computed(left, spec.LeftBy, added.Add);
+        var (rightInput, rightBy) = Computed(right, spec.RightBy, static _ => { });
+        var keyed = new LogicalAsOfJoinSpec(
+            spec.LeftOn, spec.RightOn, leftBy, rightBy, spec.Strategy, spec.Tolerance, spec.AllowEq, spec.CheckSorted, spec.Suffix, spec.Coalesce);
+        return (LogicalPlan.NewJoinAsOf(leftInput, rightInput, keyed), [.. added]);
+
+        static (LogicalPlan Input, FSharpList<ScalarExpr> By) Computed(LogicalPlan input, FSharpList<ScalarExpr> by, Action<string> add)
+        {
+            List<Tuple<string, ScalarExpr>> columns = [];
+            List<ScalarExpr> keys = [];
+            foreach (var (key, i) in by.Select(static (key, i) => (key, i)))
+            {
+                if (key.IsColumn)
+                {
+                    keys.Add(key);
+                    continue;
+                }
+                string name = $"__asof_by_{i}";
+                columns.Add(Tuple.Create(name, key));
+                keys.Add(ScalarExpr.NewColumn(name));
+                add(name);
+            }
+            return (columns.Count == 0 ? input : LogicalPlan.NewWithColumns(input, ListModule.OfSeq(columns)), ListModule.OfSeq(keys));
+        }
     }
 
     /// <summary>A call of a user's method over a group's elements that can take a batch of groups at once.</summary>
@@ -648,13 +682,18 @@ internal static class PolarsPhysicalLowerer
 
             case LogicalPlan.JoinAsOf a:
             {
+                // The engine reads a computed `by` key as the columns in it, uncomputed: it becomes a column of its own first.
+                if (!a.spec.LeftBy.Concat(a.spec.RightBy).All(static key => key.IsColumn))
+                {
+                    var (keyed, added) = WithByColumns(a.left, a.right, a.spec);
+                    var joined = Lower(keyed);
+                    return added.Length == 0 ? joined : PolarsWrapper.LazyFrameDrop(joined, PolarsWrapper.SelectorCols(added));
+                }
                 var spec = a.spec;
-                var left = Lower(a.left);
-                var right = Lower(a.right);
                 var tolerance = spec.Tolerance.OrNull();
                 return PolarsWrapper.JoinAsOf(
-                    left,
-                    right,
+                    Lower(a.left),
+                    Lower(a.right),
                     [PolarsScalarLowerer.Lower(spec.LeftOn)],
                     [PolarsScalarLowerer.Lower(spec.RightOn)],
                     spec.LeftBy.IsEmpty ? null! : LowerAll(spec.LeftBy),
@@ -772,7 +811,13 @@ internal static class PolarsPhysicalLowerer
             }
 
             case LogicalPlan.WithRowIndex r:
-                return PolarsWrapper.LazyFrameWithRowIndex(Lower(r.input), r.name, r.offset.ToNullable() is { } offset ? (int)offset : 0);
+            {
+                // The binding takes the first number as a signed one.
+                uint offset = r.offset.ToNullable() ?? 0;
+                if (offset <= int.MaxValue) return PolarsWrapper.LazyFrameWithRowIndex(Lower(r.input), r.name, (int)offset);
+                var numbered = PolarsWrapper.LazyFrameWithRowIndex(Lower(r.input), r.name, 0);
+                return PolarsWrapper.LazyWithColumns(numbered, [PolarsWrapper.Add(PolarsWrapper.Col(r.name), PolarsWrapper.Lit(offset))]);
+            }
 
             case LogicalPlan.Rename r:
                 return PolarsWrapper.LazyRename(Lower(r.input), [.. r.existingNames], [.. r.newNames], strict: false);
@@ -783,7 +828,10 @@ internal static class PolarsPhysicalLowerer
             case LogicalPlan.SkipLast s:
             {
                 var withIndex = PolarsWrapper.LazyFrameWithRowIndex(Lower(s.input), "__row_idx", 0);
-                var filter = PolarsWrapper.Lt(PolarsWrapper.Add(PolarsWrapper.Col("__row_idx"), PolarsWrapper.Lit((uint)s.count)), PolarsWrapper.Len());
+                // The rows left are counted first: an index plus the count could pass the index type's range.
+                var filter = PolarsWrapper.And(
+                    PolarsWrapper.Gt(PolarsWrapper.Len(), PolarsWrapper.Lit((uint)s.count)),
+                    PolarsWrapper.Lt(PolarsWrapper.Col("__row_idx"), PolarsWrapper.Sub(PolarsWrapper.Len(), PolarsWrapper.Lit((uint)s.count))));
                 var filtered = PolarsWrapper.LazyFilter(withIndex, filter);
                 return PolarsWrapper.LazyFrameDrop(filtered, PolarsWrapper.SelectorCols(["__row_idx"]));
             }

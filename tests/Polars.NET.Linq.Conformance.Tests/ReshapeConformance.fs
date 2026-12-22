@@ -72,6 +72,36 @@ let ``AsOf join without AllowEq skips equal keys and by keys partition the match
     Conformance.rowsInOrder t (asOf AsofStrategy.Backward false false t) [ [ 1L; null ]; [ 2L; "a" ]; [ 3L; "b" ]; [ 4L; "c" ] ]
     Conformance.rowsInOrder t (asOf AsofStrategy.Backward true true t) [ [ 1L; null ]; [ 2L; "b" ]; [ 3L; "a" ]; [ 4L; "c" ] ]
 
+/// `by` keys may be computed, on either side; the result has none of them as columns of their own.
+[<Fact>]
+let ``AsOf join partitions by computed keys`` () =
+    let t = Tables()
+    let shifted key by = bin BinaryOp.Add (col key) (i64 by)
+    let withBy leftBy rightBy =
+        match asOf AsofStrategy.Backward true true t with
+        | LogicalPlan.Project(LogicalPlan.JoinAsOf(left, right, spec), columns) ->
+            LogicalPlan.Project(LogicalPlan.JoinAsOf(left, right, { spec with LeftBy = leftBy; RightBy = rightBy }), columns)
+        | other -> other
+    Conformance.rowsInOrder t (withBy [ shifted "G" 1L ] [ col "RG" ]) [ [ 1L; null ]; [ 2L; null ]; [ 3L; "b" ]; [ 4L; "b" ] ]
+    Conformance.rowsInOrder t (withBy [ col "G" ] [ shifted "RG" 0L ]) [ [ 1L; null ]; [ 2L; "b" ]; [ 3L; "a" ]; [ 4L; "c" ] ]
+    Conformance.rowsInOrder t (withBy [ col "G"; shifted "G" 0L ] [ col "RG"; shifted "RG" 0L ]) [ [ 1L; null ]; [ 2L; "b" ]; [ 3L; "a" ]; [ 4L; "c" ] ]
+    match withBy [ shifted "G" 1L ] [ shifted "RG" 0L ] with
+    | LogicalPlan.Project(join, _) -> Conformance.columns t (LogicalPlan.Filter(join, bool true)) [ "Id"; "G"; "T"; "RG"; "RT"; "RV" ]
+    | other -> failwithf "unexpected plan %s" (LogicalPlanOps.formatPlan other)
+
+/// Row counts and numbers at the end of their type (UInt32).
+[<Fact>]
+let ``SkipLast of more rows than there are leaves none, and row numbers start anywhere`` () =
+    let t = Tables()
+    let rows = t.Scan [| { RG = 1L; RT = 2L; RV = "a" }; { RG = 2L; RT = 4L; RV = "b" } |]
+    let names plan = project plan [ "RV", col "RV" ]
+    Conformance.rowsInOrder t (names (LogicalPlan.SkipLast(rows, 1u))) [ [ "a" ] ]
+    for count in [ 2u; 3u; UInt32.MaxValue ] do
+        Conformance.rowsInOrder t (names (LogicalPlan.SkipLast(rows, count))) []
+    for offset in [ 5u; UInt32.MaxValue - 1u ] do
+        let numbered = LogicalPlan.WithRowIndex(rows, "i", Some offset)
+        Conformance.rowsInOrder t (project numbered [ "i", col "i" ]) [ [ int64 offset ]; [ int64 offset + 1L ] ]
+
 type SALE = { R: string; C: string; Amount: int64 }
 
 let private sales: SALE array =

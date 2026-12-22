@@ -37,6 +37,9 @@ module EagerAggregationTests =
     let private agg kind column = ScalarExpr.Aggregation(kind, Some(col column), false)
     let private len = ScalarExpr.Aggregation(AggKind.Len, None, false)
     let private partial index = sprintf "__ea%d" index
+    /// The total of the partial counts in `column`, which cannot wrap.
+    let private totalCount column = ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(col column, LogicalTypes.Int64, true)), false)
+    let private counted column = ScalarExpr.Cast(totalCount column, LogicalTypes.UInt32, true)
 
     let private apply = EagerAggregation.apply sources
 
@@ -62,7 +65,7 @@ module EagerAggregationTests =
                 true
             )
         let finals =
-            [ "n", agg AggKind.Sum (partial 0); "c", agg AggKind.Sum (partial 1); "lo", agg AggKind.Min (partial 2); "hi", agg AggKind.Max (partial 3) ]
+            [ "n", counted (partial 0); "c", counted (partial 1); "lo", agg AggKind.Min (partial 2); "hi", agg AggKind.Max (partial 3) ]
         Assert.Equal(LogicalPlan.GroupBy(inner pre dims "f_k" "d_k", [ col "d_a" ], finals, None, true), apply plan)
 
     [<Fact>]
@@ -265,11 +268,10 @@ module EagerAggregationTests =
     let private meanOfInteger = ScalarExpr.Cast(col "f_d", LogicalTypes.Float64, false)
 
     let private finalMean =
-        let sumOf name = ScalarExpr.Aggregation(AggKind.Sum, Some(col name), false)
         ScalarExpr.Conditional(
-            ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Cast(sumOf (partial 1), LogicalTypes.Int64, false), ScalarExpr.Literal(LiteralValue.Int64 0L)),
+            ScalarExpr.Binary(BinaryOp.Eq, totalCount (partial 1), ScalarExpr.Literal(LiteralValue.Int64 0L)),
             ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Float64),
-            ScalarExpr.Binary(BinaryOp.Divide, sumOf (partial 0), ScalarExpr.Cast(sumOf (partial 1), LogicalTypes.Float64, false)))
+            ScalarExpr.Binary(BinaryOp.Divide, agg AggKind.Sum (partial 0), ScalarExpr.Cast(totalCount (partial 1), LogicalTypes.Float64, false)))
 
     let private meanPartials = [ partial 0, ScalarExpr.Aggregation(AggKind.Sum, Some meanOfInteger, false); partial 1, agg AggKind.Count "f_d" ]
 

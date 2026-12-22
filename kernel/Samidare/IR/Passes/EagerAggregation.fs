@@ -24,7 +24,9 @@ open Kaminari.Samidare.IR
 /// times, as the original rows would be. Only aggregates that split exactly are rewritten:
 /// - Sum and SumOrNull over integers and decimals. Floating sums round differently in another order. A SumOrNull of
 ///   partial SumOrNulls is null exactly when every row's value is.
-/// - Min and Max (of either NaN order), Count and Len.
+/// - Min and Max (of either NaN order), Count and Len. A partial count is multiplied by the dimension rows its key matches,
+///   so the total can pass 2^32 over far fewer rows: it is taken in Int64 and narrowed strictly, which fails as the
+///   count itself would.
 /// - The mean of integers read as doubles, from a partial sum and count.
 /// - A sum guarded by a test on dimension columns (see `decompose`).
 /// - A checked sum (.NET's Sum of int and long): partial sums in its wider type, the overflow check on the total.
@@ -303,6 +305,9 @@ module internal EagerAggregation =
         let readable (argument: ScalarExpr) =
             not (ScalarExprOps.dependsOnOtherRows argument || ScalarExprOps.raises argument)
             && Set.isSubset (ScalarExprOps.collectColumns argument) columns
+        /// The total of the partial counts `aggregate` gives, which a sum in their own type would wrap.
+        let totalCount (aggregate: ScalarExpr) =
+            ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Cast(ScalarExpr.Column(partialOf aggregate), LogicalTypes.Int64, true)), false)
         let rec final (node: ScalarExpr) =
             match node with
             | ScalarExpr.Literal _ -> node
@@ -343,20 +348,17 @@ module internal EagerAggregation =
             | ScalarExpr.Aggregation(AggKind.Mean, Some(ScalarExpr.Cast(argument, (LogicalType.Arrow(:? DoubleType) as double), _) as asDouble), false) when
                 readable argument && isInteger schema argument
                 ->
-                let sumOf name = ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Column name), false)
-                let total = sumOf (partialOf (ScalarExpr.Aggregation(AggKind.Sum, Some asDouble, false)))
-                let count = sumOf (partialOf (ScalarExpr.Aggregation(AggKind.Count, Some argument, false)))
+                let total = ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Column(partialOf (ScalarExpr.Aggregation(AggKind.Sum, Some asDouble, false)))), false)
+                let count = totalCount (ScalarExpr.Aggregation(AggKind.Count, Some argument, false))
                 ScalarExpr.Conditional(
-                    ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Cast(count, LogicalTypes.Int64, false), ScalarExpr.Literal(LiteralValue.Int64 0L)),
+                    ScalarExpr.Binary(BinaryOp.Eq, count, ScalarExpr.Literal(LiteralValue.Int64 0L)),
                     ScalarExpr.Literal(LiteralValue.Null double),
                     ScalarExpr.Binary(BinaryOp.Divide, total, ScalarExpr.Cast(count, double, false))
                 )
             | ScalarExpr.Aggregation((AggKind.Min | AggKind.Max | AggKind.MinNanLargest | AggKind.MaxNanLargest as kind), Some argument, false) when readable argument ->
                 ScalarExpr.Aggregation(kind, Some(ScalarExpr.Column(partialOf node)), false)
-            | ScalarExpr.Aggregation(AggKind.Len, None, false) ->
-                ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Column(partialOf node)), false)
-            | ScalarExpr.Aggregation(AggKind.Count, Some argument, false) when readable argument ->
-                ScalarExpr.Aggregation(AggKind.Sum, Some(ScalarExpr.Column(partialOf node)), false)
+            | ScalarExpr.Aggregation(AggKind.Len, None, false) -> ScalarExpr.Cast(totalCount node, LogicalTypes.UInt32, true)
+            | ScalarExpr.Aggregation(AggKind.Count, Some argument, false) when readable argument -> ScalarExpr.Cast(totalCount node, LogicalTypes.UInt32, true)
             | _ -> raise NotDecomposable
         final expr
 
@@ -456,7 +458,8 @@ module internal EagerAggregation =
             match LogicalPlanOps.mapInputs rewrite node with
             | LogicalPlan.GroupBy(input, keys, aggs, None, maintainOrder) as grouped ->
                 tryGroupBy input keys aggs maintainOrder |> Option.defaultValue grouped
-            | LogicalPlan.Distinct(input, None, keep, maintainOrder) as distinct ->
+            // Not keep=None: rows that repeat are none of its result, and the early Distinct would drop their keys or keep one.
+            | LogicalPlan.Distinct(input, None, (DistinctKeep.First | DistinctKeep.Last | DistinctKeep.Any as keep), maintainOrder) as distinct ->
                 tryDistinct input keep maintainOrder |> Option.defaultValue distinct
             | LogicalPlan.GroupingSets(input, spec) as grouping when spec.LevelMerges.IsNone ->
                 tryGroupingSets input spec |> Option.defaultValue grouping
