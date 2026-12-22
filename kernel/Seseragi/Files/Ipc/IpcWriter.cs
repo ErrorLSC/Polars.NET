@@ -116,6 +116,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     }
 
     /// <summary>Writes all batches to a stream and completes it. If writing fails, the stream holds what was written so far.</summary>
+    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
         using IpcWriter writer = Create(stream, schema, options);
@@ -123,6 +124,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     }
 
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
+    /// <remarks>The batches stay the caller's (unless the options give them to the writer: <see cref="BatchOwnership.Writer"/>): release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(batches);

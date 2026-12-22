@@ -68,6 +68,7 @@ public sealed class CsvDatasetWriter : DatasetWriter<DatasetWrittenFile>
     }
 
     /// <summary>Writes the batches as a dataset under <paramref name="path"/>, in one call.</summary>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static DatasetWriteResult<DatasetWrittenFile> Write(string path, Schema schema, IEnumerable<RecordBatch> batches, CsvDatasetWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(batches);

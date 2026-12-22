@@ -17,7 +17,7 @@ also works on its own.
 Files are decoded and encoded on several threads. Readers and writers come in blocking and asynchronous forms.
 
 ```csharp
-using Apache.Arrow;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Csv;
 using Kaminari.Seseragi.Files.Parquet;
 
@@ -28,15 +28,9 @@ using CsvReader<Trade> trades = CsvReader<Trade>.Open("trades.csv", t => t.Price
 foreach (Trade trade in trades.ReadRows()) Console.WriteLine(trade);
 
 // CSV to Parquet, one record batch at a time; a failure leaves no partial file.
+// A batch read is the caller's: DisposeEach releases it once it is written.
 using CsvReader csv = CsvReader.Open("trades.csv");
-ParquetWriter.Write("trades.parquet", csv.Schema, Released(csv.ReadBatches()));
-
-// A batch read is the caller's: released here once it is written.
-static IEnumerable<RecordBatch> Released(IEnumerable<RecordBatch> batches)
-{
-    foreach (RecordBatch batch in batches)
-        using (batch) yield return batch;
-}
+ParquetWriter.Write("trades.parquet", csv.Schema, csv.ReadBatches().DisposeEach());
 
 public record Trade(int Id, string Symbol, double Price);
 ```

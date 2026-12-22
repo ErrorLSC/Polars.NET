@@ -68,6 +68,7 @@ public sealed class ParquetDatasetWriter : DatasetWriter<ParquetWrittenFile>
     }
 
     /// <summary>Writes the batches as a dataset under <paramref name="path"/>, in one call.</summary>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{Apache.Arrow.RecordBatch})"/>.</remarks>
     public static DatasetWriteResult<ParquetWrittenFile> Write(string path, Apache.Arrow.Schema schema, IEnumerable<Apache.Arrow.RecordBatch> batches,
         ParquetDatasetWriteOptions? options = null)
     {

@@ -206,6 +206,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Writes all batches and completes the file synchronously.</summary>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, AvroWriteOptions? options = null)
     {
         using var writer = Create(stream, schema, options);
@@ -303,6 +304,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         WriteRowsAsync(BufferWriterStream.Over(output), rows, options, cancellationToken);
 
     /// <summary>Writes all batches to a file and completes it synchronously; a failure deletes the partial file.</summary>
+    /// <remarks>The batches stay the caller's: release what a reader reads as it is written with <see cref="RecordBatchSequences.DisposeEach(IEnumerable{RecordBatch})"/>.</remarks>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, AvroWriteOptions? options = null)
     {
         var writer = Create(path, schema, options);

@@ -10,6 +10,12 @@
 
 * The new optional parameter changes the signatures of these methods: code compiles as before (a `cancellationToken` passed by position needs its name), assemblies built against 1.2 must be rebuilt.
 
+## Seseragi.Files
+
+### New
+
+* `DisposeEach()` on a sequence of record batches (`IEnumerable`, `IAsyncEnumerable`) disposes each one when the next is asked for: `ParquetWriter.Write(path, csv.Schema, csv.ReadBatches().DisposeEach())` converts a file while holding a batch or so. Without it the batches read stay in memory until the garbage collector finds them: the one-call writes leave the batches to their caller, as before.
+
 ## CSV and JSON
 
 ### Changed
