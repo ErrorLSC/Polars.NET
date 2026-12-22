@@ -15,6 +15,8 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
 | A block made flat; rows chosen from two blocks; rows compacted by a mask | `BlockKernels` (`Flatten`, `Choose`, `Compact`) |
 | Decimal arithmetic, rescaling, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
+| Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
+| Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows | `IRowBlocks`, `IBlockSink` |
 | Blocks gathered into Arrow batches of a schema | `BlockAppender` (`Append`, `Take`) |
 
 ## ColumnBlock

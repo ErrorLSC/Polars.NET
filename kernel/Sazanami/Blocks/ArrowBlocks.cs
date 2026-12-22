@@ -16,7 +16,7 @@ namespace Kaminari.Sazanami.Blocks;
 /// The arrays must stay undisposed until the next <c>Open</c> or <see cref="Dispose"/>. One object serves many batches,
 /// one after another; reading blocks (each worker into a scratch of its own) is safe from several threads.
 /// </summary>
-internal sealed unsafe class ArrowBlocks : IDisposable
+internal sealed unsafe class ArrowBlocks : IRowBlocks
 {
     private readonly BlockScratch _batch = new(); // what lives as long as the batch: the columns, dictionaries, buffer tables
     private readonly Pins _pins = new();
@@ -58,6 +58,9 @@ internal sealed unsafe class ArrowBlocks : IDisposable
 
     /// <summary>The columns open.</summary>
     public int Count => _count;
+
+    /// <summary>The rows of the columns open (of the first; without columns, none).</summary>
+    public int Rows => _count == 0 ? 0 : _columns[0].Length;
 
     private Column Read(ArrayData data)
     {

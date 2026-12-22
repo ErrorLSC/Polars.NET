@@ -13,7 +13,7 @@ namespace Kaminari.Sazanami.Blocks;
 /// go once <see cref="Append"/> returns), <see cref="Take"/> gives the rows appended over memory of their own. Not
 /// thread-safe.
 /// </summary>
-internal sealed unsafe class BlockAppender : IDisposable
+internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
 {
     private readonly Schema _schema;
     private readonly NativeStructBuilder _rows;

@@ -213,7 +213,8 @@ public static class ArrowOrder
         return columns;
     }
 
-    private static int Compare(Column x, int a, Column y, int b, SortKey order)
+    /// <summary>How two rows compare at one key.</summary>
+    internal static int Compare(Column x, int a, Column y, int b, SortKey order)
     {
         bool aNull = x.IsNull(a), bNull = y.IsNull(b);
         if (aNull || bNull)

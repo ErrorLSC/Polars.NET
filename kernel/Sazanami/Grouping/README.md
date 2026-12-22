@@ -11,9 +11,10 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | Each row's group within its batch, and each group's id across all batches (new keys numbered in order of first appearance) | `KeyGroups.Assign` |
 | The group of each row of another batch, without adding keys (a probe, an anti-join's membership test) | `KeyGroups.Find(keys, nullsEqual, groups)` |
 | A batch's rows put in group order, from the ids `Assign` gives | `Ordering.CountingSort.Permutation`, then `Arrow.Compute.ArrowTake` |
+| Each row's group by columns given as column blocks, over all blocks (an aggregation); the keys of the groups as blocks | `KeyGroups.Assign(keys, types, groups, scratch)` / `KeyGroups.Keys` |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
 
-The other types of the folder (`KeyKind`, `BatchKey`, `StoredKeys`, `KeyImage`, the key readers) are how `KeyGroups`
+The other types of the folder (`KeyKind`, `BatchKey`, `StoredKeys`, `KeyImage`, `KeyCodes`, the key readers) are how `KeyGroups`
 reads and stores keys.
 
 ## KeyGroups
@@ -31,6 +32,9 @@ reads and stores keys.
 * **`Find(keys, nullsEqual, groups)`** gives each row's global group, or -1 for a key never assigned, and returns how
   many rows were found. With `nullsEqual`, a null key value equals a null (as `Assign` groups them); without, a row
   with a null key value finds nothing (SQL equality). The caller always says which.
+* **`Assign(keys, types, groups, scratch)`** takes column blocks and gives each row's global group at once. Keys of a few
+  bytes in all are looked up by a 64-bit code first (`KeyCodes`, which turns itself off for longer or many keys). A
+  table takes blocks alone or arrays alone. **`Keys`** gives a column of the groups' keys as they were compared.
 * **Columns keep their first batch's kind and type.** A later batch may change a string or binary column's layout
   (plain, large, view) or send a dictionary of the same value type; another type throws `ArgumentException`. Nested
   types are not keys (`NotSupportedException`).

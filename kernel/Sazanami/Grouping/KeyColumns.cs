@@ -5,8 +5,10 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Encodings;
+using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Sazanami.Grouping;
 
@@ -77,7 +79,7 @@ internal unsafe struct BatchKey
     public long BoolBit;   // booleans: the bit of value 0
     public byte* Offsets;  // plain and large bytes: offsets from the offset
     public int Width;      // fixed-size binaries
-    public byte** Buffers; // views' data buffers
+    public BytesBuffer* Buffers; // views' data buffers
     public int BufferCount;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -170,7 +172,7 @@ internal unsafe struct BatchKey
                 if (length <= 12) return new ReadOnlySpan<byte>(view + 4, length);
                 int buffer = *(int*)(view + 8), offset = *(int*)(view + 12);
                 if ((uint)buffer >= (uint)BufferCount) throw new InvalidDataException($"A view points into data buffer {buffer} of {BufferCount}.");
-                return new ReadOnlySpan<byte>(Buffers[buffer] + offset, length);
+                return Buffers[buffer].Slice(offset, length);
             }
         }
     }
@@ -179,7 +181,7 @@ internal unsafe struct BatchKey
     /// Points <paramref name="key"/> at <paramref name="array"/>'s buffers, pinned into <paramref name="pins"/> (released
     /// by the caller once the batch is grouped); views' data buffers listed in <paramref name="buffers"/>.
     /// </summary>
-    public static void Prepare(ref BatchKey key, IArrowArray array, KeyKind kind, bool emptyIsNull, List<MemoryHandle> pins, NativeArray<nint> buffers)
+    public static void Prepare(ref BatchKey key, IArrowArray array, KeyKind kind, bool emptyIsNull, List<MemoryHandle> pins, NativeArray<BytesBuffer> buffers)
     {
         key = new BatchKey { Kind = kind, EmptyIsNull = emptyIsNull };
         if (kind == KeyKind.Null) return;
@@ -226,8 +228,8 @@ internal unsafe struct BatchKey
                 key.Values = Pin(values.Buffers[1], pins) + 16L * offset;
                 int count = values.Buffers.Length - 2;
                 buffers.Reserve(Math.Max(count, 1));
-                for (int b = 0; b < count; b++) buffers[b] = (nint)Pin(values.Buffers[2 + b], pins);
-                key.Buffers = (byte**)Unsafe.AsPointer(ref buffers[0]);
+                for (int b = 0; b < count; b++) buffers[b] = new(Pin(values.Buffers[2 + b], pins), values.Buffers[2 + b].Length);
+                key.Buffers = (BytesBuffer*)Unsafe.AsPointer(ref buffers[0]);
                 key.BufferCount = count;
                 break;
             }
@@ -243,6 +245,19 @@ internal unsafe struct BatchKey
                 key.Values = Pin(values.Buffers[1], pins) + (long)offset * (f.BitWidth / 8);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Points <paramref name="key"/> at the values of a flat block (strings and binaries as views): nothing to pin, its
+    /// memory outlives the grouping of its rows.
+    /// </summary>
+    public static void Prepare(ref BatchKey key, in ColumnBlock block, KeyKind kind)
+    {
+        key = new BatchKey { Kind = kind, RowValidity = (byte*)block.Valid, Values = (byte*)block.Values };
+        if (kind != KeyKind.Bytes) return;
+        key.Layout = BytesLayout.Views;
+        key.Buffers = block.Buffers;
+        key.BufferCount = block.BufferCount;
     }
 
     private static byte* Pin(ArrowBuffer buffer, List<MemoryHandle> pins)
@@ -298,7 +313,8 @@ internal sealed class StoredKeys : IDisposable
         _images.At(group) = image;
         if (Kind != KeyKind.Bytes) return;
         ReadOnlySpan<byte> bytes = at < 0 ? default : key.Bytes(at);
-        int end = checked(_arenaLength + bytes.Length);
+        if (bytes.Length > System.Array.MaxLength - _arenaLength) throw new NotSupportedException($"The distinct {Family!.Name} keys to group by take more than 2 GB together.");
+        int end = _arenaLength + bytes.Length;
         _arena.Grow(end, _arenaLength);
         bytes.CopyTo(_arena.AsSpan(_arenaLength, bytes.Length));
         _arenaLength = end;
@@ -318,6 +334,69 @@ internal sealed class StoredKeys : IDisposable
         if (_images.At(group) != image) return false;
         if (Kind != KeyKind.Bytes || KeyImage.Whole(image)) return true;
         return _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group)).SequenceEqual(key.Bytes(at));
+    }
+
+    /// <summary>
+    /// The keys of <paramref name="count"/> groups from <paramref name="first"/> on, stored as <paramref name="storage"/>
+    /// (strings and binaries as views over the keys' own memory: valid until a key is added). A zero comes without its
+    /// sign and a NaN without its payload, as they were compared.
+    /// </summary>
+    public unsafe ColumnBlock Read(int first, int count, StorageType storage, BlockScratch scratch)
+    {
+        if (storage == StorageType.Null) return ColumnBlock.Nulls(count);
+        ReadOnlySpan<UInt128> images = _images.AsSpan(first, count);
+        ReadOnlySpan<byte> nulls = _nulls.AsSpan(first, count);
+        ColumnBlock keys = ColumnBlock.Flat(storage, null, null, count);
+        if (nulls.IndexOfAnyExcept((byte)0) >= 0)
+        {
+            keys.Valid = scratch.RentPointer<ulong>(Masks.Words(count));
+            Fill(new(keys.Valid, Masks.Words(count)), nulls, static isNull => isNull == 0);
+        }
+        switch (storage)
+        {
+            case StorageType.Bit:
+                keys.Values = scratch.RentPointer<ulong>(Masks.Words(count));
+                Fill(new(keys.Values, Masks.Words(count)), images, static image => image != 0);
+                break;
+            case StorageType.Views:
+            {
+                var views = scratch.RentPointer<UInt128>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    // An image is an inline view; a longer string's first 8 bytes are those of its view.
+                    views[i] = KeyImage.Whole(images[i]) ? images[i] : new UInt128((ulong)(uint)_offsets.At(first + i) << 32, (ulong)images[i]);
+                }
+                keys.Values = views;
+                keys.Buffers = scratch.RentPointer<BytesBuffer>(1);
+                *keys.Buffers = new((byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(_arena.Span)), _arenaLength);
+                keys.BufferCount = 1;
+                break;
+            }
+            default:
+                keys.Values = StorageTypes.Size(storage) switch
+                {
+                    1 => Narrow<byte>(images, scratch),
+                    2 => Narrow<ushort>(images, scratch),
+                    4 => Narrow<uint>(images, scratch),
+                    8 => Narrow<ulong>(images, scratch),
+                    _ => Narrow<UInt128>(images, scratch),
+                };
+                break;
+        }
+        return keys;
+
+        static T* Narrow<T>(ReadOnlySpan<UInt128> images, BlockScratch scratch) where T : unmanaged, INumberBase<T>
+        {
+            T* values = scratch.RentPointer<T>(images.Length);
+            for (int i = 0; i < images.Length; i++) values[i] = T.CreateTruncating(images[i]);
+            return values;
+        }
+
+        static void Fill<T>(Span<ulong> mask, ReadOnlySpan<T> values, Func<T, bool> test)
+        {
+            mask.Clear();
+            for (int i = 0; i < values.Length; i++) mask[i >> 6] |= (test(values[i]) ? 1UL : 0) << (i & 63);
+        }
     }
 
     public long ScratchBytes => _nulls.Capacity + 16L * _images.Capacity + 4L * _offsets.Capacity + _arena.Capacity;

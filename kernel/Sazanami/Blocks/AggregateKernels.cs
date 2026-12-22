@@ -1,0 +1,256 @@
+using System.Numerics;
+using System.Numerics.Tensors;
+using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+
+namespace Kaminari.Sazanami.Blocks;
+
+/// <summary>How two values become one: the lesser or the greater, by one of the orders of floating values.</summary>
+internal interface IExtremum
+{
+    static abstract T Pick<T>(T x, T y) where T : unmanaged, INumber<T>;
+
+    static abstract T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T>;
+
+    /// <summary>The value any other is picked over.</summary>
+    static abstract T Identity<T>(bool floating) where T : unmanaged, INumber<T>;
+}
+
+/// <summary>
+/// The kernels of aggregation: numbers of a block added up, or their least and greatest picked, over all its rows or by
+/// the group of each row. States are the caller's, one per group. Rows without a value are made harmless first
+/// (<see cref="Values{TFrom, T}"/>), so the loops look at no validity.
+/// </summary>
+internal static unsafe class AggregateKernels
+{
+    /// <summary>The columns <see cref="Add"/> adds side by side.</summary>
+    private const int Lanes = 4;
+
+    /// <summary>
+    /// The values of a block of <typeparamref name="TFrom"/> as <typeparamref name="T"/> (integers wrap), null rows as
+    /// <paramref name="missing"/>: its own memory where nothing changes.
+    /// </summary>
+    public static T* Values<TFrom, T>(in ColumnBlock block, T missing, BlockScratch scratch)
+        where TFrom : unmanaged, INumber<TFrom>
+        where T : unmanaged, INumber<T>
+    {
+        int length = block.Length;
+        if (block.Storage == StorageType.Null)
+        {
+            T* none = scratch.RentPointer<T>(length);
+            new Span<T>(none, length).Fill(missing);
+            return none;
+        }
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<TFrom>(), scratch);
+        if (typeof(TFrom) == typeof(T) && flat.Valid == null) return (T*)flat.Values;
+        T* target = scratch.RentPointer<T>(length);
+        if (typeof(TFrom) == typeof(T)) flat.As<T>().CopyTo(new Span<T>(target, length));
+        else TensorPrimitives.ConvertTruncating(flat.As<TFrom>(), new Span<T>(target, length));
+        if (flat.Valid == null) return target;
+        for (int row = 0; row < length; row++) target[row] = (flat.Valid[row >> 6] >> (row & 63) & 1) != 0 ? target[row] : missing;
+        return target;
+    }
+
+    /// <summary>The booleans of a block as 0 and 1, null rows as 0.</summary>
+    public static long* Booleans(in ColumnBlock block, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageType.Bit, scratch);
+        long* target = scratch.RentPointer<long>(block.Length);
+        ReadOnlySpan<ulong> bits = flat.Bits;
+        for (int row = 0; row < block.Length; row++)
+        {
+            ulong word = flat.Valid == null ? bits[row >> 6] : bits[row >> 6] & flat.Valid[row >> 6];
+            target[row] = (long)(word >> (row & 63) & 1);
+        }
+        return target;
+    }
+
+    /// <summary>The sum of all values. Of <see cref="Int128"/>s <paramref name="bound"/> is <see cref="ColumnBlock.Bound"/>, 0 when not known.</summary>
+    public static T Sum<T>(T* values, int rows, int bound = 0) where T : unmanaged, INumber<T>
+    {
+        if (typeof(T) != typeof(Int128) || bound == 0 || bound + BitOperations.Log2((uint)rows | 1) + 1 > 62) return TensorPrimitives.Sum(new ReadOnlySpan<T>(values, rows));
+        // Few enough bits for the low halves alone, and for their sum.
+        long* halves = (long*)values;
+        long a = 0, b = 0, c = 0, d = 0;
+        int row = 0;
+        for (; row + 4 <= rows; row += 4)
+        {
+            a += halves[2 * row];
+            b += halves[2 * row + 2];
+            c += halves[2 * row + 4];
+            d += halves[2 * row + 6];
+        }
+        for (; row < rows; row++) a += halves[2 * row];
+        return (T)(object)(Int128)(a + b + c + d);
+    }
+
+    /// <summary>
+    /// Adds <paramref name="count"/> columns to the states of the groups of their rows: column <c>c</c> of row <c>i</c>
+    /// to <c>states[groups[i] * count + c]</c>. Up to <see cref="Lanes"/> columns go in one pass: rows after another of
+    /// one group wait for each other's sum, those columns do not.
+    /// </summary>
+    public static void Add<T>(T** columns, int count, int* groups, int rows, T* states) where T : unmanaged, IAdditionOperators<T, T, T>
+    {
+        for (int first = 0; first < count; first += Lanes)
+        {
+            T* state = states + first;
+            T* a = columns[first];
+            switch (count - first)
+            {
+                case 1:
+                    for (int i = 0; i < rows; i++) state[(long)groups[i] * count] += a[i];
+                    break;
+                case 2:
+                {
+                    T* b = columns[first + 1];
+                    for (int i = 0; i < rows; i++)
+                    {
+                        T* s = state + (long)groups[i] * count;
+                        s[0] += a[i];
+                        s[1] += b[i];
+                    }
+                    break;
+                }
+                case 3:
+                {
+                    T* b = columns[first + 1], c = columns[first + 2];
+                    for (int i = 0; i < rows; i++)
+                    {
+                        T* s = state + (long)groups[i] * count;
+                        s[0] += a[i];
+                        s[1] += b[i];
+                        s[2] += c[i];
+                    }
+                    break;
+                }
+                default:
+                {
+                    T* b = columns[first + 1], c = columns[first + 2], d = columns[first + 3];
+                    for (int i = 0; i < rows; i++)
+                    {
+                        T* s = state + (long)groups[i] * count;
+                        s[0] += a[i];
+                        s[1] += b[i];
+                        s[2] += c[i];
+                        s[3] += d[i];
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>Adds one to the count of each row's group.</summary>
+    public static void Count(int* groups, int rows, long* counts)
+    {
+        for (int i = 0; i < rows; i++) counts[groups[i]]++;
+    }
+
+    /// <summary>Adds one to the count of the group of each row of <paramref name="block"/> that is null; <paramref name="groups"/> null: all rows are of the first.</summary>
+    public static void CountNulls(in ColumnBlock block, int* groups, long* counts, BlockScratch scratch)
+    {
+        int length = block.Length;
+        if (block.AllValid && block.Encoding != BlockEncoding.Dictionary) return;
+        Span<ulong> valid = scratch.RentMask(length);
+        if (block.LoadValid(valid)) return;
+        if (groups == null)
+        {
+            *counts += length - Masks.Count(valid);
+            return;
+        }
+        for (int w = 0; w < valid.Length; w++)
+        {
+            ulong nulls = ~valid[w] & (w == valid.Length - 1 ? Masks.LastWord(length) : ulong.MaxValue);
+            for (; nulls != 0; nulls &= nulls - 1) counts[groups[(w << 6) + BitOperations.TrailingZeroCount(nulls)]]++;
+        }
+    }
+
+    /// <summary>
+    /// Adds a column of 128-bit values to every <paramref name="stride"/>-th state as <see cref="Add"/> does, for sums
+    /// that may leave 128 bits: <paramref name="carries"/> (as the states) counts how often each did, up less down.
+    /// <paramref name="groups"/> null: all rows are of the first group.
+    /// </summary>
+    public static void AddCarrying(Int128* values, int* groups, int rows, Int128* states, long* carries, int stride)
+    {
+        for (int i = 0; i < rows; i++)
+        {
+            long at = groups == null ? 0 : (long)groups[i] * stride;
+            AddCarrying(ref states[at], ref carries[at], values[i]);
+        }
+    }
+
+    /// <summary>One value added to a sum of 128 bits and its carries.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AddCarrying(ref Int128 state, ref long carries, Int128 value)
+    {
+        Int128 sum = unchecked(state + value);
+        // Out of range when both have the sign the sum does not have.
+        if (((state ^ sum) & (value ^ sum)) < 0) carries += value < 0 ? -1 : 1;
+        state = sum;
+    }
+
+    /// <summary>Picks among the state of each row's group and its value.</summary>
+    public static void Pick<T, TPick>(T* values, int* groups, int rows, T* states) where T : unmanaged, INumber<T> where TPick : struct, IExtremum
+    {
+        for (int i = 0; i < rows; i++)
+        {
+            ref T state = ref states[groups[i]];
+            state = TPick.Pick(state, values[i]);
+        }
+    }
+
+    // Four picks side by side. TensorPrimitives.MinNumber and MaxNumber are not for this: they give NaN where any value is.
+    private static T Fold<T, TPick>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> where TPick : struct, IExtremum
+    {
+        T a = values[0], b = a, c = a, d = a;
+        int i = 1;
+        for (; i + 4 <= values.Length; i += 4)
+        {
+            a = TPick.Pick(a, values[i]);
+            b = TPick.Pick(b, values[i + 1]);
+            c = TPick.Pick(c, values[i + 2]);
+            d = TPick.Pick(d, values[i + 3]);
+        }
+        for (; i < values.Length; i++) a = TPick.Pick(a, values[i]);
+        return TPick.Pick(TPick.Pick(a, b), TPick.Pick(c, d));
+    }
+
+    private static T Lowest<T>(bool floating) where T : unmanaged, INumber<T> => floating ? T.CreateSaturating(double.NegativeInfinity) : T.CreateSaturating(Int128.MinValue);
+
+    private static T Highest<T>(bool floating) where T : unmanaged, INumber<T> => floating ? T.CreateSaturating(double.PositiveInfinity) : T.CreateSaturating(Int128.MaxValue);
+
+    private static T NaN<T>() where T : unmanaged, INumber<T> => T.CreateSaturating(double.NaN);
+
+    /// <summary>The least value, NaN below every number.</summary>
+    public readonly struct Least : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => T.Min(x, y);
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => TensorPrimitives.Min(values);
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => Highest<T>(floating);
+    }
+
+    /// <summary>The greatest value, NaN below every number.</summary>
+    public readonly struct Greatest : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => T.MaxNumber(x, y);
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => Fold<T, Greatest>(values);
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => floating ? NaN<T>() : Lowest<T>(false);
+    }
+
+    /// <summary>The least value, NaN above every number.</summary>
+    public readonly struct LeastNanLargest : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => T.MinNumber(x, y);
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => Fold<T, LeastNanLargest>(values);
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => floating ? NaN<T>() : Highest<T>(false);
+    }
+
+    /// <summary>The greatest value, NaN above every number.</summary>
+    public readonly struct GreatestNanLargest : IExtremum
+    {
+        public static T Pick<T>(T x, T y) where T : unmanaged, INumber<T> => T.Max(x, y);
+        public static T Pick<T>(ReadOnlySpan<T> values) where T : unmanaged, INumber<T> => TensorPrimitives.Max(values);
+        public static T Identity<T>(bool floating) where T : unmanaged, INumber<T> => Lowest<T>(floating);
+    }
+}

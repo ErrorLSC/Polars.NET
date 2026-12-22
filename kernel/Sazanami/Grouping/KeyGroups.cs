@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Grouping;
@@ -23,7 +24,7 @@ namespace Kaminari.Sazanami.Grouping;
 /// <see cref="Find"/> probes without adding keys (a hash join's probe, an anti-join's membership test), with the
 /// caller's explicit <c>nullsEqual</c> (a backend never chooses it, SEMANTICS.md).
 /// </remarks>
-internal sealed class KeyGroups : IDisposable
+internal sealed partial class KeyGroups : IDisposable
 {
     /// <summary>A row's hash before its first column (internal: tests build hash collisions).</summary>
     internal const ulong Seed = 0x243F_6A88_85A3_08D3UL;
@@ -36,7 +37,7 @@ internal sealed class KeyGroups : IDisposable
     private readonly bool[] _emptyIsNull;
     private readonly StoredKeys[] _stored;
     private readonly BatchKey[] _batch;
-    private readonly NativeArray<nint>[] _viewBuffers;
+    private readonly NativeArray<BytesBuffer>[] _viewBuffers;
     private readonly List<MemoryHandle> _pins = [];
 
     private readonly NativeArray<int> _slots = new(); // group id + 1 in each slot, 0 when empty
@@ -57,7 +58,7 @@ internal sealed class KeyGroups : IDisposable
             throw new ArgumentException($"{emptyIsNull.Length} emptyIsNull flags for {keyCount} key columns.", nameof(emptyIsNull));
         _emptyIsNull = emptyIsNull.IsEmpty ? new bool[keyCount] : emptyIsNull.ToArray();
         _stored = new StoredKeys[keyCount];
-        _viewBuffers = new NativeArray<nint>[keyCount];
+        _viewBuffers = new NativeArray<BytesBuffer>[keyCount];
         _at = new NativeArray<int>[keyCount];
         _images = new NativeArray<UInt128>[keyCount];
         for (int c = 0; c < keyCount; c++) (_stored[c], _viewBuffers[c], _at[c], _images[c]) = (new(), new(), new(), new());
@@ -93,15 +94,7 @@ internal sealed class KeyGroups : IDisposable
         try
         {
             for (int c = 0; c < keys.Count; c++) Prepare(c, keys[c]);
-            _hashes.Reserve(rows);
-            Span<ulong> hashes = _hashes.AsSpan(0, rows);
-            hashes.Fill(Seed);
-            for (int c = 0; c < keys.Count; c++)
-            {
-                _at[c].Reserve(rows);
-                _images[c].Reserve(rows);
-                Hash(in _batch[c], hashes, _at[c].AsSpan(0, rows), _images[c].AsSpan(0, rows));
-            }
+            Span<ulong> hashes = HashRows(rows);
             // The table, the groups' hashes and their batch groups held in locals: the loop runs per row, and these
             // only change when a key is added (then read again).
             Span<int> slots = _slots.AsSpan(0, _slotCount);
@@ -150,7 +143,7 @@ internal sealed class KeyGroups : IDisposable
 
     /// <summary>
     /// The global group of each row of a batch's key columns, without adding keys: -1 for a row whose key was never
-    /// assigned. With <paramref name="nullsEqual"/>, a null key value equals a null (as <see cref="Assign"/> groups
+    /// assigned. With <paramref name="nullsEqual"/>, a null key value equals a null (as <c>Assign</c> groups
     /// them); without, a row with a null key value finds no group (a join's SQL equality). Returns the rows found. The
     /// columns must be of the kinds and types of the first batch assigned (a probe finds nothing before one is).
     /// </summary>
@@ -175,15 +168,7 @@ internal sealed class KeyGroups : IDisposable
         try
         {
             for (int c = 0; c < keys.Count; c++) Prepare(c, keys[c]);
-            _hashes.Reserve(rows);
-            Span<ulong> hashes = _hashes.AsSpan(0, rows);
-            hashes.Fill(Seed);
-            for (int c = 0; c < keys.Count; c++)
-            {
-                _at[c].Reserve(rows);
-                _images[c].Reserve(rows);
-                Hash(in _batch[c], hashes, _at[c].AsSpan(0, rows), _images[c].AsSpan(0, rows));
-            }
+            Span<ulong> hashes = HashRows(rows);
             Span<int> slots = _slots.AsSpan(0, _slotCount);
             Span<ulong> groupHashes = _groupHashes.Span;
             for (int row = 0; row < rows; row++)
@@ -232,6 +217,7 @@ internal sealed class KeyGroups : IDisposable
         Count = 0;
         _slots.AsSpan(0, _slotCount).Clear();
         foreach (StoredKeys stored in _stored) stored.Reset();
+        _codes?.Clear();
     }
 
     /// <summary>The native bytes it holds.</summary>
@@ -242,7 +228,8 @@ internal sealed class KeyGroups : IDisposable
             long bytes = 4L * _slots.Capacity + 8L * _groupHashes.Capacity + 4L * _localOf.Capacity + 8L * _hashes.Capacity;
             foreach (StoredKeys stored in _stored) bytes += stored.ScratchBytes;
             for (int c = 0; c < _at.Length; c++) bytes += 4L * _at[c].Capacity + 16L * _images[c].Capacity;
-            foreach (NativeArray<nint> buffers in _viewBuffers) bytes += 8L * buffers.Capacity;
+            bytes += _codes?.ScratchBytes ?? 0;
+            foreach (NativeArray<BytesBuffer> buffers in _viewBuffers) bytes += 16L * buffers.Capacity;
             return bytes;
         }
     }
@@ -250,9 +237,10 @@ internal sealed class KeyGroups : IDisposable
     public void Dispose()
     {
         foreach (StoredKeys stored in _stored) stored.Dispose();
-        foreach (NativeArray<nint> buffers in _viewBuffers) buffers.Dispose();
+        foreach (NativeArray<BytesBuffer> buffers in _viewBuffers) buffers.Dispose();
         foreach (NativeArray<int> at in _at) at.Dispose();
         foreach (NativeArray<UInt128> images in _images) images.Dispose();
+        _codes?.Dispose();
         _slots.Dispose();
         _groupHashes.Dispose();
         _localOf.Dispose();
@@ -269,6 +257,21 @@ internal sealed class KeyGroups : IDisposable
         else if (stored.Kind != kind || !ArrowTypes.SameType(stored.Family, family))
             throw new ArgumentException($"Key column {c} holds {ArrowTypes.Describe(type)}; its first batch held {ArrowTypes.Describe(stored.Family)}.");
         BatchKey.Prepare(ref _batch[c], array, kind, _emptyIsNull[c], _pins, _viewBuffers[c]);
+    }
+
+    /// <summary>The hash of each row of the batch's columns (before <see cref="Final"/>), its values and images kept.</summary>
+    private Span<ulong> HashRows(int rows)
+    {
+        _hashes.Reserve(rows);
+        Span<ulong> hashes = _hashes.AsSpan(0, rows);
+        hashes.Fill(Seed);
+        for (int c = 0; c < _batch.Length; c++)
+        {
+            _at[c].Reserve(rows);
+            _images[c].Reserve(rows);
+            Hash(in _batch[c], hashes, _at[c].AsSpan(0, rows), _images[c].AsSpan(0, rows));
+        }
+        return hashes;
     }
 
     /// <summary>
