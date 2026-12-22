@@ -320,6 +320,74 @@ let ``Counts beneath a join do not wrap`` () =
             let failure = Record.Exception(fun () -> refused <- (Refusals.run engine plan t.Sources).IsNone)
             Assert.True(refused || not (isNull failure), $"{engine.Name} gave a count")
 
+type NAT = { N: int64; NR: int64 }
+type SUP = { S: int64; SN: Nullable<int64> }
+type CUS = { C: int64; CN: Nullable<int64> }
+type ORD = { O: int64; OC: int64; OS: int64; OV: int64 }
+
+/// Joins reordered over columns that are equal through others (JoinReordering) keep every key the written ones test, and
+/// a null key still matches none.
+[<Fact>]
+let ``Joins over equal columns give the written joins' rows in any order`` () =
+    let t = Tables()
+    let nations = [| for i in 0L .. 4L -> { N = i; NR = i % 2L } |]
+    let suppliers = [| for i in 0L .. 39L -> { S = i; SN = if i % 7L = 0L then nul else n (i % 5L) } |]
+    let customers = [| for i in 0L .. 299L -> { C = i; CN = if i % 11L = 0L then nul else n (i % 5L) } |]
+    let orders = [| for i in 0L .. 1999L -> { O = i; OC = (i * 7L) % 300L; OS = (i * 3L) % 40L; OV = i } |]
+    let inner left right keys =
+        LogicalPlan.Join(left, right, keys |> List.map (fst >> col), keys |> List.map (snd >> col), JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+    let region = filter (t.Scan nations) (bin BinaryOp.Eq (col "NR") (i64 1L))
+    let written = inner (inner (inner region (t.Scan suppliers) [ "N", "SN" ]) (t.Scan customers) [ "SN", "CN" ]) (t.Scan orders) [ "C", "OC"; "S", "OS" ]
+    let plan = project written [ "rows", len; "sum", agg AggKind.Sum (col "OV") ]
+    let kept =
+        orders
+        |> Array.filter (fun o ->
+            let s, c = suppliers.[int o.OS].SN, customers.[int o.OC].CN
+            s.HasValue && c.HasValue && s.Value = c.Value && s.Value % 2L = 1L)
+    let expected = [ [ box (int64 kept.Length); box (kept |> Array.sumBy (fun (o: ORD) -> o.OV)) ] ]
+    let complete = LogicalOptimizer.optimizeComplete false true t.Sources plan
+    Assert.NotEqual(LogicalOptimizer.optimize plan, complete)
+    for p in [ plan; complete ] do
+        Conformance.rowsInOrder t p expected
+
+/// The columns of a join: the left's, then the right's, a name the left has with the suffix; the right's keys are left out
+/// where the join merges them, which it does with none when one of them is computed. The schema says so too.
+[<Fact>]
+let ``A join's columns follow its kind and its keys' coalescing`` () =
+    let t = Tables()
+    let left = t.Scan [| { K = 1L; V = n 1L }; { K = 2L; V = n 2L } |]
+    let right = t.Scan [| { K = 1L; V = n 3L }; { K = 3L; V = n 4L } |]
+    let both, merged = [ "K"; "V"; "K_right"; "V_right" ], [ "K"; "V"; "V_right" ]
+    let checkKeys how coalesce leftKeys rightKeys expected =
+        let plan = LogicalPlan.Join(left, right, leftKeys, rightKeys, how, None, coalesce, false, true)
+        Assert.Equal<string list>(expected, (Kaminari.Samidare.IR.SchemaInference.inferPlanSchema plan).ColumnNames)
+        Conformance.columns t plan expected
+    let check how coalesce leftKey expected = checkKeys how coalesce [ leftKey ] [ col "K" ] expected
+    let computed = bin BinaryOp.Add (col "K") (i64 0L)
+    for how, coalesce, expected in
+        [ JoinKind.Inner, JoinKeyCoalescing.Default, merged
+          JoinKind.Inner, JoinKeyCoalescing.Coalesce, merged
+          JoinKind.Inner, JoinKeyCoalescing.KeepBoth, both
+          JoinKind.Left, JoinKeyCoalescing.Default, merged
+          JoinKind.Left, JoinKeyCoalescing.Coalesce, merged
+          JoinKind.Left, JoinKeyCoalescing.KeepBoth, both
+          JoinKind.Full, JoinKeyCoalescing.Default, both
+          JoinKind.Full, JoinKeyCoalescing.Coalesce, merged
+          JoinKind.Full, JoinKeyCoalescing.KeepBoth, both
+          JoinKind.Semi, JoinKeyCoalescing.Default, [ "K"; "V" ]
+          JoinKind.Anti, JoinKeyCoalescing.KeepBoth, [ "K"; "V" ] ] do
+        check how coalesce (col "K") expected
+    check JoinKind.Inner JoinKeyCoalescing.Default computed both
+    check JoinKind.Left JoinKeyCoalescing.Coalesce computed both
+    // Of several keys too, on either side; one column twice is still a column.
+    checkKeys JoinKind.Inner JoinKeyCoalescing.Default [ col "K"; computed ] [ col "K"; col "V" ] both
+    checkKeys JoinKind.Inner JoinKeyCoalescing.Default [ col "K"; col "V" ] [ col "K"; computed ] both
+    checkKeys JoinKind.Inner JoinKeyCoalescing.Default [ col "K"; col "V" ] [ col "K"; col "V" ] [ "K"; "V" ]
+    checkKeys JoinKind.Left JoinKeyCoalescing.Default [ col "K"; col "K" ] [ col "K"; col "V" ] [ "K"; "V" ]
+    checkKeys JoinKind.Full JoinKeyCoalescing.Coalesce [ col "K"; col "K" ] [ col "K"; col "V" ] [ "K"; "V" ]
+    let full = LogicalPlan.Join(left, right, [ col "K"; col "K" ], [ col "K"; col "V" ], JoinKind.Full, None, JoinKeyCoalescing.Coalesce, false, true)
+    Conformance.rowsInAnyOrder t full [ [ 1L; 1L ]; [ 2L; 2L ]; [ 1L; null ]; [ 3L; null ] ]
+
 /// Rows given twice are none of a Distinct that keeps none of them, also where a dimension's columns are read.
 [<Fact>]
 let ``A distinct that keeps no repeated row is not taken before a join`` () =

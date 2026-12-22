@@ -190,6 +190,10 @@ module internal StructFieldFolding =
                 | ScalarExpr.Column _ -> true
                 | ScalarExpr.Cast(inner, _, _) -> isColumn inner
                 | _ -> false
+            // The right keys the join merges into the left's, by the keys as they were written: a computed one merges none, and
+            // still none once it is a plain column.
+            let dropped = SchemaInference.coalescedRightKeys how coalescing leftOn rightOn
+            let coalescing = if dropped.IsEmpty then JoinKeyCoalescing.KeepBoth else coalescing
             let joined = LogicalPlan.Join(input, right, keys, rightOn, how, suffix, coalescing, nullsEqual, ordered)
             if not (List.forall isColumn keys) then
                 None
@@ -200,16 +204,6 @@ module internal StructFieldFolding =
                     if present.Contains name then name + defaultArg suffix Kaminari.Samidare.LinqConstants.DefaultRightSuffix else name
                 let before = columns |> List.map fst |> Set.ofList
                 let below = Set.ofList (columnsOf input)
-                // Coalesced right keys leave the join (as JoinReordering reads it): only KeepBoth keeps them.
-                let dropped =
-                    match coalescing with
-                    | JoinKeyCoalescing.KeepBoth -> Set.empty
-                    | _ ->
-                        rightOn
-                        |> List.choose (function
-                            | ScalarExpr.Column name -> Some name
-                            | _ -> None)
-                        |> Set.ofList
                 let rightColumns =
                     columnsOf right
                     |> List.filter (dropped.Contains >> not)

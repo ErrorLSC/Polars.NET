@@ -1283,7 +1283,8 @@ and [<RequireQualifiedAccess>] LogicalPlan =
     | SkipLast of input: LogicalPlan * count: uint32
     | HorizontalConcat of inputs: LogicalPlan list
     /// A common subplan (a CTE): every Shared node with the same `id` in one plan has an equal input, whose
-    /// rows (in order) it yields. A backend may compute the input once and feed every such node from it.
+    /// rows (in order) it yields. A backend computes the input once and feeds every such node from it: computed
+    /// twice, an input whose rows come in no order could number them differently.
     /// Rewrites treat it as a barrier: nothing from a consumer moves into the input, so all occurrences stay
     /// equal. Only a complete optimized plan holds Shared nodes; grafting a plan into another unwraps them.
     | Shared of id: int * input: LogicalPlan

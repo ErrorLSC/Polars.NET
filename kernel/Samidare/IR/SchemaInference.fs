@@ -66,6 +66,21 @@ module internal SchemaInference =
         | :? Apache.Arrow.Types.UInt64Type -> ValueSome(struct (64, false))
         | _ -> ValueNone
 
+    /// The right side's key columns a join does not output, as each equals a left one. `Default` merges the keys of an inner
+    /// and a left join and keeps both sides' of a full one; keys that are not all columns are never merged (a computed key is
+    /// no column of the result).
+    let coalescedRightKeys (how: JoinKind) (coalesce: JoinKeyCoalescing) (leftOn: ScalarExpr list) (rightOn: ScalarExpr list) : Set<string> =
+        let merges =
+            match coalesce, how with
+            | JoinKeyCoalescing.KeepBoth, _
+            | _, (JoinKind.Cross | JoinKind.Semi | JoinKind.Anti)
+            | JoinKeyCoalescing.Default, JoinKind.Full -> false
+            | _ -> true
+        if merges && leftOn @ rightOn |> List.forall _.IsColumn then
+            rightOn |> List.choose (function ScalarExpr.Column name -> Some name | _ -> None) |> Set.ofList
+        else
+            Set.empty
+
     /// The type of values that come from either of two expressions of these types (a union's sides, a conditional's
     /// branches): as the engine's supertype, integers of two types take the narrowest that holds both (UInt64 with a
     /// signed one: none does), decimals of two scales the larger scale, also as the elements of lists and the fields of
@@ -577,7 +592,7 @@ module internal SchemaInference =
                 Fields = updatedFields @ brandNewFields
             }
 
-        | LogicalPlan.Join(left, right, _, _, how, suffixOpt, _, _, joinOrdered) ->
+        | LogicalPlan.Join(left, right, leftOn, rightOn, how, suffixOpt, coalesce, _, _) ->
             match how with
             | JoinKind.Semi
             | JoinKind.Anti -> inferPlanSchema left
@@ -586,9 +601,11 @@ module internal SchemaInference =
                 let rightSchema = inferPlanSchema right
                 let leftNames = System.Collections.Generic.HashSet<string>(leftSchema.ColumnNames, StringComparer.Ordinal)
                 let suffix = defaultArg suffixOpt LinqConstants.DefaultRightSuffix
+                let merged = coalescedRightKeys how coalesce leftOn rightOn
 
                 let rightFields =
                     rightSchema.Fields
+                    |> List.filter (fun f -> not (merged.Contains f.Name))
                     |> List.map (fun f ->
                         if leftNames.Contains f.Name then
                             { f with

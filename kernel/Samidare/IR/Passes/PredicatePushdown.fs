@@ -50,6 +50,9 @@ module internal PredicatePushdown =
             let columns = ScalarExprOps.collectColumns pred
             if not columns.IsEmpty && Set.isSubset columns allowed && isRowLocal pred then Some pred else None
 
+    /// The conjuncts of a predicate, with the tests every branch of a disjunction makes on their own.
+    let private factored (pred: ScalarExpr) = splitConjuncts pred |> FilterShapes.factorDisjunctions
+
     /// Attempts to push a single conjunct predicate down into a target plan.
     let rec pushdownConjunct (pred: ScalarExpr) (plan: LogicalPlan) : LogicalPlan =
         match pred with
@@ -121,6 +124,18 @@ module internal PredicatePushdown =
                 let rightSchema = SchemaInference.inferPlanSchema right
                 let rightCols = rightSchema.ColumnNames |> Set.ofList
 
+                // A predicate over both sides stays above; what it implies about one side alone filters that side:
+                // `(l.n = 1 AND r.n = 2) OR (l.n = 2 AND r.n = 1)` keeps of the left the rows with `l.n = 1 OR l.n = 2`.
+                let withImplied (leftImplied: ScalarExpr option) (rightImplied: ScalarExpr option) =
+                    let into side implied = implied |> Option.toList |> List.collect factored |> List.fold (fun plan p -> pushdownConjunct p plan) side
+                    match leftImplied, rightImplied with
+                    | None, None -> LogicalPlan.Filter(plan, pred)
+                    | _ ->
+                        LogicalPlan.Filter(
+                            LogicalPlan.Join(into left leftImplied, into right rightImplied, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered),
+                            pred
+                        )
+
                 match how with
                 | JoinKind.Inner
                 | JoinKind.Cross ->
@@ -131,7 +146,7 @@ module internal PredicatePushdown =
                         let pushedRight = pushdownConjunct pred right
                         LogicalPlan.Join(left, pushedRight, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     else
-                        LogicalPlan.Filter(plan, pred)
+                        withImplied (impliedOn leftCols pred) (impliedOn (Set.difference rightCols leftCols) pred)
 
                 // The result is left rows only (Semi, Anti), or every left row at least once (Left).
                 | JoinKind.Left
@@ -141,7 +156,7 @@ module internal PredicatePushdown =
                         let pushedLeft = pushdownConjunct pred left
                         LogicalPlan.Join(pushedLeft, right, lOn, rOn, how, suffix, coalesce, nullEq, joinOrdered)
                     else
-                        LogicalPlan.Filter(plan, pred)
+                        withImplied (impliedOn leftCols pred) None
 
                 | _ ->
                     LogicalPlan.Filter(plan, pred)
@@ -151,8 +166,10 @@ module internal PredicatePushdown =
             //    ran over a different number of times would stop being equal.
             | LogicalPlan.Filter(input, other) when isRowLocal other ->
                 match pushdownConjunct pred input with
-                | LogicalPlan.Filter(unchanged, kept) when obj.ReferenceEquals(unchanged, input) && kept = pred ->
-                    LogicalPlan.Filter(plan, pred)
+                // Held beneath already.
+                | pushed when obj.ReferenceEquals(pushed, input) -> plan
+                // It stayed right above the input (what it implies may have gone on).
+                | LogicalPlan.Filter(beneath, kept) when kept = pred -> LogicalPlan.Filter(LogicalPlan.Filter(beneath, other), pred)
                 | pushed -> LogicalPlan.Filter(pushed, other)
 
             // 6. Past a stable sort.
@@ -191,7 +208,8 @@ module internal PredicatePushdown =
                     // what it implies about the keys; the predicate itself stays above.
                     match impliedOn (keyExprs |> Map.keys |> Set.ofSeq) pred with
                     | Some keyPred ->
-                        LogicalPlan.Filter(LogicalPlan.GroupBy(pushdownConjunct (onInput keyPred) input, keys, aggs, having, maintainOrder), pred)
+                        let filtered = factored keyPred |> List.fold (fun plan p -> pushdownConjunct (onInput p) plan) input
+                        LogicalPlan.Filter(LogicalPlan.GroupBy(filtered, keys, aggs, having, maintainOrder), pred)
                     | None -> LogicalPlan.Filter(plan, pred)
 
             // Base case: cannot push down further
@@ -205,7 +223,7 @@ module internal PredicatePushdown =
             let optimizedInput = apply input
             // A test every branch of a disjunction makes goes down on its own (a common subplan's filter is the
             // disjunction of its consumers' filters, which often share all but one test: TPC-DS Q88).
-            let conjuncts = splitConjuncts pred |> FilterShapes.factorDisjunctions
+            let conjuncts = factored pred
             // A conjunct reading other rows is evaluated on the filter's whole input, so it goes first: it stays here,
             // and the row-local conjuncts stop above it (case 5) rather than move beneath and change its input.
             let otherRows, rowLocal = conjuncts |> List.partition (isRowLocal >> not)

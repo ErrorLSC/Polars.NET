@@ -13,9 +13,9 @@ type JoinKind =
 /// How equi-join key columns appear in the join output
 [<RequireQualifiedAccess>]
 type JoinKeyCoalescing =
-    /// Backend default for the join kind
+    /// As `Coalesce` for inner and left joins, as `KeepBoth` for full ones
     | Default
-    /// Merge left and right key columns into one
+    /// Merge left and right key columns into one, under the left one's name; computed keys are never merged
     | Coalesce
     /// Keep both key columns (right side suffixed)
     | KeepBoth

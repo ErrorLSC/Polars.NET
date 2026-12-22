@@ -19,6 +19,13 @@ type IrOps =
     /// The columns (names and types) a plan yields.
     static member InferSchema(plan: LogicalPlan) : LogicalSchema = SchemaInference.inferPlanSchema plan
 
+    /// The suffix of a join's right column whose name the left side has, when the join gives none.
+    static member DefaultRightSuffix : string = LinqConstants.DefaultRightSuffix
+
+    /// The names of the right side's key columns a join does not output, merged into the left's (IR/SEMANTICS.md, Joins and keys).
+    static member CoalescedRightKeys(how: JoinKind, coalesce: JoinKeyCoalescing, leftOn: ScalarExpr list, rightOn: ScalarExpr list) : string array =
+        SchemaInference.coalescedRightKeys how coalesce leftOn rightOn |> Set.toArray
+
     /// The type of an expression over `schema` (Unknown where the IR cannot tell).
     static member InferType(schema: LogicalSchema, expr: ScalarExpr) : LogicalType = SchemaInference.inferScalarType schema expr
 
@@ -339,7 +346,8 @@ type SqlFrontend =
         let sql = Kaminari.Samidare.Sql.SqlQueries.translate catalog backend.SupportsAssertions text
         // The frontend shares a common table expression's plan among its references; their filters move down to it
         // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
-        // shared plan is filtered by what its references read. The rest of the optimization comes after.
+        // shared plan is filtered by what its references read. What decorrelation wrote twice, to join it by row
+        // number, is shared then, its filters in place. The rest of the optimization comes after.
         let optimized =
             EnumResolution.resolvePlan sql.Plan
             |> RaisingGuards.ofPlan
@@ -347,6 +355,7 @@ type SqlFrontend =
             |> FilterNullSimplification.apply
             |> PredicatePushdown.apply
             |> ConstantFilterFolding.apply
+            |> CommonSubplanSharing.applyToNumbered backend sql.Sources
             |> SharedConsumerFilters.apply
             |> LogicalOptimizer.optimizeComplete
                 Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering

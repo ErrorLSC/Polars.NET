@@ -2,6 +2,7 @@ namespace Kaminari.Samidare.IR.Passes
 
 open System
 open System.Collections.Generic
+open Apache.Arrow.Types
 open Kaminari.Samidare
 open Kaminari.Samidare.IR
 
@@ -12,11 +13,16 @@ open Kaminari.Samidare.IR
 /// 1. Flattens a tree of such joins, through row-local filters and plain column projections, into relations, equality
 ///    edges between them and residual predicates. Anything else (outer, semi and anti joins, groupings, shared
 ///    subplans, ...) is one opaque relation, whose own inside is reordered separately.
+///    Columns joined to the same column are equal to each other too (`c = s` and `s = n` give `c = n`), so any two of them
+///    can join their relations: such implied edges let customers meet their nations before the suppliers' are read.
 /// 2. Builds a left-deep order greedily: from each starting relation it repeatedly adds the connected relation giving
 ///    the smallest estimated result, and keeps the order whose intermediate results sum lowest. Starting from the
 ///    single smallest join would pair two small dimensions and then have to meet the fact table with nothing to
 ///    reduce it. Estimates come from source row counts, column statistics when a source has them
-///    (ISourceStatistics) and fixed filter selectivities, treating the smaller side of an edge as its unique side.
+///    (ISourceStatistics) and fixed filter selectivities, treating the side of an edge with fewer keys as its unique side.
+///    A table has at most a key per row, and at most one per value of an integer key's range: joining two tables on
+///    their nation gives every pair of rows that share one of 25 nations. Keys of several columns count as independent, up
+///    to a key per row of the larger of the two tables (of the table joined, when no other one holds them all).
 ///    With no statistics every source counts the same, leaving the filters to decide.
 /// 3. Places each residual predicate at the first join that has all its columns, and restores the original columns.
 ///
@@ -222,6 +228,32 @@ module internal JoinReordering =
         | LogicalPlan.Shared(_, input) -> sourceSlot input
         | _ -> None
 
+    /// The source slot and column a column of the plan is read from, through filters, shared subplans, renames and the
+    /// joins that only keep or widen its rows.
+    let rec private sourceColumn (plan: LogicalPlan) (column: string) : (int * string) option =
+        match plan with
+        | LogicalPlan.Scan(LogicalPlanSource.Slot index, _) -> Some(index, column)
+        | LogicalPlan.Filter(input, _)
+        | LogicalPlan.Shared(_, input) -> sourceColumn input column
+        // The names of the left side's columns stay.
+        | LogicalPlan.Join(left, _, _, _, (JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) when
+            (SchemaInference.inferPlanSchema left).ColumnNames |> List.contains column
+            ->
+            sourceColumn left column
+        | LogicalPlan.Rename(input, existing, renamed) ->
+            match List.zip renamed existing |> List.tryFind (fun (name, _) -> name = column) with
+            | Some(_, source) -> sourceColumn input source
+            | None -> sourceColumn input column
+        | LogicalPlan.Project(input, projections) ->
+            match projections |> List.tryFind (fun (name, _) -> name = column) with
+            | Some(_, ScalarExpr.Column source) -> sourceColumn input source
+            | _ -> None
+        | _ -> None
+
+    /// A table whose whole-number keys are fewer than this share of the values between its least and greatest is a list
+    /// of some keys: it does not hold most keys of a table it is joined to, as a dimension does.
+    let private listedShare = 0.01
+
     /// (estimated rows, rows of the table beneath before its filters).
     let rec estimate (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
         let rows, tableRows = estimateFromInputs sources plan
@@ -311,6 +343,24 @@ module internal JoinReordering =
             KeyB: ScalarExpr
         }
 
+    /// Columns known equal, by class: joined to one another through any number of joins.
+    type private EqualColumns() =
+        let parents = Dictionary<string, string>()
+
+        member this.ClassOf(column: string) : string =
+            match parents.TryGetValue column with
+            | true, parent when parent <> column ->
+                let root = this.ClassOf parent
+                parents.[column] <- root
+                root
+            | _ -> column
+
+        /// Makes two columns equal; false when they were already.
+        member this.Join(a: string, b: string) : bool =
+            let classA, classB = this.ClassOf a, this.ClassOf b
+            parents.[classA] <- classB
+            classA <> classB
+
     /// The row count of a source slot, read from its statistics once.
     let sourceEstimates (sources: SourceBinding array) : SourceEstimates =
         let knownRows = Dictionary<int, float>()
@@ -377,7 +427,9 @@ module internal JoinReordering =
         let isFlattenableJoin (node: LogicalPlan) =
             match node with
             // GroupOrderRelaxation cleared the order of the joins nothing observes.
-            | LogicalPlan.Join(_, _, _, _, JoinKind.Inner, _, _, false, joinOrdered) -> not joinOrdered && unorderedJoins.Contains node
+            // A key that may fail the query stays where it is, on the rows the joins beneath leave.
+            | LogicalPlan.Join(_, _, leftOn, rightOn, JoinKind.Inner, _, _, false, joinOrdered) ->
+                not joinOrdered && unorderedJoins.Contains node && not (List.exists ScalarExprOps.raises (leftOn @ rightOn))
             | _ -> false
 
         let isPlainColumn (expr: ScalarExpr) =
@@ -426,15 +478,7 @@ module internal JoinReordering =
                         | [ ra ], [ rb ] -> edges.Add { A = ra; B = rb; KeyA = a; KeyB = b }
                         | _ -> raise NotFlattenable
 
-                    let dropped =
-                        match coalesce with
-                        | JoinKeyCoalescing.KeepBoth -> Set.empty
-                        | _ ->
-                            rightOn
-                            |> List.choose (function
-                                | ScalarExpr.Column name -> Some name
-                                | _ -> None)
-                            |> Set.ofList
+                    let dropped = SchemaInference.coalescedRightKeys JoinKind.Inner coalesce leftOn rightOn
 
                     let leftNames = leftScope |> List.map fst |> Set.ofList
                     let rightSuffix = defaultArg suffix LinqConstants.DefaultRightSuffix
@@ -471,6 +515,40 @@ module internal JoinReordering =
                 if n < 3 then
                     None
                 else
+                    let schemas = relations |> Seq.map SchemaInference.inferPlanSchema |> Array.ofSeq
+                    let typeOf (token: string) = SchemaInference.inferScalarType schemas.[tokenRelation token] (ScalarExpr.Column(tokenColumn token))
+
+                    /// Whether a test of the two for equality is one of their values: columns of one known type.
+                    let sameType (a: string) (b: string) =
+                        match typeOf a with
+                        | LogicalType.Unknown -> false
+                        | known -> known = typeOf b
+
+                    let equal = EqualColumns()
+                    let columns = List<string>()
+                    for e in edges do
+                        match e.KeyA, e.KeyB with
+                        | ScalarExpr.Column a, ScalarExpr.Column b when sameType a b ->
+                            for column in [ a; b ] do
+                                if not (columns.Contains column) then columns.Add column
+                            equal.Join(a, b) |> ignore
+                        | _ -> ()
+
+                    /// The edges between columns the written ones make equal, for the pairs of relations they do not join.
+                    let implied =
+                        let written = edges |> Seq.map (fun e -> struct (e.KeyA, e.KeyB)) |> HashSet
+                        [ for i in 0 .. columns.Count - 1 do
+                              for k in i + 1 .. columns.Count - 1 do
+                                  let a, b = columns.[i], columns.[k]
+                                  let keyA, keyB = ScalarExpr.Column a, ScalarExpr.Column b
+                                  if tokenRelation a <> tokenRelation b
+                                     && equal.ClassOf a = equal.ClassOf b
+                                     && not (written.Contains(struct (keyA, keyB)) || written.Contains(struct (keyB, keyA))) then
+                                      yield { A = tokenRelation a; B = tokenRelation b; KeyA = keyA; KeyB = keyB } ]
+                    // The written ones first: a join takes an implied edge only for what they leave out.
+                    let writtenEdges = edges.Count
+                    let edges = [| yield! edges; yield! implied |]
+
                     let measures = relations |> Seq.map (estimate estimates) |> Array.ofSeq
                     let rows i = fst measures.[i]
                     let tableRows i = snd measures.[i]
@@ -487,8 +565,8 @@ module internal JoinReordering =
                             | true, range -> range
                             | _ ->
                                 let range =
-                                    sourceSlot relations.[relation]
-                                    |> Option.bind (fun slot -> estimates.KeyRange slot (tokenColumn token))
+                                    sourceColumn relations.[relation] (tokenColumn token)
+                                    |> Option.bind (fun (slot, column) -> estimates.KeyRange slot column)
                                 knownRanges.[cacheKey] <- range
                                 range
 
@@ -500,23 +578,98 @@ module internal JoinReordering =
                             tableRows x * max 1e-6 (min 1.0 ((min highX highY - max lowX lowY) / (highX - lowX)))
                         | _ -> tableRows x
 
-                    let edgeDomain (e: Edge) = min (matchingDomain e.A e.KeyA e.B e.KeyB) (matchingDomain e.B e.KeyB e.A e.KeyA)
+                    /// The most values a key of whole numbers or dates can have in relation `x`, those of its range, when both
+                    /// sides' ranges are known: with one alone, only that side's rows would count as spread over it.
+                    let keyValues (x: int) (key: ScalarExpr) (y: int) (keyY: ScalarExpr) =
+                        match columnOf key |> Option.map typeOf with
+                        | Some _ when (keyRange y keyY).IsNone -> infinity
+                        | Some(LogicalType.Arrow(:? Int8Type | :? Int16Type | :? Int32Type | :? Int64Type | :? UInt8Type | :? UInt16Type | :? UInt32Type | :? UInt64Type | :? Date32Type)) ->
+                            keyRange x key |> Option.map (fun (low, high) -> high - low + 1.0) |> Option.defaultValue infinity
+                        | _ -> infinity
+
+                    let edgeDomain (e: Edge) =
+                        let keysOfA = min (matchingDomain e.A e.KeyA e.B e.KeyB) (keyValues e.A e.KeyA e.B e.KeyB)
+                        let keysOfB = min (matchingDomain e.B e.KeyB e.A e.KeyA) (keyValues e.B e.KeyB e.A e.KeyA)
+                        let isList (x: int) (key: ScalarExpr) (y: int) (keyY: ScalarExpr) =
+                            let values = keyValues x key y keyY
+                            not (Double.IsInfinity values) && tableRows x < listedShare * values
+                        let listA, listB = isList e.A e.KeyA e.B e.KeyB, isList e.B e.KeyB e.A e.KeyA
+                        // Where both tables have few keys of a wide range, it is how the keys are made that is sparse.
+                        let fewerIsList = if keysOfA <= keysOfB then listA && not listB else listB && not listA
+                        max 1.0 (if fewerIsList then max keysOfA keysOfB else min keysOfA keysOfB)
+
+                    /// The class of an edge's key, by number: equal columns are one key.
+                    let keyClass =
+                        let numbers = Dictionary<ScalarExpr, int>()
+                        fun (e: Edge) ->
+                            let key =
+                                match e.KeyA with
+                                | ScalarExpr.Column token when columns.Contains token -> ScalarExpr.Column(equal.ClassOf token)
+                                | key -> key
+                            match numbers.TryGetValue key with
+                            | true, number -> number
+                            | _ ->
+                                numbers.[key] <- numbers.Count
+                                numbers.Count - 1
+
+                    /// For each relation its edges, as (the other relation, the rows of this one whose key can match, the
+                    /// values the key can have, the key's class): what the search below reads over and over.
+                    let ends =
+                        let ends = Array.init n (fun _ -> ResizeArray<struct (int * float * float * int)>())
+                        // The keys of a class are those of its smallest table, as far as anyone knows without ranges: two
+                        // fact tables joined on their dimension's key have no more of them than it.
+                        let smallest = Dictionary<int, float>()
+                        for e in edges do
+                            let key = keyClass e
+                            let rows = min (tableRows e.A) (tableRows e.B)
+                            smallest.[key] <-
+                                match smallest.TryGetValue key with
+                                | true, known -> min known rows
+                                | _ -> rows
+                        edges
+                        |> Array.iteri (fun number e ->
+                            let key = keyClass e
+                            let domain =
+                                if number >= writtenEdges && ((keyRange e.A e.KeyA).IsNone || (keyRange e.B e.KeyB).IsNone) then
+                                    max 1.0 (min (edgeDomain e) smallest.[key])
+                                else
+                                    edgeDomain e
+                            ends.[e.A].Add(struct (e.B, matchingDomain e.A e.KeyA e.B e.KeyB, domain, key))
+                            ends.[e.B].Add(struct (e.A, matchingDomain e.B e.KeyB e.A e.KeyA, domain, key)))
+                        ends
 
                     /// The estimated rows of joining `current` rows with relation `i` through its edges to `joined`.
                     let joinedRows (current: float) (joined: HashSet<int>) (i: int) =
-                        let matches =
-                            edges
-                            |> Seq.choose (fun e ->
-                                if e.A = i && joined.Contains e.B then Some(edgeDomain e, matchingDomain e.A e.KeyA e.B e.KeyB)
-                                elif e.B = i && joined.Contains e.A then Some(edgeDomain e, matchingDomain e.B e.KeyB e.A e.KeyA)
-                                else None)
-                            |> List.ofSeq
-                        match matches with
-                        | [] -> None
-                        | _ ->
-                            let denominator = matches |> List.map fst |> List.max
+                        // One key counts once, however many equal columns it meets.
+                        let perKey = Dictionary<int, float>()
+                        let mutable matching = infinity
+                        for struct (other, rows, domain, key) in ends.[i] do
+                            if joined.Contains other then
+                                matching <- min matching rows
+                                perKey.[key] <-
+                                    match perKey.TryGetValue key with
+                                    | true, known -> min known domain
+                                    | _ -> domain
+                        if perKey.Count = 0 then
+                            None
+                        else
+                            // Several have as many values together as the larger of two tables holds rows, at most, and as any
+                            // one at least.
+                            let mostKeys =
+                                if perKey.Count = 1 then
+                                    infinity
+                                else
+                                    let holders =
+                                        ends.[i]
+                                        |> Seq.filter (fun (struct (other, _, _, _)) -> joined.Contains other)
+                                        |> Seq.groupBy (fun (struct (other, _, _, _)) -> other)
+                                        |> Seq.filter (fun (_, own) -> (own |> Seq.distinctBy (fun (struct (_, _, _, key)) -> key) |> Seq.length) = perKey.Count)
+                                        |> Seq.map (fun (other, _) -> max (tableRows i) (tableRows other))
+                                        |> List.ofSeq
+                                    if holders.IsEmpty then tableRows i else List.min holders
+                            let denominator = max (Seq.max perKey.Values) (min mostKeys (Seq.fold (*) 1.0 perKey.Values))
                             // Only the rows whose key can match take part: an unfiltered wide dimension does not fan out.
-                            let taking = min (rows i) (matches |> List.map snd |> List.min)
+                            let taking = min (rows i) matching
                             Some(max 1.0 (current * taking / max 1.0 denominator))
 
                     /// The greedy order from one starting relation with its cost, the sum of its intermediate
@@ -589,16 +742,22 @@ module internal JoinReordering =
                                 pending.Remove p |> ignore
                             ready |> List.fold (fun acc p -> LogicalPlan.Filter(acc, finalize p)) input
 
+                        // What the joins so far make equal: a key of a next join that says no more than they do is left out.
+                        let established = EqualColumns()
                         placed.Add order.Head |> ignore
                         let mutable built = applyResiduals (relationPlan order.Head)
                         for next in order.Tail do
+                            let addsEquality (e: Edge) =
+                                match e.KeyA, e.KeyB with
+                                | ScalarExpr.Column a, ScalarExpr.Column b when sameType a b -> established.Join(a, b)
+                                | _ -> true
                             let leftKeys, rightKeys =
                                 edges
-                                |> Seq.choose (fun e ->
-                                    if e.A = next && placed.Contains e.B then Some(finalize e.KeyB, finalize e.KeyA)
-                                    elif e.B = next && placed.Contains e.A then Some(finalize e.KeyA, finalize e.KeyB)
+                                |> List.ofArray
+                                |> List.choose (fun e ->
+                                    if e.A = next && placed.Contains e.B && addsEquality e then Some(finalize e.KeyB, finalize e.KeyA)
+                                    elif e.B = next && placed.Contains e.A && addsEquality e then Some(finalize e.KeyA, finalize e.KeyB)
                                     else None)
-                                |> List.ofSeq
                                 |> List.unzip
                             built <-
                                 LogicalPlan.Join(built, relationPlan next, leftKeys, rightKeys, JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, false)

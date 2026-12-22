@@ -70,7 +70,7 @@ module JoinReorderingTests =
 
     /// fact ⋈ σ(a) ⋈ σ(b) ⋈ c: a's filter keeps 0.1% of a, b's keeps 5% of b.
     let private measuredSources (factKeyHigh: float option) =
-        let wide = Map.ofList [ ("a", (0.0, 1000.0)) ]
+        let wide = Map.ofList [ ("a", (0.0, 100_000.0)) ]
         let factRanges =
             match factKeyHigh with
             | Some high -> Map.ofList [ ("a_key", (0.0, high)) ]
@@ -92,13 +92,13 @@ module JoinReorderingTests =
 
     [<Fact>]
     let ``A dimension the fact table barely uses keeps more of the fact table than its filter suggests`` () =
-        let result = LogicalOptimizer.optimizeComplete false false (measuredSources (Some 10.0)) (total "v" measuredStar)
+        let result = LogicalOptimizer.optimizeComplete false false (measuredSources (Some 1000.0)) (total "v" measuredStar)
         Assert.Equal<int list>([ 0; 2; 1; 3 ], slots result)
 
     [<Fact>]
     let ``An unfiltered dimension wider than the fact table's keys does not count as fanning out`` () =
         let plan = join (join (join fact a "a_key" "a") (LogicalPlan.Filter(b, eq "b_v" 1)) "b_key" "b") c "c_key" "c"
-        let result = LogicalOptimizer.optimizeComplete false false (measuredSources (Some 10.0)) (total "v" plan)
+        let result = LogicalOptimizer.optimizeComplete false false (measuredSources (Some 1000.0)) (total "v" plan)
         Assert.Equal<int list>([ 0; 2; 1; 3 ], slots result)
 
     [<Fact>]
@@ -177,6 +177,113 @@ module JoinReorderingTests =
         let cross = LogicalPlan.Join(join fact a "a_key" "a", b, [], [], JoinKind.Cross, None, JoinKeyCoalescing.Default, false, true)
         let plan = total "v" (join cross c "c_key" "c")
         Assert.Equal<int list>([ 0; 1; 2; 3 ], slots (LogicalOptimizer.optimizeComplete false false withStats plan))
+
+    /// TPC-H's Q5: customers and suppliers of one nation, their orders and lines. Written as `s ⋈ c` on the nation, the
+    /// 10,000 suppliers and 150,000 customers would pair up within 25 nations.
+    let private nationSources (range: (float * float) option) =
+        let ranged name = range |> Option.map (fun r -> Map.ofList [ (name, r) ]) |> Option.defaultValue Map.empty
+        [|
+            SourceBinding.Table(MeasuredTable(10_000L, ints [ "s_key"; "s_nation" ], Map.empty, ranged "s_nation"))
+            SourceBinding.Table(MeasuredTable(150_000L, ints [ "c_key"; "c_nation" ], Map.empty, ranged "c_nation"))
+            SourceBinding.Table(MeasuredTable(1_500_000L, ints [ "o_key"; "o_customer" ], Map.empty, Map.empty))
+            SourceBinding.Table(MeasuredTable(6_000_000L, ints [ "l_order"; "l_supplier"; "l_v" ], Map.empty, Map.empty))
+            SourceBinding.Table(MeasuredTable(25L, ints [ "n_key"; "n_region" ], Map.empty, ranged "n_key"))
+        |]
+
+    /// The keys of every join, by its right input's slot.
+    let rec private keysBySlot (plan: LogicalPlan) : (int * int) list =
+        let own =
+            match plan with
+            | LogicalPlan.Join(_, right, keys, _, _, _, _, _, _) -> [ List.head (slots right), keys.Length ]
+            | _ -> []
+        own @ (LogicalPlanOps.getInputs plan |> List.collect keysBySlot)
+
+    [<Fact>]
+    let ``Tables that share few key values are not joined on them first`` () =
+        let slot i =
+            match (nationSources None).[i] with
+            | SourceBinding.Table table -> scan i table.Schema
+            | SourceBinding.InMemory _ -> failwith "the sources are tables"
+        let nation = LogicalPlan.Filter(slot 4, eq "n_region" 2)
+        let both =
+            LogicalPlan.Join(
+                join (join (join (slot 0) nation "s_nation" "n_key") (slot 1) "s_nation" "c_nation") (slot 2) "c_key" "o_customer",
+                slot 3, [ col "o_key"; col "s_key" ], [ col "l_order"; col "l_supplier" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+        let optimized range = LogicalOptimizer.optimizeComplete false true (nationSources range) (total "l_v" both)
+        // The nations' customers, though the query joins them by the suppliers' nation alone, then their orders and lines.
+        let result = optimized (Some(0.0, 24.0))
+        Assert.Equal<int list>([ 1; 4; 2; 3; 0 ], List.take 5 (slots result))
+        // The suppliers last, on their key and on one of the two columns their nation equals.
+        Assert.Contains((0, 2), keysBySlot result)
+
+    [<Fact>]
+    let ``A short list of keys does not make its key a small domain for other tables`` () =
+        let lists =
+            [|
+                SourceBinding.Table(MeasuredTable(6_000_000L, ints [ "l_order"; "l_part"; "l_v" ], Map.empty, Map.ofList [ ("l_order", (1.0, 6e6)) ]))
+                SourceBinding.Table(MeasuredTable(1_500_000L, ints [ "o_key"; "o_v" ], Map.empty, Map.ofList [ ("o_key", (1.0, 6e6)) ]))
+                SourceBinding.Table(MeasuredTable(200_000L, ints [ "p_key"; "p_v" ], Map.empty, Map.empty))
+                SourceBinding.Table(MeasuredTable(10L, ints [ "w_order" ], Map.empty, Map.ofList [ ("w_order", (5.0, 5e6)) ]))
+            |]
+        let slot i names = scan i (ints names)
+        let plan =
+            join (join (join (slot 0 [ "l_order"; "l_part"; "l_v" ]) (slot 2 [ "p_key"; "p_v" ]) "l_part" "p_key") (slot 1 [ "o_key"; "o_v" ]) "l_order" "o_key")
+                (slot 3 [ "w_order" ]) "l_order" "w_order"
+        // The ten orders in the first join, whichever table they meet: every other table's rows would be read whole.
+        let order = slots (LogicalOptimizer.optimizeComplete false true lists (total "l_v" plan))
+        Assert.True(List.findIndex ((=) 3) order < 2, $"{order}")
+
+    let private keyed (rows: int64) names ranges =
+        SourceBinding.Table(MeasuredTable(rows, LogicalSchema.OfFields(names |> List.map (fun name -> name, LogicalTypes.Int64)), Map.empty, Map.ofList ranges))
+    let private read (tables: SourceBinding array) slot =
+        match tables.[slot] with
+        | SourceBinding.Table table -> scan slot table.Schema
+        | SourceBinding.InMemory _ -> failwith "the sources are tables"
+
+    [<Fact>]
+    let ``Two fact tables are not joined on their dimension's key without its range`` () =
+        // Sales and returns of 18,000 items: joined directly, each sale would meet every return of its item.
+        let tables = [| keyed 3_000_000L [ "s_item"; "s_date"; "s_v" ] []; keyed 1_800L [ "d_date"; "d_y" ] []; keyed 18_000L [ "i_item"; "i_v" ] []; keyed 3_000_000L [ "r_item"; "r_flag" ] [] |]
+        let returned = LogicalPlan.Filter(LogicalPlan.Filter(read tables 3, eq "r_flag" 1), ScalarExpr.Binary(BinaryOp.Lt, col "r_item", ScalarExpr.Literal(LiteralValue.Int64 900_000L)))
+        let plan =
+            let both left right leftKey rightKey = LogicalPlan.Join(left, right, [ col leftKey ], [ col rightKey ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+            LogicalPlan.Join(
+                both (both (read tables 0) (LogicalPlan.Filter(read tables 1, eq "d_y" 1)) "s_date" "d_date") (read tables 2) "s_item" "i_item",
+                returned, [ col "i_item" ], [ col "r_item" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+        let result = LogicalOptimizer.optimizeComplete false true tables (total "s_v" plan)
+        /// The right inputs' tables of the inner joins, the first join first.
+        let rec joined (plan: LogicalPlan) : int list =
+            match plan with
+            | LogicalPlan.Join(left, right, _, _, JoinKind.Inner, _, _, _, _) -> joined left @ [ List.head (slots right) ]
+            | LogicalPlan.Join _ -> []
+            | other -> LogicalPlanOps.getInputs other |> List.collect joined
+        Assert.Equal<int list>([ 1; 2; 3 ], joined result)
+
+    [<Fact>]
+    let ``Sparse keys of every table are no short lists`` () =
+        // Keys drawn from 2^59 values: every table holds few of them, and a dimension still keeps all of the facts.
+        let wide name = name, (5.7e17, 1.1e18)
+        let tables = [| keyed 10_000_000L [ "f_o"; "f_p"; "f_v" ] [ wide "f_o"; wide "f_p" ]; keyed 1_000L [ "p"; "p_v" ] [ wide "p" ]; keyed 1_000_000L [ "o"; "o_v" ] [ wide "o" ] |]
+        let plan = join (join (read tables 0) (read tables 1) "f_p" "p") (LogicalPlan.Filter(read tables 2, eq "o_v" 1)) "f_o" "o"
+        Assert.Equal<int list>([ 0; 2; 1 ], slots (LogicalOptimizer.optimizeComplete false true tables (total "f_v" plan)))
+
+    [<Fact>]
+    let ``A key that may fail the query stays above the joins beneath it`` () =
+        let cast = ScalarExpr.Function(ScalarFunction.CheckedCast, [ col "a_v"; ScalarExprOps.unguarded ], LogicalTypes.Int32)
+        let first = join (join fact a "a_key" "a") b "b_key" "b"
+        let raising = LogicalPlan.Join(first, LogicalPlan.Filter(c, eq "c_v" 1), [ cast ], [ col "c" ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)
+        Assert.True(ScalarExprOps.raises cast)
+        Assert.Equal<int list>([ 0; 1; 2; 3 ], slots (LogicalOptimizer.optimizeComplete false false withStats (total "v" raising)))
+
+    [<Fact>]
+    let ``Many tables on one key are ordered in no time`` () =
+        let count = 30
+        let tables = [| for i in 0 .. count - 1 -> keyed (1000L * int64 (i + 1)) [ $"k{i}"; $"v{i}" ] [ $"k{i}", (1.0, 1e5) ] |]
+        let plan = [ 1 .. count - 1 ] |> List.fold (fun plan i -> LogicalPlan.Join(plan, read tables i, [ col "k0" ], [ col $"k{i}" ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, true)) (read tables 0)
+        let watch = System.Diagnostics.Stopwatch.StartNew()
+        LogicalOptimizer.optimizeComplete false true tables (total "v0" plan) |> ignore
+        // About 0.1 s; 0.4 s and growing with the fifth power when each step read every edge's estimate anew.
+        Assert.True(watch.Elapsed.TotalSeconds < 5.0, $"{watch.Elapsed}")
 
     // --- the order analysis that frees joins beneath windows ---
 

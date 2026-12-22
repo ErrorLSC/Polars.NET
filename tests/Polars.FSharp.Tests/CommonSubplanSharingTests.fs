@@ -140,6 +140,22 @@ module CommonSubplanSharingTests =
         | other -> failwithf "expected two occurrences, got %A" other
 
     [<Fact>]
+    let ``Subplans shared already stay as they are, and the new ones get ids of their own`` () =
+        // A common table expression read twice (ids 4 and 7, one inside the other), and a subplan written twice beside it.
+        let sources = [| SourceBinding.Table facts; SourceBinding.Table dims |]
+        let inner = LogicalPlan.Shared(4, aggregate 0 1)
+        let cte = LogicalPlan.Shared(7, LogicalPlan.Distinct(inner, None, DistinctKeep.Any, false))
+        let repeated = LogicalPlan.Distinct(aggregate 0 1, None, DistinctKeep.First, true)
+        let union l r = LogicalPlan.Union(l, r, true)
+        let result = CommonSubplanSharing.apply backend sources (union (union cte cte) (union repeated repeated))
+        let bodies = shared result |> List.groupBy fst |> List.map (fun (id, all) -> id, all |> List.map snd |> List.distinct)
+        for id, distinct in bodies do
+            Assert.True(distinct.Length = 1, $"Shared {id} has {distinct.Length} bodies")
+        // The aggregate is read by the inner expression and the repeated subplan: shared between them, beneath id 4.
+        Assert.Equal<int list>([ 4; 7; 8; 9 ], bodies |> List.map fst |> List.sort)
+        Assert.Equal(result, CommonSubplanSharing.apply backend sources result)
+
+    [<Fact>]
     let ``A subplan the backend shares itself is left to it, with everything inside it`` () =
         let sources = [| SourceBinding.Table facts; SourceBinding.Table dims |]
         let indexed = LogicalPlan.WithRowIndex(aggregate 0 1, "rid", None)
@@ -151,6 +167,15 @@ module CommonSubplanSharingTests =
 
         Assert.Empty(shared (CommonSubplanSharing.apply sharingIndexed sources plan))
         Assert.NotEmpty(shared (CommonSubplanSharing.apply backend sources plan))
+        // Of SQL's plans the numbered ones alone are shared, whatever else repeats.
+        let beside = LogicalPlan.Union(plan, LogicalPlan.Union(aggregate 0 1, aggregate 0 1, true), true)
+        Assert.Equal<(int * LogicalPlan) list>([ 0, indexed; 0, indexed ], shared (CommonSubplanSharing.applyToNumbered backend sources beside))
+        Assert.Empty(shared (CommonSubplanSharing.applyToNumbered sharingIndexed sources beside))
+        // Inside a shared subplan the backend may not look: there the pair is shared for it.
+        let twice = LogicalPlan.Union(LogicalPlan.Shared(3, plan), LogicalPlan.Shared(3, plan), true)
+        Assert.Equal<int list>([ 3; 4 ], shared (CommonSubplanSharing.applyToNumbered sharingIndexed sources twice) |> List.map fst |> List.distinct |> List.sort)
+        let repeated = LogicalPlan.Distinct(plan, None, DistinctKeep.Any, false)
+        Assert.Contains(shared (CommonSubplanSharing.apply sharingIndexed sources (LogicalPlan.Union(repeated, repeated, true))), fun (_, body) -> body = indexed)
 
     [<Fact>]
     let ``Polars shares a row-indexed query itself, and nothing else`` () =

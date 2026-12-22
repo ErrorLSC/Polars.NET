@@ -86,10 +86,11 @@ module StructFieldFoldingTests =
         Assert.Equal(expected, StructFieldFolding.apply plan)
 
     [<Fact>]
-    let ``A coalesced right key is not read above the moved projection`` () =
+    let ``A right key beside a computed key stays a column when the key becomes one`` () =
         let plan = joinOn JoinKind.Left JoinKeyCoalescing.Default (LogicalPlan.Project(scan, [ "K", packed ])) (field (col "K") "n")
 
-        let expected = LogicalPlan.Project(joinOn JoinKind.Left JoinKeyCoalescing.Default scan (col "a"), [ "K", packed; "d_x", col "d_x" ])
+        // A join merges no key when one is computed, as the struct's field is: `d_k` is a column of its result.
+        let expected = LogicalPlan.Project(joinOn JoinKind.Left JoinKeyCoalescing.KeepBoth scan (col "a"), [ "K", packed; "d_k", col "d_k"; "d_x", col "d_x" ])
         Assert.Equal(expected, StructFieldFolding.apply plan)
 
     [<Fact>]

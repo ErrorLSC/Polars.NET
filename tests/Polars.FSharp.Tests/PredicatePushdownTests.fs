@@ -104,6 +104,24 @@ module PredicatePushdownTests =
         Assert.Equal(join JoinKind.Inner (LogicalPlan.Filter(left, gt "v" 1)) right, PredicatePushdown.apply absorbed)
 
     [<Fact>]
+    let ``A disjunction over both sides of a join filters each side by what it implies about it`` () =
+        // (v > 1 AND w > 2) OR (v > 3 AND w > 4), the shape of TPC-H's Q7 and Q19.
+        let both v w = ScalarExpr.Binary(BinaryOp.And, gt "v" v, gt "w" w)
+        let pred = ScalarExpr.Binary(BinaryOp.Or, both 1 2, both 3 4)
+        let keptLeft = LogicalPlan.Filter(left, ScalarExpr.Binary(BinaryOp.Or, gt "v" 1, gt "v" 3))
+        let keptRight = LogicalPlan.Filter(right, ScalarExpr.Binary(BinaryOp.Or, gt "w" 2, gt "w" 4))
+        let check kind l r =
+            let once = PredicatePushdown.apply (LogicalPlan.Filter(join kind left right, pred))
+            Assert.Equal(LogicalPlan.Filter(join kind l r, pred), once)
+            Assert.Equal(once, PredicatePushdown.apply once)
+        check JoinKind.Inner keptLeft keptRight
+        // An unmatched left row passes with a null right side, so nothing is known of the right one's rows.
+        check JoinKind.Left keptLeft right
+        // Beside another filter it keeps its place, however often the pass runs.
+        let once = PredicatePushdown.apply (LogicalPlan.Filter(LogicalPlan.Filter(join JoinKind.Inner left right, pred), ScalarExpr.Binary(BinaryOp.Gt, col "v", col "w")))
+        Assert.Equal(once, PredicatePushdown.apply once)
+
+    [<Fact>]
     let ``Sort and distinct let a predicate through, a distinct only on its subset`` () =
         let order = [ { SortOrder.Expr = col "k"; Descending = false; NullsLast = false } ]
         Assert.Equal(

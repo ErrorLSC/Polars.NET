@@ -267,7 +267,7 @@ predicate below a filter or a join (one that reads such a projected value or gro
 projection or grouping), join reordering does not move such a
 filter between joins, and eager aggregation neither aggregates such an argument early nor moves joins below such a
 filter. A backend must not merge such a predicate into the filters beneath it either (the Polars backend computes it
-as a column first). It may skip rows that a filter above it, or another conjunct of its own filter, removes: a
+as a column first). It may skip rows that a filter or a join above it, or another conjunct of its own filter, removes: a
 predicate that cannot fail may still move below it, and the conjuncts of a filter that cannot fail filter first.
 C#'s `&` is therefore not distinguished from `&&` here (LINQ to Objects evaluates both sides of `&`).
 
@@ -311,11 +311,14 @@ skipped.
 - Joins:
   - `Inner` and `Left` keep left order, then right order among a row's matches.
   - `Semi` and `Anti` keep left order.
+  - `Full` keeps the order of an inner join, then lists the right rows without a match, in right order.
   - `Cross` lists, for each left row in order, the right rows in order.
 
   Each holds with the join's `maintainOrder`; `GroupOrderRelaxation` clears it where nothing observes the order.
 
   Constant-key left joins rely on this to attach one-row plans without reordering.
+- A `Shared` input is computed once, and every node of its id yields those rows in that order. Two runs of an input whose
+  order nothing fixes could differ in their row numbers, or in the rows a `Limit` takes.
 - `Limit` takes `count` rows after `offset`.
 
 **Expressions that read other rows.** Window, rank, cumulative and other frame functions
@@ -431,6 +434,22 @@ Joins differ: there the join's `nullsEqual` decides whether null keys match (see
 ## Joins and keys
 
 A null join key matches a null key exactly when the join's `nullsEqual` is true.
+
+**Equal keys.** Floating keys are equal as grouping keys are: a NaN equals every NaN, and -0.0 equals 0.0. Each side's
+column keeps its own bits. Keys of two integer or decimal types are equal when their numbers are. Other pairs of types are
+the frontend's to cast; a backend refuses them.
+
+**Columns.** `Semi` and `Anti` give the left's. The other joins give the left's, then the right's in their order, a right
+one whose name the left has under it with the suffix; a name taken even so is an error. With `Coalesce`, and with
+`Default` in inner and left joins, the right's key columns are left out, and the left's hold the key (in a full join's
+unmatched right rows, the right's value). They are when every key on both sides is a column; else none is
+(`SchemaInference.coalescedRightKeys`). A join other than `Cross` has keys.
+
+**Rows a join drops.** A backend may leave out rows of a join's input that match nothing, where the join drops those (both
+sides of `Inner`, `Semi`, the right one of `Left` and `Anti`), before it evaluates what lies between, and need not read
+an input at all when the other is empty. An expression that would have failed on such a row then does not fail the query,
+as with a row a filter above removes (see Rows a raising expression sees); no other row may reach it. The check on the
+number of rows of an uncorrelated subquery is still made (see `Scalar`).
 
 - Explicit LINQ joins use false (`Enumerable.Join`). A composite key is one key column per component, so a null
   component never matches, as in EF Core (LINQ to Objects matches equal anonymous keys, null components included).

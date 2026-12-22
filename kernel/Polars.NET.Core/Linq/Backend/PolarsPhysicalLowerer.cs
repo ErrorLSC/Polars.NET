@@ -468,10 +468,24 @@ internal static class PolarsPhysicalLowerer
     {
         var (left, leftOn, leftCopies) = WithCopies(join.left, join.leftOn, "__join_left_key");
         var (right, rightOn, rightCopies) = WithCopies(join.right, join.rightOn, "__join_right_key");
+        // Which keys are merged is for the keys as the plan has them to say; here, all are columns.
         var joined = lower(LogicalPlan.NewJoin(
-            left, right, leftOn, rightOn, join.how, join.suffix, join.coalesce, join.nullsEqual, join.maintainOrder));
-        string[] copies = join.how.IsSemi || join.how.IsAnti ? leftCopies : [.. leftCopies, .. rightCopies];
-        return copies.Length == 0 ? joined : PolarsWrapper.LazyFrameDrop(joined, PolarsWrapper.SelectorCols(copies));
+            left, right, leftOn, rightOn, join.how, join.suffix, JoinKeyCoalescing.KeepBoth, join.nullsEqual, join.maintainOrder));
+        if (join.how.IsSemi || join.how.IsAnti) return Without(joined, leftCopies);
+        var merged = IrOps.CoalescedRightKeys(join.how, join.coalesce, join.leftOn, join.rightOn);
+        if (merged.Length == 0) return Without(joined, [.. leftCopies, .. rightCopies]);
+        var leftNames = IrOps.InferSchema(join.left).ColumnNames.ToHashSet();
+        string OutputName(string name) => leftNames.Contains(name) ? name + (join.suffix.OrNull() ?? IrOps.DefaultRightSuffix) : name;
+        // A full join's rows without a left one have the right one's key.
+        if (join.how.IsFull)
+        {
+            var keys = join.leftOn.Zip(join.rightOn, static (l, r) => (Left: ((ScalarExpr.Column)l).name, Right: ((ScalarExpr.Column)r).name)).DistinctBy(static k => k.Left);
+            joined = PolarsWrapper.LazyWithColumns(joined, [.. keys.Select(k => PolarsWrapper.Coalesce([PolarsWrapper.Col(k.Left), PolarsWrapper.Col(OutputName(k.Right))]))]);
+        }
+        return Without(joined, [.. leftCopies, .. rightCopies, .. merged.Select(OutputName)]);
+
+        static LazyFrameHandle Without(LazyFrameHandle frame, string[] columns) =>
+            columns.Length == 0 ? frame : PolarsWrapper.LazyFrameDrop(frame, PolarsWrapper.SelectorCols(columns));
 
         static (LogicalPlan Plan, FSharpList<ScalarExpr> Keys, string[] Copies) WithCopies(LogicalPlan plan, FSharpList<ScalarExpr> keys, string prefix)
         {
@@ -598,7 +612,7 @@ internal static class PolarsPhysicalLowerer
         {
             // A common subplan is lowered once and cached; every occurrence reads a clone of the cached frame, so
             // Polars computes it once. Polars' own common-subplan elimination only finds some such subplans (none
-            // nested in another, and none once the plan holds an explicit cache), so the IR states them.
+            // nested in another or in an explicit cache), so the IR states them.
             case LogicalPlan.Shared s:
             {
                 if (shared.TryGetValue(s.id, out var cachedLf)) return PolarsWrapper.LazyClone(cachedLf);

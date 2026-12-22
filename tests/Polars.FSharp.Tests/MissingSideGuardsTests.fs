@@ -17,7 +17,7 @@ module MissingSideGuardsTests =
     let private cats = LogicalPlan.Scan(LogicalPlanSource.Slot 2, catSchema)
 
     let private join how nullsEqual left right leftOn rightKey =
-        LogicalPlan.Join(left, right, [ leftOn ], [ col rightKey ], how, None, JoinKeyCoalescing.Default, nullsEqual, true)
+        LogicalPlan.Join(left, right, [ leftOn ], [ col rightKey ], how, None, JoinKeyCoalescing.KeepBoth, nullsEqual, true)
 
     let private isNull name = ScalarExpr.Unary(UnaryOp.IsNull, col name)
     let private nullInt = ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32)
