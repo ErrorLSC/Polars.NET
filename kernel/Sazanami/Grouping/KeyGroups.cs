@@ -40,7 +40,7 @@ internal sealed partial class KeyGroups : IDisposable
     private readonly NativeArray<BytesBuffer>[] _viewBuffers;
     private readonly List<MemoryHandle> _pins = [];
 
-    private readonly NativeArray<int> _slots = new(); // group id + 1 in each slot, 0 when empty
+    private readonly NativeArray<ulong> _slots = new(); // in each the upper half of a key's hash above its group + 1; 0 when empty
     private int _slotCount;
     private readonly NativeArray<ulong> _groupHashes = new();
     private readonly NativeArray<int> _localOf = new(); // per global group: its batch group + 1 in the batch being grouped, else 0
@@ -95,10 +95,9 @@ internal sealed partial class KeyGroups : IDisposable
         {
             for (int c = 0; c < keys.Count; c++) Prepare(c, keys[c]);
             Span<ulong> hashes = HashRows(rows);
-            // The table, the groups' hashes and their batch groups held in locals: the loop runs per row, and these
+            // The table and the groups' batch groups held in locals: the loop runs per row, and these
             // only change when a key is added (then read again).
-            Span<int> slots = _slots.AsSpan(0, _slotCount);
-            Span<ulong> groupHashes = _groupHashes.Span;
+            Span<ulong> slots = _slots.AsSpan(0, _slotCount);
             Span<int> localOf = _localOf.Span;
             for (int row = 0; row < rows; row++)
             {
@@ -106,18 +105,17 @@ internal sealed partial class KeyGroups : IDisposable
                 int mask = slots.Length - 1, group;
                 for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
                 {
-                    int entry = slots[slot];
+                    ulong entry = slots[slot];
                     if (entry == 0)
                     {
                         group = Add(hash, row, slot);
                         slots = _slots.AsSpan(0, _slotCount);
-                        groupHashes = _groupHashes.Span;
                         localOf = _localOf.Span;
                         break;
                     }
-                    if (groupHashes[entry - 1] == hash && Matches(entry - 1, row))
+                    if (IsOf(entry, hash) && Matches(GroupIn(entry), row))
                     {
-                        group = entry - 1;
+                        group = GroupIn(entry);
                         break;
                     }
                 }
@@ -169,8 +167,7 @@ internal sealed partial class KeyGroups : IDisposable
         {
             for (int c = 0; c < keys.Count; c++) Prepare(c, keys[c]);
             Span<ulong> hashes = HashRows(rows);
-            Span<int> slots = _slots.AsSpan(0, _slotCount);
-            Span<ulong> groupHashes = _groupHashes.Span;
+            Span<ulong> slots = _slots.AsSpan(0, _slotCount);
             for (int row = 0; row < rows; row++)
             {
                 int group = -1;
@@ -180,11 +177,11 @@ internal sealed partial class KeyGroups : IDisposable
                     int mask = slots.Length - 1;
                     for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
                     {
-                        int entry = slots[slot];
+                        ulong entry = slots[slot];
                         if (entry == 0) break;
-                        if (groupHashes[entry - 1] == hash && Matches(entry - 1, row))
+                        if (IsOf(entry, hash) && Matches(GroupIn(entry), row))
                         {
-                            group = entry - 1;
+                            group = GroupIn(entry);
                             found++;
                             break;
                         }
@@ -225,7 +222,7 @@ internal sealed partial class KeyGroups : IDisposable
     {
         get
         {
-            long bytes = 4L * _slots.Capacity + 8L * _groupHashes.Capacity + 4L * _localOf.Capacity + 8L * _hashes.Capacity;
+            long bytes = 8L * _slots.Capacity + 8L * _groupHashes.Capacity + 4L * _localOf.Capacity + 8L * _hashes.Capacity;
             foreach (StoredKeys stored in _stored) bytes += stored.ScratchBytes;
             for (int c = 0; c < _at.Length; c++) bytes += 4L * _at[c].Capacity + 16L * _images[c].Capacity;
             bytes += _codes?.ScratchBytes ?? 0;
@@ -352,7 +349,8 @@ internal sealed partial class KeyGroups : IDisposable
         _groupHashes.At(group) = hash;
         _localOf.Grow(group + 1, group);
         _localOf.At(group) = 0;
-        _slots.At(slot) = ++Count;
+        _slots.At(slot) = Slot(hash, group);
+        Count++;
         if (Count * 2 > _slotCount) Rehash();
         return group;
     }
@@ -368,6 +366,15 @@ internal sealed partial class KeyGroups : IDisposable
         return true;
     }
 
+    private static ulong Slot(ulong hash, int group) => hash & 0xFFFF_FFFF_0000_0000UL | (uint)(group + 1);
+
+    /// <summary>Whether the key in a slot may be one with this hash: half of it is there, the other half chose the slot, roughly.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsOf(ulong entry, ulong hash) => (entry ^ hash) >> 32 == 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GroupIn(ulong entry) => (int)(uint)entry - 1;
+
     private void EmptyTable(int slots)
     {
         _slots.Reserve(slots);
@@ -381,9 +388,10 @@ internal sealed partial class KeyGroups : IDisposable
         int mask = _slotCount - 1;
         for (int group = 0; group < Count; group++)
         {
-            int slot = (int)_groupHashes.At(group) & mask;
+            ulong hash = _groupHashes.At(group);
+            int slot = (int)hash & mask;
             while (_slots.At(slot) != 0) slot = (slot + 1) & mask;
-            _slots.At(slot) = group + 1;
+            _slots.At(slot) = Slot(hash, group);
         }
     }
 }

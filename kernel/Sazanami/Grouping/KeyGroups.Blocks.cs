@@ -1,6 +1,8 @@
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Expressions;
 
 namespace Kaminari.Sazanami.Grouping;
@@ -32,7 +34,14 @@ internal sealed partial class KeyGroups
         {
             for (int c = 0; c < flat.Length; c++) Prepare(c, flat[c], types[c]);
             HashRows(rows);
-            for (int row = 0; row < rows; row++) groups[row] = GroupOf(Final(_hashes.At(row)), row);
+            ulong before = 0;
+            for (int row = 0; row < rows; row++)
+            {
+                // Rows often come with those of their key.
+                ulong hash = Final(_hashes.At(row));
+                groups[row] = hash == before && row > 0 && Matches(groups[row - 1], row) ? groups[row - 1] : GroupOf(hash, row);
+                before = hash;
+            }
         }
         finally
         {
@@ -48,26 +57,34 @@ internal sealed partial class KeyGroups
     /// <exception cref="ArgumentException">Columns of another count, kind or type.</exception>
     public void Merge(KeyGroups other, Span<int> groups)
     {
-        if (other._stored.Length != _stored.Length) throw new ArgumentException($"Keys of {other._stored.Length} columns; the groups take {_stored.Length}.", nameof(other));
         if (groups.Length != other.Count) throw new ArgumentException($"{groups.Length} groups for {other.Count} keys.", nameof(groups));
-        if (other.Count == 0) return;
+        Merge(other, 0, groups);
+    }
+
+    /// <summary>As <see cref="Merge(KeyGroups, Span{int})"/>, of some of the groups of <paramref name="other"/>: as many as <paramref name="groups"/> has places, from <paramref name="first"/> on.</summary>
+    public void Merge(KeyGroups other, int first, Span<int> groups)
+    {
+        if (other._stored.Length != _stored.Length) throw new ArgumentException($"Keys of {other._stored.Length} columns; the groups take {_stored.Length}.", nameof(other));
+        if ((uint)first > (uint)other.Count || groups.Length > other.Count - first) throw new ArgumentException($"{groups.Length} groups for {other.Count} keys.", nameof(groups));
+        if (groups.IsEmpty) return;
         for (int c = 0; c < _stored.Length; c++) Match(c, other._stored[c].Kind, other._stored[c].Family!, other._stored[c].Family!);
-        for (int from = 0; from < groups.Length; from++)
+        for (int g = 0; g < groups.Length; g++)
         {
+            int from = first + g;
             ulong hash = other._groupHashes.At(from);
             int mask = _slotCount - 1;
             for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
             {
-                int entry = _slots.At(slot);
+                ulong entry = _slots.At(slot);
                 if (entry == 0)
                 {
                     for (int c = 0; c < _stored.Length; c++) _stored[c].Append(Count, other._stored[c], from);
-                    groups[from] = Added(hash, slot);
+                    groups[g] = Added(hash, slot);
                     break;
                 }
-                if (_groupHashes.At(entry - 1) == hash && Matches(entry - 1, other, from))
+                if (IsOf(entry, hash) && Matches(GroupIn(entry), other, from))
                 {
-                    groups[from] = entry - 1;
+                    groups[g] = GroupIn(entry);
                     break;
                 }
             }
@@ -86,11 +103,97 @@ internal sealed partial class KeyGroups
     /// <summary>Column <paramref name="column"/> of the keys of <paramref name="count"/> groups from <paramref name="first"/> on (see <see cref="StoredKeys.Read"/>).</summary>
     public ColumnBlock Keys(int column, int first, int count, StorageType storage, BlockScratch scratch) => _stored[column].Read(first, count, storage, scratch);
 
-    /// <summary>Numbers the groups anew: <paramref name="order"/> names each once. The keys may only be read from then on (<see cref="Keys"/>), until they are cleared.</summary>
-    public void Reorder(ReadOnlySpan<int> order)
+    /// <summary>The bits of a hash that tell its partition: others than those that choose a slot.</summary>
+    public const int PartitionBits = 10;
+
+    public const int Partitions = 1 << PartitionBits;
+
+    /// <summary>
+    /// The groups by partition, the top bits of their keys' hashes, in <paramref name="order"/> (as many as groups), and where each
+    /// partition starts there (<paramref name="starts"/>, one more than <see cref="Partitions"/>). A key is in the same one in every table.
+    /// </summary>
+    public void Partition(Span<int> order, Span<int> starts) => Partition(_groupHashes.AsSpan(0, Count), order, starts);
+
+    /// <summary>As <see cref="Partition(Span{int}, Span{int})"/>, of rows by their keys (see <see cref="Assign(ReadOnlySpan{ColumnBlock}, ReadOnlySpan{IArrowType}, Span{int}, BlockScratch)"/>): none is grouped, those of a partition stay in order.</summary>
+    public void Partition(ReadOnlySpan<ColumnBlock> keys, ReadOnlySpan<IArrowType> types, Span<int> order, Span<int> starts, BlockScratch scratch)
+    {
+        int rows = order.Length;
+        try
+        {
+            for (int c = 0; c < keys.Length; c++) Prepare(c, BlockKernels.Flatten(keys[c], keys[c].Storage, scratch), types[c]);
+            foreach (ref ulong hash in HashRows(rows)) hash = Final(hash);
+        }
+        finally
+        {
+            System.Array.Clear(_batch);
+        }
+        Partition(_hashes.AsSpan(0, rows), order, starts);
+    }
+
+    private static void Partition(ReadOnlySpan<ulong> hashes, Span<int> order, Span<int> starts)
+    {
+        starts.Clear();
+        foreach (ulong hash in hashes) starts[(int)(hash >> (64 - PartitionBits)) + 1]++;
+        for (int p = 0; p < Partitions; p++) starts[p + 1] += starts[p];
+        Span<int> next = stackalloc int[Partitions]; // 4 KB, once for a table: written whole here
+        starts[..Partitions].CopyTo(next);
+        for (int i = 0; i < hashes.Length; i++) order[next[(int)(hashes[i] >> (64 - PartitionBits))]++] = i;
+    }
+
+    /// <summary>
+    /// Numbers the groups anew: <paramref name="order"/> names each once. The keys are read (<see cref="Keys"/>) or merged into
+    /// another table from then on; no more are added, and what they were found by is let go.
+    /// </summary>
+    public void Seal(ReadOnlySpan<int> order)
     {
         if (order.Length != Count) throw new ArgumentException($"{order.Length} numbers for {Count} groups.", nameof(order));
         foreach (StoredKeys stored in _stored) stored.Reorder(order);
+        if (_groupHashes.Capacity > 0) _groupHashes.Reorder(order);
+        _codes?.Dispose();
+        _slots.Dispose();
+        _localOf.Dispose();
+        _hashes.Dispose();
+        foreach (NativeArray<int> at in _at) at.Dispose();
+        foreach (NativeArray<UInt128> images in _images) images.Dispose();
+    }
+
+    /// <summary>The groups of <paramref name="parts"/>, which have no key in common, one part's behind another's, copied by several threads. Sealed (<see cref="Seal"/>), without hashes.</summary>
+    public static KeyGroups Concatenate(IReadOnlyList<KeyGroups> parts, int threads)
+    {
+        int columns = parts[0]._stored.Length, count = 0;
+        KeyGroups all = new(columns);
+        try
+        {
+            int[] groups = new int[parts.Count];
+            int[,] bytes = new int[parts.Count, columns];
+            for (int p = 0; p < parts.Count; p++)
+            {
+                groups[p] = count;
+                count = checked(count + parts[p].Count);
+            }
+            for (int c = 0; c < columns; c++)
+            {
+                long at = 0;
+                for (int p = 0; p < parts.Count; p++)
+                {
+                    bytes[p, c] = (int)Math.Min(at, int.MaxValue); // refused below when it is more
+                    at += parts[p]._stored[c].Bytes;
+                }
+                all._stored[c].Reserve(parts[0]._stored[c], count, at);
+            }
+            WorkGroup.For(0, parts.Count, threads, p =>
+            {
+                for (int c = 0; c < columns; c++) all._stored[c].Put(parts[p]._stored[c], parts[p].Count, groups[p], bytes[p, c]);
+            });
+            all.Count = count;
+            all._slots.Dispose();
+            return all;
+        }
+        catch
+        {
+            all.Dispose();
+            throw;
+        }
     }
 
     private void Prepare(int c, in ColumnBlock block, IArrowType type)
@@ -118,9 +221,9 @@ internal sealed partial class KeyGroups
         int mask = _slotCount - 1;
         for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
         {
-            int entry = _slots.At(slot);
+            ulong entry = _slots.At(slot);
             if (entry == 0) return Add(hash, row, slot);
-            if (_groupHashes.At(entry - 1) == hash && Matches(entry - 1, row)) return entry - 1;
+            if (IsOf(entry, hash) && Matches(GroupIn(entry), row)) return GroupIn(entry);
         }
     }
 }

@@ -309,10 +309,10 @@ internal sealed class StoredKeys : IDisposable
         Append(group, at < 0, image, Kind != KeyKind.Bytes || at < 0 ? default : key.Bytes(at));
 
     /// <summary>Stores group <paramref name="group"/>'s key: that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
-    public void Append(int group, StoredKeys other, int from) => Append(group, other._nulls.At(from) != 0, other._images.At(from), other.Bytes(from));
+    public void Append(int group, StoredKeys other, int from) => Append(group, other._nulls.At(from) != 0, other._images.At(from), other.BytesOf(from));
 
     // The bytes of a group's key; none but for byte strings.
-    private ReadOnlySpan<byte> Bytes(int group) => Kind != KeyKind.Bytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
+    private ReadOnlySpan<byte> BytesOf(int group) => Kind != KeyKind.Bytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
 
     private void Append(int group, bool isNull, UInt128 image, ReadOnlySpan<byte> bytes)
     {
@@ -341,7 +341,7 @@ internal sealed class StoredKeys : IDisposable
         if (at < 0 || isNull) return at < 0 && isNull;
         if (_images.At(group) != image) return false;
         if (Kind != KeyKind.Bytes || KeyImage.Whole(image)) return true;
-        return Bytes(group).SequenceEqual(key.Bytes(at));
+        return BytesOf(group).SequenceEqual(key.Bytes(at));
     }
 
     /// <summary>Whether group <paramref name="group"/>'s key is that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
@@ -350,7 +350,7 @@ internal sealed class StoredKeys : IDisposable
         bool isNull = _nulls.At(group) != 0;
         if (isNull || other._nulls.At(from) != 0) return isNull && other._nulls.At(from) != 0;
         UInt128 image = _images.At(group);
-        return image == other._images.At(from) && (Kind != KeyKind.Bytes || KeyImage.Whole(image) || Bytes(group).SequenceEqual(other.Bytes(from)));
+        return image == other._images.At(from) && (Kind != KeyKind.Bytes || KeyImage.Whole(image) || BytesOf(group).SequenceEqual(other.BytesOf(from)));
     }
 
     /// <summary>
@@ -427,7 +427,7 @@ internal sealed class StoredKeys : IDisposable
             for (int g = 0; g < order.Length; g++)
             {
                 starts.At(g) = at;
-                ReadOnlySpan<byte> key = Bytes(order[g]);
+                ReadOnlySpan<byte> key = BytesOf(order[g]);
                 key.CopyTo(bytes.AsSpan(at, key.Length));
                 at += key.Length;
             }
@@ -437,6 +437,32 @@ internal sealed class StoredKeys : IDisposable
         }
         _nulls.Reorder(order);
         _images.Reorder(order);
+    }
+
+    /// <summary>Makes room for <paramref name="groups"/> keys of the kind of <paramref name="like"/>, <paramref name="bytes"/> bytes in all, to be put there (<see cref="Put"/>).</summary>
+    public void Reserve(StoredKeys like, int groups, long bytes)
+    {
+        if (bytes > System.Array.MaxLength) throw new NotSupportedException($"The distinct {like.Family!.Name} keys to group by take more than 2 GB together.");
+        Start(like.Kind, like.Family!);
+        _nulls.Reserve(Math.Max(1, groups));
+        _images.Reserve(Math.Max(1, groups));
+        _offsets.Reserve(groups + 1);
+        _arena.Reserve(Math.Max(1, (int)bytes));
+        _arenaLength = (int)bytes;
+        _offsets.At(0) = 0;
+    }
+
+    /// <summary>The bytes of all its byte strings.</summary>
+    public int Bytes => _arenaLength;
+
+    /// <summary>Copies the <paramref name="count"/> keys of <paramref name="part"/> to those from <paramref name="group"/> on, its bytes to <paramref name="at"/>; side by side with others.</summary>
+    public void Put(StoredKeys part, int count, int group, int at)
+    {
+        part._nulls.AsSpan(0, count).CopyTo(_nulls.AsSpan(group));
+        part._images.AsSpan(0, count).CopyTo(_images.AsSpan(group));
+        if (Kind != KeyKind.Bytes) return;
+        part._arena.AsSpan(0, part._arenaLength).CopyTo(_arena.AsSpan(at));
+        for (int g = 1; g <= count; g++) _offsets.At(group + g) = at + part._offsets.At(g);
     }
 
     public long ScratchBytes => _nulls.Capacity + 16L * _images.Capacity + 4L * _offsets.Capacity + _arena.Capacity;

@@ -12,7 +12,9 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | The group of each row of another batch, without adding keys (a probe, an anti-join's membership test) | `KeyGroups.Find(keys, nullsEqual, groups)` |
 | A batch's rows put in group order, from the ids `Assign` gives | `Ordering.CountingSort.Permutation`, then `Arrow.Compute.ArrowTake` |
 | Each row's group by columns given as column blocks, over all blocks (an aggregation); the keys of the groups as blocks | `KeyGroups.Assign(keys, types, groups, scratch)` / `KeyGroups.Keys` |
-| The keys of two tables put together (each filled by a thread) | `KeyGroups.Merge` |
+| The keys of two tables put together (each filled by a thread), or a range of one's groups | `KeyGroups.Merge` |
+| Groups, or rows that are not grouped yet, by partitions of their keys' hashes; a table put in that order | `KeyGroups.Partition`, `KeyGroups.Seal` |
+| Tables without a key in common laid side by side | `KeyGroups.Concatenate` |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
 
 The other types of the folder (`KeyKind`, `BatchKey`, `StoredKeys`, `KeyImage`, `KeyCodes`, the key readers) are how `KeyGroups`
