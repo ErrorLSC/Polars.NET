@@ -10,6 +10,7 @@ between Arrow types or a size estimate of your own.
 | You need | Use |
 |---|---|
 | The rows of an array that a row mask selects (`Filters.Masks` layout) | `ArrowFilter.Filter(array, selected, shareViewData)` |
+| The least and greatest value of a column of whole numbers or dates (statistics) | `ArrowBounds.Of` |
 | Rows named by an index list, in any order, with repeats and null rows | `ArrowTake.Take` (an array, or every column of a batch; `NullRow`) |
 | Batches of one schema as one batch | `ArrowConcat.Concatenate(batches, maxDegreeOfParallelism)` |
 | Arrays of one Arrow type converted into another (files of a dataset written with other types) | `ArrowWidening.TryCompile` → `ArrowConversion.Convert`, under `ArrowConversionRules` |

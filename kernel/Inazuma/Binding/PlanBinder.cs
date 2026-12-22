@@ -96,7 +96,7 @@ internal sealed class PlanBinder
             case LogicalPlan.Empty empty:
                 return new([.. empty.schema.Fields.Select(f => Column(f, "Empty", Expressions.Column))]);
 
-            // Every Shared node of an id has an equal input: each is computed where it stands.
+            // Computed once for all nodes of its id (IR/SEMANTICS.md): no plan that runs has two of them yet, as none joins its inputs.
             case LogicalPlan.Shared shared:
                 return Node(shared.input);
 
