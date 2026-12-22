@@ -59,19 +59,36 @@ internal sealed unsafe class JoinTable : IDisposable
     private ulong* _filter;
     private int* _rows;
     private int _slotShift, _filterShift, _regionMask;
+    private readonly JoinPlaces? _places; // instead of all these, for one whole number of a small range
     private int _nullRow, _nullCount; // the rows of the null key, where it is one that matches
 
     /// <summary>
     /// Builds the table of the rows of <paramref name="columns"/>, the key columns: flat blocks (strings as views) that
     /// must stay as they are while it is used.
     /// </summary>
-    public JoinTable(JoinKeys keys, ReadOnlySpan<ColumnBlock> columns, int length, int threads)
+    /// <param name="keys">How keys are hashed and compared.</param>
+    /// <param name="columns">The key columns.</param>
+    /// <param name="length">Their rows.</param>
+    /// <param name="threads">The threads that build it, at most.</param>
+    /// <param name="byPlace">Whether one whole number of a small range may be an index (<see cref="JoinPlaces"/>); tests of the hash table say no.</param>
+    public JoinTable(JoinKeys keys, ReadOnlySpan<ColumnBlock> columns, int length, int threads, bool byPlace = true)
     {
         (_keys, _length) = (keys, length);
         _build = new BatchKey[keys.Count];
         foreach (ref readonly ColumnBlock column in columns)
         {
             if (column.Encoding != BlockEncoding.Flat) throw new ArgumentException("The build side's key columns are flat blocks.", nameof(columns));
+        }
+        // A null that matches nulls has no place.
+        if (byPlace && keys.Count == 1 && (!keys.NullsEqual || columns[0].AllValid))
+        {
+            _places = JoinPlaces.TryBuild(columns[0], length <= 2 * PartitionRows ? 1 : threads);
+            if (_places is not null)
+            {
+                (Rows, Distinct, IsUnique) = (_places.Rows, _places.Distinct, _places.IsUnique);
+                _rows = _places.TakeRows();
+                return;
+            }
         }
         using BlockScratch none = new();
         keys.Prepare(columns, _build, none);
@@ -343,6 +360,11 @@ internal sealed unsafe class JoinTable : IDisposable
             new Span<int>(counts, length).Clear();
             return;
         }
+        if (_places is not null)
+        {
+            _places.Find(BlockKernels.Flatten(columns[0], columns[0].Storage, scratch), wanted, firsts, counts);
+            return;
+        }
         Span<BatchKey> probe = scratch.Rent<BatchKey>(_keys.Count);
         _keys.Prepare(columns, probe, scratch);
         ulong* hashes = scratch.RentPointer<ulong>(length);
@@ -392,6 +414,11 @@ internal sealed unsafe class JoinTable : IDisposable
         if (IsUnique)
         {
             for (int row = 0; row < _length; row++) rows[row >> 6] |= (ulong)JoinKeys.One(marks[row] != 0) << (row & 63);
+            return;
+        }
+        if (_places is not null)
+        {
+            _places.Marked(marks, _rows, rows);
             return;
         }
         for (long s = 0, slots = 1L << (64 - _slotShift); s < slots; s++) Mark(_slots[s].Row, _slots[s].Count, rows);
@@ -528,6 +555,7 @@ internal sealed unsafe class JoinTable : IDisposable
 
     public void Dispose()
     {
+        _places?.Dispose();
         NativeMemoryPool.Free(_slots);
         NativeMemoryPool.Free(_filter);
         NativeMemoryPool.Free(_rows);

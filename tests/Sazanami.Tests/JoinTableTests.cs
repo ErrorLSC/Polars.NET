@@ -47,7 +47,7 @@ public sealed unsafe class JoinTableTests
     }
 
     /// <summary>The rows found for each probe row, by blocks of 2048, against <paramref name="expected"/>.</summary>
-    private static void Check(KeyType[] types, List<object?[]> build, List<object?[]> probe, bool nullsEqual, int threads, Func<int, bool> wanted, Func<object?[], List<int>> expected)
+    private static void Check(KeyType[] types, List<object?[]> build, List<object?[]> probe, bool nullsEqual, int threads, Func<int, bool> wanted, Func<object?[], List<int>> expected, bool byPlace = true)
     {
         IArrowType[] keyTypes = [.. types.Select(static t => t.Type)];
         using RecordBatch builds = Batch(types, build), probes = Batch(types, probe);
@@ -57,7 +57,9 @@ public sealed unsafe class JoinTableTests
         probeBlocks.Open([.. Enumerable.Range(0, types.Length).Select(probes.Column)], views: true);
         Span<ColumnBlock> keys = lasting.Rent<ColumnBlock>(types.Length);
         for (int c = 0; c < keys.Length; c++) keys[c] = buildBlocks.Block(c, 0, build.Count, lasting);
-        using JoinTable table = new(new JoinKeys(keyTypes, nullsEqual), keys, build.Count, threads);
+        using JoinTable table = new(new JoinKeys(keyTypes, nullsEqual), keys, build.Count, threads, byPlace);
+        byte[] marks = new byte[Math.Max(1, build.Count)];
+        HashSet<int> met = [];
         JoinTable.Memory memory = default;
         for (int start = 0; start < probe.Count; start += 2048)
         {
@@ -75,8 +77,14 @@ public sealed unsafe class JoinTableTests
                 List<int> rows = wanted(start + i) ? expected(probe[start + i]) : [];
                 int[] found = [.. Enumerable.Range(0, counts[i]).Select(k => table.IsUnique ? firsts[i] : table.RowsOfKeys[firsts[i] + k])];
                 if (!rows.SequenceEqual(found)) Assert.Fail($"row {start + i}: found {string.Join(", ", found.Take(9))}, not {string.Join(", ", rows.Take(9))}");
+                if (counts[i] > 0) marks[firsts[i]] = 1;
+                met.UnionWith(rows);
             }
         }
+        // The rows of the keys marked.
+        ulong[] marked = new ulong[Masks.Words(build.Count)];
+        fixed (byte* first = marks) table.Marked(first, marked);
+        Assert.Equal(met.Order(), Enumerable.Range(0, build.Count).Where(i => (marked[i >> 6] >> (i & 63) & 1) != 0));
     }
 
     private sealed class SameKey : IEqualityComparer<object?[]>
@@ -102,7 +110,36 @@ public sealed unsafe class JoinTableTests
             var byKey = build.Select(static (row, i) => (row, i)).GroupBy(static r => r.row, static r => r.i, new SameKey()).ToDictionary(static g => g.Key, static g => g.ToList(), new SameKey());
             int leftOut = random.Next(3);
             Check(types, build, probe, nullsEqual, random.Next(1, 6), i => leftOut == 0 || i % (leftOut + 1) != 0,
-                key => !nullsEqual && key.Contains(null) ? [] : byKey.GetValueOrDefault(key) ?? []);
+                key => !nullsEqual && key.Contains(null) ? [] : byKey.GetValueOrDefault(key) ?? [], byPlace: random.Next(2) == 0);
+        }
+    }
+
+    /// <summary>One whole number of a small range, wherever the range lies in its type, by several threads, with keys once and often.</summary>
+    [Fact]
+    public void NumbersCloseTogether_AreFoundByPlace()
+    {
+        (IArrowType Type, long[] Starts, Action<NativeColumnBuilder, object> Append, Func<long, object> Of)[] kinds =
+        [
+            (Int64Type.Default, [long.MinValue, -5, long.MaxValue - 200_000], static (b, v) => ((NativeFixedWidthBuilder<long>)b).Append((long)v), static v => v),
+            (Int32Type.Default, [int.MinValue, -100_000, int.MaxValue - 200_000], static (b, v) => ((NativeFixedWidthBuilder<int>)b).Append((int)v), static v => (int)v),
+            (UInt32Type.Default, [0, int.MaxValue - 100_000L, uint.MaxValue - 200_000L], static (b, v) => ((NativeFixedWidthBuilder<uint>)b).Append((uint)v), static v => (uint)v),
+            (Date32Type.Default, [-1000], static (b, v) => ((NativeFixedWidthBuilder<int>)b).Append((int)v), static v => (int)v),
+        ];
+        for (int round = 0; round < 16; round++)
+        {
+            Random random = new(round);
+            var kind = kinds[round % kinds.Length];
+            long start = kind.Starts[random.Next(kind.Starts.Length)];
+            int range = random.Next(4) switch { 0 => 1, 1 => 3000, _ => 200_000 }, count = random.Next(3) == 0 ? 50 : 150_000;
+            KeyType type = new(kind.Type, r => kind.Of(start + r.Next(range)), kind.Append);
+            double nulls = random.Next(2) * 0.1;
+            List<object?[]> build = random.Next(2) == 0 ? [.. Enumerable.Range(0, range).Where(_ => random.Next(3) != 0).Select(i => (object?[])[random.NextDouble() < nulls ? null : kind.Of(start + i)])]
+                : [.. Enumerable.Range(0, range < 3000 ? 300 : count).Select(_ => (object?[])[random.NextDouble() < nulls ? null : type.Draw(random)])];
+            // Also numbers outside the range, on the far side of the type too.
+            object?[] Probe() => [random.Next(8) switch { 0 => null, 1 => kind.Of(kind.Starts[0]), 2 => kind.Of(kind.Starts[^1]), 3 when start < 0 => kind.Of(start + range), _ => type.Draw(random) }];
+            List<object?[]> probe = [.. Enumerable.Range(0, 5000).Select(_ => Probe())];
+            var byKey = build.Select(static (row, i) => (row, i)).GroupBy(static r => r.row, static r => r.i, new SameKey()).ToDictionary(static g => g.Key, static g => g.ToList(), new SameKey());
+            Check([type], build, probe, nullsEqual: false, random.Next(1, 9), static i => i % 5 != 0, key => key.Contains(null) ? [] : byKey.GetValueOrDefault(key) ?? []);
         }
     }
 
