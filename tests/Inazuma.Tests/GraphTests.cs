@@ -418,6 +418,66 @@ public sealed partial class PlanTests
         });
     }
 
+    /// <summary>The first rows of a sort, of few and of many, tied ones as they came; and what is kept for them is little.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void TheFirstRowsOfASort_AreThoseOfTheWhole(int threads)
+    {
+        Random random = new(20);
+        Row[] rows = [.. Enumerable.Range(0, 12_000).Select(i => Tables.Random(random, 0.05) with { L = i })];
+        WithRows(random, rows, source =>
+        {
+            EngineOptions options = new(Threads: threads, BlockRows: 512, MorselRows: 2048);
+            foreach (string key in (string[])["I", "T", "D", "F", "B", "M", "At", "Day", "U", "S"])
+            {
+                foreach (var (down, last) in ((bool, bool)[])[(false, false), (true, false), (false, true), (true, true)])
+                {
+                    LogicalPlan sorted = Sort(Scan(), (Col(key), down, last));
+                    List<object?[]> whole = Tables.Run(sorted, source, options);
+                    foreach (var (offset, count) in ((int, int)[])[(0, 1), (3, 10), (0, 3000), (0, 11_000)])
+                        Assert.Equal(whole.Skip(offset).Take(count).Select(static r => r[1]), Tables.Run(LogicalPlan.NewLimit(sorted, offset, (uint)count), source, options).Select(static r => r[1]));
+                }
+            }
+            Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak();
+            long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
+            Assert.Equal(10, Tables.Run(LogicalPlan.NewLimit(Sort(Scan(), (Col("L"), true, true)), 0, 10), new Counting(source, 150), options).Count);
+            Assert.InRange(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before, 0, 25_000_000); // 1.8 million rows take ten times that
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void ALimitTellsTheSortBeneathIt_AndNoOther()
+    {
+        WithRows(new Random(21), [.. Enumerable.Range(0, 100).Select(OfNumber)], source =>
+        {
+            LogicalPlan sorted = Sort(Scan(), (Col("I"), false, true)), none = LogicalPlan.NewSort(LogicalPlan.NewFilter(sorted, Bin(BinaryOp.Gt, Col("I"), Int(10))), ListModule.Empty<SortOrder>());
+            Assert.Equal([11, 12, 13, 14, 15], Tables.Run(LogicalPlan.NewLimit(none, 0, 5), source).Select(static r => r[0]));
+            foreach (uint count in (uint[])[1, 5, uint.MaxValue]) Assert.Empty(Tables.Run(LogicalPlan.NewLimit(sorted, long.MaxValue, count), source));
+            // A key of nulls alone, behind one that needs a comparison.
+            Assert.Equal(100, Tables.Run(Sort(Scan(), (Col("V"), false, true), (Lit(LiteralValue.NewNull(LogicalTypes.Null)), false, true)), source).Count);
+            return 0;
+        });
+    }
+
+    /// <summary>A few first rows with long strings, which each round leaves some of, do not hold the rounds.</summary>
+    [Fact]
+    public void FirstRowsWithLongStrings_DoNotHoldTheOthers()
+    {
+        string text = new('x', 1000);
+        Row[] rows = [.. Enumerable.Range(0, 5000).Select(i => new Row(i % 1000 == 7 ? 9 : 1, i, null, null, null, null, null, text, null, null, null, null))];
+        WithRows(new Random(22), rows, source =>
+        {
+            LogicalPlan first = LogicalPlan.NewLimit(Sort(Scan(), (Col("I"), true, true), (Col("L"), true, true)), 0, 1024);
+            Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak();
+            long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
+            Assert.Equal(1024, Tables.Run(first, new Counting(source, 100), new(Threads: 1)).Count);
+            Assert.InRange(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before, 0, 60_000_000); // of 500 MB
+            return 0;
+        });
+    }
+
     /// <summary>A side that is one row for certain is built, whatever its input is estimated at.</summary>
     [Fact]
     public void ARowOfAggregates_IsBuilt()

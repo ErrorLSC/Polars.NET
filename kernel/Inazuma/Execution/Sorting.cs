@@ -7,18 +7,32 @@ using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
-/// <summary>All rows in the order of <paramref name="keys"/>, those tied in the order they came.</summary>
-internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey Order)[] keys, IReadOnlySet<int>? read = null) : StageSink
+/// <summary>The rows in the order of <paramref name="keys"/>, those tied in the order they came: all, or the first <paramref name="most"/>.</summary>
+internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey Order)[] keys, long most = long.MaxValue, IReadOnlySet<int>? read = null) : StageSink
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).Concat(keys.Select(static k => k.Column)).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new SortSink(columns, keys, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new SortSink(columns, keys, most, read);
 
-    public override IGathering Start() => new Gathering(this);
+    /// <summary>The same, of which only the first <paramref name="rows"/> are asked for.</summary>
+    public SortSink First(long rows) => new(columns, keys, Math.Min(most, rows), read);
 
-    public override bool Merges => false;
+    /// <summary>The rows up to which each thread keeps the first of its own (<see cref="TopGathering"/>); of more all are kept and sorted.</summary>
+    private const int FewRows = 16384;
+
+    public override IGathering Start() => Merges ? new TopGathering(this, (int)most) : new Gathering(this);
+
+    public override bool Merges => most <= FewRows;
+
+    /// <summary>What is kept of each row.</summary>
+    public KeptColumn[] Kept => _inputs;
+
+    /// <summary>Where each key lies among that.</summary>
+    public IEnumerable<int> KeysAt => keys.Select(k => At(k.Column));
+
+    public IEnumerable<SortKey> Orders => keys.Select(static k => k.Order);
 
     private int At(KeptColumn column) => Inputs.IndexOf(column.Register);
 
@@ -39,8 +53,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
         public IRowBlocks Finish(int threads)
         {
-            using RecordBatch batch = _rows.Take(threads);
-            TakenRows sorted = sort.Sorted(batch);
+            IRowBlocks sorted = sort.Sorted(_rows.Take(threads), [.. sort.KeysAt], [.. sort.Orders], threads);
             Dispose();
             return sorted;
         }
@@ -48,38 +61,62 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         public void Dispose() => _rows.Dispose();
     }
 
-    // The columns read, their rows in the order of the keys.
-    private TakenRows Sorted(RecordBatch batch)
+    /// <summary>The first rows of the batch, the result's from now on, by the columns <paramref name="keysAt"/>: this sort's, and more that tell tied rows apart.</summary>
+    public IRowBlocks Sorted(RecordBatch batch, int[] keysAt, SortKey[] orders, int threads)
     {
-        using NativeArray<int> order = new(Math.Max(1, batch.Length));
-        Span<int> rows = order.AsSpan(0, batch.Length);
-        for (int i = 0; i < rows.Length; i++) rows[i] = i;
-        var (ordering, orders) = Keys(batch);
-        rows.Sort((x, y) =>
+        NativeArray<int>? order = null;
+        try
         {
-            for (int k = 0; k < ordering.Length; k++)
-            {
-                int sign = ArrowOrder.Compare(ordering[k], x, ordering[k], y, orders[k]);
-                if (sign != 0) return sign;
-            }
-            return x.CompareTo(y);
-        });
-        int[] at = Positions(out int[] inputs);
-        return new(batch, rows, inputs, at);
+            int rows = (int)Math.Min(batch.Length, most);
+            order = new(Math.Max(1, rows));
+            RowSort.Order([.. keysAt.Select(batch.Column)], orders, batch.Length, order.AsSpan(0, rows), threads);
+            int[] at = [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : At(column))];
+            if (rows >= batch.Length * ArrowFilter.ShareViewDataFrom) return new SortedRows(batch, order, rows, at);
+            // A few of the rows do not hold all of them.
+            TakenRows few = new(batch, order.AsSpan(0, rows), [.. Enumerable.Range(0, batch.ColumnCount)], at);
+            order.Dispose();
+            batch.Dispose();
+            return few;
+        }
+        catch
+        {
+            order?.Dispose();
+            batch.Dispose();
+            throw;
+        }
+    }
+}
+
+/// <summary>Rows of a batch in an order of their own: they stay where they are, and are taken by whoever reads them, on its thread.</summary>
+internal sealed unsafe class SortedRows : IRowBlocks
+{
+    private readonly KeptRows _rows;
+    private readonly NativeArray<int> _order;
+    private readonly BlockScratch _lasting = new();
+    private readonly ColumnBlock[] _columns; // each whole
+
+    /// <param name="batch">The rows, this one's from now on.</param>
+    /// <param name="order">The numbers of those to give, its own from now on.</param>
+    /// <param name="rows">How many.</param>
+    /// <param name="at">Where each column lies in the batch; -1: it is not read.</param>
+    public SortedRows(RecordBatch batch, NativeArray<int> order, int rows, int[] at)
+    {
+        (_order, Rows) = (order, rows);
+        _rows = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
+        _columns = [.. at.Select(c => c < 0 ? ColumnBlock.Nulls(batch.Length) : _rows.Block(c, 0, batch.Length, _lasting))];
     }
 
-    // Keys of nulls alone order nothing.
-    private (ArrowOrder.Column[] Columns, SortKey[] Orders) Keys(RecordBatch batch)
+    public int Rows { get; }
+
+    public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
     {
-        var ordering = keys.Where(static k => k.Column.Type is not NullType).ToArray();
-        return (ArrowOrder.Columns([.. ordering.Select(k => new OrderColumn(batch.Column(At(k.Column))))]), [.. ordering.Select(static k => k.Order)]);
+        fixed (int* rows = _order.AsSpan(start, length)) return BlockKernels.Take(_columns[column], rows, length, nullRows: false, scratch); // native memory
     }
 
-    /// <summary>For each column its place among <paramref name="inputs"/>, the inputs taken; -1 where it is not read.</summary>
-    private int[] Positions(out int[] inputs)
+    public void Dispose()
     {
-        int[] taken = [.. columns.Where((_, c) => read?.Contains(c) != false).Select(At).Distinct()];
-        inputs = taken;
-        return [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : taken.IndexOf(At(column)))];
+        _rows.Dispose();
+        _order.Dispose();
+        _lasting.Dispose();
     }
 }

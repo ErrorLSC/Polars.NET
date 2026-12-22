@@ -288,7 +288,18 @@ internal sealed class PlanBinder
                     _unsupported.Add("Limit: counted from the end");
                     return null;
                 }
+                // Of rows sorted for this limit alone no more need be put in order.
+                if (IsSorted(limit.input) && input.Draft.Reads is { Sink: SortSink sort } sorted) sorted.Sink = sort.First(limit.offset > long.MaxValue - limit.count ? long.MaxValue : limit.offset + limit.count);
                 return Limited(input, limit.offset, limit.count);
+
+                static bool IsSorted(LogicalPlan plan) => plan switch
+                {
+                    LogicalPlan.Sort s => !s.orderings.IsEmpty || IsSorted(s.input), // one by nothing is not there
+                    LogicalPlan.Project p => IsSorted(p.input),
+                    LogicalPlan.WithColumns w => IsSorted(w.input),
+                    LogicalPlan.Rename r => IsSorted(r.input),
+                    _ => false,
+                };
             }
 
             case LogicalPlan.Join join:

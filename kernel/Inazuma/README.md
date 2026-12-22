@@ -26,7 +26,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `Sorting`, `Distinct`, `Joining`, `Keeping`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -53,6 +53,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **A build side without rows** spares the other one, where the join drops what it does not match.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
+* **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
+  the rows by number, on its own thread. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
+  drops what is behind the last of them before it is kept.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
   first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.
 * **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name. A thread takes

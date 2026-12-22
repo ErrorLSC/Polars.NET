@@ -118,6 +118,7 @@ else
     foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Case($"group by {k}: len, sum, mean, max", G(scan, [C(k)], a), src, n);
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);
     Case("sort by i0, 12 columns", S(scan, "i0"), src, n);
+    foreach (var (k, count) in ((string, uint)[])[("i0", 10), ("i0", 10000), ("s2", 10)]) Case($"sort by {k}, first {count}, 12 columns", LogicalPlan.NewLimit(S(scan, k), 0, count), src, n);
     Case("sort by s2, i0", S(P(scan, ("s2", C("s2")), ("i0", C("i0"))), "s2", "i0"), src, n);
 }
 long Count(CompiledQuery q) { long n = 0; using var s = q.Execute(); while (s.ReadNextRecordBatch() is { } b) using (b) n += b.Length; return n; }
