@@ -49,6 +49,22 @@ public sealed class RowSortTests
     }
 
     [Fact]
+    public void RowsInOrder_AreFoundToBe()
+    {
+        using IArrowArray up = Column(Kinds[1] with { Draw = static (_, _) => 0L }, new Random(1), 200_000, 0);
+        using NativeColumnBuilder builder = NativeColumnBuilder.Create(Int32Type.Default);
+        for (int i = 0; i < 200_000; i++) ((NativeFixedWidthBuilder<int>)builder).Append(i / 3);
+        using IArrowArray steps = builder.ExportArray();
+        int[] order = new int[200_000];
+        foreach (int threads in (int[])[1, 4])
+        {
+            Assert.True(RowSort.Order([up, steps], [default, default], 200_000, order, threads));
+            Assert.Equal(Enumerable.Range(0, 200_000), order);
+            Assert.False(RowSort.Order([steps], [new SortKey(Descending: true)], 200_000, order, threads));
+        }
+    }
+
+    [Fact]
     public void RowsCome_AsAComparisonPutsThem()
     {
         for (int round = 0; round < 200; round++)
@@ -73,7 +89,8 @@ public sealed class RowSortTests
                     return x.CompareTo(y);
                 });
                 int[] actual = new int[random.Next(3) == 0 ? random.Next(rows + 1) : rows];
-                RowSort.Order(keys, orders, rows, actual, random.Next(1, 9));
+                bool inOrder = RowSort.Order(keys, orders, rows, actual, random.Next(1, 9));
+                Assert.True(!inOrder || actual.Length == 0 || expected.SequenceEqual(Enumerable.Range(0, rows)));
                 for (int i = 0; i < actual.Length; i++)
                 {
                     if (expected[i] != actual[i]) Assert.Fail($"round {round}: row {actual[i]} at {i}, not {expected[i]}; keys {string.Join(", ", keys.Zip(orders, static (k, o) => $"{k.Data.DataType.Name} {o}"))}");

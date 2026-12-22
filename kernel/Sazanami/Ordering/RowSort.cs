@@ -34,14 +34,15 @@ internal static unsafe class RowSort
 
     /// <summary>
     /// Writes the numbers of the rows of <paramref name="keys"/>, all of one length, in the order of <paramref name="orders"/> to
-    /// <paramref name="order"/>: as many as it has places, the first of them.
+    /// <paramref name="order"/>: as many as it has places, the first of them. Returns whether they are in order as they come (the
+    /// numbers then count up).
     /// </summary>
     /// <exception cref="NotSupportedException">A key's values have no order here (dictionaries are to be looked up first).</exception>
-    public static void Order(ReadOnlySpan<IArrowArray> keys, ReadOnlySpan<SortKey> orders, int rows, Span<int> order, int threads)
+    public static bool Order(ReadOnlySpan<IArrowArray> keys, ReadOnlySpan<SortKey> orders, int rows, Span<int> order, int threads)
     {
         if (keys.Length != orders.Length) throw new ArgumentException("Every key needs its order.", nameof(orders));
         if (order.Length > rows) throw new ArgumentException($"{order.Length} places for {rows} rows.", nameof(order));
-        if (order.IsEmpty) return;
+        if (order.IsEmpty) return true;
         threads = rows < 2 * ChunkRows ? 1 : threads;
         // A column of nulls alone orders nothing.
         var some = keys.ToArray().Zip(orders.ToArray()).Where(static k => k.First.Data.DataType is not NullType).ToArray();
@@ -52,11 +53,34 @@ internal static unsafe class RowSort
         {
             ulong* packed = (ulong*)Unsafe.AsPointer(ref words.At(0)); // native memory
             int bits = Pack(keys, orders, rows, packed, threads, out bool whole);
+            if (IsAscending(packed, rows, strictly: !whole, threads))
+            {
+                for (int i = 0; i < order.Length; i++) target[i] = i;
+                return true;
+            }
             Ties? ties = whole ? null : new(ArrowOrder.Columns([.. keys.ToArray().Select(static k => new OrderColumn(k))]), [.. orders]);
             int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
             if (bits + rowBits <= 64) Sort<OneWord>(packed, rows, bits, rowBits, target, order.Length, ties, threads);
             else Sort<WordAndRow>(packed, rows, bits, rowBits, target, order.Length, ties, threads);
+            return false;
         }
+    }
+
+    // Whether no word is below the one before it, nor equal to it where equal ones do not say all. Most rows out of order are found at once.
+    private static bool IsAscending(ulong* words, int rows, bool strictly, int threads)
+    {
+        bool broken = false;
+        Each(rows, threads, (start, end) =>
+        {
+            if (Volatile.Read(ref broken)) return;
+            for (int i = Math.Max(1, start); i < end; i++)
+            {
+                if (words[i - 1] < words[i] || !strictly && words[i - 1] == words[i]) continue;
+                Volatile.Write(ref broken, true);
+                return;
+            }
+        });
+        return !broken;
     }
 
     // ---------------------------------------------------------------------------------------------------------------
