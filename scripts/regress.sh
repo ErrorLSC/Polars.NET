@@ -13,7 +13,7 @@
 #   config is a preset: config-rest, and config-starved-1..4 (Config's StarvedPoolTests in 4 processes, POLARS_TEST_SHARD)
 #   area slices: csharp-delta  fsharp-delta  csharp-iceberg  fsharp-iceberg  (dropped when their whole project runs)
 #   sql slices:  fsharp-sql  linq-sql
-#   the query compiler's: tpch  tpcds (queries in C#, against DuckDB's results)  conformance (operators against LINQ to Objects)
+#   the query compiler's: tpch  tpcds (queries in C#, against DuckDB's results)  conformance (operators against LINQ to Objects)  inazuma (the managed engine)
 # Integration groups (containers: one after another, never in parallel with each other):
 #   cloud  deltalake  uc  uc-managed  iceberg-rest  iceberg-polaris  iceberg-path  fs-contract
 #   Tests that start Spark are skipped in these (SESERAGI_RUN_SPARK unset). Spark groups (minutes each; AGENTS.md: only
@@ -28,7 +28,7 @@
 #   full     unit + every integration group but Spark's
 #   spark    delta-spark iceberg-spark (never part of another preset)
 #   sql      fsharp-sql linq-sql (the SQL frontend; TPC-DS texts against DuckDB)
-#   tpc      tpch tpcds conformance (with linq and fsharp after a change of the query compiler)
+#   tpc      tpch tpcds conformance inazuma (with linq and fsharp after a change of the query compiler)
 # --release builds and tests in Release (the native library with the release-local profile, thin LTO).
 # --dry-run prints the runs (lane, project, filter) and stops.
 #
@@ -104,6 +104,7 @@ declare -A G=(
     [tpch]="unit|tests/Polars.TPCH.Tests||TPC-H"
     [tpcds]="unit|tests/Polars.Tpcds.Tests||TPC-DS"
     [conformance]="unit|tests/Polars.NET.Linq.Conformance.Tests||LINQ conformance"
+    [inazuma]="unit|tests/Inazuma.Tests||Inazuma engine"
     [delta-spark]="int|$integration|DeltaKernel=Spark|DeltaKernel=UnityManaged|Delta with Spark"
     [iceberg-spark]="int|$integration|Iceberg=Path|Iceberg=Rest|Iceberg with Spark"
     [cloud]="int|$integration|DeltaKernel=Cloud|kernel on object stores"
@@ -119,10 +120,10 @@ declare -A P=(
     [quick]="lakehouse fsharp-delta csharp-delta"
     [delta]="lakehouse fsharp-delta csharp-delta cloud deltalake uc uc-managed fs-contract"
     [iceberg]="lakehouse fsharp-iceberg csharp-iceberg iceberg-rest iceberg-polaris iceberg-path"
-    [unit]="lakehouse fsharp csharp sazanami files aot config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance"
-    [full]="lakehouse fsharp csharp sazanami files aot config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
+    [unit]="lakehouse fsharp csharp sazanami files aot config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance inazuma"
+    [full]="lakehouse fsharp csharp sazanami files aot config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance inazuma cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
     [sql]="fsharp-sql linq-sql"
-    [tpc]="tpch tpcds conformance"
+    [tpc]="tpch tpcds conformance inazuma"
     [spark]="delta-spark iceberg-spark"
     [config]="config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4"
 )

@@ -1,0 +1,115 @@
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Data.Building;
+
+namespace Inazuma.Tests;
+
+/// <summary>A row with a column of most types the engine holds.</summary>
+internal sealed record Row(int? I, long? L, short? S, uint? U, float? F, double? D, string? T, string? V, bool? B, DateOnly? Day, DateTime? At, decimal? M);
+
+/// <summary>Rows as the engine's sources, and its results back as values.</summary>
+internal static class Tables
+{
+    public static LogicalSchema Schema { get; } = LogicalSchemaOf();
+
+    private static LogicalSchema LogicalSchemaOf()
+    {
+        using ArrowRowBuilder<Row> builder = new();
+        using RecordBatch batch = builder.ExportBatch();
+        return new MemoryBatchSource("rows", batch.Schema, []).Schema;
+    }
+
+    private static readonly string[] Texts = ["", "a", "ab", "b", "exactly 12 b", "thirteen byte", "a value too long for a view", "a value too long for a vieW", "ünïcode", "\U0001F600 beyond"];
+
+    public static Row Random(Random random, double nulls)
+    {
+        return new(
+            Or<int>(() => random.Next(4) == 0 ? (random.Next(2) == 0 ? int.MinValue : int.MaxValue) : random.Next(-5, 6)),
+            Or<long>(() => random.Next(4) == 0 ? (random.Next(2) == 0 ? long.MinValue : 1L << 40) : random.Next(-5, 6)),
+            Or(() => (short)random.Next(-5, 6)),
+            Or(() => random.Next(4) == 0 ? uint.MaxValue : (uint)random.Next(6)),
+            Or(() => random.Next(6) switch { 0 => float.NaN, 1 => -0f, 2 => float.PositiveInfinity, var x => x / 2f }),
+            Or(() => random.Next(6) switch { 0 => double.NaN, 1 => -0.0, 2 => 0.1, var x => x / 2.0 }),
+            random.NextDouble() < nulls ? null : Texts[random.Next(Texts.Length)],
+            random.NextDouble() < nulls ? null : Texts[random.Next(Texts.Length)],
+            Or(() => random.Next(2) == 0),
+            Or(() => new DateOnly(1969, 12, 28).AddDays(random.Next(8))),
+            Or(() => DateTime.UnixEpoch.AddMicroseconds(random.Next(-3, 4))),
+            Or(() => random.Next(-3, 4) / 2m));
+
+        T? Or<T>(Func<T> value) where T : struct => random.NextDouble() < nulls ? null : value();
+    }
+
+    /// <summary>The rows as batches cut at random places, T as strings with offsets or as a dictionary at times, sliced at times.</summary>
+    public static List<RecordBatch> Batches(Random random, Row[] rows)
+    {
+        List<RecordBatch> batches = [];
+        for (int start = 0; start < rows.Length || batches.Count == 0;)
+        {
+            int count = Math.Min(rows.Length - start, random.Next(1, 700)), before = random.Next(3) == 0 ? random.Next(1, 70) : 0;
+            using ArrowRowBuilder<Row> builder = new();
+            Row[] padded = [.. Enumerable.Range(0, before).Select(_ => Random(random, 0.3)), .. rows.AsSpan(start, count)];
+            builder.AppendRange(padded);
+            using RecordBatch whole = builder.ExportBatch();
+            IArrowArray[] columns = [.. Enumerable.Range(0, whole.ColumnCount).Select(whole.Column)];
+            int text = whole.Schema.GetFieldIndex(nameof(Row.T));
+            IArrowArray? other = random.Next(3) switch
+            {
+                0 => new RelayoutConversion(StringType.Default).Convert(columns[text]),
+                1 => new DictionaryEncodeConversion(new DictionaryType(Int32Type.Default, StringType.Default, false), new RelayoutConversion(StringType.Default)).Convert(columns[text]),
+                _ => null,
+            };
+            if (other is not null) columns[text] = other;
+            batches.Add(new RecordBatch(whole.Schema, columns.Select(c => ArrowArrayFactory.BuildArray(c.Data.SliceShared(before, count))), count));
+            other?.Dispose();
+            start += count;
+        }
+        return batches;
+    }
+
+    /// <summary>The values of each row of a query's result, as the IR's literals hold them.</summary>
+    public static List<object?[]> Run(LogicalPlan plan, IBatchSource source, EngineOptions? options = null)
+    {
+        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options);
+        LogicalSchema schema = IrOps.InferSchema(plan);
+        Assert.Equal(schema.Fields.Select(f => f.Name), query.Schema.FieldsList.Select(f => f.Name));
+        List<object?[]> rows = [];
+        using IArrowArrayStream stream = query.Execute();
+        while (stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch)
+        {
+            using (batch)
+            {
+                Assert.True(batch.Length > 0);
+                for (int c = 0; c < batch.ColumnCount; c++)
+                    Assert.True(schema.Fields.ElementAt(c).DataType.Equals(LogicalType.NewArrow(batch.Column(c).Data.DataType)), $"{schema.Fields.ElementAt(c)} came as {batch.Column(c).Data.DataType.Name}");
+                for (int i = 0; i < batch.Length; i++) rows.Add([.. Enumerable.Range(0, batch.ColumnCount).Select(c => Value(batch.Column(c), i))]);
+            }
+        }
+        return rows;
+    }
+
+    private static object? Value(IArrowArray array, int i) => array.IsNull(i) ? null : array switch
+    {
+        BooleanArray a => a.GetValue(i),
+        Int8Array a => a.GetValue(i),
+        UInt8Array a => a.GetValue(i),
+        Int16Array a => a.GetValue(i),
+        UInt16Array a => a.GetValue(i),
+        Int32Array a => a.GetValue(i),
+        UInt32Array a => a.GetValue(i),
+        Int64Array a => a.GetValue(i),
+        UInt64Array a => a.GetValue(i),
+        FloatArray a => a.GetValue(i),
+        DoubleArray a => a.GetValue(i),
+        Decimal128Array a => a.GetValue(i),
+        Date32Array a => a.GetDateOnly(i),
+        TimestampArray a => DateTime.UnixEpoch.AddMicroseconds(a.GetValue(i)!.Value),
+        StringViewArray a => a.GetString(i),
+        _ => throw new NotSupportedException(array.Data.DataType.Name),
+    };
+}

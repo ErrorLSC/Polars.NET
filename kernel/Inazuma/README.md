@@ -1,0 +1,43 @@
+# Kaminari.Inazuma
+
+The managed query engine: it runs plans of the query compiler's IR (`Samidare`) over Arrow batches, in C# alone, under
+the JIT as under Native AOT. In development: not packed, without a public API, used by tests alone.
+
+## What it runs
+
+* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty (and Shared, run where it stands).
+* **Expressions:** columns, literals, arithmetic and numeric casts, comparisons, three-valued logic, IN over values,
+  prefix, suffix and substring tests, null and NaN tests, conditionals, coalesce.
+* **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
+* **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
+  the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
+
+## How it works
+
+`CompiledQuery.Create(plan, sources)` binds the plan; `Execute()` runs it as a stream of batches.
+
+| Folder | What it holds |
+|---|---|
+| `Binding` | The plan into a pipeline: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
+| `Execution` | The pipeline and its steps, the `Worker` that runs them, the `ResultStream` that pulls batches |
+
+* **Registers.** Every source column and computed value is a register: a `ColumnBlock` (`Sazanami/Blocks`) of the rows at
+  hand. Projections and renames only say which register a name is; an expression computed twice is computed once; steps
+  and source columns no one reads are dropped.
+* **Expressions are lowered by the IR's own lowering** (`FilterLowering`, the one the file readers filter with) into
+  `FilterProgram`s and `ValueProgram`s, the largest parts first. What that does not know is computed into a register of
+  its own, which the part around it reads as a column. A new expression belongs in that lowering when a reader could use
+  it, and in a step here when only an engine can.
+* **Selections.** A filter's rows are compacted at once when values are computed from them next and few enough are kept
+  (`EngineOptions.CompactBelow`); else the block goes on whole, with the rows kept as a mask.
+* **A pipeline is immutable; all that changes is a `Worker`'s**, so a query may run many times at once.
+* **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit.
+
+## Rules
+
+* **Kernels live in Sazanami.** Look there first (its folders' READMEs); a missing one is added there.
+* **No reflection and no code made at run time** (`BannedSymbols.Inazuma.txt`): dispatch over types is
+  `ValueTypes.Visit`.
+* **Refuse, never approximate:** a part without an exact implementation is refused by name.
+* The conformance suite (`tests/Polars.NET.Linq.Conformance.Tests`) runs every plan on this engine too; the plans it
+  refuses are listed in `inazuma-refused.tsv`, which only gets shorter.

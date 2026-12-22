@@ -49,6 +49,10 @@ internal static class IrEvaluator
                 object? l = Eval(b.left, column), r = Eval(b.right, column);
                 return l is true || r is true ? true : l is false && r is false ? false : null;
             }
+            case ScalarExpr.Binary b when b.op.IsXor:
+                return Eval(b.left, column) is bool p && Eval(b.right, column) is bool q ? p != q : null;
+            case ScalarExpr.Conditional c:
+                return Eval(c.test, column) is true ? Eval(c.ifTrue, column) : Eval(c.ifFalse, column);
             case ScalarExpr.Binary b when b.op.IsStartsWith:
             {
                 object? l = Eval(b.left, column), r = Eval(b.right, column);

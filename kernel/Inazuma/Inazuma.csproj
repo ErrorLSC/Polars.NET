@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The managed query engine. In development: not packed, used by tests alone. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AssemblyName>Kaminari.Inazuma</AssemblyName>
+    <RootNamespace>Kaminari.Inazuma</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- No reflection in the engine: it must run under Native AOT as it does under the JIT. -->
+    <AdditionalFiles Include="BannedSymbols.Inazuma.txt" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Inazuma.Tests" />
+    <InternalsVisibleTo Include="Polars.NET.Linq.Conformance.Tests" />
+    <InternalsVisibleTo Include="Kaminari.Aot.App" />
+    <InternalsVisibleTo Include="Kaminari.Aot.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sazanami\Sazanami.csproj" />
+    <ProjectReference Include="..\Samidare\Samidare.fsproj" />
+  </ItemGroup>
+
+</Project>

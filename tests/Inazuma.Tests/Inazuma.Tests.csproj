@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+    <!-- The IR evaluated row by row: the oracle the file readers' filters are tested against too. -->
+    <Compile Include="../Seseragi.Files.Tests/IrEvaluator.cs" Link="IrEvaluator.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../kernel/Inazuma/Inazuma.csproj" />
+    <ProjectReference Include="../Polars.TestSupport/Polars.TestSupport.csproj" />
+  </ItemGroup>
+
+</Project>

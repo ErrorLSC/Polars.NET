@@ -8,6 +8,7 @@
   <Folder Name="/kernel/" />
   <Folder Name="/tests/">
     <Project Path="tests/Sazanami.Tests/Sazanami.Tests.csproj" />
+    <Project Path="tests/Inazuma.Tests/Inazuma.Tests.csproj" />
     <Project Path="tests/Polars.TestSupport/Polars.TestSupport.csproj" />
     <Project Path="tests/Kaminari.Aot.App/Kaminari.Aot.App.csproj" />
     <Project Path="tests/Kaminari.Aot.Tests/Kaminari.Aot.Tests.csproj" />
@@ -19,6 +20,7 @@
   <Project Path="tests/Polars.Integration.Tests/Polars.Integration.Tests.csproj" />
   <Project Path="kernel/Polars.NET.Core/Polars.NET.Core.csproj" />
   <Project Path="kernel/Sazanami/Sazanami.csproj" />
+  <Project Path="kernel/Inazuma/Inazuma.csproj" />
   <Project Path="kernel/Sazanami.Generators/Sazanami.Generators.csproj" />
   <Project Path="kernel/Sazanami.CodeFixes/Sazanami.CodeFixes.csproj" />
   <Project Path="kernel/Seseragi/Lakehouse/Seseragi.Lakehouse.csproj" />

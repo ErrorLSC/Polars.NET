@@ -37,6 +37,11 @@
     <InternalsVisibleTo Include="Seseragi.Lakehouse.Tests" />
     <InternalsVisibleTo Include="Seseragi.Files.Fuzz" />
     <InternalsVisibleTo Include="Sazanami.Tests" />
+    <InternalsVisibleTo Include="Kaminari.Inazuma" />
+    <InternalsVisibleTo Include="Inazuma.Tests" />
+    <InternalsVisibleTo Include="Polars.NET.Linq.Conformance.Tests" />
+    <InternalsVisibleTo Include="Kaminari.Aot.App" />
+    <InternalsVisibleTo Include="Kaminari.Aot.Tests" />
     <InternalsVisibleTo Include="Polars.TestSupport" />
   </ItemGroup>
 

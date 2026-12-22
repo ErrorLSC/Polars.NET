@@ -1,0 +1,318 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Microsoft.FSharp.Core;
+
+namespace Kaminari.Inazuma.Binding;
+
+/// <summary>
+/// Binds the IR's expressions to registers. The IR's own lowering (<see cref="FilterLowering"/>, the one the file
+/// readers filter with) turns the largest parts it can into predicate and value programs; what it does not know (a
+/// conditional, a coalesced value, a projected comparison, a literal on its own) is computed into a register of its
+/// own first, which the part around it then reads as a column.
+/// </summary>
+/// <param name="unsupported">Where what the engine does not run is noted, by name.</param>
+internal sealed class ExpressionBinder(List<string> unsupported)
+{
+    /// <summary>What binding gives for an expression that is not supported (noted already).</summary>
+    public const int None = -1;
+
+    /// <param name="Type">The type of the values (never a dictionary).</param>
+    /// <param name="Shown">What it holds, in the plan's own columns (for messages).</param>
+    private sealed record Register(IArrowType Type, ScalarExpr Shown)
+    {
+        /// <summary>How its blocks store the values: strings and binaries always as views.</summary>
+        public StorageType Storage => ValueTypes.IsBytes(Type) ? StorageType.Views : StorageTypes.Of(Type);
+    }
+
+    private readonly List<Register> _registers = [];
+    private readonly Dictionary<ScalarExpr, int> _known = []; // over registers: an expression computed twice is computed once
+    private int _predicates;
+
+    public List<Step> Steps { get; } = [];
+
+    public List<Literal> Literals { get; } = [];
+
+    public int Registers => _registers.Count;
+
+    public int Predicates => _predicates;
+
+    public IArrowType TypeOf(int register) => _registers[register].Type;
+
+    /// <summary>A new register for a column of the source.</summary>
+    public int Column(string name, IArrowType type) => Add(type, ScalarExpr.NewColumn(name));
+
+    /// <summary>The register of <paramref name="expression"/>, whose columns are those of <paramref name="scope"/>; <see cref="None"/> when it is not supported.</summary>
+    public int Bind(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Bind(e, node) : None;
+
+    /// <summary>A predicate whose true rows are asked for; null when it is not supported.</summary>
+    public PredicateProgram? BindPredicate(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Predicate(e, node) : null;
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Expressions over registers: their columns are named "0", "1", ...
+
+    private static ScalarExpr Name(int register) => ScalarExpr.NewColumn(register.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    private static int Number(string name) => int.Parse(name, System.Globalization.CultureInfo.InvariantCulture);
+
+    private ScalarExpr? InRegisters(ScalarExpr expression, Scope scope, string node)
+    {
+        bool known = true;
+        ScalarExpr bound = Map(FilterShapes.canonical(expression));
+        return known ? bound : null;
+
+        ScalarExpr Map(ScalarExpr e)
+        {
+            switch (e)
+            {
+                case ScalarExpr.Alias a:
+                    return Map(a.expr);
+                case ScalarExpr.Function { func.IsFillNull: true } f:
+                    return Map(ScalarExpr.NewCoalesce(f.args));
+                case ScalarExpr.Column c:
+                    int register = scope.Find(c.name);
+                    if (register != None) return Name(register);
+                    known = false;
+                    // A column that could not be bound is noted where it was; one of a type no block holds, here.
+                    if (scope.WhyNot(c.name) is { } why) Note($"{node}: {why}");
+                    return e;
+                default:
+                    return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
+            }
+        }
+    }
+
+    private int Bind(ScalarExpr e, string node)
+    {
+        if (e is ScalarExpr.Column c) return Number(c.name);
+        if (_known.TryGetValue(e, out int known)) return known;
+        int before = unsupported.Count;
+        int register = e switch
+        {
+            ScalarExpr.Literal l => Literal(l.value, e, node),
+            ScalarExpr.Conditional x => Conditional(x, node),
+            ScalarExpr.Coalesce x when Lower(e) is not { } => Coalesce(x, node),
+            _ => Computed(e, node),
+        };
+        if (register != None) _known.Add(e, register);
+        else if (unsupported.Count == before) Refuse(e, node); // nothing inside it said why
+        return register;
+    }
+
+    private int Computed(ScalarExpr e, string node)
+    {
+        if (Xor(e, node) is { } xor) e = xor;
+        Lowered? lowered = LowerWithin(ref e, node);
+        if (lowered is null) return SameValues(e, node);
+        int target = Add(lowered.Type, e);
+        Steps.Add(lowered.Step(target));
+        return target;
+    }
+
+    private PredicateProgram? Predicate(ScalarExpr e, string node)
+    {
+        int before = unsupported.Count;
+        if (Xor(e, node) is { } xor) e = xor;
+        if (LowerWithin(ref e, node) is { Predicate: { } predicate }) return predicate;
+        // A conditional or coalesced boolean: a column of its own.
+        int register = unsupported.Count == before ? Bind(e, node) : None;
+        if (register == None) return null;
+        ScalarExpr outcome = TypeOf(register) is NullType ? ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Boolean)) : Name(register);
+        if (Lower(outcome) is { Predicate: { } column }) return column;
+        Refuse(e, node);
+        return null;
+    }
+
+    /// <summary>What an expression lowers to: a predicate, or a number.</summary>
+    private sealed record Lowered(PredicateProgram? Predicate, ValueProgram? Value, int[] Inputs)
+    {
+        public IArrowType Type => Value?.Type ?? BooleanType.Default;
+
+        public Step Step(int target) => Predicate is not null ? new PredicateStep(target, Predicate) : new ValueStepOf(target, Value!, Inputs);
+    }
+
+    /// <summary>The whole of <paramref name="e"/> as one program over registers, or null.</summary>
+    private Lowered? Lower(ScalarExpr e)
+    {
+        HashSet<int> read = [];
+        Collect(e);
+        var schema = new Schema([.. read.Order().Select(r => new Field(((ScalarExpr.Column)Name(r)).name, _registers[r].Type, true))], null);
+        // Only a boolean is a predicate: to the lowering of one, nulls of any type are the null outcome.
+        LogicalType type = IrOps.InferType(LogicalSchema.OfFields(schema.FieldsList.Select(static f => Tuple.Create(f.Name, LogicalType.NewArrow(f.DataType)))), e);
+        if (type.Equals(LogicalTypes.Boolean))
+        {
+            if (FilterLowering.tryPredicate(schema, e) is not { } predicate) return null;
+            int[] inputs = Inputs(predicate.Columns);
+            return new(new PredicateProgram(predicate, inputs, _predicates++), null, inputs);
+        }
+        var (value, columns) = FilterLowering.tryValue(schema, e);
+        return value is null ? null : new(null, value, Inputs(columns));
+
+        void Collect(ScalarExpr part)
+        {
+            if (part is ScalarExpr.Column c) read.Add(Number(c.name));
+            else foreach (ScalarExpr child in ScalarExprOps.children(part)) Collect(child);
+        }
+
+        static int[] Inputs(IEnumerable<FilterColumn> columns) => [.. columns.Select(static c => Number(c.Path[0]))];
+    }
+
+    /// <summary>
+    /// <paramref name="e"/> lowered, parts of it computed into registers first where that is needed (<paramref name="e"/>
+    /// then reads those): the parts that do not lower by themselves; then every part but literals; then the operand
+    /// that is a literal (a program wants a column on one side; patterns and lists stay literals); then every literal.
+    /// </summary>
+    private Lowered? LowerWithin(ref ScalarExpr e, string node)
+    {
+        if (Lower(e) is { } whole) return whole;
+        int before = unsupported.Count;
+        for (int apart = 0; apart < 4; apart++)
+        {
+            int child = 0;
+            e = ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part =>
+            {
+                bool first = child++ == 0, literal = part is ScalarExpr.Literal;
+                bool bind = part is not ScalarExpr.Column && apart switch
+                {
+                    0 => !literal && Lower(part) is null,
+                    1 => !literal,
+                    2 => first,
+                    _ => true,
+                };
+                return bind && Bind(part, node) is var r and not None ? Name(r) : part;
+            }), e);
+            if (unsupported.Count > before) return null;
+            if (Lower(e) is { } lowered) return lowered;
+        }
+        return null;
+    }
+
+    /// <summary><c>l XOR r</c> as <c>(l OR r) AND NOT (l AND r)</c> (null where either is), or null for another expression.</summary>
+    private ScalarExpr? Xor(ScalarExpr e, string node)
+    {
+        if (e is not ScalarExpr.Binary { op.IsXor: true } b) return null;
+        int left = Bind(b.left, node), right = Bind(b.right, node);
+        if (left == None || right == None) return null;
+        ScalarExpr l = Name(left), r = Name(right);
+        return ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.Or, l, r), ScalarExpr.NewUnary(UnaryOp.Not, ScalarExpr.NewBinary(BinaryOp.And, l, r)));
+    }
+
+    /// <summary>A cast that leaves the values as they are (a string to a string, a null to another type): its operand.</summary>
+    private int SameValues(ScalarExpr e, string node)
+    {
+        if (e is not ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var target } } cast || cast.expr is not ScalarExpr.Column c) return None;
+        int operand = Number(c.name);
+        IArrowType type = _registers[operand].Type;
+        if (type is NullType && StorageTypes.TryOf(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e, node);
+        return Common(type, target) is not null ? operand : None;
+    }
+
+    private int Conditional(ScalarExpr.Conditional e, string node)
+    {
+        PredicateProgram? test = Predicate(e.test, node);
+        int ifTrue = Bind(e.ifTrue, node), ifFalse = Bind(e.ifFalse, node);
+        if (test is null || ifTrue == None || ifFalse == None) return None;
+        if (Common(TypeOf(ifTrue), TypeOf(ifFalse)) is not { } type) return None;
+        int target = Add(type, e);
+        Steps.Add(new ConditionalStep(target, test, ifTrue, ifFalse, _registers[target].Storage));
+        return target;
+    }
+
+    private int Coalesce(ScalarExpr.Coalesce e, string node)
+    {
+        int[] values = [.. e.exprs.Select(x => Bind(x, node))];
+        if (values.Length == 0 || values.Contains(None)) return None;
+        IArrowType? type = TypeOf(values[0]);
+        foreach (int v in values.AsSpan(1)) type = type is null ? null : Common(type, TypeOf(v));
+        if (type is null) return None;
+        int target = Add(type, e);
+        Steps.Add(new CoalesceStep(target, values, _registers[target].Storage));
+        return target;
+    }
+
+    /// <summary>The type of a column whose values come from columns of two types: the one they share, or null when that takes a conversion.</summary>
+    private static IArrowType? Common(IArrowType a, IArrowType b) =>
+        a is NullType ? b
+        : b is NullType || ValueTypes.Same(a, b) ? a
+        : (a, b) is (StringType or StringViewType, StringType or StringViewType) or (BinaryType or BinaryViewType, BinaryType or BinaryViewType) ? a
+        : null;
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Literals
+
+    private int Literal(LiteralValue value, ScalarExpr shown, string node)
+    {
+        if (value.DataType is not LogicalType.Arrow { arrowType: var type } || StorageTypes.TryOf(type) is null) return None;
+        byte[]? bytes = null;
+        if (value is not LiteralValue.Null)
+        {
+            bytes = Stored(value, type);
+            if (bytes is null) return None;
+        }
+        int target = Add(type, shown);
+        Steps.Add(new LiteralStep(target, Literals.Count));
+        Literals.Add(new(type, _registers[target].Storage, bytes));
+        return target;
+    }
+
+    /// <summary>A literal as a column of its type stores it, or null when the type does not hold it exactly.</summary>
+    private static byte[]? Stored(LiteralValue value, IArrowType type)
+    {
+        if (value is LiteralValue.Guid g) return g.Item.ToByteArray();
+        if (LiteralConversion.ofArrowType(type) is not { } domain || LiteralConversion.tryConvert(domain.Value, value) is not { } stored) return null;
+        return stored.Value switch
+        {
+            StoredLiteral.Bytes b => b.value,
+            StoredLiteral.Integer { half: true } => null,
+            StoredLiteral.Integer { value: var i } when type is BooleanType => [(byte)i, 0, 0, 0, 0, 0, 0, 0], // a word of bits
+            StoredLiteral.Integer { value: var i } => ValueTypes.Visit<Writer, byte[]>(type, new(StoredScalar.Integer(i), type)),
+            StoredLiteral.Floating f => ValueTypes.Visit<Writer, byte[]>(type, new(StoredScalar.Float(f.value), type)),
+            _ => null,
+        };
+    }
+
+    private readonly struct Writer(StoredScalar value, IArrowType type) : INumericVisitor<byte[]>
+    {
+        public byte[] Visit<T>(bool floating) where T : unmanaged, INumber<T>
+        {
+            T stored = ValueTypes.Exact<T>(value, floating, $"a {type.Name} value");
+            return [.. MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in stored))];
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Messages
+
+    private int Add(IArrowType type, ScalarExpr holds)
+    {
+        _registers.Add(new(type, Shown(holds)));
+        return _registers.Count - 1;
+    }
+
+    // An expression over registers in the plan's own columns.
+    private ScalarExpr Shown(ScalarExpr e) => ScalarExprOps.substitute(
+        FuncConvert.FromFunc<string, FSharpOption<ScalarExpr>>(name => int.TryParse(name, out int r) && r < _registers.Count ? _registers[r].Shown : FSharpOption<ScalarExpr>.None), e);
+
+    private void Refuse(ScalarExpr e, string node)
+    {
+        string types = string.Join(", ", ScalarExprOps.children(e).Select(child => child switch
+        {
+            ScalarExpr.Column c => LogicalType.NewArrow(TypeOf(Number(c.name))).Display,
+            ScalarExpr.Literal l => l.value.DataType.Display,
+            _ => null,
+        }).OfType<string>());
+        Note($"{node}: {IrOps.Format(Shown(e))}{(types.Length > 0 ? $" (over {types})" : "")}");
+    }
+
+    private void Note(string part)
+    {
+        if (!unsupported.Contains(part)) unsupported.Add(part);
+    }
+}

@@ -582,3 +582,31 @@ module internal FilterLowering =
             | 1 -> Some(FilterProgram.Create(columns.All, kept[0]))
             | _ -> Some(FilterProgram.Create(columns.All, andNode (kept.ToArray())))
         { Program = program; Exact = exact }
+
+    /// A whole predicate over the columns of `schema` as a program of its three-valued outcomes, or null where a part
+    /// does not lower: for an engine, which needs every row's outcome (a projected comparison's nulls too) and lowers
+    /// the parts itself (`lower` is for readers, which may keep more rows).
+    let tryPredicate (schema: Schema) (predicate: ScalarExpr) : FilterProgram =
+        let columns = Columns()
+        match lowerNode columns schema predicate with
+        | None -> null
+        | Some node ->
+            try
+                FilterProgram.Create(columns.All, node)
+            with :? ArgumentException ->
+                null
+
+    /// A computed number over the columns of `schema` (arithmetic, negation, casts) as a program, with the columns it is
+    /// over, or nulls where a part does not lower.
+    let tryValue (schema: Schema) (value: ScalarExpr) : struct (ValueProgram * FilterColumn[]) =
+        match typing schema value with
+        | Typing.Of t ->
+            let columns = Columns()
+            match lowerValue columns schema t value with
+            | None -> struct (null, null)
+            | Some node ->
+                try
+                    struct (ValueProgram.Create(columns.All |> Array.map _.Type, node), columns.All)
+                with :? ArgumentException ->
+                    struct (null, null)
+        | _ -> struct (null, null)

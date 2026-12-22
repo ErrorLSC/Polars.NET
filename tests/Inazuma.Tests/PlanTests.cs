@@ -1,0 +1,325 @@
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Expressions;
+using Microsoft.FSharp.Collections;
+using Seseragi.Files.Tests;
+
+namespace Inazuma.Tests;
+
+/// <summary>Whole plans on the engine against the IR evaluated row by row (<see cref="IrEvaluator"/>).</summary>
+public sealed class PlanTests
+{
+    private static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);
+
+    private static ScalarExpr Lit(LiteralValue value) => ScalarExpr.NewLiteral(value);
+
+    private static ScalarExpr Int(int value) => Lit(LiteralValue.NewInt32(value));
+
+    private static ScalarExpr Bin(BinaryOp op, ScalarExpr l, ScalarExpr r) => ScalarExpr.NewBinary(op, l, r);
+
+    private static LogicalPlan Scan(LogicalSchema? schema = null) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), schema ?? Tables.Schema);
+
+    private static LogicalPlan Project(LogicalPlan input, params (string, ScalarExpr)[] columns) =>
+        LogicalPlan.NewProject(input, ListModule.OfSeq(columns.Select(static c => Tuple.Create(c.Item1, c.Item2))));
+
+    private static LogicalPlan WithColumns(LogicalPlan input, params (string, ScalarExpr)[] columns) =>
+        LogicalPlan.NewWithColumns(input, ListModule.OfSeq(columns.Select(static c => Tuple.Create(c.Item1, c.Item2))));
+
+    /// <summary>A table of <see cref="Row"/>s without any.</summary>
+    private static readonly MemoryBatchSource NoRows = new("rows", new Schema([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null), []);
+
+    private static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run)
+    {
+        List<RecordBatch> batches = Tables.Batches(random, rows);
+        try
+        {
+            return run(new MemoryBatchSource("rows", batches[0].Schema, batches));
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The model: a plan applied to rows of values
+
+    private sealed record Model(List<(string Name, LogicalType Type)> Columns, List<object?[]> Rows)
+    {
+        public Func<string, object?> At(object?[] row) => name => row[Columns.FindIndex(c => c.Name == name)];
+    }
+
+    private static Model Start(Row[] rows) => new(
+        [.. Tables.Schema.Fields.Select(static f => (f.Name, f.DataType))],
+        [.. rows.Select(static r => (object?[])[r.I, r.L, r.S, r.U, r.F, r.D, r.T, r.V, r.B, r.Day, r.At, r.M])]);
+
+    /// <summary>A random operator on top of <paramref name="plan"/>, and what it makes of the model.</summary>
+    private static (LogicalPlan, Model) Grow(Random random, LogicalPlan plan, Model model)
+    {
+        RandomExpressions expressions = new(random);
+        int depth = random.Next(1, 4);
+        switch (random.Next(5))
+        {
+            case 0 or 1:
+            {
+                ScalarExpr predicate = expressions.Of(LogicalTypes.Boolean, model.Columns, depth);
+                return (LogicalPlan.NewFilter(plan, predicate), model with { Rows = [.. model.Rows.Where(r => IrEvaluator.Eval(predicate, model.At(r)) is true)] });
+            }
+            case 2:
+            {
+                (string Name, ScalarExpr Value)[] columns = [.. Enumerable.Range(0, random.Next(1, 6)).Select(i => ($"p{i}", expressions.Of(model.Columns, depth)))];
+                Model projected = new([.. columns.Select(c => (c.Name, IrOps.InferType(SchemaOf(model), c.Value)))],
+                    [.. model.Rows.Select(r => (object?[])[.. columns.Select(c => IrEvaluator.Eval(c.Value, model.At(r)))])]);
+                return (Project(plan, columns), projected);
+            }
+            case 3:
+            {
+                // One column replaced (read by the other too), one added.
+                string replaced = model.Columns[random.Next(model.Columns.Count)].Name, added = "w" + model.Columns.Count;
+                (string Name, ScalarExpr Value)[] columns = [(replaced, expressions.Of(model.Columns, depth)), (added, expressions.Of(model.Columns, depth))];
+                int at = model.Columns.FindIndex(c => c.Name == replaced);
+                List<(string, LogicalType)> types = [.. model.Columns, (added, IrOps.InferType(SchemaOf(model), columns[1].Value))];
+                types[at] = (replaced, IrOps.InferType(SchemaOf(model), columns[0].Value));
+                return (WithColumns(plan, columns), new(types, [.. model.Rows.Select(r =>
+                {
+                    object?[] row = [.. r, IrEvaluator.Eval(columns[1].Value, model.At(r))];
+                    row[at] = IrEvaluator.Eval(columns[0].Value, model.At(r));
+                    return row;
+                })]));
+            }
+            default:
+            {
+                int offset = random.Next(3) == 0 ? 0 : random.Next(200), count = random.Next(5) == 0 ? 0 : random.Next(900);
+                return (LogicalPlan.NewLimit(plan, offset, (uint)count), model with { Rows = [.. model.Rows.Skip(offset).Take(count)] });
+            }
+        }
+
+        static LogicalSchema SchemaOf(Model model) => LogicalSchema.OfFields(model.Columns.Select(static c => Tuple.Create(c.Name, c.Type)));
+    }
+
+    /// <summary>The first value that differs, or null.</summary>
+    private static string? Difference(List<object?[]> expected, List<object?[]> actual)
+    {
+        if (expected.Count != actual.Count) return $"{actual.Count} rows, not {expected.Count}";
+        for (int i = 0; i < expected.Count; i++)
+        {
+            for (int c = 0; c < expected[i].Length; c++)
+            {
+                if (!Equals(expected[i][c], actual[i][c])) return $"row {i}, column {c}: {actual[i][c] ?? "null"}, not {expected[i][c] ?? "null"}";
+            }
+        }
+        return null;
+    }
+
+    [Fact]
+    public void RandomPlans_GiveWhatTheModelGives()
+    {
+        List<string> wrong = [];
+        long compared = 0;
+        int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
+        for (int round = 0; round < 1000; round++)
+        {
+            Random random = new(20261222 + round);
+            Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
+            var (plan, model) = (Scan(), Start(rows));
+            for (int step = random.Next(1, 5); step > 0; step--) (plan, model) = Grow(random, plan, model);
+            EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(2) == 0 ? 1 : 65536);
+            string What() => $"round {round}, {options}\n{IrOps.Format(plan)}";
+            List<object?[]> actual;
+            try
+            {
+                actual = WithRows(random, rows, source => Tables.Run(plan, source, options));
+            }
+            catch (Exception e)
+            {
+                wrong.Add($"{e}\n{What()}");
+                continue;
+            }
+            compared += actual.Count;
+            if (Difference(model.Rows, actual) is { } difference) wrong.Add($"{difference}\n{What()}");
+        }
+        Assert.True(compared > 50_000, $"only {compared} rows were compared");
+        if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
+    }
+
+    [Fact]
+    public void ALimitStopsReading()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 100).Select(static i => new Row(i, null, null, null, null, null, null, null, null, null, null, null))];
+        WithRows(new Random(1), rows, source =>
+        {
+            Counting counting = new(source, times: 50);
+            LogicalPlan plan = Project(LogicalPlan.NewLimit(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(10))), 5, 3), ("I", Col("I")));
+            Assert.Equal([15, 16, 17], Tables.Run(plan, counting).Select(static r => r[0]));
+            Assert.True(counting.Read <= 2, $"{counting.Read} batches were read");
+            Assert.Equal([0], counting.Columns!); // the one column the plan needs
+            Assert.Equal(1, counting.Closed);
+            // No rows asked for: the source is not opened.
+            Counting unread = new(source, times: 1);
+            Assert.Empty(Tables.Run(LogicalPlan.NewLimit(Scan(), 0, 0), unread));
+            Assert.Null(unread.Columns);
+            return 0;
+        });
+    }
+
+    /// <summary>A source whose batches come over again <paramref name="times"/> times, counting what is asked of it.</summary>
+    private sealed class Counting(IBatchSource source, int times) : IBatchSource
+    {
+        public int Read, Closed;
+        public IReadOnlyList<int>? Columns;
+        public string Name => source.Name;
+        public LogicalSchema Schema => source.Schema;
+
+        public IArrowArrayStream Open(IReadOnlyList<int> columns)
+        {
+            Columns = columns;
+            return new Stream(this, source, columns, times);
+        }
+
+        private sealed class Stream(Counting counting, IBatchSource source, IReadOnlyList<int> columns, int times) : IArrowArrayStream
+        {
+            private IArrowArrayStream _inner = source.Open(columns);
+            private int _left = times;
+
+            public Schema Schema => _inner.Schema;
+
+            public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
+            {
+                RecordBatch? batch = await _inner.ReadNextRecordBatchAsync(cancellationToken);
+                while (batch is null && --_left > 0) batch = await (_inner = source.Open(columns)).ReadNextRecordBatchAsync(cancellationToken);
+                if (batch is not null) counting.Read++;
+                return batch;
+            }
+
+            public void Dispose() => counting.Closed++;
+        }
+    }
+
+    [Fact]
+    public void AnExpressionComputedTwice_IsComputedOnce_AndNoOneReadsWhatIsNotAsked()
+    {
+        ScalarExpr sum = Bin(BinaryOp.Add, Col("I"), Int(1)), twice = ScalarExpr.NewConditional(Bin(BinaryOp.Gt, Col("I"), Int(2)), sum, sum);
+        LogicalPlan plan = Project(WithColumns(Scan(), ("unread", Bin(BinaryOp.Multiply, Col("L"), Col("L"))), ("x", sum)), ("x", Col("x")), ("y", twice), ("z", sum));
+        var (pipeline, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]);
+        Assert.Equal(["I"], pipeline.Columns.Select(static c => c.Name));
+        Assert.Equal(2, pipeline.Steps.Length); // the sum and the conditional
+    }
+
+    [Fact]
+    public void Everything_NotSupported_IsNamed()
+    {
+        ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("T")]), LogicalTypes.String);
+        ScalarExpr sum = ScalarExpr.NewAggregation(AggKind.Sum, Col("L"), false);
+        LogicalPlan plan = LogicalPlan.NewSort(
+            Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
+                ("sum", sum), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))),
+            ListModule.Empty<SortOrder>());
+        var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
+        Assert.Equal(5, refused.Parts.Count);
+        Assert.Contains("to_upper", refused.Parts[0]);
+        Assert.StartsWith("Filter: ", refused.Parts[0]);
+        Assert.Contains("col(\"T\")", refused.Parts[0]);
+        Assert.StartsWith("Project: ", refused.Parts[1]);
+        Assert.Contains("(over Int32, Int64)", refused.Parts[2]);
+        Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
+        Assert.Equal("Sort: the operator", refused.Parts[4]);
+        Assert.Contains("- Sort", refused.Message);
+    }
+
+    [Fact]
+    public void AColumnOfATypeNotHeld_IsRefusedOnlyWhereItIsRead()
+    {
+        Schema schema = new([new Field("a", Int32Type.Default, true), new Field("list", new ListType(Int32Type.Default), true)], null);
+        MemoryBatchSource source = new("nested", schema, []);
+        Assert.Empty(Tables.Run(Project(Scan(source.Schema), ("a", Col("a"))), source));
+        string whole = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Scan(source.Schema), [SourceBinding.NewTable(source)])).Message;
+        Assert.Contains("column 'list' of type List<Int32>", whole);
+        LogicalPlan read = Project(Scan(source.Schema), ("n", ScalarExpr.NewUnary(UnaryOp.IsNull, Col("list"))));
+        // A column the source does not have.
+        LogicalPlan missing = Scan(LogicalSchema.OfFields([Tuple.Create("b", LogicalTypes.Int32)]));
+        Assert.Contains("the source 'nested' has no column 'b'", Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(missing, [SourceBinding.NewTable(source)])).Message);
+        Assert.Contains("column 'list'", Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(read, [SourceBinding.NewTable(source)])).Message);
+    }
+
+    [Fact]
+    public void AnEmptyPlan_AndAPlanWithoutColumns()
+    {
+        Assert.Empty(Tables.Run(WithColumns(LogicalPlan.NewEmpty(Tables.Schema), ("x", Bin(BinaryOp.Add, Col("I"), Int(1)))), new MemoryBatchSource("none", new Schema([], null), [])));
+        Row[] rows = [.. Enumerable.Range(0, 130).Select(static i => new Row(i, null, null, null, null, null, null, null, null, null, null, null))];
+        // No column is read, one literal comes on every row.
+        List<object?[]> ones = WithRows(new Random(2), rows, source => Tables.Run(Project(Scan(), ("one", Int(1)), ("text", Lit(LiteralValue.NewString("longer than twelve")))), source));
+        Assert.Equal(130, ones.Count);
+        Assert.All(ones, static r => Assert.Equal([1, "longer than twelve"], r));
+    }
+
+    /// <summary>Every type a block holds, through a filter, a null replaced and a conditional, into the result.</summary>
+    [Fact]
+    public async Task EveryTypeHeld_GoesThrough()
+    {
+        IArrowType[] types =
+        [
+            NullType.Default, BooleanType.Default, Int8Type.Default, UInt8Type.Default, Int16Type.Default, UInt16Type.Default, Int32Type.Default, UInt32Type.Default,
+            Int64Type.Default, UInt64Type.Default, HalfFloatType.Default, FloatType.Default, DoubleType.Default, Date32Type.Default, Date64Type.Default,
+            new Time32Type(TimeUnit.Second), new Time64Type(TimeUnit.Nanosecond), new TimestampType(TimeUnit.Millisecond, "UTC"), DurationType.Microsecond, new Decimal128Type(20, 3),
+            StringType.Default, BinaryType.Default, StringViewType.Default, BinaryViewType.Default, new FixedSizeBinaryType(5),
+        ];
+        Schema schema = new([new Field("n", Int32Type.Default, false), .. types.Select(static (t, i) => new Field($"c{i}", t, true))], null);
+        using NativeStructBuilder rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
+        const int Count = 200;
+        for (int i = 0; i < Count; i++)
+        {
+            ((NativeFixedWidthBuilder<int>)rows.Children[0]).Append(i);
+            foreach (NativeColumnBuilder column in rows.Children.AsSpan(1))
+            {
+                if (i % 3 == 0) column.AppendNull();
+                else column.AppendDefault();
+            }
+        }
+        rows.EndStructs(Count);
+        using RecordBatch batch = rows.ExportBatch(schema);
+        MemoryBatchSource source = new("types", schema, [batch]);
+        LogicalPlan plan = LogicalPlan.NewFilter(Scan(source.Schema), Bin(BinaryOp.GtEq, Col("n"), Int(100)));
+        plan = Project(plan, [("n", Col("n")), .. types.Select(static (_, i) => ($"kept{i}", Col($"c{i}"))),
+            .. types.Select(static (_, i) => ($"chosen{i}", ScalarExpr.NewConditional(Bin(BinaryOp.Lt, Col("n"), Int(150)), Col($"c{i}"), Lit(LiteralValue.NewNull(LogicalTypes.Null)))))]);
+        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)]);
+        using IArrowArrayStream stream = query.Execute();
+        using RecordBatch result = (await stream.ReadNextRecordBatchAsync())!;
+        Assert.Equal(100, result.Length);
+        for (int c = 0; c < types.Length; c++)
+        {
+            IArrowType expected = types[c] switch { StringType => StringViewType.Default, BinaryType => BinaryViewType.Default, var t => t };
+            foreach (var (at, rowsWith) in ((int, int)[])[(1 + c, 100), (1 + types.Length + c, 50)])
+            {
+                IArrowArray column = result.Column(at);
+                Assert.True(ValueTypes.Same(expected, column.Data.DataType), $"{types[c].Name} came as {column.Data.DataType.Name}");
+                for (int i = 0; i < 100; i++) Assert.Equal(types[c] is NullType || i >= rowsWith || (i + 100) % 3 == 0, column.IsNull(i));
+            }
+        }
+        Assert.Null(await stream.ReadNextRecordBatchAsync());
+    }
+
+    [Fact]
+    public void AFilterOnANull_KeepsNothing()
+    {
+        ScalarExpr nothing = Lit(LiteralValue.NewNull(LogicalTypes.Null));
+        Row[] rows = [new Row(1, null, null, null, null, null, null, null, true, null, null, null)];
+        foreach (ScalarExpr predicate in (ScalarExpr[])[nothing, Lit(LiteralValue.NewNull(LogicalTypes.Boolean)), ScalarExpr.NewCoalesce(ListModule.OfArray([nothing, nothing]))])
+            Assert.Empty(WithRows(new Random(3), rows, source => Tables.Run(LogicalPlan.NewFilter(Scan(), predicate), source)));
+    }
+
+    [Fact]
+    public void ASourceThatBreaksItsWord_IsNamed()
+    {
+        Int64Array wrong = new Int64Array.Builder().Append(1).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        Schema declared = new([new Field("a", Int32Type.Default, true)], null);
+        using RecordBatch batch = new(declared, [wrong], 1);
+        MemoryBatchSource source = new("liar", declared, [batch]);
+        var error = Assert.Throws<InvalidDataException>(() => Tables.Run(Scan(source.Schema), source));
+        Assert.Contains("'liar' gave column 'a' as int64, not int32", error.Message);
+    }
+}

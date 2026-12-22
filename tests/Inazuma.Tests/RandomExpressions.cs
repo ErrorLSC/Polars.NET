@@ -1,0 +1,103 @@
+using Kaminari.Samidare.IR;
+using Microsoft.FSharp.Collections;
+
+namespace Inazuma.Tests;
+
+/// <summary>Random well-typed expressions of the IR over named columns: everything they are made of the engine must run.</summary>
+internal sealed class RandomExpressions(Random random)
+{
+    private static readonly LogicalType[] Integers = [LogicalTypes.Int32, LogicalTypes.Int64, LogicalTypes.Int16, LogicalTypes.UInt32];
+    private static readonly LogicalType[] Floats = [LogicalTypes.Float32, LogicalTypes.Float64];
+    private static readonly BinaryOp[] Comparisons = [BinaryOp.Eq, BinaryOp.NotEq, BinaryOp.Lt, BinaryOp.LtEq, BinaryOp.Gt, BinaryOp.GtEq, BinaryOp.EqMissing, BinaryOp.NotEqMissing];
+
+    private T Any<T>(IReadOnlyList<T> values) => values[random.Next(values.Count)];
+
+    private static ScalarExpr Lit(LiteralValue value) => ScalarExpr.NewLiteral(value);
+
+    /// <summary>An expression of the type of any of the columns.</summary>
+    public ScalarExpr Of(IReadOnlyList<(string Name, LogicalType Type)> columns, int depth) => Of(random.Next(3) == 0 ? LogicalTypes.Boolean : Any(columns).Type, columns, depth);
+
+    public ScalarExpr Of(LogicalType type, IReadOnlyList<(string Name, LogicalType Type)> columns, int depth)
+    {
+        ScalarExpr Sub(LogicalType t) => Of(t, columns, depth - 1);
+        if (depth <= 0 || random.Next(5) == 0) return Leaf(type, columns);
+        if (random.Next(4) == 0)
+        {
+            return random.Next(2) == 0
+                ? ScalarExpr.NewConditional(Sub(LogicalTypes.Boolean), Sub(type), Sub(type))
+                : ScalarExpr.NewCoalesce(ListModule.OfSeq(Enumerable.Range(0, random.Next(1, 4)).Select(_ => Sub(type)).ToArray()));
+        }
+        if (type.Equals(LogicalTypes.Boolean)) return Predicate(columns, depth);
+        bool floating = Floats.Contains(type);
+        if (!floating && !Integers.Contains(type)) return Leaf(type, columns);
+        return random.Next(6) switch
+        {
+            0 when !type.Equals(LogicalTypes.UInt32) => ScalarExpr.NewUnary(UnaryOp.Negate, Sub(type)),
+            1 => ScalarExpr.NewCast(Sub(floating && random.Next(2) == 0 ? Any(Floats) : Any(Integers)), type, false),
+            2 => ScalarExpr.NewBinary(BinaryOp.Modulo, Sub(type), Sub(type)),
+            3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : BinaryOp.TruncatedDivide, Sub(type), Sub(type)),
+            _ => ScalarExpr.NewBinary(Any<BinaryOp>([BinaryOp.Add, BinaryOp.Subtract, BinaryOp.Multiply]), Sub(type), Sub(type)),
+        };
+    }
+
+    private ScalarExpr Predicate(IReadOnlyList<(string Name, LogicalType Type)> columns, int depth)
+    {
+        ScalarExpr Sub(LogicalType t) => Of(t, columns, depth - 1);
+        ScalarExpr Bool() => Sub(LogicalTypes.Boolean);
+        LogicalType any = Any(columns).Type;
+        switch (random.Next(10))
+        {
+            case 0: return ScalarExpr.NewBinary(BinaryOp.And, Bool(), Bool());
+            case 1: return ScalarExpr.NewBinary(BinaryOp.Or, Bool(), Bool());
+            case 2: return ScalarExpr.NewUnary(UnaryOp.Not, Bool());
+            case 3: return ScalarExpr.NewBinary(BinaryOp.Xor, Bool(), Bool());
+            case 4: return ScalarExpr.NewUnary(random.Next(2) == 0 ? UnaryOp.IsNull : UnaryOp.IsNotNull, Sub(any));
+            case 5: return ScalarExpr.NewUnary(UnaryOp.IsNan, Sub(Any(Floats)));
+            case 6:
+            {
+                LogicalType type = Any<LogicalType>([.. Integers, LogicalTypes.String]);
+                LiteralValue[] values = [.. Enumerable.Range(0, random.Next(1, 12)).Select(_ => Literal(type, 0.1))];
+                return ScalarExpr.NewInList(Sub(type), InListSource.NewLiterals(ListModule.OfArray(values)), random.Next(2) == 0, random.Next(2) == 0);
+            }
+            case 7:
+            {
+                ScalarExpr text = Sub(LogicalTypes.String), piece = Lit(LiteralValue.NewString(Any<string>(["", "a", "b", "long", "thirteen byte", "w"])));
+                return random.Next(3) switch
+                {
+                    0 => ScalarExpr.NewBinary(BinaryOp.StartsWith, text, piece),
+                    1 => ScalarExpr.NewBinary(BinaryOp.EndsWith, text, piece),
+                    _ => ScalarExpr.NewFunction(ScalarFunction.StrContains, ListModule.OfArray([text, piece, Lit(LiteralValue.NewBool(true))]), LogicalTypes.Boolean),
+                };
+            }
+            default:
+            {
+                // Integers compare across widths, Float32 with Float64.
+                LogicalType left = any, right = Integers.Contains(any) ? Any(Integers) : Floats.Contains(any) ? Any(Floats) : any;
+                return ScalarExpr.NewBinary(Any(Comparisons), Sub(left), Sub(right));
+            }
+        }
+    }
+
+    private ScalarExpr Leaf(LogicalType type, IReadOnlyList<(string Name, LogicalType Type)> columns)
+    {
+        (string Name, LogicalType Type)[] same = [.. columns.Where(c => c.Type.Equals(type))];
+        return same.Length > 0 && random.Next(4) != 0 ? ScalarExpr.NewColumn(Any(same).Name) : Lit(Literal(type, 0.2));
+    }
+
+    private LiteralValue Literal(LogicalType type, double nulls)
+    {
+        int small = random.Next(-3, 4);
+        return random.NextDouble() < nulls ? LiteralValue.NewNull(type)
+            : type.Equals(LogicalTypes.Int32) ? LiteralValue.NewInt32(small)
+            : type.Equals(LogicalTypes.Int64) ? LiteralValue.NewInt64(small)
+            : type.Equals(LogicalTypes.Int16) ? LiteralValue.NewInt16((short)small)
+            : type.Equals(LogicalTypes.UInt32) ? LiteralValue.NewUInt32((uint)Math.Abs(small))
+            : type.Equals(LogicalTypes.Float32) ? LiteralValue.NewFloat32(random.Next(8) == 0 ? float.NaN : small / 2f)
+            : type.Equals(LogicalTypes.Float64) ? LiteralValue.NewFloat64(random.Next(8) == 0 ? double.NaN : small / 2.0)
+            : type.Equals(LogicalTypes.String) ? LiteralValue.NewString(Any<string>(["", "a", "thirteen byte", "a value too long for a view"]))
+            : type.Equals(LogicalTypes.Boolean) ? LiteralValue.NewBool(small > 0)
+            : type.Equals(LogicalTypes.Date) ? LiteralValue.NewDate(new DateOnly(1970, 1, 1).AddDays(small))
+            : type.Equals(LogicalTypes.Datetime) ? LiteralValue.NewDateTime(DateTime.UnixEpoch.AddMicroseconds(small))
+            : LiteralValue.NewNull(type); // a decimal literal has a scale of its own
+    }
+}

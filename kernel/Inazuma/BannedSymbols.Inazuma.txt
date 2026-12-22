@@ -1,0 +1,5 @@
+N:System.Reflection;No reflection in the engine: it runs under Native AOT, where members may be trimmed and generic code cannot be made at run time
+N:System.Linq.Expressions;The engine compiles plans into steps over precompiled kernels, never into expression trees or IL
+M:System.Type.MakeGenericType(System.Type[]);Native AOT cannot make generic code at run time: dispatch with ValueTypes.Visit and an INumericVisitor
+M:System.Type.GetType(System.String);No reflection in the engine
+T:System.Activator;No reflection in the engine
