@@ -64,9 +64,11 @@ public partial class LinqArchitectureTests
     [Trait("Architecture", "LinqLayering")]
     public void Projects_Follow_The_Dependency_Direction()
     {
-        // The source generator is packed with Sazanami, not referenced by its assembly, and stands on none of the projects.
-        Assert.Equal(["Sazanami.Generators"], ProjectReferences("kernel", "Sazanami", "Sazanami.csproj"));
+        // The source generator and the code fixes are packed with Sazanami, not referenced by its assembly, and stand on
+        // none of the projects.
+        Assert.Equal(["Sazanami.Generators", "Sazanami.CodeFixes"], ProjectReferences("kernel", "Sazanami", "Sazanami.csproj"));
         Assert.Empty(ProjectReferences("kernel", "Sazanami.Generators", "Sazanami.Generators.csproj"));
+        Assert.Empty(ProjectReferences("kernel", "Sazanami.CodeFixes", "Sazanami.CodeFixes.csproj"));
         Assert.Equal(["Sazanami"], ProjectReferences("kernel", "Samidare", "Samidare.fsproj"));
         // Core hosts the LINQ provider, the compiler's Polars backend: it reaches the compiler through its facade.
         Assert.Equal(["Sazanami", "Samidare", "Seseragi.Lakehouse", "Seseragi.Files"], ProjectReferences("kernel", "Polars.NET.Core", "Polars.NET.Core.csproj"));
