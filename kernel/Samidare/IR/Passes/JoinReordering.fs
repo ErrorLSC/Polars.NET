@@ -168,7 +168,8 @@ module internal JoinReordering =
             column name
             |> Option.bind (fun statistics ->
                 match statistics.Min |> Option.bind literalNumber, statistics.Max |> Option.bind literalNumber with
-                | Some low, Some high -> Some(statistics, low, high)
+                // A bound may be an infinity, which no share is a part of.
+                | Some low, Some high when Double.IsFinite(high - low) -> Some(statistics, low, high)
                 | _ -> None)
         let ranged = conjuncts |> List.choose tryBound |> List.filter (fun (name, _, _) -> (spans name).IsSome)
         let rangeShares =
