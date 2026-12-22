@@ -39,7 +39,7 @@ internal sealed class PlanBinder
         ExpressionBinder expressions = binder._expressions;
         int[] output = [.. result.Columns.Select(static c => c.Register)];
         Pipeline pipeline = Pipeline.Pruned(new(binder._source, [.. binder._columns], [.. expressions.Steps], output, [.. expressions.Literals],
-            expressions.Registers, expressions.Predicates, [.. binder._limits]));
+            expressions.Registers, expressions.Predicates, [.. binder._limits]), expressions.StorageOf);
         return (pipeline, new Schema([.. result.Columns.Select(c => new Field(c.Name, ResultType(expressions.TypeOf(c.Register)), true))], null));
     }
 

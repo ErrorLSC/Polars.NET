@@ -2,9 +2,11 @@ using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma;
+using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Microsoft.FSharp.Collections;
 using Seseragi.Files.Tests;
@@ -128,7 +130,7 @@ public sealed class PlanTests
             Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
             var (plan, model) = (Scan(), Start(rows));
             for (int step = random.Next(1, 5); step > 0; step--) (plan, model) = Grow(random, plan, model);
-            EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(2) == 0 ? 1 : 65536);
+            EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
             string What() => $"round {round}, {options}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
             try
@@ -213,6 +215,39 @@ public sealed class PlanTests
         var (pipeline, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]);
         Assert.Equal(["I"], pipeline.Columns.Select(static c => c.Name));
         Assert.Equal(2, pipeline.Steps.Length); // the sum and the conditional
+    }
+
+    /// <summary>Rows are left out before the next filter when that one is dear and few columns are carried.</summary>
+    [Fact]
+    public void AFilter_CompactsForWhatComesNext()
+    {
+        ScalarExpr first = Bin(BinaryOp.Lt, Col("I"), Int(5)), cheap = Bin(BinaryOp.Lt, Col("I"), Int(3));
+        ScalarExpr search = ScalarExpr.NewFunction(ScalarFunction.StrContains, ListModule.OfArray([Col("T"), Lit(LiteralValue.NewString("a")), Lit(LiteralValue.NewBool(true))]), LogicalTypes.Boolean);
+        LogicalPlan Filters(params ScalarExpr[] predicates) => predicates.Aggregate(Scan(), LogicalPlan.NewFilter);
+        (string, ScalarExpr)[] one = [("I", Col("I"))];
+
+        Assert.Equal([NextUse.Filter, NextUse.Result], Steps(Project(Filters(first, cheap), one)).Select(static s => s.Next));
+        Assert.True(Share(Steps(Project(Filters(first, cheap), one))) < 0.2);
+        double narrow = Share(Steps(Project(Filters(first, search), one))), wide = Share(Steps(Filters(first, search)));
+        Assert.InRange(narrow, 0.6, 1);
+        Assert.InRange(wide, 0.1, narrow - 0.2);
+        // The entries of a dictionary are searched once: its rows are cheap.
+        Assert.True(Share(Steps(Project(Filters(first, search), one)), BlockEncoding.Dictionary) < 0.15);
+        // Every filter up to the next value computed counts; the ones behind it do not.
+        Assert.True(Share(Steps(Project(Filters(first, cheap, search), one))) > narrow);
+        SelectingStep[] steps = Steps(LogicalPlan.NewFilter(WithColumns(Filters(first, cheap), ("x", Bin(BinaryOp.Add, Col("L"), Col("L")))), search));
+        Assert.Equal([NextUse.Filter, NextUse.Values, NextUse.Result], steps.Select(static s => s.Next));
+        Assert.True(Share(steps) < 0);
+        // A limit in between looks at no value.
+        steps = Steps(Project(LogicalPlan.NewLimit(Filters(first), 0, 7), ("x", Bin(BinaryOp.Add, Col("L"), Col("L")))));
+        Assert.Equal([NextUse.Values, NextUse.Values], steps.Select(static s => s.Next));
+
+        // The share the first filter goes by, all columns coming in one encoding.
+        static double Share(SelectingStep[] steps, BlockEncoding encoding = BlockEncoding.Flat) =>
+            steps[0].CompactBeforeFilter([.. Enumerable.Repeat(new ColumnBlock { Encoding = encoding }, 100)]);
+
+        static SelectingStep[] Steps(LogicalPlan plan) =>
+            [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Pipeline.Steps.OfType<SelectingStep>()];
     }
 
     [Fact]

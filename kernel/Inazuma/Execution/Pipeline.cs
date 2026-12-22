@@ -26,23 +26,31 @@ internal sealed record Pipeline(
 {
     /// <summary>
     /// The pipeline without what the result does not need: steps whose register no one reads, source columns no step
-    /// reads; and with each filter and limit told what comes after it.
+    /// reads; and with each filter and limit told what comes after it. <paramref name="storageOf"/> says how a register's
+    /// values are stored.
     /// </summary>
-    public static Pipeline Pruned(Pipeline whole)
+    public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf)
     {
         HashSet<int> live = [.. whole.Output];
         List<Step> steps = [];
-        bool computes = false;
+        NextUse next = NextUse.Result;
+        PredicateProgram[] filters = []; // those that come before anything else is computed
         foreach (Step step in whole.Steps.Reverse())
         {
             if (step.Writes >= 0 && !live.Remove(step.Writes)) continue;
             if (step is SelectingStep selecting)
             {
                 selecting.Live = [.. live.Order()];
-                selecting.ComputesNext = computes;
-                computes = false;
+                selecting.Next = next;
+                selecting.Copies = live.Sum(r => storageOf(r) is StorageType.Int128 or StorageType.Views ? 2.0 : 1);
+                if (next == NextUse.Filter) selecting.Filters = filters;
+                if (step is FilterStep filter)
+                {
+                    filters = next == NextUse.Filter ? [filter.Predicate, .. filters] : [filter.Predicate];
+                    next = NextUse.Filter;
+                }
             }
-            else computes |= step.Computes;
+            else if (step.Computes) next = NextUse.Values;
             live.UnionWith(step.Reads);
             steps.Add(step);
         }

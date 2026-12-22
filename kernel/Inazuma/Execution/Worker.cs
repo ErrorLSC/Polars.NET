@@ -104,9 +104,9 @@ internal sealed unsafe class Worker : IDisposable
 
     /// <summary>
     /// Keeps, of the rows kept so far, those of <paramref name="mask"/> (which it may change) for the steps after
-    /// <paramref name="by"/>: compacted at once when values are computed from them next and they are few enough
-    /// (<see cref="EngineOptions.CompactBelow"/>). Else the block goes on whole: another filter would copy the rows
-    /// again, and the result takes the rows kept as it copies them.
+    /// <paramref name="by"/>: compacted at once when they are few enough for what is done with them next
+    /// (<see cref="EngineOptions.CompactBelow"/>, <see cref="SelectingStep.CompactBeforeFilter"/>). Else the block goes on
+    /// whole, with the rows kept as a selection.
     /// </summary>
     public void Keep(Span<ulong> mask, SelectingStep by)
     {
@@ -114,7 +114,13 @@ internal sealed unsafe class Worker : IDisposable
         Kept = Masks.Count(mask);
         if (Kept == Length || Kept == 0) return;
         fixed (ulong* rows = mask) _selection = rows; // scratch: native memory, whose address holds
-        if (by.ComputesNext && Kept <= _options.CompactBelow * Length) Compact(by.Live);
+        double most = by.Next switch
+        {
+            NextUse.Values => _options.CompactBelow,
+            NextUse.Filter => _options.CompactBeforeFilter ?? by.CompactBeforeFilter(Registers),
+            _ => 0,
+        };
+        if (Kept <= most * Length) Compact(by.Live);
     }
 
     // The registers without the rows not kept (one named twice is compacted once: it then has fewer rows).

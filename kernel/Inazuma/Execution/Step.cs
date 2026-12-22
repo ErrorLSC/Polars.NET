@@ -28,6 +28,21 @@ internal sealed class PredicateProgram(FilterProgram program, int[] inputs, int 
 {
     public int[] Inputs => inputs;
 
+    private readonly double _cost = program.Cost;
+
+    /// <summary>
+    /// What a row costs (<see cref="FilterProgram.Cost"/>) with its columns as they come in <paramref name="registers"/>:
+    /// the entries of a dictionary are tested once, not for each block, and its rows only looked up.
+    /// </summary>
+    public double Cost(ColumnBlock[] registers)
+    {
+        foreach (int input in inputs)
+        {
+            if (registers[input].Encoding == BlockEncoding.Dictionary) return Math.Min(_cost, 0.3 * inputs.Length);
+        }
+        return _cost;
+    }
+
     /// <summary>The rows of the block where the predicate is true, and those where it is false.</summary>
     public void Outcomes(Worker worker, out Span<ulong> isTrue, out Span<ulong> isFalse)
     {
@@ -110,20 +125,53 @@ internal sealed class CoalesceStep(int target, int[] values, StorageType storage
     }
 }
 
+/// <summary>What is done next with the rows a step kept: whether it pays to leave the others out of the registers.</summary>
+internal enum NextUse
+{
+    /// <summary>They go to the result, which takes them as it copies them.</summary>
+    Result,
+
+    /// <summary>Another filter looks at them, and leaves some out in turn.</summary>
+    Filter,
+
+    /// <summary>Values are computed from them.</summary>
+    Values,
+}
+
 /// <summary>A step that keeps some of the rows. What comes after it is set once the pipeline is whole.</summary>
 internal abstract class SelectingStep : Step
 {
     /// <summary>The registers read after this step.</summary>
     public int[] Live { get; set; } = [];
 
-    /// <summary>Whether values are computed before rows are selected again: on the rows kept alone when they are few.</summary>
-    public bool ComputesNext { get; set; }
+    /// <summary>What the rows kept are for (a limit in between does not count: it looks at no value).</summary>
+    public NextUse Next { get; set; }
+
+    /// <summary>The filters that come before anything else is computed.</summary>
+    public PredicateProgram[] Filters { get; set; } = [];
+
+    /// <summary>What copying a row of <see cref="Live"/> costs, in copies of an 8-byte value.</summary>
+    public double Copies { get; set; }
+
+    /// <summary>
+    /// When filters come next: the share of the rows at or below which it is less work to leave the others out first. Of
+    /// n rows k are kept: compacting copies the k in every column read later, looking for them among the n (a tenth of a
+    /// copy each); the filters are then spared n - k rows. The last filter's rows are copied either way.
+    /// </summary>
+    public double CompactBeforeFilter(ColumnBlock[] registers)
+    {
+        double filters = 0;
+        foreach (PredicateProgram filter in Filters) filters += filter.Cost(registers);
+        return (filters - 0.1 * Copies) / (filters + Copies);
+    }
 }
 
 /// <summary>Keeps the rows where a predicate is true.</summary>
 internal sealed class FilterStep(PredicateProgram predicate) : SelectingStep
 {
     public override IEnumerable<int> Reads => predicate.Inputs;
+
+    public PredicateProgram Predicate => predicate;
 
     public override void Run(Worker worker)
     {

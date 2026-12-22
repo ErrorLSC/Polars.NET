@@ -38,8 +38,11 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   product of the unscaled values, and a step that cannot fail needs no guard.
 * **Constants** (`0.06 - 0.01`, a cast literal, a date moved by an interval) are computed when the plan is bound
   (`Constants`), so that a filter compares with a literal.
-* **Selections.** A filter's rows are compacted at once when values are computed from them next and few enough are kept
-  (`EngineOptions.CompactBelow`); else the block goes on whole, with the rows kept as a mask.
+* **Selections.** A filter's rows are compacted at once when that saves work: when values are computed from them next and
+  few enough are kept (`EngineOptions.CompactBelow`), or when the filters after it cost more on the rows left out than
+  copying the columns read later (`SelectingStep.CompactBeforeFilter` weighs `FilterProgram.Cost` against them, for the encodings of the block at hand).
+  Else the block goes on whole, with the rows kept as a mask. A comparison of numbers is not worth a copy; a search in
+  strings nearly always is, unless they come as a dictionary, whose entries are tested once.
 * **A pipeline is immutable; all that changes is a `Worker`'s**, so a query may run many times at once.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit.
 

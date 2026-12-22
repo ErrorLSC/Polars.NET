@@ -49,6 +49,9 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     public IArrowType TypeOf(int register) => _registers[register].Type;
 
+    /// <summary>How a register's blocks store its values.</summary>
+    public StorageType StorageOf(int register) => _registers[register].Storage;
+
     /// <summary>A new register for a column of the source.</summary>
     public int Column(string name, IArrowType type) => Add(type, ScalarExpr.NewColumn(name), null, type is Decimal128Type d ? d.Precision : 0);
 
