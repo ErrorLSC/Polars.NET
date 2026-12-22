@@ -29,6 +29,7 @@ is internal; the public API is in the parent folder.
 | `JsonDocumentInput.cs` | `JsonDocumentInput`: a document cut into units of whole top-level array elements, in parallel (in place, or over segments read at offsets) or in order (a stream) |
 | `JsonDecode.cs` | `JsonDecode` (a unit of lines or of document elements into batches; the inference's walk over a document's unit), `JsonDecodeSettings` (the columns, batch size, strictness, columns passed over, the builders), `JsonElements` (a document's start, commas and end checked), `JsonUnit`, `UnitError`, `JsonLines` |
 | `JsonColumns.cs` | `JsonColumn` (`For`: the decoder of a type; mismatches, refusals, unescaped text) and a decoder per type; `JsonColumnContext` (errors ignored, strictness, names ignoring case, the unit's scratch), `JsonScratch` (the native block a unit's decoders unescape into), `JsonNames` (field names looked up by their bytes, shared by threads); the metadata keys of typed rows' columns (`GuidKey`, `EntriesKey`, `EnumKey`) |
+| `JsonSample.cs` | `JsonSample`: a unit's records taken in apart, for an inference from many units side by side |
 | `JsonInference.cs` | `JsonShape`: what the values of a column, a struct field or a list's items held, merged and resolved to Arrow types |
 
 ## Decoding a unit
@@ -80,8 +81,17 @@ its values: nulls, booleans, integers, integers beyond Int64, floats, strings, o
 appearance: an object with more fields than known so far gives its order, the fields it lacks after them), arrays (their
 items). The kinds resolve as the engine resolves them: integers with floats Float64, anything with strings String,
 nulls alone Null, objects a struct of every field, arrays a list; other mixes are refused, naming the column and what it
-held. A number beyond Int128, or beyond Float64, is refused as it is read. A dataset merges its files' shapes
-(`Merge`) as if they were read one after another, and can take fields equal ignoring case as one.
+held. A number beyond Int128, or beyond Float64, is refused as it is read.
+
+A sample of many units is taken in side by side: the first unit into the columns' shape, each one after it into a shape
+of its own (`JsonSample`), merged in input order. Only a new field can change the fields' order, so a unit is merged when
+the columns' shape knows every field it holds, at any depth (`JsonShape.Covers`). A unit that brings a field, holds a
+failure or the sample's end is walked in order instead: the columns, their order and the failures are those of the
+records taken in one by one. Units are started only as far as the sample surely reaches, and after several units in a row
+that bring fields the rest is walked in order.
+
+A dataset merges its files' shapes (`Merge`) as if they were read one after another, and can take fields equal ignoring
+case as one.
 
 ## Documents cut into units
 

@@ -268,61 +268,101 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         return new Schema([new Field(rowIndex, Int64Type.Default, nullable: false), .. delivered.FieldsList], delivered.Metadata);
     }
 
-    // The columns of the first records (all of them without a length), every record taken in in input order (as
-    // dataframe engines fold record types: the fields' order depends on it, so units are not walked apart and merged).
+    // The columns of the first records (all of them without a length), as if every record were taken in in input order (as
+    // dataframe engines fold record types: the fields' order depends on it).
     // A document without elements (or of empty objects only) has no columns.
     private static async ValueTask<Schema> InferAsync(TextUnits input, JsonReadOptions options, bool useAsync, CancellationToken ct)
     {
         using var root = new JsonShape("");
         bool document = options.Format == JsonFormat.Document;
-        await ObserveAsync(root, input, document, options.InferSchemaLength, useAsync, ct).ConfigureAwait(false);
+        await ObserveAsync(root, input, document, options.InferSchemaLength, options.MaxDegreeOfParallelism, options.UnitBytes,
+            useAsync, aheadAsync: useAsync, ct).ConfigureAwait(false);
         if (root.Records == 0 && !document) throw new JsonFormatException("The input holds no records to infer the columns from (give a schema).");
         return new Schema(root.Columns(options.ViewTypes), null);
     }
 
     /// <summary>
     /// Takes the first <paramref name="records"/> records of <paramref name="input"/> (all when null) into
-    /// <paramref name="root"/>, in input order; errors name the line (and the array index) in the input.
+    /// <paramref name="root"/>, as in input order; errors name the line (and the array index) in the input. Units after the
+    /// first are taken in apart, side by side, and merged in order when they bring no new field (merging them then changes
+    /// no field's place); a unit that brings one, holds a failure or the sample's end is walked in order.
     /// </summary>
-    internal static async ValueTask ObserveAsync(JsonShape root, TextUnits input, bool document, int? records, bool useAsync, CancellationToken ct)
+    /// <remarks>
+    /// <paramref name="threads"/> units of about <paramref name="unitBytes"/> are taken in at once at most.
+    /// <paramref name="aheadAsync"/>: whether those side by side are awaited, as <paramref name="useAsync"/> says, or always
+    /// for a source whose reads wait on the network (blocking work items only over reads that complete where they are made).
+    /// </remarks>
+    internal static async ValueTask ObserveAsync(JsonShape root, TextUnits input, bool document, int? records, int threads, int unitBytes, bool useAsync,
+        bool aheadAsync, CancellationToken ct)
     {
         long before = root.Records, lines = 0, limit = records is int count ? before + count : long.MaxValue;
-        for (int i = 0; root.Records < limit && (input.Count < 0 || i < input.Count); i++)
+        long densest = 0; // the most records a unit held
+        int first = 0, refused = 0; // the unit of the window's item 0; the units in a row that brought new fields
+        OrderedWindow<JsonSample>? ahead = null;
+        try
         {
-            using TextUnitBytes? bytes = await input.GetAsync(i, useAsync, ct).ConfigureAwait(false);
-            if (bytes is null) break;
-            long taken = root.Records;
-            var (unitLines, error) = document ? JsonDecode.ObserveDocument(root, bytes, limit) : Walk(root, bytes, limit);
-            if (error is not null) throw error.At(lines, taken - before);
-            lines += unitLines;
+            for (int i = 0; root.Records < limit && (input.Count < 0 || i < input.Count); i++)
+            {
+                long taken = root.Records;
+                if (Ahead(i) is { } window)
+                {
+                    using JsonSample sample = aheadAsync ? await window.TakeAsync(i - first).ConfigureAwait(false) : window.Take(i - first);
+                    if (sample.End) break;
+                    if (sample.Shape is { } shape && shape.Records <= limit - taken)
+                    {
+                        if (root.Covers(shape))
+                        {
+                            root.Merge(shape);
+                            lines += sample.Lines;
+                            densest = Math.Max(densest, shape.Records);
+                            refused = 0;
+                            continue;
+                        }
+                        refused++;
+                    }
+                }
+                using TextUnitBytes? bytes = await input.GetAsync(i, useAsync, ct).ConfigureAwait(false);
+                if (bytes is null) break;
+                var (unitLines, error) = JsonDecode.Observe(root, bytes, document, limit);
+                if (error is not null) throw error.At(lines, taken - before);
+                lines += unitLines;
+                densest = Math.Max(densest, root.Records - taken);
+            }
+        }
+        finally
+        {
+            if (ahead is not null) await ahead.DisposeAsync().ConfigureAwait(false);
+        }
+
+        // The window unit i is taken from, the units after it started as far as the sample surely reaches (none past it: a
+        // stream is not read for them); null: the unit is walked in order (the first ones, a sample about to end, one
+        // thread, or records whose fields keep changing: each unit would be walked twice).
+        OrderedWindow<JsonSample>? Ahead(int i)
+        {
+            long left = limit - root.Records;
+            if (threads < 2 || refused >= RefusedInARow || densest == 0 || left < densest) return null;
+            if (ahead is null)
+            {
+                first = i;
+                ahead = new OrderedWindow<JsonSample>(0, (item, token) => SampleAsync(first + item, token), threads, _ => unitBytes, 2L * threads * unitBytes, aheadAsync, ct);
+            }
+            // Units walked in order since the last one taken: the window is behind for good.
+            else if (ahead.Next != i - first) return null;
+            long end = i + Math.Min(left / densest, 2L * threads);
+            ahead.Grow((int)(input.Count < 0 ? end : Math.Min(end, input.Count)) - first);
+            return ahead;
+        }
+
+        // A stream's read is not cancelled with the window: the units after the sample are still to be read from it.
+        async ValueTask<JsonSample> SampleAsync(int index, CancellationToken token)
+        {
+            using TextUnitBytes? unit = await input.GetAsync(index, aheadAsync, input.ReadOnce ? ct : token).ConfigureAwait(false);
+            return JsonSample.Of(unit, document, root.Apart());
         }
     }
 
-    // A unit's records taken in, up to the limit: the unit's lines read, or its failure.
-    private static (int Lines, UnitError? Error) Walk(JsonShape root, TextUnitBytes bytes, long limit)
-    {
-        ReadOnlySpan<byte> data = JsonLines.WithoutMark(bytes.Memory.Span, bytes.FileStart);
-        var reader = JsonTokenReader.Lines(data);
-        int start = 0;
-        bool read = false;
-        try
-        {
-            while (root.Records < limit && reader.NextRecord())
-            {
-                read = true;
-                start = reader.BytesConsumed;
-                if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new JsonFormatException(JsonLines.OneObject);
-                root.ObserveObject(ref reader);
-                if (reader.Read()) throw new JsonFormatException(JsonLines.OneObject);
-                root.Records++;
-            }
-            return (read || root.Records < limit ? reader.Line : 0, null);
-        }
-        catch (Exception e) when (e is JsonSyntaxException or JsonFormatException or JsonValueException or InvalidOperationException)
-        {
-            return (reader.Line, new UnitError(reader.Line, JsonLines.OnLine(data, start, e)));
-        }
-    }
+    // The units in a row that bring new fields after which the inference goes on in order.
+    private const int RefusedInARow = 8;
 
     /// <summary>The inferred <paramref name="schema"/> with the columns <paramref name="overrides"/> names typed so (each must be one of them).</summary>
     internal static Schema Override(Schema schema, IReadOnlyDictionary<string, IArrowType> overrides)

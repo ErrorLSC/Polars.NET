@@ -56,7 +56,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, columns from every row", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, columns from every row", "csv reader, UTF-16 stream", "json reader", "json reader, columns from every record", "json dataset reader, columns from every record", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet typed reader", "parquet reader, rows filtered", "parquet reader, source not local, rows by the page index", "parquet reader, a row group in slices",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
@@ -1026,6 +1026,18 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "json reader":
                 Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using JsonReader reader = JsonReader.Open(At("w.json")); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "json reader, columns from every record":
+                Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using JsonReader reader = JsonReader.Open(At("w.json"), new JsonReadOptions { UnitBytes = 64 << 10, InferSchemaLength = null }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "json dataset reader, columns from every record": // several units of the default size
+                Written("w10.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(10 * Rows)); writer.Complete(); });
+                return () =>
+                {
+                    Assert.True(new FileInfo(At("w10.json")).Length > 5 << 20);
+                    using var dataset = JsonDataset.Open(At("w10.json"), new JsonDatasetOptions { InferSchemaLength = null });
+                    using var reader = dataset.OpenReader();
+                    Assert.Equal(10 * Rows, Count(reader.ReadBatches()));
+                };
             case "csv parse, long text" or "json parse, long text":
             {
                 // Text encoded into UTF-8 in pieces side by side (WorkGroup.For): the caller runs the pieces no helper took.

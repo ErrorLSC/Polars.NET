@@ -334,10 +334,42 @@ internal static class JsonDecode
     }
 
     /// <summary>
+    /// A unit's records taken in by the inference, up to <paramref name="limit"/> records in all: its lines, or its failure.
+    /// </summary>
+    public static (int Lines, UnitError? Error) Observe(JsonShape shape, TextUnitBytes input, bool document, long limit) =>
+        document ? ObserveDocument(shape, input, limit) : ObserveLines(shape, input, limit);
+
+    // A unit's lines taken in, up to the limit: the lines read, or its failure.
+    private static (int Lines, UnitError? Error) ObserveLines(JsonShape root, TextUnitBytes bytes, long limit)
+    {
+        ReadOnlySpan<byte> data = JsonLines.WithoutMark(bytes.Memory.Span, bytes.FileStart);
+        var reader = JsonTokenReader.Lines(data);
+        int start = 0;
+        bool read = false;
+        try
+        {
+            while (root.Records < limit && reader.NextRecord())
+            {
+                read = true;
+                start = reader.BytesConsumed;
+                if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new JsonFormatException(JsonLines.OneObject);
+                root.ObserveObject(ref reader);
+                if (reader.Read()) throw new JsonFormatException(JsonLines.OneObject);
+                root.Records++;
+            }
+            return (read || root.Records < limit ? reader.Line : 0, null);
+        }
+        catch (Exception e) when (e is JsonSyntaxException or JsonFormatException or JsonValueException or InvalidOperationException)
+        {
+            return (reader.Line, new UnitError(reader.Line, JsonLines.OnLine(data, start, e)));
+        }
+    }
+
+    /// <summary>
     /// A document's unit's elements taken in by the inference, up to <paramref name="limit"/> records in all: its
     /// newlines, or its failure.
     /// </summary>
-    public static (int Lines, UnitError? Error) ObserveDocument(JsonShape shape, TextUnitBytes input, long limit)
+    private static (int Lines, UnitError? Error) ObserveDocument(JsonShape shape, TextUnitBytes input, long limit)
     {
         ReadOnlySpan<byte> bytes = input.Memory.Span;
         long rows = 0; // the unit's elements taken in

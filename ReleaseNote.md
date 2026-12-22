@@ -21,6 +21,7 @@
 ### Changed
 
 * The error of a value that does not fit its inferred type, from `ReadCsv` and `ScanCsv`, suggests their own parameters (`dtypeOverride`, `inferSchemaLength`); it named the options of `Kaminari.Seseragi.Files`.
+* JSON columns inferred from many records (`ReadJson` with a large `inferSchemaLen`, `ScanNdjson` with a large `inferSchemaLength`, or `null` for the whole input) are inferred on several threads, as CSV's are since 1.2.1. The columns, their order and the errors are the same. Files of about 100 MB inferred from every record open in 25–80 ms instead of 100–320 ms on an 8-core desktop (warm); files whose records keep bringing new fields gain less. It takes about twice the CPU time. The default of 100 records is not affected.
 
 ### Fixed
 

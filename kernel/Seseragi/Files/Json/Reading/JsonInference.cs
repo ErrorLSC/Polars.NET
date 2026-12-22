@@ -110,6 +110,28 @@ internal sealed class JsonShape(string path, bool ignoreCase, JsonScratch? scrat
         End(known, stamp);
     }
 
+    /// <summary>A shape of the same place with nothing taken in and a scratch of its own (for another thread).</summary>
+    public JsonShape Apart() => new(path, ignoreCase);
+
+    /// <summary>
+    /// Whether every field <paramref name="other"/> holds, at any depth, is known here: taking its records in, one by one
+    /// or with <see cref="Merge"/>, then adds no field and changes no field's place.
+    /// </summary>
+    public bool Covers(JsonShape other)
+    {
+        if (other._items is { } items && !(_items?.Covers(items) ?? items.Fieldless)) return false;
+        for (int i = 0; i < other._fields.Count; i++)
+        {
+            var (name, shape) = other._fields[i];
+            int index = i < _fields.Count && name.AsSpan().SequenceEqual(_fields[i].Name) ? i : Find(name);
+            if (index < 0 || !_fields[index].Shape.Covers(shape)) return false;
+        }
+        return true;
+    }
+
+    // No field was seen here, nor in the items.
+    private bool Fieldless => _fields.Count == 0 && (_items?.Fieldless ?? true);
+
     // An object begins: its stamp, its fields' order empty.
     private int Begin()
     {

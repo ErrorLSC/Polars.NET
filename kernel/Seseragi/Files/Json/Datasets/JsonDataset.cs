@@ -217,10 +217,12 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         CancellationToken ct)
     {
         var root = new JsonShape("", options.CaseInsensitiveNames);
+        // One file at a time: its units side by side.
+        int threads = Math.Min(Environment.ProcessorCount, options.MaxRequestsInFlight ?? int.MaxValue);
         try
         {
             for (int i = 0; i < files.Length && root.Records == 0; i++)
-                await HeadAsync(root, store, options, files, versions, i, useAsync, ct).ConfigureAwait(false);
+                await HeadAsync(root, store, options, files, versions, i, threads, useAsync, ct).ConfigureAwait(false);
             return root;
         }
         catch
@@ -247,7 +249,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
                     heads[i] = head;
                     try
                     {
-                        await HeadAsync(head, store, options, files, versions, i, useAsync, token).ConfigureAwait(false);
+                        await HeadAsync(head, store, options, files, versions, i, threads: 1, useAsync, token).ConfigureAwait(false);
                     }
                     catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
                     {
@@ -265,16 +267,17 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         }
     }
 
-    // A file's first records taken into a shape; errors name the file.
+    // A file's first records taken into a shape, by so many threads; errors name the file.
     private static async ValueTask HeadAsync(JsonShape root, IFileStore store, JsonDatasetOptions options, JsonDatasetFile[] files, FileVersions versions, int index,
-        bool useAsync, CancellationToken ct)
+        int threads, bool useAsync, CancellationToken ct)
     {
         JsonDatasetFile file = files[index];
         IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
-            using TextUnits input = await JsonReader.InputAsync(source, options.Format, map: true, TextUnits.DefaultUnitBytes, threads: 1, useAsync, ct).ConfigureAwait(false);
-            await JsonReader.ObserveAsync(root, input, options.Format == JsonFormat.Document, options.InferSchemaLength, useAsync, ct).ConfigureAwait(false);
+            using TextUnits input = await JsonReader.InputAsync(source, options.Format, map: true, TextUnits.DefaultUnitBytes, threads, useAsync, ct).ConfigureAwait(false);
+            await JsonReader.ObserveAsync(root, input, options.Format == JsonFormat.Document, options.InferSchemaLength, threads, TextUnits.DefaultUnitBytes,
+                useAsync, aheadAsync: useAsync || DatasetLimits.Remote(store), ct).ConfigureAwait(false);
         }
         catch (Exception e) when (Named(file.Path, e) is { } named)
         {
