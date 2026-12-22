@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
@@ -278,17 +279,33 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// <summary>The view of <paramref name="value"/> if it is stored in buffer <paramref name="buffer"/> at <paramref name="offset"/> (inline when short).</summary>
     public static Int128 View(ReadOnlySpan<byte> value, int buffer, int offset)
     {
-        Int128 view = default;
-        byte* v = (byte*)&view;
-        *(int*)v = value.Length;
-        if (value.Length <= MaxInline) value.CopyTo(new Span<byte>(v + 4, MaxInline));
+        // Put together in registers: a view written in parts and read back whole waits for the writes (3-4 ns a value).
+        int length = value.Length;
+        ref byte bytes = ref MemoryMarshal.GetReference(value);
+        ulong first, rest;
+        if (length > MaxInline)
+        {
+            first = Unsafe.ReadUnaligned<uint>(ref bytes);
+            rest = (uint)buffer | (ulong)(uint)offset << 32;
+        }
+        else if (length >= 8)
+        {
+            // Bytes 4 to 11: the four after the first, and the last four at their place (what overlaps is the same).
+            first = Unsafe.ReadUnaligned<uint>(ref bytes);
+            rest = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bytes, 4)) | (ulong)Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bytes, length - 4)) << (length - 8) * 8;
+        }
+        else if (length >= 4)
+        {
+            first = Unsafe.ReadUnaligned<uint>(ref bytes);
+            rest = (ulong)Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bytes, length - 4)) >> (8 - length) * 8;
+        }
         else
         {
-            value[..4].CopyTo(new Span<byte>(v + 4, 4));
-            *(int*)(v + 8) = buffer;
-            *(int*)(v + 12) = offset;
+            // Up to three bytes: the first, the middle and the last one cover them.
+            first = length == 0 ? 0u : bytes | (uint)Unsafe.Add(ref bytes, length >> 1) << (length >> 1) * 8 | (uint)Unsafe.Add(ref bytes, length - 1) << (length - 1) * 8;
+            rest = 0;
         }
-        return view;
+        return new Int128(rest, (uint)length | first << 32);
     }
 
     public void Append(ReadOnlySpan<byte> value)

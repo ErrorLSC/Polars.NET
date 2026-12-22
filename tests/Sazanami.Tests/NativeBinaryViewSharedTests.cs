@@ -40,4 +40,27 @@ public class NativeBinaryViewSharedTests
         arrays[1].Dispose();
         Assert.True(block.IsFreed);
     }
+
+    /// <summary>A view of each length: the length, then the bytes and zeros, or the first four, the buffer and the offset.</summary>
+    [Fact]
+    public void AView_HoldsTheBytesOrWhereTheyAre()
+    {
+        byte[] text = [.. Enumerable.Range(0, 40).Select(static i => (byte)(0xF1 - 5 * i))];
+        Span<byte> expected = stackalloc byte[16];
+        for (int length = 0; length <= 30; length++)
+        {
+            ReadOnlySpan<byte> value = text.AsSpan(3, length);
+            expected.Clear();
+            BitConverter.TryWriteBytes(expected, length);
+            if (length <= 12) value.CopyTo(expected[4..]);
+            else
+            {
+                value[..4].CopyTo(expected[4..]);
+                BitConverter.TryWriteBytes(expected[8..], 0x7FFF_FF01);
+                BitConverter.TryWriteBytes(expected[12..], int.MaxValue - 2);
+            }
+            Int128 view = NativeBinaryViewBuilder.View(value, 0x7FFF_FF01, int.MaxValue - 2);
+            Assert.Equal(expected.ToArray(), System.Runtime.InteropServices.MemoryMarshal.AsBytes(new ReadOnlySpan<Int128>(in view)).ToArray());
+        }
+    }
 }
