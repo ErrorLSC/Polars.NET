@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma;
 /// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted.</param>
 /// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
 /// <param name="RowsApart">The groups each thread keeps to itself before they are merged into one table for all.</param>
-/// <param name="Build">The side of a join that is built, where either may be; null: the one estimated to have fewer rows.</param>
+/// <param name="Build">The side of a join that is built, where either may be (the left one is at least read first where only its order is in the way); null: the one estimated to have fewer rows.</param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
     int MorselRows = 65536, int RowsApart = 65536, JoinSide? Build = null)
 {

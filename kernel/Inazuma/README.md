@@ -45,6 +45,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Which side is built:** the one estimated to have fewer rows (Samidare's estimates, from what the sources say; one
   that says nothing counts as a million rows), the right one where they are equal. The rows of the probing side stay in order, so the left one is built only where the plan
   asks for no order, or for a semi or an anti join, whose rows are read from the built side again.
+* **A small left side whose rows must stay in order** (an inner or a left join) is read first, and kept with a table of its keys. The
+  right side's rows without a match are left out by it, the rest is built, and the left one probes that, in its order.
 * **Rows of the built side without a match** (of a full join; of a left or an anti join that built the left one; or, of a
   semi join, those with one): the probes mark the keys they find, and a pipeline beside theirs reads those rows once all of
   them are done (`BuildRows`).

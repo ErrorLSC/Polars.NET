@@ -420,11 +420,17 @@ internal sealed class PlanBinder
             _unsupported.Add("Join: without keys");
             return null;
         }
-        List<int> ofLeft = [], ofRight = [];
-        foreach (var (l, r) in join.leftOn.Zip(join.rightOn))
+        if (Keys() is not var (ofLeft, ofRight)) return null; // noted
+        if (ReadsLeftFirst(join))
         {
-            if (Key(l, r) is not var (one, other)) return null; // noted
-            (ofLeft, ofRight) = ([.. ofLeft, one], [.. ofRight, other]);
+            // The left side, kept with a table of its keys, lets those right rows through that match; then it is the one to probe the few.
+            Draft first = left.Draft;
+            first.Sink = SinkOf(left, ofLeft, marks: false);
+            JoinStep matching = new([.. ofRight], anti: false, right.Draft.Joins++);
+            right.Expressions.Steps.Add(matching);
+            right.Draft.Kept.Add((matching, first));
+            left = Moved(left, new Draft(_unsupported) { Reads = first });
+            (ofLeft, ofRight) = Keys()!.Value;
         }
         if (kind.IsCross)
         {
@@ -437,8 +443,7 @@ internal sealed class PlanBinder
         var (build, probe, buildKeys, probeKeys) = buildsLeft ? (left, right, ofLeft, ofRight) : (right, left, ofRight, ofLeft);
         // The built side's rows that come after the probes.
         BuildRows after = kind.IsFull || buildsLeft && (kind.IsLeft || kind.IsAnti) ? BuildRows.Unmatched : buildsLeft && kind.IsSemi ? BuildRows.Matched : BuildRows.All;
-        IArrowType[] types = [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
-        build.Draft.Sink = new JoinSink([.. Carried(build).Select(r => ColumnOf(build, r))], [.. buildKeys.Select(r => ColumnOf(build, r))], types, join.nullsEqual, after != BuildRows.All);
+        build.Draft.Sink = SinkOf(build, buildKeys, after != BuildRows.All);
         if (onlyLeft && !buildsLeft)
         {
             JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++);
@@ -504,6 +509,26 @@ internal sealed class PlanBinder
         }
         return new(joined, new(columns));
 
+        // The rows of a side with a table of their keys.
+        JoinSink SinkOf(Bound side, List<int> keys, bool marks)
+        {
+            IArrowType[] types = [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
+            return new([.. Carried(side).Select(r => ColumnOf(side, r))], [.. keys.Select(r => ColumnOf(side, r))], types, join.nullsEqual, marks);
+        }
+
+        // The keys of both sides, pair by pair; null: one is not supported (noted).
+        (List<int> Left, List<int> Right)? Keys()
+        {
+            List<int> ofLeft = [], ofRight = [];
+            foreach (var (l, r) in join.leftOn.Zip(join.rightOn))
+            {
+                if (Key(l, r) is not var (one, other)) return null;
+                ofLeft.Add(one);
+                ofRight.Add(other);
+            }
+            return (ofLeft, ofRight);
+        }
+
         // The keys of a pair as registers of one type.
         (int, int)? Key(ScalarExpr l, ScalarExpr r)
         {
@@ -557,6 +582,17 @@ internal sealed class PlanBinder
     private bool BuildsLeft(LogicalPlan.Join join) =>
         !join.how.IsFull && (!join.maintainOrder || join.how.IsSemi || join.how.IsAnti)
         && (_build is { } side ? side == JoinSide.Left : _estimates.Rows(join.left) < _estimates.Rows(join.right));
+
+    /// <summary>
+    /// Whether the left side is read first although the right one is built: its rows must stay in order, but it has so few
+    /// that most right ones match none of them. Those are left out before the table is made.
+    /// </summary>
+    private bool ReadsLeftFirst(LogicalPlan.Join join) =>
+        join.maintainOrder && (join.how.IsInner || join.how.IsLeft)
+        && (_build is { } side ? side == JoinSide.Left : FewerBy * _estimates.Rows(join.left) < _estimates.Rows(join.right));
+
+    /// <summary>How many times fewer: the left side is held, and the right one searches a table before it is one.</summary>
+    private const double FewerBy = 4;
 
     /// <summary>One row of each group of rows equal in <paramref name="subset"/> (null: in every column).</summary>
     private Bound? Distinct(Bound rows, string[]? subset, DistinctKeep keep, bool inOrder)

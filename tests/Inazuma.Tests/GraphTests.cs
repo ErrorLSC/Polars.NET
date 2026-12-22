@@ -380,16 +380,14 @@ public sealed partial class PlanTests
         WithRows(new Random(11), Thousands[..1000], source =>
         {
             LogicalPlan small = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), Tables.Schema);
-            bool BuildsTheFew(LogicalPlan l, LogicalPlan r, JoinKind kind, bool ordered)
-            {
-                Stage[] stages = PlanBinder.Bind(LogicalPlan.NewJoin(l, r, ListModule.OfArray([Col("I")]), ListModule.OfArray([Col("I")]), kind, null, JoinKeyCoalescing.KeepBoth, false, ordered),
-                    [SourceBinding.NewTable(source), SourceBinding.NewTable(few)]).Stages;
-                return stages[0].Pipelines[0].Source == few;
-            }
+            Stage[] StagesOf(LogicalPlan l, LogicalPlan r, JoinKind kind, bool ordered) => PlanBinder.Bind(LogicalPlan.NewJoin(l, r, ListModule.OfArray([Col("I")]), ListModule.OfArray([Col("I")]), kind, null, JoinKeyCoalescing.KeepBoth, false, ordered),
+                [SourceBinding.NewTable(source), SourceBinding.NewTable(few)]).Stages;
+            bool BuildsTheFew(LogicalPlan l, LogicalPlan r, JoinKind kind, bool ordered) => StagesOf(l, r, kind, ordered) is [var first, _] && first.Pipelines[0].Source == few;
             foreach (JoinKind kind in (JoinKind[])[JoinKind.Inner, JoinKind.Left])
             {
                 Assert.True(BuildsTheFew(small, Scan(), kind, false));
-                Assert.False(BuildsTheFew(small, Scan(), kind, true));
+                // In order: the few are read first, what matches them of the others is built, and they probe that.
+                Assert.True(StagesOf(small, Scan(), kind, true) is [var first, var second, var last] && first.Pipelines[0].Source == few && second.Pipelines[0].Source == source && last.Pipelines[0].Reads == 0);
                 Assert.True(BuildsTheFew(Scan(), small, kind, true));
             }
             Assert.True(BuildsTheFew(small, Scan(), JoinKind.Semi, true));
