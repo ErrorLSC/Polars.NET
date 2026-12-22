@@ -1,0 +1,12 @@
+<!-- Copied out of the repository by run.sh, which passes Repo. Named as the test assembly: the engine is internal to it. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks><AssemblyName>Inazuma.Tests</AssemblyName><LangVersion>preview</LangVersion><NoWarn>$(NoWarn);CS8632;CS0162</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(Repo)/kernel/Inazuma/Inazuma.csproj" />
+    <ProjectReference Include="$(Repo)/kernel/Seseragi/Files/Seseragi.Files.csproj" />
+    <ProjectReference Include="$(Repo)/kernel/Samidare/Samidare.fsproj" />
+  </ItemGroup>
+</Project>

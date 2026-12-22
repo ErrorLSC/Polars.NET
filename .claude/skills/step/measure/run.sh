@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Times the managed engine (Inazuma, Release, JIT) over tables in memory; no path in here needs editing.
+#   run.sh data                    makes the tables (once; about 900 MB)
+#   run.sh build                   builds the harness against the working tree
+#   run.sh time <li|syn> [name]    times the cases (li: TPC-H Q1, Q6 and parts; syn: groups, sorts) whose name contains [name]
+#   run.sh prof <li|syn> <name>    where the time goes (perf, with JIT names)
+#   run.sh polars                  the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
+#   run.sh duck                    the same on Python DuckDB (T: one number of threads)
+# Environment: T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread keeps apart; CPUS pins (e.g. 3,11
+# with T=1); INAZUMA_BENCH the working directory; BENCH_PYTHON a Python with polars, DUCK_PYTHON one
+# with duckdb and pyarrow.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../../../.." && pwd)
+work=${INAZUMA_BENCH:-$HOME/.cache/seseragi/inazuma-bench}
+python=${BENCH_PYTHON:-$HOME/.cache/seseragi/polars22-venv/bin/python}
+mkdir -p "$work/data" "$work/src"
+limited() { systemd-run --user --scope -q -p MemoryMax=12G "$@"; }
+pin=(); [ -n "${CPUS:-}" ] && pin=(taskset -c "$CPUS")
+command=${1:-}; shift || true
+case "$command" in
+    data) limited timeout 5m "$python" -I "$here/gen.py" "$work/data" "$repo" ;;
+    build)
+        cp "$here/bench.csproj" "$here/Program.cs" "$work/src/"
+        limited timeout 10m dotnet build "$work/src/bench.csproj" -c Release -o "$work/bin" -p:Repo="$repo" -v q -nologo || { rm -f "$work/bin/Inazuma.Tests.dll"; exit 1; } ;; # never time an old build
+    time) limited timeout 10m "${pin[@]}" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@" ;;
+    prof)
+        limited env T="${T:-1}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
+            perf record -q -F 1000 -D 1500 -o "$work/perf.data" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@"
+        perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
+    polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" ;;
+    duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
+    *) sed -n '2,11p' "${BASH_SOURCE[0]}"; exit 2 ;;
+esac
