@@ -6,7 +6,7 @@ using Kaminari.Sazanami.Filters;
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
-/// What one thread needs to run a <see cref="Pipeline"/>: the batch being read, the registers of the block at hand, its
+/// What one thread needs to run a <see cref="Pipeline"/>: the rows being read, the registers of the block at hand, its
 /// rows kept so far, and the memory the steps compute into (taken back at each block).
 /// </summary>
 internal sealed unsafe class Worker : IDisposable
@@ -18,7 +18,8 @@ internal sealed unsafe class Worker : IDisposable
     private readonly ColumnBlock[] _literals;
     private readonly FilterProgram.State?[] _predicates;
     private ulong* _selection; // the rows kept, or null: every row
-    private int _batchRows, _next;
+    private IRowBlocks? _rows; // the batch, or what the stage before gathered
+    private int _rowCount, _next;
 
     public Worker(Pipeline pipeline, EngineOptions options)
     {
@@ -27,7 +28,7 @@ internal sealed unsafe class Worker : IDisposable
         Limits = [.. pipeline.Limits];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
         _literals = [.. pipeline.Literals.Select(Load)];
-        Finished = pipeline.Source is null || Limits.Any(static l => l.Take == 0);
+        Finished = pipeline.Source is null && !pipeline.Follows || Limits.Any(static l => l.Take == 0);
     }
 
     /// <summary>The columns of the block at hand, by register.</summary>
@@ -65,17 +66,21 @@ internal sealed unsafe class Worker : IDisposable
                 throw new InvalidDataException($"The source '{_pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
         }
         _batch.Open(arrays, views: true);
-        (_batchRows, _next) = (batch.Length, 0);
+        (_rows, _rowCount, _next) = (_batch, batch.Length, 0);
     }
 
-    /// <summary>Runs the next block of the batch into <paramref name="result"/>; false when the batch has no more.</summary>
-    public bool RunBlock(BlockAppender result)
+    /// <summary>Starts on the rows the stage before gathered, which must stay undisposed until they are run.</summary>
+    public void Open(IRowBlocks rows) => (_rows, _rowCount, _next) = (rows, rows.Rows, 0);
+
+    /// <summary>Runs the next block of the rows opened into <paramref name="result"/>; false when there are no more.</summary>
+    public bool RunBlock(IBlockSink result)
     {
-        if (_next >= _batchRows) return false;
-        Length = Kept = Math.Min(_options.BlockRows, _batchRows - _next);
+        if (_next >= _rowCount) return false;
+        Length = Kept = Math.Min(_options.BlockRows, _rowCount - _next);
         _selection = null;
         Scratch.Reset();
-        foreach (var (c, column) in _pipeline.Columns.Index()) Registers[column.Register] = _batch.Block(c, _next, Length, Scratch);
+        // A batch holds the columns asked for, a stage's rows all it computed.
+        foreach (var (c, column) in _pipeline.Columns.Index()) Registers[column.Register] = _rows!.Block(_pipeline.Follows ? column.Ordinal : c, _next, Length, Scratch);
         _next += Length;
         foreach (Step step in _pipeline.Steps)
         {
@@ -116,7 +121,7 @@ internal sealed unsafe class Worker : IDisposable
         fixed (ulong* rows = mask) _selection = rows; // scratch: native memory, whose address holds
         double most = by.Next switch
         {
-            NextUse.Values => _options.CompactBelow,
+            NextUse.Values => by.CompactsAnyway ? 1 : _options.CompactBelow,
             NextUse.Filter => _options.CompactBeforeFilter ?? by.CompactBeforeFilter(Registers),
             _ => 0,
         };

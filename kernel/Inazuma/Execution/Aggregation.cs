@@ -1,0 +1,430 @@
+using System.Numerics;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Binding;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Grouping;
+using Kaminari.Sazanami.Kernels;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>A key rows are grouped by: its register, the type of its values and how they are stored.</summary>
+internal readonly record struct GroupKey(int Register, IArrowType Type, StorageType Storage);
+
+/// <summary>
+/// An aggregate of the values of a register (-1: of the rows). <paramref name="Digits"/> are the most an unscaled
+/// decimal of its input has; <paramref name="Shown"/> is what it computes, in the plan's own columns.
+/// </summary>
+internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, int Digits, IArrowType Type, ScalarExpr Shown);
+
+/// <summary>
+/// The rows in groups of equal keys (without keys: one group, also of no rows), numbered in order of first appearance,
+/// and aggregates of each: the columns of the next stage are the keys, then the aggregates.
+/// </summary>
+internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, IReadOnlySet<int>? read = null) : StageSink
+{
+    public GroupKey[] Keys => keys;
+
+    public Aggregate[] Aggregates => aggregates;
+
+    /// <summary>Whether anyone reads an aggregate.</summary>
+    public bool Reads(int aggregate) => read?.Contains(keys.Length + aggregate) != false;
+
+    public override int[] Inputs => field ??=
+        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).Select(static a => a.Input)).Distinct()];
+
+    public override StageSink Pruned(IReadOnlySet<int> read) => new AggregateSink(keys, aggregates, read);
+
+    public override IGathering Start() => new AggregateTable(this);
+}
+
+/// <summary>
+/// The groups seen so far and what their aggregates need: the rows of each, the nulls of each input, and sums and
+/// extremes by kind. Counts are rows less nulls, and an aggregate over no values is told by them; equal states are kept
+/// once. One thread's.
+/// </summary>
+internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
+{
+    private readonly AggregateSink _sink;
+    private readonly int[] _keyInputs; // where each key and
+    private readonly int[] _inputs;    // each aggregate's values lie among the blocks appended (-1: it has none, or is not read)
+    private readonly IArrowType[] _keyTypes;
+    private readonly KeyGroups? _groups;
+    private readonly NativeArray<long> _rows = new();
+    private readonly NativeArray<long>?[] _nulls; // by input; null: it has none so far
+    private readonly WideSums _wide = new();
+    private readonly Sums<long> _longs = new();
+    private readonly Sums<double> _doubles = new();
+    private readonly List<Extremes> _extremes = [];
+    private readonly int[] _states; // where each aggregate's state is among those of its kind
+    private int _count; // the groups whose states are there
+
+    public AggregateTable(AggregateSink sink)
+    {
+        _sink = sink;
+        _keyInputs = [.. sink.Keys.Select(k => sink.Inputs.IndexOf(k.Register))];
+        _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
+        _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
+        _nulls = new NativeArray<long>?[sink.Inputs.Length];
+        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i]))];
+        _groups = sink.Keys.Length > 0 ? new(sink.Keys.Length) : null;
+        if (_groups is null) Grow(1);
+    }
+
+    private int StateOf(Aggregate aggregate, int input)
+    {
+        AggKind kind = aggregate.Kind;
+        if (kind.IsMean) return _doubles.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default));
+        if (kind.IsSum || kind.IsSumOrNull)
+        {
+            return aggregate.InputType switch
+            {
+                Decimal128Type => _wide.Of(input, aggregate.Digits),
+                HalfFloatType or FloatType or DoubleType => _doubles.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default)),
+                BooleanType => _longs.Of(input, new BooleanLoader()),
+                _ => _longs.Of(input, ValueTypes.Visit<Converter<long>, Loader<long>>(aggregate.InputType, default)),
+            };
+        }
+        if (kind.IsCount || kind.IsLen) return -1;
+        int known = _extremes.FindIndex(e => e.Input == input && e.Kind.Equals(kind));
+        if (known >= 0) return known;
+        _extremes.Add(ValueTypes.Visit<ExtremesOf, Extremes>(aggregate.InputType, new(kind, input)));
+        return _extremes.Count - 1;
+    }
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+    {
+        // The group of each row, or the one group of them all.
+        int* groups = null;
+        int only = 0;
+        if (_groups is not null)
+        {
+            Span<ColumnBlock> keys = scratch.Rent<ColumnBlock>(_keyInputs.Length);
+            bool constant = true;
+            for (int k = 0; k < keys.Length; k++)
+            {
+                keys[k] = columns[_keyInputs[k]];
+                constant &= keys[k].Encoding == BlockEncoding.Constant || keys[k].Storage == StorageType.Null;
+            }
+            if (constant)
+            {
+                foreach (ref ColumnBlock key in keys) key.Length = 1;
+                _groups.Assign(keys, _keyTypes, new(ref only), scratch);
+            }
+            else
+            {
+                groups = scratch.RentPointer<int>(length);
+                _groups.Assign(keys, _keyTypes, new(groups, length), scratch);
+            }
+            Grow(_groups.Count);
+        }
+        if (groups == null) _rows.At(only) += length;
+        else AggregateKernels.Count(groups, length, Pointer(_rows));
+        for (int i = 0; i < _nulls.Length; i++) CountNulls(i, columns[i], groups, only, scratch);
+        _wide.Add(columns, groups, only, length, scratch);
+        _longs.Add(columns, groups, only, length, scratch);
+        _doubles.Add(columns, groups, only, length, scratch);
+        foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
+    }
+
+    private void CountNulls(int input, in ColumnBlock block, int* groups, int only, BlockScratch scratch)
+    {
+        if (block.AllValid && block.Encoding != BlockEncoding.Dictionary || !_inputs.Contains(input)) return;
+        if (_nulls[input] is not { } counts)
+        {
+            _nulls[input] = counts = new();
+            Extend(counts, 0, _count, 0);
+        }
+        AggregateKernels.CountNulls(block, groups, Pointer(counts) + only, scratch);
+    }
+
+    private void Grow(int count)
+    {
+        if (count == _count) return;
+        if ((long)count * Math.Max(1, _sink.Aggregates.Length) > System.Array.MaxLength) throw new NotSupportedException($"{count} groups of {_sink.Aggregates.Length} aggregates are more than a query holds.");
+        Extend(_rows, _count, count, 0);
+        foreach (NativeArray<long>? nulls in _nulls)
+        {
+            if (nulls is not null) Extend(nulls, _count, count, 0);
+        }
+        _wide.Grow(_count, count);
+        _longs.Grow(_count, count);
+        _doubles.Grow(_count, count);
+        foreach (Extremes extremes in _extremes) extremes.Grow(_count, count);
+        _count = count;
+    }
+
+    private static T* Pointer<T>(NativeArray<T> array) where T : unmanaged => (T*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref array.Span.GetPinnableReference()); // native memory
+
+    private static void Extend<T>(NativeArray<T> states, int from, int to, T initial) where T : unmanaged
+    {
+        states.Grow(to, from);
+        states.AsSpan(from, to - from).Fill(initial);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // The groups as rows
+
+    public IRowBlocks Finish() => this;
+
+    public int Rows => _count;
+
+    public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
+    {
+        if (column < _sink.Keys.Length) return _groups!.Keys(column, start, length, _sink.Keys[column].Storage, scratch);
+        int number = column - _sink.Keys.Length;
+        Aggregate aggregate = _sink.Aggregates[number];
+        AggKind kind = aggregate.Kind;
+        ReadOnlySpan<long> rows = _rows.AsSpan(start, length), nulls = _inputs[number] >= 0 && _nulls[_inputs[number]] is { } counts ? counts.AsSpan(start, length) : default;
+        if (kind.IsLen || kind.IsCount)
+        {
+            uint* result = scratch.RentPointer<uint>(length);
+            for (int i = 0; i < length; i++)
+            {
+                long values = rows[i] - (nulls.IsEmpty ? 0 : nulls[i]);
+                result[i] = values <= uint.MaxValue ? (uint)values : throw new OverflowException($"A count of {values} rows is outside the range of UInt32: {ExactExpressions.Text(aggregate.Shown)}");
+            }
+            return ColumnBlock.Flat(StorageType.UInt32, result, null, length);
+        }
+        ColumnBlock block = kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
+            : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length)
+            : aggregate.InputType switch
+            {
+                Decimal128Type => _wide.Read(_states[number], start, length, aggregate.Shown, scratch),
+                HalfFloatType => _doubles.Read<Half>(_states[number], start, length, scratch),
+                FloatType => _doubles.Read<float>(_states[number], start, length, scratch),
+                DoubleType => _doubles.Read<double>(_states[number], start, length, scratch),
+                _ => StorageTypes.Of(aggregate.Type) switch // the sum wraps in its type
+                {
+                    StorageType.Int32 => _longs.Read<int>(_states[number], start, length, scratch),
+                    StorageType.UInt32 => _longs.Read<uint>(_states[number], start, length, scratch),
+                    StorageType.UInt64 => _longs.Read<ulong>(_states[number], start, length, scratch),
+                    _ => _longs.Read<long>(_states[number], start, length, scratch),
+                },
+            };
+        if (kind.IsSum) return block;
+        // Null over no values.
+        Span<ulong> valid = scratch.RentMask(length);
+        valid.Clear();
+        for (int i = 0; i < length; i++) valid[i >> 6] |= (rows[i] > (nulls.IsEmpty ? 0 : nulls[i]) ? 1UL : 0) << (i & 63);
+        if (Masks.IsFull(valid, length)) return block;
+        fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
+        return block;
+    }
+
+    private ColumnBlock Means(int state, int start, ReadOnlySpan<long> rows, ReadOnlySpan<long> nulls, BlockScratch scratch)
+    {
+        ColumnBlock means = _doubles.Read<double>(state, start, rows.Length, scratch);
+        double* values = (double*)means.Values;
+        for (int i = 0; i < rows.Length; i++) values[i] /= rows[i] - (nulls.IsEmpty ? 0 : nulls[i]);
+        return means;
+    }
+
+    public void Dispose()
+    {
+        _groups?.Dispose();
+        _rows.Dispose();
+        foreach (NativeArray<long>? nulls in _nulls) nulls?.Dispose();
+        _wide.Dispose();
+        _longs.Dispose();
+        _doubles.Dispose();
+        foreach (Extremes extremes in _extremes) extremes.Dispose();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // States
+
+    /// <summary>The values of a block as numbers to add, null rows as 0.</summary>
+    private abstract class Loader<T> where T : unmanaged
+    {
+        public abstract T* Load(in ColumnBlock block, BlockScratch scratch);
+    }
+
+    private sealed class NumberLoader<TFrom, T> : Loader<T> where TFrom : unmanaged, INumber<TFrom> where T : unmanaged, INumber<T>
+    {
+        public override T* Load(in ColumnBlock block, BlockScratch scratch) => AggregateKernels.Values<TFrom, T>(block, T.Zero, scratch);
+    }
+
+    private sealed class BooleanLoader : Loader<long>
+    {
+        public override long* Load(in ColumnBlock block, BlockScratch scratch) => AggregateKernels.Booleans(block, scratch);
+    }
+
+    private readonly struct Converter<T> : INumericVisitor<Loader<T>> where T : unmanaged, INumber<T>
+    {
+        public Loader<T> Visit<TFrom>(bool floating) where TFrom : unmanaged, INumber<TFrom> => new NumberLoader<TFrom, T>();
+    }
+
+    /// <summary>Sums of one kind of number, those of a group side by side.</summary>
+    private class Sums<T> : IDisposable where T : unmanaged, INumber<T>
+    {
+        private readonly List<(int Input, Loader<T> Loader)> _columns = [];
+        protected NativeArray<T> States { get; } = new();
+
+        /// <summary>The sums of a group.</summary>
+        protected int Stride => _columns.Count;
+
+        /// <summary>The number of the sum of an input, a new one when it is not summed yet.</summary>
+        public int Of(int input, Loader<T> loader)
+        {
+            int known = _columns.FindIndex(c => c.Input == input);
+            if (known >= 0) return known;
+            _columns.Add((input, loader));
+            return _columns.Count - 1;
+        }
+
+        public virtual void Grow(int from, int to) => Extend(States, from * Stride, to * Stride, T.Zero);
+
+        public void Add(ReadOnlySpan<ColumnBlock> blocks, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            if (Stride == 0) return;
+            T** values = (T**)scratch.RentPointer<nint>(Stride);
+            int* bounds = scratch.RentPointer<int>(Stride);
+            for (int c = 0; c < Stride; c++)
+            {
+                ref readonly ColumnBlock block = ref blocks[_columns[c].Input];
+                values[c] = _columns[c].Loader.Load(block, scratch);
+                bounds[c] = block.Bound;
+            }
+            Add(values, bounds, groups, only, rows);
+        }
+
+        protected virtual void Add(T** values, int* bounds, int* groups, int only, int rows)
+        {
+            T* states = Pointer(States);
+            if (groups != null) AggregateKernels.Add(values, Stride, groups, rows, states);
+            else for (int c = 0; c < Stride; c++) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
+        }
+
+        public ColumnBlock Read<TTo>(int state, int start, int length, BlockScratch scratch) where TTo : unmanaged, INumber<TTo>
+        {
+            TTo* result = scratch.RentPointer<TTo>(length);
+            T* states = Pointer(States) + (long)start * Stride + state;
+            for (int i = 0; i < length; i++) result[i] = TTo.CreateTruncating(states[(long)i * Stride]);
+            return ColumnBlock.Flat(StorageTypes.Of<TTo>(), result, null, length);
+        }
+
+        public virtual void Dispose() => States.Dispose();
+    }
+
+    /// <summary>
+    /// Sums of decimals, exact whatever the order: 128 bits, and once some sum might leave them the times each did
+    /// (<see cref="AggregateKernels.AddCarrying(ref Int128, ref long, Int128)"/>).
+    /// </summary>
+    private sealed class WideSums : Sums<Int128>
+    {
+        /// <summary>The digits of which 2^62 values have a sum of 128 bits.</summary>
+        private const int AlwaysFit = 19;
+
+        private readonly List<int> _digits = [];
+        private readonly List<UInt128> _reach = []; // what no partial sum is beyond, by the bounds of the blocks added
+        private readonly NativeArray<long> _carries = new();
+        private bool _carrying;
+
+        public int Of(int input, int digits)
+        {
+            int state = Of(input, new NumberLoader<Int128, Int128>());
+            if (state < _digits.Count) return state;
+            _digits.Add(digits);
+            _reach.Add(0);
+            return state;
+        }
+
+        public override void Grow(int from, int to)
+        {
+            base.Grow(from, to);
+            if (_carrying) Extend(_carries, from * Stride, to * Stride, 0);
+        }
+
+        protected override void Add(Int128** values, int* bounds, int* groups, int only, int rows)
+        {
+            for (int c = 0; c < Stride && !_carrying; c++)
+            {
+                if (_digits[c] <= AlwaysFit) continue;
+                if (bounds[c] == 0) bounds[c] = DecimalBlocks.BoundOf(new(values[c], rows));
+                UInt128 most = bounds[c] + BitOperations.Log2((uint)rows) + 1 < 127 ? (UInt128)(uint)rows << bounds[c] : UInt128.MaxValue / 2;
+                _reach[c] += most;
+                if (_reach[c] >= (UInt128)Int128.MaxValue) StartCarrying();
+            }
+            if (!_carrying)
+            {
+                base.Add(values, bounds, groups, only, rows);
+                return;
+            }
+            long first = (long)only * Stride;
+            for (int c = 0; c < Stride; c++) AggregateKernels.AddCarrying(values[c], groups, rows, Pointer(States) + first + c, Pointer(_carries) + first + c, Stride);
+        }
+
+        private void StartCarrying()
+        {
+            _carrying = true;
+            Extend(_carries, 0, States.Capacity, 0);
+        }
+
+        public ColumnBlock Read(int state, int start, int length, ScalarExpr shown, BlockScratch scratch)
+        {
+            ColumnBlock sums = Read<Int128>(state, start, length, scratch);
+            var values = (Int128*)sums.Values;
+            for (int i = 0; i < length; i++)
+            {
+                if (!DecimalMath.Fits(values[i], DecimalMath.MaxDigits) || _carrying && _carries.At((start + i) * Stride + state) != 0)
+                    throw new OverflowException($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
+            }
+            return sums;
+        }
+
+        public override void Dispose()
+        {
+            base.Dispose();
+            _carries.Dispose();
+        }
+    }
+
+    /// <summary>The least or greatest value of an input in each group; what a group without values holds is not read.</summary>
+    private abstract class Extremes(AggKind kind, int input) : IDisposable
+    {
+        public AggKind Kind => kind;
+
+        public int Input => input;
+
+        public abstract void Grow(int from, int to);
+
+        public abstract void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch);
+
+        public abstract ColumnBlock Read(int start, int length);
+
+        public abstract void Dispose();
+    }
+
+    private sealed class Extremes<T, TPick>(AggKind kind, int input, bool floating) : Extremes(kind, input) where T : unmanaged, INumber<T> where TPick : struct, IExtremum
+    {
+        private readonly T _identity = TPick.Identity<T>(floating);
+        private readonly NativeArray<T> _states = new();
+
+        public override void Grow(int from, int to) => Extend(_states, from, to, _identity);
+
+        public override void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            T* values = AggregateKernels.Values<T, T>(block, _identity, scratch);
+            if (groups != null) AggregateKernels.Pick<T, TPick>(values, groups, rows, Pointer(_states));
+            else _states.At(only) = TPick.Pick(_states.At(only), TPick.Pick(new ReadOnlySpan<T>(values, rows)));
+        }
+
+        public override ColumnBlock Read(int start, int length) => ColumnBlock.Flat(StorageTypes.Of<T>(), Pointer(_states) + start, null, length);
+
+        public override void Dispose() => _states.Dispose();
+    }
+
+    private readonly struct ExtremesOf(AggKind kind, int input) : INumericVisitor<Extremes>
+    {
+        public Extremes Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
+            // Without NaN the two orders are one.
+            kind.IsMin ? new Extremes<T, AggregateKernels.Least>(kind, input, floating)
+            : kind.IsMax ? floating ? new Extremes<T, AggregateKernels.Greatest>(kind, input, floating) : new Extremes<T, AggregateKernels.GreatestNanLargest>(kind, input, floating)
+            : kind.IsMinNanLargest ? floating ? new Extremes<T, AggregateKernels.LeastNanLargest>(kind, input, floating) : new Extremes<T, AggregateKernels.Least>(kind, input, floating)
+            : new Extremes<T, AggregateKernels.GreatestNanLargest>(kind, input, floating);
+    }
+}

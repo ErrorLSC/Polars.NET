@@ -108,7 +108,8 @@ scale (2.500, not 2.5), while its value is the same.
   `Coalesce` every operand. A comparison of two scales compares the numbers, whatever their digits.
 - `Sum` and `SumOrNull` have 38 digits and the values' scale. A total of more than 38 digits fails the query
   (`QueryErrorKind.Overflow`). Only a node's total counts: partial sums beyond 38 digits, which depend on the order of
-  the rows, never fail it. A pass may split a sum into sums of sums, each of them a node of its own.
+  the rows, never fail it. It fails for any group, also one the `having` drops or whose `Conditional` takes another
+  branch: the total is the node's, not a row's. A pass may split a sum into sums of sums, each of them a node of its own.
 
 The Polars backend fails with its own error rather than an overflow's, evaluates in its in-memory engine the branches a
 row does not take, and there does not check a grouped sum; elsewhere a partial sum beyond 128 bits fails it.

@@ -73,6 +73,13 @@ internal sealed partial class ExpressionBinder
                 if (target is Decimal128Type t) return ToDecimal(e, c, t, node);
                 // Integers to integers wrap, or are known to fit: only a strict cast looks at them.
                 return source is Decimal128Type || c.isStrict && !FilterShapes.castKeepsValues(source, target) ? ToInteger(e, c, source, target, node) : null;
+            // A checked conversion that every row takes is a strict cast; its guard is for a branch otherwise.
+            case ScalarExpr.Function { func.IsCheckedNarrow: true, args: [var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }], returnType: LogicalType.Arrow { arrowType: IntegerType } narrow }:
+            {
+                if (TypeOf(value) is not { } source || !IsExact(source)) return null;
+                ScalarExpr cast = ScalarExpr.NewCast(value, narrow, true);
+                return FilterShapes.castKeepsValues(source, narrow.arrowType) ? Bind(cast, node) : ToInteger(e, (ScalarExpr.Cast)cast, source, narrow.arrowType, node, ofNet: true);
+            }
             default:
                 return null;
         }
@@ -140,7 +147,7 @@ internal sealed partial class ExpressionBinder
         return Cast(cast.isStrict, mayFail, source, type, e, digits, node, (target, active) => new DecimalCastStep(target, source.Bound, type, active, _registers[target].Shown));
     }
 
-    private int ToInteger(ScalarExpr e, ScalarExpr.Cast cast, IArrowType from, IArrowType type, string node)
+    private int ToInteger(ScalarExpr e, ScalarExpr.Cast cast, IArrowType from, IArrowType type, string node, bool ofNet = false)
     {
         Operand source;
         if (from is Decimal128Type)
@@ -157,7 +164,7 @@ internal sealed partial class ExpressionBinder
         // Whether fewer digits than the type's own are left: every number of those fits.
         bool mayFail = source.Digits - source.Scale >= IntegerDigits(type) || type is UInt8Type or UInt16Type or UInt32Type or UInt64Type;
         return Cast(cast.isStrict, mayFail, source, type, e, 0, node,
-            (target, active) => new IntegerCastStep(target, source.Bound, from, type, active, _registers[target].Shown));
+            (target, active) => new IntegerCastStep(target, source.Bound, from, type, active, ofNet ? null : _registers[target].Shown));
     }
 
     private int Cast(bool strict, bool mayFail, Operand source, IArrowType type, ScalarExpr e, int digits, string node, Func<int, ActiveRows?, Step> step)

@@ -41,9 +41,10 @@ internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
 /// <summary>
 /// A computed column some of whose rows may have no value of its type. With <paramref name="active"/> such a row among
 /// those fails the query (SEMANTICS.md, Decimals and Casts), and on any other row what it holds is not read; without, it
-/// is null. <paramref name="shown"/> is what it computes, in the plan's own columns (for the message).
+/// is null. <paramref name="shown"/> is what it computes, in the plan's own columns (for the message); null: a check of .NET's own, which
+/// fails with its message.
 /// </summary>
-internal abstract unsafe class CheckedStep(int target, ActiveRows? active, ScalarExpr shown) : Step
+internal abstract unsafe class CheckedStep(int target, ActiveRows? active, ScalarExpr? shown) : Step
 {
     public sealed override IEnumerable<int> Reads => active is null ? Inputs : [.. Inputs, .. active.Tests.Select(static t => t.Test)];
 
@@ -63,7 +64,8 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         if (failed != null)
         {
             if (active is null) result = DecimalBlocks.Without(result, failed, worker.Scratch);
-            else if (active.TryFind(worker, new(failed, Masks.Words(worker.Length)), out int row)) throw new OverflowException($"{Failure(worker, row)}: {ExactExpressions.Text(shown)}");
+            else if (active.TryFind(worker, new(failed, Masks.Words(worker.Length)), out int row))
+                throw shown is null ? new OverflowException() : new OverflowException($"{Failure(worker, row)}: {ExactExpressions.Text(shown)}");
         }
         worker.Registers[target] = result;
     }
@@ -150,7 +152,7 @@ internal sealed class DecimalCompareStep(int target, DecimalOperand source, int 
 }
 
 /// <summary>The whole part of decimals, or integers of another type, as integers.</summary>
-internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr? shown) : CheckedStep(target, active, shown)
 {
     private readonly Kernel _kernel = ValueTypes.Visit<From, Kernel>(from, new(type));
 

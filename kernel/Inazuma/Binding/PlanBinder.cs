@@ -1,33 +1,64 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Ordering;
+using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
 
 /// <summary>
-/// Turns a plan into a <see cref="Pipeline"/>: names into registers, expressions into programs. Projections and renames
-/// only say which register a name is. Everything the engine does not run is collected, then refused at once.
+/// Turns a plan into <see cref="Stage"/>s: names into registers, expressions into programs. Projections and renames only
+/// say which register a name is; an aggregation or a sort ends a stage, and what is above it reads its columns in the
+/// next. Everything the engine does not run is collected, then refused at once.
 /// </summary>
 internal sealed class PlanBinder
 {
+    /// <summary>A stage as it is bound.</summary>
+    private sealed class Draft(List<string> unsupported, bool follows)
+    {
+        public ExpressionBinder Expressions { get; } = new(unsupported);
+
+        public List<SourceColumn> Columns { get; } = [];
+
+        public List<(long Skip, long Take)> Limits { get; } = [];
+
+        public IBatchSource? Source { get; set; }
+
+        /// <summary>What gathers its rows; null for the last stage.</summary>
+        public StageSink? Sink { get; set; }
+
+        /// <summary>A register for the next column of the stage before.</summary>
+        public int Read(int register)
+        {
+            Columns.Add(new(Columns.Count, "", Expressions.TypeOf(register), register));
+            return register;
+        }
+
+        /// <summary>The stage, its rows given as the registers <paramref name="output"/>.</summary>
+        public Pipeline Pipeline(int[] output) => Execution.Pipeline.Pruned(new(Source, follows, [.. Columns], [.. Expressions.Steps], output, [.. Expressions.Literals],
+            Expressions.Registers, Expressions.Predicates, [.. Limits]), Expressions.StorageOf, Sink is not null);
+    }
+
     private readonly IReadOnlyList<SourceBinding> _sources;
     private readonly List<string> _unsupported = [];
-    private readonly ExpressionBinder _expressions;
-    private readonly List<SourceColumn> _columns = [];
-    private readonly List<(long Skip, long Take)> _limits = [];
-    private IBatchSource? _source;
+    private readonly List<Draft> _stages = [];
 
     private PlanBinder(IReadOnlyList<SourceBinding> sources)
     {
         _sources = sources;
-        _expressions = new(_unsupported);
+        _stages.Add(new(_unsupported, false));
     }
 
+    private Draft Current => _stages[^1];
+
+    private ExpressionBinder Expressions => Current.Expressions;
+
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
-    public static (Pipeline Pipeline, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources)
     {
         PlanBinder binder = new(sources);
         Scope? result = binder.Node(plan);
@@ -36,11 +67,14 @@ internal sealed class PlanBinder
             if (why is not null) binder._unsupported.Add($"Result: {why}");
         }
         if (binder._unsupported.Count > 0 || result is null) throw new UnsupportedPlanException(binder._unsupported);
-        ExpressionBinder expressions = binder._expressions;
-        int[] output = [.. result.Columns.Select(static c => c.Register)];
-        Pipeline pipeline = Pipeline.Pruned(new(binder._source, [.. binder._columns], [.. expressions.Steps], output, [.. expressions.Literals],
-            expressions.Registers, expressions.Predicates, [.. binder._limits]), expressions.StorageOf);
-        return (pipeline, new Schema([.. result.Columns.Select(c => new Field(c.Name, ResultType(expressions.TypeOf(c.Register)), true))], null));
+        // From the last stage back: each computes what the one after it reads.
+        List<Stage> stages = [new(binder.Current.Pipeline([.. result.Columns.Select(static c => c.Register)]), null)];
+        foreach (Draft draft in binder._stages.SkipLast(1).Reverse())
+        {
+            StageSink sink = draft.Sink!.Pruned(stages[0].Pipeline.Columns.Select(static c => c.Ordinal).ToHashSet());
+            stages.Insert(0, new(draft.Pipeline(sink.Inputs), sink));
+        }
+        return ([.. stages], new Schema([.. result.Columns.Select(c => new Field(c.Name, ResultType(binder.Expressions.TypeOf(c.Register)), true))], null));
     }
 
     // Strings and binaries come out as views, whatever layout the source had.
@@ -60,7 +94,7 @@ internal sealed class PlanBinder
                 return Scan(scan.source, scan.schema);
 
             case LogicalPlan.Empty empty:
-                return new([.. empty.schema.Fields.Select(f => Column(f, "Empty", _expressions.Column))]);
+                return new([.. empty.schema.Fields.Select(f => Column(f, "Empty", Expressions.Column))]);
 
             // Every Shared node of an id has an equal input: each is computed where it stands.
             case LogicalPlan.Shared shared:
@@ -69,13 +103,26 @@ internal sealed class PlanBinder
             case LogicalPlan.Filter filter:
             {
                 if (Node(filter.input) is not { } input) return null;
-                if (_expressions.BindPredicate(filter.predicate, input, "Filter") is { } predicate) _expressions.Steps.Add(new FilterStep(predicate));
+                if (Expressions.BindPredicate(filter.predicate, input, "Filter") is { } predicate) Expressions.Steps.Add(new FilterStep(predicate));
                 return input;
             }
 
+            case LogicalPlan.Project project when project.projections.Any(static p => HasAggregate(p.Item2)):
+                return Node(project.input) is { } rows ? Aggregation([], [.. project.projections.Select(static p => (p.Item1, p.Item2))], null, rows, "Project") : null;
+
+            case LogicalPlan.GroupBy group:
+            {
+                if (Node(group.input) is not { } input) return null;
+                (string, ScalarExpr)[] keys = [.. group.keys.Zip(IrOps.InferSchema(plan).Fields, static (key, field) => (field.Name, key))];
+                return Aggregation(keys, [.. group.aggs.Select(static a => (a.Item1, a.Item2))], group.having?.Value, input, "GroupBy");
+            }
+
+            case LogicalPlan.Sort sort:
+                return Node(sort.input) is { } unsorted ? Sort([.. sort.orderings], unsorted) : null;
+
             case LogicalPlan.Project project:
                 return Node(project.input) is { } projected
-                    ? new([.. project.projections.Select(p => (p.Item1, _expressions.Bind(p.Item2, projected, "Project"), (string?)null))])
+                    ? new([.. project.projections.Select(p => (p.Item1, Expressions.Bind(p.Item2, projected, "Project"), (string?)null))])
                     : null;
 
             case LogicalPlan.WithColumns with:
@@ -84,7 +131,7 @@ internal sealed class PlanBinder
                 List<(string Name, int Register, string? WhyNot)> columns = [.. input.Columns];
                 foreach (var (name, expression) in with.columns)
                 {
-                    var column = (name, _expressions.Bind(expression, input, "WithColumns"), (string?)null);
+                    var column = (name, Expressions.Bind(expression, input, "WithColumns"), (string?)null);
                     int at = columns.FindIndex(c => c.Name == name);
                     if (at < 0) columns.Add(column);
                     else columns[at] = column;
@@ -102,9 +149,9 @@ internal sealed class PlanBinder
             case LogicalPlan.Limit limit:
             {
                 if (Node(limit.input) is not { } input) return null;
-                LimitStep step = new(limit.offset, limit.count, _limits.Count);
-                _expressions.Steps.Add(step);
-                _limits.Add(step.Start);
+                LimitStep step = new(limit.offset, limit.count, Current.Limits.Count);
+                Expressions.Steps.Add(step);
+                Current.Limits.Add(step.Start);
                 return input;
             }
 
@@ -114,6 +161,111 @@ internal sealed class PlanBinder
                 _unsupported.Add($"{Name(plan)}: the operator");
                 return null;
         }
+    }
+
+    /// <summary>The next stage, over what the current one gathers.</summary>
+    private void Follow(StageSink sink)
+    {
+        Current.Sink = sink;
+        _stages.Add(new(_unsupported, true));
+    }
+
+    /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), as the keys, then <paramref name="results"/>: expressions over aggregates.</summary>
+    private Scope Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, Scope input, string node)
+    {
+        ExpressionBinder before = Expressions;
+        int[] keyRegisters = [.. keys.Select(k => before.Bind(k.Value, input, node))];
+        List<Aggregate> aggregates = [];
+        ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node))];
+        ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node);
+        Follow(new AggregateSink([.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))], [.. aggregates]));
+
+        List<(string, int, string?)> columns = [.. keys.Zip(keyRegisters, (key, register) =>
+            (key.Name, register == ExpressionBinder.None ? register : Current.Read(Expressions.Column(before, register)), (string?)null))];
+        Scope computed = new([.. aggregates.Select((a, i) => (AggregateName(i), Current.Read(Expressions.Column(a)), (string?)null))]);
+        if (kept is not null && Expressions.BindPredicate(kept, computed, node) is { } predicate) Expressions.Steps.Add(new FilterStep(predicate));
+        columns.AddRange(results.Zip(over, (result, e) => (result.Name, e is null ? ExpressionBinder.None : Expressions.Bind(e, computed, node), (string?)null)));
+        return new(columns);
+    }
+
+    // The columns an expression over aggregates reads them as.
+    private static string AggregateName(int number) => $"aggregate {number}";
+
+    /// <summary>
+    /// An expression with its aggregates bound (equal ones once, into <paramref name="aggregates"/>) and read as columns;
+    /// null when one of them, or what is beside them, is not supported (noted).
+    /// </summary>
+    private ScalarExpr? OverAggregates(ScalarExpr expression, Scope input, List<Aggregate> aggregates, string node)
+    {
+        bool supported = true;
+        ScalarExpr over = Map(expression);
+        return supported ? over : null;
+
+        ScalarExpr Map(ScalarExpr e)
+        {
+            switch (e)
+            {
+                case ScalarExpr.Aggregation a:
+                {
+                    if (Expressions.Aggregate(a, input, node) is not { } aggregate)
+                    {
+                        supported = false;
+                        return e;
+                    }
+                    int known = aggregates.FindIndex(x => x.Input == aggregate.Input && x.Kind.Equals(aggregate.Kind));
+                    if (known < 0)
+                    {
+                        known = aggregates.Count;
+                        aggregates.Add(aggregate);
+                    }
+                    return ScalarExpr.NewColumn(AggregateName(known));
+                }
+                case ScalarExpr.Column c:
+                    supported = false;
+                    Note($"{node}: column '{c.name}' beside aggregates: {ExactExpressions.Text(expression)}");
+                    return e;
+                case ScalarExpr.Literal:
+                    return e;
+                case var _ when ReadsRowsItsOwnWay(e):
+                    Refuse(e);
+                    supported = false;
+                    return e;
+                default:
+                    return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
+            }
+        }
+
+        void Refuse(ScalarExpr e) => Note($"{node}: {ExactExpressions.Text(e)}");
+
+        void Note(string part)
+        {
+            if (!_unsupported.Contains(part)) _unsupported.Add(part);
+        }
+    }
+
+    /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them.</summary>
+    private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
+
+    /// <summary>Whether an expression aggregates the rows of its node.</summary>
+    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+
+    private Scope Sort(SortOrder[] orderings, Scope input)
+    {
+        if (orderings.Length == 0) return input;
+        ExpressionBinder before = Expressions;
+        List<(SortedColumn, SortKey)> keys = [];
+        foreach (SortOrder order in orderings)
+        {
+            int key = before.Bind(order.Expr, input, "Sort");
+            if (key != ExpressionBinder.None) keys.Add((Column(key), new(order.Descending, !order.NullsLast)));
+        }
+        // A column a name has no register for stays without one.
+        int[] carried = [.. input.Columns.Where(static c => c.Register != ExpressionBinder.None).Select(static c => c.Register).Distinct()];
+        Follow(new SortSink([.. carried.Select(Column)], [.. keys]));
+        Dictionary<int, int> now = carried.ToDictionary(static r => r, r => Current.Read(Expressions.Column(before, r)));
+        return new([.. input.Columns.Select(c => c with { Register = now.GetValueOrDefault(c.Register, ExpressionBinder.None) })]);
+
+        SortedColumn Column(int register) => new(register, ResultType(before.TypeOf(register)));
     }
 
     private Scope? Scan(LogicalPlanSource slot, LogicalSchema schema)
@@ -128,14 +280,14 @@ internal sealed class PlanBinder
             _unsupported.Add($"Scan: {(_sources[index] is SourceBinding.Table { source: var other } ? $"the source '{other.Name}'" : "an in-memory collection")} (it gives no Arrow batches)");
             return null;
         }
-        _source = source; // the operators run so far have one input: there is one scan
+        Current.Source = source; // the operators run so far have one input: there is one scan
         Dictionary<string, int> ordinals = source.Schema.Fields.Select(static (f, i) => (f.Name, i)).ToDictionary();
         return new([.. schema.Fields.Select(f => !ordinals.ContainsKey(f.Name)
             ? (f.Name, ExpressionBinder.None, $"Scan: the source '{source.Name}' has no column '{f.Name}'")
             : Column(f, "Scan", (name, type) =>
         {
-            int register = _expressions.Column(name, type);
-            _columns.Add(new(ordinals[name], name, type, register));
+            int register = Expressions.Column(name, type);
+            Current.Columns.Add(new(ordinals[name], name, type, register));
             return register;
         }))]);
     }
@@ -151,9 +303,7 @@ internal sealed class PlanBinder
         LogicalPlan.Join => "Join",
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
-        LogicalPlan.GroupBy => "GroupBy",
         LogicalPlan.GroupingSets => "GroupingSets",
-        LogicalPlan.Sort => "Sort",
         LogicalPlan.Distinct => "Distinct",
         LogicalPlan.Explode => "Explode",
         LogicalPlan.Unpivot => "Unpivot",

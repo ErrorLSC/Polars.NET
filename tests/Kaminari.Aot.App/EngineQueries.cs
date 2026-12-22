@@ -29,7 +29,11 @@ internal static class EngineQueries
         "SELECT Id FROM sales WHERE Id < 0",
         "SELECT Id, Fee * 0.07 AS Tax, (1 - Fee) * (1 + Fee) AS Charge, Fee / 3 AS Third, CASE WHEN Id > 7 THEN Fee * Lots ELSE 0 END AS Total FROM sales WHERE Fee BETWEEN 0.06 - 0.01 AND 0.06 + 2.5",
         "SELECT sum(Lots) FROM sales",
-        "SELECT Id FROM sales ORDER BY Price",
+        "SELECT Id, Note FROM sales WHERE Id < 40 ORDER BY Price DESC, Note NULLS FIRST",
+        "SELECT Open, Lots % 3 AS Part, count(*) AS Many, count(Note) AS Noted, sum(Lots) AS Lots, sum(Fee) AS Fees, avg(Fee) AS Fee, avg(Price) AS Price, min(At) AS First, max(Price) AS Most FROM sales WHERE Id > 100 GROUP BY Open, Lots % 3 HAVING count(*) > 400 ORDER BY 1, 2 NULLS LAST",
+        "SELECT Note, sum(Fee * (1 - Fee)) AS Total FROM sales GROUP BY Note ORDER BY Total DESC, Note LIMIT 7",
+        "SELECT max(Fee), sum(Price), count(*) FROM sales WHERE Id < 0",
+        "SELECT min(Note), count(DISTINCT Lots) FROM sales",
         "SELECT upper(Note), Fee * 2 FROM sales",
     ];
 

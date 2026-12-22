@@ -5,7 +5,10 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 
 ## What it runs
 
-* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty (and Shared, run where it stands).
+* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty (and Shared, run where it stands), GroupBy with
+  its having, a Project of aggregates (one row), Sort.
+* **Aggregates:** Len, Count, Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
+  digits) and durations, Mean of numbers, the four Min and Max of numbers, dates and times; expressions over them.
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, null and NaN tests,
   conditionals, coalesce.
@@ -15,12 +18,21 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 
 ## How it works
 
-`CompiledQuery.Create(plan, sources)` binds the plan; `Execute()` runs it as a stream of batches.
+`CompiledQuery.Create(plan, sources)` binds the plan; `Execute()` runs it as a stream of batches. One thread runs all of it.
 
 | Folder | What it holds |
 |---|---|
-| `Binding` | The plan into a pipeline: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The pipeline and its steps, the `Worker` that runs them, the `ResultStream` that pulls batches |
+| `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
+| `Execution` | The `Stage`s, each a pipeline of steps and what gathers its rows (`Aggregation`, `Sorting`), the `Worker` that runs a pipeline, the `ResultStream` that runs the stages and gives batches |
+
+* **Stages.** An aggregation or a sort must see all its rows: it ends a stage. What it gathered (`IRowBlocks`) is the
+  input of the next one, read by blocks as a batch is. Each stage has registers of its own; binding goes from the first
+  to the last, pruning back, so a stage computes only the keys, aggregates and columns the next one reads.
+* **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
+  steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
+  in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are
+  told by it too. Groups come in order of first appearance.
+* **Group keys** are given back as they were compared: 0.0 for -0.0, one NaN for all.
 
 * **Registers.** Every source column and computed value is a register: a `ColumnBlock` (`Sazanami/Blocks`) of the rows at
   hand. Projections and renames only say which register a name is; an expression computed twice is computed once; steps

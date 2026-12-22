@@ -1,0 +1,55 @@
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Kernels;
+using Microsoft.FSharp.Core;
+
+namespace Kaminari.Inazuma.Binding;
+
+// What a stage hands to the next: aggregates of its registers, and registers carried over.
+internal sealed partial class ExpressionBinder
+{
+    /// <summary>The digits by which a sum of as many rows as there can be has more than its values.</summary>
+    private const int SumDigits = 19;
+
+    /// <summary>An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted).</summary>
+    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node)
+    {
+        int input = None;
+        if (!e.kind.IsLen)
+        {
+            input = Bind(e.expr.Value, scope, node);
+            if (input == None) return null;
+        }
+        ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), e.isDistinct);
+        IArrowType from = input == None ? NullType.Default : TypeOf(input);
+        if (e.isDistinct || !Aggregates(e.kind, from) || TypeOf(over) is not { } type)
+        {
+            Refuse(over, node);
+            return null;
+        }
+        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, Shown(over));
+    }
+
+    private static bool Aggregates(AggKind kind, IArrowType type)
+    {
+        if (kind.IsLen || kind.IsCount) return true;
+        bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
+        if (kind.IsMean) return isNumber;
+        if (kind.IsSum || kind.IsSumOrNull) return isNumber || type is BooleanType or Decimal128Type or DurationType;
+        return (kind.IsMin || kind.IsMax || kind.IsMinNanLargest || kind.IsMaxNanLargest)
+            && StorageTypes.TryOf(type) is not (null or StorageType.Null or StorageType.Bit or StorageType.Views or StorageType.Offsets or StorageType.FixedBytes);
+    }
+
+    /// <summary>A register for what an aggregate of the stage before gives.</summary>
+    public int Column(Aggregate aggregate) => Add(aggregate.Type, aggregate.Shown, null,
+        aggregate.Kind.IsSum || aggregate.Kind.IsSumOrNull ? Math.Min(DecimalMath.MaxDigits, aggregate.Digits + SumDigits) : aggregate.Digits);
+
+    /// <summary>A register for the values of a register of the stage before.</summary>
+    public int Column(ExpressionBinder before, int register)
+    {
+        Register r = before._registers[register];
+        return Add(r.Type, r.Shown, null, r.Digits);
+    }
+}

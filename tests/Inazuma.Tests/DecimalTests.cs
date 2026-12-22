@@ -410,7 +410,7 @@ public sealed class DecimalTests
         return run(new MemoryBatchSource("lineitem", schema, [batch]));
     }
 
-    private static Step[] Steps(LogicalPlan plan, IBatchSource source) => Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(source)]).Pipeline.Steps;
+    private static Step[] Steps(LogicalPlan plan, IBatchSource source) => Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(source)]).Stages.Single().Pipeline.Steps;
 
     /// <summary>TPC-H Q6 as SQL writes it, its literals computed: what is known when the plan is bound is computed then, and the product is the raw one.</summary>
     [Fact]

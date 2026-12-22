@@ -147,6 +147,9 @@ internal abstract class SelectingStep : Step
     /// <summary>What the rows kept are for (a limit in between does not count: it looks at no value).</summary>
     public NextUse Next { get; set; }
 
+    /// <summary>When values are computed next: whether the rows kept are compacted whatever their share.</summary>
+    public bool CompactsAnyway { get; set; }
+
     /// <summary>The filters that come before anything else is computed.</summary>
     public PredicateProgram[] Filters { get; set; } = [];
 

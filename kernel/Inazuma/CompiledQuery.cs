@@ -12,10 +12,10 @@ namespace Kaminari.Inazuma;
 /// </summary>
 internal sealed class CompiledQuery
 {
-    private readonly Pipeline _pipeline;
+    private readonly Stage[] _stages;
     private readonly EngineOptions _options;
 
-    private CompiledQuery(Pipeline pipeline, Schema schema, EngineOptions options) => (_pipeline, Schema, _options) = (pipeline, schema, options);
+    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options) => (_stages, Schema, _options) = (stages, schema, options);
 
     /// <summary>The result's columns (strings as views).</summary>
     public Schema Schema { get; }
@@ -26,10 +26,10 @@ internal sealed class CompiledQuery
     {
         options ??= EngineOptions.Default;
         if (options.BlockRows <= 0 || options.BlockRows % 64 != 0) throw new ArgumentException("A block has a multiple of 64 rows.", nameof(options));
-        var (pipeline, schema) = PlanBinder.Bind(plan, sources);
-        return new(pipeline, schema, options);
+        var (stages, schema) = PlanBinder.Bind(plan, sources);
+        return new(stages, schema, options);
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>
-    public IArrowArrayStream Execute() => new ResultStream(_pipeline, Schema, _options);
+    public IArrowArrayStream Execute() => new ResultStream(_stages, Schema, _options);
 }

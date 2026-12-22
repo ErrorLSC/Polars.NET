@@ -14,7 +14,7 @@ using Seseragi.Files.Tests;
 namespace Inazuma.Tests;
 
 /// <summary>Whole plans on the engine against the IR evaluated row by row (<see cref="IrEvaluator"/>).</summary>
-public sealed class PlanTests
+public sealed partial class PlanTests
 {
     private static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);
 
@@ -65,7 +65,7 @@ public sealed class PlanTests
     {
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
-        switch (random.Next(5))
+        switch (random.Next(8))
         {
             case 0 or 1:
             {
@@ -94,15 +94,19 @@ public sealed class PlanTests
                     return row;
                 })]));
             }
+            case 4 or 5:
+                return Aggregated(random, plan, model, expressions, depth);
+            case 6:
+                return Sorted(random, plan, model, expressions, depth);
             default:
             {
                 int offset = random.Next(3) == 0 ? 0 : random.Next(200), count = random.Next(5) == 0 ? 0 : random.Next(900);
                 return (LogicalPlan.NewLimit(plan, offset, (uint)count), model with { Rows = [.. model.Rows.Skip(offset).Take(count)] });
             }
         }
-
-        static LogicalSchema SchemaOf(Model model) => LogicalSchema.OfFields(model.Columns.Select(static c => Tuple.Create(c.Name, c.Type)));
     }
+
+    private static LogicalSchema SchemaOf(Model model) => LogicalSchema.OfFields(model.Columns.Select(static c => Tuple.Create(c.Name, c.Type)));
 
     /// <summary>The first value that differs, or null.</summary>
     private static string? Difference(List<object?[]> expected, List<object?[]> actual)
@@ -212,7 +216,7 @@ public sealed class PlanTests
     {
         ScalarExpr sum = Bin(BinaryOp.Add, Col("I"), Int(1)), twice = ScalarExpr.NewConditional(Bin(BinaryOp.Gt, Col("I"), Int(2)), sum, sum);
         LogicalPlan plan = Project(WithColumns(Scan(), ("unread", Bin(BinaryOp.Multiply, Col("L"), Col("L"))), ("x", sum)), ("x", Col("x")), ("y", twice), ("z", sum));
-        var (pipeline, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]);
+        Pipeline pipeline = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.Single().Pipeline;
         Assert.Equal(["I"], pipeline.Columns.Select(static c => c.Name));
         Assert.Equal(2, pipeline.Steps.Length); // the sum and the conditional
     }
@@ -247,7 +251,7 @@ public sealed class PlanTests
             steps[0].CompactBeforeFilter([.. Enumerable.Repeat(new ColumnBlock { Encoding = encoding }, 100)]);
 
         static SelectingStep[] Steps(LogicalPlan plan) =>
-            [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Pipeline.Steps.OfType<SelectingStep>()];
+            [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.Single().Pipeline.Steps.OfType<SelectingStep>()];
     }
 
     [Fact]
@@ -255,20 +259,19 @@ public sealed class PlanTests
     {
         ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("T")]), LogicalTypes.String);
         ScalarExpr sum = ScalarExpr.NewAggregation(AggKind.Sum, Col("L"), false);
-        LogicalPlan plan = LogicalPlan.NewSort(
-            Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
-                ("sum", sum), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))),
-            ListModule.Empty<SortOrder>());
+        LogicalPlan plan = LogicalPlan.NewReverse(
+            WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
+                ("sum", sum), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))));
         var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
         Assert.Equal(5, refused.Parts.Count);
         Assert.Contains("to_upper", refused.Parts[0]);
         Assert.StartsWith("Filter: ", refused.Parts[0]);
         Assert.Contains("col(\"T\")", refused.Parts[0]);
-        Assert.StartsWith("Project: ", refused.Parts[1]);
+        Assert.StartsWith("WithColumns: ", refused.Parts[1]);
         Assert.Contains("(over Int32, Int64)", refused.Parts[2]);
         Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
-        Assert.Equal("Sort: the operator", refused.Parts[4]);
-        Assert.Contains("- Sort", refused.Message);
+        Assert.Equal("Reverse: the operator", refused.Parts[4]);
+        Assert.Contains("- Reverse", refused.Message);
     }
 
     [Fact]
