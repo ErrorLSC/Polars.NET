@@ -9,7 +9,7 @@ namespace Kaminari.Sazanami.Blocks;
 /// from two blocks, rows compacted by a mask. Results lie in the scratch given or in the memory of the blocks they came
 /// from. Strings and binaries must be views (<see cref="ArrowBlocks"/> gives them so when asked).
 /// </summary>
-internal static unsafe class BlockKernels
+internal static unsafe partial class BlockKernels
 {
     /// <summary>
     /// The rows of <paramref name="block"/> as a flat block of <paramref name="storage"/> (its own, or any for a block of
