@@ -6,6 +6,7 @@ module Polars.NET.Linq.Conformance.Tests.FrameAndAssertionConformance
 open System
 open Xunit
 open Kaminari.Samidare.IR
+open Polars.NET.Core.Linq.Backend
 
 type GV = { Id: int64; G: int64; V: int64 }
 
@@ -120,3 +121,29 @@ let ``A filter's conjunct over other rows sees the filter's whole input`` () =
     Conformance.rowsInOrder t (filter (t.Scan rows) (bin BinaryOp.And keep (bin BinaryOp.Eq len (i64 3L)))) [ [ 1L ]; [ 3L ] ]
     let t2 = Tables()
     Conformance.rowsInOrder t2 (filter (t2.Scan rows) (bin BinaryOp.And (bin BinaryOp.Eq len (i64 3L)) keep)) [ [ 1L ]; [ 3L ] ]
+
+type Typed = { I8: sbyte; U8: byte; I32: int; U32: uint32; I64: int64; U64: uint64; F32: float32; F64: float; S: string; D: DateTime }
+
+/// The types inferred for functions of no declared type are those an engine gives: a plan's types are fixed before it runs.
+[<Fact>]
+let ``Functions of no declared type are of the engine's types`` () =
+    let t = Tables()
+    let rows = [| { I8 = 1y; U8 = 1uy; I32 = 1; U32 = 1u; I64 = 1L; U64 = 1UL; F32 = 1.0f; F64 = 1.0; S = "a"; D = DateTime(2026, 1, 1) } |]
+    let numbers = [ "I8"; "U8"; "I32"; "U32"; "I64"; "U64"; "F32"; "F64" ]
+    let over (names: string list) (name: string) (f: string -> ScalarExpr) = names |> List.map (fun c -> name + "_" + c, f c)
+    let cumulative name f columns = over columns name (fun c -> fn f [ col c; bool false ])
+    let plan =
+        project (t.Scan rows) [
+            yield! cumulative "sum" ScalarFunction.CumSum numbers
+            yield! cumulative "product" ScalarFunction.CumProd numbers
+            yield! cumulative "least" ScalarFunction.CumMin (numbers @ [ "D" ])
+            yield! cumulative "greatest" ScalarFunction.CumMax (numbers @ [ "D" ])
+            yield! cumulative "count" ScalarFunction.CumCount [ "I32"; "S" ]
+            yield! cumulative "average rank" (ScalarFunction.Rank(RankMethod.Average, None)) [ "I32"; "S" ]
+            yield! cumulative "dense rank" (ScalarFunction.Rank(RankMethod.Dense, None)) [ "I32"; "S" ]
+            yield! over (numbers @ [ "S"; "D" ]) "filled" (fun c -> fn ScalarFunction.FillNull [ col c; col c ])
+            "text", fn ScalarFunction.ConcatString [ str ""; col "S"; col "S" ]
+        ]
+    let expected = PolarsPhysicalLowerer.SchemaOfLazyFrame(PolarsPhysicalLowerer.LowerPlan(t.Sources, plan)).Fields
+    let actual = (SchemaInference.inferPlanSchema plan).Fields
+    Assert.Equal<(string * string) list>([ for f in expected -> f.Name, f.DataType.Display ], [ for f in actual -> f.Name, f.DataType.Display ])

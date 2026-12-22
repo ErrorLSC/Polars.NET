@@ -84,6 +84,9 @@ module internal SchemaInference =
             else Apache.Arrow.Types.StructType([ for f, t in fields -> Apache.Arrow.Field(f.Name, t, f.IsNullable) ])
         | _ -> a
 
+    let private narrowIntegers =
+        System.Collections.Frozen.FrozenSet.ToFrozenSet [ LogicalTypes.Int8; LogicalTypes.Int16; LogicalTypes.UInt8; LogicalTypes.UInt16 ]
+
     let rec inferScalarType (schema: LogicalSchema) (expr: ScalarExpr) : LogicalType = inferShared (ref null) schema expr
 
     /// The type of `expr` over `schema`, for a caller asking about many subtrees of one tree over `schema`: `known`
@@ -242,6 +245,42 @@ module internal SchemaInference =
                         | _ -> None
                     let fields = args |> List.map fieldOf
                     if fields |> List.forall Option.isSome then LogicalType.StructOf(fields |> List.map Option.get) else LogicalType.Unknown
+                // The first of the arguments that is not null, as a Coalesce of them.
+                | ScalarFunction.FillNull -> inferScalarType schema (ScalarExpr.Coalesce args)
+                // A least or greatest value so far, and an aggregate over a frame of rows, are the value's.
+                | ScalarFunction.CumMin
+                | ScalarFunction.CumMax
+                | ScalarFunction.RollingWindow _ ->
+                    match args with
+                    | value :: _ -> inferScalarType schema value
+                    | [] -> LogicalType.Unknown
+                // A running total: integers of 8 and 16 bits are added as Int64.
+                | ScalarFunction.CumSum ->
+                    match args with
+                    | value :: _ ->
+                        match inferScalarType schema value with
+                        | t when narrowIntegers.Contains t -> LogicalTypes.Int64
+                        | t -> t
+                    | [] -> LogicalType.Unknown
+                // A running product: every integer but UInt64 is multiplied as Int64.
+                | ScalarFunction.CumProd ->
+                    match args with
+                    | value :: _ ->
+                        match inferScalarType schema value with
+                        | t when narrowIntegers.Contains t || t = LogicalTypes.Int32 || t = LogicalTypes.UInt32 -> LogicalTypes.Int64
+                        | t -> t
+                    | [] -> LogicalType.Unknown
+                | ScalarFunction.Rank(RankMethod.Average, _) -> LogicalTypes.Float64
+                | ScalarFunction.Rank _
+                | ScalarFunction.CumCount
+                | ScalarFunction.ListLen
+                | ScalarFunction.MapLen -> LogicalTypes.UInt32
+                | ScalarFunction.ListContains _
+                | ScalarFunction.MapContainsKey
+                | ScalarFunction.IsIn _ -> LogicalTypes.Boolean
+                | ScalarFunction.ListJoin
+                | ScalarFunction.FormatString
+                | ScalarFunction.ConcatString -> LogicalTypes.String
                 | ScalarFunction.FloatOrderKey -> LogicalTypes.Int64
                 | ScalarFunction.GuidOrderKey -> LogicalTypes.Binary
                 | ScalarFunction.GuidText _ -> LogicalTypes.String
@@ -538,7 +577,7 @@ module internal SchemaInference =
                     | other ->
                         Some
                             {
-                                Name = sprintf "key_%d" (other.GetHashCode())
+                                Name = $"key_{other.GetHashCode()}"
                                 DataType = inferScalarType inSchema other
                                 Nullable = true
                             })
