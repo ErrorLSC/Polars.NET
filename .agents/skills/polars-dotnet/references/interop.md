@@ -16,19 +16,19 @@ In any project using Polars.NET, you **must reference both**:
 ```xml
 <ItemGroup>
   <!-- 1. Managed API Library -->
-  <PackageReference Include="Polars.NET" Version="1.2.0" />
+  <PackageReference Include="Polars.NET" Version="1.2.1" />
 
   <!-- 2. Target Platform Native Binary (Pick according to your deployment OS/Arch) -->
   <!-- Windows x64: -->
-  <PackageReference Include="Polars.NET.Native.win-x64" Version="1.2.0" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+  <PackageReference Include="Polars.NET.Native.win-x64" Version="1.2.1" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
   <!-- Linux x64 (glibc / Ubuntu / Debian / RHEL): -->
-  <PackageReference Include="Polars.NET.Native.linux-x64" Version="1.2.0" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+  <PackageReference Include="Polars.NET.Native.linux-x64" Version="1.2.1" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
   <!-- Linux ARM64: -->
-  <!-- <PackageReference Include="Polars.NET.Native.linux-arm64" Version="1.2.0" /> -->
+  <!-- <PackageReference Include="Polars.NET.Native.linux-arm64" Version="1.2.1" /> -->
   <!-- Alpine Linux (musl): -->
-  <!-- <PackageReference Include="Polars.NET.Native.linux-musl-x64" Version="1.2.0" /> -->
+  <!-- <PackageReference Include="Polars.NET.Native.linux-musl-x64" Version="1.2.1" /> -->
   <!-- macOS Apple Silicon (M1/M2/M3/M4): -->
-  <PackageReference Include="Polars.NET.Native.osx-arm64" Version="1.2.0" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+  <PackageReference Include="Polars.NET.Native.osx-arm64" Version="1.2.1" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
 </ItemGroup>
 ```
 
