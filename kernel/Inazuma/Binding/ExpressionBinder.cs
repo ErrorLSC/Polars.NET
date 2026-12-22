@@ -8,6 +8,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
@@ -19,21 +20,23 @@ namespace Kaminari.Inazuma.Binding;
 /// own first, which the part around it then reads as a column.
 /// </summary>
 /// <param name="unsupported">Where what the engine does not run is noted, by name.</param>
-internal sealed class ExpressionBinder(List<string> unsupported)
+internal sealed partial class ExpressionBinder(List<string> unsupported)
 {
     /// <summary>What binding gives for an expression that is not supported (noted already).</summary>
     public const int None = -1;
 
     /// <param name="Type">The type of the values (never a dictionary).</param>
     /// <param name="Shown">What it holds, in the plan's own columns (for messages).</param>
-    private sealed record Register(IArrowType Type, ScalarExpr Shown)
+    /// <param name="Under">The branch outside of whose rows it holds no value to be read (null: it holds one for every row).</param>
+    /// <param name="Digits">Of decimals: the most digits an unscaled value has, at most its type's.</param>
+    private sealed record Register(IArrowType Type, ScalarExpr Shown, Guard? Under, int Digits)
     {
         /// <summary>How its blocks store the values: strings and binaries always as views.</summary>
         public StorageType Storage => ValueTypes.IsBytes(Type) ? StorageType.Views : StorageTypes.Of(Type);
     }
 
     private readonly List<Register> _registers = [];
-    private readonly Dictionary<ScalarExpr, int> _known = []; // over registers: an expression computed twice is computed once
+    private readonly Dictionary<ScalarExpr, List<int>> _known = new(ExactExpressions.Instance); // over registers: an expression computed twice is computed once (again for rows of other branches)
     private int _predicates;
 
     public List<Step> Steps { get; } = [];
@@ -47,7 +50,7 @@ internal sealed class ExpressionBinder(List<string> unsupported)
     public IArrowType TypeOf(int register) => _registers[register].Type;
 
     /// <summary>A new register for a column of the source.</summary>
-    public int Column(string name, IArrowType type) => Add(type, ScalarExpr.NewColumn(name));
+    public int Column(string name, IArrowType type) => Add(type, ScalarExpr.NewColumn(name), null, type is Decimal128Type d ? d.Precision : 0);
 
     /// <summary>The register of <paramref name="expression"/>, whose columns are those of <paramref name="scope"/>; <see cref="None"/> when it is not supported.</summary>
     public int Bind(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Bind(e, node) : None;
@@ -83,25 +86,38 @@ internal sealed class ExpressionBinder(List<string> unsupported)
                     // A column that could not be bound is noted where it was; one of a type no block holds, here.
                     if (scope.WhyNot(c.name) is { } why) Note($"{node}: {why}");
                     return e;
+                // A comparison with a value known now is one with a literal.
+                case ScalarExpr.Binary b when IsComparison(b.op):
+                    return ScalarExpr.NewBinary(b.op, Folded(Map(b.left)), Folded(Map(b.right)));
                 default:
                     return ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(Map), e);
             }
         }
+
+        static ScalarExpr Folded(ScalarExpr e) => e is ScalarExpr.Literal ? e : Constant.Of(e)?.AsLiteral() ?? e;
     }
 
     private int Bind(ScalarExpr e, string node)
     {
         if (e is ScalarExpr.Column c) return Number(c.name);
-        if (_known.TryGetValue(e, out int known)) return known;
+        foreach (int known in _known.GetValueOrDefault(e) ?? [])
+        {
+            if (_registers[known].Under is not { } under || under.Covers(_guard)) return known;
+        }
         int before = unsupported.Count;
         int register = e switch
         {
             ScalarExpr.Literal l => Literal(l.value, e, node),
+            _ when Constant.Of(e) is { } constant => ConstantOf(constant, e, node),
             ScalarExpr.Conditional x => Conditional(x, node),
             ScalarExpr.Coalesce x when Lower(e) is not { } => Coalesce(x, node),
-            _ => Computed(e, node),
+            _ => Checked(e, node) ?? Computed(e, node),
         };
-        if (register != None) _known.Add(e, register);
+        if (register != None)
+        {
+            if (_known.TryGetValue(e, out List<int>? others)) others.Add(register);
+            else _known.Add(e, [register]);
+        }
         else if (unsupported.Count == before) Refuse(e, node); // nothing inside it said why
         return register;
     }
@@ -111,7 +127,7 @@ internal sealed class ExpressionBinder(List<string> unsupported)
         if (Xor(e, node) is { } xor) e = xor;
         Lowered? lowered = LowerWithin(ref e, node);
         if (lowered is null) return SameValues(e, node);
-        int target = Add(lowered.Type, e);
+        int target = Add(lowered.Type, e, Under(lowered.Inputs));
         Steps.Add(lowered.Step(target));
         return target;
     }
@@ -120,7 +136,8 @@ internal sealed class ExpressionBinder(List<string> unsupported)
     {
         int before = unsupported.Count;
         if (Xor(e, node) is { } xor) e = xor;
-        if (LowerWithin(ref e, node) is { Predicate: { } predicate }) return predicate;
+        // A conditional is bound as one: its branches fail on their own rows alone.
+        if (e is not ScalarExpr.Conditional && LowerWithin(ref e, node) is { Predicate: { } predicate }) return predicate;
         // A conditional or coalesced boolean: a column of its own.
         int register = unsupported.Count == before ? Bind(e, node) : None;
         if (register == None) return null;
@@ -139,30 +156,33 @@ internal sealed class ExpressionBinder(List<string> unsupported)
     /// <summary>The whole of <paramref name="e"/> as one program over registers, or null.</summary>
     private Lowered? Lower(ScalarExpr e)
     {
-        HashSet<int> read = [];
-        Collect(e);
-        var schema = new Schema([.. read.Order().Select(r => new Field(((ScalarExpr.Column)Name(r)).name, _registers[r].Type, true))], null);
+        LogicalSchema read = Schema(e);
+        var schema = new Schema([.. read.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
         // Only a boolean is a predicate: to the lowering of one, nulls of any type are the null outcome.
-        LogicalType type = IrOps.InferType(LogicalSchema.OfFields(schema.FieldsList.Select(static f => Tuple.Create(f.Name, LogicalType.NewArrow(f.DataType)))), e);
-        if (type.Equals(LogicalTypes.Boolean))
+        if (IrOps.InferType(read, e).Equals(LogicalTypes.Boolean))
         {
             if (FilterLowering.tryPredicate(schema, e) is not { } predicate) return null;
             int[] inputs = Inputs(predicate.Columns);
             return new(new PredicateProgram(predicate, inputs, _predicates++), null, inputs, BooleanType.Default);
         }
         var (value, columns) = FilterLowering.tryValue(schema, e);
-        if (value is null) return null;
-        // A decimal cast to more digits is stored as it was: the program has the operand's type, the register the cast's.
-        IArrowType stored = type is LogicalType.Arrow { arrowType: Decimal128Type declared } && ValueTypes.Same(declared, value.Type) ? declared : value.Type;
-        return new(null, value, Inputs(columns), stored);
+        return value is null ? null : new(null, value, Inputs(columns), value.Type);
+
+        static int[] Inputs(IEnumerable<FilterColumn> columns) => [.. columns.Select(static c => Number(c.Path[0]))];
+    }
+
+    /// <summary>The registers an expression reads, as columns.</summary>
+    private LogicalSchema Schema(ScalarExpr e)
+    {
+        HashSet<int> read = [];
+        Collect(e);
+        return LogicalSchema.OfFields(read.Order().Select(r => Tuple.Create(((ScalarExpr.Column)Name(r)).name, LogicalType.NewArrow(_registers[r].Type))));
 
         void Collect(ScalarExpr part)
         {
             if (part is ScalarExpr.Column c) read.Add(Number(c.name));
             else foreach (ScalarExpr child in ScalarExprOps.children(part)) Collect(child);
         }
-
-        static int[] Inputs(IEnumerable<FilterColumn> columns) => [.. columns.Select(static c => Number(c.Path[0]))];
     }
 
     /// <summary>
@@ -174,6 +194,12 @@ internal sealed class ExpressionBinder(List<string> unsupported)
     {
         if (Lower(e) is { } whole) return whole;
         int before = unsupported.Count;
+        if (SameScale(e, node) is { } aligned && Lower(aligned) is { } compared)
+        {
+            e = aligned;
+            return compared;
+        }
+        if (unsupported.Count > before) return null;
         for (int apart = 0; apart < 4; apart++)
         {
             int child = 0;
@@ -212,17 +238,30 @@ internal sealed class ExpressionBinder(List<string> unsupported)
         int operand = Number(c.name);
         IArrowType type = _registers[operand].Type;
         if (type is NullType && StorageTypes.TryOf(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e, node);
-        if (type is Decimal128Type) return None; // to more digits it lowers; to fewer it checks each value
+        if (type is Decimal128Type) return None; // a cast that looks at each value (Checked), or one to a type no block holds
         return Common(type, target) is not null ? operand : None;
     }
 
     private int Conditional(ScalarExpr.Conditional e, string node)
     {
         PredicateProgram? test = Predicate(e.test, node);
-        int ifTrue = Bind(e.ifTrue, node), ifFalse = Bind(e.ifFalse, node);
-        if (test is null || ifTrue == None || ifFalse == None) return None;
-        if (Common(TypeOf(ifTrue), TypeOf(ifFalse)) is not { } type) return None;
-        int target = Add(type, e);
+        if (test is null)
+        {
+            // Refused: the branches are looked at for their own parts, without rows of theirs.
+            Bind(e.ifTrue, node);
+            Bind(e.ifFalse, node);
+            return None;
+        }
+        int ifTrue = InBranch(e.test, true, () => Bind(e.ifTrue, node)), ifFalse = InBranch(e.test, false, () => Bind(e.ifFalse, node));
+        if (ifTrue == None || ifFalse == None) return None;
+        // A null written as the first branch has the type of the other (SchemaInference), whatever its own.
+        IArrowType? common = e.ifTrue is ScalarExpr.Literal { value: LiteralValue.Null } && TypeOf(ifFalse) is not NullType ? TypeOf(ifFalse) : Common(TypeOf(ifTrue), TypeOf(ifFalse));
+        if (common is not { } type) return None;
+        ifTrue = InBranch(e.test, true, () => Aligned(ifTrue, type, node));
+        ifFalse = InBranch(e.test, false, () => Aligned(ifFalse, type, node));
+        // What a branch computed for its own rows alone is not read on the others.
+        Guard? under = _registers[ifTrue].Under?.Covers(_guard) == false || _registers[ifFalse].Under?.Covers(_guard) == false ? _guard : Under([.. test.Inputs, ifTrue, ifFalse]);
+        int target = Add(type, e, under, Math.Max(_registers[ifTrue].Digits, _registers[ifFalse].Digits));
         Steps.Add(new ConditionalStep(target, test, ifTrue, ifFalse, _registers[target].Storage));
         return target;
     }
@@ -234,18 +273,25 @@ internal sealed class ExpressionBinder(List<string> unsupported)
         IArrowType? type = TypeOf(values[0]);
         foreach (int v in values.AsSpan(1)) type = type is null ? null : Common(type, TypeOf(v));
         if (type is null) return None;
-        int target = Add(type, e);
+        values = [.. values.Select(v => Aligned(v, type, node))];
+        int target = Add(type, e, Under(values), values.Max(v => _registers[v].Digits));
         Steps.Add(new CoalesceStep(target, values, _registers[target].Storage));
         return target;
     }
 
-    /// <summary>The type of a column whose values come from columns of two types: the one they share (of decimals of one scale, the one of more digits), or null when that takes a conversion.</summary>
+    /// <summary>The type of a column whose values come from columns of two types: the one they share (of decimals, one that has the places and the whole digits of both: see <see cref="Aligned"/>), or null when that takes a conversion.</summary>
     private static IArrowType? Common(IArrowType a, IArrowType b) =>
         a is NullType ? b
-        : (a, b) is (Decimal128Type x, Decimal128Type y) && x.Scale == y.Scale ? (y.Precision > x.Precision ? b : a)
+        : (a, b) is (Decimal128Type x, Decimal128Type y) ? (x.Scale == y.Scale || IsExact(x) && IsExact(y) ? Wider(x, y) : null)
         : b is NullType || ValueTypes.Same(a, b) ? a
         : (a, b) is (StringType or StringViewType, StringType or StringViewType) or (BinaryType or BinaryViewType, BinaryType or BinaryViewType) ? a
         : null;
+
+    private static Decimal128Type Wider(Decimal128Type x, Decimal128Type y)
+    {
+        int scale = Math.Max(x.Scale, y.Scale);
+        return new(Math.Min(DecimalMath.MaxDigits, Math.Max(x.Precision - x.Scale, y.Precision - y.Scale) + scale), scale);
+    }
 
     // ---------------------------------------------------------------------------------------------------------------
     // Literals
@@ -259,7 +305,12 @@ internal sealed class ExpressionBinder(List<string> unsupported)
             bytes = Stored(value, type);
             if (bytes is null) return None;
         }
-        int target = Add(type, shown);
+        return Literal(type, bytes, shown);
+    }
+
+    private int Literal(IArrowType type, byte[]? bytes, ScalarExpr shown)
+    {
+        int target = Add(type, shown, null, LiteralDigits(type, bytes));
         Steps.Add(new LiteralStep(target, Literals.Count));
         Literals.Add(new(type, _registers[target].Storage, bytes));
         return target;
@@ -293,9 +344,9 @@ internal sealed class ExpressionBinder(List<string> unsupported)
     // ---------------------------------------------------------------------------------------------------------------
     // Messages
 
-    private int Add(IArrowType type, ScalarExpr holds)
+    private int Add(IArrowType type, ScalarExpr holds, Guard? under, int digits = 0)
     {
-        _registers.Add(new(type, Shown(holds)));
+        _registers.Add(new(type, Shown(holds), under, type is Decimal128Type d ? Math.Clamp(digits, 1, d.Precision) : 0));
         return _registers.Count - 1;
     }
 
@@ -311,7 +362,7 @@ internal sealed class ExpressionBinder(List<string> unsupported)
             ScalarExpr.Literal l => l.value.DataType.Display,
             _ => null,
         }).OfType<string>());
-        Note($"{node}: {IrOps.Format(Shown(e))}{(types.Length > 0 ? $" (over {types})" : "")}");
+        Note($"{node}: {ExactExpressions.Text(Shown(e))}{(types.Length > 0 ? $" (over {types})" : "")}");
     }
 
     private void Note(string part)

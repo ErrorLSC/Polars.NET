@@ -17,6 +17,9 @@ internal abstract class Step
     /// <summary>The register it writes, or -1.</summary>
     public virtual int Writes => -1;
 
+    /// <summary>Whether it computes a value for each row (a filter before it then leaves rows out sooner).</summary>
+    public virtual bool Computes => true;
+
     public abstract void Run(Worker worker);
 }
 
@@ -40,6 +43,8 @@ internal sealed class LiteralStep(int target, int literal) : Step
     public override IEnumerable<int> Reads => [];
 
     public override int Writes => target;
+
+    public override bool Computes => false;
 
     public override void Run(Worker worker) => worker.Registers[target] = worker.Literal(literal);
 }

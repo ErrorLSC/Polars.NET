@@ -319,7 +319,7 @@ public sealed class PlanTests
 
     private static LogicalType Decimal(int precision, int scale) => LogicalType.NewArrow(new Decimal128Type(precision, scale));
 
-    /// <summary>Decimals of one scale chosen or cast to more digits have the type of more digits; a cast to fewer, which must check each value, is refused.</summary>
+    /// <summary>Decimals of one scale chosen or cast to more digits have the type of more digits; a cast to fewer looks at each value.</summary>
     [Fact]
     public void DecimalsOfOneScale_TakeTheTypeOfMoreDigits()
     {
@@ -335,11 +335,9 @@ public sealed class PlanTests
         Assert.Equal([99_999.99m, 99_999.99m, null, 99_999.99m], Tables.Run(Project(Scan(source.Schema),
             ("coalesced", ScalarExpr.NewCoalesce(ListModule.OfArray([few, many]))), ("chosen", ScalarExpr.NewConditional(isNull, many, few)),
             ("widened", ScalarExpr.NewCast(few, Decimal(9, 2), true)), ("wider", ScalarExpr.NewCast(many, Decimal(38, 2), false))), source).Single());
-        foreach (bool strict in (bool[])[false, true])
-        {
-            LogicalPlan narrowed = Project(Scan(source.Schema), ("x", ScalarExpr.NewCast(many, Decimal(3, 2), strict)));
-            Assert.Contains("CAST(col(\"many\")", Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(narrowed, [SourceBinding.NewTable(source)])).Message);
-        }
+        LogicalPlan Narrowed(bool strict) => Project(Scan(source.Schema), ("x", ScalarExpr.NewCast(many, Decimal(3, 2), strict)));
+        Assert.Equal([null], Tables.Run(Narrowed(false), source).Single());
+        Assert.Equal("99999.99 does not fit Decimal(3, 2): CAST(col(\"many\") AS Decimal128(3, 2) STRICT)", Assert.Throws<OverflowException>(() => Tables.Run(Narrowed(true), source)).Message);
     }
 
     /// <summary>A read that failed or was cancelled lost its rows: the reads after it fail too, never going on with the rows behind.</summary>

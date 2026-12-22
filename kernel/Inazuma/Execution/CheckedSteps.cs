@@ -1,0 +1,261 @@
+using System.Globalization;
+using System.Numerics;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Binding;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Text;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>
+/// The rows an expression is computed for, of those kept: where each test (a boolean register) is true, or is not
+/// (false or null): the branches of the conditionals around it.
+/// </summary>
+internal sealed unsafe record ActiveRows((int Test, bool When)[] Tests)
+{
+    public static ActiveRows All { get; } = new([]);
+
+    /// <summary>Whether <paramref name="rows"/> has any of them, and the first.</summary>
+    public bool TryFind(Worker worker, ReadOnlySpan<ulong> rows, out int first)
+    {
+        Span<ulong> active = worker.Scratch.RentMask(worker.Length);
+        worker.LoadKept(active);
+        Masks.And(active, rows);
+        foreach (var (test, when) in Tests)
+        {
+            ColumnBlock block = BlockKernels.Flatten(worker.Registers[test], StorageType.Bit, worker.Scratch);
+            Span<ulong> isTrue = worker.Scratch.RentMask(worker.Length);
+            block.Bits.CopyTo(isTrue);
+            if (block.Valid != null) Masks.And(isTrue, block.ValidWords);
+            if (when) Masks.And(active, isTrue);
+            else Masks.AndNot(active, isTrue);
+        }
+        first = Masks.NextSet(active, 0, worker.Length);
+        return first < worker.Length;
+    }
+}
+
+/// <summary>
+/// A computed column some of whose rows may have no value of its type. With <paramref name="active"/> such a row among
+/// those fails the query (SEMANTICS.md, Decimals and Casts), and on any other row what it holds is not read; without, it
+/// is null. <paramref name="shown"/> is what it computes, in the plan's own columns (for the message).
+/// </summary>
+internal abstract unsafe class CheckedStep(int target, ActiveRows? active, ScalarExpr shown) : Step
+{
+    public sealed override IEnumerable<int> Reads => active is null ? Inputs : [.. Inputs, .. active.Tests.Select(static t => t.Test)];
+
+    public sealed override int Writes => target;
+
+    protected abstract int[] Inputs { get; }
+
+    /// <summary>The values, and the rows without one (null: every row has one).</summary>
+    protected abstract ColumnBlock Compute(Worker worker, out ulong* failed);
+
+    /// <summary>What is wrong with a row that has no value.</summary>
+    protected abstract string Failure(Worker worker, int row);
+
+    public sealed override void Run(Worker worker)
+    {
+        ColumnBlock result = Compute(worker, out ulong* failed);
+        if (failed != null)
+        {
+            if (active is null) result = DecimalBlocks.Without(result, failed, worker.Scratch);
+            else if (active.TryFind(worker, new(failed, Masks.Words(worker.Length)), out int row)) throw new OverflowException($"{Failure(worker, row)}: {ExactExpressions.Text(shown)}");
+        }
+        worker.Registers[target] = result;
+    }
+
+    /// <summary>A value of a register as text.</summary>
+    protected static string Text(Worker worker, int register, int scale, int row)
+    {
+        ref readonly ColumnBlock block = ref worker.Registers[register];
+        int at = block.IndexOf(row);
+        ref readonly ColumnBlock values = ref block.Encoding == BlockEncoding.Dictionary ? ref *block.Entries : ref block;
+        return values.Storage switch
+        {
+            StorageType.Int128 => DecimalText.Format(((Int128*)values.Values)[at], scale, false),
+            StorageType.Int8 => Number<sbyte>(values, at),
+            StorageType.UInt8 => Number<byte>(values, at),
+            StorageType.Int16 => Number<short>(values, at),
+            StorageType.UInt16 => Number<ushort>(values, at),
+            StorageType.Int32 => Number<int>(values, at),
+            StorageType.UInt32 => Number<uint>(values, at),
+            StorageType.Int64 => Number<long>(values, at),
+            StorageType.UInt64 => Number<ulong>(values, at),
+            var other => throw new InvalidOperationException($"{other} values are not checked."),
+        };
+
+        static string Number<T>(in ColumnBlock values, int at) where T : unmanaged, INumber<T> => ((T*)values.Values)[at].ToString(null, CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>The arithmetic of decimals.</summary>
+internal enum DecimalOp
+{
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+/// <summary>An operand of decimal arithmetic: a register of decimals of <paramref name="Scale"/> places.</summary>
+internal readonly record struct DecimalOperand(int Register, int Scale);
+
+/// <summary>Decimal arithmetic with a result of <paramref name="scale"/> places and 38 digits.</summary>
+internal sealed unsafe class DecimalStep(int target, DecimalOp op, DecimalOperand left, DecimalOperand right, int scale, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [left.Register, right.Register];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed)
+    {
+        ref ColumnBlock a = ref worker.Registers[left.Register], b = ref worker.Registers[right.Register];
+        return op switch
+        {
+            DecimalOp.Multiply => DecimalBlocks.Multiply(ref a, ref b, scale - left.Scale - right.Scale, worker.Scratch, out failed),
+            DecimalOp.Divide => DecimalBlocks.Divide(ref a, ref b, scale + right.Scale - left.Scale, worker.Scratch, out failed),
+            _ => DecimalBlocks.Add(ref a, scale - left.Scale, ref b, scale - right.Scale, op == DecimalOp.Subtract, worker.Scratch, out failed),
+        };
+    }
+
+    protected override string Failure(Worker worker, int row)
+    {
+        string sign = op switch { DecimalOp.Add => "+", DecimalOp.Subtract => "-", DecimalOp.Multiply => "*", _ => "/" };
+        return $"{Text(worker, left.Register, left.Scale, row)} {sign} {Text(worker, right.Register, right.Scale, row)} has more than the 38 digits a decimal holds at {scale} decimal places";
+    }
+}
+
+/// <summary>Decimals of a type as decimals of another, rounded half to even.</summary>
+internal sealed unsafe class DecimalCastStep(int target, DecimalOperand source, Decimal128Type type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [source.Register];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) =>
+        DecimalBlocks.Rescale(ref worker.Registers[source.Register], type.Scale - source.Scale, type.Precision, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"{Text(worker, source.Register, source.Scale, row)} does not fit Decimal({type.Precision}, {type.Scale})";
+}
+
+/// <summary>Decimals at a larger scale to be compared alone: those of more than 38 digits there as a number beyond every decimal's.</summary>
+internal sealed class DecimalCompareStep(int target, DecimalOperand source, int scale) : Step
+{
+    public override IEnumerable<int> Reads => [source.Register];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) =>
+        worker.Registers[target] = DecimalBlocks.Saturated(ref worker.Registers[source.Register], scale - source.Scale, worker.Scratch);
+}
+
+/// <summary>The whole part of decimals, or integers of another type, as integers.</summary>
+internal sealed unsafe class IntegerCastStep(int target, DecimalOperand source, IArrowType from, IArrowType type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    private readonly Kernel _kernel = ValueTypes.Visit<From, Kernel>(from, new(type));
+
+    protected override int[] Inputs => [source.Register];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => _kernel.Run(ref worker.Registers[source.Register], source.Scale, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) => $"{Text(worker, source.Register, source.Scale, row)} is outside the range of {LogicalType.NewArrow(type).Display}";
+
+    private abstract class Kernel
+    {
+        public abstract ColumnBlock Run(ref ColumnBlock block, int scale, BlockScratch scratch, out ulong* failed);
+    }
+
+    private sealed class OfDecimals<T> : Kernel where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        public override ColumnBlock Run(ref ColumnBlock block, int scale, BlockScratch scratch, out ulong* failed) => DecimalBlocks.ToIntegers<T>(ref block, scale, scratch, out failed);
+    }
+
+    private sealed class OfIntegers<TFrom, T> : Kernel
+        where TFrom : unmanaged, IBinaryInteger<TFrom>
+        where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
+    {
+        public override ColumnBlock Run(ref ColumnBlock block, int scale, BlockScratch scratch, out ulong* failed) => DecimalBlocks.Integers<TFrom, T>(block, scratch, out failed);
+    }
+
+    private readonly struct From(IArrowType type) : INumericVisitor<Kernel>
+    {
+        public Kernel Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
+            typeof(T) == typeof(Int128) ? Decimals(type)
+            : typeof(T) == typeof(sbyte) ? Integers<sbyte>(type)
+            : typeof(T) == typeof(byte) ? Integers<byte>(type)
+            : typeof(T) == typeof(short) ? Integers<short>(type)
+            : typeof(T) == typeof(ushort) ? Integers<ushort>(type)
+            : typeof(T) == typeof(int) ? Integers<int>(type)
+            : typeof(T) == typeof(uint) ? Integers<uint>(type)
+            : typeof(T) == typeof(long) ? Integers<long>(type)
+            : typeof(T) == typeof(ulong) ? Integers<ulong>(type)
+            : throw new ArgumentException($"{typeof(T).Name} values are not cast to integers.");
+    }
+
+    private static Kernel Decimals(IArrowType type) => type switch
+    {
+        Int8Type => new OfDecimals<sbyte>(),
+        UInt8Type => new OfDecimals<byte>(),
+        Int16Type => new OfDecimals<short>(),
+        UInt16Type => new OfDecimals<ushort>(),
+        Int32Type => new OfDecimals<int>(),
+        UInt32Type => new OfDecimals<uint>(),
+        Int64Type => new OfDecimals<long>(),
+        UInt64Type => new OfDecimals<ulong>(),
+        _ => throw new ArgumentException($"{type.Name} is not an integer type."),
+    };
+
+    private static Kernel Integers<TFrom>(IArrowType type) where TFrom : unmanaged, IBinaryInteger<TFrom> => type switch
+    {
+        Int8Type => new OfIntegers<TFrom, sbyte>(),
+        UInt8Type => new OfIntegers<TFrom, byte>(),
+        Int16Type => new OfIntegers<TFrom, short>(),
+        UInt16Type => new OfIntegers<TFrom, ushort>(),
+        Int32Type => new OfIntegers<TFrom, int>(),
+        UInt32Type => new OfIntegers<TFrom, uint>(),
+        Int64Type => new OfIntegers<TFrom, long>(),
+        UInt64Type => new OfIntegers<TFrom, ulong>(),
+        _ => throw new ArgumentException($"{type.Name} is not an integer type."),
+    };
+}
+
+/// <summary>Conversions between decimals and other numbers that every value has.</summary>
+internal enum PlainConversion
+{
+    /// <summary>The same values, under a type of its own.</summary>
+    Same,
+
+    /// <summary>Integers as decimals without places.</summary>
+    OfIntegers,
+
+    Negate,
+
+    /// <summary>The nearest float.</summary>
+    ToSingle,
+
+    /// <summary>The nearest double.</summary>
+    ToDouble,
+}
+
+/// <summary>A conversion that cannot fail.</summary>
+internal sealed class PlainConversionStep(int target, DecimalOperand source, PlainConversion conversion) : Step
+{
+    public override IEnumerable<int> Reads => [source.Register];
+
+    public override int Writes => target;
+
+    public override bool Computes => conversion != PlainConversion.Same;
+
+    public override void Run(Worker worker)
+    {
+        ref ColumnBlock block = ref worker.Registers[source.Register];
+        worker.Registers[target] = conversion switch
+        {
+            PlainConversion.Same => block,
+            PlainConversion.OfIntegers => DecimalBlocks.FromIntegers(block, worker.Scratch),
+            PlainConversion.Negate => DecimalBlocks.Negate(ref block, worker.Scratch),
+            PlainConversion.ToSingle => DecimalBlocks.ToFloating<float>(ref block, source.Scale, worker.Scratch),
+            _ => DecimalBlocks.ToFloating<double>(ref block, source.Scale, worker.Scratch),
+        };
+    }
+}

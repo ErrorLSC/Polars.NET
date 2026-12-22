@@ -42,7 +42,7 @@ internal sealed record Pipeline(
                 selecting.ComputesNext = computes;
                 computes = false;
             }
-            else computes |= step is not LiteralStep;
+            else computes |= step.Computes;
             live.UnionWith(step.Reads);
             steps.Add(step);
         }

@@ -1,0 +1,263 @@
+using System.Runtime.InteropServices;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Kernels;
+
+namespace Kaminari.Inazuma.Binding;
+
+// Decimal arithmetic, and the casts that must look at each value (SEMANTICS.md, Decimals and Casts): steps of their own,
+// not programs, for they may fail the query, which depends on the rows an expression is computed for.
+internal sealed partial class ExpressionBinder
+{
+    /// <summary>
+    /// The branch of a conditional an expression is in: the rows where <paramref name="Test"/> (over registers) is true,
+    /// or is not, among those of <paramref name="Outer"/>.
+    /// </summary>
+    private sealed record Guard(ScalarExpr Test, bool When, Guard? Outer)
+    {
+        public bool Equals(Guard? other) => other is not null && When == other.When && ExactExpressions.Instance.Equals(Test, other.Test) && Equals(Outer, other.Outer);
+
+        public override int GetHashCode() => HashCode.Combine(Test, When, Outer);
+
+        /// <summary>Whether the rows of <paramref name="inner"/> are all among these.</summary>
+        public bool Covers(Guard? inner)
+        {
+            for (; inner is not null; inner = inner.Outer)
+            {
+                if (Equals(inner)) return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>The branch being bound; null outside of any.</summary>
+    private Guard? _guard;
+
+    /// <summary>A number as decimal arithmetic takes it: its register, its places, and the most digits its unscaled values have (often fewer than its type says).</summary>
+    private readonly record struct Operand(int Register, int Scale, int Digits)
+    {
+        public DecimalOperand Bound => new(Register, Scale);
+    }
+
+    /// <summary>The digits an integer type's values may have, or 0 for another type.</summary>
+    private static int IntegerDigits(IArrowType type) => type is IntegerType integer ? ArrowWidening.Digits(integer) : 0;
+
+    /// <summary>The types decimal arithmetic takes: integers, and decimals with places (a negative scale has no kernel).</summary>
+    private static bool IsExact(IArrowType? type) => type is Decimal128Type { Scale: >= 0 } or IntegerType;
+
+    /// <summary>The type of an expression over registers.</summary>
+    private IArrowType? TypeOf(ScalarExpr e) => IrOps.InferType(Schema(e), e) is LogicalType.Arrow { arrowType: var type } ? type : null;
+
+    /// <summary>The register of a decimal computation or of a cast that checks its values; null for another expression.</summary>
+    private int? Checked(ScalarExpr e, string node)
+    {
+        switch (e)
+        {
+            case ScalarExpr.Binary { op: var o } b when o.IsAdd || o.IsSubtract || o.IsMultiply || o.IsDivide:
+            {
+                if (TypeOf(e) is not Decimal128Type type || !IsExact(TypeOf(b.left)) || !IsExact(TypeOf(b.right))) return null;
+                return Arithmetic(e, o.IsAdd ? DecimalOp.Add : o.IsSubtract ? DecimalOp.Subtract : o.IsMultiply ? DecimalOp.Multiply : DecimalOp.Divide, b.left, b.right, type, node);
+            }
+            case ScalarExpr.Unary { op.IsNegate: true } u when TypeOf(u.expr) is Decimal128Type type:
+            {
+                int operand = Bind(u.expr, node); // as it is: the result has its type
+                return operand == None ? None : Convert(new(operand, type.Scale, _registers[operand].Digits), PlainConversion.Negate, type, e);
+            }
+            case ScalarExpr.Function { func.IsDecimalToFloating: true, args: [var value], returnType: LogicalType.Arrow { arrowType: FloatType or DoubleType } floating } when TypeOf(value) is Decimal128Type { Scale: >= 0 }:
+                return AsOperand(value, node) is { } number ? Convert(number, floating.arrowType is FloatType ? PlainConversion.ToSingle : PlainConversion.ToDouble, floating.arrowType, e) : None;
+            case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var target } } c when TypeOf(c.expr) is { } source && IsExact(source) && IsExact(target):
+                if (target is Decimal128Type t) return ToDecimal(e, c, t, node);
+                // Integers to integers wrap, or are known to fit: only a strict cast looks at them.
+                return source is Decimal128Type || c.isStrict && !FilterShapes.castKeepsValues(source, target) ? ToInteger(e, c, source, target, node) : null;
+            default:
+                return null;
+        }
+    }
+
+    private int Arithmetic(ScalarExpr e, DecimalOp op, ScalarExpr left, ScalarExpr right, Decimal128Type type, string node)
+    {
+        // Both, so that what either refuses is named.
+        Operand? first = AsOperand(left, node), second = AsOperand(right, node);
+        if (first is not { } l || second is not { } r) return None;
+        int moved = type.Scale - l.Scale - r.Scale;
+        int digits = op switch
+        {
+            DecimalOp.Multiply => l.Digits + r.Digits + moved + (moved < 0 ? 1 : 0), // rounded up, 9.99 is 10.0
+            DecimalOp.Divide => l.Digits + type.Scale + r.Scale - l.Scale, // at most the dividend: the divisor is 1 or more
+            _ => Math.Max(l.Digits + type.Scale - l.Scale, r.Digits + type.Scale - r.Scale) + 1,
+        };
+        bool fails = digits > DecimalMath.MaxDigits;
+        ActiveRows active = fails ? Active(node) : ActiveRows.All;
+        int target = Add(type, e, fails ? _guard : Under(l.Register, r.Register), digits);
+        Steps.Add(new DecimalStep(target, op, l.Bound, r.Bound, type.Scale, active, _registers[target].Shown));
+        return target;
+    }
+
+    /// <summary>
+    /// The value of <paramref name="e"/>, a decimal or an integer, for decimal arithmetic: without the casts around it
+    /// that are known to change no value. The front ends widen the operands of a product to the places of both; without
+    /// those casts the product of the unscaled values is the result's.
+    /// </summary>
+    private Operand? AsOperand(ScalarExpr e, string node)
+    {
+        if (Constant.Of(e) is null)
+        {
+            if (e is ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: Decimal128Type type } } cast && TypeOf(cast.expr) is { } source && (source is Decimal128Type || IntegerDigits(source) > 0))
+            {
+                if (AsOperand(cast.expr, node) is not { } inner) return null;
+                if (type.Scale >= inner.Scale && inner.Digits + type.Scale - inner.Scale <= type.Precision) return inner;
+            }
+            else if (TypeOf(e) is { } integer && IntegerDigits(integer) is > 0 and var digits)
+            {
+                e = ScalarExpr.NewCast(e, LogicalType.NewArrow(new Decimal128Type(digits, 0)), true);
+            }
+        }
+        int register = Bind(e, node);
+        if (register == None) return null;
+        return TypeOf(register) switch
+        {
+            Decimal128Type d => new(register, d.Scale, _registers[register].Digits),
+            _ => Bind(ScalarExpr.NewCast(e, LogicalType.NewArrow(new Decimal128Type(IntegerDigits(TypeOf(register)), 0)), true), node) is var wide and not None ? new(wide, 0, _registers[wide].Digits) : null,
+        };
+    }
+
+    private int ToDecimal(ScalarExpr e, ScalarExpr.Cast cast, Decimal128Type type, string node)
+    {
+        // Integers as they are, when the target has room for all of them and no places.
+        if (TypeOf(cast.expr) is not Decimal128Type and { } integer && type.Scale == 0 && type.Precision >= IntegerDigits(integer))
+        {
+            int integers = Bind(cast.expr, node);
+            return integers == None ? None : Convert(new(integers, 0, IntegerDigits(integer)), PlainConversion.OfIntegers, type, e);
+        }
+        if (AsOperand(cast.expr, node) is not { } source) return None;
+        int moved = type.Scale - source.Scale, digits = source.Digits + moved + (moved < 0 ? 1 : 0);
+        bool mayFail = digits > type.Precision;
+        if (moved == 0 && !mayFail) return Convert(source, PlainConversion.Same, type, e);
+        return Cast(cast.isStrict, mayFail, source, type, e, digits, node, (target, active) => new DecimalCastStep(target, source.Bound, type, active, _registers[target].Shown));
+    }
+
+    private int ToInteger(ScalarExpr e, ScalarExpr.Cast cast, IArrowType from, IArrowType type, string node)
+    {
+        Operand source;
+        if (from is Decimal128Type)
+        {
+            if (AsOperand(cast.expr, node) is not { } number) return None;
+            source = number;
+        }
+        else
+        {
+            int integers = Bind(cast.expr, node);
+            if (integers == None) return None;
+            source = new(integers, 0, IntegerDigits(from));
+        }
+        // Whether fewer digits than the type's own are left: every number of those fits.
+        bool mayFail = source.Digits - source.Scale >= IntegerDigits(type) || type is UInt8Type or UInt16Type or UInt32Type or UInt64Type;
+        return Cast(cast.isStrict, mayFail, source, type, e, 0, node,
+            (target, active) => new IntegerCastStep(target, source.Bound, from, type, active, _registers[target].Shown));
+    }
+
+    private int Cast(bool strict, bool mayFail, Operand source, IArrowType type, ScalarExpr e, int digits, string node, Func<int, ActiveRows?, Step> step)
+    {
+        bool fails = strict && mayFail;
+        ActiveRows? active = !strict ? null : fails ? Active(node) : ActiveRows.All;
+        int target = Add(type, e, fails ? _guard : Under(source.Register), digits);
+        Steps.Add(step(target, active));
+        return target;
+    }
+
+    private int Convert(Operand source, PlainConversion conversion, IArrowType type, ScalarExpr e)
+    {
+        if (conversion == PlainConversion.Same && TypeOf(source.Register) is Decimal128Type own && own.Precision == ((Decimal128Type)type).Precision) return source.Register;
+        int target = Add(type, e, Under(source.Register), source.Digits);
+        Steps.Add(new PlainConversionStep(target, source.Bound, conversion));
+        return target;
+    }
+
+    /// <summary>The rows of the branch being bound, its tests computed into registers.</summary>
+    private ActiveRows Active(string node)
+    {
+        if (_guard is null) return ActiveRows.All;
+        List<(int, bool)> tests = [];
+        Guard? branch = _guard;
+        for (Guard? g = branch; g is not null; g = g.Outer)
+        {
+            _guard = g.Outer; // a test is computed for the rows around its conditional
+            int test = Bind(g.Test, node);
+            if (test != None) tests.Add((test, g.When)); // else it is refused, and noted
+        }
+        _guard = branch;
+        return new([.. tests]);
+    }
+
+    /// <summary>The rows outside of which one of the registers holds no value to be read: the innermost branch among theirs.</summary>
+    private Guard? Under(params ReadOnlySpan<int> registers)
+    {
+        Guard? inner = null;
+        foreach (int r in registers)
+        {
+            if (_registers[r].Under is { } under && (inner is null || inner.Covers(under))) inner = under;
+        }
+        return inner;
+    }
+
+    /// <summary>
+    /// Binds the branch of a conditional: what may fail in it does so on its own rows alone. What it computes for the rows
+    /// around the branch too (it cannot fail, or is known already) stays usable there.
+    /// </summary>
+    private int InBranch(ScalarExpr test, bool when, Func<int> bind)
+    {
+        Guard? outer = _guard;
+        _guard = new(test, when, outer);
+        int register = bind();
+        _guard = outer;
+        return register;
+    }
+
+    /// <summary>A register of decimals brought to the scale of <paramref name="type"/>, the type of the values it is one of; a value without room there fails the query.</summary>
+    private int Aligned(int register, IArrowType type, string node) =>
+        type is Decimal128Type target && TypeOf(register) is Decimal128Type own && own.Scale != target.Scale
+            ? Bind(ScalarExpr.NewCast(Name(register), LogicalType.NewArrow(target), true), node)
+            : register;
+
+    /// <summary>
+    /// A comparison of decimals of two scales, or of a decimal with an integer, as one of decimals of the larger scale;
+    /// null for another expression.
+    /// </summary>
+    private ScalarExpr? SameScale(ScalarExpr e, string node)
+    {
+        if (e is not ScalarExpr.Binary b || !IsComparison(b.op) || b.left is ScalarExpr.Literal || b.right is ScalarExpr.Literal) return null;
+        if (TypeOf(b.left) is not { } x || TypeOf(b.right) is not { } y || ValueTypes.Same(x, y)) return null;
+        if (x is not Decimal128Type && y is not Decimal128Type || !IsExact(x) || !IsExact(y)) return null;
+        Operand? first = AsOperand(b.left, node), second = AsOperand(b.right, node);
+        if (first is not { } l || second is not { } r) return null;
+        int scale = Math.Max(l.Scale, r.Scale), digits = Math.Max(l.Digits - l.Scale, r.Digits - r.Scale) + scale;
+        Decimal128Type type = new(Math.Min(digits, DecimalMath.MaxDigits), scale);
+        return ScalarExpr.NewBinary(b.op, Name(Comparable(l)), Name(Comparable(r)));
+
+        // At the larger scale a value may have more than 38 digits, but no value of the other operand (which is at that
+        // scale already) has: any number beyond them compares as it does.
+        int Comparable(Operand operand)
+        {
+            if (operand.Scale == scale) return operand.Register;
+            if (operand.Digits + scale - operand.Scale <= DecimalMath.MaxDigits) return Aligned(operand.Register, type, node);
+            int target = Add(type, e, Under(operand.Register), DecimalMath.MaxDigits);
+            Steps.Add(new DecimalCompareStep(target, operand.Bound, scale));
+            return target;
+        }
+    }
+
+    private static bool IsComparison(BinaryOp op) => op.IsEq || op.IsNotEq || op.IsLt || op.IsLtEq || op.IsGt || op.IsGtEq || op.IsEqMissing || op.IsNotEqMissing;
+
+    private int ConstantOf(Constant constant, ScalarExpr shown, string node)
+    {
+        if (constant.Value is not { } value) return Literal(LiteralValue.NewNull(LogicalType.NewArrow(constant.Type)), shown, node);
+        return Literal(constant.Type, ValueTypes.Visit<Writer, byte[]>(constant.Type, new(StoredScalar.Integer(value), constant.Type)), shown);
+    }
+
+    /// <summary>The digits of a literal's value (0 for other types than decimals).</summary>
+    private static int LiteralDigits(IArrowType type, byte[]? bytes) => type is not Decimal128Type ? 0 : bytes is null ? 1 : DecimalMath.Digits(MemoryMarshal.Read<Int128>(bytes));
+}

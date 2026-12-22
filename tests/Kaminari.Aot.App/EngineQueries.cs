@@ -27,6 +27,7 @@ internal static class EngineQueries
         "SELECT Id, Lots > 10 AS Many, 'constant text beyond a view' AS Text FROM sales LIMIT 5 OFFSET 2990",
         "SELECT 1 AS One FROM sales LIMIT 3",
         "SELECT Id FROM sales WHERE Id < 0",
+        "SELECT Id, Fee * 0.07 AS Tax, (1 - Fee) * (1 + Fee) AS Charge, Fee / 3 AS Third, CASE WHEN Id > 7 THEN Fee * Lots ELSE 0 END AS Total FROM sales WHERE Fee BETWEEN 0.06 - 0.01 AND 0.06 + 2.5",
         "SELECT sum(Lots) FROM sales",
         "SELECT Id FROM sales ORDER BY Price",
         "SELECT upper(Note), Fee * 2 FROM sales",

@@ -6,8 +6,9 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 ## What it runs
 
 * **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty (and Shared, run where it stands).
-* **Expressions:** columns, literals, arithmetic and numeric casts, comparisons, three-valued logic, IN over values,
-  prefix, suffix and substring tests, null and NaN tests, conditionals, coalesce.
+* **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
+  38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, null and NaN tests,
+  conditionals, coalesce.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
@@ -28,6 +29,15 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   `FilterProgram`s and `ValueProgram`s, the largest parts first. What that does not know is computed into a register of
   its own, which the part around it reads as a column. A new expression belongs in that lowering when a reader could use
   it, and in a step here when only an engine can.
+* **Decimals and casts that may fail** are steps of their own (`CheckedSteps`), never programs: whether a row fails the
+  query depends on the rows an expression is computed for. The kernels name the rows without a value; the step looks at
+  them only then: a row filtered out before, or of a branch its conditional does not take, does not count. What is
+  computed for a branch alone is not known outside of it (`Guard` in `ExpressionBinder.Decimals`).
+* **Digits are proved when the plan is bound** where they can be: each decimal register knows how many digits its values
+  have at most. A cast that changes no value is left out, so a product widened to the places of both operands is the
+  product of the unscaled values, and a step that cannot fail needs no guard.
+* **Constants** (`0.06 - 0.01`, a cast literal, a date moved by an interval) are computed when the plan is bound
+  (`Constants`), so that a filter compares with a literal.
 * **Selections.** A filter's rows are compacted at once when values are computed from them next and few enough are kept
   (`EngineOptions.CompactBelow`); else the block goes on whole, with the rows kept as a mask.
 * **A pipeline is immutable; all that changes is a `Worker`'s**, so a query may run many times at once.

@@ -103,6 +103,9 @@ scale (2.500, not 2.5), while its value is the same.
   remove, and every operand of `And`, `Or` and `Coalesce` is evaluated on every row.
 - A cast to a decimal of fewer places rounds half to even. A value beyond the target's precision, also at the same
   scale, or a decimal beyond an integer type's range, is null in a non-strict cast and fails the query in a strict one.
+- The branches of a `Conditional` and the operands of a `Coalesce` of two scales are brought to the larger one. A value
+  that then has more than 38 digits fails the query, as a result would: of a `Conditional` the branch taken alone, of a
+  `Coalesce` every operand. A comparison of two scales compares the numbers, whatever their digits.
 - `Sum` and `SumOrNull` have 38 digits and the values' scale. A total of more than 38 digits fails the query
   (`QueryErrorKind.Overflow`). Only a node's total counts: partial sums beyond 38 digits, which depend on the order of
   the rows, never fail it. A pass may split a sum into sums of sums, each of them a node of its own.

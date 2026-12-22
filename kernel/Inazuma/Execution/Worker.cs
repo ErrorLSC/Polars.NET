@@ -60,6 +60,9 @@ internal sealed unsafe class Worker : IDisposable
             Apache.Arrow.Types.IArrowType type = ValueTypes.ValueType(arrays[c].Data.DataType);
             if (type is not Apache.Arrow.Types.NullType && !ValueTypes.Same(type, columns[c].Type) && !(ValueTypes.IsBytes(type) && ValueTypes.IsBytes(columns[c].Type)))
                 throw new InvalidDataException($"The source '{_pipeline.Source!.Name}' gave column '{columns[c].Name}' as {type.Name}, not {columns[c].Type.Name}.");
+            // Digits the type promises not to have would go unchecked.
+            if (type is Apache.Arrow.Types.Decimal128Type given && columns[c].Type is Apache.Arrow.Types.Decimal128Type declared && given.Precision > declared.Precision)
+                throw new InvalidDataException($"The source '{_pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
         }
         _batch.Open(arrays, views: true);
         (_batchRows, _next) = (batch.Length, 0);

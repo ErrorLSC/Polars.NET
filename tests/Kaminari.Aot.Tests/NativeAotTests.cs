@@ -73,7 +73,7 @@ public sealed class NativeAotTests(PublishedApp app) : IClassFixture<PublishedAp
         Assert.True(exit == 0, rows);
         string expected = EngineQueries.Run(app.NewDirectory());
         Assert.Equal(expected, rows);
-        // Nine queries run; three are refused, each part named.
+        // Ten queries run; three are refused, each part named.
         Assert.Equal(3, expected.Split("does not run this plan").Length - 1);
         Assert.Contains("SumOrNull(", expected);
         Assert.Contains("Sort: the operator", expected);
