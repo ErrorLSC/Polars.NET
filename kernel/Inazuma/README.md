@@ -18,12 +18,13 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 
 ## How it works
 
-`CompiledQuery.Create(plan, sources)` binds the plan; `Execute()` runs it as a stream of batches. One thread runs all of it.
+`CompiledQuery.Create(plan, sources)` binds the plan; `Execute()` runs it as a stream of
+batches (`IBatchStream`), read by awaiting or by waiting.
 
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each a pipeline of steps and what gathers its rows (`Aggregation`, `Sorting`), the `Worker` that runs a pipeline, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each a pipeline of steps and what gathers its rows (`Aggregation`, `Sorting`), the `StageInput` it reads, the `Worker` that runs a pipeline on one thread, the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation or a sort must see all its rows: it ends a stage. What it gathered (`IRowBlocks`) is the
   input of the next one, read by blocks as a batch is. Each stage has registers of its own; binding goes from the first
@@ -31,7 +32,7 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
   in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are
-  told by it too. Groups come in order of first appearance.
+  told by it too. Groups come in order of first appearance where the plan asks for it, else in any.
 * **Group keys** are given back as they were compared: 0.0 for -0.0, one NaN for all.
 
 * **Registers.** Every source column and computed value is a register: a `ColumnBlock` (`Sazanami/Blocks`) of the rows at
@@ -56,6 +57,18 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   Else the block goes on whole, with the rows kept as a mask. A comparison of numbers is not worth a copy; a search in
   strings nearly always is, unless they come as a dictionary, whose entries are tested once.
 * **A pipeline is immutable; all that changes is a `Worker`'s**, so a query may run many times at once.
+* **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
+  batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
+  * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
+  * Aggregates are gathered by each thread in a table of its own; a table of many groups is merged into the common one
+    as soon as it is large, so that memory follows the groups and not the threads; the rest is merged at the end.
+    With many groups that common table is where the time goes, and threads help little.
+  * One thread runs a stage with a limit (it counts rows in order), one whose groups must come in order of first
+    appearance, and one over a few rows.
+  * The failure of the rows that come first is the query's, whichever thread failed first.
+  * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
+* **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
+  in its share of the cache, or threads wait for memory.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit.
 
 ## Rules

@@ -1,3 +1,4 @@
+using Apache.Arrow;
 using Kaminari.Sazanami.Blocks;
 
 namespace Kaminari.Inazuma.Execution;
@@ -18,6 +19,12 @@ internal abstract class StageSink
     public abstract StageSink Pruned(IReadOnlySet<int> read);
 
     public abstract IGathering Start();
+
+    /// <summary>Whether what it starts are <see cref="IPartialGathering"/>s; else they are <see cref="IOrderedSink"/>s.</summary>
+    public abstract bool Merges { get; }
+
+    /// <summary>Whether the rows must come to one gathering, block by block, in order.</summary>
+    public virtual bool OneThread => false;
 }
 
 /// <summary>The rows of a stage as they come in, a block per input of its <see cref="StageSink"/>.</summary>
@@ -25,4 +32,24 @@ internal interface IGathering : IBlockSink, IDisposable
 {
     /// <summary>What became of them. The gathering is over then: its memory is the result's, unless this throws.</summary>
     IRowBlocks Finish();
+}
+
+/// <summary>A gathering of some of a stage's rows, whichever they are, which takes in what another one gathered.</summary>
+internal interface IPartialGathering : IGathering
+{
+    /// <summary>The rows it would give.</summary>
+    int Rows { get; }
+
+    /// <summary>Takes over what <paramref name="other"/>, of the same sink, gathered: that one starts again.</summary>
+    void Merge(IPartialGathering other);
+}
+
+/// <summary>What takes rows in order, also as batches that others put together.</summary>
+internal interface IOrderedSink : IBlockSink
+{
+    /// <summary>The columns of those batches.</summary>
+    Schema Schema { get; }
+
+    /// <summary>Appends the rows of <paramref name="piece"/>, which is the sink's from now on.</summary>
+    void Append(RecordBatch piece);
 }

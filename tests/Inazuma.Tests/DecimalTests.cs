@@ -60,8 +60,8 @@ public sealed class DecimalTests
         for (int c = 0; c < query.Schema.FieldsList.Count; c++)
             Assert.Equal(schema.Fields.ElementAt(c).DataType.Display, LogicalType.NewArrow(query.Schema.FieldsList[c].DataType).Display);
         List<object?[]> rows = [];
-        using IArrowArrayStream stream = query.Execute();
-        while (stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch)
+        using IBatchStream stream = query.Execute();
+        while (stream.ReadNextRecordBatch() is { } batch)
         {
             using (batch)
             {

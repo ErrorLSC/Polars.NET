@@ -21,16 +21,34 @@ internal sealed class SortSink(SortedColumn[] columns, (SortedColumn Column, Sor
 
     public override IGathering Start() => new Gathering(this);
 
+    public override bool Merges => false;
+
     private int At(SortedColumn column) => Inputs.IndexOf(column.Register);
 
-    private sealed class Gathering(SortSink sort) : IGathering
+    private sealed class Gathering(SortSink sort) : IGathering, IOrderedSink
     {
         private readonly BlockAppender _rows = new(new Schema([.. sort._inputs.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
 
+        public Schema Schema => _rows.Schema;
+
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
         {
-            if (_rows.Rows + length > int.MaxValue) throw new NotSupportedException($"A sort of more than {int.MaxValue} rows.");
+            CheckRoom(length);
             _rows.Append(columns, length, scratch);
+        }
+
+        public void Append(RecordBatch piece)
+        {
+            using (piece)
+            {
+                CheckRoom(piece.Length);
+                _rows.Append(piece);
+            }
+        }
+
+        private void CheckRoom(int length)
+        {
+            if (_rows.Rows + length > int.MaxValue) throw new NotSupportedException($"A sort of more than {int.MaxValue} rows.");
         }
 
         public IRowBlocks Finish()

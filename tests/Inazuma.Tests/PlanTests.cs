@@ -53,6 +53,9 @@ public sealed partial class PlanTests
 
     private sealed record Model(List<(string Name, LogicalType Type)> Columns, List<object?[]> Rows)
     {
+        /// <summary>Whether the rows have an order: not after groups that may come in any.</summary>
+        public bool InOrder { get; init; } = true;
+
         public Func<string, object?> At(object?[] row) => name => row[Columns.FindIndex(c => c.Name == name)];
     }
 
@@ -65,7 +68,8 @@ public sealed partial class PlanTests
     {
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
-        switch (random.Next(8))
+        // Which rows a limit keeps depends on their order.
+        switch (random.Next(model.InOrder ? 8 : 7))
         {
             case 0 or 1:
             {
@@ -76,7 +80,7 @@ public sealed partial class PlanTests
             {
                 (string Name, ScalarExpr Value)[] columns = [.. Enumerable.Range(0, random.Next(1, 6)).Select(i => ($"p{i}", expressions.Of(model.Columns, depth)))];
                 Model projected = new([.. columns.Select(c => (c.Name, IrOps.InferType(SchemaOf(model), c.Value)))],
-                    [.. model.Rows.Select(r => (object?[])[.. columns.Select(c => IrEvaluator.Eval(c.Value, model.At(r)))])]);
+                    [.. model.Rows.Select(r => (object?[])[.. columns.Select(c => IrEvaluator.Eval(c.Value, model.At(r)))])]) { InOrder = model.InOrder };
                 return (Project(plan, columns), projected);
             }
             case 3:
@@ -92,7 +96,7 @@ public sealed partial class PlanTests
                     object?[] row = [.. r, IrEvaluator.Eval(columns[1].Value, model.At(r))];
                     row[at] = IrEvaluator.Eval(columns[0].Value, model.At(r));
                     return row;
-                })]));
+                })]) { InOrder = model.InOrder });
             }
             case 4 or 5:
                 return Aggregated(random, plan, model, expressions, depth);
@@ -109,9 +113,15 @@ public sealed partial class PlanTests
     private static LogicalSchema SchemaOf(Model model) => LogicalSchema.OfFields(model.Columns.Select(static c => Tuple.Create(c.Name, c.Type)));
 
     /// <summary>The first value that differs, or null.</summary>
-    private static string? Difference(List<object?[]> expected, List<object?[]> actual)
+    private static string? Difference(Model model, List<object?[]> actual)
     {
+        List<object?[]> expected = model.Rows;
         if (expected.Count != actual.Count) return $"{actual.Count} rows, not {expected.Count}";
+        if (!model.InOrder)
+        {
+            Dictionary<object?[], int> left = expected.GroupBy(static r => r, new Keys()).ToDictionary(static g => g.Key, static g => g.Count(), new Keys());
+            return actual.Find(r => !left.TryGetValue(r, out int count) || (left[r] = count - 1) < 0) is { } other ? $"no such row, or fewer: {string.Join(", ", other.Select(static v => v ?? "null"))}" : null;
+        }
         for (int i = 0; i < expected.Count; i++)
         {
             for (int c = 0; c < expected[i].Length; c++)
@@ -135,6 +145,7 @@ public sealed partial class PlanTests
             var (plan, model) = (Scan(), Start(rows));
             for (int step = random.Next(1, 5); step > 0; step--) (plan, model) = Grow(random, plan, model);
             EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
+            options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 } };
             string What() => $"round {round}, {options}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
             try
@@ -147,7 +158,7 @@ public sealed partial class PlanTests
                 continue;
             }
             compared += actual.Count;
-            if (Difference(model.Rows, actual) is { } difference) wrong.Add($"{difference}\n{What()}");
+            if (Difference(model, actual) is { } difference) wrong.Add($"{difference}\n{What()}");
         }
         Assert.True(compared > 50_000, $"only {compared} rows were compared");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
@@ -181,28 +192,41 @@ public sealed partial class PlanTests
         /// <summary>The read that fails, once (the reads after it would give rows).</summary>
         public int FailsAt { get; init; }
 
+        /// <summary>The read in which <see cref="Cancelled"/> is cancelled.</summary>
+        public int CancelsAt { get; init; }
+
+        public CancellationTokenSource? Cancelled { get; init; }
+
         public IReadOnlyList<int>? Columns;
         public string Name => source.Name;
         public LogicalSchema Schema => source.Schema;
 
-        public IArrowArrayStream Open(IReadOnlyList<int> columns)
+        public IBatchStream Open(IReadOnlyList<int> columns)
         {
             Columns = columns;
             return new Stream(this, source, columns, times);
         }
 
-        private sealed class Stream(Counting counting, IBatchSource source, IReadOnlyList<int> columns, int times) : IArrowArrayStream
+        private sealed class Stream(Counting counting, IBatchSource source, IReadOnlyList<int> columns, int times) : IBatchStream
         {
-            private IArrowArrayStream _inner = source.Open(columns);
+            private IBatchStream _inner = source.Open(columns);
             private int _left = times;
 
             public Schema Schema => _inner.Schema;
 
             public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
             {
+                await Task.Yield();
+                return ReadNextRecordBatch(cancellationToken);
+            }
+
+            public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+            {
                 if (++counting.Asked == counting.FailsAt) throw new IOException("the third read");
-                RecordBatch? batch = await _inner.ReadNextRecordBatchAsync(cancellationToken);
-                while (batch is null && --_left > 0) batch = await (_inner = source.Open(columns)).ReadNextRecordBatchAsync(cancellationToken);
+                if (counting.Asked == counting.CancelsAt) counting.Cancelled!.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+                RecordBatch? batch = _inner.ReadNextRecordBatch(cancellationToken);
+                while (batch is null && --_left > 0) batch = (_inner = source.Open(columns)).ReadNextRecordBatch(cancellationToken);
                 if (batch is not null) counting.Read++;
                 return batch;
             }
@@ -330,7 +354,7 @@ public sealed partial class PlanTests
         plan = Project(plan, [("n", Col("n")), .. types.Select(static (_, i) => ($"kept{i}", Col($"c{i}"))),
             .. types.Select(static (_, i) => ($"chosen{i}", ScalarExpr.NewConditional(Bin(BinaryOp.Lt, Col("n"), Int(150)), Col($"c{i}"), Lit(LiteralValue.NewNull(LogicalTypes.Null)))))]);
         CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)]);
-        using IArrowArrayStream stream = query.Execute();
+        using IBatchStream stream = query.Execute();
         using RecordBatch result = (await stream.ReadNextRecordBatchAsync())!;
         Assert.Equal(100, result.Length);
         for (int c = 0; c < types.Length; c++)
@@ -386,12 +410,12 @@ public sealed partial class PlanTests
         List<RecordBatch> batches = Tables.Batches(new Random(5), rows);
         MemoryBatchSource source = new("rows", batches[0].Schema, batches);
         Counting failing = new(source, times: 5) { FailsAt = 3 };
-        using (IArrowArrayStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(failing)]).Execute())
+        using (IBatchStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(failing)]).Execute())
         {
             for (int i = 0; i < 3; i++) Assert.Equal("the third read", (await Assert.ThrowsAsync<IOException>(async () => await stream.ReadNextRecordBatchAsync())).Message);
             Assert.Equal(1, failing.Closed);
         }
-        using (IArrowArrayStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(source)]).Execute())
+        using (IBatchStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(source)]).Execute())
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.ReadNextRecordBatchAsync(new CancellationToken(true)));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.ReadNextRecordBatchAsync());

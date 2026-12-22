@@ -65,7 +65,7 @@ type InazumaEngine() =
                 let query = CompiledQuery.Create(plan, tables, null)
                 use stream = query.Execute()
                 let rec rows () =
-                    match stream.ReadNextRecordBatchAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult() with
+                    match stream.ReadNextRecordBatch CancellationToken.None with
                     | null -> []
                     | batch ->
                         use batch = batch

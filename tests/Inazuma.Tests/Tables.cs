@@ -79,8 +79,9 @@ internal static class Tables
         LogicalSchema schema = IrOps.InferSchema(plan);
         Assert.Equal(schema.Fields.Select(f => f.Name), query.Schema.FieldsList.Select(f => f.Name));
         List<object?[]> rows = [];
-        using IArrowArrayStream stream = query.Execute();
-        while (stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch)
+        using IBatchStream stream = query.Execute();
+        // Awaited or waited for, by turns.
+        for (bool async = false; (async ? stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() : stream.ReadNextRecordBatch()) is { } batch; async = !async)
         {
             using (batch)
             {

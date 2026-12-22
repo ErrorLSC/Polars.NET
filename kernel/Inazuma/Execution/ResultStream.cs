@@ -1,7 +1,7 @@
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
-using Apache.Arrow.Ipc;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -10,27 +10,47 @@ namespace Kaminari.Inazuma.Execution;
 /// caller disposes the batches it is given. A read that failed or was cancelled ends the run: the rows it was at are
 /// lost, so every later read fails as it did.
 /// </summary>
-internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options) : IArrowArrayStream
+internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options) : IBatchStream
 {
-    private readonly BlockAppender _result = new(schema);
+    private readonly ResultRows _result = new(schema, options.BatchRows);
     private int _stage;
-    private Worker? _worker; // of the stage being run
-    private IGathering? _gathering;
-    private IRowBlocks? _gathered; // by the stage before
-    private IArrowArrayStream? _source;
-    private RecordBatch? _batch;
+    private StageRun? _run; // of the stage at hand
+    private IRowBlocks? _gathered; // by the stage before, until this one runs
     private ExceptionDispatchInfo? _failure;
     private bool _finished, _disposed;
 
     public Schema Schema => schema;
 
-    public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
+    public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default) => DualMode.Sync(ReadAsync(async: false, cancellationToken));
+
+    public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => ReadAsync(async: true, cancellationToken);
+
+    private async ValueTask<RecordBatch?> ReadAsync(bool async, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _failure?.Throw();
         try
         {
-            return await ReadNextAsync(cancellationToken).ConfigureAwait(false);
+            // A last stage that takes no rows needs none of the others.
+            if (_run is null && stages[^1].Pipeline.Limits.Any(static l => l.Take == 0)) _finished = true;
+            while (!_finished && !_result.IsReady)
+            {
+                if (_run is null)
+                {
+                    _run = new(stages[_stage], _gathered, _result, options);
+                    _gathered = null;
+                }
+                if (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) continue;
+                // The stage is at its end: what it read goes, what it gathered is read next.
+                if (_stage == stages.Length - 1) _finished = true;
+                else
+                {
+                    _gathered = _run.Finish();
+                    _stage++;
+                }
+                CloseRun();
+            }
+            return _result.Take();
         }
         catch (Exception e)
         {
@@ -40,72 +60,17 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         }
     }
 
-    private async ValueTask<RecordBatch?> ReadNextAsync(CancellationToken cancellationToken)
+    private void CloseRun()
     {
-        // A last stage that takes no rows needs none of the others.
-        if (!_finished && _worker is null && stages[^1].Pipeline.Limits.Any(static l => l.Take == 0)) _finished = true;
-        while (!_finished && _result.Rows < options.BatchRows)
-        {
-            Stage stage = stages[_stage];
-            _worker ??= Start(stage);
-            _gathering ??= stage.Sink?.Start();
-            if (await RunBlockAsync(stage.Pipeline, _worker, (IBlockSink?)_gathering ?? _result, cancellationToken).ConfigureAwait(false)) continue;
-            // The stage is at its end: what it read goes, what it gathered is read next.
-            Close(ref _worker);
-            CloseInput();
-            if (_gathering is null) _finished = true;
-            else
-            {
-                _gathered = _gathering.Finish();
-                _gathering = null;
-                _stage++;
-            }
-        }
-        return _result.Rows > 0 ? _result.Take() : null;
-    }
-
-    private Worker Start(Stage stage)
-    {
-        Worker worker = new(stage.Pipeline, options);
-        if (_gathered is not null) worker.Open(_gathered);
-        return worker;
-    }
-
-    /// <summary>Runs one block, reading on where a batch is at its end; false when the stage needs no more rows, or there are none.</summary>
-    private async ValueTask<bool> RunBlockAsync(Pipeline pipeline, Worker worker, IBlockSink sink, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        while (!worker.Finished)
-        {
-            if (worker.RunBlock(sink)) return !worker.Finished;
-            if (pipeline.Source is null) return false;
-            Close(ref _batch);
-            _source ??= pipeline.Source.Open([.. pipeline.Columns.Select(static c => c.Ordinal)]);
-            _batch = await _source.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
-            if (_batch is null) return false;
-            worker.Open(_batch);
-        }
-        return false;
-    }
-
-    private static void Close<T>(ref T? owned) where T : class, IDisposable
-    {
-        owned?.Dispose();
-        owned = null;
-    }
-
-    private void CloseInput()
-    {
-        Close(ref _batch);
-        Close(ref _source);
-        Close(ref _gathered);
+        _run?.Dispose();
+        _run = null;
     }
 
     private void Close()
     {
-        Close(ref _worker);
-        CloseInput();
-        Close(ref _gathering);
+        CloseRun();
+        _gathered?.Dispose();
+        _gathered = null;
     }
 
     public void Dispose()
@@ -114,5 +79,46 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         _disposed = true;
         Close();
         _result.Dispose();
+    }
+
+    /// <summary>
+    /// The rows of the result on their way into batches of at least <paramref name="batchRows"/>: a piece of about that
+    /// many is a batch as it is, smaller ones are put together.
+    /// </summary>
+    private sealed class ResultRows(Schema schema, int batchRows) : IOrderedSink, IDisposable
+    {
+        private readonly BlockAppender _rows = new(schema);
+        private RecordBatch? _whole;
+
+        public Schema Schema => schema;
+
+        /// <summary>Whether a batch is there to take.</summary>
+        public bool IsReady => _whole is not null || _rows.Rows >= batchRows;
+
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch) => _rows.Append(columns, length, scratch);
+
+        public void Append(RecordBatch piece)
+        {
+            if (_rows.Rows == 0 && piece.Length >= batchRows / 2)
+            {
+                _whole = piece; // taken before the next one comes
+                return;
+            }
+            using (piece) _rows.Append(piece);
+        }
+
+        /// <summary>The rows there are; null without any.</summary>
+        public RecordBatch? Take()
+        {
+            if (_whole is not { } whole) return _rows.Rows > 0 ? _rows.Take() : null;
+            _whole = null;
+            return whole;
+        }
+
+        public void Dispose()
+        {
+            _whole?.Dispose();
+            _rows.Dispose();
+        }
     }
 }

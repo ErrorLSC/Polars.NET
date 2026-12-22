@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using Apache.Arrow;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
@@ -9,6 +12,7 @@ using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
+using Microsoft.FSharp.Collections;
 using Polars.CSharp.Linq;
 using Xunit.Abstractions;
 using static Polars.CSharp.Polars;
@@ -67,6 +71,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
         "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
         "database read (prefetched batches)", "ordered maps, stopped early",
+        "managed engine, a filter", "managed engine, a filter left early", "managed engine, groups sorted",
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
         "excel writer", "excel reader", "excel reader, stream that cannot seek",
         "excel reader, ods", "excel reader, xls", "excel workbook sheets, ods", "excel workbook sheets, xls",
@@ -677,6 +682,28 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
     }
 
+    /// <summary>A query of the managed engine, waited for: its threads are help, its reads are done on this one.</summary>
+    private static void Engine(string call)
+    {
+        RecordBatch[] batches = [.. Enumerable.Range(0, 8).Select(static _ => SortedIds(10_000))];
+        MemoryBatchSource source = new("rows", batches[0].Schema, batches);
+        string id = source.Schema.Fields.First().Name;
+        LogicalPlan rows = LogicalPlan.NewFilter(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), ScalarExpr.NewUnary(UnaryOp.IsNotNull, ScalarExpr.NewColumn(id)));
+        LogicalPlan plan = call.EndsWith("sorted")
+            ? LogicalPlan.NewSort(LogicalPlan.NewGroupBy(rows, ListModule.OfSeq([ScalarExpr.NewColumn(id)]), ListModule.OfSeq([Tuple.Create("n", ScalarExpr.NewAggregation(AggKind.Len, null, false))]), null, false),
+                ListModule.OfSeq([new SortOrder(ScalarExpr.NewColumn(id), false, false)]))
+            : rows;
+        using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048)).Execute();
+        long count = 0;
+        while (stream.ReadNextRecordBatch() is { } batch)
+        {
+            using (batch) count += batch.Length;
+            if (call.EndsWith("early")) break;
+        }
+        if (!call.EndsWith("early")) Assert.Equal(call.EndsWith("sorted") ? 10_000 : 80_000, count);
+        foreach (RecordBatch batch in batches) batch.Dispose();
+    }
+
     private Action Arrange(string call)
     {
         string table = At("t");
@@ -999,6 +1026,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     var sums = frame.AsQueryable<Row>().GroupBy(r => r.Part).Select(g => new { g.Key, S = Spread(g.Select(r => r.Id)) }).ToList();
                     Assert.Equal(2000, sums.Count);
                 };
+            case "managed engine, a filter" or "managed engine, a filter left early" or "managed engine, groups sorted":
+                return () => Engine(call);
             case "ordered maps, stopped early":
                 // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)
                 // are run all the same: each map owns its item.

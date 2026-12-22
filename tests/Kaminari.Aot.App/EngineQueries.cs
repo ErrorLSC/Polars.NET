@@ -67,8 +67,8 @@ internal static class EngineQueries
     private static void Write(CompiledQuery query, StringBuilder text)
     {
         text.AppendJoin('\t', query.Schema.FieldsList.Select(static f => $"{f.Name}:{f.DataType.Name}")).Append('\n');
-        using IArrowArrayStream rows = query.Execute();
-        while (rows.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch)
+        using IBatchStream rows = query.Execute();
+        while (rows.ReadNextRecordBatch() is { } batch)
         {
             using (batch)
             {
@@ -102,7 +102,7 @@ internal sealed class ParquetSource(string name, string path) : IBatchSource, ID
 
     public LogicalSchema Schema => field ??= new(ListModule.OfSeq(_file.Schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
 
-    public IArrowArrayStream Open(IReadOnlyList<int> columns)
+    public IBatchStream Open(IReadOnlyList<int> columns)
     {
         ParquetReader reader = _file.OpenReader(new ParquetReadOptions { Columns = [.. columns.Select(c => _file.Schema.FieldsList[c].Name)] });
         return new Batches(reader, reader.ReadBatches().GetEnumerator());
@@ -110,11 +110,13 @@ internal sealed class ParquetSource(string name, string path) : IBatchSource, ID
 
     public void Dispose() => _file.Dispose();
 
-    private sealed class Batches(ParquetReader reader, IEnumerator<RecordBatch> batches) : IArrowArrayStream
+    private sealed class Batches(ParquetReader reader, IEnumerator<RecordBatch> batches) : IBatchStream
     {
         public Schema Schema => reader.Schema;
 
-        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(batches.MoveNext() ? batches.Current : null);
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default) => batches.MoveNext() ? batches.Current : null;
 
         public void Dispose()
         {

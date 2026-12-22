@@ -1,4 +1,3 @@
-using Apache.Arrow;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
@@ -6,20 +5,17 @@ using Kaminari.Sazanami.Filters;
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
-/// What one thread needs to run a <see cref="Pipeline"/>: the rows being read, the registers of the block at hand, its
+/// What one thread needs to run a <see cref="Pipeline"/>: the registers of the block at hand, its
 /// rows kept so far, and the memory the steps compute into (taken back at each block).
 /// </summary>
 internal sealed unsafe class Worker : IDisposable
 {
     private readonly Pipeline _pipeline;
     private readonly EngineOptions _options;
-    private readonly ArrowBlocks _batch = new();
     private readonly BlockScratch _literalValues = new();
     private readonly ColumnBlock[] _literals;
     private readonly FilterProgram.State?[] _predicates;
     private ulong* _selection; // the rows kept, or null: every row
-    private IRowBlocks? _rows; // the batch, or what the stage before gathered
-    private int _rowCount, _next;
 
     public Worker(Pipeline pipeline, EngineOptions options)
     {
@@ -48,48 +44,25 @@ internal sealed unsafe class Worker : IDisposable
     /// <summary>Whether no more rows are needed.</summary>
     public bool Finished { get; set; }
 
-    /// <summary>Starts on a batch (of the pipeline's source columns), which must stay undisposed until its blocks are run.</summary>
-    /// <exception cref="InvalidDataException">The batch's columns are not those the source declared.</exception>
-    public void Open(RecordBatch batch)
+    /// <summary>Runs the <paramref name="length"/> rows from <paramref name="start"/> on, a block of them, into <paramref name="result"/>.</summary>
+    /// <param name="rows">A batch's rows or a stage's, which others may read at the same time.</param>
+    /// <param name="start">The first row.</param>
+    /// <param name="length">The rows, at most <see cref="EngineOptions.BlockRows"/>.</param>
+    /// <param name="result">Takes the rows kept.</param>
+    public void Run(IRowBlocks rows, int start, int length, IBlockSink result)
     {
-        SourceColumn[] columns = _pipeline.Columns;
-        if (batch.ColumnCount != columns.Length) throw new InvalidDataException($"The source '{_pipeline.Source!.Name}' gave {batch.ColumnCount} columns where {columns.Length} were asked for.");
-        var arrays = new IArrowArray[columns.Length];
-        for (int c = 0; c < arrays.Length; c++)
-        {
-            arrays[c] = batch.Column(c);
-            Apache.Arrow.Types.IArrowType type = ValueTypes.ValueType(arrays[c].Data.DataType);
-            if (type is not Apache.Arrow.Types.NullType && !ValueTypes.Same(type, columns[c].Type) && !(ValueTypes.IsBytes(type) && ValueTypes.IsBytes(columns[c].Type)))
-                throw new InvalidDataException($"The source '{_pipeline.Source!.Name}' gave column '{columns[c].Name}' as {type.Name}, not {columns[c].Type.Name}.");
-            // Digits the type promises not to have would go unchecked.
-            if (type is Apache.Arrow.Types.Decimal128Type given && columns[c].Type is Apache.Arrow.Types.Decimal128Type declared && given.Precision > declared.Precision)
-                throw new InvalidDataException($"The source '{_pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
-        }
-        _batch.Open(arrays, views: true);
-        (_rows, _rowCount, _next) = (_batch, batch.Length, 0);
-    }
-
-    /// <summary>Starts on the rows the stage before gathered, which must stay undisposed until they are run.</summary>
-    public void Open(IRowBlocks rows) => (_rows, _rowCount, _next) = (rows, rows.Rows, 0);
-
-    /// <summary>Runs the next block of the rows opened into <paramref name="result"/>; false when there are no more.</summary>
-    public bool RunBlock(IBlockSink result)
-    {
-        if (_next >= _rowCount) return false;
-        Length = Kept = Math.Min(_options.BlockRows, _rowCount - _next);
+        Length = Kept = length;
         _selection = null;
         Scratch.Reset();
         // A batch holds the columns asked for, a stage's rows all it computed.
-        foreach (var (c, column) in _pipeline.Columns.Index()) Registers[column.Register] = _rows!.Block(_pipeline.Follows ? column.Ordinal : c, _next, Length, Scratch);
-        _next += Length;
+        foreach (var (c, column) in _pipeline.Columns.Index()) Registers[column.Register] = rows.Block(_pipeline.Follows ? column.Ordinal : c, start, length, Scratch);
         foreach (Step step in _pipeline.Steps)
         {
             step.Run(this);
-            if (Kept == 0) return true;
+            if (Kept == 0) return;
         }
         if (_selection != null) Compact(_pipeline.Output);
         result.Append(Gather(_pipeline.Output), Length, Scratch);
-        return true;
     }
 
     /// <summary>The blocks of <paramref name="registers"/> side by side, as a program takes its columns.</summary>
@@ -172,7 +145,6 @@ internal sealed unsafe class Worker : IDisposable
 
     public void Dispose()
     {
-        _batch.Dispose();
         Scratch.Dispose();
         _literalValues.Dispose();
         foreach (FilterProgram.State? state in _predicates) state?.Dispose();

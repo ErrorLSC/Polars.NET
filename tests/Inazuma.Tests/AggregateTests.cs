@@ -18,9 +18,9 @@ public sealed partial class PlanTests
     private static ScalarExpr Agg(AggKind kind, ScalarExpr? of, bool distinct = false) =>
         ScalarExpr.NewAggregation(kind, of is null ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(of), distinct);
 
-    private static LogicalPlan GroupBy(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, ScalarExpr? having = null) => LogicalPlan.NewGroupBy(input,
+    private static LogicalPlan GroupBy(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, ScalarExpr? having = null, bool inOrder = true) => LogicalPlan.NewGroupBy(input,
         ListModule.OfSeq(keys.Select(static k => ScalarExpr.NewAlias(k.Item2, k.Item1))), ListModule.OfSeq(results.Select(static r => Tuple.Create(r.Item1, r.Item2))),
-        having is null ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(having), true);
+        having is null ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(having), inOrder);
 
     private static LogicalPlan Sort(LogicalPlan input, params (ScalarExpr Key, bool Descending, bool NullsLast)[] keys) =>
         LogicalPlan.NewSort(input, ListModule.OfSeq(keys.Select(static k => new SortOrder(k.Key, k.Descending, k.NullsLast))));
@@ -67,9 +67,12 @@ public sealed partial class PlanTests
             object? At(string name) => values[int.Parse(name.AsSpan(1))];
             if (having is null || IrEvaluator.Eval(having, At) is true) rows.Add([.. key, .. results.Select(r => IrEvaluator.Eval(r.Over, At))]);
         }
-        Model result = new([.. keys.Select(k => (k.Name, IrOps.InferType(schema, k.Value))), .. results.Select(r => (r.Name, IrOps.InferType(schema, r.Value)))], rows);
+        Model result = new([.. keys.Select(k => (k.Name, IrOps.InferType(schema, k.Value))), .. results.Select(r => (r.Name, IrOps.InferType(schema, r.Value)))], rows)
+        {
+            InOrder = keys.Length == 0 || model.InOrder && random.Next(2) == 0,
+        };
         (string, ScalarExpr)[] projected = [.. results.Select(static r => (r.Name, r.Value))];
-        return (keys.Length == 0 ? Project(plan, projected) : GroupBy(plan, [.. keys], projected, having is null ? null : Over(having)), result);
+        return (keys.Length == 0 ? Project(plan, projected) : GroupBy(plan, [.. keys], projected, having is null ? null : Over(having), result.InOrder), result);
     }
 
     private static (ScalarExpr, Func<List<object?[]>, object?>) RandomAggregate(Random random, Model model, RandomExpressions expressions, int depth)
@@ -166,7 +169,7 @@ public sealed partial class PlanTests
     private static readonly LogicalType Wide = Decimal(38, 0);
 
     /// <summary>One decimal column of 38 digits, and the row's group.</summary>
-    private static List<object?[]> OverDecimals((int Group, Int128? Value)[] rows, Func<LogicalPlan, LogicalPlan> plan, int block = 64)
+    private static List<object?[]> OverDecimals((int Group, Int128? Value)[] rows, Func<LogicalPlan, LogicalPlan> plan, int block = 64, int threads = 1)
     {
         Schema schema = new([new Field("g", Int32Type.Default, false), new Field("v", new Decimal128Type(38, 0), true)], null);
         using NativeStructBuilder builder = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
@@ -179,7 +182,7 @@ public sealed partial class PlanTests
         builder.EndStructs(rows.Length);
         using RecordBatch batch = builder.ExportBatch(schema);
         MemoryBatchSource source = new("decimals", schema, [batch]);
-        return Tables.Run(plan(Scan(source.Schema)), source, new(BlockRows: block));
+        return Tables.Run(plan(Scan(source.Schema)), source, new(BlockRows: block, Threads: threads, MorselRows: block, RowsApart: threads - 2));
     }
 
     /// <summary>A total counts, not the sums on the way to it: 10^38 - 1 a hundred times over, and back.</summary>

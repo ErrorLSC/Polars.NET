@@ -1,0 +1,170 @@
+using Apache.Arrow;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+
+namespace Inazuma.Tests;
+
+// Several threads on one query: beside the random plans, what only a few rows or a failure would show.
+public sealed partial class PlanTests
+{
+    /// <summary>Small morsels and small tables of each thread, so that a few rows bring them all into play.</summary>
+    private static readonly EngineOptions SideBySide = new(BlockRows: 64, BatchRows: 100, Threads: 4, MorselRows: 64, RowsApart: 5);
+
+    private static Row OfNumber(int i) => new(i, null, null, null, null, null, null, null, null, null, null, null);
+
+    private static readonly Row[] Thousands = [.. Enumerable.Range(0, 20_000).Select(OfNumber)];
+
+    [Fact]
+    public void TheRowsOfAFilter_StayInOrder()
+    {
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.NotEq, Col("I"), Int(777))), ("I", Col("I")));
+        for (int round = 0; round < 20; round++)
+        {
+            List<object?[]> rows = WithRows(new Random(round), Thousands, source => Tables.Run(plan, source, SideBySide));
+            Assert.Equal(Thousands.Select(static r => r.I).Where(static i => i != 777), rows.Select(static r => (int?)r[0]));
+        }
+    }
+
+    /// <summary>Of several failures it is always the one the rows come to first, whichever thread was the first to fail.</summary>
+    [Fact]
+    public void TheFirstRowThatFails_IsTheOneNamed()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 5000).Select(static i => new Row(null, i < 1500 ? 1 : int.MaxValue + (long)i, null, null, null, null, null, null, null, null, null, null))];
+        ScalarExpr narrow = ScalarExpr.NewCast(Col("L"), LogicalTypes.Int32, true);
+        foreach (LogicalPlan plan in (LogicalPlan[])[Project(Scan(), ("x", narrow)), Project(Scan(), ("x", Agg(AggKind.Sum, narrow))), Sort(Scan(), (narrow, false, false)),
+            GroupBy(Scan(), [("k", narrow)], [("n", Agg(AggKind.Len, null))], inOrder: false)])
+        {
+            for (int round = 0; round < 20; round++)
+            {
+                string message = Assert.Throws<OverflowException>(() => WithRows(new Random(round), rows, source => Tables.Run(plan, source, SideBySide with { RowsApart = round % 2 }))).Message;
+                Assert.Contains($"{int.MaxValue + 1500L}", message);
+            }
+        }
+    }
+
+    /// <summary>The rows before a read that fails come first; then every read fails as that one did.</summary>
+    [Fact]
+    public void AReadThatFails_FailsAfterTheRowsBeforeIt() => WithRows(new Random(9), Thousands[..300], source =>
+    {
+        long before = 0;
+        Counting whole = new(source, times: 6);
+        Assert.Equal(1800, Tables.Run(Scan(), whole, SideBySide).Count);
+        Counting failing = new(source, times: 6) { FailsAt = whole.Read };
+        using IBatchStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(failing)], SideBySide with { BatchRows = 1 }).Execute();
+        var error = Assert.Throws<IOException>(() =>
+        {
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch) before += batch.Length;
+            }
+        });
+        Assert.Equal("the third read", error.Message);
+        Assert.InRange(before, 1, 1799);
+        Assert.Throws<IOException>(() => stream.ReadNextRecordBatch());
+        Assert.Equal(1, failing.Closed);
+        return 0;
+    });
+
+    /// <summary>A consumer that stops has had few batches read ahead; what was being worked on is let go (the leak check looks).</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunLeftEarly_ReadsLittleAhead(bool async)
+    {
+        List<RecordBatch> batches = Tables.Batches(new Random(3), Thousands[..500]);
+        Counting source = new(new MemoryBatchSource("rows", batches[0].Schema, batches), times: 1000);
+        using (IBatchStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(source)], SideBySide with { BatchRows = 1 }).Execute())
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                using RecordBatch batch = (async ? await stream.ReadNextRecordBatchAsync() : stream.ReadNextRecordBatch())!;
+            }
+        }
+        Assert.InRange(source.Read, 1, 6 + 2 * SideBySide.Threads);
+        Assert.Equal(1, source.Closed);
+        foreach (RecordBatch batch in batches) batch.Dispose();
+    }
+
+    /// <summary>A token cancelled between two reads is that read's no more; one cancelled in a read ends the run.</summary>
+    [Fact]
+    public async Task ACancellation_IsThatOfTheReadAtHand()
+    {
+        List<RecordBatch> batches = Tables.Batches(new Random(4), Thousands[..2000]);
+        MemoryBatchSource source = new("rows", batches[0].Schema, batches);
+        using (IBatchStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(source)], SideBySide with { BatchRows = 1 }).Execute())
+        {
+            long rows = 0;
+            while (true)
+            {
+                using CancellationTokenSource read = new();
+                using RecordBatch? batch = await stream.ReadNextRecordBatchAsync(read.Token);
+                await read.CancelAsync();
+                if (batch is null) break;
+                rows += batch.Length;
+            }
+            Assert.Equal(2000, rows);
+        }
+        using (IBatchStream stream = CompiledQuery.Create(Sort(Scan(), (Col("I"), true, false)), [SourceBinding.NewTable(source)], SideBySide).Execute())
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => stream.ReadNextRecordBatch(new CancellationToken(true)));
+            Assert.ThrowsAny<OperationCanceledException>(() => stream.ReadNextRecordBatch());
+        }
+        foreach (RecordBatch batch in batches) batch.Dispose();
+    }
+
+    /// <summary>A read cancelled while the source reads fails itself, though rows before it are there to give.</summary>
+    [Fact]
+    public async Task ACancelledRead_FailsAtOnce()
+    {
+        List<RecordBatch> batches = Tables.Batches(new Random(4), Thousands[..2000]);
+        using CancellationTokenSource cancelled = new();
+        Counting source = new(new MemoryBatchSource("rows", batches[0].Schema, batches), times: 1) { CancelsAt = 3, Cancelled = cancelled };
+        using (IBatchStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(source)], SideBySide with { BatchRows = 1, MorselRows = 1024 }).Execute())
+        {
+            // One morsel, then two ahead: the third is read while the second is there to take.
+            using (RecordBatch first = (await stream.ReadNextRecordBatchAsync(cancelled.Token))!) Assert.True(first.Length > 0);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.ReadNextRecordBatchAsync(cancelled.Token));
+        }
+        foreach (RecordBatch batch in batches) batch.Dispose();
+    }
+
+    /// <summary>Totals whose partial sums leave 128 bits in some threads' tables and not in others'.</summary>
+    [Fact]
+    public void DecimalsSummedApart_AreExact()
+    {
+        Int128 most = Int128.Parse("99999999999999999999999999999999999999");
+        (int, Int128?)[] rows = [.. Enumerable.Repeat((2, (Int128?)5), 64), .. Enumerable.Repeat((1, (Int128?)most), 640), .. Enumerable.Repeat((3, (Int128?)null), 64), .. Enumerable.Repeat((1, (Int128?)-most), 640), (1, 7)];
+        ScalarExpr sum = Agg(AggKind.SumOrNull, Col("v"));
+        for (int round = 0; round < 50; round++)
+        {
+            Assert.Equal([[327m]], OverDecimals(rows, scan => Project(scan, ("s", sum)), threads: 2 + round % 3));
+            Assert.Equal([[1, 7m], [2, 320m], [3, null]], OverDecimals(rows, scan => Sort(GroupBy(scan, [("g", Col("g"))], [("s", sum)], inOrder: false), (Col("g"), false, false)), threads: 2 + round % 3));
+            Assert.Throws<OverflowException>(() => OverDecimals([.. rows, (1, most)], scan => GroupBy(scan, [("g", Col("g"))], [("s", sum)], inOrder: false), threads: 2 + round % 3));
+        }
+    }
+
+    /// <summary>Long and short strings, nulls and numbers as keys of tables merged again and again.</summary>
+    [Fact]
+    public void GroupsMerged_AreThoseOfOneThread()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 20_000).Select(static i => new Row(i % 7 == 0 ? null : i % 90, i, null, null, null, i % 13 / 2.0, i % 11 == 0 ? null : $"key {i % 900}", i % 5 == 0 ? null : $"a key longer than a view holds {i % 70}", null, null, null, i % 100 / 4m))];
+        LogicalPlan plan = GroupBy(Scan(), [("t", Col("T")), ("v", Col("V")), ("i", Col("I"))], [("n", Agg(AggKind.Len, null)), ("c", Agg(AggKind.Count, Col("I"))), ("s", Agg(AggKind.Sum, Col("L"))),
+            ("m", Agg(AggKind.Mean, Col("D"))), ("least", Agg(AggKind.Min, Col("L"))), ("most", Agg(AggKind.Max, Col("D"))), ("d", Agg(AggKind.Sum, Col("M")))], inOrder: false);
+        WithRows(new Random(6), rows, source =>
+        {
+            List<object?[]> one = Tables.Run(plan, source, SideBySide with { Threads = 1 });
+            Assert.True(one.Count > 5000);
+            foreach (int apart in (int[])[0, 100, 65536])
+                Assert.Null(Difference(new([], one) { InOrder = false }, Tables.Run(plan, source, SideBySide with { RowsApart = apart })));
+            return 0;
+        });
+    }
+
+    [Fact]
+    public void AMorselMakesWholeBlocks()
+    {
+        foreach (EngineOptions options in (EngineOptions[])[new(MorselRows: 0), new(MorselRows: 100), new(BlockRows: 128, MorselRows: 64), new(Threads: -1)])
+            Assert.ThrowsAny<ArgumentException>(() => CompiledQuery.Create(Scan(), [SourceBinding.NewTable(NoRows)], options));
+    }
+}

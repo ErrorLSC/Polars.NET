@@ -36,6 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\kernel\Inazuma\Inazuma.csproj" />
     <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
   </ItemGroup>

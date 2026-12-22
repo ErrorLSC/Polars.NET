@@ -21,10 +21,11 @@ internal readonly record struct GroupKey(int Register, IArrowType Type, StorageT
 internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, int Digits, IArrowType Type, ScalarExpr Shown);
 
 /// <summary>
-/// The rows in groups of equal keys (without keys: one group, also of no rows), numbered in order of first appearance,
-/// and aggregates of each: the columns of the next stage are the keys, then the aggregates.
+/// The rows in groups of equal keys (without keys: one group, also of no rows) and aggregates of each: the columns of the
+/// next stage are the keys, then the aggregates. The groups come in order of first appearance where <paramref name="inOrder"/>
+/// asks for it, which one thread sees to; else in any order.
 /// </summary>
-internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, bool inOrder, IReadOnlySet<int>? read = null) : StageSink
 {
     public GroupKey[] Keys => keys;
 
@@ -36,17 +37,21 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, IRe
     public override int[] Inputs => field ??=
         [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).Select(static a => a.Input)).Distinct()];
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new AggregateSink(keys, aggregates, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new AggregateSink(keys, aggregates, inOrder, read);
 
     public override IGathering Start() => new AggregateTable(this);
+
+    public override bool Merges => true;
+
+    public override bool OneThread => inOrder && keys.Length > 0;
 }
 
 /// <summary>
 /// The groups seen so far and what their aggregates need: the rows of each, the nulls of each input, and sums and
 /// extremes by kind. Counts are rows less nulls, and an aggregate over no values is told by them; equal states are kept
-/// once. One thread's.
+/// once. One thread's at a time; what it holds as rows any number may read.
 /// </summary>
-internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
+internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 {
     private readonly AggregateSink _sink;
     private readonly int[] _keyInputs; // where each key and
@@ -130,15 +135,58 @@ internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
     }
 
+    public void Merge(IPartialGathering other) => Merge((AggregateTable)other);
+
+    private void Merge(AggregateTable other)
+    {
+        // The group here of each group there.
+        using NativeArray<int> map = new(Math.Max(1, other._count));
+        Span<int> groups = map.AsSpan(0, other._count);
+        if (_groups is null) groups[0] = 0;
+        else
+        {
+            _groups.Merge(other._groups!, groups);
+            Grow(_groups.Count);
+        }
+        Add(_rows, other._rows, groups);
+        for (int i = 0; i < _nulls.Length; i++)
+        {
+            if (other._nulls[i] is { } nulls) Add(NullsOf(i), nulls, groups);
+        }
+        _wide.Merge(other._wide, groups);
+        _longs.Merge(other._longs, groups);
+        _doubles.Merge(other._doubles, groups);
+        for (int i = 0; i < _extremes.Count; i++) _extremes[i].Merge(other._extremes[i], groups);
+        other.Clear();
+
+        static void Add(NativeArray<long> counts, NativeArray<long> others, ReadOnlySpan<int> groups)
+        {
+            for (int g = 0; g < groups.Length; g++) counts.At(groups[g]) += others.At(g);
+        }
+    }
+
+    // No rows yet, the memory kept.
+    private void Clear()
+    {
+        _groups?.Clear();
+        _wide.Clear();
+        _count = 0;
+        if (_groups is null) Grow(1);
+    }
+
+    // The nulls of an input by group, counted from now on.
+    private NativeArray<long> NullsOf(int input)
+    {
+        if (_nulls[input] is { } counts) return counts;
+        _nulls[input] = counts = new();
+        Extend(counts, 0, _count, 0);
+        return counts;
+    }
+
     private void CountNulls(int input, in ColumnBlock block, int* groups, int only, BlockScratch scratch)
     {
         if (block.AllValid && block.Encoding != BlockEncoding.Dictionary || !_inputs.Contains(input)) return;
-        if (_nulls[input] is not { } counts)
-        {
-            _nulls[input] = counts = new();
-            Extend(counts, 0, _count, 0);
-        }
-        AggregateKernels.CountNulls(block, groups, Pointer(counts) + only, scratch);
+        AggregateKernels.CountNulls(block, groups, Pointer(NullsOf(input)) + only, scratch);
     }
 
     private void Grow(int count)
@@ -299,6 +347,17 @@ internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
             else for (int c = 0; c < Stride; c++) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
         }
 
+        /// <summary>Adds the sums of <paramref name="other"/>: those of its group <c>g</c> to those of <c>groups[g]</c>.</summary>
+        public void Merge(Sums<T> other, ReadOnlySpan<int> groups)
+        {
+            T* states = Pointer(States), others = Pointer(other.States);
+            for (int g = 0; g < groups.Length; g++)
+            {
+                T* state = states + (long)groups[g] * Stride;
+                for (int c = 0; c < Stride; c++) state[c] += *others++;
+            }
+        }
+
         public ColumnBlock Read<TTo>(int state, int start, int length, BlockScratch scratch) where TTo : unmanaged, INumber<TTo>
         {
             TTo* result = scratch.RentPointer<TTo>(length);
@@ -358,6 +417,38 @@ internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
             for (int c = 0; c < Stride; c++) AggregateKernels.AddCarrying(values[c], groups, rows, Pointer(States) + first + c, Pointer(_carries) + first + c, Stride);
         }
 
+        public void Merge(WideSums other, ReadOnlySpan<int> groups)
+        {
+            for (int c = 0; c < Stride && !_carrying; c++)
+            {
+                _reach[c] += other._reach[c]; // each below 2^127
+                if (other._carrying || _reach[c] >= (UInt128)Int128.MaxValue) StartCarrying();
+            }
+            if (!_carrying)
+            {
+                base.Merge(other, groups);
+                return;
+            }
+            Int128* states = Pointer(States), others = Pointer(other.States);
+            for (int g = 0; g < groups.Length; g++)
+            {
+                for (int c = 0; c < Stride; c++)
+                {
+                    int from = g * Stride + c, to = groups[g] * Stride + c;
+                    ref long carries = ref _carries.At(to);
+                    AggregateKernels.AddCarrying(ref states[to], ref carries, others[from]);
+                    if (other._carrying) carries += other._carries.At(from);
+                }
+            }
+        }
+
+        /// <summary>No sums yet.</summary>
+        public void Clear()
+        {
+            _carrying = false;
+            for (int c = 0; c < _reach.Count; c++) _reach[c] = 0;
+        }
+
         private void StartCarrying()
         {
             _carrying = true;
@@ -394,6 +485,9 @@ internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
 
         public abstract void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch);
 
+        /// <summary>Picks among each state of <paramref name="other"/>, of the same type, and that of its group here.</summary>
+        public abstract void Merge(Extremes other, ReadOnlySpan<int> groups);
+
         public abstract ColumnBlock Read(int start, int length);
 
         public abstract void Dispose();
@@ -411,6 +505,12 @@ internal sealed unsafe class AggregateTable : IGathering, IRowBlocks
             T* values = AggregateKernels.Values<T, T>(block, _identity, scratch);
             if (groups != null) AggregateKernels.Pick<T, TPick>(values, groups, rows, Pointer(_states));
             else _states.At(only) = TPick.Pick(_states.At(only), TPick.Pick(new ReadOnlySpan<T>(values, rows)));
+        }
+
+        public override void Merge(Extremes other, ReadOnlySpan<int> groups)
+        {
+            NativeArray<T> others = ((Extremes<T, TPick>)other)._states;
+            for (int g = 0; g < groups.Length; g++) _states.At(groups[g]) = TPick.Pick(_states.At(groups[g]), others.At(g));
         }
 
         public override ColumnBlock Read(int start, int length) => ColumnBlock.Flat(StorageTypes.Of<T>(), Pointer(_states) + start, null, length);

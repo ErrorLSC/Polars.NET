@@ -108,13 +108,13 @@ internal sealed class PlanBinder
             }
 
             case LogicalPlan.Project project when project.projections.Any(static p => HasAggregate(p.Item2)):
-                return Node(project.input) is { } rows ? Aggregation([], [.. project.projections.Select(static p => (p.Item1, p.Item2))], null, rows, "Project") : null;
+                return Node(project.input) is { } rows ? Aggregation([], [.. project.projections.Select(static p => (p.Item1, p.Item2))], null, false, rows, "Project") : null;
 
             case LogicalPlan.GroupBy group:
             {
                 if (Node(group.input) is not { } input) return null;
                 (string, ScalarExpr)[] keys = [.. group.keys.Zip(IrOps.InferSchema(plan).Fields, static (key, field) => (field.Name, key))];
-                return Aggregation(keys, [.. group.aggs.Select(static a => (a.Item1, a.Item2))], group.having?.Value, input, "GroupBy");
+                return Aggregation(keys, [.. group.aggs.Select(static a => (a.Item1, a.Item2))], group.having?.Value, group.maintainOrder, input, "GroupBy");
             }
 
             case LogicalPlan.Sort sort:
@@ -170,15 +170,15 @@ internal sealed class PlanBinder
         _stages.Add(new(_unsupported, true));
     }
 
-    /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), as the keys, then <paramref name="results"/>: expressions over aggregates.</summary>
-    private Scope Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, Scope input, string node)
+    /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), <paramref name="inOrder"/> of first appearance or in any, as the keys, then <paramref name="results"/>: expressions over aggregates.</summary>
+    private Scope Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Scope input, string node)
     {
         ExpressionBinder before = Expressions;
         int[] keyRegisters = [.. keys.Select(k => before.Bind(k.Value, input, node))];
         List<Aggregate> aggregates = [];
         ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node))];
         ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node);
-        Follow(new AggregateSink([.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))], [.. aggregates]));
+        Follow(new AggregateSink([.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))], [.. aggregates], inOrder));
 
         List<(string, int, string?)> columns = [.. keys.Zip(keyRegisters, (key, register) =>
             (key.Name, register == ExpressionBinder.None ? register : Current.Read(Expressions.Column(before, register)), (string?)null))];

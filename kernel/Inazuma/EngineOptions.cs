@@ -1,7 +1,10 @@
 namespace Kaminari.Inazuma;
 
 /// <summary>How the engine works through the rows: never what it gives.</summary>
-/// <param name="BlockRows">The rows of a block (a multiple of 64). Measured flat from 4K to 16K rows, slower below.</param>
+/// <param name="BlockRows">
+/// The rows of a block (a multiple of 64). What a thread computes must stay in its share of the cache: with a thread per
+/// processor TPC-H's Q1 took three times as long with 8K rows as with 2K. One thread alone is up to a tenth faster from 4K on.
+/// </param>
 /// <param name="CompactBelow">
 /// The share of a block's rows a filter keeps at or below which they are compacted before values are computed from them;
 /// above it the block goes on whole, with the rows kept as a selection, as it does when they go to the result (which
@@ -11,8 +14,15 @@ namespace Kaminari.Inazuma;
 /// The same share when another filter comes next; null: by what the filters to come cost against copying the columns
 /// read later (a comparison of numbers is cheaper than any copy, a search in strings dearer than most).
 /// </param>
-/// <param name="BatchRows">The rows a result batch has at least (the last one aside).</param>
-internal sealed record EngineOptions(int BlockRows = 8192, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536)
+/// <param name="BatchRows">The rows a result batch has at least, or half as many when one thread made it whole (the last one aside).</param>
+/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted.</param>
+/// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
+/// <param name="RowsApart">The groups each thread keeps to itself before they are merged into one table for all.</param>
+internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
+    int MorselRows = 65536, int RowsApart = 65536)
 {
+    /// <summary><see cref="Threads"/>, counted.</summary>
+    public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
+
     public static EngineOptions Default { get; } = new();
 }

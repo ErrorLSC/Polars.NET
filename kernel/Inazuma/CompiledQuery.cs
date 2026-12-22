@@ -1,5 +1,4 @@
 using Apache.Arrow;
-using Apache.Arrow.Ipc;
 using Kaminari.Inazuma.Binding;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
@@ -26,10 +25,12 @@ internal sealed class CompiledQuery
     {
         options ??= EngineOptions.Default;
         if (options.BlockRows <= 0 || options.BlockRows % 64 != 0) throw new ArgumentException("A block has a multiple of 64 rows.", nameof(options));
+        if (options.MorselRows <= 0 || options.MorselRows % options.BlockRows != 0) throw new ArgumentException("A morsel has whole blocks.", nameof(options));
+        ArgumentOutOfRangeException.ThrowIfNegative(options.Threads, nameof(options));
         var (stages, schema) = PlanBinder.Bind(plan, sources);
         return new(stages, schema, options);
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>
-    public IArrowArrayStream Execute() => new ResultStream(_stages, Schema, _options);
+    public IBatchStream Execute() => new ResultStream(_stages, Schema, _options);
 }
