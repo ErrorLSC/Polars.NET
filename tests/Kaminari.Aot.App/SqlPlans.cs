@@ -77,7 +77,7 @@ internal static class SqlPlans
     private sealed record Table(string Name, LogicalSchema Schema) : ILogicalTableSource;
 
     /// <summary>An engine that can do everything: what is compiled is what the frontend and the optimizer make of the text.</summary>
-    private sealed class Backend : IQueryBackend
+    internal sealed class Backend : IQueryBackend
     {
         public static readonly Backend Instance = new();
         public bool SupportsAssertions => true;

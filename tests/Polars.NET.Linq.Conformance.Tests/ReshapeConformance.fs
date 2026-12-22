@@ -135,7 +135,9 @@ let ``Explode of several columns pairs elements and fails on unequal lengths`` (
     let t2 = Tables()
     let unequal: L2 array = [| { Id = 1L; A = List [ 1L; 2L ]; B = List [ 10L ] } |]
     for engine in Engines.all do
-        Assert.ThrowsAny<exn>(fun () -> engine.Execute(LogicalPlan.Explode(t2.Scan unequal, [ "A"; "B" ], true, true), t2.Sources) |> ignore) |> ignore
+        let mutable refused = false
+        let ex = Record.Exception(fun () -> refused <- (Refusals.run engine (LogicalPlan.Explode(t2.Scan unequal, [ "A"; "B" ], true, true)) t2.Sources).IsNone)
+        if not refused then Assert.NotNull ex
 
 [<Fact>]
 let ``Over no rows a grouping has no groups, and a grand-total level still has its row`` () =

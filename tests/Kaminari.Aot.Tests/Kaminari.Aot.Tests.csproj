@@ -24,7 +24,11 @@
   <ItemGroup>
     <!-- The same code as the app's, run here under the JIT. -->
     <Compile Include="../Kaminari.Aot.App/SqlPlans.cs" Link="SqlPlans.cs" />
+    <Compile Include="../Kaminari.Aot.App/EngineQueries.cs" Link="EngineQueries.cs" />
     <ProjectReference Include="../../kernel/Samidare/Samidare.fsproj" />
+    <ProjectReference Include="../../kernel/Inazuma/Inazuma.csproj" />
+    <ProjectReference Include="../../kernel/Seseragi/Files/Seseragi.Files.csproj" />
+    <ProjectReference Include="../../kernel/Sazanami.Generators/Sazanami.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

@@ -64,4 +64,20 @@ public sealed class NativeAotTests(PublishedApp app) : IClassFixture<PublishedAp
             Assert.Equal(plan.Text, File.ReadAllText(Path.Combine(output, plan.Name)));
         });
     }
+
+    /// <summary>SQL over a Parquet file, from the text to the rows on the managed engine, gives what it gives under the JIT.</summary>
+    [Fact]
+    public async Task SqlOverParquet_OnTheEngine_GivesTheJitsRows()
+    {
+        var (exit, rows) = await app.Run("engine", app.NewDirectory());
+        Assert.True(exit == 0, rows);
+        string expected = EngineQueries.Run(app.NewDirectory());
+        Assert.Equal(expected, rows);
+        // Nine queries run; three are refused, each part named.
+        Assert.Equal(3, expected.Split("does not run this plan").Length - 1);
+        Assert.Contains("SumOrNull(", expected);
+        Assert.Contains("Sort: the operator", expected);
+        Assert.Contains("to_upper(col(\"Note\"))", expected);
+        Assert.Contains("\n2994\ttrue\tconstant text beyond a view\n", expected);
+    }
 }

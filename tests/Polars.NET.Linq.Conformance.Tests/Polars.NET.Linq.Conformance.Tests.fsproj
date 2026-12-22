@@ -33,6 +33,7 @@
 
   <ItemGroup>
     <None Include="Spark/spark-expressions.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="inazuma-refused.tsv" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
@@ -43,6 +44,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\api\Polars.FSharp\Polars.FSharp.fsproj" />
+    <ProjectReference Include="..\..\kernel\Inazuma\Inazuma.csproj" />
     <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
   </ItemGroup>
 

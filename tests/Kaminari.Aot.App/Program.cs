@@ -15,6 +15,13 @@ if (args is ["plans", var tables, var queries, var output])
     return 0;
 }
 
+// "engine <directory>": what the managed engine makes of SQL over a Parquet file it writes there (EngineQueries).
+if (args is ["engine", var scratch])
+{
+    Console.Write(EngineQueries.Run(scratch));
+    return 0;
+}
+
 // Prints a line per check, "ok <name>" or "FAILED <name>: <why>"; the exit code is the number of failures.
 string directory = args[0];
 int failures = 0;

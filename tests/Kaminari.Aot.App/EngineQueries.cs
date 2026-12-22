@@ -1,0 +1,120 @@
+using System.Globalization;
+using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Samidare.Sql;
+using Kaminari.Seseragi.Files.Parquet;
+using Microsoft.FSharp.Collections;
+
+/// <summary>
+/// SQL over a Parquet file from the text to the rows on the managed engine: the app runs it under Native AOT, its tests
+/// under the JIT, and both must write the same.
+/// </summary>
+internal static class EngineQueries
+{
+    /// <summary>What the engine runs, then what it refuses (by name).</summary>
+    private static readonly string[] Queries =
+    [
+        "SELECT * FROM sales",
+        "SELECT Id, Price * 2 AS Twice, Note FROM sales WHERE Lots > 3 AND Open",
+        "SELECT Id, CASE WHEN Lots IS NULL THEN -1 WHEN Lots > 40 THEN 1 ELSE Lots END AS Lots, COALESCE(Note, 'none') AS Note FROM sales WHERE NOT (Id % 7 = 0)",
+        "SELECT Id, Price / Id AS PerId, Lots + 1 AS More, CAST(Lots AS BIGINT) AS Big FROM sales WHERE Price BETWEEN 10 AND 20 OR Note IS NULL",
+        "SELECT Note, At, Fee FROM sales WHERE Note LIKE 'note 1%' AND At >= TIMESTAMP '2026-01-01 05:00:00'",
+        "SELECT Id FROM sales WHERE Note IN ('note 3', 'a note that is longer than twelve bytes 12') AND Lots NOT IN (1, 2)",
+        "SELECT Id, Lots > 10 AS Many, 'constant text beyond a view' AS Text FROM sales LIMIT 5 OFFSET 2990",
+        "SELECT 1 AS One FROM sales LIMIT 3",
+        "SELECT Id FROM sales WHERE Id < 0",
+        "SELECT sum(Lots) FROM sales",
+        "SELECT Id FROM sales ORDER BY Price",
+        "SELECT upper(Note), Fee * 2 FROM sales",
+    ];
+
+    /// <summary>Each query's text and what it gave, over a file of rows written to <paramref name="directory"/>.</summary>
+    public static string Run(string directory)
+    {
+        string path = Path.Combine(directory, "sales.parquet");
+        ParquetWriter.WriteRows(path, Enumerable.Range(0, 3000).Select(static i => new Sale(i, i % 50 / 2.0, i % 9 == 0 ? null : i % 60, i % 3 != 0,
+            i % 11 == 0 ? null : i % 5 == 0 ? $"a note that is longer than twelve bytes {i % 40}" : $"note {i % 40}", new DateTime(2026, 1, 1).AddMinutes(i), i % 100 / 4m)),
+            new ParquetWriteOptions { RowGroupRows = 1100 });
+        using ParquetSource sales = new("sales", path);
+        SqlCatalog catalog = new();
+        catalog.Register("sales", sales);
+        StringBuilder text = new();
+        foreach (string query in Queries)
+        {
+            text.Append(query).Append('\n');
+            try
+            {
+                var (plan, sources) = SqlFrontend.Plan(catalog, SqlPlans.Backend.Instance, query);
+                Write(CompiledQuery.Create(plan, sources), text);
+            }
+            catch (UnsupportedPlanException e)
+            {
+                text.Append(e.Message).Append('\n');
+            }
+        }
+        return text.ToString();
+    }
+
+    private static void Write(CompiledQuery query, StringBuilder text)
+    {
+        text.AppendJoin('\t', query.Schema.FieldsList.Select(static f => $"{f.Name}:{f.DataType.Name}")).Append('\n');
+        using IArrowArrayStream rows = query.Execute();
+        while (rows.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch)
+        {
+            using (batch)
+            {
+                for (int i = 0; i < batch.Length; i++) text.AppendJoin('\t', Enumerable.Range(0, batch.ColumnCount).Select(c => Value(batch.Column(c), i))).Append('\n');
+            }
+        }
+    }
+
+    private static string Value(IArrowArray array, int i) => array.IsNull(i) ? "null" : array switch
+    {
+        BooleanArray a => a.GetValue(i) == true ? "true" : "false",
+        Int32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+        Int64Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+        DoubleArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+        Decimal128Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+        TimestampArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
+        StringViewArray a => a.GetString(i),
+        _ => throw new NotSupportedException(array.Data.DataType.Name),
+    };
+}
+
+[Kaminari.Sazanami.FrameRow]
+public sealed record Sale(int Id, double Price, int? Lots, bool Open, string? Note, DateTime At, decimal Fee);
+
+/// <summary>A Parquet file as the engine's source.</summary>
+internal sealed class ParquetSource(string name, string path) : IBatchSource, IDisposable
+{
+    private readonly ParquetFile _file = ParquetFile.Open(path);
+
+    public string Name => name;
+
+    public LogicalSchema Schema => field ??= new(ListModule.OfSeq(_file.Schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
+
+    public IArrowArrayStream Open(IReadOnlyList<int> columns)
+    {
+        ParquetReader reader = _file.OpenReader(new ParquetReadOptions { Columns = [.. columns.Select(c => _file.Schema.FieldsList[c].Name)] });
+        return new Batches(reader, reader.ReadBatches().GetEnumerator());
+    }
+
+    public void Dispose() => _file.Dispose();
+
+    private sealed class Batches(ParquetReader reader, IEnumerator<RecordBatch> batches) : IArrowArrayStream
+    {
+        public Schema Schema => reader.Schema;
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(batches.MoveNext() ? batches.Current : null);
+
+        public void Dispose()
+        {
+            batches.Dispose();
+            reader.Dispose();
+        }
+    }
+}

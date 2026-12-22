@@ -1,7 +1,13 @@
 namespace Polars.NET.Linq.Conformance.Tests
 
 open System
+open System.Collections.Generic
+open System.IO
+open System.Threading
 open Xunit
+open Kaminari.Inazuma
+open Kaminari.Sazanami.Buffers
+open Kaminari.Sazanami.Data.Building
 open Polars.NET.Core.Enums
 open Polars.NET.Core.Wrappers
 open Kaminari.Samidare.IR
@@ -11,11 +17,19 @@ open Polars.NET.Core.Linq.Backend
 type ResultTable = { Columns: string list; Rows: obj list list }
 
 /// An execution engine for the LINQ IR. The conformance suite runs every plan on every engine; a new backend
-/// (the planned managed engine, for instance) joins the suite by implementing this and adding itself to
-/// `Engines.all`. Sources are in-memory .NET arrays (SourceBinding.InMemory), which any engine can read.
+/// joins the suite by implementing this and adding itself to `Engines.all`. Sources are in-memory .NET arrays
+/// (SourceBinding.InMemory), which any engine can read, or make batches of (`InMemoryBatches`). What an engine runs
+/// must be right; a plan it refuses (UnsupportedPlanException) must be on its list (`Refusals`).
 type IIrEngine =
     abstract Name: string
     abstract Execute: plan: LogicalPlan * sources: SourceBinding array -> ResultTable
+
+/// A result frame's columns and rows.
+module ResultTable =
+    let ofFrame (df: Polars.FSharp.DataFrame) : ResultTable =
+        let columns = df.ColumnNames |> List.ofSeq
+        { Columns = columns
+          Rows = [ for r in 0 .. int df.Height - 1 -> [ for c in 0 .. columns.Length - 1 -> df.[r, c] ] ] }
 
 /// The Polars backend: lowers the plan and collects it.
 type PolarsEngine() =
@@ -25,17 +39,78 @@ type PolarsEngine() =
         member _.Execute(plan, sources) =
             let handle = PolarsWrapper.LazyCollect(PolarsPhysicalLowerer.LowerPlan(sources, plan), PlEngine.Auto)
             use df = new Polars.FSharp.DataFrame(handle)
-            let columns = df.ColumnNames |> List.ofSeq
-            let rows =
-                [ for r in 0 .. int df.Height - 1 ->
-                      [ for c in 0 .. columns.Length - 1 ->
-                            match df.[r, c] with
-                            | null -> null
-                            | v -> v ] ]
-            { Columns = columns; Rows = rows }
+            ResultTable.ofFrame df
+
+/// Rows of .NET objects as Arrow batches.
+type InMemoryBatches =
+    static member Of<'T>(rows: Array) : Apache.Arrow.RecordBatch =
+        use builder = new ArrowRowBuilder<'T>()
+        builder.AppendRange(ReadOnlySpan(rows :?> 'T array))
+        builder.ExportBatch()
+
+/// The managed engine (Inazuma), over the tables as Arrow batches.
+type InazumaEngine() =
+    interface IIrEngine with
+        member _.Name = "Inazuma"
+
+        member _.Execute(plan, sources) =
+            let batches =
+                [| for source in sources ->
+                       match source with
+                       | SourceBinding.InMemory(rows, rowType) ->
+                           typeof<InMemoryBatches>.GetMethod("Of").MakeGenericMethod(rowType).Invoke(null, [| rows |]) :?> Apache.Arrow.RecordBatch
+                       | SourceBinding.Table source -> invalidOp $"The table {source.Name} is not in memory." |]
+            try
+                let tables = batches |> Array.map (fun b -> SourceBinding.Table(MemoryBatchSource("table", b.Schema, [| b |])))
+                let query = CompiledQuery.Create(plan, tables, null)
+                use stream = query.Execute()
+                let rec rows () =
+                    match stream.ReadNextRecordBatchAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult() with
+                    | null -> []
+                    | batch ->
+                        use batch = batch
+                        use df = Polars.FSharp.DataFrame.FromArrow batch
+                        let first = (ResultTable.ofFrame df).Rows
+                        first @ rows ()
+                { Columns = [ for f in query.Schema.FieldsList -> f.Name ]; Rows = rows () }
+            finally
+                for b in batches do
+                    b.Dispose()
 
 module Engines =
-    let all: IIrEngine list = [ PolarsEngine() ]
+    let all: IIrEngine list = [ PolarsEngine(); InazumaEngine() ]
+
+/// The plans an engine is known to refuse (`inazuma-refused.tsv`: a plan's test and hash, then the reasons): a plan
+/// refused that is not listed fails, and so does one listed that runs, so the list only gets shorter. To write it anew,
+/// run the whole suite with INAZUMA_REFUSED_OUT naming a file: the refusals go there and none fails; sort it into place.
+module Refusals =
+    let private listed =
+        lazy
+            (File.ReadLines(Path.Combine(AppContext.BaseDirectory, "inazuma-refused.tsv"))
+             |> Seq.map (fun line -> line.Substring(0, line.LastIndexOf '\t'))
+             |> HashSet)
+
+    let private out = Environment.GetEnvironmentVariable "INAZUMA_REFUSED_OUT"
+    let private writing = obj ()
+
+    let private key (plan: LogicalPlan) =
+        let test = match NativeLeakTracking.Context with null -> "" | context -> context.Invoke()
+        let hash = Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes(LogicalPlanOps.formatPlan plan))
+        $"{test}\t{Convert.ToHexString(hash, 0, 6)}"
+
+    /// What running a plan gives, or None where the engine refuses it and is known to.
+    let run (engine: IIrEngine) (plan: LogicalPlan) (sources: SourceBinding array) : ResultTable option =
+        try
+            let result = engine.Execute(plan, sources)
+            if engine :? InazumaEngine && isNull out && listed.Value.Contains(key plan) then
+                Assert.Fail $"{engine.Name} runs a plan listed as refused: take '{key plan}' off inazuma-refused.tsv."
+            Some result
+        with :? UnsupportedPlanException as e ->
+            let reasons = e.Parts |> Seq.map (fun p -> p.ReplaceLineEndings " ") |> String.concat "; "
+            let line = $"{key plan}\t{reasons}"
+            if not (isNull out) then lock writing (fun () -> File.AppendAllLines(out, [ line ]))
+            elif not (listed.Value.Contains(key plan)) then Assert.Fail $"{engine.Name} refuses a plan not listed in inazuma-refused.tsv:\n{line}"
+            None
 
 /// The in-memory tables a plan reads, each scanned through its slot.
 type Tables() =
@@ -64,7 +139,9 @@ module Ir =
     let not' e = ScalarExpr.Unary(UnaryOp.Not, e)
     let agg kind e = ScalarExpr.Aggregation(kind, Some e, false)
     let len = ScalarExpr.Aggregation(AggKind.Len, None, false)
-    let fn f args = ScalarExpr.Function(f, args, LogicalType.Unknown)
+    let fn f args =
+        let returns = match f with ScalarFunction.StrContains -> LogicalTypes.Boolean | _ -> LogicalType.Unknown
+        ScalarExpr.Function(f, args, returns)
     let project input (cols: (string * ScalarExpr) list) = LogicalPlan.Project(input, cols)
     let filter input pred = LogicalPlan.Filter(input, pred)
     let asc e = { SortOrder.Expr = e; Descending = false; NullsLast = false }
@@ -111,7 +188,10 @@ module Conformance =
         let plan = prepare plan
         for engine in Engines.all do
             for label, p in [ "as written", plan; "optimized", LogicalOptimizer.optimize plan ] do
-                let actual = engine.Execute(p, tables.Sources).Rows |> normalizeRows
+              match Refusals.run engine p tables.Sources with
+              | None -> ()
+              | Some result ->
+                let actual = result.Rows |> normalizeRows
                 let e, a = if ordered then expected, actual else sortRows expected, sortRows actual
                 // Object.Equals, not F# `=`: a boxed NaN equals NaN (F# equality follows IEEE, NaN <> NaN).
                 let sameRow (x: obj list) (y: obj list) = x.Length = y.Length && List.forall2 (fun (u: obj) v -> Object.Equals(u, v)) x y
@@ -128,14 +208,15 @@ module Conformance =
     let columns (tables: Tables) (plan: LogicalPlan) (expected: string list) =
         let plan = prepare plan
         for engine in Engines.all do
-            Assert.Equal<string list>(expected, engine.Execute(plan, tables.Sources).Columns)
+            Refusals.run engine plan tables.Sources |> Option.iter (fun result -> Assert.Equal<string list>(expected, result.Columns))
 
     /// Running the plan raises the exception `'E` with this message, on every engine.
     let raises<'E when 'E :> exn> (tables: Tables) (plan: LogicalPlan) (message: string) =
         let plan = prepare plan
         for engine in Engines.all do
-            let ex = Assert.Throws<'E>(fun () -> engine.Execute(plan, tables.Sources) |> ignore)
-            Assert.Equal(message, ex.Message)
+            let mutable refused = false
+            let ex = Record.Exception(fun () -> refused <- (Refusals.run engine plan tables.Sources).IsNone)
+            if not refused then Assert.Equal(message, (Assert.IsType<'E> ex).Message)
 
     /// The Decorrelation pass reports the plan's subquery shape as unsupported (the frontend evaluates it otherwise).
     let unsupported (plan: LogicalPlan) =
