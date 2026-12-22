@@ -319,7 +319,8 @@ skipped.
   Constant-key left joins rely on this to attach one-row plans without reordering.
 - A `Shared` input is computed once, and every node of its id yields those rows in that order. Two runs of an input whose
   order nothing fixes could differ in their row numbers, or in the rows a `Limit` takes.
-- `Limit` takes `count` rows after `offset`.
+- `Limit` takes `count` rows after `offset`; a negative offset counts from the end (`-3` starts at the third last row, or at
+  the first when there are fewer).
 
 **Expressions that read other rows.** Window, rank, cumulative and other frame functions
 (`ScalarExprOps.dependsOnOtherRows`) are evaluated over the whole input of the `Project` / `WithColumns`

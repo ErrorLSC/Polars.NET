@@ -84,7 +84,7 @@ module internal SchemaInference =
     /// The type of values that come from either of two expressions of these types (a union's sides, a conditional's
     /// branches): as the engine's supertype, integers of two types take the narrowest that holds both (UInt64 with a
     /// signed one: none does), decimals of two scales the larger scale, also as the elements of lists and the fields of
-    /// structs; else the first. A scale the IR reports must never be below one a value has: a product or quotient widened
+    /// structs, nulls alone the other's; else the first. A scale the IR reports must never be below one a value has: a product or quotient widened
     /// to it would drop the places the value has beyond it (EnumResolution).
     let rec wider (a: LogicalType) (b: LogicalType) : LogicalType =
         match a, b with
@@ -102,6 +102,7 @@ module internal SchemaInference =
 
     and private widerArrow (a: Apache.Arrow.Types.IArrowType) (b: Apache.Arrow.Types.IArrowType) : Apache.Arrow.Types.IArrowType =
         match a, b with
+        | :? Apache.Arrow.Types.NullType, _ -> b
         | IntegerType(struct (x, xSigned)), IntegerType(struct (y, ySigned)) ->
             if xSigned = ySigned then (if y > x then b else a)
             // The signed one where it is the wider, else the signed one twice as wide as the other.
