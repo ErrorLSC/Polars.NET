@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
@@ -24,7 +25,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// whose inner exception is the refusal), and later calls throw. A null row is refused alone (the write goes on).
 /// Disposing a writer that did not complete gives the write up, as <see cref="IpcDatasetWriter"/> does.
 /// </remarks>
-public sealed class IpcDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
+public sealed class IpcDatasetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
 {
     // Without partitions a batch of IpcFileFormat.BatchRows rows is a record batch as it is (shorter ones are gathered
     // by a copy). Measured (10M rows, 2026-11-20; batches of 16Ki / 32Ki / 64Ki rows): unpartitioned 160 / 156 /

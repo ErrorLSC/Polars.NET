@@ -30,7 +30,7 @@ namespace Kaminari.Sazanami.Data.Building;
 /// <remarks>
 /// A row that fails to append (a value the layout refuses) leaves the builder unusable: every later call throws.
 /// </remarks>
-public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable
+public sealed class ArrowRowBuilder<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable
 {
     private static readonly Lazy<RowPlan> Plan = new(RowPlan.Create);
 

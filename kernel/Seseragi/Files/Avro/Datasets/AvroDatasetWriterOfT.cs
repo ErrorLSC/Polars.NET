@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
@@ -24,7 +25,7 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// whose inner exception is the refusal), and later calls throw. A null row is refused alone (the write goes on).
 /// Disposing a writer that did not complete gives the write up, as <see cref="AvroDatasetWriter"/> does.
 /// </remarks>
-public sealed class AvroDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
+public sealed class AvroDatasetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
 {
     private AvroDatasetWriter(DatasetWriting<DatasetWrittenFile> writing, DatasetWriteOptions options)
         : base(writing, options, "Avro dataset", DatasetWriting<DatasetWrittenFile>.ChunkRows)

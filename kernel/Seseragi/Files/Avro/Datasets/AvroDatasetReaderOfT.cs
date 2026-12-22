@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 
@@ -12,7 +13,7 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// the dataset's types, are evaluated on the rows as the compiler's client evaluation policy allows. Batches are turned
 /// into rows on several threads at once, the rows delivered in order.
 /// </summary>
-public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
+public sealed class AvroDatasetReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
     internal AvroDatasetReader(AvroDataset dataset, Expression<Func<T, bool>>? where, AvroReadOptions? options)
         : this(Open(dataset, where, options))

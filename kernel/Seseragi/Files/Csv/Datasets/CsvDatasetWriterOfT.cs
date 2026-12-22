@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Concurrency;
@@ -24,7 +25,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// whose inner exception is the refusal), and later calls throw. A null row is refused alone (the write goes on).
 /// Disposing a writer that did not complete gives the write up, as <see cref="CsvDatasetWriter"/> does.
 /// </remarks>
-public sealed class CsvDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
+public sealed class CsvDatasetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
 {
     // Without partitions a batch of CsvFileFormat.BatchRows rows is written as it is (shorter ones are gathered by a copy).
     private CsvDatasetWriter(DatasetWriting<DatasetWrittenFile> writing, DatasetWriteOptions options)

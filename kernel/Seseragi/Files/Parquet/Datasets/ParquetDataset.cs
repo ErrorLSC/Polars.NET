@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
@@ -226,12 +227,12 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The dataset has no column for a member, or the options are out of range.</exception>
     /// <exception cref="NotSupportedException">A conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
-    public ParquetDatasetReader<T> OpenReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
+    public ParquetDatasetReader<T> OpenReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
         ParquetReadOptions? options = null) => new(this, where, options);
 
     /// <summary>Reads the rows of the dataset at a path, a directory or a glob as <typeparamref name="T"/> (see <see cref="ParquetDatasetReader{T}"/>).</summary>
     /// <inheritdoc cref="OpenReader{T}(Expression{Func{T, bool}}?, ParquetReadOptions?)"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
         ParquetDatasetOptions? datasetOptions = null, ParquetReadOptions? readOptions = null)
     {
         using ParquetDataset dataset = Open(pathOrGlob, datasetOptions);
@@ -240,7 +241,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, ParquetDatasetOptions?, ParquetReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
         Expression<Func<T, bool>>? where = null, ParquetDatasetOptions? datasetOptions = null, ParquetReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {

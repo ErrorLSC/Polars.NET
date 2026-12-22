@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
@@ -117,12 +118,12 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The dataset has no column for a member, or the options are out of range.</exception>
     /// <exception cref="NotSupportedException">A conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
-    public AvroDatasetReader<T> OpenReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
+    public AvroDatasetReader<T> OpenReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
         AvroReadOptions? options = null) => new(this, where, options);
 
     /// <summary>Reads the rows of the dataset at a path, a directory or a glob as <typeparamref name="T"/> (see <see cref="AvroDatasetReader{T}"/>).</summary>
     /// <inheritdoc cref="OpenReader{T}(Expression{Func{T, bool}}?, AvroReadOptions?)"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
         AvroDatasetOptions? datasetOptions = null, AvroReadOptions? readOptions = null)
     {
         using AvroDataset dataset = Open(pathOrGlob, datasetOptions);
@@ -131,7 +132,7 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, AvroDatasetOptions?, AvroReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
         Expression<Func<T, bool>>? where = null, AvroDatasetOptions? datasetOptions = null, AvroReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {

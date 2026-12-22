@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
@@ -26,7 +27,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// A row the layout refuses (a decimal that does not fit decimal(38, 18) exactly, a value outside its enum) aborts the
 /// output (<see cref="Abort"/>): the rows before it in the open batch are lost, and later calls throw.
 /// </remarks>
-public sealed class IpcWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class IpcWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     /// <summary>The most rows of a record batch.</summary>
     public const int BatchRows = RowBatcher<T>.BatchRows;

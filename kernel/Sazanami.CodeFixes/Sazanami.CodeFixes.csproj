@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Kaminari.Sazanami.CodeFixes</AssemblyName>
+    <RootNamespace>Kaminari.Sazanami.CodeFixes</RootNamespace>
+    <!-- Packed into Kaminari.Sazanami beside the generators. An assembly of its own: it needs the editor's Workspaces,
+         which the command-line compiler does not have, so nothing the compiler runs may be in it. -->
+    <IsPackable>false</IsPackable>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="4.8.0" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

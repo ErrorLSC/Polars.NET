@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 #pragma warning disable CS1591
 using System.Diagnostics.CodeAnalysis;
 using System.Collections;
@@ -354,7 +355,7 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>
     /// <typeparam name="T">The target DTO type with a parameterless constructor.</typeparam>
     /// <returns>An IEnumerable of hydrated objects.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DataFrameRowEnumerator<T> Rows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>()
+    public DataFrameRowEnumerator<T> Rows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>()
         => new(this);
 
     /// <summary>

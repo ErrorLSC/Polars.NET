@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Data.Common;
 using System.Runtime.CompilerServices;
@@ -48,7 +49,7 @@ public static partial class DatabaseExtensions
     /// <summary>
     /// Streams strongly typed rows asynchronously from DbDataReader.
     /// </summary>
-    public static async IAsyncEnumerable<T> ToAsyncEnumerable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public static async IAsyncEnumerable<T> ToAsyncEnumerable<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         this DbDataReader reader,
         int batchSize = 50_000,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)

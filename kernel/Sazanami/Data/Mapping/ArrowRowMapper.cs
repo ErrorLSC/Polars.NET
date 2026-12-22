@@ -410,7 +410,7 @@ internal sealed class ColumnsByName
 /// <summary>
 /// Unified expression-tree compiler and cache for Arrow RecordBatch row mapping across C# and F#.
 /// </summary>
-public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>
+public static class ArrowRowMapper<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>
 {
     private static readonly ConcurrentDictionary<string, CompiledArrowRowMapper<T>> Cache = new(StringComparer.Ordinal);
 

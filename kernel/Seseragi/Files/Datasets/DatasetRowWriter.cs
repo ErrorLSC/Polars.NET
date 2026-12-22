@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Sazanami.Concurrency;
@@ -22,7 +23,7 @@ namespace Kaminari.Seseragi.Files;
 /// </remarks>
 /// <typeparam name="T">The rows' type.</typeparam>
 /// <typeparam name="TFile">What the write reports of each file it published.</typeparam>
-public abstract class DatasetRowWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T, TFile> : IDisposable, IAsyncDisposable
+public abstract class DatasetRowWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T, TFile> : IDisposable, IAsyncDisposable
     where TFile : DatasetWrittenFile
 {
     private readonly DatasetWriting<TFile> _writing;

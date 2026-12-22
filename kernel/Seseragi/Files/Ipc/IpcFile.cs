@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
@@ -88,12 +89,12 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The file has no column for a member, or the options are out of range.</exception>
     /// <exception cref="NotSupportedException">A conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
-    public IpcReader<T> OpenReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
+    public IpcReader<T> OpenReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
         IpcReadOptions? options = null) => new(this, where, options);
 
     /// <summary>Reads the rows of the file at <paramref name="path"/> as <typeparamref name="T"/> (see <see cref="IpcReader{T}"/>).</summary>
     /// <inheritdoc cref="OpenReader{T}(Expression{Func{T, bool}}?, IpcReadOptions?)"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
         IpcReadOptions? options = null)
     {
         using IpcFile file = Open(path);
@@ -102,7 +103,7 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, IpcReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, IpcReadOptions? options = null, CancellationToken cancellationToken = default)
     {
         IpcFile file = await OpenAsync(path, cancellationToken).ConfigureAwait(false);

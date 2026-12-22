@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Kaminari.Samidare.Config;
@@ -15,7 +16,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// refuses them). Batches are decoded, and turned into rows, on several threads at once
 /// (<see cref="IpcReadOptions.MaxDegreeOfParallelism"/>), the rows delivered in order.
 /// </summary>
-public sealed class IpcReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable
+public sealed class IpcReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable
 {
     private readonly TypedRows<T> _rows;
 

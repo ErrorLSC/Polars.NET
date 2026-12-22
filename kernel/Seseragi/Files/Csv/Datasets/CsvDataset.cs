@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
@@ -119,12 +120,12 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The dataset has no column for a member, or the options are out of range.</exception>
     /// <exception cref="NotSupportedException">A member CSV cannot hold, or a conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
-    public CsvDatasetReader<T> OpenReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
+    public CsvDatasetReader<T> OpenReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
         CsvReadOptions? options = null) => new(this, where, options);
 
     /// <summary>Reads the rows of the dataset at a path, a directory or a glob as <typeparamref name="T"/> (see <see cref="CsvDatasetReader{T}"/>).</summary>
     /// <inheritdoc cref="OpenReader{T}(Expression{Func{T, bool}}?, CsvReadOptions?)"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob, Expression<Func<T, bool>>? where = null,
         CsvDatasetOptions? datasetOptions = null, CsvReadOptions? readOptions = null)
     {
         using CsvDataset dataset = Open(pathOrGlob, Typing(datasetOptions));
@@ -133,7 +134,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, CsvDatasetOptions?, CsvReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string pathOrGlob,
         Expression<Func<T, bool>>? where = null, CsvDatasetOptions? datasetOptions = null, CsvReadOptions? readOptions = null,
         CancellationToken cancellationToken = default)
     {

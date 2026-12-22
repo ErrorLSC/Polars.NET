@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
@@ -217,7 +218,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     /// Writes <paramref name="rows"/> (records, classes, structs, F# records and tuples: see <see cref="AvroWriter{T}"/>)
     /// to a file and completes it; a failure deletes the partial file.
     /// </summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, AvroWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, AvroWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         var writer = AvroWriter<T>.Create(path, options);
@@ -237,7 +238,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Writes <paramref name="rows"/> to a stream (from its position) and completes the file; a failure leaves what reached the stream to the caller.</summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, AvroWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, AvroWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = AvroWriter<T>.Create(stream, options);
@@ -254,12 +255,12 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Writes <paramref name="rows"/> to a buffer writer and completes the file.</summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows,
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows,
         AvroWriteOptions? options = null) =>
         WriteRows(BufferWriterStream.Over(output), rows, options);
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, AvroWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -280,7 +281,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     }
 
     /// <inheritdoc cref="WriteRows{T}(Stream, IEnumerable{T}, AvroWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -299,7 +300,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     }
 
     /// <inheritdoc cref="WriteRows{T}(IBufferWriter{byte}, IEnumerable{T}, AvroWriteOptions?)"/>
-    public static Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
+    public static Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
         AvroWriteOptions? options = null, CancellationToken cancellationToken = default) =>
         WriteRowsAsync(BufferWriterStream.Over(output), rows, options, cancellationToken);
 

@@ -14,7 +14,7 @@ namespace Kaminari.Sazanami.Generators;
 [Generator(LanguageNames.CSharp)]
 public sealed class FrameRowGenerator : IIncrementalGenerator
 {
-    private const string AttributeName = "Kaminari.Sazanami.FrameRowAttribute";
+    internal const string AttributeName = "Kaminari.Sazanami.FrameRowAttribute";
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {

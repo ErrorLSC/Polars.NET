@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 
@@ -29,7 +30,7 @@ internal interface IDatasetBatchReader : IDisposable, IAsyncDisposable
 /// rows on several threads at once, the rows delivered in order.
 /// </summary>
 /// <typeparam name="T">The rows' type.</typeparam>
-public abstract class DatasetRowReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public abstract class DatasetRowReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     private readonly IDatasetBatchReader _batches;
     private readonly TypedRows<T> _rows;

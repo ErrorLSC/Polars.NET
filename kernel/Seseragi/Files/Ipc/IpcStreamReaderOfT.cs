@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
@@ -15,7 +16,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// into rows on several threads (<see cref="IpcReadOptions.MaxDegreeOfParallelism"/>), the rows delivered in order. A
 /// stream is read forward once: its rows can be read once.
 /// </summary>
-public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class IpcStreamReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     private readonly TypedRows<T> _rows;
     private bool _read;

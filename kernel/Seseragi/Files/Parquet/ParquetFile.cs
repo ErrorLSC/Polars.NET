@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Kaminari.Sazanami.Buffers;
@@ -91,12 +92,12 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The file has no column for a member, or the options are out of range.</exception>
     /// <exception cref="NotSupportedException">A conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
-    public ParquetReader<T> OpenReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
+    public ParquetReader<T> OpenReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where = null,
         ParquetReadOptions? options = null) => new(this, where, options);
 
     /// <summary>Reads the rows of the file at <paramref name="path"/> as <typeparamref name="T"/> (see <see cref="ParquetReader{T}"/>).</summary>
     /// <inheritdoc cref="OpenReader{T}(Expression{Func{T, bool}}?, ParquetReadOptions?)"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
         ParquetReadOptions? options = null, ParquetDecryptionOptions? decryption = null)
     {
         using ParquetFile file = Open(path, decryption);
@@ -105,7 +106,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, ParquetReadOptions?, ParquetDecryptionOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, ParquetReadOptions? options = null, ParquetDecryptionOptions? decryption = null,
         CancellationToken cancellationToken = default)
     {

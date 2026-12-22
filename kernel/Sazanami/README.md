@@ -19,7 +19,10 @@ query IR (`Samidare`) and the engine binding (`Polars.NET.Core`) all build on it
   `Concurrency/WorkGroup`.
 * Namespaces follow folders: `Kaminari.Sazanami.<Folder>`.
 * **The source generator of `[FrameRow]`** is a project of its own, [Sazanami.Generators](../Sazanami.Generators), packed
-  into this package: the compiler loads it in every project that uses a package built on this one.
+  into this package: the compiler loads it in every project that uses a package built on this one. Its analyzer
+  (`KFR003`, in projects built for Native AOT) looks at the type parameters marked `[RowType]`: mark that of every new
+  public API that reads or writes rows of a type. The quick fix is in [Sazanami.CodeFixes](../Sazanami.CodeFixes),
+  apart because the command-line compiler lacks the editor's assemblies it needs.
 
 ## The folders
 

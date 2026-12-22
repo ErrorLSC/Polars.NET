@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Concurrency;
@@ -23,7 +24,7 @@ namespace Kaminari.Seseragi.Files.Json;
 /// whose inner exception is the refusal), and later calls throw. A null row is refused alone (the write goes on).
 /// Disposing a writer that did not complete gives the write up, as <see cref="JsonDatasetWriter"/> does.
 /// </remarks>
-public sealed class JsonDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
+public sealed class JsonDatasetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, DatasetWrittenFile>
 {
     // Without partitions a batch of JsonFileFormat.BatchRows rows is written as it is (shorter ones are gathered by a copy).
     private JsonDatasetWriter(DatasetWriting<DatasetWrittenFile> writing, DatasetWriteOptions options)

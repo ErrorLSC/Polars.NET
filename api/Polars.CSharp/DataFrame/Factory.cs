@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using Polars.NET.Core;
 using Polars.NET.Core.Arrow;
 using System.Data;
@@ -61,14 +62,14 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// */
     /// </code>
     /// </example>
-    public static DataFrame From<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data)
+    public static DataFrame From<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data)
     {
         if (data == null) return [];
         var handle = DataFrameBuilder.FromRows(data);
         return new(handle);
     }
     /// <inheritdoc cref="From"/>
-    public static DataFrame FromRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data)
+    public static DataFrame FromRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data)
         => From(data);
 
     /// <summary>
@@ -214,7 +215,7 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// <summary>
     /// Stream C# objects into Polars by Arrow Interface
     /// </summary>
-    public static DataFrame FromEnumerable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data, int batchSize = 100_000, Apache.Arrow.Schema? providedSchema = null)
+    public static DataFrame FromEnumerable<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> data, int batchSize = 100_000, Apache.Arrow.Schema? providedSchema = null)
     {
         var schema = providedSchema ?? ArrowRowBuilder<T>.Schema;
         var stream = data.ToArrowBatches(batchSize);

@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Concurrency;
@@ -24,7 +25,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// whose inner exception is the refusal), and later calls throw. A null row is refused alone (the write goes on).
 /// Disposing a writer that did not complete gives the write up, as <see cref="ParquetDatasetWriter"/> does.
 /// </remarks>
-public sealed class ParquetDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, ParquetWrittenFile>
+public sealed class ParquetDatasetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowWriter<T, ParquetWrittenFile>
 {
     // Measured (10M rows, 2026-11-20; batches of 16Ki / 32Ki / 64Ki rows): unpartitioned 173 / 174 / 192 ms, 30
     // partitions 320 / 324 / 340, 1000 partitions 744 / 637 / 601.

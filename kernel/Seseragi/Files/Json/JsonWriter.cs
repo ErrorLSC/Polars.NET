@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
@@ -205,7 +206,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     /// Writes rows of <typeparamref name="T"/> to a file and completes it (<see cref="JsonWriter{T}"/>). If writing
     /// fails, the partial file is deleted.
     /// </summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, JsonWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         var writer = JsonWriter<T>.Create(path, options);
@@ -225,7 +226,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <summary>Writes rows of <typeparamref name="T"/> to a stream and completes the output (<see cref="JsonWriter{T}"/>).</summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, JsonWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = JsonWriter<T>.Create(stream, options);
@@ -233,7 +234,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <summary>Writes rows of <typeparamref name="T"/> to a buffer writer (<see cref="JsonWriter{T}"/>).</summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows, JsonWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = JsonWriter<T>.Create(output, options);
@@ -241,7 +242,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <summary>Writes rows of <typeparamref name="T"/> to a text writer (<see cref="JsonWriter{T}"/>).</summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, JsonWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = JsonWriter<T>.Create(output, options);
@@ -249,7 +250,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <summary>Rows of <typeparamref name="T"/> as a string of JSON (<see cref="JsonWriter{T}"/>).</summary>
-    public static string WriteString<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, JsonWriteOptions? options = null)
+    public static string WriteString<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, JsonWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         var sink = new StringSink();
@@ -267,7 +268,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, JsonWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -288,7 +289,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <inheritdoc cref="WriteRows{T}(Stream, IEnumerable{T}, JsonWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -307,7 +308,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <inheritdoc cref="WriteRows{T}(IBufferWriter{byte}, IEnumerable{T}, JsonWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -326,7 +327,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     }
 
     /// <inheritdoc cref="WriteRows{T}(TextWriter, IEnumerable{T}, JsonWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IAsyncEnumerable<T> rows,
         JsonWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);

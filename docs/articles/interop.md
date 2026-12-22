@@ -99,7 +99,7 @@ record Customer(string Name, string City);
 * Mark the type of the rows only; types within it (`Customer`) are followed. `partial` is not needed.
 * Records, classes and structs work, with nested ones, enums, nullable values, collections and dictionaries. A type the generator cannot handle (generic, private, recursive, or with a tuple or F# type as a member) is a compile error naming the member and what to do: `KFR001` for the type, `KFR002` for a member.
 * It is for C#. F# records, anonymous types and tuples are read and written by reflection, as every type without the mark.
-* With `Kaminari.Seseragi.Files` under Native AOT, mark the types of your rows: without it, writing them is refused with an error that names the type, and reading works for types of plain values at most.
+* Under Native AOT, mark the types of your rows: without it, writing them is refused with an error that names the type, and reading works for types of plain values at most. In a project with `PublishAot` (or `IsAotCompatible`), the warning `KFR003` points at each call given an unmarked type (`df.Rows<Order>()`), and the editor's quick fix adds the mark, for one type or for all of them. It does not see a type that reaches the call through a generic method of your own, nor the types of LINQ queries and of `Series`.
 
 ---
 

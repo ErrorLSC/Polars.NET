@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
@@ -262,7 +263,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
 
     /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="AvroReader{T}"/>).</summary>
     /// <inheritdoc cref="AvroReader{T}.Open(string, Expression{Func{T, bool}}?, AvroReadOptions?)" path="/exception"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
         AvroReadOptions? options = null)
     {
         using AvroReader<T> reader = AvroReader<T>.Open(path, where, options);
@@ -271,7 +272,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
 
     /// <summary>Reads the records of a stream (from its position) as rows of <typeparamref name="T"/>; the stream is disposed after unless <see cref="AvroReadOptions.LeaveOpen"/>.</summary>
     /// <inheritdoc cref="AvroReader{T}.Open(string, Expression{Func{T, bool}}?, AvroReadOptions?)" path="/exception"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, Expression<Func<T, bool>>? where = null,
         AvroReadOptions? options = null)
     {
         using AvroReader<T> reader = AvroReader<T>.Open(stream, where, options);
@@ -279,7 +280,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, AvroReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, AvroReadOptions? options = null, CancellationToken cancellationToken = default)
     {
         AvroReader<T> reader = await AvroReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);

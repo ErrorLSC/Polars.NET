@@ -3,7 +3,7 @@ using Microsoft.CodeAnalysis.Text;
 
 namespace Kaminari.Sazanami.Generators;
 
-/// <summary>What the generator refuses. Errors, not warnings: a marked type read by reflection after all would fail only later, under AOT.</summary>
+/// <summary>What the generator refuses, and the analyzer asks for. The refusals are errors, not warnings: a marked type read by reflection after all would fail only later, under AOT.</summary>
 internal static class Diagnostics
 {
     private const string Category = "Kaminari.FrameRow";
@@ -15,6 +15,10 @@ internal static class Diagnostics
     /// <summary>A member, of the marked type or of a type within it: {0} the member, {1} its type, {2} why and what to do.</summary>
     public static readonly DiagnosticDescriptor Member = new("KFR002", "A member of a [FrameRow] type is not supported",
         "The member '{0}' of type '{1}' is not supported in a [FrameRow]: {2}", Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+
+    /// <summary>Rows of a type without the mark, in a project built for Native AOT: {0} the type, {1} what to do.</summary>
+    public static readonly DiagnosticDescriptor Unmarked = new("KFR003", "Rows of a type not marked [FrameRow] under Native AOT",
+        "Rows of '{0}' are read and written by reflection, which can fail under Native AOT. {1}.", Category, DiagnosticSeverity.Warning, isEnabledByDefault: true);
 }
 
 /// <summary>A diagnostic as values alone, which compare equal from one run of the generator to the next.</summary>

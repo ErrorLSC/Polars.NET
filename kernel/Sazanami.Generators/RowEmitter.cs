@@ -63,6 +63,9 @@ internal sealed class RowEmitter
             """.Replace("\r\n", "\n");
     }
 
+    /// <summary>Why a type could not be marked as it is; null when it can (its members are looked at once it is).</summary>
+    public static string? WhyNotMarked(INamedTypeSymbol type, Compilation compilation, CancellationToken stop) => new RowEmitter(type, compilation, stop).Refusal(type)?.TrimEnd('.');
+
     /// <summary>Why the marked type cannot be one, and what to do; null when it can.</summary>
     private string? Refusal(INamedTypeSymbol type) => type switch
     {

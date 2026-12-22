@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
@@ -340,7 +341,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     /// fails, the partial file is deleted.
     /// </summary>
     /// <exception cref="NotSupportedException">A member CSV cannot hold.</exception>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         var writer = CsvWriter<T>.Create(path, options);
@@ -361,7 +362,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
 
     /// <summary>Writes rows of <typeparamref name="T"/> to a stream and completes the output (<see cref="CsvWriter{T}"/>).</summary>
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = CsvWriter<T>.Create(stream, options);
@@ -370,7 +371,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
 
     /// <summary>Writes rows of <typeparamref name="T"/> to a buffer writer (<see cref="CsvWriter{T}"/>).</summary>
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = CsvWriter<T>.Create(output, options);
@@ -379,7 +380,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
 
     /// <summary>Writes rows of <typeparamref name="T"/> to a text writer (<see cref="CsvWriter{T}"/>).</summary>
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using var writer = CsvWriter<T>.Create(output, options);
@@ -388,7 +389,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
 
     /// <summary>Rows of <typeparamref name="T"/> as a string of CSV (<see cref="CsvWriter{T}"/>).</summary>
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
-    public static string WriteString<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, CsvWriteOptions? options = null)
+    public static string WriteString<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, CsvWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         var sink = new StringSink();
@@ -406,7 +407,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -427,7 +428,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     }
 
     /// <inheritdoc cref="WriteRows{T}(Stream, IEnumerable{T}, CsvWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -437,7 +438,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     }
 
     /// <inheritdoc cref="WriteRows{T}(IBufferWriter{byte}, IEnumerable{T}, CsvWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -447,7 +448,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     }
 
     /// <inheritdoc cref="WriteRows{T}(TextWriter, IEnumerable{T}, CsvWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IAsyncEnumerable<T> rows,
         CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);

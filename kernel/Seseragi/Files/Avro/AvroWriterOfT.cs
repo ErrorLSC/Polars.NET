@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
@@ -15,7 +16,7 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// turned into batches on every processor. Complete it (or dispose it, which completes) for the file to end with its
 /// last block; a failed write gives the file up.
 /// </summary>
-public sealed class AvroWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class AvroWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     /// <summary>The rows of a batch handed to the writer.</summary>
     public const int BatchRows = RowBatcher<T>.BatchRows;

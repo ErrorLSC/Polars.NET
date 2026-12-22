@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Sazanami.Concurrency;
@@ -73,7 +74,7 @@ public sealed class IpcDatasetWriter : DatasetWriter<DatasetWrittenFile>
     }
 
     /// <summary>Writes rows of <typeparamref name="T"/> as a dataset under <paramref name="path"/>, in one call (<see cref="IpcDatasetWriter{T}"/>).</summary>
-    public static DatasetWriteResult<DatasetWrittenFile> WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static DatasetWriteResult<DatasetWrittenFile> WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         IEnumerable<T> rows, IpcDatasetWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -81,7 +82,7 @@ public sealed class IpcDatasetWriter : DatasetWriter<DatasetWrittenFile>
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, IpcDatasetWriteOptions?)"/>
-    public static Task<DatasetWriteResult<DatasetWrittenFile>> WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public static Task<DatasetWriteResult<DatasetWrittenFile>> WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         string path, IEnumerable<T> rows, IpcDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -89,7 +90,7 @@ public sealed class IpcDatasetWriter : DatasetWriter<DatasetWrittenFile>
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, IpcDatasetWriteOptions?)"/>
-    public static Task<DatasetWriteResult<DatasetWrittenFile>> WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public static Task<DatasetWriteResult<DatasetWrittenFile>> WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         string path, IAsyncEnumerable<T> rows, IpcDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);

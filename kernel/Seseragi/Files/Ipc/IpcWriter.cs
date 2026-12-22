@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
@@ -135,7 +136,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     /// Writes rows of <typeparamref name="T"/> to a file and completes it (<see cref="IpcWriter{T}"/>). If writing
     /// fails, the partial file is deleted.
     /// </summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows,
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows,
         IpcWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -159,7 +160,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     /// Writes rows of <typeparamref name="T"/> to a stream and completes the output (<see cref="IpcWriter{T}"/>). If
     /// writing fails, the stream holds what was written so far.
     /// </summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows,
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows,
         IpcWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -177,7 +178,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, IpcWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
         IpcWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -198,7 +199,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     }
 
     /// <inheritdoc cref="WriteRows{T}(Stream, IEnumerable{T}, IpcWriteOptions?)"/>
-    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
+    public static async Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
         IpcWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -229,12 +230,12 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     /// Writes rows of <typeparamref name="T"/> to a buffer writer and completes the output (<see cref="IpcWriter{T}"/>).
     /// If writing fails, the output holds what was written so far.
     /// </summary>
-    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows,
+    public static void WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows,
         IpcWriteOptions? options = null) =>
         WriteRows(BufferWriterStream.Over(output), rows, options);
 
     /// <inheritdoc cref="WriteRows{T}(IBufferWriter{byte}, IEnumerable{T}, IpcWriteOptions?)"/>
-    public static Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
+    public static Task WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
         IpcWriteOptions? options = null, CancellationToken cancellationToken = default) =>
         WriteRowsAsync(BufferWriterStream.Over(output), rows, options, cancellationToken);
 

@@ -44,7 +44,9 @@
        one: the SDK takes the analyzers of all packages of a project, also of those it only depends on. -->
   <ItemGroup>
     <ProjectReference Include="..\Sazanami.Generators\Sazanami.Generators.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\Sazanami.CodeFixes\Sazanami.CodeFixes.csproj" ReferenceOutputAssembly="false" />
     <None Include="..\Sazanami.Generators\bin\$(Configuration)\netstandard2.0\Kaminari.Sazanami.Generators.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+    <None Include="..\Sazanami.CodeFixes\bin\$(Configuration)\netstandard2.0\Kaminari.Sazanami.CodeFixes.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
   </ItemGroup>
 
   <ItemGroup>

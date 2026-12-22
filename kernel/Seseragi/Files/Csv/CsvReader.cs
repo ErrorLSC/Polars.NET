@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
@@ -62,7 +63,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
     /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="CsvReader{T}"/>).</summary>
     /// <inheritdoc cref="CsvReader{T}.Open(string, Expression{Func{T, bool}}?, CsvReadOptions?)" path="/exception"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
         CsvReadOptions? options = null)
     {
         using CsvReader<T> reader = CsvReader<T>.Open(path, where, options);
@@ -70,7 +71,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, CsvReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, CsvReadOptions? options = null, CancellationToken cancellationToken = default)
     {
         CsvReader<T> reader = await CsvReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);

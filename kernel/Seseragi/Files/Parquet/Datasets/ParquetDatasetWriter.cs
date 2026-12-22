@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Concurrency;
 
@@ -85,7 +86,7 @@ public sealed class ParquetDatasetWriter : DatasetWriter<ParquetWrittenFile>
     }
 
     /// <summary>Writes rows of <typeparamref name="T"/> as a dataset under <paramref name="path"/>, in one call (<see cref="ParquetDatasetWriter{T}"/>).</summary>
-    public static DatasetWriteResult<ParquetWrittenFile> WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static DatasetWriteResult<ParquetWrittenFile> WriteRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         IEnumerable<T> rows, ParquetDatasetWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -93,7 +94,7 @@ public sealed class ParquetDatasetWriter : DatasetWriter<ParquetWrittenFile>
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, ParquetDatasetWriteOptions?)"/>
-    public static Task<DatasetWriteResult<ParquetWrittenFile>> WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public static Task<DatasetWriteResult<ParquetWrittenFile>> WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         string path, IEnumerable<T> rows, ParquetDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);
@@ -101,7 +102,7 @@ public sealed class ParquetDatasetWriter : DatasetWriter<ParquetWrittenFile>
     }
 
     /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, ParquetDatasetWriteOptions?)"/>
-    public static Task<DatasetWriteResult<ParquetWrittenFile>> WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public static Task<DatasetWriteResult<ParquetWrittenFile>> WriteRowsAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         string path, IAsyncEnumerable<T> rows, ParquetDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(rows);

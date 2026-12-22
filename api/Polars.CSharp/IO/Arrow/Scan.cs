@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Polars.NET.Core.Arrow;
@@ -26,7 +27,7 @@ public partial class LazyFrame : IDisposable
     /// Scan Enumberable As LazyFrame
     /// </summary>
     /// <returns></returns>
-    public static LazyFrame ScanEnumerable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
+    public static LazyFrame ScanEnumerable<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(
         IEnumerable<T> data, 
         Schema? schema = null, 
         int batchSize = 100_000,

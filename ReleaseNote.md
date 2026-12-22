@@ -15,7 +15,8 @@
 ### New
 
 * `[FrameRow]` (namespace `Kaminari.Sazanami`) on a C# record, class or struct has the code that writes and reads its rows generated at compile time, for `DataFrame.From`, `Rows<T>` and the typed readers and writers of `Kaminari.Seseragi.Files`. Columns, values and errors stay the same. The first row of each further type written and read takes about 1 ms instead of 6. Types within the marked one are followed; a type or member that is not supported is a compile error saying what to do. Types without the mark work as before.
-* Marked types work under Native AOT with the typed readers and writers of `Kaminari.Seseragi.Files`; writing typed rows failed there. Unmarked ones that cannot be handled there are refused with an error asking for the mark.
+* Marked types work under Native AOT, in `DataFrame.From` and `Rows<T>` and the typed readers and writers of `Kaminari.Seseragi.Files`; writing typed rows failed there. Unmarked ones that cannot be handled there are refused with an error asking for the mark.
+* In a project built for Native AOT, the warning `KFR003` points at each call given rows of an unmarked type, with a quick fix that adds the mark. Projects without `PublishAot` or `IsAotCompatible` see nothing of it.
 
 ### Changed
 

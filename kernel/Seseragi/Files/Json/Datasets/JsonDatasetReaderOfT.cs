@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 
@@ -17,7 +18,7 @@ namespace Kaminari.Seseragi.Files.Json;
 /// names or numbers, dictionaries keyed by strings from objects, nothing inferred), not the dataset's own; members a
 /// partition column names (ignoring case) are the paths' values.
 /// </remarks>
-public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
+public sealed class JsonDatasetReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
     internal JsonDatasetReader(JsonDataset dataset, Expression<Func<T, bool>>? where, JsonReadOptions? options)
         : this(Open(dataset, where, options))

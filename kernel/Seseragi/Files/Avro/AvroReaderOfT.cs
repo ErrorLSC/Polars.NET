@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
@@ -20,7 +21,7 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// <see cref="AvroReadOptions.MaxRows"/> counts the rows delivered, <see cref="AvroReadOptions.Columns"/> narrows the
 /// columns read (those of <typeparamref name="T"/> it leaves out stay at their defaults).
 /// </remarks>
-public sealed class AvroReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class AvroReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     private readonly TypedRows<T> _rows;
     private bool _read;

@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Kaminari.Samidare.Config;
@@ -14,7 +15,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// (<see cref="SamidareConfig.ClientEvaluationPolicy"/>: Strict refuses them). Batches are turned into rows on
 /// several threads at once (<see cref="ParquetReadOptions.MaxDegreeOfParallelism"/>), the rows delivered in order.
 /// </summary>
-public sealed class ParquetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class ParquetReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     private readonly TypedRows<T> _rows;
 

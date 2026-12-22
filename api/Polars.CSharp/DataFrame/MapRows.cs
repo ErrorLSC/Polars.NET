@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
@@ -22,7 +23,7 @@ public partial class DataFrame
     /// <returns>A new DataFrame materialized from the mapped output records.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="mapFunc"/> is null.</exception>
     /// <exception cref="OverflowException">Thrown when DataFrame height exceeds <see cref="int.MaxValue"/>.</exception>
-    public DataFrame MapRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(Func<TIn, TOut> mapFunc)
+    public DataFrame MapRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TIn, [RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TOut>(Func<TIn, TOut> mapFunc)
     {
         ArgumentNullException.ThrowIfNull(mapFunc);
 
@@ -50,7 +51,7 @@ public partial class DataFrame
     /// </summary>
     /// <typeparam name="T">The target model or record type matching the DataFrame schema.</typeparam>
     /// <param name="action">The action to execute for each row.</param>
-    public void IterRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Action<T> action)
+    public void IterRows<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Action<T> action)
     {
         ArgumentNullException.ThrowIfNull(action);
 

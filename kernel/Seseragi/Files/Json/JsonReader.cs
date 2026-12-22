@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
@@ -97,7 +98,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
 
     /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="JsonReader{T}"/>).</summary>
     /// <inheritdoc cref="JsonReader{T}.Open(string, Expression{Func{T, bool}}?, JsonReadOptions?)" path="/exception"/>
-    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
+    public static List<T> ReadList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
         JsonReadOptions? options = null)
     {
         using JsonReader<T> reader = JsonReader<T>.Open(path, where, options);
@@ -105,7 +106,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, JsonReadOptions?)"/>
-    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+    public static async Task<List<T>> ReadListAsync<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
         Expression<Func<T, bool>>? where = null, JsonReadOptions? options = null, CancellationToken cancellationToken = default)
     {
         JsonReader<T> reader = await JsonReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);
@@ -118,7 +119,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     /// <see cref="ReadList{T}(string, Expression{Func{T, bool}}?, JsonReadOptions?)"/>, which takes a path).
     /// </summary>
     /// <inheritdoc cref="JsonReader{T}.Open(string, Expression{Func{T, bool}}?, JsonReadOptions?)" path="/exception"/>
-    public static List<T> ParseList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(ReadOnlySpan<char> json,
+    public static List<T> ParseList<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(ReadOnlySpan<char> json,
         Expression<Func<T, bool>>? where = null, JsonReadOptions? options = null)
     {
         using JsonReader<T> reader = JsonReader<T>.Parse(json, where, options);

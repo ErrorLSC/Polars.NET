@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
@@ -28,7 +29,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// A row the layout refuses (a decimal that does not fit decimal(38, 18) exactly, a value outside its enum) aborts the
 /// file (<see cref="Abort"/>): the rows before it in the open batch are lost, and later calls throw.
 /// </remarks>
-public sealed class ParquetWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class ParquetWriter<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     /// <summary>The rows of a batch: the writer's segment, so each batch is encoded as one.</summary>
     public const int BatchRows = RowBatcher<T>.BatchRows;

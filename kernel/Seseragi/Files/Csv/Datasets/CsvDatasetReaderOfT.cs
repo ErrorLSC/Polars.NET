@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 
@@ -18,7 +19,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// names or numbers, nothing inferred), not the dataset's own; members a partition column names (ignoring case) are the
 /// paths' values.
 /// </remarks>
-public sealed class CsvDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
+public sealed class CsvDatasetReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
     /// <param name="dataset">The dataset (its columns become the members').</param>
     /// <param name="where">The rows read.</param>

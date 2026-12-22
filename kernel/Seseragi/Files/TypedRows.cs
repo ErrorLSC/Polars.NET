@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -27,7 +28,7 @@ internal static class TypedRows
     /// columns it reads), are evaluated on the rows as <see cref="SamidareConfig.ClientEvaluationPolicy"/> allows.
     /// <paramref name="what"/> names the source in messages ("file", "dataset").
     /// </summary>
-    public static TypedPlan<T> Plan<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where,
+    public static TypedPlan<T> Plan<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Expression<Func<T, bool>>? where,
         IReadOnlyList<string> names, Func<IReadOnlyList<string>?, Apache.Arrow.Schema> lowering, TypedRequest request, string what)
     {
         IReadOnlyList<string>? columns = request.Columns;

@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 
@@ -12,7 +13,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// the dataset's types, are evaluated on the rows as the compiler's client evaluation policy allows. Batches are turned
 /// into rows on several threads at once, the rows delivered in order.
 /// </summary>
-public sealed class IpcDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
+public sealed class IpcDatasetReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
     internal IpcDatasetReader(IpcDataset dataset, Expression<Func<T, bool>>? where, IpcReadOptions? options)
         : this(Open(dataset, where, options))

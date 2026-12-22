@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Data.Generated;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
@@ -22,7 +23,7 @@ namespace Kaminari.Seseragi.Files.Json;
 /// them). Chunks are decoded, filtered and turned into rows on several threads at once
 /// (<see cref="JsonReadOptions.MaxDegreeOfParallelism"/>), the rows delivered in order.
 /// </summary>
-public sealed class JsonReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class JsonReader<[RowType, DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
     private readonly TypedRows<T> _rows;
 
