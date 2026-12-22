@@ -4,6 +4,13 @@
     <OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks><AssemblyName>Inazuma.Tests</AssemblyName><LangVersion>preview</LangVersion><NoWarn>$(NoWarn);CS8632;CS0162</NoWarn>
   </PropertyGroup>
+  <!-- run.sh aot. PublishAot must not be passed on the command line: the analyzers' projects would take it for theirs. -->
+  <PropertyGroup Condition="'$(Aot)' == 'true'">
+    <PublishAot>true</PublishAot><InvariantGlobalization>true</InvariantGlobalization>
+    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings><SuppressAotAnalysisWarnings>true</SuppressAotAnalysisWarnings>
+    <EnableTrimAnalyzer>false</EnableTrimAnalyzer><EnableAotAnalyzer>false</EnableAotAnalyzer>
+    <ILLinkTreatWarningsAsErrors>false</ILLinkTreatWarningsAsErrors><IlcTreatWarningsAsErrors>false</IlcTreatWarningsAsErrors>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(Repo)/kernel/Inazuma/Inazuma.csproj" />
     <ProjectReference Include="$(Repo)/kernel/Seseragi/Files/Seseragi.Files.csproj" />

@@ -20,7 +20,8 @@ The step: $ARGUMENTS (none given: the one the Inazuma design note in memory call
    change, `time`, `prof`. Add cases for the step to `Program.cs`, and to `polars_bench.py` for the comparison with
    Python Polars. Look at the profile before guessing. All open questions in one screening round; defaults from broad
    plateaus.
-   Check 1 thread and all threads: a gain in one can cost the other.
+   Check 1 thread and all threads: a gain in one can cost the other. Then `aot`, and `AOT=1` on `time`: what the JIT
+   makes up for by profiling (bounds checks, inlining) Native AOT does not.
 5. **READMEs**: structure and rules only, no progress and no numbers of the day.
 6. **Review.** Running this skill is the user's request for this workflow: two reviewers with different topics over the
    uncommitted diff, each finding then checked by a verifier who tries to refute it. Tell them what the tests cover and

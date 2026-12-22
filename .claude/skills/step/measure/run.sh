@@ -2,13 +2,14 @@
 # Times the managed engine (Inazuma, Release, JIT) over tables in memory; no path in here needs editing.
 #   run.sh data                    makes the tables (once; about 900 MB)
 #   run.sh build                   builds the harness against the working tree
+#   run.sh aot                     builds it with Native AOT too (beside the other; time with AOT=1)
 #   run.sh time <li|syn> [name]    times the cases (li: TPC-H Q1, Q6 and parts; syn: groups, sorts) whose name contains [name]
 #   run.sh prof <li|syn> <name>    where the time goes (perf, with JIT names)
 #   run.sh polars                  the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
-# Environment: T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread keeps apart; CPUS pins (e.g. 3,11
-# with T=1); INAZUMA_BENCH the working directory; BENCH_PYTHON a Python with polars, DUCK_PYTHON one
-# with duckdb and pyarrow.
+# Environment: AOT=1 times the Native AOT build; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
+# keeps apart; CPUS pins (e.g. 3,11 with T=1); INAZUMA_BENCH the working directory; BENCH_PYTHON a Python with polars,
+# DUCK_PYTHON one with duckdb and pyarrow.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
@@ -23,12 +24,17 @@ case "$command" in
     build)
         cp "$here/bench.csproj" "$here/Program.cs" "$work/src/"
         limited timeout 10m dotnet build "$work/src/bench.csproj" -c Release -o "$work/bin" -p:Repo="$repo" -v q -nologo || { rm -f "$work/bin/Inazuma.Tests.dll"; exit 1; } ;; # never time an old build
-    time) limited timeout 10m "${pin[@]}" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@" ;;
+    aot)
+        cp "$here/bench.csproj" "$here/Program.cs" "$work/src/"
+        limited timeout 10m dotnet publish "$work/src/bench.csproj" -c Release -r linux-x64 -o "$work/aot" -p:Repo="$repo" -p:Aot=true -v q -nologo || { rm -f "$work/aot/Inazuma.Tests"; exit 1; } ;;
+    time)
+        run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/aot/Inazuma.Tests")
+        limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
         limited env T="${T:-1}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
             perf record -q -F 1000 -D 1500 -o "$work/perf.data" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@"
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
-    *) sed -n '2,11p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac
