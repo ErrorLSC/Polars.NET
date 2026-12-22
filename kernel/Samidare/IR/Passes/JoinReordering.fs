@@ -130,7 +130,8 @@ module internal JoinReordering =
     let private tryBound (predicate: ScalarExpr) =
         let bound side column literal =
             match columnOf column, literalOf literal |> Option.bind literalNumber with
-            | Some name, Some value -> Some(name, side, value)
+            // NaN is no place in a range.
+            | Some name, Some value when not (Double.IsNaN value) -> Some(name, side, value)
             | _ -> None
         match predicate with
         | ScalarExpr.Binary((BinaryOp.Gt | BinaryOp.GtEq), left, right) ->

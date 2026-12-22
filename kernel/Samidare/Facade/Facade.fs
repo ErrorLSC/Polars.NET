@@ -335,6 +335,34 @@ type BoundSparkExpression(expr: ScalarExpr, valueType: LogicalType, columns: str
     /// The columns it reads, as the table defines them, in the order first read.
     member _.Columns = columns
 
+/// Column statistics from a sample of a source's rows (part of Samidare's facade; see IrOps).
+[<AbstractClass; Sealed>]
+type SampledStatistics =
+    /// What `sample` says, its numbers and dates as doubles; with `range`, the least and the greatest value where they are
+    /// known, which a sample may miss, and with `nulls` the share of nulls where that is.
+    static member internal Of(sample: Kaminari.Sazanami.Statistics.ColumnSample, range: struct (LiteralValue * LiteralValue) voption, nulls: Nullable<float>) : ColumnStatistics =
+        let literal (value: obj) =
+            match value with
+            | :? float as number -> LiteralValue.Float64 number
+            | text -> LiteralValue.String(string text)
+        let least, greatest =
+            match range, sample.Numbers with
+            | ValueSome(struct (low, high)), _ -> Some low, Some high
+            | _, [||] -> None, None
+            | _, numbers -> Some(LiteralValue.Float64 numbers[0]), Some(LiteralValue.Float64 numbers[numbers.Length - 1])
+        let nullFraction = if nulls.HasValue then nulls.Value else sample.NullFraction
+        // Shares of all rows: of the values as many as the sample has, of nulls as there are.
+        let ofAll = if sample.NullFraction < 1.0 then (1.0 - nullFraction) / (1.0 - sample.NullFraction) else 1.0
+        {
+            NullFraction = Some nullFraction
+            DistinctCount = Some sample.Distinct
+            Min = least
+            Max = greatest
+            FrequentValues = [ for struct (value, share) in sample.Frequent -> literal value, share * ofAll ]
+            Histogram = if sample.Numbers.Length = 0 then None else Some sample.Numbers
+            Origin = if sample.IsWhole then StatisticsOrigin.Exact else StatisticsOrigin.Sampled
+        }
+
 /// How many rows the nodes of a query's plan give, estimated from what its sources say of themselves (part of Samidare's
 /// facade; see IrOps). For choices that change no result.
 [<Sealed>]

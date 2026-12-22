@@ -58,6 +58,11 @@ module ColumnStatisticsTests =
     let ``A frequent value keeps its share`` () = close 970.0 (rowsOf (LogicalPlan.Filter(table, equals "country" (lit "US"))))
 
     [<Fact>]
+    let ``A comparison with NaN has the fixed share`` () =
+        for op in [ BinaryOp.Lt; BinaryOp.GtEq ] do
+            Assert.InRange(rowsOf (LogicalPlan.Filter(table, ScalarExpr.Binary(op, col "price", ScalarExpr.Literal(LiteralValue.Float64 nan)))), 1.0, 1000.0)
+
+    [<Fact>]
     let ``Other values share what the frequent ones leave`` () = close 30.0 (rowsOf (LogicalPlan.Filter(table, equals "country" (lit "CA"))))
 
     [<Fact>]

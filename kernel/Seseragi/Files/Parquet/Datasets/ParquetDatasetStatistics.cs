@@ -5,6 +5,7 @@ using Apache.Arrow.Types;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Statistics;
 using Kaminari.Seseragi.Files.Parquet.Pruning;
 using Kaminari.Seseragi.Files.Pruning;
 using Microsoft.FSharp.Collections;
@@ -15,7 +16,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// <summary>
 /// What the footers of a dataset's files say of it, for a query optimizer: how many rows there are, and of columns of numbers and dates the
 /// least and the greatest value and the share of nulls. The footers are read when the first question comes, and kept in what
-/// was learned from them; no row is.
+/// was learned from them. Of a column asked about for a filter a few row groups of local files are read too, for a sample.
 /// </summary>
 /// <remarks>
 /// Of more than <see cref="MostFooters"/> files as many are looked at, spread evenly over the list: the rows are then estimated by the
@@ -28,6 +29,7 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
 
     private readonly Lazy<Footers> _footers = new(() => Read(dataset));
     private readonly ConcurrentDictionary<string, Bounds?> _bounds = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, FSharpOption<ColumnStatistics>?> _statistics = new(StringComparer.Ordinal);
 
     private sealed record Footers(ParquetMetadata[] Files, long Rows, bool All);
 
@@ -36,8 +38,63 @@ internal sealed class ParquetDatasetStatistics(ParquetDataset dataset) : ISource
 
     public FSharpOption<long>? EstimatedRows => FSharpOption<long>.Some(_footers.Value.Rows);
 
-    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => BoundsOf(column) is not { } bounds ? null
-        : FSharpOption<ColumnStatistics>.Some(new ColumnStatistics(
+    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => _statistics.GetOrAdd(column, StatisticsOf);
+
+    private FSharpOption<ColumnStatistics>? StatisticsOf(string column)
+    {
+        Bounds? bounds = BoundsOf(column);
+        if (Sampled(column) is not { } sample) return bounds is null ? null : OfFooters(bounds);
+        return FSharpOption<ColumnStatistics>.Some(SampledStatistics.Of(sample, bounds is { Min: { } min, Max: { } max }
+            ? FSharpValueOption<ValueTuple<LiteralValue, LiteralValue>>.Some((min, max)) : FSharpValueOption<ValueTuple<LiteralValue, LiteralValue>>.None, bounds?.NullFraction));
+    }
+
+    /// <summary>The most row groups a sample is taken from: spread over the files, for rows often come in an order.</summary>
+    private const int MostSampled = 4;
+
+    // A sample of the column out of a few row groups; null where it would cost requests, for types it does not look at, and where those
+    // row groups do not stand for the others.
+    private ColumnSample? Sampled(string column)
+    {
+        if (DatasetLimits.Remote(dataset.Store) || dataset.Schema.GetFieldByName(column) is not { } field || !ColumnSample.Reads(field.DataType) || _footers.Value is not { All: true } footers) return null;
+        (int File, int Group)[] groups = [.. footers.Files.SelectMany(static (f, i) => Enumerable.Range(0, f.RowGroups.Count).Select(g => (i, g)))];
+        List<RecordBatch> batches = [];
+        try
+        {
+            int read = Math.Min(groups.Length, MostSampled);
+            for (int s = 0; s < read; s++)
+            {
+                var (f, g) = groups[(int)((2L * s + 1) * groups.Length / (2 * read))];
+                using ParquetFile file = DualMode.Sync(ParquetDataset.OpenFileAsync(dataset.Store, dataset.Files[f], footers.Files[f], dataset.Options.Decryption, useAsync: false, default));
+                if (file.Schema.GetFieldByName(column) is not { } own || !ColumnSample.Reads(own.DataType)) return null; // nulls alone, or values of another kind
+                using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Columns = [column], RowGroups = [g], MaxDegreeOfParallelism = 1 });
+                batches.AddRange(reader.ReadBatches());
+            }
+            if (batches.Count == 0 || read < groups.Length && IsClustered([.. batches.Select(static b => b.Column(0))])) return null;
+            return ColumnSample.Of([.. batches.Select(static b => b.Column(0))], Math.Max(footers.Rows, batches.Sum(static b => (long)b.Length)));
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    // Whether the values come in stretches, as dates and numbers given out in turn do: the pieces then have hardly any in common, and the ones
+    // between them have others.
+    private static bool IsClustered(IArrowArray[] pieces)
+    {
+        ColumnSample[] each = [.. pieces.Select(static p => ColumnSample.Of([p], p.Length)).Where(static s => s.NullFraction < 1)];
+        if (each.Length < 2) return true; // nothing to tell it by
+        if (each.All(static s => s.Numbers.Length > 0))
+        {
+            // Drawn alike each spans about what all of them do.
+            double all = each.Max(static s => s.Numbers[^1]) - each.Min(static s => s.Numbers[0]);
+            return all > 0 && each.Sum(static s => s.Numbers[^1] - s.Numbers[0]) < all * each.Length / 2;
+        }
+        // Texts: frequent ones are met again.
+        return each.Any(static s => s.Frequent.Length > 0) && !each[0].Frequent.Any(f => each.Skip(1).Any(s => s.Frequent.Any(g => g.Value.Equals(f.Value))));
+    }
+
+    private static FSharpOption<ColumnStatistics> OfFooters(Bounds bounds) => FSharpOption<ColumnStatistics>.Some(new ColumnStatistics(
             bounds.NullFraction is { } nulls ? FSharpOption<double>.Some(nulls) : null, null,
             bounds.Min is { } min ? FSharpOption<LiteralValue>.Some(min) : null, bounds.Max is { } max ? FSharpOption<LiteralValue>.Some(max) : null,
             ListModule.Empty<Tuple<LiteralValue, double>>(), null, StatisticsOrigin.Exact));
