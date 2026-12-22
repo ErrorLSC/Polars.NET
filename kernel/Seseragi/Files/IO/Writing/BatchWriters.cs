@@ -63,6 +63,43 @@ internal static class BatchWriters
     }
 
     /// <summary>
+    /// Writes every batch to the file <paramref name="writer"/> made at <paramref name="path"/>, completes and closes it; a
+    /// failure (the source's, a value's, the disk's) deletes the partial file and is rethrown: a text cut between two rows
+    /// would read as a complete one.
+    /// </summary>
+    public static void WriteFile<TWriter>(TWriter writer, string path, IEnumerable<RecordBatch> batches) where TWriter : IBatchWriter, IDisposable
+    {
+        try
+        {
+            WriteAll(writer, batches);
+        }
+        catch
+        {
+            writer.Dispose();
+            File.Delete(path);
+            throw;
+        }
+        writer.Dispose();
+    }
+
+    /// <inheritdoc cref="WriteFile"/>
+    public static async Task WriteFileAsync<TWriter>(TWriter writer, string path, IAsyncEnumerable<RecordBatch> batches, CancellationToken ct)
+        where TWriter : IBatchWriter, IAsyncDisposable
+    {
+        try
+        {
+            await WriteAllAsync(writer, batches, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            await writer.DisposeAsync().ConfigureAwait(false);
+            File.Delete(path);
+            throw;
+        }
+        await writer.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// A batch writer as the sink of a typed writer's batches: the writer owns them (several are encoded side by side).
     /// A batch is not cancelled once handed over: its rows are counted already (a write that gave up waiting would drop
     /// them while the output goes on); cancellation stops the rows at their source.

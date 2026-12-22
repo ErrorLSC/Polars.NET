@@ -260,11 +260,11 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         BatchWriters.WriteAll(writer, batches);
     }
 
-    /// <summary>Writes all batches to a file.</summary>
+    /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
-        using CsvWriter writer = Create(path, schema, options);
-        BatchWriters.WriteAll(writer, batches);
+        ArgumentNullException.ThrowIfNull(batches);
+        BatchWriters.WriteFile(Create(path, schema, options), path, batches);
     }
 
     /// <summary>Writes all batches to a buffer writer.</summary>
@@ -307,13 +307,12 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Writes all batches to a file.</summary>
+    /// <inheritdoc cref="Write(string, Schema, IEnumerable{RecordBatch}, CsvWriteOptions?)"/>
     public static async Task WriteAsync(string path, Schema schema, IAsyncEnumerable<RecordBatch> batches, CsvWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        CsvWriter writer = Create(path, schema, options);
-        await using var writerDisposal = writer.ConfigureAwait(false);
-        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(batches);
+        await BatchWriters.WriteFileAsync(Create(path, schema, options), path, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a buffer writer.</summary>

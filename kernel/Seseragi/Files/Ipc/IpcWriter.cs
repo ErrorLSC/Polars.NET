@@ -125,18 +125,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
-        IpcWriter writer = Create(path, schema, options);
-        try
-        {
-            BatchWriters.WriteAll(writer, batches);
-        }
-        catch
-        {
-            writer.Dispose();
-            File.Delete(path);
-            throw;
-        }
-        writer.Dispose();
+        ArgumentNullException.ThrowIfNull(batches);
+        BatchWriters.WriteFile(Create(path, schema, options), path, batches);
     }
 
     /// <summary>
@@ -259,18 +249,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
     public static async Task WriteAsync(string path, Schema schema, IAsyncEnumerable<RecordBatch> batches, IpcWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        IpcWriter writer = Create(path, schema, options);
-        try
-        {
-            await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            await writer.DisposeAsync().ConfigureAwait(false);
-            File.Delete(path);
-            throw;
-        }
-        await writer.DisposeAsync().ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(batches);
+        await BatchWriters.WriteFileAsync(Create(path, schema, options), path, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

@@ -1,5 +1,8 @@
 using System.Buffers;
 using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Seseragi.Files.Csv;
 using Kaminari.Seseragi.Files.Json;
 
@@ -101,6 +104,52 @@ public sealed class CsvTypedOneCallTests : IDisposable
         await Assert.ThrowsAnyAsync<Exception>(() => CsvWriter.WriteRowsAsync(Path("y.csv"), AsyncRows(rows)));
         Assert.False(File.Exists(Path("y.csv")));
         Assert.Empty(Directory.EnumerateFiles(_dir));
+    }
+
+    /// <summary>
+    /// Batches written to a path in one call: a source failing after rows reached the file leaves none (text cut
+    /// between two rows would read as complete); no batches at all is refused before the file is touched.
+    /// </summary>
+    [Theory]
+    [InlineData("csv")]
+    [InlineData("json")]
+    public async Task BatchesThatFail_LeaveNoFile(string format)
+    {
+        var schema = new Schema([new Field("n", Int64Type.Default, false)], null);
+        string path = Path("batches." + format);
+        Action<IEnumerable<RecordBatch>> write = format == "csv"
+            ? batches => CsvWriter.Write(path, schema, batches, new CsvWriteOptions { MaxDegreeOfParallelism = 1 })
+            : batches => JsonWriter.Write(path, schema, batches, new JsonWriteOptions { MaxDegreeOfParallelism = 1 });
+        Func<IAsyncEnumerable<RecordBatch>, Task> writeAsync = format == "csv"
+            ? batches => CsvWriter.WriteAsync(path, schema, batches)
+            : batches => JsonWriter.WriteAsync(path, schema, batches);
+
+        Assert.Equal("the source failed", Assert.Throws<InvalidOperationException>(() => write(Batches())).Message);
+        Assert.False(File.Exists(path));
+        Assert.Equal("the source failed", (await Assert.ThrowsAsync<InvalidOperationException>(() => writeAsync(BatchesAsync()))).Message);
+        Assert.False(File.Exists(path));
+
+        File.WriteAllText(path, "kept");
+        Assert.Throws<ArgumentNullException>(() => write(null!));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => writeAsync(null!));
+        Assert.Equal("kept", File.ReadAllText(path));
+
+        IEnumerable<RecordBatch> Batches()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                using var batch = new RecordBatch(schema, [new Int64Array.Builder().AppendRange(Enumerable.Range(0, 200_000).Select(static n => (long)n)).Build(PooledArrowAllocator.Instance)], 200_000);
+                yield return batch;
+            }
+            Assert.True(File.Exists(path));
+            throw new InvalidOperationException("the source failed");
+        }
+
+        async IAsyncEnumerable<RecordBatch> BatchesAsync()
+        {
+            await Task.Yield();
+            foreach (RecordBatch batch in Batches()) yield return batch;
+        }
     }
 
     [Fact]
