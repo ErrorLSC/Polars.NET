@@ -72,6 +72,19 @@ public unsafe class ColumnBlockTests
                 using ArrowBlocks back = new();
                 back.Open([batch.Column(0)], views: true);
                 AssertIs([.. left, .. kept], back.Block(0, 0, batch.Length, scratch));
+                // The rows kept straight from the block, between others: with their strings' memory or a copy of them.
+                if (kept.Length > 0)
+                {
+                    bool share = random.Next(2) == 0;
+                    appender.Append([b], length, scratch, share);
+                    appender.Append([a], length, mask, kept.Length, scratch, share);
+                    appender.Append([a], length, mask, kept.Length, scratch, !share);
+                    Assert.Equal(length + 2 * kept.Length, appender.Rows);
+                    using RecordBatch selected = appender.Take();
+                    using ArrowBlocks again = new();
+                    again.Open([selected.Column(0)], views: true);
+                    AssertIs([.. right, .. kept, .. kept], again.Block(0, 0, selected.Length, scratch));
+                }
                 // A batch appended as it is, after a block.
                 appender.Append([compact], kept.Length, scratch);
                 appender.Append(batch);

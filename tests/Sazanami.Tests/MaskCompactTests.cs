@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Kernels;
 
 namespace Sazanami.Tests;
@@ -66,6 +68,58 @@ public class MaskCompactTests
                 }
                 Assert.Equal(want, into[..(expected.Count * width)]);
             }
+        }
+    }
+
+    /// <summary>
+    /// Every share of slots kept, between memory of exactly the values read and written (a guard page behind each): what
+    /// is written past a dense word's values is written over, and never past the last one.
+    /// </summary>
+    [Fact]
+    public void Values_StayWithinTheirMemory()
+    {
+        var random = new Random(29);
+        for (int round = 0; round < 1500; round++)
+        {
+            int n = random.Next(1, 8) * 64 - (random.Next(2) == 0 ? 0 : random.Next(1, 64));
+            double share = random.Next(6) switch { 0 => 1, 1 => 0.98, 2 => 0.9, 3 => 0.65, 4 => 0.5, _ => 0.05 };
+            ulong[]? valid = random.Next(3) switch { 0 => null, 1 => Mask(n, 0.99), _ => Mask(n, 0.6) };
+            ulong[] keep = Mask(n, share);
+            if (random.Next(3) == 0) keep.AsSpan(^1..).Clear(); // the last value kept in a word before the last
+            Check<byte>(keep, valid, n);
+            Check<ushort>(keep, valid, n);
+            Check<uint>(keep, valid, n);
+            Check<ulong>(keep, valid, n);
+            Check<Int128>(keep, valid, n);
+        }
+
+        ulong[] Mask(int n, double share)
+        {
+            ulong[] mask = new ulong[(n + 63) / 64];
+            for (int i = 0; i < n; i++) mask[i >> 6] |= (random.NextDouble() < share ? 1UL : 0) << (i & 63);
+            return mask;
+        }
+
+        unsafe void Check<T>(ulong[] keep, ulong[]? valid, int n) where T : unmanaged
+        {
+            int[] present = [.. Enumerable.Range(0, n).Where(i => valid is null || Bit(valid, i))];
+            // Values narrower than the guard's alignment end up to 7 bytes before it.
+            using GuardedMemory.Block source = new(present.Length * sizeof(T));
+            random.NextBytes(source.GetSpan());
+            T[] values = MemoryMarshal.Cast<byte, T>(source.GetSpan()).ToArray();
+            T[] expected = [.. present.Select((slot, rank) => (slot, rank)).Where(x => Bit(keep, x.slot)).Select(x => values[x.rank])];
+            using GuardedMemory.Block target = new(expected.Length * sizeof(T));
+            // Bits past the last slot count for nothing.
+            ulong[] stray = [.. keep];
+            if ((n & 63) != 0) stray[^1] |= ulong.MaxValue << (n & 63);
+            Assert.Equal(expected.Length, MaskCompact.Values(MemoryMarshal.Cast<byte, T>(source.GetSpan()), stray, valid, n, MemoryMarshal.Cast<byte, T>(target.GetSpan())));
+            Assert.Equal(expected, MemoryMarshal.Cast<byte, T>(target.GetSpan()).ToArray());
+            // A longer target keeps what it had past the values.
+            T[] longer = new T[expected.Length + 70];
+            MemoryMarshal.AsBytes(longer.AsSpan()).Fill(0xA5);
+            MaskCompact.Values(values, keep, valid, n, longer);
+            Assert.Equal(expected, longer[..expected.Length]);
+            Assert.False(MemoryMarshal.AsBytes(longer.AsSpan(expected.Length)).ContainsAnyExcept((byte)0xA5));
         }
     }
 

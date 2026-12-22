@@ -132,6 +132,38 @@ public class NativeBinaryViewSharedTests
         }
     }
 
+    /// <summary>Views of several buffers by turns, those kept by a mask alone; one past its buffer is refused also after others of it.</summary>
+    [Fact]
+    public void ViewsKept_FollowTheirBuffers()
+    {
+        using BlockScratch scratch = new();
+        using StringViewArray one = Strings(0, 100), other = Strings(100, 100);
+        using ArrowBlocks blocks = new();
+        blocks.Open([one, other], views: true);
+        ColumnBlock a = blocks.Block(0, 0, 100, scratch), b = blocks.Block(1, 0, 100, scratch);
+        ColumnBlock both = BlockKernels.Choose([0xF0F0_AAAA_FFFF_0001, 0x5_5555_5555], a, b, StorageType.Views, scratch);
+        ulong[] keep = [0xFFFF_0F0F_FFFF_FFF7, 0xF_0F0F_FFFF];
+        int[] kept = [.. Enumerable.Range(0, 100).Where(i => (keep[i >> 6] >> (i & 63) & 1) != 0)];
+        string[] texts = [.. kept.Select(i => $"a string of its own, number {((i < 64 ? 0xF0F0_AAAA_FFFF_0001 >> i : 0x5_5555_5555UL >> (i - 64)) & 1) switch { 1 => i, _ => 100 + i }}")];
+        foreach (bool share in (bool[])[true, false])
+        {
+            using NativeBinaryViewBuilder builder = new(StringViewType.Default);
+            builder.AppendViews(both.As<Int128>(), keep, kept.Length, default, both.DataBuffers, share);
+            using StringViewArray result = (StringViewArray)builder.ExportArray();
+            Assert.Equal(share ? 2 : 1, result.Data.Buffers.Length - 2);
+            Assert.Equal(texts, Enumerable.Range(0, kept.Length).Select(i => result.GetString(i)));
+        }
+
+        Int128 good = a.As<Int128>()[0];
+        foreach (Int128 outside in (Int128[])[good | Int128.One << 126, good & ~((Int128)uint.MaxValue << 64) | (Int128)7 << 64, good | int.MaxValue - 1])
+        {
+            using NativeBinaryViewBuilder refusing = new(StringViewType.Default);
+            Assert.Throws<InvalidDataException>(() => refusing.AppendViews([good, good, outside], default, a.DataBuffers, share: true));
+        }
+        using NativeBinaryViewBuilder wrong = new(StringViewType.Default);
+        Assert.Throws<ArgumentException>(() => wrong.AppendViews(both.As<Int128>(), keep, kept.Length + 1, default, both.DataBuffers, true));
+    }
+
     /// <summary>A view of each length: the length, then the bytes and zeros, or the first four, the buffer and the offset.</summary>
     [Fact]
     public void AView_HoldsTheBytesOrWhereTheyAre()

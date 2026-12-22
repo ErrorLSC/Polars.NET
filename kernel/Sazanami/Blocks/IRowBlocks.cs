@@ -19,3 +19,13 @@ internal interface IBlockSink
     /// <param name="share">Whether what is made of them may hold the batches they come from, whole, rather than copy long strings: not for a few rows of many.</param>
     void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true);
 }
+
+/// <summary>A sink that copies the rows it is given, and so can leave some out as it does.</summary>
+internal interface ISelectingBlockSink : IBlockSink
+{
+    /// <summary>
+    /// As <see cref="IBlockSink.Append"/>, but of the <paramref name="length"/> rows only the <paramref name="kept"/> (at
+    /// least one) that <paramref name="keep"/> has the bits of: less work than compacting the blocks first.
+    /// </summary>
+    void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true);
+}

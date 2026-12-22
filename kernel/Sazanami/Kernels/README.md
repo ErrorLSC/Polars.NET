@@ -13,7 +13,7 @@ comparison of your own.
 | Bit ranges of an LSB-first bitmap (Arrow validity, Parquet bit-packed booleans): read 64 bits at any offset, count, copy, fill | `Bits` (`Get`, `Word`, `Count`, `Copy`, `Fill`) |
 | Which slots of a run are valid: all, one byte per slot, or the bits of a bitmap from an offset | `SlotMask` (`FromBytes`, `FromBits`; byte spans convert implicitly) |
 | Values stored one per valid slot spread over every slot, nulls zeroed | `MaskExpand` (`Scatter`, `InPlace`, `Gather` for dictionary indices, `Bits` for booleans) |
-| The values of the slots a keep mask selects, packed in order (row filtering during decoding) | `MaskCompact` (`Values<T>`, `Values` of any byte width, `Bits`) |
+| The values of the slots a keep mask selects, packed in order (row filtering, in decoding and after) | `MaskCompact` (`Values<T>`, `Values` of any byte width, `Bits`) |
 | The least and greatest of a run of integers or floats, for statistics | `MinMax` (`Integers`, `Floating`) |
 | The prefix each string shares with the one before it; whether neighbours are in order | `AdjacentBytes` (`Prefixes`, `Order`, `CommonPrefix`, `Compare`) |
 | A short byte string copied without a call per value | `ShortCopy.Copy` (up to `MaxInline` bytes inline) |
@@ -37,9 +37,10 @@ Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `F
   `CountValid`, `Word` and `ToBytes` read either form.
 * **`MaskExpand`** writes every slot (so the destination may start uninitialized) and first checks that the number of
   values equals the mask's valid slots. `InPlace` expands within one span, from the end.
-* **`MaskCompact`** takes masks as 64-bit words (bit `i % 64` of word `i / 64`, bits past the last slot clear), as the
+* **`MaskCompact`** takes masks as 64-bit words (bit `i % 64` of word `i / 64`, bits past the last slot ignored), as the
   filters make them, with a value per valid slot (an empty validity: every slot valid). `Values` returns how many
-  values it wrote, `Bits` how many of the packed bits are set.
+  values it wrote, `Bits` how many of the packed bits are set. The lengths are checked in front, and the loops then
+  check nothing, so the target needs no room beyond the values kept.
 
 ## Statistics and order
 

@@ -17,8 +17,8 @@ namespace Kaminari.Sazanami.Arrow.Compute;
 /// is left as it is; it must stay alive while it is filtered.
 /// </summary>
 /// <remarks>
-/// Values are gathered word by word (whole words of selected rows copied at once, set bits otherwise); no shuffle
-/// tables, which the .NET 8 runtime does not accelerate. Long values of views and the dictionaries of dictionary
+/// Fixed-width values are gathered by <see cref="MaskCompact"/>, bits word by word; no shuffle tables, which the .NET 8
+/// runtime does not accelerate. Long values of views and the dictionaries of dictionary
 /// arrays are shared with the input instead of copied when the input's memory is a native batch's
 /// (<see cref="NativeBatchExport.TryShare"/>): the result then keeps that memory until it is disposed. Views are
 /// shared only when enough rows are kept (<see cref="ShareViewDataFrom"/>): a few rows would hold a whole batch's bytes.
@@ -232,35 +232,18 @@ internal static unsafe class ArrowFilter
         void* values = export.AllocateUninitialized((long)count * width);
         switch (width)
         {
-            case 1: Gather(buffer.CastTo<byte>().Slice(offset, length), selected, (byte*)values); break;
-            case 2: Gather(buffer.CastTo<ushort>().Slice(offset, length), selected, (ushort*)values); break;
-            case 4: Gather(buffer.CastTo<uint>().Slice(offset, length), selected, (uint*)values); break;
-            case 8: Gather(buffer.CastTo<ulong>().Slice(offset, length), selected, (ulong*)values); break;
-            case 16: Gather(buffer.CastTo<Int128>().Slice(offset, length), selected, (Int128*)values); break;
-            case 32: Gather(buffer.CastTo<Int256Bits>().Slice(offset, length), selected, (Int256Bits*)values); break;
+            case 1: Gather<byte>(buffer, offset, selected, length, new(values, count)); break;
+            case 2: Gather<ushort>(buffer, offset, selected, length, new(values, count)); break;
+            case 4: Gather<uint>(buffer, offset, selected, length, new(values, count)); break;
+            case 8: Gather<ulong>(buffer, offset, selected, length, new(values, count)); break;
+            case 16: Gather<Int128>(buffer, offset, selected, length, new(values, count)); break;
+            case 32: Gather<Int256Bits>(buffer, offset, selected, length, new(values, count)); break;
             default: throw new NotSupportedException($"Values {width} bytes wide.");
         }
         return (nint)values;
-    }
 
-    /// <summary>Copies the selected values to <paramref name="target"/>, in order.</summary>
-    private static void Gather<T>(ReadOnlySpan<T> source, ReadOnlySpan<ulong> selected, T* target) where T : unmanaged
-    {
-        int length = source.Length, words = Masks.Words(length);
-        ref T from = ref MemoryMarshal.GetReference(source);
-        for (int w = 0; w < words; w++)
-        {
-            ulong mask = Word(selected, w, length);
-            if (mask == 0) continue;
-            int first = w << 6;
-            if (mask == ulong.MaxValue)
-            {
-                MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref from, first), 64).CopyTo(new Span<T>(target, 64));
-                target += 64;
-                continue;
-            }
-            for (; mask != 0; mask &= mask - 1) *target++ = Unsafe.Add(ref from, first + BitOperations.TrailingZeroCount(mask));
-        }
+        static void Gather<T>(ReadOnlySpan<byte> buffer, int offset, ReadOnlySpan<ulong> selected, int length, Span<T> target) where T : unmanaged =>
+            MaskCompact.Values(buffer.CastTo<T>().Slice(offset, length), selected, default, length, target);
     }
 
     private static NativeCArray* Offsets<TOffset>(NativeBatchExport export, ArrayData data, ReadOnlySpan<ulong> selected, int count, nint validity, long nulls)

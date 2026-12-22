@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Kaminari.Sazanami.Kernels;
@@ -6,9 +7,8 @@ namespace Kaminari.Sazanami.Kernels;
 /// <summary>
 /// Row filtering inside decoding, the counterpart of <see cref="MaskExpand"/>: of <c>n</c> slots whose values are
 /// stored densely (one per valid slot), the values of the slots a keep mask selects, in order. Masks are 64-bit words
-/// (slot i is bit i % 64 of word i / 64, LSB first, bits past the last slot clear), as the filters make them. A word
-/// of kept slots all valid is one block copy; otherwise each kept valid slot is found by its bit and its value by its
-/// rank among the valid slots.
+/// (slot i is bit i % 64 of word i / 64, LSB first, bits past the last slot ignored), as the filters make them. The
+/// lengths are checked once, before the first value: the loops over the bits check nothing.
 /// </summary>
 internal static class MaskCompact
 {
@@ -21,37 +21,79 @@ internal static class MaskCompact
     public static int Values<T>(ReadOnlySpan<T> values, ReadOnlySpan<ulong> keep, ReadOnlySpan<ulong> valid, int n, Span<T> target)
     {
         int words = Check(keep, valid, n);
-        if (values.Length < (valid.IsEmpty ? n : Count(valid, words))) throw new ArgumentException("Fewer values than valid slots.", nameof(values));
-        if (target.Length < Kept(keep, valid, words)) throw new ArgumentException("The target is shorter than the values kept.", nameof(target));
-        int j = 0, rank = 0;
+        if (values.Length < (valid.IsEmpty ? n : Kept(valid, default, n))) throw new ArgumentException("Fewer values than valid slots.", nameof(values));
+        int total = Kept(keep, valid, n);
+        if (target.Length < total) throw new ArgumentException("The target is shorter than the values kept.", nameof(target));
+        ref T from = ref MemoryMarshal.GetReference(values);
+        ref T to = ref MemoryMarshal.GetReference(target);
+        int j = 0;
+        if (valid.IsEmpty)
+        {
+            for (int w = 0; w < words; w++, from = ref Unsafe.Add(ref from, 64))
+            {
+                ulong kept = keep[w];
+                if (kept == 0) continue;
+                if (w == words - 1) kept &= Slots(w, n);
+                int count = BitOperations.PopCount(kept);
+                Word(ref from, kept, count, ref Unsafe.Add(ref to, j), j + count < total);
+                j += count;
+            }
+            return total;
+        }
         for (int w = 0; w < words; w++)
         {
-            ulong kept = keep[w];
-            if (valid.IsEmpty)
-            {
-                if (kept == ulong.MaxValue)
-                {
-                    values.Slice(w << 6, 64).CopyTo(target[j..]);
-                    j += 64;
-                    continue;
-                }
-                for (; kept != 0; kept &= kept - 1) target[j++] = values[(w << 6) + BitOperations.TrailingZeroCount(kept)];
-                continue;
-            }
-            ulong present = valid[w];
-            if (kept == ulong.MaxValue && present == ulong.MaxValue)
-            {
-                values.Slice(rank, 64).CopyTo(target[j..]);
-                j += 64;
-            }
+            ulong present = valid[w] & Slots(w, n), kept = keep[w] & present;
+            int count = BitOperations.PopCount(kept);
+            if (present == ulong.MaxValue) Word(ref from, kept, count, ref Unsafe.Add(ref to, j), j + count < total);
             else
             {
-                for (kept &= present; kept != 0; kept &= kept - 1)
-                    target[j++] = values[rank + BitOperations.PopCount(present & ((1UL << BitOperations.TrailingZeroCount(kept)) - 1))];
+                ref T next = ref Unsafe.Add(ref to, j);
+                for (; kept != 0; kept &= kept - 1)
+                {
+                    next = Unsafe.Add(ref from, BitOperations.PopCount(present & ((kept & (0 - kept)) - 1)));
+                    next = ref Unsafe.Add(ref next, 1);
+                }
             }
-            rank += BitOperations.PopCount(present);
+            j += count;
+            from = ref Unsafe.Add(ref from, BitOperations.PopCount(present));
         }
-        return j;
+        return total;
+    }
+
+    /// <summary>
+    /// The <paramref name="count"/> values of a word that <paramref name="kept"/> has the bits of. <paramref name="more"/>:
+    /// others follow, so that the word is whole and there is room behind its values.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Word<T>(ref T from, ulong kept, int count, ref T to, bool more)
+    {
+        const int Dense = 40; // of 64: from about here on no branch at all costs less than one per value kept
+        if (count == 64) MemoryMarshal.CreateReadOnlySpan(ref from, 64).CopyTo(MemoryMarshal.CreateSpan(ref to, 64));
+        else if (more && count >= Dense && Unsafe.SizeOf<T>() <= sizeof(ulong))
+        {
+            // Every value is written, over the one before when that was not kept: the last ones may land one past the word's.
+            nint j = 0;
+            for (nint i = 0; i < 64; i += 4)
+            {
+                Unsafe.Add(ref to, j) = Unsafe.Add(ref from, i);
+                j += (nint)(kept & 1);
+                Unsafe.Add(ref to, j) = Unsafe.Add(ref from, i + 1);
+                j += (nint)(kept >> 1 & 1);
+                Unsafe.Add(ref to, j) = Unsafe.Add(ref from, i + 2);
+                j += (nint)(kept >> 2 & 1);
+                Unsafe.Add(ref to, j) = Unsafe.Add(ref from, i + 3);
+                j += (nint)(kept >> 3 & 1);
+                kept >>= 4;
+            }
+        }
+        else
+        {
+            for (; kept != 0; kept &= kept - 1)
+            {
+                to = Unsafe.Add(ref from, BitOperations.TrailingZeroCount(kept));
+                to = ref Unsafe.Add(ref to, 1);
+            }
+        }
     }
 
     /// <summary>
@@ -70,12 +112,12 @@ internal static class MaskCompact
             case 16: return Values(MemoryMarshal.Cast<byte, Int128>(values), keep, valid, n, MemoryMarshal.Cast<byte, Int128>(target));
         }
         int words = Check(keep, valid, n);
-        if (values.Length / width < (valid.IsEmpty ? n : Count(valid, words))) throw new ArgumentException("Fewer values than valid slots.", nameof(values));
-        if (target.Length / width < Kept(keep, valid, words)) throw new ArgumentException("The target is shorter than the values kept.", nameof(target));
+        if (values.Length / width < (valid.IsEmpty ? n : Kept(valid, default, n))) throw new ArgumentException("Fewer values than valid slots.", nameof(values));
+        if (target.Length / width < Kept(keep, valid, n)) throw new ArgumentException("The target is shorter than the values kept.", nameof(target));
         int j = 0, rank = 0;
         for (int w = 0; w < words; w++)
         {
-            ulong present = valid.IsEmpty ? ulong.MaxValue : valid[w];
+            ulong present = valid.IsEmpty ? Slots(w, n) : valid[w] & Slots(w, n);
             for (ulong kept = keep[w] & present; kept != 0; kept &= kept - 1, j++)
             {
                 int bit = BitOperations.TrailingZeroCount(kept);
@@ -95,13 +137,13 @@ internal static class MaskCompact
     {
         int words = Check(keep, default, n);
         if (bits.Length < words) throw new ArgumentException("The bits are fewer than the slots.", nameof(bits));
-        int kept = Kept(keep, default, words);
+        int kept = Kept(keep, default, n);
         if (target.Length < (kept + 63) >> 6) throw new ArgumentException("The target is shorter than the bits kept.", nameof(target));
         target[..((kept + 63) >> 6)].Clear();
         int j = 0, set = 0;
         for (int w = 0; w < words; w++)
         {
-            ulong selected = keep[w], source = bits[w];
+            ulong selected = keep[w] & Slots(w, n), source = bits[w];
             if (selected == ulong.MaxValue)
             {
                 // A whole word lands across at most two target words.
@@ -131,17 +173,16 @@ internal static class MaskCompact
         return words;
     }
 
-    private static int Count(ReadOnlySpan<ulong> mask, int words)
-    {
-        int count = 0;
-        foreach (ulong word in mask[..words]) count += BitOperations.PopCount(word);
-        return count;
-    }
+    /// <summary>The bits of word <paramref name="w"/> that are slots.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Slots(int w, int n) => n - (w << 6) is >= 0 and < 64 and var left ? (1UL << left) - 1 : ulong.MaxValue;
 
-    private static int Kept(ReadOnlySpan<ulong> keep, ReadOnlySpan<ulong> valid, int words)
+    private static int Kept(ReadOnlySpan<ulong> keep, ReadOnlySpan<ulong> valid, int n)
     {
-        int count = 0;
-        for (int w = 0; w < words; w++) count += BitOperations.PopCount(valid.IsEmpty ? keep[w] : keep[w] & valid[w]);
-        return count;
+        int count = 0, words = (int)(((uint)n + 63) >> 6);
+        if (words == 0) return 0;
+        if (valid.IsEmpty) foreach (ulong word in keep[..(words - 1)]) count += BitOperations.PopCount(word);
+        else for (int w = 0; w < words - 1; w++) count += BitOperations.PopCount(keep[w] & valid[w]);
+        return count + BitOperations.PopCount((valid.IsEmpty ? keep[words - 1] : keep[words - 1] & valid[words - 1]) & Slots(words - 1, n));
     }
 }

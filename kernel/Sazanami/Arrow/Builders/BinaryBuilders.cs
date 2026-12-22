@@ -552,7 +552,7 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     }
 
     /// <summary>
-    /// The most buffers a column shares through <see cref="AppendViews"/>: each costs whoever takes the batch about 0.1 µs,
+    /// The most buffers a column shares through <c>AppendViews</c>: each costs whoever takes the batch about 0.1 µs,
     /// and more of them come of batches of which little was kept.
     /// </summary>
     private const int MostShared = 100;
@@ -572,18 +572,37 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// (<see cref="BytesBuffer.Owner"/>, held from now on), up to a number of buffers; the rest is copied.
     /// </summary>
     /// <exception cref="InvalidDataException">A long view points outside its buffer.</exception>
-    [SkipLocalsInit] // `targets` is filled
     public void AppendViews(ReadOnlySpan<Int128> views, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share)
+    {
+        fixed (Int128* from = views) AppendViews(from, (Int128*)_views.Reserve((long)views.Length * sizeof(Int128)), views.Length, mask, buffers, share);
+    }
+
+    /// <summary>
+    /// The same for the <paramref name="kept"/> of the views that <paramref name="keep"/> has the bits of;
+    /// <paramref name="mask"/> is of these.
+    /// </summary>
+    /// <exception cref="InvalidDataException">A long view points outside its buffer.</exception>
+    public void AppendViews(ReadOnlySpan<Int128> views, ReadOnlySpan<ulong> keep, int kept, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share)
+    {
+        var to = (Int128*)_views.Reserve((long)kept * sizeof(Int128));
+        int copied = Kernels.MaskCompact.Values(views, keep, default, views.Length, new Span<Int128>(to, kept));
+        if (copied != kept) throw new ArgumentException($"{copied} rows are kept, not {kept}.", nameof(kept));
+        AppendViews(to, to, kept, mask, buffers, share);
+    }
+
+    // The `count` views at `from` made this column's at `to`: slots reserved, not yet marked. The two may be one.
+    [SkipLocalsInit] // `targets` is filled
+    private void AppendViews(Int128* from, Int128* to, int count, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share)
     {
         const int Unknown = -2, Copied = -1;
         Span<int> targets = buffers.Length <= 128 ? stackalloc int[128] : new int[buffers.Length];
         targets = targets[..buffers.Length];
         targets.Fill(Unknown);
-        var to = (Int128*)_views.Reserve((long)views.Length * sizeof(Int128));
+        // The shared buffer of the value before, its length and its number here: mostly the next value's too.
+        (uint last, ulong reach, uint lastTarget) = (0, 0, 0);
         bool allValid = mask.IsEmpty;
-        fixed (Int128* from = views)
         fixed (ulong* inline = InlineBits)
-        for (int i = 0; i < views.Length; i++)
+        for (int i = 0; i < count; i++)
         {
             if (!allValid && !mask.IsValid(i))
             {
@@ -598,19 +617,24 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
             }
             ulong low = *(ulong*)(from + i), high = *((ulong*)(from + i) + 1);
             uint buffer = (uint)high;
-            if (buffer >= (uint)buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {buffers.Length}.");
-            ReadOnlySpan<byte> value = buffers[(int)buffer].Slice((int)(high >> 32), (int)length);
-            int target = targets[(int)buffer];
-            if (target == Unknown) targets[(int)buffer] = target = Target(buffers[(int)buffer], share);
-            if (target == Copied)
+            if (buffer != last || (high >> 32) + length > reach)
             {
-                if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
-                to[i] = View(value, _dataIndex, (int)_data.Length);
-                _data.Append(value);
+                if (buffer >= (uint)buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {buffers.Length}.");
+                ReadOnlySpan<byte> value = buffers[(int)buffer].Slice((int)(high >> 32), (int)length);
+                int target = targets[(int)buffer];
+                if (target == Unknown) targets[(int)buffer] = target = Target(buffers[(int)buffer], share);
+                if (target == Copied)
+                {
+                    if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
+                    to[i] = View(value, _dataIndex, (int)_data.Length);
+                    _data.Append(value);
+                    continue;
+                }
+                (last, reach, lastTarget) = (buffer, (ulong)buffers[(int)buffer].Length, (uint)target);
             }
-            else to[i] = new(high & 0xFFFF_FFFF_0000_0000 | (uint)target, low);
+            to[i] = new(high & 0xFFFF_FFFF_0000_0000 | lastTarget, low);
         }
-        if (mask.IsEmpty) MarkValid(views.Length);
+        if (mask.IsEmpty) MarkValid(count);
         else MarkMask(mask);
 
         int Target(in BytesBuffer buffer, bool share)

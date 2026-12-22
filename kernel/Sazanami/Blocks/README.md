@@ -16,7 +16,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | A block made flat; rows chosen from two blocks; rows compacted by a mask | `BlockKernels` (`Flatten`, `Choose`, `Compact`) |
 | Decimal arithmetic, rescaling, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
-| Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows | `IRowBlocks`, `IBlockSink` |
+| Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |
 | Blocks gathered into Arrow batches of a schema | `BlockAppender` (`Append`, `Take`) |
 
 ## ColumnBlock
@@ -42,7 +42,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 * Nothing is copied where the layout allows it; validity and booleans that do not start on a word are shifted into the
   scratch, as are dictionary indices of other widths.
 * **`BlockAppender`** gives batches that own or hold all their memory, whatever became of the blocks. It takes whole
-  batches too.
+  batches too, and of a block the rows a mask keeps: do not compact what is only going to be appended.
 * **Long strings are shared, not copied**, where that is possible and pays: `BytesBuffer.Owner` says who holds a data
   buffer (native memory read through `ArrowBlocks` with `views: true`; none for literals, scratch and managed memory),
   and it stays with the buffer through `Flatten`, `Compact` and `Choose`. The appender takes a reference as it appends,

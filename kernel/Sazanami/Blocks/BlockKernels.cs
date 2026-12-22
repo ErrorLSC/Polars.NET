@@ -155,11 +155,7 @@ internal static unsafe class BlockKernels
         if (kept == block.Length || block.Encoding == BlockEncoding.Constant || block.Storage == StorageType.Null) return result;
         int length = block.Length;
         keep = keep[..Masks.Words(length)];
-        if (block.Valid != null)
-        {
-            result.Valid = Bits(block.ValidWords, keep, length, kept, scratch, out int valid);
-            if (valid == kept) result.Valid = null;
-        }
+        result.Valid = CompactValid(block, keep, kept, scratch);
         result.Values = block.Encoding == BlockEncoding.Dictionary ? Values<uint>(block.Values, keep, length, kept, scratch)
             : block.Storage == StorageType.Bit ? Bits(block.Bits, keep, length, kept, scratch, out _)
             : StorageTypes.Size(block.Storage) switch
@@ -172,6 +168,14 @@ internal static unsafe class BlockKernels
                 _ => throw Unsupported(block.Storage),
             };
         return result;
+    }
+
+    /// <summary>The validity of those rows of a flat block or a dictionary's; null when each is valid.</summary>
+    public static ulong* CompactValid(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch)
+    {
+        if (block.Valid == null) return null;
+        ulong* valid = Bits(block.ValidWords, keep, block.Length, kept, scratch, out int set);
+        return set == kept ? null : valid;
     }
 
     private static T* Values<T>(void* values, ReadOnlySpan<ulong> keep, int length, int kept, BlockScratch scratch) where T : unmanaged
