@@ -9,6 +9,7 @@ partitioned write) use `Grouping/KeyGroups`.
 | How keys of some column types are hashed and compared, with nulls equal or not | `JoinKeys` |
 | The table over a side's key columns (flat blocks, which must outlive it) | `new JoinTable(keys, columns, length, threads)` |
 | For each row of a block how many rows of the table have its key, and where | `JoinTable.Find`, with a `JoinTable.Memory` per thread |
+| The rows of the table that some row found, from a byte per key found | `JoinTable.Marked` |
 | Whether no key has two rows, the rows that have a key at all, the distinct keys | `IsUnique`, `Rows`, `Distinct` |
 | The rows found taken from a column | `Blocks/BlockKernels.Take` |
 

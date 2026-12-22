@@ -143,7 +143,7 @@ internal sealed unsafe class JoinTable : IDisposable
     /// <summary>The rows with a key, by the top <paramref name="bits"/> of its hash, those of a partition in order; how many there are.</summary>
     private int Scatter(Entry* entries, int* starts, int bits, int threads)
     {
-        int partitions = 1 << bits, chunks = (_length + ChunkRows - 1) / ChunkRows;
+        int partitions = 1 << bits, chunks = (int)(((long)_length + ChunkRows - 1) / ChunkRows);
         int stride = Math.Max(partitions, 16); // each chunk's counts on cache lines of their own
         int* counts = Allocate<int>((long)Math.Max(1, chunks) * stride);
         try
@@ -201,9 +201,9 @@ internal sealed unsafe class JoinTable : IDisposable
         ulong* hashes = Allocate<ulong>(HashedRows + Masks.Words(HashedRows)), valid = hashes + HashedRows;
         try
         {
-            for (int start = chunk * ChunkRows, end = Math.Min(_length, start + ChunkRows); start < end; start += HashedRows)
+            for (long at = (long)chunk * ChunkRows, end = Math.Min(_length, at + ChunkRows); at < end; at += HashedRows)
             {
-                int rows = Math.Min(HashedRows, end - start);
+                int start = (int)at, rows = (int)Math.Min(HashedRows, end - at);
                 _keys.Hash(_build, start, new(hashes, rows));
                 bool some = _keys.LeavesNullsOut && JoinKeys.Valid(_build, start, rows, new(valid, Masks.Words(rows)));
                 body(hashes, some ? valid : null, start, rows);
@@ -298,9 +298,9 @@ internal sealed unsafe class JoinTable : IDisposable
     {
         (_nullRow, _nullCount) = (from, count);
         Span<ulong> valid = stackalloc ulong[Masks.Words(HashedRows)];
-        for (int start = 0; start < _length; start += HashedRows)
+        for (long at = 0; at < _length; at += HashedRows)
         {
-            int rows = Math.Min(HashedRows, _length - start);
+            int start = (int)at, rows = (int)Math.Min(HashedRows, _length - at);
             Span<ulong> words = valid[..Masks.Words(rows)];
             if (!JoinKeys.Valid(_build, start, rows, words)) continue;
             for (int i = Masks.NextClear(words, 0, rows); i < rows; i = Masks.NextClear(words, i + 1, rows))
@@ -379,6 +379,28 @@ internal sealed unsafe class JoinTable : IDisposable
         for (int at = 0; at < count; at += Step)
         {
             FindSome(probe, hashes + at, rows == null ? null : rows + at, at, Math.Min(Step, count - at), ref memory, search, firsts, counts);
+        }
+    }
+
+    /// <summary>
+    /// The build side's rows whose key is marked, into <paramref name="rows"/>, a mask of all of them: <paramref name="marks"/>
+    /// has a byte for each, set where <see cref="Find"/> gave a row found its first place.
+    /// </summary>
+    public void Marked(byte* marks, Span<ulong> rows)
+    {
+        rows.Clear();
+        if (IsUnique)
+        {
+            for (int row = 0; row < _length; row++) rows[row >> 6] |= (ulong)JoinKeys.One(marks[row] != 0) << (row & 63);
+            return;
+        }
+        for (long s = 0, slots = 1L << (64 - _slotShift); s < slots; s++) Mark(_slots[s].Row, _slots[s].Count, rows);
+        Mark(_nullRow, _nullCount, rows);
+
+        void Mark(int first, int count, Span<ulong> rows)
+        {
+            if (count == 0 || marks[first] == 0) return;
+            for (int k = first; k < first + count; k++) rows[_rows[k] >> 6] |= 1UL << (_rows[k] & 63);
         }
     }
 
@@ -464,7 +486,7 @@ internal sealed unsafe class JoinTable : IDisposable
             for (int w = 0; w < left; w++)
             {
                 int i = walking[w], place = places[w] & ~mask | (places[w] + 1) & mask;
-                Slot* slot = slots + place;
+                Slot* slot = slots + (uint)place; // 32 bits of place in the largest table
                 int hit = JoinKeys.One(slot->Hash == hashes[i]), rows = slot->Count;
                 found[i] = slot->Row;
                 counted[i] = rows & -hit;
@@ -496,7 +518,7 @@ internal sealed unsafe class JoinTable : IDisposable
             int i = hits[p], place = (int)(hashes[i] >> _slotShift);
             while (true)
             {
-                Slot* slot = _slots + place;
+                Slot* slot = _slots + (uint)place;
                 (found[i], counted[i]) = (slot->Row, slot->Count);
                 if (slot->Count == 0 || slot->Hash == hashes[i] && IsSame(IsUnique ? slot->Row : _rows[slot->Row], probe, ofProbe[p])) break;
                 place = place & ~_regionMask | (place + 1) & _regionMask;

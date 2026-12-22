@@ -600,6 +600,8 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
         targets.Fill(Unknown);
         // The shared buffer of the value before, its length and its number here: mostly the next value's too.
         (uint last, ulong reach, uint lastTarget) = (0, 0, 0);
+        // The value copied last, and its view here: a join gives one many times in a row.
+        (ulong copiedLow, ulong copiedHigh, Int128 copy) = (0, 0, default);
         bool allValid = mask.IsEmpty;
         fixed (ulong* inline = InlineBits)
         for (int i = 0; i < count; i++)
@@ -616,6 +618,11 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
                 continue;
             }
             ulong low = *(ulong*)(from + i), high = *((ulong*)(from + i) + 1);
+            if (low == copiedLow && high == copiedHigh)
+            {
+                to[i] = copy;
+                continue;
+            }
             uint buffer = (uint)high;
             if (buffer != last || (high >> 32) + length > reach)
             {
@@ -626,7 +633,8 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
                 if (target == Copied)
                 {
                     if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
-                    to[i] = View(value, _dataIndex, (int)_data.Length);
+                    to[i] = copy = View(value, _dataIndex, (int)_data.Length);
+                    (copiedLow, copiedHigh) = (low, high);
                     _data.Append(value);
                     continue;
                 }
