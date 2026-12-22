@@ -5,8 +5,8 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 
 ## What it runs
 
-* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty (and Shared, run where it stands), GroupBy with
-  its having, a Project of aggregates (one row), Sort.
+* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty, Shared (computed once), GroupBy with its having,
+  a Project of aggregates (one row), Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows).
 * **Aggregates:** Len, Count, Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean of numbers, the four Min and Max of numbers, dates and times; expressions over them.
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
@@ -24,11 +24,21 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each a pipeline of steps and what gathers its rows (`Aggregation`, `Sorting`), the `StageInput` it reads, the `Worker` that runs a pipeline on one thread, the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `Sorting`, `Distinct`, `Keeping`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
-* **Stages.** An aggregation or a sort must see all its rows: it ends a stage. What it gathered (`IRowBlocks`) is the
-  input of the next one, read by blocks as a batch is. Each stage has registers of its own; binding goes from the first
-  to the last, pruning back, so a stage computes only the keys, aggregates and columns the next one reads.
+* **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
+  is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
+  another, each after those it reads; binding goes from the first to the last, pruning back, so a stage computes only
+  the keys, aggregates and columns that are read of it.
+* **Pipelines.** A stage is one or more pipelines, each with registers of its own, whose rows flow together: they enter at
+  those with an input (a source, or a stage before) and go from each to its next, block by block, down to the stage's
+  end. A union is two that go on into one, the left one's rows first. A limit ends the pipelines before it, not those
+  beside it.
+* **A subplan read more than once** (`Shared`) is computed once: by the aggregation or sort it ends in, or by a stage that
+  keeps its rows (`KeepSink`). Its readers then see the same rows in the same order, which numbers given to them rely on.
+* **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
+  first. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.
+* **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
   in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are

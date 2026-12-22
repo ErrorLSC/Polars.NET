@@ -7,13 +7,10 @@ using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
-/// <summary>A column of the rows to sort: its register, and its type in the batch they are gathered in.</summary>
-internal readonly record struct SortedColumn(int Register, IArrowType Type);
-
 /// <summary>All rows in the order of <paramref name="keys"/>, those tied in the order they came.</summary>
-internal sealed class SortSink(SortedColumn[] columns, (SortedColumn Column, SortKey Order)[] keys, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey Order)[] keys, IReadOnlySet<int>? read = null) : StageSink
 {
-    private readonly SortedColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).Concat(keys.Select(static k => k.Column)).DistinctBy(static c => c.Register)];
+    private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) != false).Concat(keys.Select(static k => k.Column)).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
 
@@ -23,43 +20,24 @@ internal sealed class SortSink(SortedColumn[] columns, (SortedColumn Column, Sor
 
     public override bool Merges => false;
 
-    private int At(SortedColumn column) => Inputs.IndexOf(column.Register);
+    private int At(KeptColumn column) => Inputs.IndexOf(column.Register);
 
     private sealed class Gathering(SortSink sort) : IGathering, IOrderedSink
     {
-        private readonly BlockAppender _rows = new(new Schema([.. sort._inputs.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
+        private readonly RowGatherer _rows = new(sort._inputs);
 
         public Schema Schema => _rows.Schema;
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
-        {
-            CheckRoom(length);
-            _rows.Append(columns, length, scratch, share);
-        }
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
-        {
-            CheckRoom(kept);
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
             _rows.Append(columns, length, keep, kept, scratch, share);
-        }
 
-        public void Append(RecordBatch piece)
-        {
-            using (piece)
-            {
-                CheckRoom(piece.Length);
-                _rows.Append(piece);
-            }
-        }
+        public void Append(RecordBatch piece) => _rows.Append(piece);
 
-        private void CheckRoom(int length)
+        public IRowBlocks Finish(int threads)
         {
-            if (_rows.Rows + length > int.MaxValue) throw new NotSupportedException($"A sort of more than {int.MaxValue} rows.");
-        }
-
-        public IRowBlocks Finish()
-        {
-            using RecordBatch batch = _rows.Take();
+            using RecordBatch batch = _rows.Take(threads);
             Sorted sorted = new(sort, batch);
             Dispose();
             return sorted;

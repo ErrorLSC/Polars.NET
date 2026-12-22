@@ -52,4 +52,11 @@ internal sealed partial class ExpressionBinder
         Register r = before._registers[register];
         return Add(r.Type, r.Shown, null, r.Digits);
     }
+
+    /// <summary>The same for a column that comes from two pipelines, of one type in both.</summary>
+    public int Column(ExpressionBinder one, int register, ExpressionBinder other, int second)
+    {
+        Register a = one._registers[register], b = other._registers[second];
+        return Add(a.Type, a.Shown, null, Math.Max(a.Digits, b.Digits));
+    }
 }

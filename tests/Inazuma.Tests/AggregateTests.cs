@@ -240,12 +240,12 @@ public sealed partial class PlanTests
         LogicalPlan plan = Sort(Project(grouped, ("s", Col("s")), ("t", Col("t")), ("k", Col("k"))), (Col("t"), false, false));
         var (stages, _) = Kaminari.Inazuma.Binding.PlanBinder.Bind(Project(plan, ("s", Col("s"))), [SourceBinding.NewTable(NoRows)]);
         Assert.Equal(3, stages.Length);
-        Assert.Equal(["I", "L", "S"], stages[0].Pipeline.Columns.Select(static c => c.Name).Order());
-        Assert.Empty(stages[0].Pipeline.Steps);
+        Assert.Equal(["I", "L", "S"], stages[0].Pipelines.Single().Columns.Select(static c => c.Name).Order());
+        Assert.Empty(stages[0].Pipelines.Single().Steps);
         Assert.Equal(2, ((AggregateSink)stages[0].Sink!).Aggregates.Length);
-        Assert.Single(stages[1].Pipeline.Columns); // the sum
+        Assert.Single(stages[1].Pipelines.Single().Columns); // the sum
         Assert.Equal(2, stages[1].Sink!.Inputs.Length); // it, and the key
-        Assert.Single(stages[2].Pipeline.Output);
+        Assert.Single(stages[2].Pipelines.Single().Output);
     }
 
     [Fact]

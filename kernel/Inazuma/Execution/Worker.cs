@@ -7,30 +7,25 @@ namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
 /// What one thread needs to run a <see cref="Pipeline"/>: the registers of the block at hand, its
-/// rows kept so far, and the memory the steps compute into (taken back at each block).
+/// rows kept so far, and the memory the steps compute into (taken back at each block). One of the thread's <see cref="Workers"/>.
 /// </summary>
 internal sealed unsafe class Worker : IDisposable
 {
     private readonly Pipeline _pipeline;
+    private readonly Workers _all;
     private readonly EngineOptions _options;
     private readonly BlockScratch _literalValues = new();
     private readonly ColumnBlock[] _literals;
     private readonly FilterProgram.State?[] _predicates;
-    private readonly bool _selects; // some rows are left out
-    private IRowBlocks? _from; // the rows last read, up to _read: _kept of them were kept
-    private int _read;
-    private long _kept;
     private ulong* _selection; // the rows kept, or null: every row
 
-    public Worker(Pipeline pipeline, EngineOptions options)
+    public Worker(Pipeline pipeline, Workers all, EngineOptions options)
     {
-        (_pipeline, _options) = (pipeline, options);
+        (_pipeline, _all, _options) = (pipeline, all, options);
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
-        _selects = pipeline.Steps.Any(static s => s is SelectingStep);
         _literals = [.. pipeline.Literals.Select(Load)];
-        Finished = pipeline.Source is null && !pipeline.Follows || Limits.Any(static l => l.Take == 0);
     }
 
     /// <summary>The columns of the block at hand, by register.</summary>
@@ -50,43 +45,65 @@ internal sealed unsafe class Worker : IDisposable
     /// <summary>Whether no more rows are needed.</summary>
     public bool Finished { get; set; }
 
-    /// <summary>Runs the <paramref name="length"/> rows from <paramref name="start"/> on, a block of them, into <paramref name="result"/>.</summary>
+    /// <summary>Runs the <paramref name="length"/> rows from <paramref name="start"/> on, a block of them, and what comes after this pipeline.</summary>
     /// <param name="rows">A batch's rows or a stage's, which others may read at the same time.</param>
     /// <param name="start">The first row.</param>
     /// <param name="length">The rows, at most <see cref="EngineOptions.BlockRows"/>.</param>
-    /// <param name="result">Takes the rows kept.</param>
-    public void Run(IRowBlocks rows, int start, int length, IBlockSink result)
+    /// <param name="number">The number of the first row among all of the input's.</param>
+    public void Run(IRowBlocks rows, int start, int length, long number)
     {
         Length = Kept = length;
         _selection = null;
         Scratch.Reset();
         // A batch holds the columns asked for, a stage's rows all it computed.
-        foreach (var (c, column) in _pipeline.Columns.Index()) Registers[column.Register] = rows.Block(_pipeline.Follows ? column.Ordinal : c, start, length, Scratch);
+        foreach (var (c, column) in _pipeline.Columns.Index())
+        {
+            Registers[column.Register] = column.Ordinal == SourceColumn.RowNumber
+                ? Numbers(number + column.First, length)
+                : rows.Block(_pipeline.Reads >= 0 ? column.Ordinal : c, start, length, Scratch);
+        }
+        RunSteps();
+    }
+
+    /// <summary>Runs the rows another pipeline gives, whose memory they stay in: of <paramref name="length"/> the <paramref name="kept"/> that <paramref name="selection"/> has the bits of (null: all).</summary>
+    public void Run(ReadOnlySpan<ColumnBlock> columns, int length, ulong* selection, int kept)
+    {
+        (Length, Kept) = (length, kept);
+        _selection = selection;
+        Scratch.Reset();
+        foreach (SourceColumn column in _pipeline.Columns) Registers[column.Register] = columns[column.Ordinal];
+        RunSteps();
+    }
+
+    private void RunSteps()
+    {
         foreach (Step step in _pipeline.Steps)
         {
             step.Run(this);
             if (Kept == 0) return;
         }
-        bool share = SharesWith(rows, start, length);
-        if (_selection != null && result is ISelectingBlockSink selecting)
+        if (_pipeline.Next >= 0)
+        {
+            _all[_pipeline.Next].Run(Gather(_pipeline.Output), Length, _selection, Kept);
+            return;
+        }
+        bool share = _all.Shares(Kept);
+        if (_selection != null && _all.Sink is ISelectingBlockSink selecting)
         {
             selecting.Append(Gather(_pipeline.Output), Length, new(_selection, Masks.Words(Length)), Kept, Scratch, share);
             return;
         }
         if (_selection != null) Compact(_pipeline.Output);
-        result.Append(Gather(_pipeline.Output), Length, Scratch, share);
+        _all.Sink.Append(Gather(_pipeline.Output), Length, Scratch, share);
     }
 
-    // Whether strings may keep the batch they lie in alive. Who shares holds all of it, so enough of its rows must be kept,
-    // by the same measure as the file readers': the first ones are copied until that many have come. Of a batch longer
-    // than a morsel a thread sees only that much, and needs no more.
-    private bool SharesWith(IRowBlocks rows, int start, int length)
+    /// <exception cref="OverflowException">A number is beyond the column's type.</exception>
+    private ColumnBlock Numbers(long first, int length)
     {
-        if (!_selects) return true;
-        if (rows != _from || start < _read) _kept = 0;
-        (_from, _read) = (rows, start + length);
-        _kept += Kept;
-        return _kept >= Math.Min(rows.Rows, _options.MorselRows) * ArrowFilter.ShareViewDataFrom;
+        if (first + length - 1 > uint.MaxValue) throw new OverflowException($"Row number {first + length - 1} is outside the range of UInt32.");
+        uint* numbers = Scratch.RentPointer<uint>(length);
+        for (int i = 0; i < length; i++) numbers[i] = (uint)first + (uint)i;
+        return ColumnBlock.Flat(StorageTypes.Of<uint>(), numbers, null, length);
     }
 
     /// <summary>The blocks of <paramref name="registers"/> side by side, as a program takes its columns.</summary>

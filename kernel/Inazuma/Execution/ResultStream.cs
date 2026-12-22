@@ -15,7 +15,8 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private readonly ResultRows _result = new(schema, options.BatchRows);
     private int _stage;
     private StageRun? _run; // of the stage at hand
-    private IRowBlocks? _gathered; // by the stage before, until this one runs
+    private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
+    private readonly int[] _readers = [.. stages.Select((_, s) => stages.Sum(other => other.Reads.Count(read => read == s)))]; // to come, of each stage
     private ExceptionDispatchInfo? _failure;
     private bool _finished, _disposed;
 
@@ -31,24 +32,23 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         _failure?.Throw();
         try
         {
-            // A last stage that takes no rows needs none of the others.
-            if (_run is null && stages[^1].Pipeline.Limits.Any(static l => l.Take == 0)) _finished = true;
             while (!_finished && !_result.IsReady)
             {
-                if (_run is null)
-                {
-                    _run = new(stages[_stage], _gathered, _result, options);
-                    _gathered = null;
-                }
+                _run ??= new(stages[_stage], _gathered, _result, options);
                 if (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) continue;
-                // The stage is at its end: what it read goes, what it gathered is read next.
+                // The stage is at its end: what no later one reads goes, what it gathered is there for those that do.
                 if (_stage == stages.Length - 1) _finished = true;
                 else
                 {
-                    _gathered = _run.Finish();
-                    _stage++;
+                    IRowBlocks rows = _run.Finish();
+                    _gathered[_stage] = new(rows, rows.Rows);
                 }
                 CloseRun();
+                foreach (int read in stages[_stage].Reads)
+                {
+                    if (--_readers[read] == 0) Release(read);
+                }
+                _stage++;
             }
             return _result.Take();
         }
@@ -69,8 +69,13 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     private void Close()
     {
         CloseRun();
-        _gathered?.Dispose();
-        _gathered = null;
+        for (int s = 0; s < _gathered.Length; s++) Release(s);
+    }
+
+    private void Release(int stage)
+    {
+        _gathered[stage]?.Release();
+        _gathered[stage] = null;
     }
 
     public void Dispose()

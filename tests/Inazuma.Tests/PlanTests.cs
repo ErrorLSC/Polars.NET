@@ -68,8 +68,8 @@ public sealed partial class PlanTests
     {
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
-        // Which rows a limit keeps depends on their order.
-        switch (random.Next(model.InOrder ? 8 : 7))
+        // Which rows a limit keeps, and how they are numbered, depends on their order.
+        switch (random.Next(model.InOrder ? 12 : 9))
         {
             case 0 or 1:
             {
@@ -102,6 +102,12 @@ public sealed partial class PlanTests
                 return Aggregated(random, plan, model, expressions, depth);
             case 6:
                 return Sorted(random, plan, model, expressions, depth);
+            case 7:
+                return United(random, plan, model, expressions, depth);
+            case 8:
+                return Distinct(random, plan, model);
+            case 9:
+                return Numbered(random, plan, model);
             default:
             {
                 int offset = random.Next(3) == 0 ? 0 : random.Next(200), count = random.Next(5) == 0 ? 0 : random.Next(900);
@@ -240,7 +246,7 @@ public sealed partial class PlanTests
     {
         ScalarExpr sum = Bin(BinaryOp.Add, Col("I"), Int(1)), twice = ScalarExpr.NewConditional(Bin(BinaryOp.Gt, Col("I"), Int(2)), sum, sum);
         LogicalPlan plan = Project(WithColumns(Scan(), ("unread", Bin(BinaryOp.Multiply, Col("L"), Col("L"))), ("x", sum)), ("x", Col("x")), ("y", twice), ("z", sum));
-        Pipeline pipeline = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.Single().Pipeline;
+        Pipeline pipeline = Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.Single().Pipelines.Single();
         Assert.Equal(["I"], pipeline.Columns.Select(static c => c.Name));
         Assert.Equal(2, pipeline.Steps.Length); // the sum and the conditional
     }
@@ -275,7 +281,7 @@ public sealed partial class PlanTests
             steps[0].CompactBeforeFilter([.. Enumerable.Repeat(new ColumnBlock { Encoding = encoding }, 100)]);
 
         static SelectingStep[] Steps(LogicalPlan plan) =>
-            [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.Single().Pipeline.Steps.OfType<SelectingStep>()];
+            [.. Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.Single().Pipelines.Single().Steps.OfType<SelectingStep>()];
     }
 
     [Fact]

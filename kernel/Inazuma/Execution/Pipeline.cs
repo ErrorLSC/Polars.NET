@@ -6,25 +6,37 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>A literal's value: its type, how a block stores it, and its bytes (null for a null).</summary>
 internal sealed record Literal(IArrowType Type, StorageType Storage, byte[]? Bytes);
 
-/// <summary>A column read from the source, or the stage before: its place among that one's columns, its type, and the register it goes to.</summary>
-internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, int Register);
+/// <summary>
+/// A column a pipeline reads: its place among those of the source, the stage or the pipelines before it, its type, and the
+/// register it goes to. <see cref="RowNumber"/> as the place: the numbers of the input's rows, from <paramref name="First"/> on.
+/// </summary>
+internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, int Register, uint First = 0)
+{
+    public const int RowNumber = -1;
+}
 
 /// <summary>
-/// The steps of a stage: its input's columns into registers, then the steps, then the registers of what it gives. Immutable;
-/// each run has <see cref="Worker"/>s of its own.
+/// Steps of a <see cref="Stage"/> over one set of registers: its input's columns into registers, then the steps, then the
+/// registers of what it gives. Immutable; each run has <see cref="Worker"/>s of its own.
 /// </summary>
-/// <param name="Source">Where the rows come from; null: from the stage before it, or there are none.</param>
-/// <param name="Follows">Whether a stage before it gives its rows.</param>
+/// <param name="Source">The source its rows come from, if one.</param>
+/// <param name="Reads">The stage whose rows it reads, or -1.</param>
+/// <param name="Enters">Whether rows enter the stage here: from the source, the stage read, or (with neither) none at all. Else other pipelines give them.</param>
+/// <param name="Next">The pipeline of the stage that takes its rows, by number; -1: they are at the stage's end.</param>
 /// <param name="Columns">The columns read.</param>
 /// <param name="Steps">What is done to each block of rows, in order.</param>
-/// <param name="Output">The registers of the result's columns, or those a <see cref="StageSink"/> takes.</param>
+/// <param name="Output">The registers of the result's columns, or those the next pipeline or a <see cref="StageSink"/> takes.</param>
 /// <param name="Literals">The literals of the steps, by number.</param>
 /// <param name="Registers">How many registers there are.</param>
 /// <param name="Predicates">How many predicate programs there are (each keeps a state per worker).</param>
 /// <param name="Limits">The limits' starting counts, by number.</param>
 internal sealed record Pipeline(
-    IBatchSource? Source, bool Follows, SourceColumn[] Columns, Step[] Steps, int[] Output, Literal[] Literals, int Registers, int Predicates, (long Skip, long Take)[] Limits)
+    IBatchSource? Source, int Reads, bool Enters, int Next, SourceColumn[] Columns, Step[] Steps, int[] Output, Literal[] Literals, int Registers, int Predicates,
+    (long Skip, long Take)[] Limits)
 {
+    /// <summary>Whether it leaves some rows out.</summary>
+    public bool Selects { get; } = Steps.Any(static s => s is SelectingStep);
+
     /// <summary>
     /// The pipeline without what the result does not need: steps whose register no one reads, source columns no step
     /// reads; and with each filter and limit told what comes after it. <paramref name="storageOf"/> says how a register's

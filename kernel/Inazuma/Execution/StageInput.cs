@@ -24,40 +24,93 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
     }
 }
 
-/// <summary>A run of rows one thread works through. It is held for that thread, which releases <see cref="Rows"/>.</summary>
-internal readonly record struct Morsel(SharedRows Rows, int Start, int Length);
+/// <summary>A run of rows one thread works through, entering at a pipeline. It is held for that thread, which releases <see cref="Rows"/>.</summary>
+/// <param name="Rows">The rows it is of.</param>
+/// <param name="Start">Its first row.</param>
+/// <param name="Length">Its rows.</param>
+/// <param name="Pipeline">The pipeline they enter at.</param>
+/// <param name="Number">The number of its first row among all that enter there.</param>
+internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, int Pipeline, long Number);
 
-/// <summary>The rows a stage reads, cut into runs: the batches of its source, or what the stage before gathered. One thread's at a time.</summary>
-internal sealed class StageInput(Pipeline pipeline, IRowBlocks? gathered) : IDisposable
+/// <summary>
+/// The rows a stage reads, cut into runs: for each pipeline where rows enter, in turn, the batches of its source or what a
+/// stage before gathered. A source is opened when its first rows are asked for. One thread's at a time.
+/// </summary>
+/// <param name="stage">The stage.</param>
+/// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
+internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposable
 {
+    private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
-    private SharedRows? _rows = gathered is null ? null : new(gathered, gathered.Rows);
+    private SharedRows? _rows;
     private int _next;
+    private long _number;
 
     /// <summary>The next rows, at most <paramref name="most"/>; null when there are none left.</summary>
-    public async ValueTask<Morsel?> NextAsync(int most, bool async, CancellationToken cancellationToken)
+    /// <param name="most">The most rows to give.</param>
+    /// <param name="workers">Those who need no more of some pipelines' rows, which are then left out; null: all are needed.</param>
+    /// <param name="async">Whether to await the source.</param>
+    /// <param name="cancellationToken">Ends the wait for it.</param>
+    public async ValueTask<Morsel?> NextAsync(int most, Workers? workers, bool async, CancellationToken cancellationToken)
     {
-        while (_rows is null || _next >= _rows.Count)
+        while (true)
         {
-            CloseRows();
-            if (pipeline.Source is null) return null;
-            _source ??= pipeline.Source.Open([.. pipeline.Columns.Select(static c => c.Ordinal)]);
-            if (await _source.ReadAsync(async, cancellationToken).ConfigureAwait(false) is not { } batch) return null;
-            _rows = Open(batch);
+            if (_at >= 0 && workers?.IsFinished(_at) != true)
+            {
+                if (_rows is not null && _next < _rows.Count) break;
+                CloseRows();
+                if (_source is not null && await _source.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
+                {
+                    _rows = Open(stage.Pipelines[_at], batch);
+                    continue;
+                }
+            }
+            Close();
+            if (!Enter(workers)) return null;
         }
-        Morsel morsel = new(_rows, _next, Math.Min(most, _rows.Count - _next));
+        Morsel morsel = new(_rows, _next, Math.Min(most, _rows.Count - _next), _at, _number);
         _next += morsel.Length;
+        _number += morsel.Length;
         _rows.Hold();
         return morsel;
     }
 
+    // On to the next pipeline where rows enter that are needed; false when there is none.
+    private bool Enter(Workers? workers)
+    {
+        do
+        {
+            if (++_at >= stage.Pipelines.Length)
+            {
+                _at = stage.Pipelines.Length - 1; // and stays there, closed
+                return false;
+            }
+        }
+        while (!stage.Pipelines[_at].Enters || workers?.IsFinished(_at) == true);
+        Pipeline pipeline = stage.Pipelines[_at];
+        _number = 0;
+        if (pipeline.Reads >= 0)
+        {
+            _rows = gathered[pipeline.Reads]!;
+            _rows.Hold();
+        }
+        else
+        {
+            _source = pipeline.Source?.Open([.. Read(pipeline).Select(static c => c.Ordinal)]);
+        }
+        return true;
+    }
+
+    // The columns a source gives: the numbers of its rows are none of them.
+    private static IEnumerable<SourceColumn> Read(Pipeline pipeline) => pipeline.Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);
+
     /// <exception cref="InvalidDataException">The batch's columns are not those the source declared.</exception>
-    private SharedRows Open(RecordBatch batch)
+    private static SharedRows Open(Pipeline pipeline, RecordBatch batch)
     {
         ArrowBlocks blocks = new();
         try
         {
-            SourceColumn[] columns = pipeline.Columns;
+            SourceColumn[] columns = [.. Read(pipeline)];
             if (batch.ColumnCount != columns.Length) throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave {batch.ColumnCount} columns where {columns.Length} were asked for.");
             var arrays = new IArrowArray[columns.Length];
             for (int c = 0; c < arrays.Length; c++)
@@ -87,11 +140,13 @@ internal sealed class StageInput(Pipeline pipeline, IRowBlocks? gathered) : IDis
         (_rows, _next) = (null, 0);
     }
 
-    /// <summary>Lets go of the source, and of the rows but for the runs still held.</summary>
-    public void Dispose()
+    private void Close()
     {
         CloseRows();
         _source?.Dispose();
         _source = null;
     }
+
+    /// <summary>Lets go of the source, and of the rows but for the runs still held.</summary>
+    public void Dispose() => Close();
 }

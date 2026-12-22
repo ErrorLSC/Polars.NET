@@ -18,7 +18,8 @@ namespace Kaminari.Sazanami.Blocks;
 internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 {
     private readonly Schema _schema;
-    private readonly NativeStructBuilder _rows;
+    private readonly NativeStructBuilder? _rows; // null without columns, which no struct type is made of
+    private long _count;
     private readonly Column[] _columns;
     private ArrowBlocks? _read; // of the batches appended
     private BlockScratch? _scratch;
@@ -28,21 +29,21 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     {
         foreach (Field field in schema.FieldsList) _ = StorageTypes.Of(field.DataType);
         _schema = schema;
-        _rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
-        _columns = [.. _rows.Children.Select(Column.For)];
+        if (schema.FieldsList.Count > 0) _rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
+        _columns = [.. _rows?.Children.Select(Column.For) ?? []];
     }
 
     public Schema Schema => _schema;
 
     /// <summary>The rows appended since the last <see cref="Take"/>.</summary>
-    public long Rows => _rows.Length;
+    public long Rows => _count;
 
     /// <summary>Appends the <paramref name="length"/> rows of <paramref name="columns"/>: a block per column of the schema, stored as its type is (strings and binaries as views) or null.</summary>
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
     {
         Check(columns, length);
         for (int c = 0; c < columns.Length; c++) _columns[c].Append(BlockKernels.Flatten(columns[c], _columns[c].Storage, scratch), share);
-        _rows.EndStructs(length);
+        End(length);
     }
 
     /// <summary>Appends of those rows the <paramref name="kept"/> that <paramref name="keep"/> has the bits of, copied once.</summary>
@@ -55,7 +56,13 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             if (block.Encoding == BlockEncoding.Flat && block.Storage == _columns[c].Storage && _columns[c].AppendKept(block, keep, kept, scratch, share)) continue;
             _columns[c].Append(BlockKernels.Flatten(BlockKernels.Compact(block, keep, kept, scratch), _columns[c].Storage, scratch), share);
         }
-        _rows.EndStructs(kept);
+        End(kept);
+    }
+
+    private void End(int rows)
+    {
+        _rows?.EndStructs(rows);
+        _count += rows;
     }
 
     private void Check(ReadOnlySpan<ColumnBlock> columns, int length)
@@ -87,11 +94,16 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     }
 
     /// <summary>The rows appended as a batch of the schema (the appender starts empty again).</summary>
-    public RecordBatch Take() => _rows.ExportBatch(_schema);
+    public RecordBatch Take()
+    {
+        RecordBatch batch = _rows?.ExportBatch(_schema) ?? new(_schema, [], checked((int)_count));
+        _count = 0;
+        return batch;
+    }
 
     public void Dispose()
     {
-        _rows.Dispose();
+        _rows?.Dispose();
         _read?.Dispose();
         _scratch?.Dispose();
     }

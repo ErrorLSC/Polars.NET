@@ -4,10 +4,22 @@ using Kaminari.Sazanami.Blocks;
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>
-/// A part of a compiled plan that runs from its input to its end before the next one starts: the pipeline, and what
-/// gathers its rows for the next stage to read (null: they are the result).
+/// A part of a compiled plan that runs from its inputs to its end before the next one starts: its pipelines, and what
+/// gathers its rows for later stages to read (null: they are the result). Rows enter at the pipelines that have an input
+/// (<see cref="Pipeline.Enters"/>), the first one's before the next one's, and go from each to its <see cref="Pipeline.Next"/>,
+/// which comes behind it, down to the last.
 /// </summary>
-internal sealed record Stage(Pipeline Pipeline, StageSink? Sink);
+internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
+{
+    /// <summary>The stages whose rows it reads, one for each pipeline that does.</summary>
+    public IEnumerable<int> Reads => Pipelines.Where(static p => p.Reads >= 0).Select(static p => p.Reads);
+
+    /// <summary>The pipelines the rows of <paramref name="entry"/> go through, itself the first.</summary>
+    public IEnumerable<int> Route(int entry)
+    {
+        for (int p = entry; p >= 0; p = Pipelines[p].Next) yield return p;
+    }
+}
 
 /// <summary>Where a stage ends that must see all its rows: what it computes of them is the next stage's input. Immutable; <see cref="Start"/> begins a run.</summary>
 internal abstract class StageSink
@@ -30,8 +42,8 @@ internal abstract class StageSink
 /// <summary>The rows of a stage as they come in, a block per input of its <see cref="StageSink"/>.</summary>
 internal interface IGathering : IBlockSink, IDisposable
 {
-    /// <summary>What became of them. The gathering is over then: its memory is the result's, unless this throws.</summary>
-    IRowBlocks Finish();
+    /// <summary>What became of them, worked out by up to <paramref name="threads"/> threads. The gathering is over then: its memory is the result's, unless this throws.</summary>
+    IRowBlocks Finish(int threads);
 }
 
 /// <summary>A gathering of some of a stage's rows, whichever they are, which takes in what another one gathered.</summary>

@@ -1,0 +1,50 @@
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Blocks;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>What one thread needs to run a <see cref="Stage"/>: a <see cref="Worker"/> per pipeline its rows go through, and what takes them in the end.</summary>
+internal sealed class Workers(Stage stage, EngineOptions options, IBlockSink sink) : IDisposable
+{
+    private readonly Worker?[] _workers = new Worker?[stage.Pipelines.Length];
+    private readonly bool[] _selects = [.. stage.Pipelines.Select((_, p) => stage.Route(p).Any(at => stage.Pipelines[at].Selects))];
+    private bool _selected; // of the rows at hand some may be left out
+    private IRowBlocks? _from; // the rows last read, up to _read: _kept of them were kept
+    private int _read;
+    private long _kept;
+
+    public Worker this[int pipeline] => _workers[pipeline] ??= new(stage.Pipelines[pipeline], this, options);
+
+    /// <summary>Takes the rows kept; not its own.</summary>
+    public IBlockSink Sink { get; set; } = sink;
+
+    /// <summary>Whether a pipeline that the rows entering at <paramref name="entry"/> go through needs no more of them.</summary>
+    public bool IsFinished(int entry) => stage.Route(entry).Any(p => _workers[p] is { Finished: true });
+
+    /// <summary>Runs <paramref name="length"/> rows of a morsel, those from its row <paramref name="done"/> on, a block of them.</summary>
+    public void Run(in Morsel morsel, int done, int length)
+    {
+        int start = morsel.Start + done;
+        _selected = _selects[morsel.Pipeline];
+        if (morsel.Rows.Blocks != _from || start < _read) _kept = 0;
+        (_from, _read) = (morsel.Rows.Blocks, start + length);
+        this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
+    }
+
+    /// <summary>
+    /// Whether strings may keep the batch they lie in alive, <paramref name="kept"/> more of its rows having come to the end.
+    /// Who shares holds all of it, so enough of its rows must be kept, by the same measure as the file readers': the first
+    /// ones are copied until that many have come. Of a batch longer than a morsel a thread sees only that much, and needs no more.
+    /// </summary>
+    public bool Shares(int kept)
+    {
+        if (!_selected) return true;
+        _kept += kept;
+        return _kept >= Math.Min(_from!.Rows, options.MorselRows) * ArrowFilter.ShareViewDataFrom;
+    }
+
+    public void Dispose()
+    {
+        foreach (Worker? worker in _workers) worker?.Dispose();
+    }
+}

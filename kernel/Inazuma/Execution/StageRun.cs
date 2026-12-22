@@ -20,25 +20,26 @@ internal sealed class StageRun : IDisposable
     private readonly IOrderedSink? _ordered; // takes the rows in order; null: they are gathered apart
     private readonly Lock _merging = new();
     private IGathering? _gathering; // all of it when rows go there in order, else what was merged so far
-    private readonly Worker? _worker; // the one thread's
+    private readonly Workers? _workers; // the one thread's
     private readonly OrderedQueue<RecordBatch?>? _ahead; // the threads'
-    private readonly ConcurrentBag<Lane> _lanes = []; // those not at work
+    private readonly ConcurrentBag<Workers> _lanes = []; // the threads', those not at work: each into a BlockAppender, or a gathering of its own
     private bool _more = true;
     private ExceptionDispatchInfo? _failedRead;
     private volatile bool _stopped;
 
     /// <param name="stage">The stage.</param>
-    /// <param name="gathered">What the stage before gathered, this one's from now on.</param>
+    /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
     /// <param name="result">Takes the rows of a stage that gathers none.</param>
     /// <param name="options">How to work.</param>
-    public StageRun(Stage stage, IRowBlocks? gathered, IOrderedSink result, EngineOptions options)
+    public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options)
     {
-        (_stage, _options, _input) = (stage, options, new(stage.Pipeline, gathered));
+        (_stage, _options, _input) = (stage, options, new(stage, gathered));
         // A limit counts rows in order, and a few rows are not worth a thread.
-        bool alone = options.Workers == 1 || stage.Pipeline.Limits.Length > 0 || stage.Sink is { OneThread: true } || gathered is { Rows: var rows } && rows <= options.BlockRows;
+        bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
+            || stage.Pipelines.All(static p => p.Source is null) && stage.Reads.Sum(s => (long)gathered[s]!.Count) <= options.BlockRows;
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
-        if (alone) _worker = new(stage.Pipeline, options);
+        if (alone) _workers = new(stage, options, (IBlockSink?)_gathering ?? _ordered!);
         else _ahead = new(2 * options.Workers, options.Workers, help: true, opened: stage.Sink is not null, dropped: static piece => piece?.Dispose());
     }
 
@@ -50,21 +51,21 @@ internal sealed class StageRun : IDisposable
     public ValueTask<bool> StepAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return _worker is null ? StepAheadAsync(async, cancellationToken) : StepAloneAsync(_worker, async, cancellationToken);
+        return _workers is null ? StepAheadAsync(async, cancellationToken) : StepAloneAsync(_workers, async, cancellationToken);
     }
 
-    private async ValueTask<bool> StepAloneAsync(Worker worker, bool async, CancellationToken cancellationToken)
+    private async ValueTask<bool> StepAloneAsync(Workers workers, bool async, CancellationToken cancellationToken)
     {
-        if (worker.Finished || await _input.NextAsync(_options.BlockRows, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
+        if (await _input.NextAsync(_options.BlockRows, workers, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
         try
         {
-            worker.Run(block.Rows.Blocks, block.Start, block.Length, (IBlockSink?)_gathering ?? _ordered!);
+            workers.Run(block, 0, block.Length);
         }
         finally
         {
             block.Rows.Release();
         }
-        return !worker.Finished;
+        return true;
     }
 
     private async ValueTask<bool> StepAheadAsync(bool async, CancellationToken cancellationToken)
@@ -74,7 +75,7 @@ internal sealed class StageRun : IDisposable
             Morsel? next = null;
             try
             {
-                next = await _input.NextAsync(_options.MorselRows, async, cancellationToken).ConfigureAwait(false);
+                next = await _input.NextAsync(_options.MorselRows, null, async, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -92,32 +93,17 @@ internal sealed class StageRun : IDisposable
         return true;
     }
 
-    /// <summary>What a thread works with, from one run of rows to the next.</summary>
-    private sealed class Lane(Worker worker, IBlockSink sink) : IDisposable
-    {
-        public Worker Worker => worker;
-
-        /// <summary>A <see cref="BlockAppender"/>, or a gathering of its own.</summary>
-        public IBlockSink Sink { get; set; } = sink;
-
-        public void Dispose()
-        {
-            worker.Dispose();
-            (Sink as IDisposable)?.Dispose();
-        }
-    }
-
     // On any thread: the rows of a morsel as a batch when they are handed on in order (null: none are left of it).
     private RecordBatch? Run(Morsel morsel)
     {
         try
         {
-            if (!_lanes.TryTake(out Lane? lane)) lane = new(new(_stage.Pipeline, _options), Apart());
+            if (!_lanes.TryTake(out Workers? lane)) lane = new(_stage, _options, Apart());
             try
             {
                 for (int done = 0; done < morsel.Length && !_stopped; done += _options.BlockRows)
                 {
-                    lane.Worker.Run(morsel.Rows.Blocks, morsel.Start + done, Math.Min(_options.BlockRows, morsel.Length - done), lane.Sink);
+                    lane.Run(morsel, done, Math.Min(_options.BlockRows, morsel.Length - done));
                 }
                 RecordBatch? piece = null;
                 if (lane.Sink is BlockAppender rows) piece = rows.Rows > 0 ? rows.Take() : null;
@@ -127,7 +113,7 @@ internal sealed class StageRun : IDisposable
             }
             catch
             {
-                lane.Dispose(); // it holds a part of these rows
+                Free(lane); // it holds a part of these rows
                 throw;
             }
         }
@@ -137,10 +123,16 @@ internal sealed class StageRun : IDisposable
         }
     }
 
+    private static void Free(Workers lane)
+    {
+        lane.Dispose();
+        (lane.Sink as IDisposable)?.Dispose();
+    }
+
     private IBlockSink Apart() => _ordered is not null ? new BlockAppender(_ordered.Schema) : _stage.Sink!.Start();
 
     // What a lane gathered goes to what is merged already, so that the threads together hold little more than one would.
-    private void Merge(Lane lane)
+    private void Merge(Workers lane)
     {
         lock (_merging)
         {
@@ -159,9 +151,9 @@ internal sealed class StageRun : IDisposable
     /// <summary>What the stage gathered, once <see cref="StepAsync"/> found its end.</summary>
     public IRowBlocks Finish()
     {
-        if (_worker is null && _ordered is null) MergeLanes();
+        if (_workers is null && _ordered is null) MergeLanes();
         _gathering ??= _stage.Sink!.Start(); // there was no row
-        IRowBlocks rows = _gathering.Finish();
+        IRowBlocks rows = _gathering.Finish(_options.Workers);
         _gathering = null;
         return rows;
     }
@@ -169,7 +161,7 @@ internal sealed class StageRun : IDisposable
     // Two and two side by side, then two and two of those: with many groups in each lane the merging is most of the work.
     private void MergeLanes()
     {
-        if (_gathering is null && _lanes.TryPeek(out Lane? first)) Merge(first);
+        if (_gathering is null && _lanes.TryPeek(out Workers? first)) Merge(first);
         IPartialGathering[] parts = [.. _gathering is IPartialGathering merged ? [merged] : (IPartialGathering[])[], .. _lanes.Select(static l => (IPartialGathering)l.Sink)];
         for (int apart = 1; apart < parts.Length; apart *= 2)
         {
@@ -182,9 +174,9 @@ internal sealed class StageRun : IDisposable
     {
         _stopped = true;
         _ahead?.Dispose(); // no thread is at work after it
-        foreach (Lane lane in _lanes) lane.Dispose();
+        foreach (Workers lane in _lanes) Free(lane);
         _lanes.Clear();
-        _worker?.Dispose();
+        _workers?.Dispose();
         _gathering?.Dispose();
         _gathering = null;
         _input.Dispose();

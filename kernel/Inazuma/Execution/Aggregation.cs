@@ -216,7 +216,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     // ---------------------------------------------------------------------------------------------------------------
     // The groups as rows
 
-    public IRowBlocks Finish() => this;
+    public IRowBlocks Finish(int threads) => this;
 
     public int Rows => _count;
 
