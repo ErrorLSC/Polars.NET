@@ -1643,7 +1643,7 @@ module pl =
             if ignoreSpaces then
                 charClass <- charClass + " "
 
-            matches (sprintf "^[%s]+$" charClass)
+            matches $"^[{charClass}]+$"
 
         /// <summary>
         /// <para>[EN] Select columns whose names consist of CJK scripts, Unicode digits (\p{N}),
@@ -1676,7 +1676,7 @@ module pl =
             if opts.IgnoreSpaces then
                 charClass.Add " "
 
-            let pattern = sprintf "^[%s]+$" (String.concat "" charClass)
+            let pattern = "^[" + String.concat "" charClass + "]+$"
             matches pattern
 
         /// <summary>
@@ -1689,7 +1689,7 @@ module pl =
             if ignoreSpaces then
                 charClass <- charClass + " "
 
-            matches (sprintf "^[%s]+$" charClass)
+            matches $"^[{charClass}]+$"
 
         /// <summary>
         /// Expand a Selector against a DataFrame to get the matched column names.

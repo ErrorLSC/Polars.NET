@@ -299,7 +299,7 @@ module SeriesOperationExtensions =
         /// </summary>
         member this.Take(indices: Series) : Series =
             if not indices.DataType.IsInteger then
-                invalidArg (nameof indices) ($"Take requires an integer Series, but got {indices.DataType.Kind}.")
+                invalidArg (nameof indices) $"Take requires an integer Series, but got {indices.DataType}."
 
             try
                 new Series(PolarsWrapper.SeriesTake(this.Handle, indices.Handle))

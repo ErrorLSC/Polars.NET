@@ -66,7 +66,7 @@ module LinqExtension =
                                     | :? IQueryExplainable as exp -> Some exp
                                     | _ -> None
                                 with ex ->
-                                    printfn "[DEBUG tryExtractExplainable] CreateQuery EXCEPTION: %A" ex
+                                    System.Diagnostics.Trace.TraceWarning $"[Polars.FSharp] The query could not be made for its plan: {ex}"
                                     None
                             else
                                 None
@@ -338,7 +338,7 @@ module LinqExtension =
         /// Gets or sets the default plan inspector action used when none is explicitly specified.
         /// Defaults to <see cref="Console.WriteLine(string)"/>.
         /// </summary>
-        member this.DefaultInspector = printfn "%s"
+        member this.DefaultInspector: string -> unit = Console.WriteLine
 
         /// <summary>
         /// Inspects the query plan using the default inspector (<see cref="DefaultInspector"/>)

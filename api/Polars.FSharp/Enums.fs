@@ -52,6 +52,13 @@ type CategoricalPhysical =
         | U16 -> PlCategoricalPhysical.U16
         | U8 -> PlCategoricalPhysical.U8
 
+    /// The case as text: a union turned into text loses its name under Native AOT.
+    member internal this.Name =
+        match this with
+        | U32 -> "U32"
+        | U16 -> "U16"
+        | U8 -> "U8"
+
 [<RequireQualifiedAccess>]
 type UniqueKeepStrategy =
     | First
@@ -86,6 +93,16 @@ type JoinType =
         | Cross -> PlJoinType.Cross
         | Semi -> PlJoinType.Semi
         | Anti -> PlJoinType.Anti
+
+    /// The case as text: a union turned into text loses its name under Native AOT.
+    member internal this.Name =
+        match this with
+        | Inner -> "Inner"
+        | Left -> "Left"
+        | Outer -> "Outer"
+        | Cross -> "Cross"
+        | Semi -> "Semi"
+        | Anti -> "Anti"
 
 [<RequireQualifiedAccess>]
 type JoinSide =
@@ -398,6 +415,15 @@ type JoinMaintainOrder =
         | Right -> PlJoinMaintainOrder.Right
         | LeftRight -> PlJoinMaintainOrder.LeftRight
         | RightLeft -> PlJoinMaintainOrder.RightLeft
+
+    /// The case as text: a union turned into text loses its name under Native AOT.
+    member internal this.Name =
+        match this with
+        | NotMaintainOrder -> "NotMaintainOrder"
+        | Left -> "Left"
+        | Right -> "Right"
+        | LeftRight -> "LeftRight"
+        | RightLeft -> "RightLeft"
 
 [<RequireQualifiedAccess>]
 type AsofStrategy =

@@ -18,7 +18,7 @@ module UpdateOps =
             let how = defaultArg how JoinType.Left
 
             if how <> JoinType.Left && how <> JoinType.Inner && how <> JoinType.Outer then
-                invalidArg (nameof how) $"'how' must be one of {{Left; Inner; Outer}}; found '{how}'"
+                invalidArg (nameof how) $"'how' must be one of {{Left; Inner; Outer}}; found '{how.Name}'"
 
             let rowIndexName = "__POLARS_ROW_INDEX"
 

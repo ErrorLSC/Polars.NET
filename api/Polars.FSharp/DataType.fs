@@ -56,6 +56,9 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
 
     [<DefaultValue>]
     val mutable private _displayString: string
+    let notApplicable (property: string) (types: string) =
+        invalidOp $"{property} is only applicable to {types}, but current type is {PolarsWrapper.GetDataTypeString handle}."
+
     // Cached FFI queries (eliminates repeated native crossings)
     let lazyTimeUnit = lazy (PolarsWrapper.GetTimeUnit handle |> TimeUnit.FromNative)
 
@@ -75,14 +78,14 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
         lazy
             match kind with
             | DataTypeKind.Array(_, shape) -> Array.copy shape
-            | _ -> invalidOp (sprintf "ArrayShape is only applicable to Array, but current type is %A." kind)
+            | _ -> notApplicable "ArrayShape" "Array"
 
     let lazyArrayWidth =
         lazy
             match kind with
             | DataTypeKind.Array(_, shape) when shape.Length > 0 -> shape.[0]
             | DataTypeKind.Array _ -> 0u
-            | _ -> invalidOp (sprintf "ArrayWidth is only applicable to Array, but current type is %A." kind)
+            | _ -> notApplicable "ArrayWidth" "Array"
 
     // 3. Cached Nested / Leaf Type Unwrapping (avoids repeated recursive walks)
     let lazyInnerType =
@@ -90,7 +93,7 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
             match kind with
             | DataTypeKind.Array(inner, _) -> inner
             | DataTypeKind.List inner -> inner
-            | _ -> invalidOp (sprintf "InnerType is only applicable to Array or List, but current type is %A." kind)
+            | _ -> notApplicable "InnerType" "Array or List"
 
     let lazyLeafType =
         lazy
@@ -111,7 +114,7 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
             | DataTypeKind.Categorical _ ->
                 let catHandle = PolarsWrapper.GetCategories(handle)
                 new Categories(catHandle)
-            | _ -> invalidOp (sprintf "Categories is only applicable to Categorical type, but current type is %A." kind)
+            | _ -> notApplicable "Categories" "Categorical type"
 
     let frozenCategories =
         lazy
@@ -119,7 +122,7 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
             | DataTypeKind.Enum _ ->
                 let enumHandle = PolarsWrapper.GetEnumCategories(handle)
                 new FrozenCategories(enumHandle)
-            | _ -> invalidOp (sprintf "EnumCategories is only applicable to Enum type, but current type is %A." kind)
+            | _ -> notApplicable "EnumCategories" "Enum type"
 
     static let toUnitCode tu =
         match tu with
@@ -146,7 +149,7 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
     member this.TimeZone: string option =
         match this.Kind with
         | DataTypeKind.Datetime _ -> lazyTimeZone.Value
-        | _ -> invalidOp $"TimeZone is only applicable to Datetime, but current type is {this.Kind}."
+        | _ -> notApplicable "TimeZone" "Datetime"
 
     member this.TimeZoneInfo: TimeZoneInfo option =
         match this.Kind with
@@ -158,14 +161,14 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
     member this.Precision: int =
         match kind with
         | DataTypeKind.Decimal(p, _) -> p
-        | _ -> invalidOp (sprintf "Precision is only applicable to Decimal, but current type is %A." kind)
+        | _ -> notApplicable "Precision" "Decimal"
 
     /// Gets the decimal scale.
     /// Throws InvalidOperationException if the data type is not Decimal.
     member this.Scale: int =
         match kind with
         | DataTypeKind.Decimal(_, s) -> s
-        | _ -> invalidOp (sprintf "Scale is only applicable to Decimal, but current type is %A." kind)
+        | _ -> notApplicable "Scale" "Decimal"
 
     /// Attempts to extract Decimal metadata safely.
     member this.TryGetDecimalInfo() : (int * int) option =
@@ -801,7 +804,7 @@ and DataType(handle: DataTypeHandle, kind: DataTypeKind) =
             DataType.Struct fields
         | :? Apache.Arrow.Types.MapType as m ->
             DataType.Map(DataType.FromArrowType m.KeyField.DataType, DataType.FromArrowType m.ValueField.DataType)
-        | _ -> raise (NotSupportedException(sprintf "ArrowType %s is not supported yet." (arrowType.GetType().Name)))
+        | _ -> raise (NotSupportedException $"ArrowType {arrowType.GetType().Name} is not supported yet.")
 
     /// <summary>
     /// Checks if a .NET type is a supported numeric primitive.
@@ -850,7 +853,7 @@ and Categories(handle: CategoriesHandle) =
         | PlCategoricalPhysical.U32 -> CategoricalPhysical.U32
         | PlCategoricalPhysical.U16 -> CategoricalPhysical.U16
         | PlCategoricalPhysical.U8 -> CategoricalPhysical.U8
-        | _ -> failwithf "Unexpected PlCategoricalPhysical value: %A" raw
+        | _ -> failwith $"Unexpected PlCategoricalPhysical value: {raw}"
 
     member this.Hash = PolarsWrapper.CategoriesHash(handle)
 
@@ -914,7 +917,7 @@ and Categories(handle: CategoriesHandle) =
         let ns = this.NameSpace
         let global' = this.IsGlobal
         let phys = this.Physical
-        $"Categories(Name={name}, Namespace={ns}, Global={global'}, Physical={phys})"
+        $"Categories(Name={name}, Namespace={ns}, Global={global'}, Physical={phys.Name})"
 
 /// <summary>
 /// Represents a frozen (immutable) categorical type with an explicit list of categories.
@@ -938,7 +941,7 @@ and FrozenCategories(handle: FrozenCategoriesHandle) =
         | PlCategoricalPhysical.U32 -> CategoricalPhysical.U32
         | PlCategoricalPhysical.U16 -> CategoricalPhysical.U16
         | PlCategoricalPhysical.U8 -> CategoricalPhysical.U8
-        | _ -> failwithf "Unexpected PlCategoricalPhysical value: %A" raw
+        | _ -> failwith $"Unexpected PlCategoricalPhysical value: {raw}"
 
     member this.Hash = PolarsWrapper.FrozenCategoriesHash(handle)
 

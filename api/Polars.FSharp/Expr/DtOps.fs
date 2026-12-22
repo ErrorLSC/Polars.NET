@@ -21,7 +21,7 @@ module Dur =
 
             s
         | Dur.TimeSpan ts -> ts.ToPolarsDuration()
-        | Dur.Index i -> sprintf $"{i}i"
+        | Dur.Index i -> $"{i}i"
 
 [<Struct>]
 type DtOps(handle: ExprHandle) =

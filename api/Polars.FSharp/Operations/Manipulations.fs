@@ -652,7 +652,7 @@ module ManipulateOps =
                         let expandedNames = (this.Head(0).Select(expr): DataFrame).Columns
                         resolvedColumnNames.AddRange(expandedNames)
                     with ex ->
-                        let msg = sprintf "Cannot parse this expression to column names: %s" ex.Message
+                        let msg = $"Cannot parse this expression to column names: {ex.Message}"
                         raise (ArgumentException(msg, ex))
 
             let finalSubset = resolvedColumnNames |> Seq.distinct |> Seq.toArray
@@ -930,7 +930,7 @@ module ManipulateOps =
             if not indices.DataType.IsInteger then
                 raise (
                     ArgumentException(
-                        "Take requires an integer Series, but got {indices.DataType.Kind}.",
+                        $"Take requires an integer Series, but got {indices.DataType}.",
                         nameof (indices)
                     )
                 )

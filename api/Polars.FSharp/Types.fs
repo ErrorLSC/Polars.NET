@@ -529,7 +529,7 @@ type Series(handle: SeriesHandle) =
                     raise (
                         ArgumentOutOfRangeException(
                             nameof index,
-                            $"Index %d{index} is out of bounds for Series of length %d{this.Length}."
+                            $"Index {index} is out of bounds for Series of length {this.Length}."
                         )
                     )
 
@@ -1026,7 +1026,7 @@ type Series(handle: SeriesHandle) =
     /// <summary>
     /// Print the Series to Console.
     /// </summary>
-    member this.Show() = printfn "%s" (TerminalDisplayHelpers.SanitizeForDisplay(this.ToString()))
+    member this.Show() = Console.WriteLine(TerminalDisplayHelpers.SanitizeForDisplay(this.ToString()))
 
     /// <summary>
     /// Generates a rich HTML table representation of the Series by delegating to a single-column DataFrame preview.
@@ -1150,16 +1150,16 @@ and DataFrame(handle: DataFrameHandle) =
     /// Print schema in a readable format.
     /// </summary>
     member this.PrintSchema() =
-        printfn "--- DataFrame Schema ---"
+        Console.WriteLine "--- DataFrame Schema ---"
 
         use sc = this.Schema
 
         sc.ToList()
-        |> List.iter (fun (name, dtype) ->
+        |> List.iter (fun (name: string, dtype) ->
 
-            printfn "%-15s | %O" name dtype)
+            Console.WriteLine $"{name.PadRight 15} | {dtype}")
 
-        printfn "------------------------"
+        Console.WriteLine "------------------------"
 
     member this.DataTypes = this.Schema.DataTypes
 
@@ -1316,7 +1316,7 @@ and DataFrame(handle: DataFrameHandle) =
     /// <summary>
     /// Print the DataFrame to Console (Stdout).
     /// </summary>
-    member this.Show() = printfn "%s" (TerminalDisplayHelpers.SanitizeForDisplay(this.ToString()))
+    member this.Show() = Console.WriteLine(TerminalDisplayHelpers.SanitizeForDisplay(this.ToString()))
 
     /// <summary>
     /// Generates a rich HTML table representation of the DataFrame for interactive environments (e.g., LINQPad, Jupyter).
@@ -1720,13 +1720,13 @@ and LazyFrame(handle: LazyFrameHandle) =
     member this.CollectSchema() = this.Schema
 
     member this.PrintSchema() =
-        printfn "--- LazyFrame Schema ---"
+        Console.WriteLine "--- LazyFrame Schema ---"
 
         use sc = this.Schema
 
-        sc.ToMap() |> Map.iter (fun name dtype -> printfn "%-15s | %O" name dtype)
+        sc.ToMap() |> Map.iter (fun (name: string) dtype -> Console.WriteLine $"{name.PadRight 15} | {dtype}")
 
-        printfn "------------------------"
+        Console.WriteLine "------------------------"
 
     member this.Columns = this.Schema.Names
     member this.ColumnNames = this.Columns
@@ -1834,7 +1834,7 @@ and LazyFrame(handle: LazyFrameHandle) =
     /// <summary>
     /// Print the LazyFrame to Console (Stdout).
     /// </summary>
-    member this.Show() = printfn "%s" (TerminalDisplayHelpers.SanitizeForDisplay(this.ToString()))
+    member this.Show() = Console.WriteLine(TerminalDisplayHelpers.SanitizeForDisplay(this.ToString()))
 
     /// <summary>
     /// Generates an HTML visualization of the LazyFrame execution plan and schema for LINQPad.

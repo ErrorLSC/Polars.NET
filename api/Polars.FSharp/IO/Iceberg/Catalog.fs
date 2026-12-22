@@ -27,6 +27,19 @@ type IcebergTransform =
     /// <summary>A transform this library does not know (a table may name one a newer writer added).</summary>
     | Unknown
 
+    /// The case as text, without its parameter: a union turned into text loses its name under Native AOT.
+    member internal this.Name =
+        match this with
+        | Identity -> "Identity"
+        | Bucket _ -> "Bucket"
+        | Truncate _ -> "Truncate"
+        | Year -> "Year"
+        | Month -> "Month"
+        | Day -> "Day"
+        | Hour -> "Hour"
+        | Void -> "Void"
+        | Unknown -> "Unknown"
+
 /// <summary>
 /// A field of an Iceberg partition spec: a source column (dotted for a nested one), a transform of it, and the partition
 /// field's name. The static members name the field as Iceberg does when no name is given (the source, then _bucket,
@@ -77,7 +90,7 @@ type IcebergPartitionField =
         match this.Transform with
         | IcebergTransform.Bucket n -> $"bucket[{n}]({this.Column})"
         | IcebergTransform.Truncate w -> $"truncate[{w}]({this.Column})"
-        | t -> $"{(string t).ToLowerInvariant()}({this.Column})"
+        | t -> $"{t.Name.ToLowerInvariant()}({this.Column})"
 
     /// <summary>The transform as the spec writes it (<c>bucket[16]</c>), refused for one no table is partitioned by.</summary>
     member internal this.SpecTransform =
@@ -137,7 +150,7 @@ type IcebergSortField =
         | IcebergTransform.Bucket n when n <= 0 ->
             raise (ArgumentOutOfRangeException(nameof transform, n, "A bucket transform needs a positive number of buckets."))
         | IcebergTransform.Void | IcebergTransform.Unknown ->
-            invalidArg (nameof transform) $"{transform} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour."
+            invalidArg (nameof transform) $"{transform.Name} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour."
         | _ -> ()
         { Column = column; Transform = transform; Descending = descending; NullsFirst = nullsFirst }
 
@@ -160,7 +173,7 @@ type IcebergSortField =
             | IcebergTransform.Month -> $"months({this.Column})"
             | IcebergTransform.Day -> $"days({this.Column})"
             | IcebergTransform.Hour -> $"hours({this.Column})"
-            | t -> $"{(string t).ToLowerInvariant()}({this.Column})"
+            | t -> $"{t.Name.ToLowerInvariant()}({this.Column})"
         term + (if this.Descending then " DESC" else " ASC") + (if this.NullsFirst then " NULLS FIRST" else " NULLS LAST")
 
     member internal this.Kernel =
@@ -173,7 +186,7 @@ type IcebergSortField =
             | IcebergTransform.Month -> "month"
             | IcebergTransform.Day -> "day"
             | IcebergTransform.Hour -> "hour"
-            | t -> invalidArg "sortOrder" $"{t} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour."
+            | t -> invalidArg "sortOrder" $"{t.Name} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour."
         IcebergKernelSortField(this.Column, transform, this.Descending, this.NullsFirst)
 
     static member internal Kernels(fields: IcebergSortField seq option) =

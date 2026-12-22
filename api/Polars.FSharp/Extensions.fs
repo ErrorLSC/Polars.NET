@@ -121,7 +121,7 @@ module Describe =
         member this.Glimpse(?maxItemsPerColumn: int, ?maxColnameLength: int) =
             let itemLimit = defaultArg maxItemsPerColumn 10
             let nameLimit = defaultArg maxColnameLength 50
-            printf "%s" (this.GlimpseString(itemLimit, nameLimit))
+            System.Console.Write(this.GlimpseString(itemLimit, nameLimit))
 
         /// <summary>
         /// Return a dense preview of the DataFrame as a new DataFrame.
@@ -163,7 +163,7 @@ module Describe =
                                     let s = strSeries.GetValue<string> rowIdx
 
                                     if dtype = DataType.String then
-                                        yield sprintf "'%s'" s
+                                        yield $"'{s}'"
                                     else
                                         yield s
                         |]

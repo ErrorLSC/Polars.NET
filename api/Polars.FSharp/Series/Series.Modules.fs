@@ -221,7 +221,7 @@ module Series =
         let len2 = int series2.Length
 
         if len1 <> len2 then
-            invalidArg (nameof series2) (sprintf "Series lengths differ: %d vs %d." len1 len2)
+            invalidArg (nameof series2) $"Series lengths differ: {len1} vs {len2}."
 
         let result = Array.zeroCreate<'V voption> len1
 
@@ -247,7 +247,7 @@ module Series =
         let len2 = int series2.Length
 
         if len1 <> len2 then
-            invalidArg (nameof series2) (sprintf "Series lengths differ: %d vs %d." len1 len2)
+            invalidArg (nameof series2) $"Series lengths differ: {len1} vs {len2}."
 
         let result = Array.zeroCreate<'V voption> len1
 

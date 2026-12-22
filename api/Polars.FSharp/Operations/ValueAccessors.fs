@@ -83,6 +83,6 @@ module ValueAccessorOps =
             let h = int64 this.Height
 
             if int64 index < 0L || int64 index >= h then
-                raise (InvalidOperationException $"Row index %d{index} is out of bounds. Height: %d{h}")
+                raise (InvalidOperationException $"Row index {index} is out of bounds. Height: {h}")
 
             Array.init this.Columns.Length (fun i -> this.[index, i])

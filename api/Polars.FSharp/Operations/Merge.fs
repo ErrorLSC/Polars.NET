@@ -602,7 +602,7 @@ module Merge =
 
         sb.AppendLine "JOIN STRATEGY:" |> ignore
         sb.AppendLine $"  Type: {joinType}{reason}" |> ignore
-        sb.AppendLine $"  MaintainOrder: {plan.MaintainOrder}" |> ignore
+        sb.AppendLine $"  MaintainOrder: {plan.MaintainOrder.Name}" |> ignore
 
         sb.ToString().TrimEnd()
 
@@ -610,7 +610,7 @@ module Merge =
     /// Inspects the current merge plan by passing its string representation to the given logger function,
     /// then returns the plan unchanged to continue the pipeline.
     /// </summary>
-    /// <param name="logger">A function that receives the plan description string (e.g., printfn "%s").</param>
+    /// <param name="logger">A function that receives the plan description string (e.g., Console.WriteLine).</param>
     /// <param name="plan">The MergePlan to inspect.</param>
     /// <returns>The original MergePlan for further chaining.</returns>
     let inspectPlan (logger: string -> unit) (plan: MergePlan) =
@@ -627,12 +627,12 @@ module Merge =
         plan
 
     /// <summary>
-    /// Convenience function that prints the merge plan to standard output using printfn.
-    /// Equivalent to <c>inspectPlan (printfn "%s") plan</c>.
+    /// Convenience function that prints the merge plan to standard output.
+    /// Equivalent to <c>inspectPlan Console.WriteLine plan</c>.
     /// </summary>
     /// <param name="plan">The MergePlan to inspect.</param>
     /// <returns>The original MergePlan for further chaining.</returns>
-    let printPlan (plan: MergePlan) = inspectPlan (printfn "%s") plan
+    let printPlan (plan: MergePlan) = inspectPlan Console.WriteLine plan
     /// <summary>
     /// Returns the optimized execution plan for the merge operation
     /// as a string, using Polars' EXPLAIN mechanism. This is useful for performance tuning.
