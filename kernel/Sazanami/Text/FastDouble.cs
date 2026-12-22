@@ -32,6 +32,7 @@ internal static class FastDouble
     }
 
     /// <summary>Parses <paramref name="text"/> as a double; false when it is not a number in the grammar.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryParse(ReadOnlySpan<byte> text, out double value)
     {
         Kind kind = Scan(text, out Parsed d);
@@ -66,6 +67,7 @@ internal static class FastDouble
     }
 
     /// <summary>Parses <paramref name="text"/> as a float, rounded once from the decimal; false when it is not a number in the grammar.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryParse(ReadOnlySpan<byte> text, out float value)
     {
         Kind kind = Scan(text, out Parsed d);

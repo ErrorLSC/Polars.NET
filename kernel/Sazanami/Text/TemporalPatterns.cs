@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Apache.Arrow.Types;
 
@@ -253,6 +254,7 @@ internal static class TemporalPatterns
     /// for zoned groups, <c>Z</c> or <c>±hh[[:]mm]</c>; every field in range. For these the pattern lists, regex gates
     /// included, read the same value; false sends anything else the general way.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Fast(ReadOnlySpan<byte> s, bool dayFirst, bool zoned, out Fields f)
     {
         f = default;
@@ -290,6 +292,7 @@ internal static class TemporalPatterns
     }
 
     /// <summary><c>HH:mm[:ss[.f]]</c> (1 to 9 fraction digits), every field in range (second 60 a leap second).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Clock(ReadOnlySpan<byte> s, ref int p, ref Fields f)
     {
         if (s.Length - p < 5 || s[p + 2] != ':') return false;
@@ -312,6 +315,7 @@ internal static class TemporalPatterns
     }
 
     /// <summary>Two ASCII digits at <paramref name="at"/>, or a negative number.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Two(ReadOnlySpan<byte> s, int at)
     {
         if (at + 1 >= s.Length) return -1;

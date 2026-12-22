@@ -14,7 +14,7 @@
 
 ### New
 
-* `[FrameRow]` (namespace `Kaminari.Sazanami`) on a C# record, class or struct has the code that writes and reads its rows generated at compile time, for `DataFrame.From`, `Rows<T>` and the typed readers and writers of `Kaminari.Seseragi.Files`. Columns, values and errors stay the same. The first row of each further type written and read takes about 1 ms instead of 6. Types within the marked one are followed; a type or member that is not supported is a compile error saying what to do. Types without the mark work as before.
+* `[FrameRow]` (namespace `Kaminari.Sazanami`) on a C# record, class or struct has the code that writes and reads its rows generated at compile time, for `DataFrame.From`, `Rows<T>` and the typed readers and writers of `Kaminari.Seseragi.Files`. Columns, values and errors stay the same. The first row of each further type written and read takes about a sixth of the time. Types within the marked one are followed; a type or member that is not supported is a compile error saying what to do. Types without the mark work as before.
 * Marked types work under Native AOT, in `DataFrame.From` and `Rows<T>` and the typed readers and writers of `Kaminari.Seseragi.Files`; writing typed rows failed there. Unmarked ones that cannot be handled there are refused with an error asking for the mark.
 * In a project built for Native AOT, the warning `KFR003` points at each call given rows of an unmarked type, with a quick fix that adds the mark. Projects without `PublishAot` or `IsAotCompatible` see nothing of it.
 
@@ -38,7 +38,8 @@
 ### Changed
 
 * The error of a value that does not fit its inferred type, from `ReadCsv` and `ScanCsv`, suggests their own parameters (`dtypeOverride`, `inferSchemaLength`); it named the options of `Kaminari.Seseragi.Files`.
-* JSON columns inferred from many records (`ReadJson` with a large `inferSchemaLen`, `ScanNdjson` with a large `inferSchemaLength`, or `null` for the whole input) are inferred on several threads, as CSV's are since 1.2.1. The columns, their order and the errors are the same. Files of about 100 MB inferred from every record open in 25–80 ms instead of 100–320 ms on an 8-core desktop (warm); files whose records keep bringing new fields gain less. It takes about twice the CPU time. The default of 100 records is not affected.
+* Reading CSV under Native AOT is about 8% faster on a file of numbers, dates and text (record batches, `CsvReader.ReadBatches`): the date, time and floating-point parsers are now inlined there, as the JIT's profile already did. Speed under the JIT is unchanged.
+* JSON columns inferred from many records (`ReadJson` with a large `inferSchemaLen`, `ScanNdjson` with a large `inferSchemaLength`, or `null` for the whole input) are inferred on several threads, as CSV's are since 1.2.1. The columns, their order and the errors are the same. Files of about 100 MB inferred from every record open in about a quarter of the time on an 8-core desktop (warm); files whose records keep bringing new fields gain less. It takes about twice the CPU time. The default of 100 records is not affected.
 
 ### Fixed
 
