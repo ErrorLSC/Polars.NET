@@ -46,7 +46,8 @@ Polars.NET provides idiomatic, zero-copy bindings across multiple .NET programmi
 
 - [Idiomatic C# Guide]({baseUrl}/articles/csharp-idioms): Modern C# patterns, collection expressions (`[ Col("a"), Col("b") ]`), `using static Polars.CSharp.Polars`, pattern matching, and record ingestion.
 - [Idiomatic F# Guide]({baseUrl}/articles/fsharp-idioms): Functional pipelines (`|>`), `pl.*` expression combinators, zero-allocation struct enumerators (`SeriesEnumerator<'T>`, `RowEnumerator<'T>`), and higher-order mapping.
-- [LINQ & Query Computation Expressions]({baseUrl}/articles/linq): C# LINQ and F# `query {{ }}` compiled to native plans, managed UDF pushdown, the mapped BCL table, query settings (`UseRelationalNulls`, `AllowUnstableOrdering`, `DisallowUdfPushdown`) and the IR optimizer.
+- [LINQ & Query Computation Expressions]({baseUrl}/articles/linq): C# LINQ and F# `query {{ }}` compiled to native plans, managed UDF pushdown, query settings (`UseRelationalNulls`, `AllowUnstableOrdering`, `DisallowUdfPushdown`) and the IR optimizer.
+- [LINQ: Supported .NET Members]({baseUrl}/articles/linq-methods): The .NET members that LINQ queries run natively (strings, formatting, numbers, dates, lists, groups), by topic, and what runs as a managed UDF or on the client.
 - [LINQ Semantics Contract]({baseUrl}/articles/linq-semantics): Normative rules for nulls, NaN, arithmetic, strings, ordering and joins that every query plan follows.
 - [Ecosystem & Native Interop]({baseUrl}/articles/interop): Zero-copy Apache Arrow C Data Interface, Arrow Flight, ADBC, ADO.NET DbDataReader ingestion, ML.NET `IDataView`, TorchSharp / System.Numerics Tensor bridges, off-heap `NativeBuffer` writes (`WriteIpcStreamNativeMemory` and siblings), and `PipeWriter` streaming.
 
@@ -118,6 +119,7 @@ let orderedArticles = [
     "csharp-idioms.md", "Idiomatic C# Patterns & Practices"
     "fsharp-idioms.md", "Idiomatic F# Patterns & Zero-Allocation Struct Enumerators"
     "linq.md", "Native LINQ & F# Query Computation Expressions"
+    "linq-methods.md", "LINQ: Supported .NET Members"
     "linq-semantics.md", "LINQ Semantics Contract"
     "interop.md", "Ecosystem Interoperability & Zero-Copy Bridges"
 ]

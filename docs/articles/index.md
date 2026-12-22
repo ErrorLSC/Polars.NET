@@ -20,7 +20,8 @@ Welcome to the Polars.NET documentation and user guides. Here you will find quic
 ## Language Guides & Idioms
 - [C# Idioms & Best Practices](/articles/csharp-idioms) - Fluent method chaining, collection expressions, schema mapping, and memory safety.
 - [F# Idioms & Best Practices](/articles/fsharp-idioms) - Pipeline combinators, anonymous record queries, and typed projections.
-- [LINQ & Query Expressions](/articles/linq) - Execution tiers, managed UDF pushdown, the BCL mapping tables, query settings, the IR optimizer, and F# `query { ... }` computation expressions.
+- [LINQ & Query Expressions](/articles/linq) - Execution tiers, managed UDF pushdown, query settings, the IR optimizer, and F# `query { ... }` computation expressions.
+- [LINQ: Supported .NET Members](/articles/linq-methods) - The strings, numbers, dates, lists and group operations that run in the engine, by topic, and what does not.
 - [LINQ Semantics Contract](/articles/linq-semantics) - The normative rules for nulls, NaN, arithmetic, strings, ordering and joins that every query plan follows.
 
 ## Example Application
