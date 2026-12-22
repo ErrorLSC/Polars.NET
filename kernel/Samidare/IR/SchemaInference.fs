@@ -439,14 +439,17 @@ module internal SchemaInference =
             | known -> known
         // An integer literal beside a value of an integer type it fits takes that type, as the engine's literals do
         // (`g == null ? 0 : count` is the count's u32).
-        | ScalarExpr.Conditional(_, ScalarExpr.Literal(IntegerLiteral value), other)
-        | ScalarExpr.Conditional(_, other, ScalarExpr.Literal(IntegerLiteral value)) when
-            (let t = inferScalarType schema other
-             (t = LogicalTypes.Int64) || (t = LogicalTypes.Int32 && value >= int64 Int32.MinValue && value <= int64 Int32.MaxValue)
-             || (t = LogicalTypes.UInt64 && value >= 0L) || (t = LogicalTypes.UInt32 && value >= 0L && value <= int64 UInt32.MaxValue))
-            ->
-            inferScalarType schema other
-        | ScalarExpr.Conditional(_, ifTrue, ifFalse) -> wider (inferScalarType schema ifTrue) (inferScalarType schema ifFalse)
+        | ScalarExpr.Conditional(_, ifTrue, ifFalse) ->
+            // Each branch is inferred once: conditionals nest by the dozen (a CASE is a chain of them).
+            let a = inferScalarType schema ifTrue
+            let b = inferScalarType schema ifFalse
+            let fits (value: int64) (t: LogicalType) =
+                (t = LogicalTypes.Int64) || (t = LogicalTypes.Int32 && value >= int64 Int32.MinValue && value <= int64 Int32.MaxValue)
+                || (t = LogicalTypes.UInt64 && value >= 0L) || (t = LogicalTypes.UInt32 && value >= 0L && value <= int64 UInt32.MaxValue)
+            match ifTrue, ifFalse with
+            | ScalarExpr.Literal(IntegerLiteral value), _ when fits value b -> b
+            | _, ScalarExpr.Literal(IntegerLiteral value) when fits value a -> a
+            | _ -> wider a b
 
         | ScalarExpr.Coalesce exprs ->
             match exprs with
