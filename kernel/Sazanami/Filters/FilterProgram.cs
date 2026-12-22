@@ -1,7 +1,7 @@
-using System.Buffers;
 using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
@@ -19,7 +19,7 @@ namespace Kaminari.Sazanami.Filters;
 /// so <c>NOT</c> and <c>COALESCE</c> keep three-valued logic exact. Columns may come as dictionaries of the declared
 /// type: a leaf is then tested once per dictionary entry and looked up per row.
 /// </remarks>
-internal sealed class FilterProgram
+internal sealed unsafe class FilterProgram
 {
     private readonly Step _root;
 
@@ -92,17 +92,60 @@ internal sealed class FilterProgram
         }
         int words = Masks.Words(length);
         if (selected.Length < words) throw new ArgumentException($"The mask holds fewer than {length} bits.", nameof(selected));
-        var context = new Context(columns, length);
-        ulong[] f = context.Rent();
-        try
-        {
-            Eval(_root, ref context, selected[..words], f.AsSpan(0, words));
-        }
-        finally
-        {
-            context.Return(f);
-        }
+        using var arrow = new ArrowBlocks();
+        using var scratch = new BlockScratch();
+        Outcomes(arrow.OpenAll(columns, length, scratch), length, scratch, selected[..words], scratch.RentMask(length));
         return Masks.Count(selected[..words]);
+    }
+
+    /// <summary>
+    /// Evaluates the program on <paramref name="length"/> rows given as blocks (one per column, whose storage must be the
+    /// column's): the rows where the predicate is true into <paramref name="t"/>, those where it is false into
+    /// <paramref name="f"/> (both exactly the words of the rows; a row in neither is null). With a
+    /// <paramref name="state"/>, a dictionary shared by many blocks is tested once for all of them.
+    /// </summary>
+    public void Outcomes(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, Span<ulong> t, Span<ulong> f, State? state = null) =>
+        Eval(_root, new ValueContext(columns, length, scratch), state, t, f);
+
+    /// <summary>
+    /// What an evaluation block by block keeps from one block to the next: the outcomes of the leaves on the dictionaries
+    /// they last read. For one program and one thread at a time; dispose it.
+    /// </summary>
+    internal sealed class State : IDisposable
+    {
+        private readonly Dictionary<object, Entries> _leaves = [];
+
+        /// <summary>The outcomes on a dictionary's entries as masks and as bytes (1 true, 2 false, 0 null).</summary>
+        internal sealed class Entries : IDisposable
+        {
+            /// <summary>The dictionary they are of (<see cref="ColumnBlock.EntriesId"/>); 0: none.</summary>
+            public long Id;
+
+            /// <summary>Whether <see cref="Bytes"/> are there too.</summary>
+            public bool HasBytes;
+
+            public readonly NativeArray<ulong> True = new(), False = new();
+            public readonly NativeArray<byte> Bytes = new();
+
+            public void Dispose()
+            {
+                True.Dispose();
+                False.Dispose();
+                Bytes.Dispose();
+            }
+        }
+
+        internal Entries Of(object leaf)
+        {
+            if (!_leaves.TryGetValue(leaf, out Entries? entries)) _leaves.Add(leaf, entries = new Entries());
+            return entries;
+        }
+
+        public void Dispose()
+        {
+            foreach (Entries entries in _leaves.Values) entries.Dispose();
+            _leaves.Clear();
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -318,21 +361,11 @@ internal sealed class FilterProgram
     // ---------------------------------------------------------------------------------------------------------------
     // Evaluation
 
-    private readonly ref struct Context(ReadOnlySpan<IArrowArray> columns, int length)
-    {
-        public readonly ReadOnlySpan<IArrowArray> Columns = columns;
-        public readonly int Length = length;
-        public int Words => Masks.Words(Length);
-
-        public ulong[] Rent() => ArrayPool<ulong>.Shared.Rent(Math.Max(1, Words));
-
-        public void Return(ulong[] array) => ArrayPool<ulong>.Shared.Return(array);
-    }
-
     /// <summary>Writes the rows where <paramref name="step"/> is true into <paramref name="t"/>, those where it is false into <paramref name="f"/>.</summary>
-    private static void Eval(Step step, ref Context context, Span<ulong> t, Span<ulong> f)
+    private static void Eval(Step step, in ValueContext context, State? state, Span<ulong> t, Span<ulong> f)
     {
         int length = context.Length;
+        BlockScratch scratch = context.Scratch;
         switch (step)
         {
             case Const c:
@@ -341,94 +374,64 @@ internal sealed class FilterProgram
                 return;
 
             case Leaf leaf:
-                EvalLeaf(leaf.Test, context.Columns[leaf.Column].Data, length, t, f);
+                EvalLeaf(leaf, context.Column(leaf.Column), scratch, state, t, f);
                 return;
 
             case Computed computed:
-            {
-                using var scratch = new ValueScratch();
-                computed.Predicate.Evaluate(new ValueContext(context.Columns, length, scratch), t, f);
+                computed.Predicate.Evaluate(context, t, f);
                 return;
-            }
 
             case Negate n:
-                Eval(n.Operand, ref context, f, t);
+                Eval(n.Operand, context, state, f, t);
                 return;
 
             case All a:
             {
-                Eval(a.Operands[0], ref context, t, f);
+                Eval(a.Operands[0], context, state, t, f);
                 if (a.Operands.Length == 1) return;
-                ulong[] t2 = context.Rent(), f2 = context.Rent();
-                try
+                Span<ulong> t2 = scratch.RentMask(length), f2 = scratch.RentMask(length);
+                for (int i = 1; i < a.Operands.Length; i++)
                 {
-                    for (int i = 1; i < a.Operands.Length; i++)
-                    {
-                        if (Masks.IsFull(f, length)) return; // false on every row: the rest cannot change that
-                        Eval(a.Operands[i], ref context, t2.AsSpan(0, t.Length), f2.AsSpan(0, f.Length));
-                        Masks.And(t, t2);
-                        Masks.Or(f, f2);
-                    }
-                }
-                finally
-                {
-                    context.Return(t2);
-                    context.Return(f2);
+                    if (Masks.IsFull(f, length)) return; // false on every row: the rest cannot change that
+                    Eval(a.Operands[i], context, state, t2, f2);
+                    Masks.And(t, t2);
+                    Masks.Or(f, f2);
                 }
                 return;
             }
 
             case Any a:
             {
-                Eval(a.Operands[0], ref context, t, f);
+                Eval(a.Operands[0], context, state, t, f);
                 if (a.Operands.Length == 1) return;
-                ulong[] t2 = context.Rent(), f2 = context.Rent();
-                try
+                Span<ulong> t2 = scratch.RentMask(length), f2 = scratch.RentMask(length);
+                for (int i = 1; i < a.Operands.Length; i++)
                 {
-                    for (int i = 1; i < a.Operands.Length; i++)
-                    {
-                        if (Masks.IsFull(t, length)) return; // true on every row
-                        Eval(a.Operands[i], ref context, t2.AsSpan(0, t.Length), f2.AsSpan(0, f.Length));
-                        Masks.Or(t, t2);
-                        Masks.And(f, f2);
-                    }
-                }
-                finally
-                {
-                    context.Return(t2);
-                    context.Return(f2);
+                    if (Masks.IsFull(t, length)) return; // true on every row
+                    Eval(a.Operands[i], context, state, t2, f2);
+                    Masks.Or(t, t2);
+                    Masks.And(f, f2);
                 }
                 return;
             }
 
             case First c:
             {
-                Eval(c.Operands[0], ref context, t, f);
+                Eval(c.Operands[0], context, state, t, f);
                 if (c.Operands.Length == 1) return;
-                ulong[] t2 = context.Rent(), f2 = context.Rent(), open = context.Rent();
-                try
+                Span<ulong> t2 = scratch.RentMask(length), f2 = scratch.RentMask(length), unknown = scratch.RentMask(length);
+                for (int i = 1; i < c.Operands.Length; i++)
                 {
-                    Span<ulong> unknown = open.AsSpan(0, t.Length);
-                    for (int i = 1; i < c.Operands.Length; i++)
-                    {
-                        // The rows still null: neither true nor false.
-                        t.CopyTo(unknown);
-                        Masks.Or(unknown, f);
-                        Masks.Not(unknown, length);
-                        if (Masks.IsZero(unknown)) return;
-                        Span<ulong> t2s = t2.AsSpan(0, t.Length), f2s = f2.AsSpan(0, f.Length);
-                        Eval(c.Operands[i], ref context, t2s, f2s);
-                        Masks.And(t2s, unknown);
-                        Masks.And(f2s, unknown);
-                        Masks.Or(t, t2s);
-                        Masks.Or(f, f2s);
-                    }
-                }
-                finally
-                {
-                    context.Return(t2);
-                    context.Return(f2);
-                    context.Return(open);
+                    // The rows still null: neither true nor false.
+                    t.CopyTo(unknown);
+                    Masks.Or(unknown, f);
+                    Masks.Not(unknown, length);
+                    if (Masks.IsZero(unknown)) return;
+                    Eval(c.Operands[i], context, state, t2, f2);
+                    Masks.And(t2, unknown);
+                    Masks.And(f2, unknown);
+                    Masks.Or(t, t2);
+                    Masks.Or(f, f2);
                 }
                 return;
             }
@@ -438,47 +441,66 @@ internal sealed class FilterProgram
         }
     }
 
-    /// <summary>A leaf on a column: on its values, or once per dictionary entry and then per row by index.</summary>
-    private static void EvalLeaf(LeafTest test, ArrayData data, int length, Span<ulong> t, Span<ulong> f)
+    /// <summary>A leaf on a column: on its values; once on a constant's; or once per dictionary entry and then per row by index.</summary>
+    private static void EvalLeaf(Leaf leaf, in ColumnBlock block, BlockScratch scratch, State? state, Span<ulong> t, Span<ulong> f)
     {
-        if (data.Dictionary is not { } dictionary)
+        LeafTest test = leaf.Test;
+        int length = block.Length;
+        if (block.Encoding == BlockEncoding.Flat || block.Storage == StorageType.Null)
         {
-            EvalValues(test, data, length, t, f);
+            EvalValues(test, block, scratch, t, f);
             return;
         }
-        int entries = dictionary.Length, words = Masks.Words(entries);
-        ulong[] dt = ArrayPool<ulong>.Shared.Rent(Math.Max(1, words)), df = ArrayPool<ulong>.Shared.Rent(Math.Max(1, words));
-        try
+        if (block.Encoding == BlockEncoding.Constant)
         {
-            EvalValues(test, dictionary, entries, dt.AsSpan(0, words), df.AsSpan(0, words));
-            // Rows: by their entry's outcomes; a null row as the test is on nulls.
-            bool nulls = HasNulls(data);
-            if (nulls) Masks.Load(data.Buffers[0].Span, data.Offset, length, f);
-            else Masks.Fill(f, length, true);
-            switch (((DictionaryType)data.DataType).IndexType)
-            {
-                case Int8Type: Lookup(Values<sbyte>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case UInt8Type: Lookup(Values<byte>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case Int16Type: Lookup(Values<short>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case UInt16Type: Lookup(Values<ushort>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case Int32Type when !nulls && FewEntries(Values<int>(data, length), dt, df, entries, t, f): break;
-                case Int32Type: Lookup(Values<int>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case UInt32Type: Lookup(Values<uint>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case Int64Type: Lookup(Values<long>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                case UInt64Type: Lookup(Values<ulong>(data, length), dt, df, entries, test.NullIsTrue, t, f); break;
-                default: throw new ArgumentException($"Dictionary indices of type {((DictionaryType)data.DataType).IndexType.Name} are not supported.");
-            }
+            ColumnBlock one = block;
+            (one.Encoding, one.Length) = (BlockEncoding.Flat, 1);
+            Span<ulong> isTrue = scratch.RentMask(1), isFalse = scratch.RentMask(1);
+            EvalValues(test, one, scratch, isTrue, isFalse);
+            Masks.Fill(t, length, isTrue[0] != 0);
+            Masks.Fill(f, length, isFalse[0] != 0);
+            return;
         }
-        finally
+        ref readonly ColumnBlock dictionary = ref *block.Entries;
+        int entries = dictionary.Length;
+        var indices = new ReadOnlySpan<int>(block.Values, length);
+        int words = Masks.Words(entries);
+        State.Entries? kept = state?.Of(leaf);
+        bool known = kept is not null && kept.Id == block.EntriesId;
+        if (kept is not null && !known)
         {
-            ArrayPool<ulong>.Shared.Return(dt);
-            ArrayPool<ulong>.Shared.Return(df);
+            kept.Id = 0; // until the outcomes are there
+            kept.HasBytes = false;
+            kept.True.Reserve(words);
+            kept.False.Reserve(words);
         }
+        Span<ulong> dt = kept is null ? scratch.RentMask(entries) : kept.True.AsSpan(0, words);
+        Span<ulong> df = kept is null ? scratch.RentMask(entries) : kept.False.AsSpan(0, words);
+        if (!known)
+        {
+            EvalValues(test, dictionary, scratch, dt, df);
+            if (kept is not null) kept.Id = block.EntriesId;
+        }
+        // Rows: by their entry's outcomes; a null row as the test is on nulls.
+        if (block.Valid == null)
+        {
+            if (FewEntries(indices, dt, df, entries, t, f)) return;
+            Masks.Fill(f, length, true);
+        }
+        else block.ValidWords.CopyTo(f);
+        if (kept is { HasBytes: false }) kept.Bytes.Reserve(entries);
+        Span<byte> outcomes = kept is null ? scratch.Rent<byte>(entries) : kept.Bytes.AsSpan(0, entries);
+        if (kept is not { HasBytes: true })
+        {
+            for (int e = 0; e < entries; e++) outcomes[e] = (byte)((dt[e >> 6] >> (e & 63) & 1) | (df[e >> 6] >> (e & 63) & 1) << 1);
+            if (kept is not null) kept.HasBytes = true;
+        }
+        Lookup(indices, outcomes, test.NullIsTrue, scratch, t, f);
 
         // Rows without nulls over entries that are all true or false, a few of them true (or false): the rows of those
         // entries found by comparing indices, the others the other outcome. False when the shape is not that one (or an
         // index is past the entries: the lookup reports it).
-        static bool FewEntries(ReadOnlySpan<int> indices, ulong[] dt, ulong[] df, int entries, Span<ulong> t, Span<ulong> f)
+        static bool FewEntries(ReadOnlySpan<int> indices, ReadOnlySpan<ulong> dt, ReadOnlySpan<ulong> df, int entries, Span<ulong> t, Span<ulong> f)
         {
             const int Few = 3; // the entries compared (e0, e1, e2 below)
             int words = Masks.Words(entries), trues = 0, falses = 0;
@@ -493,7 +515,7 @@ internal sealed class FilterProgram
             if (Math.Min(trues, falses) > Few || indices.Length < 64 || VectorKernels.MaxUnsigned(indices) >= (uint)entries) return false;
             // The entries of the rarer outcome (-1: none), in locals: no stack buffer beside the hot loop.
             int e0 = -1, e1 = -1, e2 = -1, count = 0;
-            ulong[] side = onTrue ? dt : df;
+            ReadOnlySpan<ulong> side = onTrue ? dt : df;
             for (int e = 0; e < entries; e++)
             {
                 if ((side[e >> 6] >> (e & 63) & 1) == 0) continue;
@@ -529,83 +551,68 @@ internal sealed class FilterProgram
             return true;
         }
 
-        // On entry: f holds the valid rows. On exit: t and f the outcomes. Each entry's outcome as a byte (1 true,
-        // 2 false, 0 null; 3 for an index past the entries), looked up per row 64 rows at a time, then made bits by
-        // vector compares.
-        static void Lookup<TIndex>(ReadOnlySpan<TIndex> indices, ulong[] dt, ulong[] df, int entries, bool nullIsTrue, Span<ulong> t, Span<ulong> f)
-            where TIndex : unmanaged, IBinaryInteger<TIndex>
+        // On entry: f holds the valid rows. On exit: t and f the outcomes. The entries' outcomes (1 true, 2 false,
+        // 0 null; 3 for an index past them) are looked up per row 64 rows at a time, then made bits by vector compares.
+        static void Lookup(ReadOnlySpan<int> indices, ReadOnlySpan<byte> outcomes, bool nullIsTrue, BlockScratch scratch, Span<ulong> t, Span<ulong> f)
         {
-            using var scratch = new NativeArray<byte>(entries + 64); // the entries' outcomes, then a block's rows
-            Span<byte> outcomes = scratch.AsSpan(0, entries + 64);
-            for (int e = 0; e < entries; e++)
-                outcomes[e] = (byte)((dt[e >> 6] >> (e & 63) & 1) | (df[e >> 6] >> (e & 63) & 1) << 1);
-            Span<byte> rows = outcomes.Slice(entries, 64);
+            int entries = outcomes.Length;
+            Span<byte> rows = scratch.Rent<byte>(64);
             int length = indices.Length, words = Masks.Words(length);
             for (int w = 0; w < words; w++)
             {
                 int first = w << 6, n = Math.Min(64, length - first);
-                ReadOnlySpan<TIndex> block = indices.Slice(first, n);
+                ReadOnlySpan<int> run = indices.Slice(first, n);
                 for (int k = 0; k < n; k++)
                 {
-                    ulong entry = ulong.CreateTruncating(block[k]);
-                    rows[k] = entry < (ulong)entries ? outcomes[(int)entry] : (byte)3;
+                    int entry = run[k];
+                    rows[k] = (uint)entry < (uint)entries ? outcomes[entry] : (byte)3;
                 }
                 rows[n..].Clear();
                 ulong valid = f[w], isTrue = Masks.Equal(rows, 1) & valid, isFalse = Masks.Equal(rows, 2) & valid;
-                if ((Masks.Equal(rows, 3) & valid) != 0) throw PastEntries(block, valid, entries);
+                if ((Masks.Equal(rows, 3) & valid) != 0) throw PastEntries(run, valid, entries);
                 if (nullIsTrue) isTrue |= ~valid & Masks.LastWord(n);
                 t[w] = isTrue;
                 f[w] = isFalse;
             }
         }
 
-        static InvalidDataException PastEntries<TIndex>(ReadOnlySpan<TIndex> block, ulong valid, int entries) where TIndex : unmanaged, IBinaryInteger<TIndex>
+        static InvalidDataException PastEntries(ReadOnlySpan<int> run, ulong valid, int entries)
         {
-            for (int k = 0; k < block.Length; k++)
-            {
-                if ((valid >> k & 1) != 0 && ulong.CreateTruncating(block[k]) >= (ulong)entries)
-                    return new InvalidDataException($"Dictionary index {block[k]} is past its {entries} entries.");
-            }
-            return new InvalidDataException($"A dictionary index is past its {entries} entries.");
+            int k = 0;
+            while ((valid >> k & 1) == 0 || (uint)run[k] < (uint)entries) k++;
+            return ColumnBlock.PastEntries((uint)run[k], entries);
         }
     }
 
-    /// <summary>A leaf on plain values: the test where valid, the null outcome elsewhere.</summary>
-    private static void EvalValues(LeafTest test, ArrayData data, int length, Span<ulong> t, Span<ulong> f)
+    /// <summary>A leaf on flat values: the test where valid, the null outcome elsewhere.</summary>
+    private static void EvalValues(LeafTest test, in ColumnBlock block, BlockScratch scratch, Span<ulong> t, Span<ulong> f)
     {
+        int length = block.Length;
         if (test is ExpressionTest expression)
         {
-            expression.Outcomes(data, length, t, f);
+            expression.Outcomes(block, scratch, t, f);
             return;
         }
-        if (data.DataType is NullType)
+        if (block.Storage == StorageType.Null)
         {
-            // Null on every row (an Arrow null array has no buffers at all).
             Masks.Fill(t, length, test.NullIsTrue);
             Masks.Fill(f, length, false);
             return;
         }
-        int words = Masks.Words(length);
-        if (!HasNulls(data))
+        test.Run(block, scratch, t);
+        ReadOnlySpan<ulong> validWords = block.ValidWords;
+        if (validWords.IsEmpty)
         {
-            test.Run(data, length, default, t);
             t.CopyTo(f);
             Masks.Not(f, length);
             return;
         }
-        Masks.Load(data.Buffers[0].Span, data.Offset, length, f); // the valid rows, until the end
-        test.Run(data, length, f, t);
         ulong last = Masks.LastWord(length);
-        for (int w = 0; w < words; w++)
+        for (int w = 0; w < t.Length; w++)
         {
-            ulong valid = f[w], holds = t[w], rows = w == words - 1 ? last : ulong.MaxValue;
+            ulong valid = validWords[w], holds = t[w], rows = w == t.Length - 1 ? last : ulong.MaxValue;
             t[w] = holds & valid | (test.NullIsTrue ? ~valid & rows : 0);
             f[w] = ~holds & valid;
         }
     }
-
-    private static bool HasNulls(ArrayData data) => ValueTypes.HasNulls(data);
-
-    /// <summary>The <paramref name="length"/> values of a fixed-width array from its offset.</summary>
-    internal static ReadOnlySpan<T> Values<T>(ArrayData data, int length) where T : unmanaged => ValueTypes.Values<T>(data, length);
 }

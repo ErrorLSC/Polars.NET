@@ -49,6 +49,9 @@ A `FilterNode` is true, false or null on each row (Kleene logic):
 * **`Evaluate(columns, length, selected)`** takes one array per column (in `Columns` order), each of `length` rows, and
   sets the bits of the rows where the predicate is true; bits past the last row are cleared. It returns the number of
   rows selected.
+* **`Outcomes(columns, length, scratch, t, f, state)`** evaluates `Blocks.ColumnBlock`s and gives both masks: the rows
+  where the predicate is true and those where it is false. A `FilterProgram.State` (one per thread and program; dispose
+  it) keeps what the leaves gave on a dictionary's entries, tested once for all the blocks that share it.
 * **Three-valued logic stays exact:** every node yields the rows where it is true and those where it is false (a row
   in neither is null), so `NOT` and `COALESCE` see nulls as nulls.
 * **Dictionaries:** a column may come as a dictionary of its declared type; a leaf is then tested once per entry and

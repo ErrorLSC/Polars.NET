@@ -1,6 +1,7 @@
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using static Sazanami.Tests.FilterTestData;
@@ -207,6 +208,48 @@ public class FilterProgramTests
         Assert.Equal(expected, count);
         if (length % 64 != 0) Assert.Equal(0UL, selected[length >> 6] & ~Masks.LastWord(length));
         Assert.True(selected.AsSpan(Masks.Words(length)).IndexOfAnyExcept(0xA5A5A5A5A5A5A5A5) < 0, "words past the mask were written");
+        AssertBlocksMatch(program, root, arrays, models, length, where);
+    }
+
+    /// <summary>
+    /// The program on the same rows cut into blocks at random places (strings as they are, or all as views; flat columns
+    /// at times as a constant of one of their rows), one scratch serving them all: the rows true and the rows false.
+    /// </summary>
+    private static void AssertBlocksMatch(FilterProgram program, FilterNode root, IArrowArray[] arrays, object?[][] models, int length, string where)
+    {
+        var random = new Random(length);
+        IArrowType[] types = [.. program.Columns.Select(c => c.Type)];
+        using var arrow = new ArrowBlocks();
+        using var scratch = new BlockScratch();
+        bool views = random.Next(2) == 0;
+        arrow.Open(arrays, views);
+        var blocks = new ColumnBlock[arrays.Length];
+        var constants = new int[arrays.Length]; // the row a constant repeats, or -1
+        for (int start = 0; start < length;)
+        {
+            int rows = Math.Min(random.Next(1, 3000), length - start);
+            scratch.Reset();
+            for (int c = 0; c < blocks.Length; c++)
+            {
+                constants[c] = random.Next(4) == 0 ? start + random.Next(rows) : -1;
+                blocks[c] = arrow.Block(c, start, rows, scratch);
+                if (blocks[c].Encoding != BlockEncoding.Flat) constants[c] = -1;
+                if (constants[c] < 0) continue;
+                blocks[c] = arrow.Block(c, constants[c], 1, scratch);
+                (blocks[c].Encoding, blocks[c].Length) = (BlockEncoding.Constant, rows);
+            }
+            Span<ulong> t = scratch.RentMask(rows), f = scratch.RentMask(rows);
+            program.Outcomes(blocks, rows, scratch, t, f);
+            for (int i = 0; i < rows; i++)
+            {
+                bool? want = Eval(root, c => models[c][constants[c] >= 0 ? constants[c] : start + i], types);
+                bool isTrue = (t[i >> 6] >> (i & 63) & 1) != 0, isFalse = (f[i >> 6] >> (i & 63) & 1) != 0;
+                if (want == true != isTrue || want == false != isFalse)
+                    Assert.Fail($"{where}: row {i} of block {start}+{rows} (views {views}, constants {string.Join(", ", constants)}): expected {want}, got true {isTrue}, false {isFalse}\n{root}");
+            }
+            if (rows % 64 != 0) Assert.Equal(0UL, (t[^1] | f[^1]) & ~Masks.LastWord(rows));
+            start += rows;
+        }
     }
 
     private static string Render(object? v) => v switch

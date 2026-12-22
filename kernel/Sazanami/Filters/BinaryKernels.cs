@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 
 namespace Kaminari.Sazanami.Filters;
@@ -159,10 +160,11 @@ internal static class BytesTests
 internal static class BinaryKernels
 {
     /// <summary>Utf8 / Binary: <paramref name="offsets"/> holds <paramref name="length"/> + 1 offsets into <paramref name="data"/>.</summary>
-    public static void Offsets<TTest>(in TTest test, ReadOnlySpan<int> offsets, ReadOnlySpan<byte> data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask)
+    public static void Offsets<TTest>(in TTest test, ReadOnlySpan<int> offsets, BytesBuffer data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask)
         where TTest : struct, IBytesTest
     {
         int words = Masks.Words(length);
+        ReadOnlySpan<byte> bytes = data.AsSpan();
         for (int w = 0; w < words; w++)
         {
             int first = w << 6, n = Math.Min(64, length - first);
@@ -171,14 +173,14 @@ internal static class BinaryKernels
             {
                 if ((slots >> k & 1) == 0) continue;
                 int start = offsets[first + k], end = offsets[first + k + 1];
-                if (test.Test(data[start..end])) word |= 1UL << k;
+                if (test.Test(bytes[start..end])) word |= 1UL << k;
             }
             mask[w] = word;
         }
     }
 
     /// <summary>Utf8View / BinaryView: <paramref name="views"/> holds <paramref name="length"/> 16-byte views over <paramref name="buffers"/>.</summary>
-    public static void Views<TTest>(in TTest test, ReadOnlySpan<byte> views, ReadOnlySpan<ReadOnlyMemory<byte>> buffers, int length, ReadOnlySpan<ulong> valid,
+    public static void Views<TTest>(in TTest test, ReadOnlySpan<byte> views, ReadOnlySpan<BytesBuffer> buffers, int length, ReadOnlySpan<ulong> valid,
         Span<ulong> mask)
         where TTest : struct, IBytesTest
     {
@@ -204,7 +206,7 @@ internal static class BinaryKernels
     /// then compared only when those match), against the literal's, the rest of the view masked off (its padding is
     /// not relied on).
     /// </summary>
-    public static void ViewsEqual(byte[] literal, ReadOnlySpan<byte> views, ReadOnlySpan<ReadOnlyMemory<byte>> buffers, int length, ReadOnlySpan<ulong> valid,
+    public static void ViewsEqual(byte[] literal, ReadOnlySpan<byte> views, ReadOnlySpan<BytesBuffer> buffers, int length, ReadOnlySpan<ulong> valid,
         Span<ulong> mask)
     {
         bool inline = literal.Length <= BytesTests.MaxInline;
@@ -247,6 +249,15 @@ internal static class BinaryKernels
         int buffer = BinaryPrimitives.ReadInt32LittleEndian(view[8..]), offset = BinaryPrimitives.ReadInt32LittleEndian(view[12..]);
         if ((uint)buffer >= (uint)buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {buffers.Length}.");
         return buffers[buffer].Span.Slice(offset, length);
+    }
+
+    /// <summary>The bytes of a long view (more than 12 bytes) in its data buffer.</summary>
+    public static ReadOnlySpan<byte> Long(ReadOnlySpan<byte> view, ReadOnlySpan<BytesBuffer> buffers)
+    {
+        int length = BinaryPrimitives.ReadInt32LittleEndian(view);
+        int buffer = BinaryPrimitives.ReadInt32LittleEndian(view[8..]), offset = BinaryPrimitives.ReadInt32LittleEndian(view[12..]);
+        if ((uint)buffer >= (uint)buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {buffers.Length}.");
+        return buffers[buffer].Slice(offset, length);
     }
 
     /// <summary>FixedSizeBinary: <paramref name="length"/> values of <paramref name="width"/> bytes each.</summary>

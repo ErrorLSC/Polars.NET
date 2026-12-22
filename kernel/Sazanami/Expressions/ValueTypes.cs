@@ -91,10 +91,6 @@ internal static class ValueTypes
         }
     }
 
-    /// <summary>The <paramref name="length"/> values of a fixed-width array from its offset.</summary>
-    public static ReadOnlySpan<T> Values<T>(ArrayData data, int length) where T : unmanaged =>
-        data.Buffers[1].Span.CastTo<T>().Slice(data.Offset, length);
-
     /// <summary>Whether an array has null slots to look at (a validity bitmap and a null count).</summary>
     public static bool HasNulls(ArrayData data) => data.NullCount != 0 && data.Buffers.Length > 0 && !data.Buffers[0].IsEmpty;
 }

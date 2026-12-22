@@ -1,10 +1,11 @@
 using System.Buffers.Binary;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Filters;
 
 namespace Sazanami.Tests;
 
 /// <summary><see cref="BinaryKernels.ViewsEqual"/> against the view-by-view test it replaces for equality.</summary>
-public class ViewsEqualTests
+public unsafe class ViewsEqualTests
 {
     [Fact]
     public void ViewsEqual_IsTheViewByViewEquality()
@@ -39,7 +40,9 @@ public class ViewsEqualTests
                 BinaryPrimitives.WriteInt32LittleEndian(view[12..], data.Count);
                 data.AddRange(value);
             }
-            ReadOnlyMemory<byte>[] buffers = [data.ToArray()];
+            byte[] bytes = GC.AllocateUninitializedArray<byte>(data.Count, pinned: true);
+            data.CopyTo(bytes);
+            BytesBuffer[] buffers = [new((byte*)System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(bytes, 0), bytes.Length)];
             int words = (length + 63) / 64;
             ulong[] valid = [.. Enumerable.Range(0, words).Select(_ => (ulong)random.NextInt64() | (ulong)random.NextInt64() << 1)];
             valid[^1] &= length % 64 == 0 ? ulong.MaxValue : (1UL << (length % 64)) - 1;

@@ -2,6 +2,7 @@ using Kaminari.Sazanami.Data.Generated;
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO.Writing;
 using Kaminari.Seseragi.Files.Json.Writing;

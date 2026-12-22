@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Expressions;
@@ -59,12 +60,13 @@ internal sealed class ValueProgram
             if (columns[c].Data.DataType is not NullType && !ValueTypes.Same(_columns[c], columns[c].Data.DataType))
                 throw new ArgumentException($"Column {c} is {_columns[c].Name}; a {columns[c].Data.DataType.Name} array was given.", nameof(columns));
         }
-        using var scratch = new ValueScratch();
-        return ArrowArrayFactory.BuildArray(Root.EvaluateArray(new ValueContext(columns, length, scratch)));
+        using var arrow = new ArrowBlocks();
+        using var scratch = new BlockScratch();
+        return ArrowArrayFactory.BuildArray(Root.EvaluateArray(new ValueContext(arrow.OpenAll(columns, length, scratch, Reads), length, scratch)));
     }
 
     /// <summary>A buffer over <paramref name="bytes"/>: their scratch block taken over, or a copy (a column's own values).</summary>
-    internal static unsafe ArrowBuffer Own(ValueScratch scratch, ReadOnlySpan<byte> bytes)
+    internal static unsafe ArrowBuffer Own(BlockScratch scratch, ReadOnlySpan<byte> bytes)
     {
         byte* first = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(bytes));
         if (!scratch.Detach(first))

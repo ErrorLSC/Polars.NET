@@ -1,16 +1,14 @@
-using System.Buffers;
 using System.Collections.Frozen;
 using System.Numerics;
-using Apache.Arrow;
-using Apache.Arrow.Types;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using static Kaminari.Sazanami.Filters.ValueTests;
 
 namespace Kaminari.Sazanami.Filters;
 
 /// <summary>
-/// The test of one filter leaf on the values of a column (never a dictionary: dictionaries are tested on their
-/// values, see <see cref="FilterProgram"/>).
+/// The test of one filter leaf on the values of a column (never a dictionary or a constant: those are tested on their
+/// entries and their value, see <see cref="FilterProgram"/>).
 /// </summary>
 internal abstract class LeafTest
 {
@@ -18,17 +16,16 @@ internal abstract class LeafTest
     public virtual bool NullIsTrue => false;
 
     /// <summary>
-    /// Sets bit <c>i</c> of <paramref name="mask"/> where the test holds on value <c>i</c> of <paramref name="data"/>
-    /// (from its offset), for <paramref name="length"/> values; bits of null slots are left to the caller to mask.
-    /// <paramref name="valid"/> marks the valid slots (empty: all), for layouts whose null slots must not be read.
+    /// Sets bit <c>i</c> of <paramref name="mask"/> where the test holds on row <c>i</c> of <paramref name="block"/> (a
+    /// flat one) and clears the bits past the last row; the bits of null rows are left to the caller to mask.
     /// </summary>
-    public abstract void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask);
+    public abstract void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask);
 }
 
 /// <summary>A test with the same outcome on every value.</summary>
 internal sealed class ConstantTest(bool value) : LeafTest
 {
-    public override void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask) => Masks.Fill(mask, length, value);
+    public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask) => Masks.Fill(mask, block.Length, value);
 }
 
 /// <summary><c>IsNull</c>: false on every value, true on nulls.</summary>
@@ -38,21 +35,21 @@ internal sealed class NullTest : LeafTest
 
     public override bool NullIsTrue => true;
 
-    public override void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask) => Masks.Fill(mask, length, false);
+    public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask) => Masks.Fill(mask, block.Length, false);
 }
 
 /// <summary>A test on a boolean column, given by its outcomes on false and on true.</summary>
 internal sealed class BooleanTest(bool onFalse, bool onTrue) : LeafTest
 {
-    public override void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask)
+    public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask)
     {
         if (onFalse == onTrue)
         {
-            Masks.Fill(mask, length, onTrue);
+            Masks.Fill(mask, block.Length, onTrue);
             return;
         }
-        Masks.Load(data.Buffers[1].Span, data.Offset, length, mask);
-        if (onFalse) Masks.Not(mask, length);
+        block.Bits.CopyTo(mask);
+        if (onFalse) Masks.Not(mask, block.Length);
     }
 }
 
@@ -60,10 +57,10 @@ internal sealed class BooleanTest(bool onFalse, bool onTrue) : LeafTest
 internal abstract class NumericLeafTest<T> : LeafTest where T : unmanaged, INumber<T>
 {
     /// <summary>Sets bit <c>i</c> of <paramref name="mask"/> where the test holds on <paramref name="values"/>[i]; clears the bits past the last value.</summary>
-    public abstract void RunValues(ReadOnlySpan<T> values, Span<ulong> mask);
+    public abstract void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask);
 
-    public sealed override void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask) =>
-        RunValues(ValueTypes.Values<T>(data, length), mask);
+    public sealed override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask) =>
+        RunValues(block.As<T>(), scratch, mask);
 }
 
 /// <summary>A comparison of fixed-width values with a scalar, by one of the <see cref="ValueTests"/>.</summary>
@@ -71,13 +68,13 @@ internal sealed class NumericTest<T, TTest>(T scalar) : NumericLeafTest<T>
     where T : unmanaged, INumber<T>
     where TTest : struct, IValueTest<T>
 {
-    public override void RunValues(ReadOnlySpan<T> values, Span<ulong> mask) => CompareKernels.Run<T, TTest>(values, scalar, mask);
+    public override void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask) => CompareKernels.Run<T, TTest>(values, scalar, mask);
 }
 
 /// <summary>A test of fixed-width values with the same outcome on every value.</summary>
 internal sealed class NumericConstantTest<T>(bool value) : NumericLeafTest<T> where T : unmanaged, INumber<T>
 {
-    public override void RunValues(ReadOnlySpan<T> values, Span<ulong> mask) => Masks.Fill(mask, values.Length, value);
+    public override void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask) => Masks.Fill(mask, values.Length, value);
 }
 
 /// <summary>
@@ -91,15 +88,12 @@ internal sealed class ExpressionTest(ValuePredicate predicate) : LeafTest
 
     public override bool NullIsTrue => Predicate.NullIsTrue;
 
-    public override void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask) =>
+    public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask) =>
         throw new InvalidOperationException("An expression test gives its outcomes itself (Outcomes).");
 
     /// <summary>Writes the rows where the predicate is true into <paramref name="t"/>, false into <paramref name="f"/>.</summary>
-    public void Outcomes(ArrayData data, int length, Span<ulong> t, Span<ulong> f)
-    {
-        using var scratch = new ValueScratch();
-        Predicate.Evaluate(new ValueContext(data, length, scratch), t, f);
-    }
+    public void Outcomes(in ColumnBlock block, BlockScratch scratch, Span<ulong> t, Span<ulong> f) =>
+        Predicate.Evaluate(new ValueContext(in block, scratch), t, f);
 }
 
 /// <summary>
@@ -125,7 +119,7 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
         if (_values.Length > ShortList) _set = numbers.ToFrozenSet();
     }
 
-    public override void RunValues(ReadOnlySpan<T> values, Span<ulong> mask)
+    public override void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask)
     {
         int length = values.Length, words = Masks.Words(length);
         if (_set is { } set)
@@ -146,58 +140,40 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
         }
         Masks.Fill(mask, length, false);
         if (_values.Length == 0 && !_nan) return;
-        ulong[] one = ArrayPool<ulong>.Shared.Rent(words);
-        try
+        Span<ulong> hits = scratch.RentMask(length);
+        foreach (T value in _values)
         {
-            Span<ulong> hits = one.AsSpan(0, words);
-            foreach (T value in _values)
-            {
-                CompareKernels.Run<T, Eq<T>>(values, value, hits);
-                Masks.Or(mask[..words], hits);
-            }
-            if (_nan)
-            {
-                CompareKernels.Run<T, IsNaN<T>>(values, T.Zero, hits);
-                Masks.Or(mask[..words], hits);
-            }
+            CompareKernels.Run<T, Eq<T>>(values, value, hits);
+            Masks.Or(mask[..words], hits);
         }
-        finally
-        {
-            ArrayPool<ulong>.Shared.Return(one);
-        }
+        if (!_nan) return;
+        CompareKernels.Run<T, IsNaN<T>>(values, T.Zero, hits);
+        Masks.Or(mask[..words], hits);
     }
 }
 
 /// <summary>A test of a string or binary column (Utf8 / Binary, their views, FixedSizeBinary).</summary>
-internal sealed class BytesTest<TTest>(TTest test) : LeafTest where TTest : struct, IBytesTest
+internal sealed unsafe class BytesTest<TTest>(TTest test) : LeafTest where TTest : struct, IBytesTest
 {
-    public override void Run(ArrayData data, int length, ReadOnlySpan<ulong> valid, Span<ulong> mask)
+    public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask)
     {
-        switch (data.DataType)
+        switch (block.Storage)
         {
-            case StringType or BinaryType:
+            case StorageType.Offsets:
+                BinaryKernels.Offsets(test, new ReadOnlySpan<int>(block.Values, block.Length + 1), block.Buffers[0], block.Length, block.ValidWords, mask);
+                break;
+            case StorageType.Views:
             {
-                ReadOnlySpan<int> offsets = data.Buffers[1].Span.CastTo<int>().Slice(data.Offset, length + 1);
-                BinaryKernels.Offsets(test, offsets, data.Buffers[2].Span, length, valid, mask);
+                var views = new ReadOnlySpan<byte>(block.Values, checked(block.Length * 16));
+                if (test is BytesTests.Equal equal) BinaryKernels.ViewsEqual(equal.Literal, views, block.DataBuffers, block.Length, block.ValidWords, mask);
+                else BinaryKernels.Views(test, views, block.DataBuffers, block.Length, block.ValidWords, mask);
                 break;
             }
-            case StringViewType or BinaryViewType:
-            {
-                ReadOnlySpan<byte> views = data.Buffers[1].Span.Slice(data.Offset * 16, length * 16);
-                var buffers = new ReadOnlyMemory<byte>[data.Buffers.Length - 2];
-                for (int b = 0; b < buffers.Length; b++) buffers[b] = data.Buffers[b + 2].Memory;
-                if (test is BytesTests.Equal equal) BinaryKernels.ViewsEqual(equal.Literal, views, buffers, length, valid, mask);
-                else BinaryKernels.Views(test, views, buffers, length, valid, mask);
+            case StorageType.FixedBytes:
+                BinaryKernels.Fixed(test, new ReadOnlySpan<byte>(block.Values, checked(block.Length * block.Width)), block.Width, block.Length, block.ValidWords, mask);
                 break;
-            }
-            case FixedSizeBinaryType f:
-            {
-                ReadOnlySpan<byte> values = data.Buffers[1].Span.Slice(data.Offset * f.ByteWidth, length * f.ByteWidth);
-                BinaryKernels.Fixed(test, values, f.ByteWidth, length, valid, mask);
-                break;
-            }
             default:
-                throw new InvalidOperationException($"No byte test on a {data.DataType.Name} column.");
+                throw new InvalidOperationException($"No byte test on {block.Storage} values.");
         }
     }
 }

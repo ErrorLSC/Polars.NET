@@ -65,6 +65,7 @@ Each folder's README says what it holds, which type to use for what, and the rul
 | Folder | What it holds |
 |---|---|
 | [Kernels](Kernels/README.md) | Small loops shared by readers and writers: bit ranges, null expansion and compaction, min / max, adjacent strings |
+| [Blocks](Blocks/README.md) | Columns of a few thousand rows as structs over native memory: read from Arrow batches, moved, compacted, gathered into batches |
 | [Expressions](Expressions/README.md) | Arithmetic and casts over Arrow columns, compiled once and evaluated per batch |
 | [Filters](Filters/README.md) | Row predicates in three-valued logic into row masks, comparison kernels, Parquet's and ORC's Bloom filters |
 | [Rows](Rows/README.md) | Sets of row numbers as sorted ranges |

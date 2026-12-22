@@ -1,0 +1,114 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Kernels;
+
+namespace Kaminari.Sazanami.Blocks;
+
+/// <summary>
+/// Rows given as <see cref="ColumnBlock"/>s gathered into Arrow batches of a schema: each block is copied (its memory may
+/// go once <see cref="Append"/> returns), <see cref="Take"/> gives the rows appended over memory of their own. Not
+/// thread-safe.
+/// </summary>
+internal sealed unsafe class BlockAppender : IDisposable
+{
+    private readonly Schema _schema;
+    private readonly NativeStructBuilder _rows;
+    private readonly Column[] _columns;
+
+    /// <exception cref="ArgumentException">A column is of a type no block holds.</exception>
+    public BlockAppender(Schema schema)
+    {
+        foreach (Field field in schema.FieldsList) _ = StorageTypes.Of(field.DataType);
+        _schema = schema;
+        _rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
+        _columns = [.. _rows.Children.Select(Column.For)];
+    }
+
+    /// <summary>The rows appended since the last <see cref="Take"/>.</summary>
+    public long Rows => _rows.Length;
+
+    /// <summary>Appends the <paramref name="length"/> rows of <paramref name="columns"/>: a block per column of the schema, stored as its type is (strings and binaries as views) or null.</summary>
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+    {
+        if (columns.Length != _columns.Length) throw new ArgumentException($"{columns.Length} blocks for {_columns.Length} columns.", nameof(columns));
+        foreach (ref readonly ColumnBlock block in columns)
+        {
+            if (block.Length != length) throw new ArgumentException($"A block of {block.Length} rows among blocks of {length}.", nameof(columns));
+        }
+        for (int c = 0; c < columns.Length; c++) _columns[c].Append(BlockKernels.Flatten(columns[c], _columns[c].Storage, scratch));
+        _rows.EndStructs(length);
+    }
+
+    /// <summary>The rows appended as a batch of the schema (the appender starts empty again).</summary>
+    public RecordBatch Take() => _rows.ExportBatch(_schema);
+
+    public void Dispose() => _rows.Dispose();
+
+    private abstract class Column(StorageType storage)
+    {
+        public StorageType Storage { get; } = storage;
+
+        /// <summary>Appends the rows of a flat block of <see cref="Storage"/>.</summary>
+        public abstract void Append(in ColumnBlock block);
+
+        public static Column For(NativeColumnBuilder builder) => builder switch
+        {
+            NativeNullBuilder nulls => new Nulls(nulls),
+            NativeBooleanBuilder bits => new Bits(bits),
+            NativeBinaryViewBuilder views => new Bytes<NativeBinaryViewBuilder>(views, static (b, value) => b.Append(value)),
+            NativeBinaryBuilder binary => new Bytes<NativeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
+            NativeFixedSizeBinaryBuilder binary => new Bytes<NativeFixedSizeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
+            _ => ValueTypes.Visit<FixedFactory, Column>(builder.Type, new(builder)),
+        };
+
+        protected static SlotMask Mask(in ColumnBlock block) => SlotMask.FromBits(MemoryMarshal.AsBytes(block.ValidWords), 0, block.Length);
+    }
+
+    private sealed class Nulls(NativeNullBuilder builder) : Column(StorageType.Null)
+    {
+        public override void Append(in ColumnBlock block)
+        {
+            for (int i = 0; i < block.Length; i++) builder.AppendNull();
+        }
+    }
+
+    private sealed class Bits(NativeBooleanBuilder builder) : Column(StorageType.Bit)
+    {
+        public override void Append(in ColumnBlock block)
+        {
+            ReadOnlySpan<byte> bits = MemoryMarshal.AsBytes(block.Bits);
+            if (block.Valid == null) builder.AppendBits(bits, 0, block.Length);
+            else builder.AppendBits(bits, 0, Mask(block));
+        }
+    }
+
+    private sealed class Fixed<T>(NativeFixedWidthBuilder<T> builder) : Column(StorageTypes.Of<T>()) where T : unmanaged
+    {
+        public override void Append(in ColumnBlock block) =>
+            block.As<T>().CopyTo(block.Valid == null ? builder.AppendSlots(block.Length) : builder.AppendUninitializedSlots(Mask(block)));
+    }
+
+    private readonly struct FixedFactory(NativeColumnBuilder builder) : INumericVisitor<Column>
+    {
+        public Column Visit<T>(bool floating) where T : unmanaged, INumber<T> => new Fixed<T>((NativeFixedWidthBuilder<T>)builder);
+    }
+
+    private delegate void AppendBytes<in TBuilder>(TBuilder builder, ReadOnlySpan<byte> value);
+
+    private sealed class Bytes<TBuilder>(TBuilder builder, AppendBytes<TBuilder> append) : Column(StorageType.Views) where TBuilder : NativeColumnBuilder
+    {
+        public override void Append(in ColumnBlock block)
+        {
+            ReadOnlySpan<ulong> valid = block.ValidWords;
+            for (int i = 0; i < block.Length; i++)
+            {
+                if (valid.IsEmpty || (valid[i >> 6] >> (i & 63) & 1) != 0) append(builder, block.Bytes(i));
+                else builder.AppendNull();
+            }
+        }
+    }
+}

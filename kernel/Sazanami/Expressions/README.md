@@ -17,7 +17,8 @@ arithmetic over Arrow columns, or a mapping of Arrow types to their storage type
 | Code generic over the storage type of a fixed-width Arrow type | `ValueTypes.Visit` with an `INumericVisitor<TResult>` |
 | A scalar as a storage type, exactly or refused | `ValueTypes.Exact<T>` |
 
-`ValueStep`, `ValueCompiler`, `ValueContext` and `ValueScratch` are the compiled form and its evaluation state.
+`ValueStep`, `ValueCompiler` and `ValueContext` are the compiled form and its evaluation state; the kernels compute on
+`Blocks.ColumnBlock`s, and `ValueStep.EvaluateBlock` gives a program's values as one.
 
 ## Values and types
 

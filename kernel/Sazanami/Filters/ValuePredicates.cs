@@ -1,7 +1,6 @@
-using System.Buffers.Binary;
 using System.Numerics;
-using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using static Kaminari.Sazanami.Filters.ValueTests;
 
@@ -114,56 +113,6 @@ internal abstract class ValuePredicate
         }
     }
 
-    /// <summary>The index of a dictionary-encoded row.</summary>
-    protected static ulong DictionaryIndex(ArrayData data, int row)
-    {
-        int at = data.Offset + row;
-        ReadOnlySpan<byte> indices = data.Buffers[1].Span;
-        return ((DictionaryType)data.DataType).IndexType switch
-        {
-            Int8Type => (ulong)(long)(sbyte)indices[at],
-            UInt8Type => indices[at],
-            Int16Type => (ulong)(long)BinaryPrimitives.ReadInt16LittleEndian(indices[(at * 2)..]),
-            UInt16Type => BinaryPrimitives.ReadUInt16LittleEndian(indices[(at * 2)..]),
-            Int32Type => (ulong)(long)BinaryPrimitives.ReadInt32LittleEndian(indices[(at * 4)..]),
-            UInt32Type => BinaryPrimitives.ReadUInt32LittleEndian(indices[(at * 4)..]),
-            Int64Type => (ulong)BinaryPrimitives.ReadInt64LittleEndian(indices[(at * 8)..]),
-            UInt64Type => BinaryPrimitives.ReadUInt64LittleEndian(indices[(at * 8)..]),
-            var other => throw new ArgumentException($"Dictionary indices of type {other.Name} are not supported."),
-        };
-    }
-
-    /// <summary>
-    /// The valid rows of a column (a dictionary's: valid indices to valid entries) into <paramref name="valid"/>, or
-    /// true when every row is valid.
-    /// </summary>
-    protected static bool Validity(ArrayData data, int length, Span<ulong> valid)
-    {
-        if (data.DataType is NullType)
-        {
-            Masks.Fill(valid, length, false);
-            return false;
-        }
-        bool all = !ValueTypes.HasNulls(data);
-        if (data.Dictionary is not { } dictionary)
-        {
-            if (!all) Masks.Load(data.Buffers[0].Span, data.Offset, length, valid);
-            return all;
-        }
-        if (all) Masks.Fill(valid, length, true);
-        else Masks.Load(data.Buffers[0].Span, data.Offset, length, valid);
-        bool entryNulls = ValueTypes.HasNulls(dictionary);
-        ReadOnlySpan<byte> entryValid = entryNulls ? dictionary.Buffers[0].Span : default;
-        for (int row = 0; row < length; row++)
-        {
-            if ((valid[row >> 6] >> (row & 63) & 1) == 0) continue;
-            ulong entry = DictionaryIndex(data, row);
-            if (entry >= (ulong)dictionary.Length) throw new InvalidDataException($"Dictionary index {entry} is past its {dictionary.Length} entries.");
-            if (entryNulls && !Kernels.Bits.Get(entryValid, dictionary.Offset + (long)entry)) valid[row >> 6] &= ~(1UL << (row & 63));
-        }
-        return Masks.IsFull(valid, length);
-    }
-
     private readonly struct ScalarCompareFactory(ValueStep value, CompareOp op, StoredScalar scalar, bool nullsEqual, IArrowType type) : INumericVisitor<ValuePredicate>
     {
         public ValuePredicate Visit<T>(bool floating) where T : unmanaged, INumber<T> => new NumberTestPredicate<T>((ValueStep<T>)value,
@@ -221,7 +170,7 @@ internal sealed class NumberTestPredicate<T>(ValueStep<T> value, NumericLeafTest
     {
         Span<ulong> valid = context.Scratch.RentMask(context.Length);
         ReadOnlySpan<T> values = value.Evaluate(context, valid, out bool all);
-        test.RunValues(values, t);
+        test.RunValues(values, context.Scratch, t);
         // The scalar is never null: with nullsEqual a null value is false.
         Combine(t, f, valid, all, default, true, nullsEqual, context.Length);
     }
@@ -271,7 +220,7 @@ internal sealed class NumbersPredicate<T, TTest>(ValueStep<T> left, ValueStep<T>
 }
 
 /// <summary>A comparison of two boolean columns (false before true).</summary>
-internal sealed class BooleansPredicate(int left, CompareOp op, int right, bool nullsEqual) : ValuePredicate
+internal sealed unsafe class BooleansPredicate(int left, CompareOp op, int right, bool nullsEqual) : ValuePredicate
 {
     public override bool NullsEqual => nullsEqual;
 
@@ -284,9 +233,9 @@ internal sealed class BooleansPredicate(int left, CompareOp op, int right, bool 
     public override void Evaluate(in ValueContext context, Span<ulong> t, Span<ulong> f)
     {
         int length = context.Length;
-        ValueScratch scratch = context.Scratch;
+        BlockScratch scratch = context.Scratch;
         Span<ulong> a = scratch.RentMask(length), b = scratch.RentMask(length), leftValid = scratch.RentMask(length), rightValid = scratch.RentMask(length);
-        bool leftAll = Load(context.Data(left), length, a, leftValid), rightAll = Load(context.Data(right), length, b, rightValid);
+        bool leftAll = Load(context.Column(left), a, leftValid), rightAll = Load(context.Column(right), b, rightValid);
         for (int w = 0; w < a.Length; w++)
         {
             ulong x = a[w], y = b[w];
@@ -304,32 +253,38 @@ internal sealed class BooleansPredicate(int left, CompareOp op, int right, bool 
     }
 
     /// <summary>A boolean column's values (a dictionary's looked up per row) and valid rows; true when every row is valid.</summary>
-    private static bool Load(ArrayData data, int length, Span<ulong> values, Span<ulong> valid)
+    private static bool Load(in ColumnBlock block, Span<ulong> values, Span<ulong> valid)
     {
-        bool all = Validity(data, length, valid);
-        if (data.DataType is NullType)
+        bool all = block.LoadValid(valid);
+        if (block.Storage == StorageType.Null)
         {
             values.Clear();
             return all;
         }
-        if (data.Dictionary is not { } dictionary)
+        if (block.Encoding == BlockEncoding.Flat)
         {
-            Masks.Load(data.Buffers[1].Span, data.Offset, length, values);
+            block.Bits.CopyTo(values);
+            return all;
+        }
+        if (block.Encoding == BlockEncoding.Constant)
+        {
+            Masks.Fill(values, block.Length, (block.Bits[0] & 1) != 0);
             return all;
         }
         values.Clear();
-        ReadOnlySpan<byte> entries = dictionary.Buffers[1].Span;
-        for (int row = 0; row < length; row++)
+        ReadOnlySpan<ulong> entries = block.Entries->Bits;
+        for (int row = 0; row < block.Length; row++)
         {
             if (!all && (valid[row >> 6] >> (row & 63) & 1) == 0) continue;
-            if (Kernels.Bits.Get(entries, dictionary.Offset + (long)DictionaryIndex(data, row))) values[row >> 6] |= 1UL << (row & 63);
+            int entry = block.IndexOf(row);
+            if ((entries[entry >> 6] >> (entry & 63) & 1) != 0) values[row >> 6] |= 1UL << (row & 63);
         }
         return all;
     }
 }
 
 /// <summary>A comparison of two string or binary columns by their bytes (unsigned, byte by byte), any of their layouts.</summary>
-internal sealed class BytesPredicate(int left, CompareOp op, int right, bool nullsEqual) : ValuePredicate
+internal sealed unsafe class BytesPredicate(int left, CompareOp op, int right, bool nullsEqual) : ValuePredicate
 {
     public override bool NullsEqual => nullsEqual;
 
@@ -342,10 +297,14 @@ internal sealed class BytesPredicate(int left, CompareOp op, int right, bool nul
     public override void Evaluate(in ValueContext context, Span<ulong> t, Span<ulong> f)
     {
         int length = context.Length;
-        ValueScratch scratch = context.Scratch;
+        BlockScratch scratch = context.Scratch;
         Span<ulong> leftValid = scratch.RentMask(length), rightValid = scratch.RentMask(length);
-        ArrayData a = context.Data(left), b = context.Data(right);
-        bool leftAll = Validity(a, length, leftValid), rightAll = Validity(b, length, rightValid);
+        ref readonly ColumnBlock a = ref context.Column(left);
+        ref readonly ColumnBlock b = ref context.Column(right);
+        bool leftAll = a.LoadValid(leftValid), rightAll = b.LoadValid(rightValid);
+        // Where the values are: a dictionary's entries, else the block's own.
+        ref readonly ColumnBlock x = ref a.Encoding == BlockEncoding.Dictionary ? ref *a.Entries : ref a;
+        ref readonly ColumnBlock y = ref b.Encoding == BlockEncoding.Dictionary ? ref *b.Entries : ref b;
         for (int w = 0, words = Masks.Words(length); w < words; w++)
         {
             int first = w << 6, n = Math.Min(64, length - first);
@@ -353,46 +312,17 @@ internal sealed class BytesPredicate(int left, CompareOp op, int right, bool nul
             for (int k = 0; k < n; k++)
             {
                 if ((both >> k & 1) == 0) continue;
-                ReadOnlySpan<byte> x = Value(a, first + k), y = Value(b, first + k);
+                ReadOnlySpan<byte> l = x.Bytes(a.IndexOf(first + k)), r = y.Bytes(b.IndexOf(first + k));
                 bool holds = op switch
                 {
-                    CompareOp.Eq => x.SequenceEqual(y),
-                    CompareOp.NotEq => !x.SequenceEqual(y),
-                    _ => BytesTests.Holds(op, x.SequenceCompareTo(y)),
+                    CompareOp.Eq => l.SequenceEqual(r),
+                    CompareOp.NotEq => !l.SequenceEqual(r),
+                    _ => BytesTests.Holds(op, l.SequenceCompareTo(r)),
                 };
                 if (holds) word |= 1UL << k;
             }
             t[w] = word;
         }
         Combine(t, f, leftValid, leftAll, rightValid, rightAll, nullsEqual, length);
-    }
-
-    /// <summary>The bytes of a valid row (a dictionary's entry).</summary>
-    private static ReadOnlySpan<byte> Value(ArrayData data, int row)
-    {
-        if (data.Dictionary is { } dictionary) return Value(dictionary, checked((int)DictionaryIndex(data, row)));
-        int at = data.Offset + row;
-        switch (data.DataType)
-        {
-            case StringType or BinaryType:
-            {
-                ReadOnlySpan<byte> offsets = data.Buffers[1].Span;
-                int start = BinaryPrimitives.ReadInt32LittleEndian(offsets[(at * 4)..]), end = BinaryPrimitives.ReadInt32LittleEndian(offsets[((at + 1) * 4)..]);
-                return data.Buffers[2].Span[start..end];
-            }
-            case StringViewType or BinaryViewType:
-            {
-                ReadOnlySpan<byte> view = data.Buffers[1].Span.Slice(at * 16, 16);
-                int length = BytesTests.Length(view);
-                if (length <= BytesTests.MaxInline) return view.Slice(4, length);
-                int buffer = BinaryPrimitives.ReadInt32LittleEndian(view[8..]), offset = BinaryPrimitives.ReadInt32LittleEndian(view[12..]);
-                if ((uint)(buffer + 2) >= (uint)data.Buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {data.Buffers.Length - 2}.");
-                return data.Buffers[buffer + 2].Span.Slice(offset, length);
-            }
-            case FixedSizeBinaryType fixedSize:
-                return data.Buffers[1].Span.Slice(at * fixedSize.ByteWidth, fixedSize.ByteWidth);
-            default:
-                throw new InvalidOperationException($"No bytes in a {data.DataType.Name} column.");
-        }
     }
 }

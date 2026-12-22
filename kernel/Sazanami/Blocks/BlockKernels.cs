@@ -1,0 +1,190 @@
+using System.Numerics;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
+
+namespace Kaminari.Sazanami.Blocks;
+
+/// <summary>
+/// Kernels that move values between <see cref="ColumnBlock"/>s without looking at them: a block made flat, rows chosen
+/// from two blocks, rows compacted by a mask. Results lie in the scratch given or in the memory of the blocks they came
+/// from. Strings and binaries must be views (<see cref="ArrowBlocks"/> gives them so when asked).
+/// </summary>
+internal static unsafe class BlockKernels
+{
+    /// <summary>
+    /// The rows of <paramref name="block"/> as a flat block of <paramref name="storage"/> (its own, or any for a block of
+    /// nulls): itself when it is one; a constant repeated; a dictionary looked up. Null rows hold a zero where they are written.
+    /// </summary>
+    public static ColumnBlock Flatten(in ColumnBlock block, StorageType storage, BlockScratch scratch)
+    {
+        if (block.Storage != storage && block.Storage != StorageType.Null) throw new ArgumentException($"A block of {block.Storage} values is not one of {storage} values.");
+        if (block.Storage == storage && (block.Encoding == BlockEncoding.Flat || storage == StorageType.Null)) return block;
+        int length = block.Length, words = Masks.Words(length);
+        ulong* valid = scratch.RentPointer<ulong>(words);
+        var validWords = new Span<ulong>(valid, words);
+        ColumnBlock flat = ColumnBlock.Flat(storage, null, block.LoadValid(validWords) ? null : valid, length);
+        // The data buffers of a dictionary are its entries'.
+        ref readonly ColumnBlock values = ref block.Encoding == BlockEncoding.Dictionary ? ref *block.Entries : ref block;
+        flat.Buffers = values.Buffers;
+        flat.BufferCount = values.BufferCount;
+        if (storage == StorageType.Bit)
+        {
+            var bits = new Span<ulong>(flat.Values = scratch.RentPointer<ulong>(words), words);
+            if (block.Storage == StorageType.Null) bits.Clear();
+            else if (block.Encoding == BlockEncoding.Constant) Masks.Fill(bits, length, (block.Bits[0] & 1) != 0);
+            else
+            {
+                bits.Clear();
+                ReadOnlySpan<ulong> entries = values.Bits;
+                for (int row = 0; row < length; row++)
+                {
+                    if (flat.Valid != null && (valid[row >> 6] >> (row & 63) & 1) == 0) continue;
+                    int entry = block.IndexOf(row);
+                    bits[row >> 6] |= (entries[entry >> 6] >> (entry & 63) & 1) << (row & 63);
+                }
+            }
+            return flat;
+        }
+        flat.Values = StorageTypes.Size(storage) switch
+        {
+            1 => Spread<byte>(block, flat.ValidWords, scratch),
+            2 => Spread<ushort>(block, flat.ValidWords, scratch),
+            4 => Spread<uint>(block, flat.ValidWords, scratch),
+            8 => Spread<ulong>(block, flat.ValidWords, scratch),
+            16 => Spread<Int128>(block, flat.ValidWords, scratch),
+            _ => throw Unsupported(storage),
+        };
+        return flat;
+    }
+
+    private static T* Spread<T>(in ColumnBlock block, ReadOnlySpan<ulong> valid, BlockScratch scratch) where T : unmanaged
+    {
+        T* target = scratch.RentPointer<T>(block.Length);
+        var values = new Span<T>(target, block.Length);
+        if (block.Storage == StorageType.Null) values.Clear();
+        else if (block.Encoding == BlockEncoding.Constant) values.Fill(*(T*)block.Values);
+        else
+        {
+            T* entries = (T*)block.Entries->Values;
+            for (int row = 0; row < values.Length; row++)
+                values[row] = valid.IsEmpty || (valid[row >> 6] >> (row & 63) & 1) != 0 ? entries[block.IndexOf(row)] : default;
+        }
+        return target;
+    }
+
+    /// <summary>
+    /// For each row the value (or null) of <paramref name="taken"/> where <paramref name="take"/> has its bit, else that
+    /// of <paramref name="other"/>: a flat block of <paramref name="storage"/>. Both blocks have as many rows.
+    /// </summary>
+    public static ColumnBlock Choose(ReadOnlySpan<ulong> take, in ColumnBlock taken, in ColumnBlock other, StorageType storage, BlockScratch scratch)
+    {
+        int length = taken.Length, words = Masks.Words(length);
+        if (other.Length != length) throw new ArgumentException($"Blocks of {length} and {other.Length} rows.");
+        if (storage == StorageType.Null) return ColumnBlock.Nulls(length);
+        take = take[..words];
+        ColumnBlock a = Flatten(taken, storage, scratch), b = Flatten(other, storage, scratch);
+        ColumnBlock result = ColumnBlock.Flat(storage, null, null, length);
+        if (a.Valid != null || b.Valid != null)
+        {
+            result.Valid = scratch.RentPointer<ulong>(words);
+            for (int w = 0; w < words; w++)
+            {
+                ulong rows = w == words - 1 ? Masks.LastWord(length) : ulong.MaxValue;
+                result.Valid[w] = (a.Valid != null ? a.Valid[w] : rows) & take[w] | (b.Valid != null ? b.Valid[w] : rows) & ~take[w];
+            }
+        }
+        if (storage == StorageType.Bit)
+        {
+            ulong* bits = scratch.RentPointer<ulong>(words);
+            for (int w = 0; w < words; w++) bits[w] = a.Bits[w] & take[w] | b.Bits[w] & ~take[w];
+            result.Values = bits;
+            return result;
+        }
+        if (storage == StorageType.Views) return Views(take, a, b, result, scratch);
+        result.Values = StorageTypes.Size(storage) switch
+        {
+            1 => Pick<byte>(take, a, b, scratch),
+            2 => Pick<ushort>(take, a, b, scratch),
+            4 => Pick<uint>(take, a, b, scratch),
+            8 => Pick<ulong>(take, a, b, scratch),
+            16 => Pick<Int128>(take, a, b, scratch),
+            _ => throw Unsupported(storage),
+        };
+        return result;
+    }
+
+    private static T* Pick<T>(ReadOnlySpan<ulong> take, in ColumnBlock a, in ColumnBlock b, BlockScratch scratch) where T : unmanaged
+    {
+        T* target = scratch.RentPointer<T>(a.Length), x = (T*)a.Values, y = (T*)b.Values;
+        for (int row = 0; row < a.Length; row++) target[row] = (take[row >> 6] >> (row & 63) & 1) != 0 ? x[row] : y[row];
+        return target;
+    }
+
+    // Views of both blocks over the data buffers of both: those of `a` come after those of `b`, its long views renumbered.
+    private static ColumnBlock Views(ReadOnlySpan<ulong> take, in ColumnBlock a, in ColumnBlock b, ColumnBlock result, BlockScratch scratch)
+    {
+        int length = a.Length;
+        Int128* target = Pick<Int128>(take, a, b, scratch);
+        result.Values = target;
+        result.BufferCount = a.BufferCount + b.BufferCount;
+        result.Buffers = scratch.RentPointer<BytesBuffer>(result.BufferCount);
+        var buffers = new Span<BytesBuffer>(result.Buffers, result.BufferCount);
+        b.DataBuffers.CopyTo(buffers);
+        a.DataBuffers.CopyTo(buffers[b.BufferCount..]);
+        if (a.BufferCount == 0 || b.BufferCount == 0) return result;
+        ReadOnlySpan<ulong> valid = result.ValidWords;
+        for (int w = 0; w < take.Length; w++)
+        {
+            // Null views may hold anything: they are left alone.
+            for (ulong rows = valid.IsEmpty ? take[w] : take[w] & valid[w]; rows != 0; rows &= rows - 1)
+            {
+                int* view = (int*)(target + ((w << 6) + BitOperations.TrailingZeroCount(rows)));
+                if (view[0] > BytesTests.MaxInline) view[2] += b.BufferCount;
+            }
+        }
+        return result;
+    }
+
+    /// <summary>The <paramref name="kept"/> rows of <paramref name="block"/> that <paramref name="keep"/> has the bits of, in order; the encoding stays.</summary>
+    public static ColumnBlock Compact(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch)
+    {
+        ColumnBlock result = block;
+        result.Length = kept;
+        if (kept == block.Length || block.Encoding == BlockEncoding.Constant || block.Storage == StorageType.Null) return result;
+        int length = block.Length;
+        keep = keep[..Masks.Words(length)];
+        if (block.Valid != null)
+        {
+            result.Valid = Bits(block.ValidWords, keep, length, kept, scratch, out int valid);
+            if (valid == kept) result.Valid = null;
+        }
+        result.Values = block.Encoding == BlockEncoding.Dictionary ? Values<uint>(block.Values, keep, length, kept, scratch)
+            : block.Storage == StorageType.Bit ? Bits(block.Bits, keep, length, kept, scratch, out _)
+            : StorageTypes.Size(block.Storage) switch
+            {
+                1 => Values<byte>(block.Values, keep, length, kept, scratch),
+                2 => Values<ushort>(block.Values, keep, length, kept, scratch),
+                4 => Values<uint>(block.Values, keep, length, kept, scratch),
+                8 => Values<ulong>(block.Values, keep, length, kept, scratch),
+                16 => Values<Int128>(block.Values, keep, length, kept, scratch),
+                _ => throw Unsupported(block.Storage),
+            };
+        return result;
+    }
+
+    private static T* Values<T>(void* values, ReadOnlySpan<ulong> keep, int length, int kept, BlockScratch scratch) where T : unmanaged
+    {
+        T* target = scratch.RentPointer<T>(kept);
+        MaskCompact.Values(new ReadOnlySpan<T>(values, length), keep, default, length, new Span<T>(target, kept));
+        return target;
+    }
+
+    private static ulong* Bits(ReadOnlySpan<ulong> bits, ReadOnlySpan<ulong> keep, int length, int kept, BlockScratch scratch, out int set)
+    {
+        ulong* target = scratch.RentPointer<ulong>(Masks.Words(kept));
+        set = MaskCompact.Bits(bits, keep, length, new Span<ulong>(target, Masks.Words(kept)));
+        return target;
+    }
+
+    private static InvalidOperationException Unsupported(StorageType storage) => new($"No kernel for a block of {storage} values.");
+}

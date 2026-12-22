@@ -1,0 +1,38 @@
+# Kaminari.Sazanami.Blocks
+
+Columns of a few thousand rows as plain structs over native memory: what the expression and filter programs compute on,
+and what the query engine passes from step to step. A block says how its values are stored, never which Arrow type they
+are of: that is known once, when a program is compiled. Look here before slicing Arrow arrays in a loop, or writing a
+kernel that must handle offsets, dictionaries and constants itself.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| A run of rows of a column: values, validity, and strings of any layout | `ColumnBlock` |
+| How an Arrow type is stored, and whether a block can hold it | `StorageTypes` (`TryOf`, `Of`, `Size`) |
+| The columns of a batch read as blocks, a run of rows at a time | `ArrowBlocks` (`Open`, `Block`, `OpenAll`) |
+| Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
+| A block made flat; rows chosen from two blocks; rows compacted by a mask | `BlockKernels` (`Flatten`, `Choose`, `Compact`) |
+| Blocks gathered into Arrow batches of a schema | `BlockAppender` (`Append`, `Take`) |
+
+## ColumnBlock
+
+* **Encodings:** `Flat` holds a value per row; `Constant` one value for every row; `Dictionary` a 32-bit index per row
+  into `Entries`, a flat block. `IndexOf(row)` gives the place of a row's value in any of them.
+* **Validity** is 64-bit words, bit `i % 64` of word `i / 64`; a null pointer means every row is valid. The bits past the
+  last row are clear, as in the masks of `Filters`.
+* **Null slots hold anything.** A kernel may compute on a null's number, but must not follow a null's view into a data
+  buffer.
+* **A block owns nothing.** Its memory is the batch's (`ArrowBlocks`) or a `BlockScratch`'s: it is gone once that batch
+  is disposed or that scratch reset.
+* `EntriesId` is a number of its own for each dictionary read: what was computed on the entries for one block holds for
+  every other block with the same number (`FilterProgram.State`).
+
+## Reading and writing batches
+
+* **`ArrowBlocks.Open`** checks the arrays' buffers against their lengths once, so that cutting blocks need not. With
+  `views: true` strings and binaries of every layout come as views, which is what `BlockKernels` works on.
+* Nothing is copied where the layout allows it; validity and booleans that do not start on a word are shifted into the
+  scratch, as are dictionary indices of other widths.
+* **`BlockAppender`** always copies: the batch it gives owns its memory, whatever became of the blocks.

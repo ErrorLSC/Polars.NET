@@ -1,5 +1,6 @@
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;

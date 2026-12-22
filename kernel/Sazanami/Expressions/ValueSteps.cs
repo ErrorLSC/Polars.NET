@@ -4,54 +4,18 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Sazanami.Expressions;
 
-/// <summary>
-/// The native scratch memory of one evaluation (computed values, validity masks): blocks of
-/// <see cref="NativeMemoryPool"/>, freed together on <see cref="Dispose"/> unless taken out (<see cref="Detach"/>) to
-/// become the buffers of a result.
-/// </summary>
-internal sealed unsafe class ValueScratch : IDisposable
-{
-    private readonly List<nint> _blocks = [];
-
-    /// <summary>A block of <paramref name="count"/> values, contents undefined.</summary>
-    public Span<T> Rent<T>(int count) where T : unmanaged
-    {
-        byte* block = NativeMemoryPool.Alloc(Math.Max(1L, (long)count * sizeof(T)));
-        _blocks.Add((nint)block);
-        return new Span<T>(block, count);
-    }
-
-    /// <summary>A mask of <paramref name="length"/> rows, contents undefined.</summary>
-    public Span<ulong> RentMask(int length) => Rent<ulong>(Masks.Words(length));
-
-    /// <summary>Takes the block starting at <paramref name="first"/> out of the scratch (its memory is then the caller's to free); false when no block starts there.</summary>
-    public bool Detach(void* first)
-    {
-        int at = _blocks.IndexOf((nint)first);
-        if (at < 0) return false;
-        _blocks.RemoveAt(at);
-        return true;
-    }
-
-    public void Dispose()
-    {
-        foreach (nint block in _blocks) NativeMemoryPool.Free((void*)block);
-        _blocks.Clear();
-    }
-}
-
-/// <summary>The batch an evaluation reads: its columns (arrays of <see cref="Length"/> rows), and the scratch it computes into.</summary>
+/// <summary>The rows an evaluation reads: its columns (blocks of <see cref="Length"/> rows), and the scratch it computes into.</summary>
 internal readonly ref struct ValueContext
 {
-    private readonly ReadOnlySpan<IArrowArray> _columns;
-    private readonly ArrayData? _single;
+    private readonly ReadOnlySpan<ColumnBlock> _columns;
+    private readonly bool _single;
 
-    public ValueContext(ReadOnlySpan<IArrowArray> columns, int length, ValueScratch scratch)
+    public ValueContext(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
     {
         _columns = columns;
         Length = length;
@@ -59,18 +23,19 @@ internal readonly ref struct ValueContext
     }
 
     /// <summary>A context whose every column is <paramref name="single"/>: an expression of one column, evaluated on its values (a dictionary's entries among them).</summary>
-    public ValueContext(ArrayData single, int length, ValueScratch scratch)
+    public ValueContext(in ColumnBlock single, BlockScratch scratch)
     {
-        _single = single;
-        Length = length;
+        _columns = new ReadOnlySpan<ColumnBlock>(in single);
+        _single = true;
+        Length = single.Length;
         Scratch = scratch;
     }
 
     public int Length { get; }
 
-    public ValueScratch Scratch { get; }
+    public BlockScratch Scratch { get; }
 
-    public ArrayData Data(int column) => _single ?? _columns[column].Data;
+    public ref readonly ColumnBlock Column(int column) => ref _columns[_single ? 0 : column];
 }
 
 /// <summary>A compiled value expression (see <see cref="ValueNode"/>): its type, and the columns it reads.</summary>
@@ -83,6 +48,9 @@ internal abstract class ValueStep(IArrowType type)
 
     /// <summary>The values of the context's rows as the data of an Arrow array of <see cref="Type"/>, its buffers native memory of its own.</summary>
     public abstract ArrayData EvaluateArray(in ValueContext context);
+
+    /// <summary>The values of the context's rows as a flat block, over the context's scratch or a column's own values.</summary>
+    public abstract ColumnBlock EvaluateBlock(in ValueContext context);
 }
 
 /// <summary>A compiled value expression whose values are stored as <typeparamref name="T"/>.</summary>
@@ -106,10 +74,21 @@ internal abstract class ValueStep<T>(IArrowType type) : ValueStep(type) where T 
         int nulls = length - Masks.Count(valid);
         return new ArrayData(Type, length, nulls, 0, [ValueProgram.Own(context.Scratch, MemoryMarshal.AsBytes((ReadOnlySpan<ulong>)valid)), data]);
     }
+
+    public sealed override unsafe ColumnBlock EvaluateBlock(in ValueContext context)
+    {
+        // Every span here is native memory (scratch, or a block's values): its address holds.
+        Span<ulong> valid = context.Scratch.RentMask(context.Length);
+        ReadOnlySpan<T> values = Evaluate(context, valid, out bool allValid);
+        return ColumnBlock.Flat(s_storage, Unsafe.AsPointer(ref MemoryMarshal.GetReference(values)),
+            allValid ? null : (ulong*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(valid)), context.Length);
+    }
+
+    private static readonly StorageType s_storage = StorageTypes.Of<T>();
 }
 
 /// <summary>The values of a column; a dictionary's are looked up per row.</summary>
-internal sealed class ColumnStep<T>(int column, IArrowType type) : ValueStep<T>(type) where T : unmanaged, INumber<T>
+internal sealed unsafe class ColumnStep<T>(int column, IArrowType type) : ValueStep<T>(type) where T : unmanaged, INumber<T>
 {
     public int Column { get; } = column;
 
@@ -117,51 +96,30 @@ internal sealed class ColumnStep<T>(int column, IArrowType type) : ValueStep<T>(
 
     public override ReadOnlySpan<T> Evaluate(in ValueContext context, Span<ulong> valid, out bool allValid)
     {
-        ArrayData data = context.Data(Column);
+        ref readonly ColumnBlock block = ref context.Column(Column);
         int length = context.Length;
-        if (data.DataType is NullType)
+        if (block.Encoding == BlockEncoding.Flat && block.Storage != StorageType.Null)
         {
-            // Null on every row (an Arrow null array has no buffers at all).
-            Masks.Fill(valid, length, false);
-            allValid = false;
-            Span<T> zeros = context.Scratch.Rent<T>(length);
-            zeros.Clear();
-            return zeros;
-        }
-        if (data.Dictionary is not { } dictionary)
-        {
-            allValid = !ValueTypes.HasNulls(data);
-            if (!allValid) Masks.Load(data.Buffers[0].Span, data.Offset, length, valid);
-            return ValueTypes.Values<T>(data, length);
+            allValid = block.Valid == null;
+            if (!allValid) block.ValidWords.CopyTo(valid);
+            return block.As<T>();
         }
         Span<T> values = context.Scratch.Rent<T>(length);
-        if (ValueTypes.HasNulls(data)) Masks.Load(data.Buffers[0].Span, data.Offset, length, valid);
-        else Masks.Fill(valid, length, true);
-        ReadOnlySpan<T> entries = ValueTypes.Values<T>(dictionary, dictionary.Length);
-        Span<ulong> entryValid = default;
-        if (ValueTypes.HasNulls(dictionary))
+        if (block.Encoding == BlockEncoding.Dictionary && block.Entries->Storage != StorageType.Null)
         {
-            entryValid = context.Scratch.RentMask(dictionary.Length);
-            Masks.Load(dictionary.Buffers[0].Span, dictionary.Offset, dictionary.Length, entryValid);
+            if (block.Valid == null) Masks.Fill(valid, length, true);
+            else block.ValidWords.CopyTo(valid);
+            Gather(new ReadOnlySpan<int>(block.Values, length), block.Entries->As<T>(), block.Entries->ValidWords, values, valid);
+            allValid = Masks.IsFull(valid, length);
+            return values;
         }
-        switch (((DictionaryType)data.DataType).IndexType)
-        {
-            case Int8Type: Gather(ValueTypes.Values<sbyte>(data, length), entries, entryValid, values, valid); break;
-            case UInt8Type: Gather(ValueTypes.Values<byte>(data, length), entries, entryValid, values, valid); break;
-            case Int16Type: Gather(ValueTypes.Values<short>(data, length), entries, entryValid, values, valid); break;
-            case UInt16Type: Gather(ValueTypes.Values<ushort>(data, length), entries, entryValid, values, valid); break;
-            case Int32Type: Gather(ValueTypes.Values<int>(data, length), entries, entryValid, values, valid); break;
-            case UInt32Type: Gather(ValueTypes.Values<uint>(data, length), entries, entryValid, values, valid); break;
-            case Int64Type: Gather(ValueTypes.Values<long>(data, length), entries, entryValid, values, valid); break;
-            case UInt64Type: Gather(ValueTypes.Values<ulong>(data, length), entries, entryValid, values, valid); break;
-            default: throw new ArgumentException($"Dictionary indices of type {((DictionaryType)data.DataType).IndexType.Name} are not supported.");
-        }
-        allValid = Masks.IsFull(valid, length);
+        allValid = block.LoadValid(valid);
+        if (allValid && length > 0) values.Fill(*(T*)block.Values);
+        else values.Clear(); // null on every row
         return values;
 
         // The entry of each valid row (a null entry makes the row null); null rows get zero.
-        static void Gather<TIndex>(ReadOnlySpan<TIndex> indices, ReadOnlySpan<T> entries, ReadOnlySpan<ulong> entryValid, Span<T> values, Span<ulong> valid)
-            where TIndex : unmanaged, IBinaryInteger<TIndex>
+        static void Gather(ReadOnlySpan<int> indices, ReadOnlySpan<T> entries, ReadOnlySpan<ulong> entryValid, Span<T> values, Span<ulong> valid)
         {
             int length = indices.Length;
             for (int w = 0, words = Masks.Words(length); w < words; w++)
@@ -175,10 +133,10 @@ internal sealed class ColumnStep<T>(int column, IArrowType type) : ValueStep<T>(
                         values[first + k] = T.Zero;
                         continue;
                     }
-                    ulong entry = ulong.CreateTruncating(indices[first + k]);
-                    if (entry >= (ulong)entries.Length) throw new InvalidDataException($"Dictionary index {indices[first + k]} is past its {entries.Length} entries.");
-                    values[first + k] = entries[(int)entry];
-                    if (!entryValid.IsEmpty && (entryValid[(int)(entry >> 6)] >> (int)(entry & 63) & 1) == 0) word &= ~(1UL << k);
+                    int entry = indices[first + k];
+                    if ((uint)entry >= (uint)entries.Length) throw ColumnBlock.PastEntries((uint)entry, entries.Length);
+                    values[first + k] = entries[entry];
+                    if (!entryValid.IsEmpty && (entryValid[entry >> 6] >> (entry & 63) & 1) == 0) word &= ~(1UL << k);
                 }
                 valid[w] = word;
             }
