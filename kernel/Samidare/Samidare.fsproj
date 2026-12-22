@@ -9,6 +9,8 @@
     <RootNamespace>Kaminari.Samidare</RootNamespace>
     <Authors>ErrorLSC</Authors>
     <Description>The query compiler of the Kaminari projects.</Description>
+    <PackageTags>linq;sql;query-compiler;query-optimizer;expression-trees</PackageTags>
+    <PackageReadmeSource>$(MSBuildThisFileDirectory)PACKAGE.md</PackageReadmeSource>
     <RepositoryUrl>https://github.com/ErrorLSC/Polars.NET</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>

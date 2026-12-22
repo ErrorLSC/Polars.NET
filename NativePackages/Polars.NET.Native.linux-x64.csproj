@@ -9,6 +9,7 @@
     <Authors>ErrorLSC</Authors>
     <Description>Linux glibc x64 native binaries for Polars.NET.</Description>
     <PackageTags>polars;native;linux-x64</PackageTags>
+    <PackageReadmeSource>$(MSBuildThisFileDirectory)PACKAGE.md</PackageReadmeSource>
     <RepositoryUrl>https://github.com/ErrorLSC/Polars.NET</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>

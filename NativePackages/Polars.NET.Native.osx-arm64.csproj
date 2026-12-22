@@ -7,8 +7,9 @@
     
     <PackageId>Polars.NET.Native.osx-arm64</PackageId>
     <Authors>ErrorLSC</Authors>
-    <Description>Windows x64 native binaries for Polars.NET.</Description>
+    <Description>macOS arm64 (Apple silicon) native binaries for Polars.NET.</Description>
     <PackageTags>polars;native;osx-arm64</PackageTags>
+    <PackageReadmeSource>$(MSBuildThisFileDirectory)PACKAGE.md</PackageReadmeSource>
     <RepositoryUrl>https://github.com/ErrorLSC/Polars.NET</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>

@@ -17,6 +17,8 @@
     <RootNamespace>Kaminari.Sazanami</RootNamespace>
     <Authors>ErrorLSC</Authors>
     <Description>Shared infrastructure for the Kaminari projects.</Description>
+    <PackageTags>apache-arrow;native-memory;simd;compression;encoding</PackageTags>
+    <PackageReadmeSource>$(MSBuildThisFileDirectory)PACKAGE.md</PackageReadmeSource>
     <RepositoryUrl>https://github.com/ErrorLSC/Polars.NET</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>

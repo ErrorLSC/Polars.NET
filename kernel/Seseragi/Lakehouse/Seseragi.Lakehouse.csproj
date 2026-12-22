@@ -15,6 +15,8 @@
     <RootNamespace>Kaminari.Seseragi.Lakehouse</RootNamespace>
     <Authors>ErrorLSC</Authors>
     <Description>Managed lakehouse table format kernels (Delta Lake, Iceberg) and their catalog clients for the Kaminari projects.</Description>
+    <PackageTags>delta-lake;iceberg;lakehouse;unity-catalog;apache-arrow</PackageTags>
+    <PackageReadmeSource>$(MSBuildThisFileDirectory)PACKAGE.md</PackageReadmeSource>
     <RepositoryUrl>https://github.com/ErrorLSC/Polars.NET</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>

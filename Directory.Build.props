@@ -5,6 +5,10 @@
     <Authors>ErrorLSC</Authors>
     <RepositoryUrl>https://github.com/ErrorLSC/Polars.NET</RepositoryUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <!-- The README nuget.org shows: the repository's, unless a project names its own (a short PACKAGE.md; only absolute
+         links work there). -->
+    <PackageReadmeSource>$(RepoRoot)README.md</PackageReadmeSource>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
   <!-- C# 14 for every C# project (net8 targets included: the features used are compiler-only). Pinned, not latest,
@@ -41,6 +45,6 @@
 
   <ItemGroup>
     <None Include="$(RepoRoot)THIRD_PARTY_LICENSES.html" Pack="true" PackagePath="\" />
-    <None Include="$(RepoRoot)README.md" Pack="true" PackagePath="\" />
+    <None Include="$(PackageReadmeSource)" Pack="true" PackagePath="\README.md" />
   </ItemGroup>
 </Project>
