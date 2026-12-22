@@ -10,6 +10,16 @@
 
 * The new optional parameter changes the signatures of these methods: code compiles as before (a `cancellationToken` passed by position needs its name), assemblies built against 1.2 must be rebuilt.
 
+## CSV and JSON
+
+### Changed
+
+* The error of a value that does not fit its inferred type, from `ReadCsv` and `ScanCsv`, suggests their own parameters (`dtypeOverride`, `inferSchemaLength`); it named the options of `Kaminari.Seseragi.Files`.
+
+### Fixed
+
+* `CsvWriter.Write` / `WriteAsync` and `JsonWriter.Write` / `WriteAsync` to a path (`Kaminari.Seseragi.Files`) delete the partial file when writing fails, as the other formats do. They left the rows written so far, which read as a complete file.
+
 # Polars.NET 1.2.1 Release Note
 
 ![icon](assets/icon_lite.png)

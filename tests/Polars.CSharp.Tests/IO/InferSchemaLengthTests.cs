@@ -22,10 +22,13 @@ public class InferSchemaLengthTests
         // own exception (relayed through the engine).
         Exception scanned = Assert.Throws<Kaminari.Seseragi.Files.Csv.CsvValueException>(() => LazyFrame.ScanCsv(csv.Path).Collect());
         Exception read = Assert.Throws<Kaminari.Seseragi.Files.Csv.CsvValueException>(() => DataFrame.ReadCsv(csv.Path));
-        foreach (var e in new[] { scanned, read })
+        Exception bytes = Assert.Throws<Kaminari.Seseragi.Files.Csv.CsvValueException>(() => DataFrame.ReadCsv(File.ReadAllBytes(csv.Path)));
+        foreach (var e in (Exception[])[scanned, read, bytes])
         {
             Assert.Contains("'8.1'", e.Message);
             Assert.Contains("first 100 rows", e.Message);
+            // The fixes by the names of these methods' parameters, not of the reader's options.
+            Assert.Contains("give the column its type in dtypeOverride, or a larger inferSchemaLength)", e.Message);
         }
     }
 

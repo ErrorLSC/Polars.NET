@@ -159,6 +159,9 @@ public sealed record CsvReadOptions
     /// </summary>
     internal Reading.CsvDatasetColumns? Dataset { get; init; }
 
+    /// <summary>What errors call the options they suggest (a caller that offers them under other names gives its own).</summary>
+    internal Reading.CsvOptionNames Names { get; init; } = new(nameof(SchemaOverrides), nameof(InferSchemaLength));
+
     /// <summary>
     /// Rows of a type (<see cref="CsvReader{T}"/>): the given schema's (or the dataset's) columns are members, which the
     /// header names exactly or ignoring case; the file's other columns are passed over (not read); a member the header

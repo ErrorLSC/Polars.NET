@@ -5,6 +5,7 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Csv.Reading;
 using Kaminari.Seseragi.Files.IO;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
@@ -195,7 +196,11 @@ public static class ManagedCsv
         IgnoreErrors = a.IgnoreErrors,
         MaxDegreeOfParallelism = Threads(a),
         LeaveOpen = true,
+        Names = PublicNames,
     };
+
+    // ReadCsv's and ScanCsv's parameters (C# and F# name them alike).
+    private static readonly CsvOptionNames PublicNames = new("dtypeOverride", "inferSchemaLength");
 
     private static long Count(ulong n) => (long)Math.Min(n, long.MaxValue);
 

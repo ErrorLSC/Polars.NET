@@ -17,9 +17,12 @@ namespace Kaminari.Seseragi.Files.Csv.Reading;
 /// <summary>A value its column refused: the column, the field's text and why (the reader adds the row and line).</summary>
 internal sealed record CsvValueError(string Column, string Value, string Message);
 
+/// <summary>The names of the options an error suggests: a column's type given, more records inferred from.</summary>
+internal sealed record CsvOptionNames(string SchemaOverrides, string InferSchemaLength);
+
 /// <summary>How fields become values, the same for every column: nulls, booleans and number forms.</summary>
 internal sealed class CsvValueRules(CsvTokenizer tokenizer, bool missingIsNull, bool ignoreErrors, byte[][] nullValues, byte[][] trueValues,
-    byte[][] falseValues, bool decimalComma, byte[]? thousands, CsvCharset charset)
+    byte[][] falseValues, bool decimalComma, byte[]? thousands, CsvCharset charset, CsvOptionNames names)
 {
     /// <summary>How the unit's bytes become text.</summary>
     public CsvCharset Charset { get; } = charset;
@@ -34,6 +37,9 @@ internal sealed class CsvValueRules(CsvTokenizer tokenizer, bool missingIsNull, 
 
     /// <summary>The thousands separator's UTF-8 bytes, or null.</summary>
     public byte[]? Thousands { get; } = thousands;
+
+    /// <summary>What errors call the options they suggest.</summary>
+    public CsvOptionNames Names { get; } = names;
 
     /// <summary>Whether numbers need rewriting before they are parsed (a decimal comma, groups).</summary>
     public bool RewritesNumbers => DecimalComma || Thousands is not null;
@@ -196,7 +202,7 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
         }
         string shown = Utf8Text.Shown(text);
         string fixes = hint && InferredFrom > 0
-            ? $" (the column's type was inferred from the first {InferredFrom} rows: give the column its type in SchemaOverrides, or a larger InferSchemaLength)"
+            ? $" (the column's type was inferred from the first {InferredFrom} rows: give the column its type in {Rules.Names.SchemaOverrides}, or a larger {Rules.Names.InferSchemaLength})"
             : "";
         error = new CsvValueError(Name, shown, $"column '{Name}': {why.Replace("{value}", $"'{shown}'")}{fixes}");
         return false;
@@ -713,14 +719,14 @@ internal sealed class DatetimeColumn(NativeColumnBuilder b, string name, CsvValu
                     // R3: a precision problem, named as one, with the fix (for the schema given, or the type inferred).
                     if (!Refused(text, InferredFrom > 0
                         ? $"{{value}} is more precise than the column's unit ({UnitName(type.Unit)}), inferred from the first {InferredFrom} rows: " +
-                          $"give the column a finer unit in SchemaOverrides, e.g. {Finer(type)}, or a larger InferSchemaLength"
+                          $"give the column a finer unit in {Rules.Names.SchemaOverrides}, e.g. {Finer(type)}, or a larger {Rules.Names.InferSchemaLength}"
                         : $"{{value}} is more precise than the column's unit ({UnitName(type.Unit)}): change the given schema to a finer unit, e.g. {Finer(type)}",
                         out error, hint: false)) return r;
                     break;
                 case TemporalOutcome.OutOfRange:
                     if (!Refused(text, InferredFrom > 0
                         ? $"{{value}} is outside the range datetime[{UnitName(type.Unit)}] holds (1677-09-21 to 2262-04-11 in nanoseconds), the unit inferred " +
-                          $"from the first {InferredFrom} rows: give the column a coarser unit in SchemaOverrides, e.g. datetime[μs]"
+                          $"from the first {InferredFrom} rows: give the column a coarser unit in {Rules.Names.SchemaOverrides}, e.g. datetime[μs]"
                         : $"{{value}} is outside the range datetime[{UnitName(type.Unit)}] holds (1677-09-21 to 2262-04-11 in nanoseconds): " +
                           "change the given schema to a coarser unit, e.g. datetime[μs]", out error, hint: false)) return r;
                     break;
