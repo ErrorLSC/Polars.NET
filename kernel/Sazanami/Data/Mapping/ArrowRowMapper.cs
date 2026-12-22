@@ -553,8 +553,18 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             : [.. t.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name)];
     }
 
-    private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding) =>
-        FrameRows.Find(typeof(T)) is Registration<T> { Model: var model } ? model.BuildMapper(schema, folding) : Reflected(schema, folding);
+    private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding)
+    {
+        if (FrameRows.Find(typeof(T)) is Registration<T> { Model: var model }) return model.BuildMapper(schema, folding);
+        try
+        {
+            return Reflected(schema, folding);
+        }
+        catch (Exception e) when (FrameRows.NeedsMark(e))
+        {
+            throw FrameRows.Unmarked(typeof(T), "read", e);
+        }
+    }
 
     /// <summary>The mapper found by reflection, its code compiled here (not cached).</summary>
     internal static CompiledArrowRowMapper<T> Reflected(Schema schema, NullFolding folding)

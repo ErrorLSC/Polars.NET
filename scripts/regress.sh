@@ -9,6 +9,7 @@
 #
 # Unit-test groups (run in parallel, $REGRESS_JOBS at a time):
 #   lakehouse  fsharp  csharp  sazanami  files  config  linq
+#   aot (publishes a small app with Native AOT and runs it)
 #   config is a preset: config-rest, and config-starved-1..4 (Config's StarvedPoolTests in 4 processes, POLARS_TEST_SHARD)
 #   area slices: csharp-delta  fsharp-delta  csharp-iceberg  fsharp-iceberg  (dropped when their whole project runs)
 #   sql slices:  fsharp-sql  linq-sql
@@ -86,6 +87,7 @@ declare -A G=(
     [fsharp]="unit|tests/Polars.FSharp.Tests||F# (all)"
     [csharp]="unit|tests/Polars.CSharp.Tests||C# (all)"
     [sazanami]="unit|tests/Sazanami.Tests||Sazanami"
+    [aot]="unit|tests/Kaminari.Aot.Tests||Native AOT"
     [files]="unit|tests/Seseragi.Files.Tests||Seseragi.Files"
     [config-rest]="unit|tests/Polars.Config.Tests|FullyQualifiedName!~StarvedPoolTests|Config (serial inside)"
     [config-starved-1]="unit|tests/Polars.Config.Tests|FullyQualifiedName~StarvedPoolTests|Config starved pool 1/4"
@@ -117,8 +119,8 @@ declare -A P=(
     [quick]="lakehouse fsharp-delta csharp-delta"
     [delta]="lakehouse fsharp-delta csharp-delta cloud deltalake uc uc-managed fs-contract"
     [iceberg]="lakehouse fsharp-iceberg csharp-iceberg iceberg-rest iceberg-polaris iceberg-path"
-    [unit]="lakehouse fsharp csharp sazanami files config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance"
-    [full]="lakehouse fsharp csharp sazanami files config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
+    [unit]="lakehouse fsharp csharp sazanami files aot config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance"
+    [full]="lakehouse fsharp csharp sazanami files aot config-rest config-starved-1 config-starved-2 config-starved-3 config-starved-4 linq tpch tpcds conformance cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
     [sql]="fsharp-sql linq-sql"
     [tpc]="tpch tpcds conformance"
     [spark]="delta-spark iceberg-spark"
@@ -225,7 +227,8 @@ run() {
     result=$(grep -E "^(Passed|Failed)!" "$logs/$name.log" | tail -1 | sed -E 's/ - [^ ]+\.dll.*//; s/^ +//')
     [ $rc -eq 124 ] && result="TIMEOUT after $limit (look into it: far beyond its usual time)"
     [ -z "$result" ] && result="exit $rc"
-    grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
+    # Not aot: its test process only starts another program, and holds no native buffer of ours.
+    [ "$g" = aot ] || grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
     # Tab-separated: a filter (in the title and the group) may hold '|'.
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" "$(condition "$g")" >"$logs/status/$name"
     echo "== done  $title ($((SECONDS - start)) s): $result"

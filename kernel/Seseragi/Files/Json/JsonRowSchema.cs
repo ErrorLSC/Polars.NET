@@ -13,14 +13,16 @@ namespace Kaminari.Seseragi.Files.Json;
 /// </summary>
 internal static class JsonRowSchema<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>
 {
+    // Both made when asked for, not by the type's initializer, which would wrap the layout's own refusal of T.
+
     /// <summary>The rows' batches as written: the layout's types, GUID and object columns marked.</summary>
-    public static Schema Write { get; } = JsonRowSchema.Of(ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns, write: true);
+    public static Schema Write => field ??= JsonRowSchema.Of(ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns, write: true);
 
     /// <summary>
     /// The columns read for the rows: GUIDs marked, dictionaries keyed by strings as maps, enums named by strings (names
     /// or numbers, as the rows read them).
     /// </summary>
-    public static Schema Read { get; } = JsonRowSchema.Of(ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns, write: false);
+    public static Schema Read => field ??= JsonRowSchema.Of(ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns, write: false);
 }
 
 internal static class JsonRowSchema

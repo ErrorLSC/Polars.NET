@@ -36,6 +36,9 @@ without boxing. Look here before writing a row hydrator, a column reader or an A
 * A type marked `[FrameRow]` is read by code generated at compile time (`Generated/RowModel`), with the same columns,
   values and errors. What decides them is shared: `ColumnsByName` finds a member's column, and the choice of the
   constructor and of the settable members (`ArrowRowMapperHelpers`) is mirrored in the generator's `RowEmitter`.
+* Without dynamic code (Native AOT) a type without generated code may fail to compile its mapper: the failure is a
+  `NotSupportedException` asking for the mark (`FrameRows.Unmarked`). `tests/Kaminari.Aot.Tests` publishes an app and
+  checks both.
 * Mappers are cached by schema signature; `CreateCursor` binds one to a batch. With `ownsBatch`, disposing the cursor
   disposes the batch.
 * **Values that point into the batch** (`Variant`, `Wkb`): `Borrows` says a cursor has them. Disposing the cursor copies

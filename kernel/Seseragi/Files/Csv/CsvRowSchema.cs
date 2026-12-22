@@ -16,15 +16,16 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// </summary>
 internal static class CsvRowSchema<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>
 {
-    private static readonly (Schema? Write, Schema? Read, string? Refusal) Layout = CsvRowSchema.Of(typeof(T), ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns);
+    // Made when asked for, not by the type's initializer, which would wrap the layout's own refusal of T.
+    private static readonly Lazy<(Schema? Write, Schema? Read, string? Refusal)> Layout = new(static () => CsvRowSchema.Of(typeof(T), ArrowRowBuilder<T>.Schema, ArrowRowBuilder<T>.Columns));
 
     /// <summary>The rows' batches as written: the layout's types, GUIDs and decimals marked.</summary>
     /// <exception cref="NotSupportedException">A member CSV cannot hold.</exception>
-    public static Schema Write => Layout.Write ?? throw new NotSupportedException(Layout.Refusal);
+    public static Schema Write => Layout.Value.Write ?? throw new NotSupportedException(Layout.Value.Refusal);
 
     /// <summary>The columns read for the rows: GUIDs marked, enums as their member names (strings).</summary>
     /// <exception cref="NotSupportedException">A member CSV cannot hold.</exception>
-    public static Schema Read => Layout.Read ?? throw new NotSupportedException(Layout.Refusal);
+    public static Schema Read => Layout.Value.Read ?? throw new NotSupportedException(Layout.Value.Refusal);
 }
 
 internal static class CsvRowSchema

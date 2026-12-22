@@ -133,7 +133,18 @@ public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAcces
             columns.SelectMany((c, i) => RowLayout.MapPaths(c, schema.FieldsList[i].Name)).ToFrozenSet();
 
         /// <summary>The plan of the code generated for <typeparamref name="T"/>, else the reflected one.</summary>
-        public static RowPlan Create() => Generated() ?? Reflected();
+        public static RowPlan Create()
+        {
+            if (Generated() is { } generated) return generated;
+            try
+            {
+                return Reflected();
+            }
+            catch (Exception e) when (FrameRows.NeedsMark(e))
+            {
+                throw FrameRows.Unmarked(typeof(T), "written", e);
+            }
+        }
 
         /// <summary>The plan of the code generated for a type marked <see cref="FrameRowAttribute"/>; null for any other.</summary>
         public static RowPlan? Generated() =>

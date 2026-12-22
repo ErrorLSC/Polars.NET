@@ -9,6 +9,8 @@
   <Folder Name="/tests/">
     <Project Path="tests/Sazanami.Tests/Sazanami.Tests.csproj" />
     <Project Path="tests/Polars.TestSupport/Polars.TestSupport.csproj" />
+    <Project Path="tests/Kaminari.Aot.App/Kaminari.Aot.App.csproj" />
+    <Project Path="tests/Kaminari.Aot.Tests/Kaminari.Aot.Tests.csproj" />
   </Folder>
   <Project Path="api/Polars.CSharp/Polars.CSharp.csproj" />
   <Project Path="tests/Polars.FSharp.Nullness.Tests/Polars.FSharp.Nullness.Tests.fsproj" />

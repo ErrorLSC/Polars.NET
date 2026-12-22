@@ -10,6 +10,22 @@
 
 * The new optional parameter changes the signatures of these methods: code compiles as before (a `cancellationToken` passed by position needs its name), assemblies built against 1.2 must be rebuilt.
 
+## Rows of your types
+
+### New
+
+* `[FrameRow]` (namespace `Kaminari.Sazanami`) on a C# record, class or struct has the code that writes and reads its rows generated at compile time, for `DataFrame.From`, `Rows<T>` and the typed readers and writers of `Kaminari.Seseragi.Files`. Columns, values and errors stay the same. The first row of each further type written and read takes about 1 ms instead of 6. Types within the marked one are followed; a type or member that is not supported is a compile error saying what to do. Types without the mark work as before.
+* Marked types work under Native AOT with the typed readers and writers of `Kaminari.Seseragi.Files`; writing typed rows failed there. Unmarked ones that cannot be handled there are refused with an error asking for the mark.
+
+### Changed
+
+* Rows with lists are read faster, marked or not: a `List<T>` of two records takes about half the time and a fifth less memory.
+
+### Fixed
+
+* `[Geometry]` without a CRS on a member of a row type threw a `NullReferenceException`.
+* Typed CSV and JSON readers and writers threw a `TypeInitializationException` for a row type that cannot be laid out (one that contains itself); they throw the `NotSupportedException` that names the reason.
+
 ## Seseragi.Files
 
 ### New

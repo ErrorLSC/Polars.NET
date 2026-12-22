@@ -35,6 +35,9 @@ ParquetWriter.Write("trades.parquet", csv.Schema, csv.ReadBatches().DisposeEach(
 public record Trade(int Id, string Symbol, double Price);
 ```
 
+Mark a row type `[FrameRow]` (namespace `Kaminari.Sazanami`) to have the code reading and writing it generated at compile
+time: the first use is faster, and typed rows work under Native AOT.
+
 ## Links
 
 * Documentation: <https://errorlsc.github.io/Polars.NET>

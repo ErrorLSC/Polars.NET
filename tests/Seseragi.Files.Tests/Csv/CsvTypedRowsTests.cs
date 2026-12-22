@@ -48,6 +48,19 @@ public sealed class CsvTypedRowsTests : IDisposable
         return stream.ToArray();
     }
 
+    public sealed record Endless(int Id, Endless? Next);
+
+    /// <summary>The layout's refusal of a type comes as it is, each time.</summary>
+    [Fact]
+    public void RowsWithoutALayout_AreRefusedByName()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.Contains("Endless contains itself", Assert.Throws<NotSupportedException>(() => Written<Endless>([])).Message);
+            Assert.Contains("Endless contains itself", Assert.Throws<NotSupportedException>(() => Kaminari.Seseragi.Files.Json.JsonWriter<Endless>.Create(Stream.Null)).Message);
+        }
+    }
+
     // ---------------------------------------------------------------- round trips
 
     [Fact]

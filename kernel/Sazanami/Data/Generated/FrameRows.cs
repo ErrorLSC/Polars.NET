@@ -78,6 +78,18 @@ public static class FrameRows
     private static ColumnAccessor Open<T>(Field field, bool foldNulls) =>
         field.DataType is NullType && typeof(T) != typeof(Variant) && typeof(T) != typeof(Wkb) ? new NullAccessor<T>() : ColumnAccessorFactory.Create(field, typeof(T), foldNulls);
 
+    /// <summary>
+    /// Whether <paramref name="failure"/> of a type without generated code comes of there being no dynamic code (Native AOT):
+    /// an <see cref="InvalidOperationException"/> is about the columns, which no mark mends.
+    /// </summary>
+    internal static bool NeedsMark(Exception failure) => !RuntimeFeature.IsDynamicCodeSupported && failure is not InvalidOperationException;
+
+    /// <summary>The refusal of such a type, naming the mark that gives it generated code.</summary>
+    internal static NotSupportedException Unmarked(Type type, string done, Exception failure) =>
+        new($"Rows of type {type.Name} cannot be {done} by reflection here: this app runs without dynamic code (Native AOT). "
+            + "Mark the type [FrameRow] (namespace Kaminari.Sazanami) to have its code generated at compile time; "
+            + "in place of an anonymous type, a tuple or a collection, use a record of your own, so marked.", failure);
+
     /// <summary>The generated code of <paramref name="type"/>, or null when it has none.</summary>
     internal static Registration? Find(Type type)
     {

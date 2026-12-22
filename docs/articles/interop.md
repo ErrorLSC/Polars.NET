@@ -79,6 +79,28 @@ using DataFrame allOrders = topOrders.AsQueryable<Order>()
 IEnumerable<Order> orders = df.AsEnumerable<Order>();
 ```
 
+### Row Types with Generated Code (`[FrameRow]`)
+
+Rows of your types are read and written through reflection and code compiled when a type is first used. Mark a type `[FrameRow]` and a source generator writes that code when your project is built instead. The columns, values and errors are the same; the first use of a type is faster, and it works under Native AOT, where there is no code to compile at run time.
+
+```csharp
+using Kaminari.Sazanami;
+using Polars.CSharp;
+
+using var df = DataFrame.From<Order>([new(1, new("Ada", "Oslo"), ["new", "paid"]), new(2, null, [])]);
+foreach (Order order in df.Rows<Order>()) Console.WriteLine($"{order.Id}: {order.Buyer?.Name}, {order.Tags.Count} tags");
+
+[FrameRow]
+record Order(int Id, Customer? Buyer, List<string> Tags);
+
+record Customer(string Name, string City);
+```
+
+* Mark the type of the rows only; types within it (`Customer`) are followed. `partial` is not needed.
+* Records, classes and structs work, with nested ones, enums, nullable values, collections and dictionaries. A type the generator cannot handle (generic, private, recursive, or with a tuple or F# type as a member) is a compile error naming the member and what to do: `KFR001` for the type, `KFR002` for a member.
+* It is for C#. F# records, anonymous types and tuples are read and written by reflection, as every type without the mark.
+* With `Kaminari.Seseragi.Files` under Native AOT, mark the types of your rows: without it, writing them is refused with an error that names the type, and reading works for types of plain values at most.
+
 ---
 
 ## 3. Apache Arrow Integration (`Apache.Arrow`)
