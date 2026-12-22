@@ -40,6 +40,13 @@
     <InternalsVisibleTo Include="Polars.TestSupport" />
   </ItemGroup>
 
+  <!-- The source generator of [FrameRow], packed for the compiler. It reaches the users of every package above this
+       one: the SDK takes the analyzers of all packages of a project, also of those it only depends on. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Sazanami.Generators\Sazanami.Generators.csproj" ReferenceOutputAssembly="false" />
+    <None Include="..\Sazanami.Generators\bin\$(Configuration)\netstandard2.0\Kaminari.Sazanami.Generators.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Apache.Arrow" Version="23.0.0" />
     <PackageReference Include="System.Numerics.Tensors" Version="10.0.5" />

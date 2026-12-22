@@ -18,6 +18,8 @@ query IR (`Samidare`) and the engine binding (`Polars.NET.Core`) all build on it
 * **The thread pool is help, never a dependency**: work a blocking caller waits for goes through
   `Concurrency/WorkGroup`.
 * Namespaces follow folders: `Kaminari.Sazanami.<Folder>`.
+* **The source generator of `[FrameRow]`** is a project of its own, [Sazanami.Generators](../Sazanami.Generators), packed
+  into this package: the compiler loads it in every project that uses a package built on this one.
 
 ## The folders
 

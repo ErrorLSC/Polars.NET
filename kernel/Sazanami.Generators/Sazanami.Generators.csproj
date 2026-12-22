@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- What the compiler loads, in every SDK and in Visual Studio. -->
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Kaminari.Sazanami.Generators</AssemblyName>
+    <RootNamespace>Kaminari.Sazanami.Generators</RootNamespace>
+    <!-- No package of its own: Kaminari.Sazanami carries the one copy (two copies in a project would generate twice). -->
+    <IsPackable>false</IsPackable>
+    <IsRoslynComponent>true</IsRoslynComponent>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The compiler of the .NET 8 SDK, the oldest that builds for the libraries' target: a generator loads in its own
+         version of the compiler and in newer ones, never in an older one. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>
