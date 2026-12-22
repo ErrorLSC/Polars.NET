@@ -20,6 +20,7 @@ check, a sampler of range boundaries or a counting sort of your own.
 | Z-order keys of rows from their range ids | `ClusteringKeys.ZOrderKeys` |
 | Liquid clustering: Hilbert keys, bucket boundaries from a sample, each row's bucket | `ClusteringKeys.HilbertKeys` / `BucketBoundaries` / `Buckets` / `Bucket` |
 | A range id spread over a number of bits; the bits a range id takes | `ClusteringKeys.Scaled` / `BitsFor` |
+| The order of rows by several keys, or its first rows, by several threads | `RowSort.Order` |
 | Rows put in group order from dense group ids (stable, no comparisons) | `CountingSort.Permutation` |
 | 64-bit hashes sorted and deduplicated by buckets of their top 16 bits | `HashKeys` (`Bucket`, `SortDistinct`) |
 
@@ -61,6 +62,13 @@ A `SortKey(Descending, NullsFirst)` gives each key its direction and where its n
   whole width) and interleaves them into byte keys (a `FixedSizeBinaryArray`) that rows sort by. `HilbertKeys` places
   the ids on a Hilbert curve, a noise byte below (at most 56 bits of ids in all), and `Buckets` assigns rows to
   buckets by key range.
+
+## Rows in order
+
+* **`RowSort.Order(keys, orders, rows, order, threads)`** writes the numbers of the rows in order, ties as they came; as many
+  as there are places, the first ones. Keys become numbers of the bits they need and are packed into 64; a radix sort of those does the
+  work, in parts cut by sampled bounds where there are many rows. Values are compared only among rows whose numbers are equal and do not
+  say all. A key that is not all in its number ends the packing: one behind it would be looked at too early.
 
 ## Counting sorts
 
