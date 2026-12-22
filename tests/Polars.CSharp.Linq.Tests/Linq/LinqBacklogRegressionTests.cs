@@ -289,4 +289,19 @@ public class LinqBacklogRegressionTests
         Assert.Equal(expected.ToList(), query.ToList());
         Assert.DoesNotContain("fallback", query.ExplainLogicalPlan(), StringComparison.OrdinalIgnoreCase);
     }
+
+    /// Sorting twice keeps the first order among equals, also where the two keys are the same but for the end of a long
+    /// list (the second key was taken for a repetition of the first).
+    [Fact]
+    public void Two_Sorts_By_Long_Lists_That_Differ_At_Their_End_Both_Count()
+    {
+        long[] shared = [.. Enumerable.Range(1000, 150).Select(i => (long)i)];
+        long[] first = [.. shared, 1], second = [.. shared, 2];
+        Text[] rows = [.. Enumerable.Range(0, 4).Select(i => new Text { Id = i })];
+        using var df = DataFrame.From(rows);
+
+        var expected = rows.OrderBy(r => first.Contains(r.Id)).OrderBy(r => second.Contains(r.Id)).Select(r => r.Id);
+        var query = df.AsQueryable<Text>().OrderBy(r => first.Contains(r.Id)).OrderBy(r => second.Contains(r.Id)).Select(r => r.Id);
+        Assert.Equal(expected, query.ToList());
+    }
 }

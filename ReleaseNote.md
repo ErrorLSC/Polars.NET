@@ -45,3 +45,8 @@
 
 * `CsvWriter.Write` / `WriteAsync` and `JsonWriter.Write` / `WriteAsync` to a path (`Kaminari.Seseragi.Files`) delete the partial file when writing fails, as the other formats do. They left the rows written so far, which read as a complete file.
 
+## LINQ
+
+### Fixed
+
+* Two sorts in a row (`OrderBy(a).OrderBy(b)`) by conditions on long lists (`list.Contains(x.Id)`) that are the same in their first 100 values lost one of the two keys: rows equal in the other came back in the wrong order.

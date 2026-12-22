@@ -64,6 +64,17 @@ type LogicalPlanOptimizerTests() =
             Assert.Fail(sprintf "Expected fused Sort, but got: %A" other)
 
     [<Fact>]
+    member _.``SortSliceFusion keeps sort keys that differ late in a long list, and drops repeated ones``() =
+        let listed last =
+            let values = [ yield! Seq.init 150 LiteralValue.Int32; yield LiteralValue.Int32 last ]
+            { SortOrder.Expr = ScalarExpr.InList(col "x", InListSource.Literals values, false, false); Descending = false; NullsLast = false }
+        let fused = SortSliceFusion.apply (LogicalPlan.Sort(LogicalPlan.Sort(dummyScan, [ listed 1000; listed 2000 ]), [ listed 2000 ]))
+
+        match fused with
+        | LogicalPlan.Sort(LogicalPlan.Scan _, orders) -> Assert.Equal<SortOrder list>([ listed 2000; listed 1000 ], orders)
+        | other -> Assert.Fail(sprintf "Expected fused Sort, but got: %A" other)
+
+    [<Fact>]
     member _.``PredicatePushdown pushes filter through Union to both branches``() =
         let leftScan = dummyScan
         let rightScan = dummyScan

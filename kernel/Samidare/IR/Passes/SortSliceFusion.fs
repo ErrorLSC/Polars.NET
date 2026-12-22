@@ -34,13 +34,13 @@ module internal SortSliceFusion =
         // Merge orderings preserving priority of earlier orderings
         | LogicalPlan.Sort(LogicalPlan.Sort(innerInput, innerOrders), outerOrders) ->
             let fusedInput = fuseLimit innerInput
-            // Keep unique sort expressions (first occurrence wins)
-            let seen = System.Collections.Generic.HashSet<string>()
+            // Keep unique sort expressions (first occurrence wins), compared as expressions: a text of them may leave out
+            // where two differ (%A cuts long lists short, and shows a case without its fields under Native AOT).
+            let same (a: SortOrder) (b: SortOrder) = obj.ReferenceEquals(a.Expr, b.Expr) || a.Expr = b.Expr
             let combined =
-                outerOrders @ innerOrders
-                |> List.filter (fun o ->
-                    let key = sprintf "%A" o.Expr
-                    seen.Add key)
+                ([], outerOrders @ innerOrders)
+                ||> List.fold (fun kept o -> if List.exists (same o) kept then kept else o :: kept)
+                |> List.rev
             LogicalPlan.Sort(fusedInput, combined)
 
         // Recursive tree mapping
