@@ -31,13 +31,14 @@ internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, i
 /// <param name="Predicates">How many predicate programs there are (each keeps a state per worker).</param>
 /// <param name="Limits">The limits' starting counts, by number.</param>
 /// <param name="Joins">How many joins it probes.</param>
+/// <param name="Part">Which rows it reads of the stage; not all: it starts once every row that enters before it is done with.</param>
 /// <param name="Probe">The join it ends in, whose rows the next pipeline takes; null: that one takes its own.</param>
 internal sealed record Pipeline(
     IBatchSource? Source, int Reads, bool Enters, int Next, SourceColumn[] Columns, Step[] Steps, int[] Output, Literal[] Literals, int Registers, int Predicates,
-    (long Skip, long Take)[] Limits, int Joins, JoinProbe? Probe)
+    (long Skip, long Take)[] Limits, int Joins, BuildRows Part, JoinProbe? Probe)
 {
     /// <summary>Whether it leaves some rows out.</summary>
-    public bool Selects => Probe is not null || Steps.Any(static s => s is SelectingStep);
+    public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 
     /// <summary>The stages whose tables it probes.</summary>
     public IEnumerable<int> Tables => Steps.OfType<JoinStep>().Select(static s => s.Table).Concat(Probe is null ? [] : [Probe.Table]);

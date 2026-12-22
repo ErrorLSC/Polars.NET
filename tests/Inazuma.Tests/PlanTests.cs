@@ -154,7 +154,7 @@ public sealed partial class PlanTests
             var (plan, model) = (Scan(), s_start);
             for (int step = random.Next(1, 5); step > 0; step--) (plan, model) = Grow(random, plan, model);
             EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
-            options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 } };
+            options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 }, Build = random.Next(3) switch { 0 => JoinSide.Left, 1 => JoinSide.Right, _ => null } };
             string What() => $"round {round}, {options}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
             try

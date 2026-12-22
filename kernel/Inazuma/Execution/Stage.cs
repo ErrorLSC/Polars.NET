@@ -62,6 +62,9 @@ internal interface IOrderedSink : ISelectingBlockSink
     /// <summary>The columns of those batches.</summary>
     Schema Schema { get; }
 
+    /// <summary>The most rows it takes in all.</summary>
+    long MostRows => long.MaxValue;
+
     /// <summary>Appends the rows of <paramref name="piece"/>, which is the sink's from now on.</summary>
     void Append(RecordBatch piece);
 }

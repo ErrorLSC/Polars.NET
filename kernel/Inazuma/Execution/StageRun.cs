@@ -26,6 +26,7 @@ internal sealed class StageRun : IDisposable
     private bool _more = true;
     private ExceptionDispatchInfo? _failedRead;
     private readonly StopFlag _stop = new();
+    private long _made; // rows in pieces of theirs, by all threads
     private readonly SharedRows?[] _gathered;
 
     /// <param name="stage">The stage.</param>
@@ -46,18 +47,28 @@ internal sealed class StageRun : IDisposable
 
     /// <summary>Works on through the rows; false when there are none left, or no more are needed.</summary>
     /// <remarks>
-    /// The token is looked at here, between steps, and by the source: never by the rows worked on ahead, whose failure
-    /// a later read, with a token of its own, would meet.
+    /// The token is looked at here, before and after a step, and by the source. While a step runs, it stops the threads
+    /// where they are (of one row a join may make any number); the read that was cancelled ends the run, so no other one
+    /// meets the rows left half done.
     /// </remarks>
-    public ValueTask<bool> StepAsync(bool async, CancellationToken cancellationToken)
+    public async ValueTask<bool> StepAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        using CancellationTokenRegistration stopping = cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop);
+        return await StepOnAsync(async, cancellationToken).ConfigureAwait(false);
+    }
+
+    private ValueTask<bool> StepOnAsync(bool async, CancellationToken cancellationToken)
+    {
         return _workers is null ? StepAheadAsync(async, cancellationToken) : StepAloneAsync(_workers, async, cancellationToken);
     }
 
+    // One thread hands on what it makes as it goes: a block may become some more.
+    private const int Spread = 32;
+
     private async ValueTask<bool> StepAloneAsync(Workers workers, bool async, CancellationToken cancellationToken)
     {
-        if (await _input.NextAsync(_options.BlockRows, workers, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
+        if (await _input.NextAsync(_options.BlockRows, Spread, workers, idle: true, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
         try
         {
             workers.Run(block, 0, block.Length);
@@ -66,6 +77,7 @@ internal sealed class StageRun : IDisposable
         {
             block.Rows.Release();
         }
+        cancellationToken.ThrowIfCancellationRequested();
         return true;
     }
 
@@ -76,13 +88,14 @@ internal sealed class StageRun : IDisposable
             Morsel? next = null;
             try
             {
-                next = await _input.NextAsync(_options.MorselRows, null, async, cancellationToken).ConfigureAwait(false);
+                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0, async, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
                 _failedRead = ExceptionDispatchInfo.Capture(e); // the rows before it come first, or their failure
             }
             if (next is { } morsel) _ahead.Fork(() => Run(morsel));
+            else if (_input.Waits) break; // for those at work
             else _more = false;
         }
         if (_ahead!.Count == 0)
@@ -90,7 +103,13 @@ internal sealed class StageRun : IDisposable
             _failedRead?.Throw();
             return false;
         }
-        if (await _ahead.TakeAsync(async).ConfigureAwait(false) is { } pieces)
+        List<RecordBatch>? pieces = await _ahead.TakeAsync(async).ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            pieces?.ForEach(static p => p.Dispose());
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        if (pieces is not null)
         {
             for (int p = 0; p < pieces.Count; p++)
             {
@@ -144,7 +163,10 @@ internal sealed class StageRun : IDisposable
         (lane.Sink as IDisposable)?.Dispose();
     }
 
-    private IBlockSink Apart() => _ordered is not null ? new PieceGatherer(_ordered.Schema, Math.Max(_options.BatchRows, _options.MorselRows)) : _stage.Sink!.Start();
+    // The threads' rows on their way to what gathers them all: refused as soon as there are too many, not once they are there.
+    private void Made(long rows) => RowGatherer.Check(Interlocked.Add(ref _made, rows), _ordered!.MostRows);
+
+    private IBlockSink Apart() => _ordered is not null ? new PieceGatherer(_ordered.Schema, Math.Max(_options.BatchRows, _options.MorselRows), Made) : _stage.Sink!.Start();
 
     // What a lane gathered goes to what is merged already, so that the threads together hold little more than one would.
     private void Merge(Workers lane)

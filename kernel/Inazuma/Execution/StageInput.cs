@@ -46,13 +46,21 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
     private int _next;
     private long _number;
 
-    /// <summary>The next rows, at most <paramref name="most"/>; null when there are none left.</summary>
-    /// <param name="most">The most rows to give.</param>
+    private int _fanOut = 1; // how many rows a join makes of one that enters, about
+
+    /// <summary>Whether rows are left that must wait for all those given to be done with.</summary>
+    public bool Waits { get; private set; }
+
+    /// <summary>The next rows, at most <paramref name="most"/>; null when there are none left, or they wait (<see cref="Waits"/>).</summary>
+    /// <param name="most">The most rows to give: fewer where joins make many of each.</param>
+    /// <param name="spread">How many times <paramref name="most"/> rows a join may make of them.</param>
     /// <param name="workers">Those who need no more of some pipelines' rows, which are then left out; null: all are needed.</param>
+    /// <param name="idle">Whether all rows given are done with.</param>
     /// <param name="async">Whether to await the source.</param>
     /// <param name="cancellationToken">Ends the wait for it.</param>
-    public async ValueTask<Morsel?> NextAsync(int most, Workers? workers, bool async, CancellationToken cancellationToken)
+    public async ValueTask<Morsel?> NextAsync(int most, int spread, Workers? workers, bool idle, bool async, CancellationToken cancellationToken)
     {
+        Waits = false;
         while (true)
         {
             if (_at >= 0 && workers?.IsFinished(_at) != true)
@@ -66,8 +74,17 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
                 }
             }
             Close();
-            if (!Enter(workers)) return null;
+            int next = Following(workers);
+            if (next < 0) return null;
+            if (stage.Pipelines[next].Part != BuildRows.All && !idle)
+            {
+                Waits = true;
+                return null;
+            }
+            Enter(next);
         }
+        // A mask of the rows is read by whole words.
+        most = Math.Max(stage.Pipelines[_at].Part == BuildRows.All ? 1 : 64, most / Math.Max(1, _fanOut / spread)) & (stage.Pipelines[_at].Part == BuildRows.All ? -1 : -64);
         Morsel morsel = new(_rows, _next, Math.Min(most, _rows.Count - _next), _at, _number);
         _next += morsel.Length;
         _number += morsel.Length;
@@ -75,34 +92,43 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
         return morsel;
     }
 
-    // On to the next pipeline where rows enter that are needed; false when there is none.
-    private bool Enter(Workers? workers)
+    // The next pipeline where rows enter that are needed; -1: there is none.
+    private int Following(Workers? workers)
     {
-        do
+        for (int next = _at + 1; next < stage.Pipelines.Length; next++)
         {
-            if (++_at >= stage.Pipelines.Length)
-            {
-                _at = stage.Pipelines.Length - 1; // and stays there, closed
-                return false;
-            }
+            if (stage.Pipelines[next].Enters && workers?.IsFinished(next) != true && !MeetsNone(next)) return next;
         }
-        while (!stage.Pipelines[_at].Enters || workers?.IsFinished(_at) == true || MeetsNone(_at));
+        return -1;
+    }
+
+    private void Enter(int next)
+    {
+        _at = next;
         Pipeline pipeline = stage.Pipelines[_at];
         _number = 0;
+        double fanOut = 1;
+        foreach (JoinProbe? probe in stage.Route(_at).Select(p => stage.Pipelines[p].Probe))
+        {
+            if (probe is { Joins: true } && Built(probe.Table).Table is { Rows: > 0 } table) fanOut *= Math.Max(1, (double)table.Rows / table.Distinct);
+        }
+        _fanOut = (int)Math.Min(int.MaxValue, fanOut);
         if (pipeline.Reads >= 0)
         {
             _rows = gathered[pipeline.Reads]!;
             _rows.Hold();
+            if (pipeline.Part != BuildRows.All) Built(pipeline.Reads).Choose(pipeline.Part);
         }
         else
         {
             _source = pipeline.Source?.Open([.. Read(pipeline).Select(static c => c.Ordinal)]);
         }
-        return true;
     }
 
+    private JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
+
     // Whether a join on the way has no rows on its build side, and needs some: then no row gets through.
-    private bool MeetsNone(int entry) => stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => ((JoinRows)gathered[s]!.Blocks).Table!.Rows == 0);
+    private bool MeetsNone(int entry) => stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).Table!.Rows == 0);
 
     // The columns a source gives: the numbers of its rows are none of them.
     private static IEnumerable<SourceColumn> Read(Pipeline pipeline) => pipeline.Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);

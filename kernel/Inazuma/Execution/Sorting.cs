@@ -28,6 +28,8 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
         public Schema Schema => _rows.Schema;
 
+        public long MostRows => _rows.MostRows;
+
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
 
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>

@@ -335,6 +335,14 @@ type BoundSparkExpression(expr: ScalarExpr, valueType: LogicalType, columns: str
     /// The columns it reads, as the table defines them, in the order first read.
     member _.Columns = columns
 
+/// How many rows the nodes of a query's plan give, estimated from what its sources say of themselves (part of Samidare's
+/// facade; see IrOps). For choices that change no result.
+[<Sealed>]
+type RowEstimates(sources: SourceBinding array) =
+    let estimates = JoinReordering.sourceEstimates sources
+    /// The rows of `plan`, about.
+    member _.Rows(plan: LogicalPlan) : float = fst (JoinReordering.estimate estimates plan)
+
 /// The SQL frontend for C# backends (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
 type SqlFrontend =

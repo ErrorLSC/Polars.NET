@@ -99,28 +99,52 @@ public sealed partial class PlanTests
             keys.Add((random.Next(5) == 0 ? ScalarExpr.NewCoalesce(ListModule.OfArray([Col(name), Col(name)])) : Col(name), Col(same[random.Next(same.Length)].Name)));
         }
         if (keys.Count == 0) return (plan, model);
+        bool ordered = random.Next(2) == 0;
         bool nullsEqual = random.Next(2) == 0;
-        JoinKind kind = random.Next(4) switch { 0 => JoinKind.Inner, 1 => JoinKind.Left, 2 => JoinKind.Semi, _ => JoinKind.Anti };
+        JoinKind kind = random.Next(6) switch { 0 => JoinKind.Inner, 1 => JoinKind.Left, 2 => JoinKind.Semi, 3 => JoinKind.Anti, 4 => JoinKind.Full, _ => JoinKind.Cross };
+        if (kind.IsCross)
+        {
+            // A few rows of the right side, when that one can be cut.
+            if (other.Rows.Count > 8 && other.InOrder) (right, other) = (LogicalPlan.NewLimit(right, 0, 8), other with { Rows = [.. other.Rows.Take(8)] });
+            keys.Clear();
+        }
         JoinKeyCoalescing coalesce = random.Next(3) switch { 0 => JoinKeyCoalescing.Default, 1 => JoinKeyCoalescing.Coalesce, _ => JoinKeyCoalescing.KeepBoth };
         object?[] Key(Model of, object?[] row, IEnumerable<ScalarExpr> key) => [.. key.Select(k => IrEvaluator.Eval(k, of.At(row)))];
         ILookup<object?[], object?[]> byKey = other.Rows.ToLookup(r => Key(other, r, keys.Select(static k => k.Right)), new Keys());
         List<object?[]>[] matches = [.. model.Rows.Select(r => Key(model, r, keys.Select(static k => k.Left)) is var key && !nullsEqual && key.Contains(null) ? [] : byKey[key].ToList())];
-        if (kind.IsInner || kind.IsLeft)
+        if (!kind.IsSemi && !kind.IsAnti)
         {
             // Not every product: a few thousand rows, and columns that do not double each time.
-            if (matches.Sum(static m => (long)m.Count) > 20_000 || model.Columns.Count > 30) kind = JoinKind.Semi;
+            bool large = matches.Sum(static m => (long)m.Count) > 20_000 || model.Columns.Count > 30;
+            if (large && kind.IsCross) return (plan, model);
+            if (large) kind = JoinKind.Semi;
         }
         FSharpList<ScalarExpr> leftOn = ListModule.OfSeq(keys.Select(static k => k.Left)), rightOn = ListModule.OfSeq(keys.Select(static k => k.Right));
         string suffix = $"_{model.Columns.Count}";
-        LogicalPlan joined = LogicalPlan.NewJoin(left, right, leftOn, rightOn, kind, FSharpOption<string>.Some(suffix), coalesce, nullsEqual, random.Next(2) == 0);
+        LogicalPlan joined = LogicalPlan.NewJoin(left, right, leftOn, rightOn, kind, FSharpOption<string>.Some(suffix), coalesce, nullsEqual, ordered);
         if (kind.IsSemi || kind.IsAnti) return (joined, model with { Rows = [.. model.Rows.Where((_, i) => matches[i].Count > 0 == kind.IsSemi)] });
         string[] merged = IrOps.CoalescedRightKeys(kind, coalesce, leftOn, rightOn);
         int[] kept = [.. Enumerable.Range(0, other.Columns.Count).Where(c => !merged.Contains(other.Columns[c].Name))];
         HashSet<string> names = [.. model.Columns.Select(static c => c.Name)];
         List<(string Name, LogicalType Type)> columns = [.. model.Columns, .. kept.Select(c => (names.Contains(other.Columns[c].Name) ? other.Columns[c].Name + suffix : other.Columns[c].Name, other.Columns[c].Type))];
         if (columns.DistinctBy(static c => c.Name).Count() < columns.Count) return (plan, model);
-        return (joined, new(columns, [.. model.Rows.SelectMany((r, i) => matches[i].Select(m => (object?[])[.. r, .. kept.Select(c => m[c])])
-            .DefaultIfEmpty(kind.IsLeft ? [.. r, .. kept.Select(static _ => (object?)null)] : []).Where(static x => x.Length > 0))]) { InOrder = model.InOrder && other.InOrder });
+        List<object?[]> rows = [.. model.Rows.SelectMany((r, i) => matches[i].Select(m => (object?[])[.. r, .. kept.Select(c => m[c])])
+            .DefaultIfEmpty(kind.IsLeft || kind.IsFull ? [.. r, .. kept.Select(static _ => (object?)null)] : []).Where(static x => x.Length > 0))];
+        if (kind.IsFull)
+        {
+            HashSet<object?[]> met = new(matches.SelectMany(static m => m), ReferenceEqualityComparer.Instance);
+            foreach (object?[] row in other.Rows.Where(r => !met.Contains(r)))
+            {
+                object?[] left0 = new object?[model.Columns.Count];
+                // The left key's column has the right one's value where the two are one.
+                if (merged.Length > 0)
+                {
+                    foreach (var (l, r) in keys.Select(static k => (((ScalarExpr.Column)k.Left).name, ((ScalarExpr.Column)k.Right).name)).Reverse()) left0[model.Columns.FindIndex(c => c.Name == l)] = other.At(row)(r);
+                }
+                rows.Add([.. left0, .. kept.Select(c => row[c])]);
+            }
+        }
+        return (joined, new(columns, rows) { InOrder = ordered && model.InOrder && other.InOrder });
     }
 
     private static Stage[] StagesOf(LogicalPlan plan) => PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages;
@@ -290,7 +314,6 @@ public sealed partial class PlanTests
             Assert.Equal([[3, 3]], Tables.Run(Pairs(Col("I"), Col("M")), source));
             Assert.Equal([[3, 3]], Tables.Run(Pairs(ScalarExpr.NewCast(Col("I"), LogicalTypes.UInt64, false), Col("S")), source));
             Assert.Contains("Join: keys of int32 and double", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(Pairs(Col("I"), Col("D")), source)).Message);
-            Assert.Contains("keeping the rows of both", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(Join(Scan(), Scan(), Col("I"), Col("I"), JoinKind.Full), source)).Message);
             Assert.Contains("Limit: counted from the end", Assert.Throws<UnsupportedPlanException>(() => Tables.Run(LogicalPlan.NewLimit(Scan(), -3, 3), source)).Message);
             return 0;
         });
@@ -317,4 +340,63 @@ public sealed partial class PlanTests
             return 0;
         });
     }
+
+    /// <summary>A full join in order: the left rows as in a left join, then the right ones without a match, in theirs; and a cross join.</summary>
+    [Fact]
+    public void AFullJoin_EndsWithTheRightRowsAlone()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 3000).Select(OfNumber)];
+        WithRows(new Random(10), rows, source =>
+        {
+            LogicalPlan low = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(2000))), ("a", Col("I"))), high = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(1000))), ("b", Col("I")));
+            for (int round = 0; round < 10; round++)
+            {
+                List<object?[]> joined = Tables.Run(Join(low, high, Col("a"), Col("b"), JoinKind.Full), source, SideBySide);
+                Assert.Equal(Enumerable.Range(0, 3000).Select(static i => ((object?)(i < 2000 ? i : null), (object?)(i >= 1000 ? i : null))), joined.Select(static r => (r[0], r[1])));
+            }
+            LogicalPlan Cross(LogicalPlan l, LogicalPlan r) => LogicalPlan.NewJoin(l, r, ListModule.Empty<ScalarExpr>(), ListModule.Empty<ScalarExpr>(), JoinKind.Cross, null, JoinKeyCoalescing.Default, false, true);
+            Assert.Equal(Enumerable.Range(0, 6000).Select(static i => ((object?)(i / 3), (object?)(2997 + i % 3))),
+                Tables.Run(Cross(low, LogicalPlan.NewFilter(high, Bin(BinaryOp.GtEq, Col("b"), Int(2997)))), source, SideBySide).Select(static r => (r[0], r[1])));
+            // Of 8,000,000,000 pairs a read that is cancelled makes no more.
+            LogicalPlan endless = Project(Cross(Cross(low, high), Project(low, ("c", Col("a")))), ("n", Agg(AggKind.Len, null)));
+            foreach (int threads in (int[])[1, 4])
+            {
+                using CancellationTokenSource soon = new(50);
+                using IBatchStream stream = CompiledQuery.Create(endless, [SourceBinding.NewTable(source)], new(Threads: threads)).Execute();
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                Assert.ThrowsAny<OperationCanceledException>(() => stream.ReadNextRecordBatch(soon.Token));
+                Assert.InRange(watch.Elapsed.TotalSeconds, 0, 5);
+            }
+            return 0;
+        });
+    }
+
+    /// <summary>The side with fewer rows is built, as far as the order the plan asks for lets it be.</summary>
+    [Fact]
+    public void TheSmallerSideIsBuilt()
+    {
+        MemoryBatchSource few = new("few", SchemaOfRows, []);
+        WithRows(new Random(11), Thousands[..1000], source =>
+        {
+            LogicalPlan small = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), Tables.Schema);
+            bool BuildsTheFew(LogicalPlan l, LogicalPlan r, JoinKind kind, bool ordered)
+            {
+                Stage[] stages = PlanBinder.Bind(LogicalPlan.NewJoin(l, r, ListModule.OfArray([Col("I")]), ListModule.OfArray([Col("I")]), kind, null, JoinKeyCoalescing.KeepBoth, false, ordered),
+                    [SourceBinding.NewTable(source), SourceBinding.NewTable(few)]).Stages;
+                return stages[0].Pipelines[0].Source == few;
+            }
+            foreach (JoinKind kind in (JoinKind[])[JoinKind.Inner, JoinKind.Left])
+            {
+                Assert.True(BuildsTheFew(small, Scan(), kind, false));
+                Assert.False(BuildsTheFew(small, Scan(), kind, true));
+                Assert.True(BuildsTheFew(Scan(), small, kind, true));
+            }
+            Assert.True(BuildsTheFew(small, Scan(), JoinKind.Semi, true));
+            Assert.True(BuildsTheFew(small, Scan(), JoinKind.Anti, true));
+            Assert.False(BuildsTheFew(small, Scan(), JoinKind.Full, false));
+            return 0;
+        });
+    }
+
+    private static Schema SchemaOfRows => new([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
 }

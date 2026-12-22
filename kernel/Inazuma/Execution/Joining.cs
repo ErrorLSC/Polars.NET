@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Joining;
 
@@ -9,15 +10,16 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>
 /// The rows of a join's build side, kept in order, and the table that finds them by <paramref name="keys"/>. Later stages
 /// probe it: at the end of a pipeline (<see cref="JoinProbe"/>), or in a step that keeps rows (<see cref="JoinStep"/>). The
-/// keys are compared as <paramref name="types"/>, both sides' (a key of nulls alone may have no type of its own).
+/// keys are compared as <paramref name="types"/>, both sides' (a key of nulls alone may have no type of its own). With
+/// <paramref name="marks"/> the probes leave behind which of the rows had a match.
 /// </summary>
-internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowType[] types, bool nullsEqual, IReadOnlySet<int>? read = null) : StageSink
+internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowType[] types, bool nullsEqual, bool marks, IReadOnlySet<int>? read = null) : StageSink
 {
     private readonly KeptColumn[] _inputs = [.. columns.Where((_, c) => read?.Contains(c) == true).Concat(keys).DistinctBy(static c => c.Register)];
 
     public override int[] Inputs => field ??= [.. _inputs.Select(static c => c.Register)];
 
-    public override StageSink Pruned(IReadOnlySet<int> read) => new JoinSink(columns, keys, types, nullsEqual, read);
+    public override StageSink Pruned(IReadOnlySet<int> read) => new JoinSink(columns, keys, types, nullsEqual, marks, read);
 
     public override IGathering Start() => new Gathering(this);
 
@@ -31,6 +33,8 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 
         public Schema Schema => _rows.Schema;
 
+        public long MostRows => _rows.MostRows;
+
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
 
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
@@ -40,7 +44,7 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 
         public IRowBlocks Finish(int threads)
         {
-            JoinRows rows = new(_rows.Take(threads), sink.Places(sink.Columns), sink.Places(sink.Keys), new(sink.Types, sink.NullsEqual), threads);
+            JoinRows rows = new(_rows.Take(threads), sink.Places(sink.Columns), sink.Places(sink.Keys), new(sink.Types, sink.NullsEqual), sink.Marks, threads);
             Dispose();
             return rows;
         }
@@ -55,6 +59,8 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
     private IArrowType[] Types => types;
 
     private bool NullsEqual => nullsEqual;
+
+    private bool Marks => marks;
 }
 
 /// <summary>The rows of a join's build side with their table.</summary>
@@ -63,15 +69,20 @@ internal sealed unsafe class JoinRows : IRowBlocks
     private readonly KeptRows _rows;
     private readonly BlockScratch _lasting = new();
     private readonly ColumnBlock[] _columns; // each whole; one that is not read: as nulls
+    private readonly int[] _at;
+    private byte* _marks; // null: no one asks
+    private ulong* _part; // the rows with a match, or those without one
     private readonly ColumnBlock[] _copied; // the same, their long strings held by no one: who takes them copies them
 
     /// <param name="batch">The rows, this one's from now on.</param>
     /// <param name="at">Where each column lies in the batch; -1: it is not read.</param>
     /// <param name="keysAt">Where each key does.</param>
     /// <param name="keys">How the keys are compared.</param>
+    /// <param name="marks">Whether the probes mark the rows they find.</param>
     /// <param name="threads">The threads that build the table.</param>
-    public JoinRows(RecordBatch batch, int[] at, int[] keysAt, JoinKeys keys, int threads)
+    public JoinRows(RecordBatch batch, int[] at, int[] keysAt, JoinKeys keys, bool marks, int threads)
     {
+        _at = at;
         _rows = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
         try
         {
@@ -79,6 +90,9 @@ internal sealed unsafe class JoinRows : IRowBlocks
             _columns = [.. at.Select(c => c < 0 ? ColumnBlock.Nulls(batch.Length) : all[c])];
             _copied = [.. _columns.Select(Unheld)];
             Table = new(keys, [.. keysAt.Select(c => all[c])], batch.Length, threads);
+            if (!marks) return;
+            _marks = (byte*)NativeMemoryPool.Alloc(Math.Max(1, batch.Length));
+            new Span<byte>(_marks, batch.Length).Clear();
         }
         catch
         {
@@ -88,6 +102,29 @@ internal sealed unsafe class JoinRows : IRowBlocks
     }
 
     public JoinTable? Table { get; private set; }
+
+    /// <summary>Marks the keys that rows found (<see cref="JoinTable.Find"/>); from any thread.</summary>
+    public void Mark(int* firsts, int* counts, int length)
+    {
+        byte* marks = _marks;
+        // Read first: a key found all the time is written once, and its cache line stays with every thread.
+        for (int i = 0; i < length; i++)
+        {
+            if (counts[i] != 0 && marks[firsts[i]] == 0) marks[firsts[i]] = 1;
+        }
+    }
+
+    /// <summary>The rows that were found, or those that were not, as a mask of all: once every probe is done.</summary>
+    public void Choose(BuildRows part)
+    {
+        _part = (ulong*)NativeMemoryPool.Alloc(Math.Max(1, Masks.Words(Rows)) * sizeof(ulong));
+        var rows = new Span<ulong>(_part, Masks.Words(Rows));
+        Table!.Marked(_marks, rows);
+        if (part == BuildRows.Unmatched) Masks.Not(rows, Rows);
+    }
+
+    /// <summary>The rows chosen, from <paramref name="start"/> on, a multiple of 64.</summary>
+    public ulong* Chosen(int start) => _part + (start >> 6);
 
     public int Rows => _rows.Rows;
 
@@ -103,12 +140,16 @@ internal sealed unsafe class JoinRows : IRowBlocks
     /// <summary>All rows of a column; <paramref name="share"/>: what is made of them may hold this side's memory rather than copy long strings.</summary>
     public ColumnBlock Column(int column, bool share) => share ? _columns[column] : _copied[column];
 
-    ColumnBlock IRowBlocks.Block(int column, int start, int length, BlockScratch scratch) => throw new InvalidOperationException("A join's build side is read by row.");
+    public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _rows.Block(_at[column], start, length, scratch);
 
     public void Dispose()
     {
         Table?.Dispose();
         Table = null;
+        NativeMemoryPool.Free(_marks);
+        NativeMemoryPool.Free(_part);
+        _marks = null;
+        _part = null;
         _lasting.Dispose();
         _rows.Dispose();
     }
@@ -123,7 +164,17 @@ internal sealed unsafe class JoinRows : IRowBlocks
 /// <param name="KeepsUnmatched">Whether a row without a match goes on once, with nulls (a left join); else it is left out.</param>
 /// <param name="Built">The columns of the build side that go on.</param>
 /// <param name="Number">Its place among the joins of its pipeline.</param>
-internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, int Number);
+/// <param name="Marks">Whether the build side's rows found are marked, for a pipeline that reads some of them after it.</param>
+/// <param name="Joins">Whether rows go on at all; else they only mark.</param>
+internal sealed record JoinProbe(int Table, int[] Keys, bool KeepsUnmatched, int[] Built, int Number, bool Marks, bool Joins);
+
+/// <summary>Which rows of a stage a pipeline reads: of a join's build side, once all probes are done, those with a match or those without.</summary>
+internal enum BuildRows
+{
+    All,
+    Matched,
+    Unmatched,
+}
 
 /// <summary>Keeps the rows that have a match in a join's build side, or those that have none (a semi or an anti join).</summary>
 internal sealed unsafe class JoinStep(int[] keys, bool anti, int number) : SelectingStep

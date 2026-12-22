@@ -28,6 +28,8 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
 
         public Schema Schema => _rows.Schema;
 
+        public long MostRows => _rows.MostRows;
+
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
 
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
@@ -88,20 +90,22 @@ internal sealed class RowGatherer : IDisposable
 {
     private readonly BlockAppender _rows;
     private readonly List<RecordBatch> _pieces = []; // before those in _rows
-    private readonly long _most;
     private long _count;
 
     public RowGatherer(KeptColumn[] columns)
     {
         _rows = new(new Schema([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
-        _most = (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
+        MostRows = (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
 
         static int WidthOf(IArrowType type) => type is FixedSizeBinaryType f and not Decimal128Type ? f.ByteWidth
             : StorageTypes.Size(ValueTypes.IsBytes(type) ? StorageType.Views : StorageTypes.Of(type));
     }
 
     public Schema Schema => _rows.Schema;
+
+    /// <summary>The most rows a batch of these columns holds.</summary>
+    public long MostRows { get; }
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share)
     {
@@ -131,11 +135,12 @@ internal sealed class RowGatherer : IDisposable
         _pieces.Add(piece);
     }
 
+    private void Count(int length) => Check(_count += length, MostRows);
+
     /// <exception cref="NotSupportedException">There are more rows than one batch holds.</exception>
-    private void Count(int length)
+    public static void Check(long rows, long most)
     {
-        _count += length;
-        if (_count > _most) throw new NotSupportedException($"A query that holds more than {_most} rows at once (a sort, or rows read more than once): one of their columns would pass 2 GB.");
+        if (rows > most) throw new NotSupportedException($"A query that holds more than {most} rows at once (a sort, a join's build side, or rows read more than once): one of their columns would pass 2 GB.");
     }
 
     /// <summary>All of the rows, put together by up to <paramref name="threads"/> threads (the gatherer starts empty again).</summary>
@@ -165,8 +170,11 @@ internal sealed class RowGatherer : IDisposable
     }
 }
 
-/// <summary>Rows gathered into batches of about <paramref name="pieceRows"/>: of a few rows a join may make any number.</summary>
-internal sealed class PieceGatherer(Schema schema, int pieceRows) : ISelectingBlockSink, IDisposable
+/// <summary>Rows gathered into batches: of a few rows a join may make any number.</summary>
+/// <param name="schema">Their columns.</param>
+/// <param name="pieceRows">The rows of a batch, about.</param>
+/// <param name="made">Told of the rows of each as it is made: there may be more of them than anyone takes.</param>
+internal sealed class PieceGatherer(Schema schema, int pieceRows, Action<long> made) : ISelectingBlockSink, IDisposable
 {
     private readonly BlockAppender _rows = new(schema);
     private List<RecordBatch> _pieces = [];
@@ -185,7 +193,9 @@ internal sealed class PieceGatherer(Schema schema, int pieceRows) : ISelectingBl
 
     private void Cut()
     {
-        if (_rows.Rows >= pieceRows) _pieces.Add(_rows.Take());
+        if (_rows.Rows < pieceRows) return;
+        made(_rows.Rows);
+        _pieces.Add(_rows.Take());
     }
 
     /// <summary>The batches, in order (the gatherer starts empty again).</summary>

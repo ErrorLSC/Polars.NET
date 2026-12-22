@@ -6,6 +6,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Ordering;
+using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
@@ -38,8 +39,11 @@ internal sealed class PlanBinder
         /// <summary>When another takes its rows: the registers it reads as its columns.</summary>
         public int[] Given { get; set; } = [];
 
-        /// <summary>The join it ends in, if another takes the rows of one: the end of the build side's stage, the keys, whether rows without a match go on, its number.</summary>
-        public (Draft Build, int[] Keys, bool KeepsUnmatched, int Number)? Probe { get; set; }
+        /// <summary>Which rows of the stage it reads, where that is a join's build side.</summary>
+        public BuildRows Part { get; init; }
+
+        /// <summary>The join it ends in, if it does: the end of the build side's stage, and the rest of it but for the numbers known later.</summary>
+        public (Draft Build, JoinProbe Join)? Probe { get; set; }
 
         /// <summary>Its steps that keep rows by a join, with the end of the build side's stage.</summary>
         public List<(JoinStep Step, Draft Build)> Kept { get; } = [];
@@ -65,7 +69,7 @@ internal sealed class PlanBinder
         /// <param name="reads">The stage it reads, by number, or -1.</param>
         /// <param name="probe">The join it ends in.</param>
         public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, probe), Expressions.StorageOf, Sink is not null);
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe), Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -79,12 +83,15 @@ internal sealed class PlanBinder
     private readonly Dictionary<int, int> _uses = []; // of each Shared subplan, by id
     private readonly Dictionary<int, (Bound Rows, SourceColumn[] Columns)?> _shared = []; // those bound: as the first of its readers has them (null: not supported)
 
-    private PlanBinder(IReadOnlyList<SourceBinding> sources) => _sources = sources;
+    private readonly RowEstimates _estimates;
+    private readonly JoinSide? _build;
+
+    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build) => (_sources, _estimates, _build) = (sources, new([.. sources]), build);
 
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null)
     {
-        PlanBinder binder = new(sources);
+        PlanBinder binder = new(sources, build);
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -129,11 +136,11 @@ internal sealed class PlanBinder
                 // A join's build side gives the columns behind its own.
                 int[] taken = [.. pipelines[taker].Columns.Select(static c => c.Ordinal)];
                 output = [.. taken.Where(o => o < draft.Given.Length).Select(o => draft.Given[o])];
-                if (draft.Probe is var (build, keys, keepsUnmatched, number))
+                if (draft.Probe is var (build, join))
                 {
-                    int[] built = [.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)];
+                    int[] built = join.Joins ? [.. taken.Where(o => o >= draft.Given.Length).Select(o => o - draft.Given.Length)] : [];
                     read[build].UnionWith(built);
-                    probe = new(ends.IndexOf(build), keys, keepsUnmatched, built, number);
+                    probe = join with { Table = ends.IndexOf(build), Built = built };
                 }
             }
             else
@@ -173,7 +180,7 @@ internal sealed class PlanBinder
             if (!seen.Add(draft)) return;
             if (draft.Reads is not null) Visit(draft.Reads);
             foreach (Draft input in draft.Inputs) Visit(input);
-            if (draft.Probe is var (probed, _, _, _)) Visit(probed);
+            if (draft.Probe is var (probed, _)) Visit(probed);
             foreach (var (_, build) in draft.Kept) Visit(build);
             drafts.Add(draft);
         }
@@ -400,14 +407,17 @@ internal sealed class PlanBinder
     }
 
     /// <summary>
-    /// The rows of <paramref name="left"/> with those of <paramref name="right"/> that have their keys, for a table of which the
-    /// right side ends a stage. The left side's rows stay in order, and the right one's among those of a key.
+    /// The rows of <paramref name="left"/> with those of <paramref name="right"/> that have their keys. One side ends a stage,
+    /// which builds its table; the other one's pipeline probes it, and goes on into the next with the rows found. That
+    /// side's rows stay in order, those of the other among the rows of a key. Rows of the built side that must come out
+    /// without a match (or, of a semi join, with one) are read from it once every probe is done.
     /// </summary>
     private Bound? Join(LogicalPlan.Join join, Bound left, Bound right)
     {
-        if (join.how.IsFull || join.how.IsCross || join.leftOn.IsEmpty)
+        JoinKind kind = join.how;
+        if (join.leftOn.IsEmpty && !kind.IsCross)
         {
-            _unsupported.Add($"Join: {(join.how.IsFull ? "keeping the rows of both sides" : "without keys")}");
+            _unsupported.Add("Join: without keys");
             return null;
         }
         List<int> ofLeft = [], ofRight = [];
@@ -416,28 +426,58 @@ internal sealed class PlanBinder
             if (Key(l, r) is not var (one, other)) return null; // noted
             (ofLeft, ofRight) = ([.. ofLeft, one], [.. ofRight, other]);
         }
-        int[] built = Carried(right);
-        KeptColumn[] keys = [.. ofRight.Select(r => ColumnOf(right, r))];
-        IArrowType[] types = [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
-        right.Draft.Sink = new JoinSink([.. built.Select(r => ColumnOf(right, r))], keys, types, join.nullsEqual);
-        if (join.how.IsSemi || join.how.IsAnti)
+        if (kind.IsCross)
         {
-            JoinStep step = new([.. ofLeft], join.how.IsAnti, left.Draft.Joins++);
-            left.Expressions.Steps.Add(step);
-            left.Draft.Kept.Add((step, right.Draft));
-            return left;
+            // Every row has the one key.
+            ScalarExpr one = ScalarExpr.NewLiteral(LiteralValue.NewInt32(1));
+            (ofLeft, ofRight) = ([left.Expressions.Bind(one, left.Scope, "Join")], [right.Expressions.Bind(one, right.Scope, "Join")]);
         }
 
-        // The next pipeline's columns: those of the left side, then those of the right.
-        Draft joined = new(_unsupported) { Inputs = [left.Draft] };
-        left.Draft.Given = Carried(left);
-        left.Draft.Probe = (right.Draft, [.. ofLeft], join.how.IsLeft, left.Draft.Joins++);
-        Bound carried = Moved(left, joined), added = Moved(right, joined);
-        string[] merged = IrOps.CoalescedRightKeys(join.how, join.coalesce, join.leftOn, join.rightOn);
-        List<(string Name, int, string?)> columns = [.. carried.Scope.Columns];
-        HashSet<string> names = [.. columns.Select(static c => c.Name)];
-        HashSet<string> leftNames = [.. names];
-        foreach (var column in added.Scope.Columns)
+        bool onlyLeft = kind.IsSemi || kind.IsAnti, buildsLeft = BuildsLeft(join);
+        var (build, probe, buildKeys, probeKeys) = buildsLeft ? (left, right, ofLeft, ofRight) : (right, left, ofRight, ofLeft);
+        // The built side's rows that come after the probes.
+        BuildRows after = kind.IsFull || buildsLeft && (kind.IsLeft || kind.IsAnti) ? BuildRows.Unmatched : buildsLeft && kind.IsSemi ? BuildRows.Matched : BuildRows.All;
+        IArrowType[] types = [.. ofLeft.Zip(ofRight, (l, r) => left.Expressions.TypeOf(l) is NullType ? right.Expressions.TypeOf(r) : left.Expressions.TypeOf(l))];
+        build.Draft.Sink = new JoinSink([.. Carried(build).Select(r => ColumnOf(build, r))], [.. buildKeys.Select(r => ColumnOf(build, r))], types, join.nullsEqual, after != BuildRows.All);
+        if (onlyLeft && !buildsLeft)
+        {
+            JoinStep step = new([.. probeKeys], kind.IsAnti, probe.Draft.Joins++);
+            probe.Expressions.Steps.Add(step);
+            probe.Draft.Kept.Add((step, build.Draft));
+            return probe;
+        }
+
+        probe.Draft.Given = onlyLeft ? [] : Carried(probe);
+        probe.Draft.Probe = (build.Draft, new(-1, [.. probeKeys], kind.IsFull || kind.IsLeft && !buildsLeft, [], probe.Draft.Joins++, after != BuildRows.All, !onlyLeft));
+        Draft[] inputs = [probe.Draft];
+        if (after != BuildRows.All)
+        {
+            Draft rest = new(_unsupported) { Reads = build.Draft, Part = after };
+            int[] own = Carried(Moved(build, rest));
+            int none = probe.Draft.Given.Length == 0 ? -1 : rest.Expressions.Bind(ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.Null)), new([]), "Join");
+            rest.Given = [.. probe.Draft.Given.Select(_ => none), .. own];
+            inputs = [probe.Draft, rest];
+        }
+        // The next pipeline's columns: those of the side that probes, then those of the one built.
+        Draft joined = new(_unsupported) { Inputs = inputs };
+        if (onlyLeft) return Moved(build, joined);
+        Bound carried = Moved(probe, joined), added = Moved(build, joined);
+        var (ofLeftSide, ofRightSide) = buildsLeft ? (added, carried) : (carried, added);
+
+        string[] merged = IrOps.CoalescedRightKeys(kind, join.coalesce, join.leftOn, join.rightOn);
+        List<(string Name, int Register, string? WhyNot)> columns = [.. ofLeftSide.Scope.Columns];
+        HashSet<string> leftNames = [.. columns.Select(static c => c.Name)], names = [.. leftNames];
+        if (kind.IsFull && merged.Length > 0)
+        {
+            // Rows without a left one have the right one's key.
+            foreach (var (l, r) in join.leftOn.Zip(join.rightOn, static (l, r) => (((ScalarExpr.Column)l).name, ((ScalarExpr.Column)r).name)).DistinctBy(static k => k.Item1))
+            {
+                int at = columns.FindIndex(c => c.Name == l);
+                Scope both = new([("left", columns[at].Register, null), ("right", ofRightSide.Scope.Find(r), null)]);
+                columns[at] = (l, joined.Expressions.Bind(ScalarExpr.NewCoalesce(ListModule.OfArray([ScalarExpr.NewColumn("left"), ScalarExpr.NewColumn("right")])), both, "Join"), null);
+            }
+        }
+        foreach (var column in ofRightSide.Scope.Columns)
         {
             if (merged.Contains(column.Name)) continue;
             string name = leftNames.Contains(column.Name) ? column.Name + (join.suffix?.Value ?? IrOps.DefaultRightSuffix) : column.Name;
@@ -495,6 +535,14 @@ internal sealed class PlanBinder
             _ => null,
         };
     }
+
+    /// <summary>
+    /// Which side is built: the one with fewer rows, where both may be. The left side's rows must stay in order where the
+    /// plan says so, and only those of the side that probes do, or those of a build side read again (a semi or anti join's).
+    /// </summary>
+    private bool BuildsLeft(LogicalPlan.Join join) =>
+        !join.how.IsFull && (!join.maintainOrder || join.how.IsSemi || join.how.IsAnti)
+        && (_build is { } side ? side == JoinSide.Left : _estimates.Rows(join.left) < _estimates.Rows(join.right));
 
     /// <summary>One row of each group of rows equal in <paramref name="subset"/> (null: in every column).</summary>
     private Bound? Distinct(Bound rows, string[]? subset, DistinctKeep keep, bool inOrder)

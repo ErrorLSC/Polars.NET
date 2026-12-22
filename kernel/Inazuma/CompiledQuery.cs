@@ -27,7 +27,7 @@ internal sealed class CompiledQuery
         if (options.BlockRows <= 0 || options.BlockRows % 64 != 0) throw new ArgumentException("A block has a multiple of 64 rows.", nameof(options));
         if (options.MorselRows <= 0 || options.MorselRows % options.BlockRows != 0) throw new ArgumentException("A morsel has whole blocks.", nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.Threads, nameof(options));
-        var (stages, schema) = PlanBinder.Bind(plan, sources);
+        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build);
         return new(stages, schema, options);
     }
 
