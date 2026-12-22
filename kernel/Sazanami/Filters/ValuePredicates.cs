@@ -21,6 +21,17 @@ internal abstract class ValuePredicate
 
     public abstract void CollectColumns(ISet<int> columns);
 
+    /// <summary>What a row costs, roughly (see <see cref="FilterProgram.Cost"/>): by the columns read.</summary>
+    public double Cost
+    {
+        get
+        {
+            HashSet<int> columns = [];
+            CollectColumns(columns);
+            return columns.Count * 0.3;
+        }
+    }
+
     /// <summary>
     /// Writes the rows where the predicate is true into <paramref name="t"/>, those where it is false into
     /// <paramref name="f"/> (the words of the context's rows; the bits past the last row clear).

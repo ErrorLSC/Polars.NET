@@ -15,6 +15,9 @@ internal abstract class LeafTest
     /// <summary>The leaf's outcome on a null value: true (<c>IsNull</c>) or else null.</summary>
     public virtual bool NullIsTrue => false;
 
+    /// <summary>What a row costs, as <see cref="FilterProgram.Cost"/> counts it.</summary>
+    public virtual double Cost => 0;
+
     /// <summary>
     /// Sets bit <c>i</c> of <paramref name="mask"/> where the test holds on row <c>i</c> of <paramref name="block"/> (a
     /// flat one) and clears the bits past the last row; the bits of null rows are left to the caller to mask.
@@ -68,6 +71,8 @@ internal sealed class NumericTest<T, TTest>(T scalar) : NumericLeafTest<T>
     where T : unmanaged, INumber<T>
     where TTest : struct, IValueTest<T>
 {
+    public override double Cost => NumericTests.CompareCost<T>();
+
     public override void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask) => CompareKernels.Run<T, TTest>(values, scalar, mask);
 }
 
@@ -87,6 +92,8 @@ internal sealed class ExpressionTest(ValuePredicate predicate) : LeafTest
     public ValuePredicate Predicate { get; } = predicate;
 
     public override bool NullIsTrue => Predicate.NullIsTrue;
+
+    public override double Cost => Predicate.Cost;
 
     public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask) =>
         throw new InvalidOperationException("An expression test gives its outcomes itself (Outcomes).");
@@ -118,6 +125,8 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
         _values = [.. numbers];
         if (_values.Length > ShortList) _set = numbers.ToFrozenSet();
     }
+
+    public override double Cost => _set is null ? _values.Length * NumericTests.CompareCost<T>() : 4;
 
     public override void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask)
     {
@@ -155,6 +164,9 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
 /// <summary>A test of a string or binary column (Utf8 / Binary, their views, FixedSizeBinary).</summary>
 internal sealed unsafe class BytesTest<TTest>(TTest test) : LeafTest where TTest : struct, IBytesTest
 {
+    // An equality reads the views alone, mostly; the other tests go through the values one by one.
+    public override double Cost => typeof(TTest) == typeof(BytesTests.Equal) ? 1 : typeof(TTest) == typeof(BytesTests.Substring) ? 12 : 6;
+
     public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask)
     {
         switch (block.Storage)
@@ -181,6 +193,9 @@ internal sealed unsafe class BytesTest<TTest>(TTest test) : LeafTest where TTest
 /// <summary>The tests of fixed-width values against scalars, shared by column leaves and computed values.</summary>
 internal static class NumericTests
 {
+    /// <summary>What one comparison costs a row (see <see cref="FilterProgram.Cost"/>): the types no vector holds more.</summary>
+    public static double CompareCost<T>() where T : unmanaged => typeof(T) == typeof(Int128) || typeof(T) == typeof(Half) ? 1 : 0.3;
+
     /// <summary><c>value op scalar</c> in the IR's order (for floating values NaN is the greatest value and equals itself).</summary>
     public static NumericLeafTest<T> Compare<T>(CompareOp op, T scalar, bool floating) where T : unmanaged, INumber<T>
     {

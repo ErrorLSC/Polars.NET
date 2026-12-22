@@ -11,6 +11,7 @@ a vectorized comparison over a column, or a Bloom filter of your own.
 |---|---|
 | A row predicate in three-valued logic: comparisons, IN lists, string tests, null and NaN tests, AND / OR / NOT / COALESCE | `FilterNode` over `FilterColumn`s |
 | The predicate checked and compiled once, then evaluated on each batch into a mask of the rows where it is true | `FilterProgram` (`Create`, `Evaluate`, `Columns`, `TakesDictionaries`) |
+| What a predicate costs a row, roughly, against copying a value (to decide what is done first) | `FilterProgram.Cost` |
 | Row masks as 64-bit words, and their algebra | `Masks` (`Words`, `LastWord`, `Fill`, `SetRange`, `And`, `Or`, `AndNot`, `Not`, `Count`, `IsZero`, `IsFull`) |
 | The first set bits of a mask kept, the rest cleared (a row limit after a filter) | `Masks.KeepFirst` |
 | The next set or clear bit of a mask in a range (runs of set bits walked) | `Masks.NextSet` / `Masks.NextClear` |

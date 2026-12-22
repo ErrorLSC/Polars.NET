@@ -61,6 +61,29 @@ internal sealed unsafe class FilterProgram
         }
     }
 
+    /// <summary>
+    /// What testing a row costs, estimated from the tests alone, in units of copying one 8-byte value: to weigh a
+    /// predicate against moving columns around it. Rough: tests differ by a factor of 50, and that is what it tells.
+    /// </summary>
+    public double Cost
+    {
+        get
+        {
+            return Of(_root);
+
+            static double Of(Step step) => step switch
+            {
+                Leaf leaf => leaf.Test.Cost,
+                Computed computed => computed.Predicate.Cost,
+                All all => all.Operands.Sum(Of),
+                Any any => any.Operands.Sum(Of),
+                First first => first.Operands.Sum(Of),
+                Negate negate => Of(negate.Operand),
+                _ => 0,
+            };
+        }
+    }
+
     /// <summary>Checks a predicate against its columns and compiles it.</summary>
     /// <exception cref="ArgumentException">
     /// A leaf names no column, tests a column of a type it does not apply to, or compares with a value of another kind or one the
