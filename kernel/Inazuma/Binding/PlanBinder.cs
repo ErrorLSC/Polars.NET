@@ -469,12 +469,26 @@ internal sealed class PlanBinder
         HashSet<string> leftNames = [.. columns.Select(static c => c.Name)], names = [.. leftNames];
         if (kind.IsFull && merged.Length > 0)
         {
-            // Rows without a left one have the right one's key.
+            // Rows without a left one have the right one's key, in the type that holds both (the schema's).
             foreach (var (l, r) in join.leftOn.Zip(join.rightOn, static (l, r) => (((ScalarExpr.Column)l).name, ((ScalarExpr.Column)r).name)).DistinctBy(static k => k.Item1))
             {
                 int at = columns.FindIndex(c => c.Name == l);
-                Scope both = new([("left", columns[at].Register, null), ("right", ofRightSide.Scope.Find(r), null)]);
-                columns[at] = (l, joined.Expressions.Bind(ScalarExpr.NewCoalesce(ListModule.OfArray([ScalarExpr.NewColumn("left"), ScalarExpr.NewColumn("right")])), both, "Join"), null);
+                Bound both = new(joined, new([("left", columns[at].Register, null), ("right", ofRightSide.Scope.Find(r), null)]));
+                ScalarExpr leftKey = ScalarExpr.NewColumn("left"), rightKey = ScalarExpr.NewColumn("right");
+                IArrowType a = joined.Expressions.TypeOf(columns[at].Register), b = joined.Expressions.TypeOf(both.Scope.Find("right"));
+                if (a is not NullType && b is not NullType && !ValueTypes.Same(a, b) && Common(a, b) is not null)
+                {
+                    IArrowType wide = ((LogicalType.Arrow)IrOps.InferSchema(join).Fields.First(f => f.Name == l).DataType).arrowType;
+                    if (wide is IntegerType && !(Keeps(a, wide) && Keeps(b, wide)))
+                    {
+                        _unsupported.Add($"Join: one key column of {a.Name} and {b.Name}");
+                        return null;
+                    }
+                    (leftKey, rightKey) = (To(leftKey, a), To(rightKey, b));
+
+                    ScalarExpr To(ScalarExpr key, IArrowType has) => ValueTypes.Same(has, wide) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wide), true);
+                }
+                columns[at] = (l, joined.Expressions.Bind(ScalarExpr.NewCoalesce(ListModule.OfArray([leftKey, rightKey])), both.Scope, "Join"), null);
             }
         }
         foreach (var column in ofRightSide.Scope.Columns)
@@ -615,7 +629,7 @@ internal sealed class PlanBinder
                         supported = false;
                         return e;
                     }
-                    int known = aggregates.FindIndex(x => x.Input == aggregate.Input && x.Kind.Equals(aggregate.Kind));
+                    int known = aggregates.FindIndex(x => x.Input == aggregate.Input && x.Kind.Equals(aggregate.Kind) && x.Distinct == aggregate.Distinct);
                     if (known < 0)
                     {
                         known = aggregates.Count;
@@ -623,6 +637,8 @@ internal sealed class PlanBinder
                     }
                     return ScalarExpr.NewColumn(AggregateName(known));
                 }
+                case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
+                    return Map(DistinctOf(values, type));
                 case ScalarExpr.Column c:
                     supported = false;
                     Note($"{node}: column '{c.name}' beside aggregates: {ExactExpressions.Text(expression)}");
@@ -649,8 +665,16 @@ internal sealed class PlanBinder
     /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them.</summary>
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
 
+    /// <summary>The number of distinct values, null as one of them: those that are not null, and 1 where there are more rows than values.</summary>
+    private static ScalarExpr DistinctOf(ScalarExpr values, LogicalType type)
+    {
+        ScalarExpr Count(bool distinct) => ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), distinct);
+        ScalarExpr hasNull = ScalarExpr.NewBinary(BinaryOp.Lt, Count(false), ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false));
+        return ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewCast(Count(true), type, false), ScalarExpr.NewCast(hasNull, type, false));
+    }
+
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
-    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
 
     private Bound Sort(SortOrder[] orderings, Bound input)
     {

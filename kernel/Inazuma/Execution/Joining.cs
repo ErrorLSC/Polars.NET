@@ -123,8 +123,14 @@ internal sealed unsafe class JoinRows : IRowBlocks
         if (part == BuildRows.Unmatched) Masks.Not(rows, Rows);
     }
 
-    /// <summary>The rows chosen, from <paramref name="start"/> on, a multiple of 64.</summary>
-    public ulong* Chosen(int start) => _part + (start >> 6);
+    /// <summary>Which of the <paramref name="length"/> rows from <paramref name="start"/> on were chosen.</summary>
+    public ulong* Chosen(int start, int length, BlockScratch scratch)
+    {
+        if ((start & 63) == 0 && ((length & 63) == 0 || start + length == Rows)) return _part + (start >> 6);
+        ulong* chosen = scratch.RentPointer<ulong>(Masks.Words(length));
+        Masks.Load(new(_part, Masks.Words(Rows) * sizeof(ulong)), start, length, new(chosen, Masks.Words(length)));
+        return chosen;
+    }
 
     public int Rows => _rows.Rows;
 

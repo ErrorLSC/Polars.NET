@@ -83,8 +83,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered) : IDisposa
             }
             Enter(next);
         }
-        // A mask of the rows is read by whole words.
-        most = Math.Max(stage.Pipelines[_at].Part == BuildRows.All ? 1 : 64, most / Math.Max(1, _fanOut / spread)) & (stage.Pipelines[_at].Part == BuildRows.All ? -1 : -64);
+        most = Math.Max(1, most / Math.Max(1, _fanOut / spread));
         Morsel morsel = new(_rows, _next, Math.Min(most, _rows.Count - _next), _at, _number);
         _next += morsel.Length;
         _number += morsel.Length;

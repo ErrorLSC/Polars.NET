@@ -49,8 +49,11 @@ internal interface IGathering : IBlockSink, IDisposable
 /// <summary>A gathering of some of a stage's rows, whichever they are, which takes in what another one gathered.</summary>
 internal interface IPartialGathering : IGathering
 {
-    /// <summary>The rows it would give.</summary>
+    /// <summary>How many rows it holds the state of, about: those it would give, or more.</summary>
     int Rows { get; }
+
+    /// <summary>The rows that come next, up to the next call, are those of morsel <paramref name="number"/>: what the order of all rows is told by.</summary>
+    void Begin(long number) { }
 
     /// <summary>Takes over what <paramref name="other"/>, of the same sink, gathered: that one starts again.</summary>
     void Merge(IPartialGathering other);

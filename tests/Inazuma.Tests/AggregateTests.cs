@@ -86,7 +86,13 @@ public sealed partial class PlanTests
             {
                 ScalarExpr any = expressions.Of(model.Columns, depth);
                 var values = Values(any);
-                return (Agg(AggKind.Count, any), rows => (uint)values(rows).Count);
+                int Distinct(List<object?[]> rows) => values(rows).DistinctBy(static v => (object?[])[v], new Keys()).Count();
+                return random.Next(4) switch
+                {
+                    0 => (ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(any), true), rows => (uint)Distinct(rows)),
+                    1 => (ScalarExpr.NewFunction(ScalarFunction.NUnique, ListModule.OfArray([any]), LogicalTypes.UInt32), rows => (uint)(Distinct(rows) + (values(rows).Count < rows.Count ? 1 : 0))),
+                    _ => (Agg(AggKind.Count, any), rows => (uint)values(rows).Count),
+                };
             }
             case 1:
             {
@@ -270,7 +276,7 @@ public sealed partial class PlanTests
     {
         string[] Parts(LogicalPlan plan) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)])).Parts];
         Assert.Equal(["Project: column 'I' beside aggregates: (Sum(col(\"I\")) + col(\"I\"))"], Parts(Project(Scan(), ("x", Bin(BinaryOp.Add, Agg(AggKind.Sum, Col("I")), Col("I"))))));
-        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("first", Agg(AggKind.First, Col("L"))), ("text", Agg(AggKind.Min, Col("T"))), ("distinct", Agg(AggKind.Count, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
+        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("first", Agg(AggKind.First, Col("L"))), ("text", Agg(AggKind.Min, Col("T"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
         Assert.Equal(3, parts.Length);
         Assert.StartsWith("GroupBy: First(col(\"L\"))", parts[0]);
         Assert.StartsWith("GroupBy: Min(col(\"T\"))", parts[1]);

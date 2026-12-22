@@ -8,11 +8,12 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 * **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty, Shared (computed once), GroupBy with its having,
   a Project of aggregates (one row), Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
-* **Aggregates:** Len, Count, Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
+* **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean of numbers, the four Min and Max of numbers, dates and times; expressions over them.
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
-  38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, null and NaN tests,
-  conditionals, coalesce.
+  38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
+  expressions that are pieces with `.*` between them, null and NaN tests, conditionals, coalesce, the year of a date or
+  time, a substring counted from the start, booleans as numbers, checked casts under a guard.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
@@ -38,11 +39,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **A subplan read more than once** (`Shared`) is computed once: by the aggregation or sort it ends in, or by a stage that
   keeps its rows (`KeepSink`). Its readers then see the same rows in the same order, which numbers given to them rely on.
 * **Joins.** One side ends a stage, which keeps its rows and builds a table of them (`Sazanami/Joining`); the other side's
-  pipeline probes it. A semi or an anti join is a step that keeps rows. Other joins end the pipeline: its rows go on into
+  pipeline probes it. A semi or an anti join is a step that keeps rows, where the right side is built. Other joins end the pipeline: its rows go on into
   the next one, with the built side's columns taken by row number. Where no key has two rows, known once the table is
   there, they go on in place, else as pairs, a block of them at a time. A cross join has one key for all rows.
-* **Which side is built:** the one estimated to have fewer rows (Samidare's estimates, from what the sources say), the right
-  one where that is not known. The rows of the probing side stay in order, so the left one is built only where the plan
+* **Which side is built:** the one estimated to have fewer rows (Samidare's estimates, from what the sources say; one
+  that says nothing counts as a million rows), the right one where they are equal. The rows of the probing side stay in order, so the left one is built only where the plan
   asks for no order, or for a semi or an anti join, whose rows are read from the built side again.
 * **Rows of the built side without a match** (of a full join; of a left or an anti join that built the left one; or, of a
   semi join, those with one): the probes mark the keys they find, and a pipeline beside theirs reads those rows once all of
@@ -57,7 +58,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
   in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are
-  told by it too. Groups come in order of first appearance where the plan asks for it, else in any.
+  told by it too. A count of distinct values keeps every pair of a group and a value once.
+  Groups come in order of first appearance where the plan asks for it, else in any.
 * **Group keys** are given back as they were compared: 0.0 for -0.0, one NaN for all.
 
 * **Registers.** Every source column and computed value is a register: a `ColumnBlock` (`Sazanami/Blocks`) of the rows at
@@ -89,8 +91,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * Aggregates are gathered by each thread in a table of its own; a table of many groups is merged into the common one
     as soon as it is large, so that memory follows the groups and not the threads; the rest is merged at the end.
     With many groups that common table is where the time goes, and threads help little.
-  * One thread runs a stage with a limit (it counts rows in order), one whose groups must come in order of first
-    appearance, and one over a few rows.
+  * Groups that must come in order of first appearance are put in it at the end: each thread knows the first row of its
+    groups by the number of the morsel and the place in it, and a merge keeps the lesser.
+  * One thread runs a stage with a limit (it counts rows in order), a distinct that keeps the first of equal rows, and a
+    stage over a few rows.
   * The failure of the rows that come first is the query's, whichever thread failed first.
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
 * **Strings come out shared** with the source (`Sazanami/Blocks`' README): a result then holds the source's batch until

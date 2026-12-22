@@ -28,7 +28,12 @@ internal sealed class RandomExpressions(Random random)
                 : ScalarExpr.NewCoalesce(ListModule.OfSeq(Enumerable.Range(0, random.Next(1, 4)).Select(_ => Sub(type)).ToArray()));
         }
         if (type.Equals(LogicalTypes.Boolean)) return Predicate(columns, depth);
+        if (type.Equals(LogicalTypes.String))
+            return ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewInt64(random.Next(random.Next(20)))), Lit(random.Next(6) == 0 ? LiteralValue.NewNull(LogicalTypes.Int64) : LiteralValue.NewInt64(random.Next(18)))]), type);
         bool floating = Floats.Contains(type);
+        if (random.Next(8) == 0 && (floating || Integers.Contains(type))) return ScalarExpr.NewCast(Sub(LogicalTypes.Boolean), type, random.Next(2) == 0);
+        if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int32))
+            return ScalarExpr.NewFunction(ScalarFunction.DtYear, ListModule.OfArray([Sub(random.Next(2) == 0 ? LogicalTypes.Date : LogicalTypes.Datetime)]), type);
         if (!floating && !Integers.Contains(type)) return Leaf(type, columns);
         return random.Next(6) switch
         {
@@ -62,6 +67,18 @@ internal sealed class RandomExpressions(Random random)
             case 7:
             {
                 ScalarExpr text = Sub(LogicalTypes.String), piece = Lit(LiteralValue.NewString(Any<string>(["", "a", "b", "long", "thirteen byte", "w"])));
+                if (random.Next(2) == 0)
+                {
+                    string[] pieces = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => System.Text.RegularExpressions.Regex.Escape(Any<string>(["", "a", "b", "long", " v", "e ", "\n", "n", "."])))];
+                    string within = string.Join(".*", pieces);
+                    ScalarExpr whole = Lit(LiteralValue.NewString($"^(?s:{within})$"));
+                    return random.Next(3) switch
+                    {
+                        0 => ScalarExpr.NewBinary(BinaryOp.Like, text, piece),
+                        1 when !within.Contains(@"\n") => ScalarExpr.NewFunction(ScalarFunction.StrContains, ListModule.OfArray([text, Lit(LiteralValue.NewString(within)), Lit(LiteralValue.NewBool(false))]), LogicalTypes.Boolean),
+                        _ => ScalarExpr.NewBinary(BinaryOp.RegexMatch, text, whole),
+                    };
+                }
                 return random.Next(3) switch
                 {
                     0 => ScalarExpr.NewBinary(BinaryOp.StartsWith, text, piece),

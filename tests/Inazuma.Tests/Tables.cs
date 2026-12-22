@@ -24,7 +24,7 @@ internal static class Tables
         return new MemoryBatchSource("rows", batch.Schema, []).Schema;
     }
 
-    private static readonly string[] Texts = ["", "a", "ab", "b", "exactly 12 b", "thirteen byte", "a value too long for a view", "a value too long for a vieW", "ünïcode", "\U0001F600 beyond"];
+    private static readonly string[] Texts = ["", "a", "ab", "b", "exactly 12 b", "thirteen byte", "a value too long for a view", "a value too long for a vieW", "ünïcode", "a\nlong value\nb", "\U0001F600 beyond"];
 
     public static Row Random(Random random, double nulls)
     {

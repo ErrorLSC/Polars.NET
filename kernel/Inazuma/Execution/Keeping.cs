@@ -85,6 +85,43 @@ internal sealed class KeptRows : IRowBlocks
     }
 }
 
+/// <summary>Rows of a batch in an order of their own, copied out of it.</summary>
+internal sealed class TakenRows : IRowBlocks
+{
+    private readonly ArrowBlocks _blocks = new();
+    private readonly IArrowArray[] _taken;
+    private readonly int[] _at;
+
+    /// <param name="batch">The batch, which stays the caller's.</param>
+    /// <param name="rows">The rows to take.</param>
+    /// <param name="inputs">The columns to take.</param>
+    /// <param name="at">Where each column asked for lies among those; -1: it is not read.</param>
+    public TakenRows(RecordBatch batch, ReadOnlySpan<int> rows, int[] inputs, int[] at)
+    {
+        (Rows, _at, _taken) = (rows.Length, at, new IArrowArray[inputs.Length]);
+        try
+        {
+            for (int c = 0; c < inputs.Length; c++) _taken[c] = ArrowTake.Take(batch.Column(inputs[c]), rows);
+            _blocks.Open(_taken, views: true);
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public int Rows { get; }
+
+    public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _blocks.Block(_at[column], start, length, scratch);
+
+    public void Dispose()
+    {
+        _blocks.Dispose();
+        foreach (IArrowArray? array in _taken) array?.Dispose();
+    }
+}
+
 /// <summary>Rows gathered in order into one batch, from blocks or from batches that threads put together. More than a column's buffer holds are refused.</summary>
 internal sealed class RowGatherer : IDisposable
 {

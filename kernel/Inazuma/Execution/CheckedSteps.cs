@@ -58,6 +58,9 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
     /// <summary>What is wrong with a row that has no value.</summary>
     protected abstract string Failure(Worker worker, int row);
 
+    /// <summary>The whole message: that, and what was computed.</summary>
+    protected virtual string Message(Worker worker, int row, ScalarExpr computed) => $"{Failure(worker, row)}: {ExactExpressions.Text(computed)}";
+
     public sealed override void Run(Worker worker)
     {
         ColumnBlock result = Compute(worker, out ulong* failed);
@@ -65,7 +68,7 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
         {
             if (active is null) result = DecimalBlocks.Without(result, failed, worker.Scratch);
             else if (active.TryFind(worker, new(failed, Masks.Words(worker.Length)), out int row))
-                throw shown is null ? new OverflowException() : new OverflowException($"{Failure(worker, row)}: {ExactExpressions.Text(shown)}");
+                throw shown is null ? new OverflowException() : new OverflowException(Message(worker, row, shown));
         }
         worker.Registers[target] = result;
     }
@@ -129,15 +132,19 @@ internal sealed unsafe class DecimalStep(int target, DecimalOp op, DecimalOperan
     }
 }
 
-/// <summary>Decimals of a type as decimals of another, rounded half to even.</summary>
-internal sealed unsafe class DecimalCastStep(int target, DecimalOperand source, Decimal128Type type, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
+/// <summary>Decimals of a type as decimals of another, rounded half to even, or <paramref name="awayFromZero"/>.</summary>
+internal sealed unsafe class DecimalCastStep(int target, DecimalOperand source, Decimal128Type type, bool awayFromZero, ActiveRows? active, ScalarExpr shown) : CheckedStep(target, active, shown)
 {
     protected override int[] Inputs => [source.Register];
 
     protected override ColumnBlock Compute(Worker worker, out ulong* failed) =>
-        DecimalBlocks.Rescale(ref worker.Registers[source.Register], type.Scale - source.Scale, type.Precision, worker.Scratch, out failed);
+        DecimalBlocks.Rescale(ref worker.Registers[source.Register], type.Scale - source.Scale, type.Precision, worker.Scratch, out failed, awayFromZero);
 
     protected override string Failure(Worker worker, int row) => $"{Text(worker, source.Register, source.Scale, row)} does not fit Decimal({type.Precision}, {type.Scale})";
+
+    // A checked rescale fails with a message of the query's language, the same on every engine (the native library's expr.rs has it too).
+    protected override string Message(Worker worker, int row, ScalarExpr computed) => !awayFromZero ? base.Message(worker, row, computed)
+        : $"The decimal {Failure(worker, row)}, the type the query gives it ({type.Precision - type.Scale} integer digits and {type.Scale} places), where System.Decimal holds up to 7.9e28: the engine's decimals are fixed-point. Compute it as a double, or scale the values down first.";
 }
 
 /// <summary>Decimals at a larger scale to be compared alone: those of more than 38 digits there as a number beyond every decimal's.</summary>

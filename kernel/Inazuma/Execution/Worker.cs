@@ -59,13 +59,13 @@ internal sealed unsafe class Worker : IDisposable
     {
         Length = Kept = length;
         _selection = null;
+        Scratch.Reset();
         if (_pipeline.Part != BuildRows.All)
         {
-            _selection = ((JoinRows)rows).Chosen(start);
+            _selection = ((JoinRows)rows).Chosen(start, length, Scratch);
             Kept = Masks.Count(new(_selection, Masks.Words(length)));
             if (Kept == 0) return;
         }
-        Scratch.Reset();
         // A batch holds the columns asked for, a stage's rows all it computed.
         foreach (var (c, column) in _pipeline.Columns.Index())
         {

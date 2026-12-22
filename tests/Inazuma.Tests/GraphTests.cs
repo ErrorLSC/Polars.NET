@@ -5,6 +5,7 @@ using Kaminari.Inazuma.Binding;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
@@ -394,6 +395,193 @@ public sealed partial class PlanTests
             Assert.True(BuildsTheFew(small, Scan(), JoinKind.Semi, true));
             Assert.True(BuildsTheFew(small, Scan(), JoinKind.Anti, true));
             Assert.False(BuildsTheFew(small, Scan(), JoinKind.Full, false));
+            return 0;
+        });
+    }
+
+    /// <summary>What a group would fail with is not looked at before the group is: a limit spares it on any number of threads.</summary>
+    [Fact]
+    public void GroupsInOrder_AreWorkedOutAsTheyAreRead()
+    {
+        LogicalType wide = LogicalType.NewArrow(new Decimal128Type(38, 0));
+        WithRows(new Random(16), [.. Enumerable.Range(0, 10_000).Select(OfNumber)], source =>
+        {
+            ScalarExpr nines = ScalarExpr.NewLiteral(LiteralValue.NewDecimal(decimal.MaxValue)), most = ScalarExpr.NewCast(nines, wide, true);
+            ScalarExpr large = ScalarExpr.NewBinary(BinaryOp.Multiply, most, ScalarExpr.NewCast(Lit(LiteralValue.NewInt64(1_000_000_000)), wide, true));
+            ScalarExpr value = ScalarExpr.NewConditional(Bin(BinaryOp.GtEq, Col("I"), Int(5000)), large, ScalarExpr.NewCast(Col("I"), wide, true));
+            LogicalPlan groups = GroupBy(Scan(), [("k", ScalarExpr.NewConditional(Bin(BinaryOp.GtEq, Col("I"), Int(5000)), Int(5000), Col("I")))], [("s", Agg(AggKind.Sum, value))], null, true);
+            foreach (int threads in (int[])[1, 4])
+            {
+                EngineOptions options = new(Threads: threads, BlockRows: 256, MorselRows: 512);
+                Assert.Equal(Enumerable.Range(0, 10).Select(static i => (object?)i), Tables.Run(LogicalPlan.NewLimit(groups, 0, 10), source, options).Select(static r => r[0]));
+                Assert.Throws<OverflowException>(() => Tables.Run(groups, source, options));
+            }
+            return 0;
+        });
+    }
+
+    /// <summary>A side that is one row for certain is built, whatever its input is estimated at.</summary>
+    [Fact]
+    public void ARowOfAggregates_IsBuilt()
+    {
+        MemoryBatchSource rows = new("rows", SchemaOfRows, []);
+        LogicalPlan one = Project(Scan(), ("n", Agg(AggKind.Count, Col("I")))), some = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(5)));
+        foreach (LogicalPlan right in (LogicalPlan[])[WithColumns(one, ("k", Int(1))), LogicalPlan.NewLimit(Project(Scan(), ("k", Col("I"))), 3, 1)])
+        {
+            Stage[] stages = PlanBinder.Bind(LogicalPlan.NewJoin(some, right, ListModule.OfArray([Col("I")]), ListModule.OfArray([Col("k")]), JoinKind.Left, null, JoinKeyCoalescing.KeepBoth, false, false), [SourceBinding.NewTable(rows)]).Stages;
+            Assert.Contains(stages[^1].Pipelines, static p => p.Source is not null && p.Probe is not null);
+        }
+    }
+
+    /// <summary>Forty joins of a shared plan with itself: each estimated once.</summary>
+    [Fact]
+    public void NestedSharedJoins_AreBoundInTime()
+    {
+        LogicalPlan plan = Scan();
+        for (int k = 0; k < 40; k++)
+        {
+            LogicalPlan shared = LogicalPlan.NewShared(1000 + k, plan);
+            plan = Join(shared, shared, Col("I"), Col("I"), JoinKind.Semi);
+        }
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        PlanBinder.Bind(plan, [SourceBinding.NewTable(new MemoryBatchSource("rows", SchemaOfRows, []))]);
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0, 10);
+    }
+
+    /// <summary>The one key column of a full join has the values of both sides, in a type that holds them.</summary>
+    [Fact]
+    public void AFullJoinsKeyColumn_HoldsBothTypes()
+    {
+        Row[] rows = [new(3, 1L << 40, null, null, null, null, null, null, null, null, null, 1.5m), new(7, 3, null, null, null, null, null, null, null, null, null, 7m)];
+        WithRows(new Random(12), rows, source =>
+        {
+            LogicalPlan Full(ScalarExpr l, ScalarExpr r) => LogicalPlan.NewJoin(Project(Scan(), ("k", l)), Project(Scan(), ("k", r)), ListModule.OfArray([Col("k")]), ListModule.OfArray([Col("k")]), JoinKind.Full, null, JoinKeyCoalescing.Coalesce, false, true);
+            Assert.Equal([3L, 7L, 1L << 40], Tables.Run(Full(Col("I"), Col("L")), source).Select(static r => r[0]));
+            LogicalType tenths = LogicalType.NewArrow(new Decimal128Type(12, 1));
+            Assert.Equal([3m, 7m, 1.5m], Tables.Run(Full(ScalarExpr.NewCast(Col("I"), LogicalType.NewArrow(new Decimal128Type(10, 0)), true), ScalarExpr.NewCast(Col("M"), tenths, true)), source).Select(static r => r[0]));
+            // A decimal with an integer, either way.
+            Assert.Equal([1.5m, 7m, 3m], Tables.Run(Full(ScalarExpr.NewCast(Col("M"), tenths, true), Col("I")), source).Select(static r => r[0]));
+            Assert.Equal([3m, 7m, 1.5m], Tables.Run(Full(Col("I"), ScalarExpr.NewCast(Col("M"), tenths, true)), source).Select(static r => r[0]));
+            Assert.Equal([1.5m, 7m, (decimal)(1L << 40), 3m], Tables.Run(Full(ScalarExpr.NewCast(Col("M"), tenths, true), Col("L")), source).Select(static r => r[0]));
+            return 0;
+        });
+    }
+
+    /// <summary>Rows of the built side that come after the probes, each then with many of a second join: as few at a time as the probes'.</summary>
+    [Fact]
+    public void RowsWithoutAMatch_AreTakenAFewAtATime()
+    {
+        WithRows(new Random(13), Thousands[..2000], source =>
+        {
+            LogicalPlan none = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(-1))), ("a", Col("I"))), some = Project(LogicalPlan.NewLimit(Scan(), 0, 150), ("b", Col("I"))), many = Project(Scan(), ("c", Col("I")));
+            LogicalPlan pairs = LogicalPlan.NewJoin(Join(none, some, Col("a"), Col("b"), JoinKind.Full), many, ListModule.Empty<ScalarExpr>(), ListModule.Empty<ScalarExpr>(), JoinKind.Cross, null, JoinKeyCoalescing.Default, false, true);
+            foreach (int threads in (int[])[1, 4])
+            {
+                List<object?[]> rows = Tables.Run(pairs, source, new(Threads: threads, BlockRows: 256, MorselRows: 1024));
+                Assert.Equal(300_000, rows.Count);
+                Assert.Equal(Enumerable.Range(0, 300_000).Select(static i => i / 2000), rows.Select(static r => (int)r[1]!).Select(Rank(rows)));
+            }
+            return 0;
+
+            // The places of the values of b, in the order they come.
+            static Func<int, int> Rank(List<object?[]> rows)
+            {
+                Dictionary<int, int> places = [];
+                foreach (object?[] row in rows) places.TryAdd((int)row[1]!, places.Count);
+                return b => places[b];
+            }
+        });
+    }
+
+    /// <summary>Cancelled once its rows are there, while they are handed on, a read fails: the threads ahead of it have stopped halfway.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void AReadCancelledAtItsEnd_Fails(int threads)
+    {
+        WithRows(new Random(15), [.. Enumerable.Range(0, 5000).Select(OfNumber)], source =>
+        {
+            EngineOptions options = new(Threads: threads, BlockRows: 256, MorselRows: 512);
+            var (stages, schema) = PlanBinder.Bind(Project(Scan(), ("I", Col("I"))), [SourceBinding.NewTable(source)]);
+            using CancellationTokenSource cancelled = new();
+            using CancellingSink sink = new(schema, cancelled);
+            using StageRun run = new(stages[0], new SharedRows?[1], sink, options);
+            Assert.ThrowsAny<OperationCanceledException>(() =>
+            {
+                while (sink.Rows == 0) run.StepAsync(false, cancelled.Token).GetAwaiter().GetResult();
+            });
+            Assert.True(sink.Rows > 0);
+            return 0;
+        });
+    }
+
+    private sealed class CancellingSink(Schema schema, CancellationTokenSource cancelled) : IOrderedSink, IDisposable
+    {
+        public int Rows { get; private set; }
+
+        public Schema Schema => schema;
+
+        public void Append(RecordBatch piece)
+        {
+            using (piece) Take(piece.Length);
+        }
+
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => Take(length);
+
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) => Take(kept);
+
+        private void Take(int rows)
+        {
+            Rows += rows;
+            cancelled.Cancel();
+        }
+
+        public void Dispose() { }
+    }
+
+    /// <summary>A read cancelled at any moment fails, or gives rows that are all there, and so do the next ones.</summary>
+    [Fact]
+    public void ACancelledRead_LosesNoRows()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 20_000).Select(OfNumber)];
+        WithRows(new Random(14), rows, source =>
+        {
+            LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))), ("I", Col("I")));
+            int cancelled = 0, whole = 0;
+            for (int round = 0; round < 400; round++)
+            {
+                using CancellationTokenSource source1 = new();
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(Threads: 1 + round % 4, BlockRows: 256, MorselRows: 512, BatchRows: 512)).Execute();
+                using Barrier start = new(2);
+                int spins = round * 13 % 3000;
+                Thread canceller = new(() =>
+                {
+                    start.SignalAndWait();
+                    Thread.SpinWait(spins);
+                    source1.Cancel();
+                });
+                canceller.Start();
+                start.SignalAndWait();
+                int next = 0;
+                try
+                {
+                    for (bool first = true; stream.ReadNextRecordBatch(first ? source1.Token : default) is { } batch; first = false)
+                    {
+                        using (batch)
+                        {
+                            foreach (int? value in (Int32Array)batch.Column(0)) Assert.Equal(next++, value);
+                        }
+                    }
+                    Assert.Equal(20_000, next);
+                    whole++;
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled++;
+                }
+                canceller.Join();
+            }
+            Assert.True(cancelled > 0 && whole > 0, $"{cancelled} cancelled, {whole} whole");
             return 0;
         });
     }

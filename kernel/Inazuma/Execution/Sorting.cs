@@ -40,7 +40,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         public IRowBlocks Finish(int threads)
         {
             using RecordBatch batch = _rows.Take(threads);
-            Sorted sorted = new(sort, batch);
+            TakenRows sorted = sort.Sorted(batch);
             Dispose();
             return sorted;
         }
@@ -48,52 +48,24 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         public void Dispose() => _rows.Dispose();
     }
 
-    /// <summary>The rows sorted: the columns read taken in the new order.</summary>
-    private sealed class Sorted : IRowBlocks
+    // The columns read, their rows in the order of the keys.
+    private TakenRows Sorted(RecordBatch batch)
     {
-        private readonly ArrowBlocks _blocks = new();
-        private readonly IArrowArray[] _taken;
-        private readonly int[] _at; // where each column lies among those taken; -1: it is not read
-
-        public Sorted(SortSink sort, RecordBatch batch)
+        using NativeArray<int> order = new(Math.Max(1, batch.Length));
+        Span<int> rows = order.AsSpan(0, batch.Length);
+        for (int i = 0; i < rows.Length; i++) rows[i] = i;
+        var (ordering, orders) = Keys(batch);
+        rows.Sort((x, y) =>
         {
-            Rows = batch.Length;
-            using NativeArray<int> order = new(Math.Max(1, Rows));
-            Span<int> rows = order.AsSpan(0, Rows);
-            for (int i = 0; i < rows.Length; i++) rows[i] = i;
-            var (columns, orders) = sort.Keys(batch);
-            rows.Sort((x, y) =>
+            for (int k = 0; k < ordering.Length; k++)
             {
-                for (int k = 0; k < columns.Length; k++)
-                {
-                    int sign = ArrowOrder.Compare(columns[k], x, columns[k], y, orders[k]);
-                    if (sign != 0) return sign;
-                }
-                return x.CompareTo(y);
-            });
-            _at = sort.Positions(out int[] inputs);
-            _taken = new IArrowArray[inputs.Length];
-            try
-            {
-                for (int c = 0; c < inputs.Length; c++) _taken[c] = ArrowTake.Take(batch.Column(inputs[c]), rows);
-                _blocks.Open(_taken, views: true);
+                int sign = ArrowOrder.Compare(ordering[k], x, ordering[k], y, orders[k]);
+                if (sign != 0) return sign;
             }
-            catch
-            {
-                Dispose();
-                throw;
-            }
-        }
-
-        public int Rows { get; }
-
-        public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _blocks.Block(_at[column], start, length, scratch);
-
-        public void Dispose()
-        {
-            _blocks.Dispose();
-            foreach (IArrowArray? array in _taken) array?.Dispose();
-        }
+            return x.CompareTo(y);
+        });
+        int[] at = Positions(out int[] inputs);
+        return new(batch, rows, inputs, at);
     }
 
     // Keys of nulls alone order nothing.

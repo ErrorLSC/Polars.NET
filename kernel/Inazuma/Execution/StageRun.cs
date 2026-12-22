@@ -26,6 +26,7 @@ internal sealed class StageRun : IDisposable
     private bool _more = true;
     private ExceptionDispatchInfo? _failedRead;
     private readonly StopFlag _stop = new();
+    private long _morsels;
     private long _made; // rows in pieces of theirs, by all threads
     private readonly SharedRows?[] _gathered;
 
@@ -54,8 +55,11 @@ internal sealed class StageRun : IDisposable
     public async ValueTask<bool> StepAsync(bool async, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using CancellationTokenRegistration stopping = cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop);
-        return await StepOnAsync(async, cancellationToken).ConfigureAwait(false);
+        bool more;
+        using (cancellationToken.UnsafeRegister(static stop => ((StopFlag)stop!).Set(), _stop)) more = await StepOnAsync(async, cancellationToken).ConfigureAwait(false);
+        // Cancelled after the last look at it: this read may have all its rows, but those at work on the next ones have stopped.
+        if (_stop.IsSet) throw new OperationCanceledException(cancellationToken);
+        return more;
     }
 
     private ValueTask<bool> StepOnAsync(bool async, CancellationToken cancellationToken)
@@ -94,7 +98,11 @@ internal sealed class StageRun : IDisposable
             {
                 _failedRead = ExceptionDispatchInfo.Capture(e); // the rows before it come first, or their failure
             }
-            if (next is { } morsel) _ahead.Fork(() => Run(morsel));
+            if (next is { } morsel)
+            {
+                long number = _morsels++;
+                _ahead.Fork(() => Run(morsel, number));
+            }
             else if (_input.Waits) break; // for those at work
             else _more = false;
         }
@@ -128,13 +136,14 @@ internal sealed class StageRun : IDisposable
     }
 
     // On any thread: the rows of a morsel as batches when they are handed on in order (null: they are gathered apart).
-    private List<RecordBatch>? Run(Morsel morsel)
+    private List<RecordBatch>? Run(Morsel morsel, long number)
     {
         try
         {
             if (!_lanes.TryTake(out Workers? lane)) lane = new(_stage, _gathered, _options, Apart(), _stop);
             try
             {
+                (lane.Sink as IPartialGathering)?.Begin(number);
                 for (int done = 0; done < morsel.Length && !_stop.IsSet; done += _options.BlockRows)
                 {
                     lane.Run(morsel, done, Math.Min(_options.BlockRows, morsel.Length - done));

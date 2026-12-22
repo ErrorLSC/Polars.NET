@@ -22,14 +22,16 @@ internal sealed partial class ExpressionBinder
             input = Bind(e.expr.Value, scope, node);
             if (input == None) return null;
         }
-        ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), e.isDistinct);
+        // The least and the greatest value are those of the distinct ones.
+        bool distinct = e.isDistinct && !(e.kind.IsMin || e.kind.IsMax || e.kind.IsMinNanLargest || e.kind.IsMaxNanLargest);
+        ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), distinct);
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
-        if (e.isDistinct || !Aggregates(e.kind, from) || TypeOf(over) is not { } type)
+        if (distinct && !(e.kind.IsCount && StorageTypes.TryOf(from) is not null) || !Aggregates(e.kind, from) || TypeOf(over) is not { } type)
         {
             Refuse(over, node);
             return null;
         }
-        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, Shown(over));
+        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, Shown(over)) { Distinct = distinct };
     }
 
     private static bool Aggregates(AggKind kind, IArrowType type)

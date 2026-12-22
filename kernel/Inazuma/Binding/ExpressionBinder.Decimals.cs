@@ -70,9 +70,11 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Function { func.IsDecimalToFloating: true, args: [var value], returnType: LogicalType.Arrow { arrowType: FloatType or DoubleType } floating } when TypeOf(value) is Decimal128Type { Scale: >= 0 }:
                 return AsOperand(value, node) is { } number ? Convert(number, floating.arrowType is FloatType ? PlainConversion.ToSingle : PlainConversion.ToDouble, floating.arrowType, e) : None;
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: var target } } c when TypeOf(c.expr) is { } source && IsExact(source) && IsExact(target):
-                if (target is Decimal128Type t) return ToDecimal(e, c, t, node);
+                if (target is Decimal128Type t) return ToDecimal(e, c.expr, c.isStrict, false, t, node);
                 // Integers to integers wrap, or are known to fit: only a strict cast looks at them.
                 return source is Decimal128Type || c.isStrict && !FilterShapes.castKeepsValues(source, target) ? ToInteger(e, c, source, target, node) : null;
+            case ScalarExpr.Function { func.IsCheckedRescale: true, args: [var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }], returnType: LogicalType.Arrow { arrowType: Decimal128Type { Scale: >= 0 } rescaled } } when IsExact(TypeOf(value)):
+                return ToDecimal(e, value, true, true, rescaled, node);
             // A checked conversion that every row takes is a strict cast; its guard is for a branch otherwise.
             case ScalarExpr.Function { func.IsCheckedNarrow: true, args: [var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }], returnType: LogicalType.Arrow { arrowType: IntegerType } narrow }:
             {
@@ -132,19 +134,19 @@ internal sealed partial class ExpressionBinder
         };
     }
 
-    private int ToDecimal(ScalarExpr e, ScalarExpr.Cast cast, Decimal128Type type, string node)
+    private int ToDecimal(ScalarExpr e, ScalarExpr value, bool strict, bool awayFromZero, Decimal128Type type, string node)
     {
         // Integers as they are, when the target has room for all of them and no places.
-        if (TypeOf(cast.expr) is not Decimal128Type and { } integer && type.Scale == 0 && type.Precision >= IntegerDigits(integer))
+        if (TypeOf(value) is not Decimal128Type and { } integer && type.Scale == 0 && type.Precision >= IntegerDigits(integer))
         {
-            int integers = Bind(cast.expr, node);
+            int integers = Bind(value, node);
             return integers == None ? None : Convert(new(integers, 0, IntegerDigits(integer)), PlainConversion.OfIntegers, type, e);
         }
-        if (AsOperand(cast.expr, node) is not { } source) return None;
+        if (AsOperand(value, node) is not { } source) return None;
         int moved = type.Scale - source.Scale, digits = source.Digits + moved + (moved < 0 ? 1 : 0);
         bool mayFail = digits > type.Precision;
         if (moved == 0 && !mayFail) return Convert(source, PlainConversion.Same, type, e);
-        return Cast(cast.isStrict, mayFail, source, type, e, digits, node, (target, active) => new DecimalCastStep(target, source.Bound, type, active, _registers[target].Shown));
+        return Cast(strict, mayFail, source, type, e, digits, node, (target, active) => new DecimalCastStep(target, source.Bound, type, awayFromZero, active, _registers[target].Shown));
     }
 
     private int ToInteger(ScalarExpr e, ScalarExpr.Cast cast, IArrowType from, IArrowType type, string node, bool ofNet = false)
