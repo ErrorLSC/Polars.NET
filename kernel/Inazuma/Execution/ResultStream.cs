@@ -97,6 +97,9 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
 
         public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
 
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true) =>
+            _rows.Append(columns, length, keep, kept, scratch, share);
+
         public void Append(RecordBatch piece)
         {
             if (_rows.Rows == 0 && piece.Length >= batchRows / 2)

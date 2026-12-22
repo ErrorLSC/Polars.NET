@@ -67,8 +67,14 @@ internal sealed unsafe class Worker : IDisposable
             step.Run(this);
             if (Kept == 0) return;
         }
+        bool share = SharesWith(rows, start, length);
+        if (_selection != null && result is ISelectingBlockSink selecting)
+        {
+            selecting.Append(Gather(_pipeline.Output), Length, new(_selection, Masks.Words(Length)), Kept, Scratch, share);
+            return;
+        }
         if (_selection != null) Compact(_pipeline.Output);
-        result.Append(Gather(_pipeline.Output), Length, Scratch, SharesWith(rows, start, length));
+        result.Append(Gather(_pipeline.Output), Length, Scratch, share);
     }
 
     // Whether strings may keep the batch they lie in alive. Who shares holds all of it, so enough of its rows must be kept,
@@ -79,7 +85,7 @@ internal sealed unsafe class Worker : IDisposable
         if (!_selects) return true;
         if (rows != _from || start < _read) _kept = 0;
         (_from, _read) = (rows, start + length);
-        _kept += Length;
+        _kept += Kept;
         return _kept >= Math.Min(rows.Rows, _options.MorselRows) * ArrowFilter.ShareViewDataFrom;
     }
 

@@ -37,6 +37,12 @@ internal sealed class SortSink(SortedColumn[] columns, (SortedColumn Column, Sor
             _rows.Append(columns, length, scratch, share);
         }
 
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
+        {
+            CheckRoom(kept);
+            _rows.Append(columns, length, keep, kept, scratch, share);
+        }
+
         public void Append(RecordBatch piece)
         {
             using (piece)

@@ -45,7 +45,7 @@ internal interface IPartialGathering : IGathering
 }
 
 /// <summary>What takes rows in order, also as batches that others put together.</summary>
-internal interface IOrderedSink : IBlockSink
+internal interface IOrderedSink : ISelectingBlockSink
 {
     /// <summary>The columns of those batches.</summary>
     Schema Schema { get; }

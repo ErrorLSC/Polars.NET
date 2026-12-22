@@ -54,7 +54,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Selections.** A filter's rows are compacted at once when that saves work: when values are computed from them next and
   few enough are kept (`EngineOptions.CompactBelow`), or when the filters after it cost more on the rows left out than
   copying the columns read later (`SelectingStep.CompactBeforeFilter` weighs `FilterProgram.Cost` against them, for the encodings of the block at hand).
-  Else the block goes on whole, with the rows kept as a mask. A comparison of numbers is not worth a copy; a search in
+  Else the block goes on whole, with the rows kept as a mask; rows that go to the result or to a sort are copied there
+  straight from it (`ISelectingBlockSink`), once. A comparison of numbers is not worth a copy; a search in
   strings nearly always is, unless they come as a dictionary, whose entries are tested once.
 * **A pipeline is immutable; all that changes is a `Worker`'s**, so a query may run many times at once.
 * **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
