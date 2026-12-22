@@ -59,6 +59,7 @@ internal sealed unsafe class JoinTable : IDisposable
     private ulong* _filter;
     private int* _rows;
     private int _slotShift, _filterShift, _regionMask;
+    private readonly ColumnBlock _key; // the first key column
     private readonly JoinPlaces? _places; // instead of all these, for one whole number of a small range
     private int _nullRow, _nullCount; // the rows of the null key, where it is one that matches
 
@@ -73,7 +74,7 @@ internal sealed unsafe class JoinTable : IDisposable
     /// <param name="byPlace">Whether one whole number of a small range may be an index (<see cref="JoinPlaces"/>); tests of the hash table say no.</param>
     public JoinTable(JoinKeys keys, ReadOnlySpan<ColumnBlock> columns, int length, int threads, bool byPlace = true)
     {
-        (_keys, _length) = (keys, length);
+        (_keys, _length, _key) = (keys, length, columns[0]);
         _build = new BatchKey[keys.Count];
         foreach (ref readonly ColumnBlock column in columns)
         {
@@ -82,7 +83,8 @@ internal sealed unsafe class JoinTable : IDisposable
         // A null that matches nulls has no place.
         if (byPlace && keys.Count == 1 && (!keys.NullsEqual || columns[0].AllValid))
         {
-            _places = JoinPlaces.TryBuild(columns[0], length <= 2 * PartitionRows ? 1 : threads);
+            _places = JoinPlaces.TryBuild(columns[0], length <= 2 * PartitionRows ? 1 : threads, out (Int128, Int128)? range);
+            KeyRange = keys.NullsEqual ? null : range; // else a null may be one
             if (_places is not null)
             {
                 (Rows, Distinct, IsUnique) = (_places.Rows, _places.Distinct, _places.IsUnique);
@@ -108,6 +110,31 @@ internal sealed unsafe class JoinTable : IDisposable
 
     /// <summary>The rows that have a key to be found.</summary>
     public int Rows { get; private set; }
+
+    /// <summary>The least and the greatest key, where a key is one whole number (or date, or time) and no null is one; null where that is not so, or there is none.</summary>
+    public (Int128 Least, Int128 Greatest)? KeyRange { get; }
+
+    /// <summary>The keys of <see cref="KeyRange"/>, each once in any order; null where there are more than <paramref name="most"/>, or no such range.</summary>
+    public long[]? FewKeys(int most)
+    {
+        if (KeyRange is not var (_, greatest) || greatest > long.MaxValue || Distinct > most || _length > 256L * most) return null;
+        HashSet<long> keys = new(Distinct);
+        for (int row = 0; row < _length; row++)
+        {
+            if (_key.Valid != null && (_key.Valid[row >> 6] >> (row & 63) & 1) == 0) continue;
+            keys.Add(_key.Storage switch
+            {
+                StorageType.Int8 => ((sbyte*)_key.Values)[row],
+                StorageType.UInt8 => ((byte*)_key.Values)[row],
+                StorageType.Int16 => ((short*)_key.Values)[row],
+                StorageType.UInt16 => ((ushort*)_key.Values)[row],
+                StorageType.Int32 => ((int*)_key.Values)[row],
+                StorageType.UInt32 => ((uint*)_key.Values)[row],
+                _ => ((long*)_key.Values)[row],
+            });
+        }
+        return [.. keys];
+    }
 
     /// <summary>The distinct keys among them.</summary>
     public int Distinct { get; private set; }

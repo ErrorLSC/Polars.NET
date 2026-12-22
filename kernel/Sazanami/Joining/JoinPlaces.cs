@@ -52,24 +52,29 @@ internal sealed unsafe class JoinPlaces : IDisposable
     }
 
     /// <summary>The table of <paramref name="keys"/>, a flat block, or null where the numbers lie too far apart for one.</summary>
-    public static JoinPlaces? TryBuild(in ColumnBlock keys, int threads)
+    /// <param name="keys">The keys.</param>
+    /// <param name="threads">The threads to work with.</param>
+    /// <param name="range">The least and the greatest of them, table or not; null where they are no whole numbers or there are none.</param>
+    public static JoinPlaces? TryBuild(in ColumnBlock keys, int threads, out (Int128, Int128)? range)
     {
+        range = null;
         if (keys.Storage is < StorageType.Int8 or > StorageType.UInt64) return null;
         return StorageTypes.Size(keys.Storage) switch
         {
-            1 => TryBuild<sbyte, byte>(keys, threads),
-            2 => TryBuild<short, ushort>(keys, threads),
-            4 => TryBuild<int, uint>(keys, threads),
-            _ => TryBuild<long, ulong>(keys, threads),
+            1 => TryBuild<sbyte, byte>(keys, threads, out range),
+            2 => TryBuild<short, ushort>(keys, threads, out range),
+            4 => TryBuild<int, uint>(keys, threads, out range),
+            _ => TryBuild<long, ulong>(keys, threads, out range),
         };
     }
 
     // Read as signed numbers whatever they are: what is subtracted is the same, and unsigned ones on both sides of the
     // middle only seem far apart.
-    private static JoinPlaces? TryBuild<T, TBits>(in ColumnBlock keys, int threads)
+    private static JoinPlaces? TryBuild<T, TBits>(in ColumnBlock keys, int threads, out (Int128, Int128)? range)
         where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
         where TBits : unmanaged, IBinaryInteger<TBits>
     {
+        range = null;
         int length = keys.Length, chunks = Chunks(length);
         T* values = (T*)keys.Values;
         ulong* valid = keys.Valid;
@@ -100,6 +105,8 @@ internal sealed unsafe class JoinPlaces : IDisposable
             }
         });
         if (rows == 0) return null;
+        bool signed = keys.Storage is StorageType.Int8 or StorageType.Int16 or StorageType.Int32 or StorageType.Int64;
+        if (signed || T.Sign(least) == T.Sign(greatest) || T.Sign(least) >= 0) range = signed ? (Int128.CreateTruncating(least), Int128.CreateTruncating(greatest)) : (Int128.CreateTruncating(TBits.CreateTruncating(least)), Int128.CreateTruncating(TBits.CreateTruncating(greatest)));
         ulong apart = ulong.CreateTruncating(TBits.CreateTruncating(greatest) - TBits.CreateTruncating(least));
         long most = Math.Max(Math.Min(rows * PlacesPerRow, ManyPlaces), rows * PlacesPerRowOfMany);
         if (apart >= (ulong)Math.Min(int.MaxValue - 2, Math.Max(SmallRange, most))) return null;

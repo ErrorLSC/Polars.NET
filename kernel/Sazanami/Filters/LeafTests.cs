@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using static Kaminari.Sazanami.Filters.ValueTests;
@@ -104,8 +105,8 @@ internal sealed class ExpressionTest(ValuePredicate predicate) : LeafTest
 }
 
 /// <summary>
-/// Membership of a fixed-width column in a set of values: a vector equality per value for short lists, a hash set
-/// otherwise. Floating values match by the IR's equality (NaN equals NaN, -0 equals 0).
+/// Membership of a fixed-width column in a set of values: a vector equality per value for short lists, else a bit for each whole
+/// number between the least and the greatest where they are near one another, or a hash set. Floating values match by the IR's equality (NaN equals NaN, -0 equals 0).
 /// </summary>
 internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmanaged, INumber<T>
 {
@@ -113,6 +114,11 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
     private readonly T[] _values;          // distinct numbers (NaN apart; -0 and 0 are one, as T's equality has it)
     private readonly bool _nan;            // the list holds NaN
     private readonly FrozenSet<T>? _set;   // for long lists
+    private readonly ulong[]? _bits;       // instead, for whole numbers near one another: by the number less the least, and one past them all, clear
+    private readonly T _least;
+
+    /// <summary>The numbers a list may span to have bits: 128 KB of them.</summary>
+    private const int MostBits = 1 << 20;
 
     public NumericInListTest(IEnumerable<T> values)
     {
@@ -123,14 +129,57 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
             else numbers.Add(value);
         }
         _values = [.. numbers];
-        if (_values.Length > ShortList) _set = numbers.ToFrozenSet();
+        if (_values.Length <= ShortList) return;
+        if (T.One / (T.One + T.One) == T.Zero && Unsafe.SizeOf<T>() <= sizeof(ulong)) // whole numbers: a half is none
+        {
+            (T least, T greatest) = (_values.Min()!, _values.Max()!);
+            Int128 span = Int128.CreateSaturating(greatest) - Int128.CreateSaturating(least);
+            if (span >= 0 && span < MostBits)
+            {
+                _least = least;
+                _bits = new ulong[((int)span >> 6) + 2];
+                foreach (T value in _values)
+                {
+                    uint at = Apart(value, uint.MaxValue);
+                    _bits[at >> 6] |= 1UL << (int)(at & 63);
+                }
+                return;
+            }
+        }
+        _set = numbers.ToFrozenSet();
     }
 
-    public override double Cost => _set is null ? _values.Length * NumericTests.CompareCost<T>() : 4;
+    // How far a value is above the least, as its type counts round; at most `most`.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private uint Apart(T value, uint most)
+    {
+        ulong apart = ulong.CreateTruncating(value - _least);
+        if (Unsafe.SizeOf<T>() == 1) apart = (byte)apart;
+        else if (Unsafe.SizeOf<T>() == 2) apart = (ushort)apart;
+        return (uint)Math.Min(apart, most);
+    }
+
+    public override double Cost => _bits is not null ? 1 : _set is null ? _values.Length * NumericTests.CompareCost<T>() : 4;
 
     public override void RunValues(ReadOnlySpan<T> values, BlockScratch scratch, Span<ulong> mask)
     {
         int length = values.Length, words = Masks.Words(length);
+        if (_bits is { } bits)
+        {
+            uint most = (uint)(bits.Length - 1) << 6; // a clear one
+            for (int w = 0; w < words; w++)
+            {
+                int first = w << 6, n = Math.Min(64, length - first);
+                ulong word = 0;
+                for (int k = 0; k < n; k++)
+                {
+                    uint at = Apart(values[first + k], most);
+                    word |= (bits[at >> 6] >> (int)(at & 63) & 1) << k;
+                }
+                mask[w] = word;
+            }
+            return;
+        }
         if (_set is { } set)
         {
             for (int w = 0; w < words; w++)
