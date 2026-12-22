@@ -20,24 +20,22 @@ module internal ArrowTypeKey =
     let rec ofArrow (t: IArrowType) : string =
         match t with
         | :? TimestampType as ts ->
-            if String.IsNullOrEmpty ts.Timezone then sprintf "Timestamp(%s)" (unitKey ts.Unit)
-            else sprintf "Timestamp(%s, %s)" (unitKey ts.Unit) ts.Timezone
-        | :? Time32Type as x -> sprintf "Time32(%s)" (unitKey x.Unit)
-        | :? Time64Type as x -> sprintf "Time64(%s)" (unitKey x.Unit)
-        | :? DurationType as d -> sprintf "Duration(%s)" (unitKey d.Unit)
-        | :? Decimal128Type as d -> sprintf "Decimal128(%d, %d)" d.Precision d.Scale
-        | :? Decimal256Type as d -> sprintf "Decimal256(%d, %d)" d.Precision d.Scale
-        | :? FixedSizeBinaryType as f -> sprintf "FixedSizeBinary(%d)" f.ByteWidth
-        | :? MapType as m -> sprintf "Map<%s, %s>" (ofArrow m.KeyField.DataType) (ofArrow m.ValueField.DataType)
-        | :? ListType as l -> sprintf "List<%s>" (ofArrow l.ValueDataType)
-        | :? LargeListType as l -> sprintf "LargeList<%s>" (ofArrow l.ValueDataType)
-        | :? FixedSizeListType as l -> sprintf "FixedSizeList<%s, %d>" (ofArrow l.ValueDataType) l.ListSize
+            if String.IsNullOrEmpty ts.Timezone then $"Timestamp({unitKey ts.Unit})"
+            else $"Timestamp({unitKey ts.Unit}, {ts.Timezone})"
+        | :? Time32Type as x -> $"Time32({unitKey x.Unit})"
+        | :? Time64Type as x -> $"Time64({unitKey x.Unit})"
+        | :? DurationType as d -> $"Duration({unitKey d.Unit})"
+        | :? Decimal128Type as d -> $"Decimal128({d.Precision}, {d.Scale})"
+        | :? Decimal256Type as d -> $"Decimal256({d.Precision}, {d.Scale})"
+        | :? FixedSizeBinaryType as f -> $"FixedSizeBinary({f.ByteWidth})"
+        | :? MapType as m -> $"Map<{ofArrow m.KeyField.DataType}, {ofArrow m.ValueField.DataType}>"
+        | :? ListType as l -> $"List<{ofArrow l.ValueDataType}>"
+        | :? LargeListType as l -> $"LargeList<{ofArrow l.ValueDataType}>"
+        | :? FixedSizeListType as l -> $"FixedSizeList<{ofArrow l.ValueDataType}, {l.ListSize}>"
         | :? StructType as s ->
-            s.Fields
-            |> Seq.map (fun f -> sprintf "%s: %s" f.Name (ofArrow f.DataType))
-            |> String.concat ", "
-            |> sprintf "Struct<%s>"
-        | :? DictionaryType as d -> sprintf "Dictionary<%s, %s>" (ofArrow d.IndexType) (ofArrow d.ValueType)
+            let fields = s.Fields |> Seq.map (fun f -> $"{f.Name}: {ofArrow f.DataType}") |> String.concat ", "
+            $"Struct<{fields}>"
+        | :? DictionaryType as d -> $"Dictionary<{ofArrow d.IndexType}, {ofArrow d.ValueType}>"
         | other -> string other.TypeId
 
     let private zone (timezone: string) = if isNull timezone then "" else timezone
@@ -119,15 +117,14 @@ type LogicalType =
         match this with
         | Unknown -> "Unknown"
         | Arrow t -> ArrowTypeKey.ofArrow t
-        | ListOf element -> sprintf "List<%s>" element.Display
+        | ListOf element -> $"List<{element.Display}>"
         | StructOf fields ->
-            fields |> List.map (fun (n, t) -> sprintf "%d:%s: %s" n.Length n t.Display) |> String.concat ", " |> sprintf "Struct<%s>"
+            let shown = fields |> List.map (fun (n, t) -> $"{n.Length}:{n}: {t.Display}") |> String.concat ", "
+            $"Struct<{shown}>"
         | Enum categories ->
             // Length-prefixed so that categories containing the separator stay distinguishable.
-            categories
-            |> List.map (fun c -> sprintf "%d:%s" c.Length c)
-            |> String.concat ", "
-            |> sprintf "Enum<%s>"
+            let shown = categories |> List.map (fun c -> $"{c.Length}:{c}") |> String.concat ", "
+            $"Enum<{shown}>"
 
     override this.ToString() = this.Display
 

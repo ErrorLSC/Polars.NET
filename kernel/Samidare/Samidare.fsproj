@@ -137,6 +137,8 @@
     <InternalsVisibleTo Include="Polars.NET.Linq.Fuzz" />
     <InternalsVisibleTo Include="Kaminari.Seseragi.Files" />
     <InternalsVisibleTo Include="Seseragi.Files.Tests" />
+    <InternalsVisibleTo Include="Kaminari.Aot.App" />
+    <InternalsVisibleTo Include="Kaminari.Aot.Tests" />
   </ItemGroup>
 
   <ItemGroup>

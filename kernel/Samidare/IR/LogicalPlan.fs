@@ -317,34 +317,105 @@ module internal LogicalPlanOps =
     // 3. Plan Graph Formatter / Pretty Printer
     // =========================================================================
 
+    // Text is written with interpolation and explicit names, never `sprintf` with a value or a union's own text
+    // (`%A`, ToString, an interpolated union): under Native AOT the first fails and the second fails or loses its fields.
+
+    let private aggregationName (kind: AggKind) : string =
+        match kind with
+        | AggKind.Sum -> "Sum"
+        | AggKind.SumOrNull -> "SumOrNull"
+        | AggKind.Mean -> "Mean"
+        | AggKind.Min -> "Min"
+        | AggKind.Max -> "Max"
+        | AggKind.MinNanLargest -> "MinNanLargest"
+        | AggKind.MaxNanLargest -> "MaxNanLargest"
+        | AggKind.Count -> "Count"
+        | AggKind.First -> "First"
+        | AggKind.Last -> "Last"
+        | AggKind.FirstNonNull -> "FirstNonNull"
+        | AggKind.LastNonNull -> "LastNonNull"
+        | AggKind.Median -> "Median"
+        | AggKind.Std ddof -> $"Std {ddof}"
+        | AggKind.Var ddof -> $"Var {ddof}"
+        | AggKind.Quantile(prob, interpolation) ->
+            let method =
+                match interpolation with
+                | QuantileMethod.Nearest -> "Nearest"
+                | QuantileMethod.Higher -> "Higher"
+                | QuantileMethod.Lower -> "Lower"
+                | QuantileMethod.Midpoint -> "Midpoint"
+                | QuantileMethod.Linear -> "Linear"
+                | QuantileMethod.Equiprobable -> "Equiprobable"
+            $"Quantile ({prob}, {method})"
+        | AggKind.List -> "List"
+        | AggKind.Len -> "Len"
+
+    let private joinKindName (kind: JoinKind) : string =
+        match kind with
+        | JoinKind.Inner -> "Inner"
+        | JoinKind.Left -> "Left"
+        | JoinKind.Full -> "Full"
+        | JoinKind.Cross -> "Cross"
+        | JoinKind.Semi -> "Semi"
+        | JoinKind.Anti -> "Anti"
+
+    let private distinctKeepName (keep: DistinctKeep) : string =
+        match keep with
+        | DistinctKeep.First -> "First"
+        | DistinctKeep.Last -> "Last"
+        | DistinctKeep.Any -> "Any"
+        | DistinctKeep.None -> "None"
+
+    let private asofStrategyName (strategy: AsofStrategy) : string =
+        match strategy with
+        | AsofStrategy.Backward -> "Backward"
+        | AsofStrategy.Forward -> "Forward"
+        | AsofStrategy.Nearest -> "Nearest"
+
+    let private enumConversionName (conversion: EnumConversion) : string =
+        match conversion with
+        | EnumConversion.ToValue -> "TOVALUE"
+        | EnumConversion.FromValue -> "FROMVALUE"
+        | EnumConversion.ToName -> "TONAME"
+        | EnumConversion.Ordered -> "ORDERED"
+        | EnumConversion.IsDefined -> "ISDEFINED"
+
+    let private boolText (value: bool) : string = if value then "true" else "false"
+    let private nameList (names: string list) : string = "[" + (names |> List.map (fun n -> "\"" + n + "\"") |> String.concat "; ") + "]"
+    let private optional (text: 'T -> string) (value: 'T option) : string =
+        match value with
+        | Some v -> "Some " + text v
+        | None -> "None"
+    let private quoted (text: string) : string = "\"" + text + "\""
+
     /// Formats a ScalarExpr purely symbolically into a human-readable algebraic representation.
     let rec formatScalar (expr: ScalarExpr) : string =
         match expr with
-        | ScalarExpr.Column name -> sprintf "col(\"%s\")" name
+        | ScalarExpr.Column name -> $"col(\"{name}\")"
         | ScalarExpr.Literal lit ->
             match lit with
-            | LiteralValue.Null dt -> sprintf "null(%A)" dt
-            | LiteralValue.Bool b -> sprintf "%b" b
-            | LiteralValue.Int8 sb -> sprintf "%dy" sb
-            | LiteralValue.Int16 s -> sprintf "%ds" s
-            | LiteralValue.Int32 i -> sprintf "%d" i
-            | LiteralValue.Int64 l -> sprintf "%dL" l
-            | LiteralValue.UInt8 b -> sprintf "%duy" b
-            | LiteralValue.UInt16 us -> sprintf "%dus" us
-            | LiteralValue.UInt32 ui -> sprintf "%du" ui
-            | LiteralValue.UInt64 ul -> sprintf "%dUL" ul
-            | LiteralValue.Float16 h -> sprintf "%gh" (float32 h)
-            | LiteralValue.Float32 f -> sprintf "%gf" f
-            | LiteralValue.Float64 d -> sprintf "%g" d
-            | LiteralValue.Decimal m -> sprintf "%sM" (m.ToString())
-            | LiteralValue.String s -> sprintf "\"%s\"" s
-            | LiteralValue.Date d -> sprintf "date(\"%s\")" (d.ToString "yyyy-MM-dd")
-            | LiteralValue.DateTime dt -> sprintf "datetime(\"%s\")" (dt.ToString "o")
-            | LiteralValue.DateTimeOffset dto -> sprintf "datetimeoffset(\"%s\")" (dto.ToString "o")
-            | LiteralValue.TimeSpan ts -> sprintf "timespan(\"%s\")" (ts.ToString())
-            | LiteralValue.TimeOnly to' -> sprintf "time(\"%s\")" (to'.ToString "o")
-            | LiteralValue.Guid g -> sprintf "guid(\"%O\")" g
-            | LiteralValue.EmptyList element -> sprintf "[]<%s>" element.Display
+            | LiteralValue.Null dt -> $"null({dt.Display})"
+            | LiteralValue.Bool b -> boolText b
+            | LiteralValue.Int8 sb -> $"{sb}y"
+            | LiteralValue.Int16 s -> $"{s}s"
+            | LiteralValue.Int32 i -> $"{i}"
+            | LiteralValue.Int64 l -> $"{l}L"
+            | LiteralValue.UInt8 b -> $"{b}uy"
+            | LiteralValue.UInt16 us -> $"{us}us"
+            | LiteralValue.UInt32 ui -> $"{ui}u"
+            | LiteralValue.UInt64 ul -> $"{ul}UL"
+            | LiteralValue.Float16 h -> $"{h}h"
+            | LiteralValue.Float32 f -> $"{f}f"
+            | LiteralValue.Float64 d -> $"{d}"
+            | LiteralValue.Decimal m -> $"{m}M"
+            | LiteralValue.String s -> quoted s
+            | LiteralValue.Date d -> "date(" + quoted (d.ToString "yyyy-MM-dd") + ")"
+            | LiteralValue.DateTime dt -> "datetime(" + quoted (dt.ToString "o") + ")"
+            | LiteralValue.DateTimeOffset dto -> "datetimeoffset(" + quoted (dto.ToString "o") + ")"
+            | LiteralValue.TimeSpan ts -> $"timespan(\"{ts}\")"
+            | LiteralValue.TimeOnly to' -> "time(" + quoted (to'.ToString "o") + ")"
+            | LiteralValue.Guid g -> $"guid(\"{g}\")"
+            | LiteralValue.EmptyList element -> $"[]<{element.Display}>"
 
         | ScalarExpr.Binary(op, left, right) ->
             let opStr =
@@ -377,30 +448,31 @@ module internal LogicalPlanOps =
                 | BinaryOp.EndsWith -> "ENDS_WITH"
                 | BinaryOp.RegexMatch -> "MATCHES"
 
-            sprintf "(%s %s %s)" (formatScalar left) opStr (formatScalar right)
+            $"({formatScalar left} {opStr} {formatScalar right})"
 
         | ScalarExpr.Unary(op, inner) ->
             match op with
-            | UnaryOp.Not -> sprintf "NOT(%s)" (formatScalar inner)
-            | UnaryOp.Negate -> sprintf "-(%s)" (formatScalar inner)
-            | UnaryOp.IsNull -> sprintf "(%s IS NULL)" (formatScalar inner)
-            | UnaryOp.IsNotNull -> sprintf "(%s IS NOT NULL)" (formatScalar inner)
-            | UnaryOp.IsNan -> sprintf "(%s IS NAN)" (formatScalar inner)
-            | UnaryOp.Abs -> sprintf "ABS(%s)" (formatScalar inner)
+            | UnaryOp.Not -> $"NOT({formatScalar inner})"
+            | UnaryOp.Negate -> $"-({formatScalar inner})"
+            | UnaryOp.IsNull -> $"({formatScalar inner} IS NULL)"
+            | UnaryOp.IsNotNull -> $"({formatScalar inner} IS NOT NULL)"
+            | UnaryOp.IsNan -> $"({formatScalar inner} IS NAN)"
+            | UnaryOp.Abs -> $"ABS({formatScalar inner})"
 
         | ScalarExpr.Cast(inner, targetType, isStrict) ->
-            sprintf "CAST(%s AS %A%s)" (formatScalar inner) targetType (if isStrict then " STRICT" else "")
+            let strict = if isStrict then " STRICT" else ""
+            $"CAST({formatScalar inner} AS {targetType.Display}{strict})"
 
         | ScalarExpr.Function(fn, args, _) ->
             let argsStr = args |> List.map formatScalar |> String.concat ", "
-            sprintf "%s(%s)" fn.Name argsStr
+            $"{fn.Name}({argsStr})"
 
         | ScalarExpr.Aggregation(kind, exprOpt, isDistinct) ->
             let innerStr =
                 match exprOpt with
                 | Some e -> (if isDistinct then "DISTINCT " else "") + formatScalar e
                 | None -> "*"
-            sprintf "%A(%s)" kind innerStr
+            $"{aggregationName kind}({innerStr})"
 
         | ScalarExpr.Window(inner, partitionBy, orderBy) ->
             let partStr =
@@ -409,51 +481,53 @@ module internal LogicalPlanOps =
             let orderStr =
                 if orderBy.IsEmpty then ""
                 else " ORDER BY " + (orderBy |> List.map (fun o -> formatScalar o.Expr + (if o.Descending then " DESC" else " ASC")) |> String.concat ", ")
-            sprintf "%s OVER (%s%s)" (formatScalar inner) partStr orderStr
+            $"{formatScalar inner} OVER ({partStr}{orderStr})"
 
         | ScalarExpr.SortBy(inner, orderBy) ->
             let orderStr =
                 orderBy
                 |> List.map (fun o -> formatScalar o.Expr + (if o.Descending then " DESC" else " ASC"))
                 |> String.concat ", "
-            sprintf "%s.sort_by([%s])" (formatScalar inner) orderStr
+            $"{formatScalar inner}.sort_by([{orderStr}])"
 
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
-            sprintf "CASE WHEN %s THEN %s ELSE %s END" (formatScalar test) (formatScalar ifTrue) (formatScalar ifFalse)
+            $"CASE WHEN {formatScalar test} THEN {formatScalar ifTrue} ELSE {formatScalar ifFalse} END"
 
         | ScalarExpr.Coalesce exprs ->
-            sprintf "COALESCE(%s)" (exprs |> List.map formatScalar |> String.concat ", ")
+            "COALESCE(" + (exprs |> List.map formatScalar |> String.concat ", ") + ")"
 
         | ScalarExpr.ItemAccess(target, index) ->
-            sprintf "%s[%s]" (formatScalar target) (formatScalar index)
+            $"{formatScalar target}[{formatScalar index}]"
 
         | ScalarExpr.Slice(target, offset, length) ->
-            sprintf "%s[%d:%d]" (formatScalar target) offset (offset + int64 length)
+            $"{formatScalar target}[{offset}:{offset + int64 length}]"
 
         | ScalarExpr.Alias(inner, alias) ->
-            sprintf "%s AS %s" (formatScalar inner) alias
+            $"{formatScalar inner} AS {alias}"
 
         | ScalarExpr.EnumConvert(conversion, inner, _) ->
-            sprintf "ENUM_%s(%s)" ((sprintf "%A" conversion).ToUpperInvariant()) (formatScalar inner)
+            $"ENUM_{enumConversionName conversion}({formatScalar inner})"
 
         | ScalarExpr.Subquery(scope, _, kind) ->
             match kind with
-            | SubqueryKind.Scalar -> sprintf "SCALAR#%d" scope
-            | SubqueryKind.Exists -> sprintf "EXISTS#%d" scope
+            | SubqueryKind.Scalar -> $"SCALAR#{scope}"
+            | SubqueryKind.Exists -> $"EXISTS#{scope}"
             | SubqueryKind.In(target, nullsEqual) ->
-                sprintf "%s IN#%d%s" (formatScalar target) scope (if nullsEqual then " (nulls equal)" else "")
-        | ScalarExpr.OuterColumn(scope, name, _) -> sprintf "outer#%d.col(\"%s\")" scope name
+                let nulls = if nullsEqual then " (nulls equal)" else ""
+                $"{formatScalar target} IN#{scope}{nulls}"
+        | ScalarExpr.OuterColumn(scope, name, _) -> $"outer#{scope}.col(\"{name}\")"
 
         | ScalarExpr.Udf(name, args, _, _) ->
             let argsStr = args |> List.map formatScalar |> String.concat ", "
-            sprintf "UDF:%s(%s)" name argsStr
+            $"UDF:{name}({argsStr})"
 
         | ScalarExpr.InList(target, _, negated, _) ->
             let op = if negated then "NOT IN" else "IN"
-            sprintf "(%s %s [...])" (formatScalar target) op
+            $"({formatScalar target} {op} [...])"
 
     let formatPlan (root: LogicalPlan) : string =
         let sb = StringBuilder()
+        let named (columns: (string * ScalarExpr) list) = columns |> List.map (fun (n, e) -> n + "=" + formatScalar e) |> String.concat ", "
 
         let rec formatNode (indent: string) (isLast: bool) (plan: LogicalPlan) =
             let marker = if isLast then "└── " else "├── "
@@ -466,50 +540,47 @@ module internal LogicalPlanOps =
                 | LogicalPlan.Scan(source, schema) ->
                     let srcDesc =
                         match source with
-                        | LogicalPlanSource.Slot index -> sprintf "Source[%d]" index
-                        | LogicalPlanSource.SubqueryRef id -> sprintf "SubqueryRef(%s)" id
+                        | LogicalPlanSource.Slot index -> $"Source[{index}]"
+                        | LogicalPlanSource.SubqueryRef id -> $"SubqueryRef({id})"
                         | LogicalPlanSource.Empty -> "Empty"
-                    sprintf "Scan: %s columns=[%s]" srcDesc (String.concat ", " schema.ColumnNames)
-                | LogicalPlan.Filter(_, pred) -> sprintf "Filter: %s" (formatScalar pred)
+                    "Scan: " + srcDesc + " columns=[" + String.concat ", " schema.ColumnNames + "]"
+                | LogicalPlan.Filter(_, pred) -> "Filter: " + formatScalar pred
                 | LogicalPlan.Project(_, projs) ->
-                    projs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", " |> sprintf "Project: [%s]"
+                    "Project: [" + named projs + "]"
                 | LogicalPlan.WithColumns(_, cols) ->
-                    cols |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", " |> sprintf "WithColumns: [%s]"
+                    "WithColumns: [" + named cols + "]"
                 | LogicalPlan.Join(_, _, lOn, rOn, how, sfx, _, nullsEqual, joinOrdered) ->
                     let lStr = lOn |> List.map formatScalar |> String.concat ", "
                     let rStr = rOn |> List.map formatScalar |> String.concat ", "
                     let nullsStr = if nullsEqual then " nullsEqual" else ""
                     let orderStr = if joinOrdered then "" else " unordered"
-                    sprintf "Join: how=%A suffix=%A leftOn=[%s] rightOn=[%s]%s%s" how sfx lStr rStr nullsStr orderStr
+                    $"Join: how={joinKindName how} suffix={optional quoted sfx} leftOn=[{lStr}] rightOn=[{rStr}]{nullsStr}{orderStr}"
                 | LogicalPlan.JoinAsOf(_, _, spec) ->
-                    sprintf "JoinAsOf: strategy=%A leftOn=%s rightOn=%s" spec.Strategy (formatScalar spec.LeftOn) (formatScalar spec.RightOn)
-                | LogicalPlan.Lateral(_, scope, _, keepsUnmatched, sfx) -> sprintf "Lateral: #%d keepsUnmatched=%b suffix=%A" scope keepsUnmatched sfx
+                    $"JoinAsOf: strategy={asofStrategyName spec.Strategy} leftOn={formatScalar spec.LeftOn} rightOn={formatScalar spec.RightOn}"
+                | LogicalPlan.Lateral(_, scope, _, keepsUnmatched, sfx) -> $"Lateral: #{scope} keepsUnmatched={boolText keepsUnmatched} suffix={optional quoted sfx}"
                 | LogicalPlan.GroupBy(_, keys, aggs, having, ord) ->
                     let keyStr = keys |> List.map formatScalar |> String.concat ", "
-                    let aggStr = aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
+                    let aggStr = named aggs
                     let havingStr = having |> Option.map formatScalar |> Option.defaultValue "None"
-                    sprintf "GroupBy: keys=[%s] aggs=[%s] having=%s maintainOrder=%b" keyStr aggStr havingStr ord
+                    $"GroupBy: keys=[{keyStr}] aggs=[{aggStr}] having={havingStr} maintainOrder={boolText ord}"
                 | LogicalPlan.GroupingSets(_, spec) ->
                     let keyStr = spec.KeyAliases |> List.map fst |> String.concat ", "
-                    let aggStr = spec.Aggs |> List.map (fun (n, e) -> sprintf "%s=%s" n (formatScalar e)) |> String.concat ", "
-                    sprintf "GroupingSets: keys=[%s] aggs=[%s] levels=%d" keyStr aggStr spec.Levels.Length
+                    let aggStr = named spec.Aggs
+                    $"GroupingSets: keys=[{keyStr}] aggs=[{aggStr}] levels={spec.Levels.Length}"
                 | LogicalPlan.Sort(_, orderings) ->
-                    orderings
-                    |> List.map (fun o -> sprintf "%s %s" (formatScalar o.Expr) (if o.Descending then "DESC" else "ASC"))
-                    |> String.concat ", "
-                    |> sprintf "Sort: [%s]"
-                | LogicalPlan.Limit(_, off, cnt) -> sprintf "Limit: offset=%d count=%u" off cnt
-                | LogicalPlan.Distinct(_, subOpt, keep, ord) -> sprintf "Distinct: subset=%A keep=%A maintainOrder=%b" subOpt keep ord
-                | LogicalPlan.Explode(_, cols, _, _) -> sprintf "Explode: columns=%A" cols
-                | LogicalPlan.Unpivot(_, idx, onOpt, varN, valN) -> sprintf "Unpivot: index=%A on=%A var=%s val=%s" idx onOpt varN valN
-                | LogicalPlan.Union(_, _, isAll) -> sprintf "Union: isAll=%b" isAll
-                | LogicalPlan.WithRowIndex(_, name, off) -> sprintf "WithRowIndex: name=%s offset=%A" name off
-                | LogicalPlan.Rename(_, existing, newN) -> sprintf "Rename: existing=%A new=%A" existing newN
+                    "Sort: [" + (orderings |> List.map (fun o -> formatScalar o.Expr + (if o.Descending then " DESC" else " ASC")) |> String.concat ", ") + "]"
+                | LogicalPlan.Limit(_, off, cnt) -> $"Limit: offset={off} count={cnt}"
+                | LogicalPlan.Distinct(_, subOpt, keep, ord) -> $"Distinct: subset={optional nameList subOpt} keep={distinctKeepName keep} maintainOrder={boolText ord}"
+                | LogicalPlan.Explode(_, cols, _, _) -> "Explode: columns=" + nameList cols
+                | LogicalPlan.Unpivot(_, idx, onOpt, varN, valN) -> $"Unpivot: index={nameList idx} on={optional nameList onOpt} var={varN} val={valN}"
+                | LogicalPlan.Union(_, _, isAll) -> "Union: isAll=" + boolText isAll
+                | LogicalPlan.WithRowIndex(_, name, off) -> "WithRowIndex: name=" + name + " offset=" + optional (fun (o: uint32) -> $"{o}u") off
+                | LogicalPlan.Rename(_, existing, newN) -> $"Rename: existing={nameList existing} new={nameList newN}"
                 | LogicalPlan.Reverse _ -> "Reverse"
-                | LogicalPlan.SkipLast(_, count) -> sprintf "SkipLast: count=%u" count
-                | LogicalPlan.Shared(id, _) -> sprintf "Shared: id=%d" id
-                | LogicalPlan.HorizontalConcat inputs -> sprintf "HorizontalConcat: inputs=%d" inputs.Length
-                | LogicalPlan.Empty schema -> sprintf "Empty: columns=[%s]" (String.concat ", " schema.ColumnNames)
+                | LogicalPlan.SkipLast(_, count) -> $"SkipLast: count={count}"
+                | LogicalPlan.Shared(id, _) -> $"Shared: id={id}"
+                | LogicalPlan.HorizontalConcat inputs -> $"HorizontalConcat: inputs={inputs.Length}"
+                | LogicalPlan.Empty schema -> "Empty: columns=[" + String.concat ", " schema.ColumnNames + "]"
 
             sb.AppendLine line |> ignore
 
@@ -529,7 +600,7 @@ module internal LogicalPlanOps =
                     | SubqueryKind.Scalar -> "Scalar"
                     | SubqueryKind.Exists -> "Exists"
                     | SubqueryKind.In(_, nullsEqual) -> if nullsEqual then "In (nulls equal)" else "In"
-                sb.Append(nextIndent).Append(if last then "└── " else "├── ").AppendLine(sprintf "Subquery #%d: %s" scope kindStr) |> ignore
+                sb.Append(nextIndent).Append(if last then "└── " else "├── ").AppendLine($"Subquery #{scope}: {kindStr}") |> ignore
                 formatNode (nextIndent + (if last then "    " else "│   ")) true subPlan)
             inputs @ List.map snd perRow |> List.iteri (fun i input -> formatNode nextIndent (subqueryPlans.Length + i = count - 1) input)
 

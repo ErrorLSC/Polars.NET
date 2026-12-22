@@ -520,7 +520,7 @@ module internal Decorrelation =
             |> List.map (fun c ->
                 let t = outerSchema.TryFindField c |> Option.map _.DataType |> Option.defaultValue LogicalType.Unknown
                 if not (isKeyType t) then
-                    unsupported (sprintf "a subquery inside the subquery reads the column %s of type %s, which is no join key" c t.Display)
+                    unsupported $"a subquery inside the subquery reads the column {c} of type {t.Display}, which is no join key"
                 c, (opts.Fresh "outer", t))
         let names = values |> List.map (fun (_, (name, _)) -> name)
         let nameOf = Map values
@@ -691,7 +691,7 @@ module internal Decorrelation =
     let private singleColumn (plan: LogicalPlan) : string =
         match (SchemaInference.inferPlanSchema plan).ColumnNames with
         | [ name ] -> name
-        | names -> unsupported (sprintf "a subquery whose value is read has %d columns" names.Length)
+        | names -> unsupported $"a subquery whose value is read has {names.Length} columns"
 
     /// The subqueries in the arguments of the value's aggregates as columns of the rows, one per argument.
     let private hoistArguments (opts: Options) (rows: LogicalPlan) (value: ScalarExpr) : LogicalPlan * ScalarExpr =

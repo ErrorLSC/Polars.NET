@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\kernel\Seseragi\Files\Seseragi.Files.csproj" />
+    <ProjectReference Include="..\..\kernel\Samidare\Samidare.fsproj" />
     <ProjectReference Include="..\..\kernel\Sazanami.Generators\Sazanami.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 

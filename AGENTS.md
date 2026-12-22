@@ -13,6 +13,10 @@ This is the project's highest rule. It applies to new code, to code you touch, a
 - Use local functions for helpers that serve one method, instead of lambdas stored in `Func<>` / `Action<>` variables or one-caller private methods; mark them `static` when they capture nothing.
 - Map values with switch expressions (`x switch { ... }`, with patterns), not `switch` statements or `if` / `else if` chains that only pick a value.
 - Keep lambdas minimal: a method group instead of a lambda that only forwards (`Select(Parse)`, not `Select(x => Parse(x))`), expression bodies instead of `{ return ...; }`, and no explicit parameter types the compiler infers.
+- F# outside tests never uses the `sprintf` family (`sprintf`, `failwithf`, `printf`, …): under Native AOT it fails on
+  values (`%d`, `%b`) and on many arguments. Write `$"{x}"` or concatenation. Never turn a union into text (`%A`,
+  `ToString`, `$"{union}"`): under Native AOT it fails or loses its fields, and `%A` cuts long lists short everywhere.
+  Name the cases with a `match`, and compare expressions with `=`, never by their text.
 
 ### Memory and performance
 

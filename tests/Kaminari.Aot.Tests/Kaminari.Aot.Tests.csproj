@@ -17,6 +17,14 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <AssemblyMetadata Include="AotApp" Value="$(RepoRoot)tests/Kaminari.Aot.App/Kaminari.Aot.App.csproj" />
+    <AssemblyMetadata Include="SqlTables" Value="$(RepoRoot)tests/Kaminari.Aot.App/tpcds-tables.tsv" />
+    <AssemblyMetadata Include="SqlQueries" Value="$(RepoRoot)tests/Polars.CSharp.Linq.Tests/Sql/Tpcds" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The same code as the app's, run here under the JIT. -->
+    <Compile Include="../Kaminari.Aot.App/SqlPlans.cs" Link="SqlPlans.cs" />
+    <ProjectReference Include="../../kernel/Samidare/Samidare.fsproj" />
   </ItemGroup>
 
 </Project>

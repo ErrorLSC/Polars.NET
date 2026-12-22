@@ -198,7 +198,7 @@ module internal EntityPacking =
     /// properties.
     let private rowMembers (t: Type) : string array =
         if isSystemTuple t then
-            Array.init (t.GetGenericArguments().Length) (fun i -> sprintf "Item%d" (i + 1))
+            Array.init (t.GetGenericArguments().Length) (fun i -> $"Item{i + 1}")
         else
             ClrTypeHelper.GetModelProperties t |> Array.map (fun p -> p.Name)
 

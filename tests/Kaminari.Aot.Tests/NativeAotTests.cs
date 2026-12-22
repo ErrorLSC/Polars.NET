@@ -3,28 +3,32 @@ using System.Reflection;
 
 namespace Kaminari.Aot.Tests;
 
-/// <summary>Publishes Kaminari.Aot.App with Native AOT (about a minute; needs the platform's C toolchain) and runs it.</summary>
-public sealed class NativeAotTests
+/// <summary>Kaminari.Aot.App published once with Native AOT (about a minute; needs the platform's C toolchain).</summary>
+public sealed class PublishedApp : IAsyncLifetime
 {
-    [Fact]
-    public async Task FrameRowTypes_WorkWithoutDynamicCode()
+    private readonly DirectoryInfo _scratch = Directory.CreateTempSubdirectory("kaminari-aot-");
+
+    private string Program => Path.Combine(_scratch.FullName, "app", OperatingSystem.IsWindows() ? "Kaminari.Aot.App.exe" : "Kaminari.Aot.App");
+
+    public async Task InitializeAsync()
     {
-        string project = typeof(NativeAotTests).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(static a => a.Key == "AotApp").Value!;
-        DirectoryInfo scratch = Directory.CreateTempSubdirectory("kaminari-aot-");
-        try
-        {
-            string app = Path.Combine(scratch.FullName, "app"), data = scratch.CreateSubdirectory("data").FullName;
-            var (published, log) = await Run("dotnet", ["publish", project, "-c", "Release", "-o", app, "--nologo", "-nodeReuse:false"]);
-            Assert.True(published == 0, log);
-            var (failures, lines) = await Run(Path.Combine(app, OperatingSystem.IsWindows() ? "Kaminari.Aot.App.exe" : "Kaminari.Aot.App"), [data]);
-            Assert.True(failures == 0, lines);
-            Assert.Contains("ok no dynamic code", lines);
-        }
-        finally
-        {
-            scratch.Delete(recursive: true);
-        }
+        var (published, log) = await Run("dotnet", ["publish", Metadata("AotApp"), "-c", "Release", "-o", Path.Combine(_scratch.FullName, "app"), "--nologo", "-nodeReuse:false"]);
+        Assert.True(published == 0, log);
     }
+
+    public Task DisposeAsync()
+    {
+        _scratch.Delete(recursive: true);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>A new directory for one test's files.</summary>
+    public string NewDirectory() => _scratch.CreateSubdirectory(Guid.NewGuid().ToString("N")).FullName;
+
+    public Task<(int ExitCode, string Output)> Run(params string[] arguments) => Run(Program, arguments);
+
+    public static string Metadata(string key) =>
+        typeof(PublishedApp).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(a => a.Key == key).Value!;
 
     private static async Task<(int ExitCode, string Output)> Run(string program, string[] arguments)
     {
@@ -32,5 +36,32 @@ public sealed class NativeAotTests
         Task<string> output = process.StandardOutput.ReadToEndAsync(), errors = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
         return (process.ExitCode, await output + await errors);
+    }
+}
+
+public sealed class NativeAotTests(PublishedApp app) : IClassFixture<PublishedApp>
+{
+    [Fact]
+    public async Task FrameRowTypes_WorkWithoutDynamicCode()
+    {
+        var (failures, lines) = await app.Run(app.NewDirectory());
+        Assert.True(failures == 0, lines);
+        Assert.Contains("ok no dynamic code", lines);
+    }
+
+    /// <summary>The 99 TPC-DS texts give the plans they give under the JIT, and refused texts the same messages.</summary>
+    [Fact]
+    public async Task SqlTexts_CompileToTheJitsPlans()
+    {
+        string tables = PublishedApp.Metadata("SqlTables"), queries = PublishedApp.Metadata("SqlQueries"), output = app.NewDirectory();
+        var (exit, lines) = await app.Run("plans", tables, queries, output);
+        Assert.True(exit == 0, lines);
+        (string Name, string Text)[] expected = [.. SqlPlans.All(tables, queries)];
+        Assert.True(expected.Length > 99);
+        Assert.All(expected, plan =>
+        {
+            Assert.DoesNotContain("NOT REFUSED", plan.Text);
+            Assert.Equal(plan.Text, File.ReadAllText(Path.Combine(output, plan.Name)));
+        });
     }
 }

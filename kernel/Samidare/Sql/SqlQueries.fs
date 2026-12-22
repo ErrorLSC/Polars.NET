@@ -578,7 +578,7 @@ module internal SqlQueries =
         | SqlQueryBody.SetOperation(op, all, left, right, span) ->
             let l, r = bindBody t env left, bindBody t env right
             if l.Columns.Length <> r.Columns.Length then
-                fail t span $"The two sides of {op.ToString().ToUpperInvariant()} give {l.Columns.Length} and {r.Columns.Length} columns" None
+                fail t span $"The two sides of {SqlFormat.setOperation op} give {l.Columns.Length} and {r.Columns.Length} columns" None
             // Matched by position: both sides take the left's names, in the type each pair meets in.
             let outputs =
                 List.map2
@@ -614,7 +614,7 @@ module internal SqlQueries =
                     let keys = outputs |> List.map (fun o -> col o.Internal, col o.Internal)
                     let kind = if op = SqlSetOp.Intersect then JoinKind.Semi else JoinKind.Anti
                     LogicalPlan.Join(distinct l lp, distinct r rp, keys |> List.map fst, keys |> List.map snd, kind, None, JoinKeyCoalescing.Default, true, true)
-                | _ -> fail t span $"{op.ToString().ToUpperInvariant()} ALL is not supported" None
+                | _ -> fail t span $"{SqlFormat.setOperation op} ALL is not supported" None
             { Plan = plan; Columns = outputs }
 
     /// `VALUES` rows: each row one projection of one row, all of them a UNION ALL, every column in the type its values

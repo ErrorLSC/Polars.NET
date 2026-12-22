@@ -168,5 +168,11 @@ type RowShape =
     override this.ToString() =
         this.Columns
         |> Map.toList
-        |> List.map (fun (k, c) -> sprintf "%A.%s=%s" k.Scope k.Member c)
+        |> List.map (fun (k, c) ->
+            let scope =
+                match k.Scope with
+                | RowScope.Named name -> name
+                | RowScope.Path path -> "[" + String.concat "." path + "]"
+                | RowScope.Unqualified -> "row"
+            $"{scope}.{k.Member}={c}")
         |> String.concat ", "

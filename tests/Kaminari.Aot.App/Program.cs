@@ -8,6 +8,13 @@ using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Parquet;
 
+// "plans <tables> <queries> <output>": the plans of SQL texts, a file each (SqlPlans).
+if (args is ["plans", var tables, var queries, var output])
+{
+    foreach (var (name, text) in SqlPlans.All(tables, queries)) File.WriteAllText(Path.Combine(output, name), text);
+    return 0;
+}
+
 // Prints a line per check, "ok <name>" or "FAILED <name>: <why>"; the exit code is the number of failures.
 string directory = args[0];
 int failures = 0;
@@ -30,12 +37,12 @@ Check("init-only, private and required members", () =>
     Settable read = InMemory([Settable.Of(1, "b", "c")])[0];
     Same((1, "b", "c"), (read.A, read.B, read.C));
 });
-Check("CSV", () => SameRows(trades, File("t.csv", trades, (p, r) => CsvWriter.WriteRows(p, r), p => CsvReader.ReadList<Trade>(p))));
-Check("JSON", () => Same(Text(orders), Text(File("o.json", orders, (p, r) => JsonWriter.WriteRows(p, r), p => JsonReader.ReadList<Order>(p)))));
-Check("Parquet", () => Same(Text(orders), Text(File("o.parquet", orders, (p, r) => ParquetWriter.WriteRows(p, r), p => ParquetFile.ReadList<Order>(p)))));
-Check("Parquet, filtered", () => SameRows([trades[1]], File("t.parquet", trades, (p, r) => ParquetWriter.WriteRows(p, r), p => ParquetFile.ReadList<Trade>(p, t => t.Id > 1))));
-Check("IPC", () => Same(Text(orders), Text(File("o.arrow", orders, (p, r) => IpcWriter.WriteRows(p, r), p => IpcFile.ReadList<Order>(p)))));
-Check("Avro", () => Same(Text(orders), Text(File("o.avro", orders, (p, r) => AvroWriter.WriteRows(p, r), p => AvroReader.ReadList<Order>(p)))));
+Check("CSV", () => SameRows(trades, RoundTrip("t.csv", trades, (p, r) => CsvWriter.WriteRows(p, r), p => CsvReader.ReadList<Trade>(p))));
+Check("JSON", () => Same(Text(orders), Text(RoundTrip("o.json", orders, (p, r) => JsonWriter.WriteRows(p, r), p => JsonReader.ReadList<Order>(p)))));
+Check("Parquet", () => Same(Text(orders), Text(RoundTrip("o.parquet", orders, (p, r) => ParquetWriter.WriteRows(p, r), p => ParquetFile.ReadList<Order>(p)))));
+Check("Parquet, filtered", () => SameRows([trades[1]], RoundTrip("t.parquet", trades, (p, r) => ParquetWriter.WriteRows(p, r), p => ParquetFile.ReadList<Trade>(p, t => t.Id > 1))));
+Check("IPC", () => Same(Text(orders), Text(RoundTrip("o.arrow", orders, (p, r) => IpcWriter.WriteRows(p, r), p => IpcFile.ReadList<Order>(p)))));
+Check("Avro", () => Same(Text(orders), Text(RoundTrip("o.avro", orders, (p, r) => AvroWriter.WriteRows(p, r), p => AvroReader.ReadList<Order>(p)))));
 
 // Types without the mark: a refusal that names it, whichever way they come.
 Check("unmarked rows written", () => Refused("Unmarked", "written", () => new ArrowRowBuilder<Unmarked>().Dispose()));
@@ -66,7 +73,7 @@ static T[] InMemory<T>(T[] rows)
     return [.. Enumerable.Range(0, cursor.Length).Select(cursor.ReadRow)];
 }
 
-IEnumerable<T> File<T>(string name, T[] rows, Action<string, T[]> write, Func<string, List<T>> read)
+IEnumerable<T> RoundTrip<T>(string name, T[] rows, Action<string, T[]> write, Func<string, List<T>> read)
 {
     string path = Path.Combine(directory, name);
     write(path, rows);

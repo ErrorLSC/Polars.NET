@@ -141,7 +141,7 @@ type internal CompilationScope private (backend: IQueryBackend, enclosing: Compi
         counter
 
     /// A fresh column name with a hint, unique within the root compilation.
-    member this.FreshName(hint: string) : string = sprintf "__sq%d_%s" (this.NextId()) hint
+    member this.FreshName(hint: string) : string = $"__sq{this.NextId()}_{hint}"
 
     /// The outer rows this compilation reads (set while a subquery's sequence compiles in a nested scope).
     member val OuterBindings: OuterBinding list = [] with get, set

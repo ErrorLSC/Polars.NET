@@ -45,6 +45,12 @@ module internal SqlFormat =
         | SqlBinaryOp.IntegerDivide -> "DIV"
         | SqlBinaryOp.Concat -> "||"
 
+    let setOperation (op: SqlSetOp) =
+        match op with
+        | SqlSetOp.Union -> "UNION"
+        | SqlSetOp.Intersect -> "INTERSECT"
+        | SqlSetOp.Except -> "EXCEPT"
+
     let rec private typeName (t: SqlTypeName) =
         if not t.Arguments.IsEmpty then t.Name + "(" + (t.Arguments |> List.map typeName |> String.concat ", ") + ")"
         elif t.Parameters.IsEmpty then t.Name
@@ -93,7 +99,7 @@ module internal SqlFormat =
         | SqlExprKind.Extract(field, operand) -> $"EXTRACT({field} FROM {expression operand})"
         | SqlExprKind.Subscript(target, key) -> $"({expression target}[{expression key}])"
         | SqlExprKind.MapLiteral entries ->
-            entries |> List.map (fun (k, v) -> $"{expression k}: {expression v}") |> String.concat ", " |> sprintf "MAP {%s}"
+            "MAP {" + (entries |> List.map (fun (k, v) -> $"{expression k}: {expression v}") |> join ", ") + "}"
         | SqlExprKind.Function call ->
             let arguments =
                 if call.Star then "*"
@@ -202,12 +208,7 @@ module internal SqlFormat =
         | SqlQueryBody.Values(rows, _) ->
             "VALUES " + (rows |> List.map (fun row -> "(" + (row |> List.map expression |> join ", ") + ")") |> join ", ")
         | SqlQueryBody.SetOperation(op, all, left, right, _) ->
-            let opText =
-                match op with
-                | SqlSetOp.Union -> "UNION"
-                | SqlSetOp.Intersect -> "INTERSECT"
-                | SqlSetOp.Except -> "EXCEPT"
-            $"""({body left}) {opText}{(if all then " ALL" else "")} ({body right})"""
+            $"""({body left}) {setOperation op}{(if all then " ALL" else "")} ({body right})"""
 
     and query (q: SqlQuery) : string =
         [ if not q.With.IsEmpty then
