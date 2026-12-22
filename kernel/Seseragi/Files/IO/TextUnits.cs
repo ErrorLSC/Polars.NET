@@ -528,6 +528,7 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
     private NativeByteBuffer? _carry;
     private int _carryLength, _next;
     private bool _ended, _disposed;
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? _failure; // a read that failed: every later one fails so (what it had read is gone)
 
     public override int Count => -1;
 
@@ -542,7 +543,14 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
             while (_next <= index)
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-                TextUnitBytes? unit = await ReadUnitAsync(useAsync, cancellationToken).ConfigureAwait(false);
+                _failure?.Throw();
+                TextUnitBytes? unit;
+                try { unit = await ReadUnitAsync(useAsync, cancellationToken).ConfigureAwait(false); }
+                catch (Exception e)
+                {
+                    _failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e);
+                    throw;
+                }
                 lock (_lock)
                 {
                     if (_disposed)

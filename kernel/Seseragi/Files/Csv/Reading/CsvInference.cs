@@ -11,7 +11,8 @@ namespace Kaminari.Seseragi.Files.Csv.Reading;
 /// out), the kinds of a column merged (Int64 with Float64 is Float64, with Int128 Int128, dates with naive datetimes
 /// of the same day-month-year order datetimes, other mixes String; none String); a datetime needing nanoseconds makes its column datetime[ns]. The true and false values given are booleans,
 /// numbers grouped by the thousands separator given are numbers. Every temporal column's pattern group is the group of
-/// its first value that reads (file order), so the decoders of every unit read it alike.
+/// its first value that reads (file order), so the decoders of every unit read it alike. Records may be taken in apart,
+/// side by side, and united in file order (<see cref="Absorb(CsvInference)"/>).
 /// </summary>
 internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseDates) : IDisposable
 {
@@ -31,6 +32,10 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
     {
         public readonly HashSet<TextKind> Kinds = [];
         public bool Nanoseconds;
+
+        /// <summary>Whether a string was seen: the column's type, whatever its other values.</summary>
+        public bool Text;
+        public TextKind? Last;
         public TemporalColumn Date, Datetime, Zoned;
     }
 
@@ -49,13 +54,21 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
     {
         Column into = _columns[column], seen = other._columns[from];
         into.Kinds.UnionWith(seen.Kinds);
+        into.Text |= seen.Text;
         into.Nanoseconds |= seen.Nanoseconds;
         into.Date.Group ??= seen.Date.Group;
         into.Datetime.Group ??= seen.Datetime.Group;
         into.Zoned.Group ??= seen.Zoned.Group;
     }
 
-    /// <summary>Counts the records of a later file taken in (<see cref="Absorb"/>).</summary>
+    /// <summary>Takes in the inference of the same file's next records (as many columns or fewer), as if these had observed them.</summary>
+    public void Absorb(CsvInference next)
+    {
+        for (int c = 0; c < next.Columns; c++) Absorb(c, next, c);
+        AbsorbRecords(next);
+    }
+
+    /// <summary>Counts the records of a later file taken in (<see cref="Absorb(int, CsvInference, int)"/>).</summary>
     public void AbsorbRecords(CsvInference other) => Records += other.Records;
 
     /// <summary>Takes in one record's fields (in file order; a blank line has none).</summary>
@@ -65,7 +78,8 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
         for (int c = 0; c < fields.Count && c < _columns.Count; c++)
         {
             CsvField field = fields[c];
-            if (field.Bits <= 0) continue;
+            // A column that holds a string is one, whatever else it holds.
+            if (field.Bits <= 0 || _columns[c].Text) continue;
             ReadOnlySpan<byte> raw = unit.Slice(field.Start, field.Length);
             if (raw.IsEmpty) continue;
             // Text in another encoding (or lossy UTF-8) is decoded first: inference sees what a UTF-8 file would hold.
@@ -84,7 +98,9 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
             bool ns = false;
             TextKind kind = rules.Thousands is { } sep && raw.IndexOf(sep) >= 0 ? Grouped(raw) : ValueInference.Infer(raw, parseDates, rules.DecimalComma, out ns);
             if (kind is TextKind.Datetime or TextKind.DatetimeUtc) column.Nanoseconds |= ns;
-            column.Kinds.Add(kind);
+            if (kind != column.Last) column.Kinds.Add(kind);
+            column.Last = kind;
+            column.Text = kind == TextKind.String;
             // The first value that reads fixes the column's group (in file order).
             switch (kind)
             {

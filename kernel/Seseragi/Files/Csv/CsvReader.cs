@@ -331,10 +331,31 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             if (typed) widen = Math.Min(widen, SeedRows);
             int widest = 0;
             Plan? plan = null;
+            // Units of a long sample are taken in side by side, from unit `first` on; `densest` is the most records a unit held.
+            OrderedWindow<CsvSample>? ahead = null;
+            int first = 0;
+            long densest = 0;
             try
             {
                 for (int u = 0; input.Count < 0 || u < input.Count; u++)
                 {
+                    if (inData && Ahead(u) is { } window)
+                    {
+                        using CsvSample sample = useAsync ? await window.TakeAsync(u - first).ConfigureAwait(false) : window.Take(u - first);
+                        if (sample.End) break;
+                        if (sample.Inference is { } inference && sample.Rows <= limit - rows)
+                        {
+                            plan!.Absorb(inference);
+                            rows += sample.Rows;
+                            lines += sample.Lines;
+                            densest = Math.Max(densest, sample.Rows);
+                            sawRecord |= sample.Rows > 0;
+                            if (rows >= limit) break;
+                            continue;
+                        }
+                        // The sample ends in this unit, a record in it fails or is wider: its records in order.
+                    }
+                    long before = rows;
                     using TextUnitBytes? unit = await input.GetAsync(u, useAsync, ct).ConfigureAwait(false);
                     if (unit is null) break;
                     ReadOnlySpan<byte> bytes = unit.Memory.Span;
@@ -411,12 +432,17 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
                     }
                     if (inData && rows >= limit && rows >= widen && plan is not null) break;
                     lines += tokenizer.CountLines(bytes);
+                    densest = Math.Max(densest, rows - before);
                 }
             }
             catch
             {
                 plan?.Dispose();
                 throw;
+            }
+            finally
+            {
+                if (ahead is not null) await ahead.DisposeAsync().ConfigureAwait(false);
             }
             // Skipped rows running past the end: no data at all (no unit decodes any).
             if (!inData) startUnit = int.MaxValue;
@@ -441,6 +467,33 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
                 if (head) return new Prelude { Head = plan.TakeHead() };
                 (CsvDecodeSettings settings, TemporalPattern?[] groups, bool exact) = plan.Finish();
                 return new Prelude { Settings = settings, StartUnit = startUnit, StartOffset = startOffset, Groups = groups, Exact = exact };
+            }
+
+            // The window unit u is taken from, the units after it started as far as the sample surely reaches (none past
+            // it: a stream is not read for them); null: the unit is walked here, in order — a sample about to end, one
+            // thread, types given, or a given temporal column whose format the records in order still have to give.
+            OrderedWindow<CsvSample>? Ahead(int u)
+            {
+                long left = limit - rows;
+                if (typed || options.MaxDegreeOfParallelism < 2 || plan is not { } known || !(known.Seeded || rows >= SeedRows) || densest == 0 || left < densest) return null;
+                int threads = options.MaxDegreeOfParallelism, unitBytes = options.UnitBytes;
+                if (ahead is null)
+                {
+                    first = u;
+                    ahead = new OrderedWindow<CsvSample>(0, (i, token) => SampleAsync(u + i, known, token), threads, _ => unitBytes, 2L * threads * unitBytes, useAsync, ct);
+                }
+                // Units walked in order since the last one taken: the window is behind for good.
+                else if (ahead.Next != u - first) return null;
+                long end = u + Math.Min(left / densest, 2L * threads);
+                ahead.Grow((int)(input.Count < 0 ? end : Math.Min(end, input.Count)) - first);
+                return ahead;
+            }
+
+            // A stream's read is not cancelled with the window: the units after the sample are still to be read from it.
+            async ValueTask<CsvSample> SampleAsync(int index, Plan known, CancellationToken token)
+            {
+                using TextUnitBytes? unit = await input.GetAsync(index, useAsync, input.ReadOnce ? ct : token).ConfigureAwait(false);
+                return CsvSample.Of(unit, known.FileColumns, options.HasHeader && tokenizer.Truncates, values, options.TryParseDates);
             }
 
             // The line of a record, counted from its unit's start (`before`: the unit's bytes before it): only once it
@@ -608,6 +661,12 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         }
 
         public int FileColumns => _names.Length;
+
+        /// <summary>Whether no given temporal column still takes its format from the records to come.</summary>
+        public bool Seeded => !_seeded.Contains(false);
+
+        /// <summary>Takes in the inference of the next records, observed apart (no given temporal column waits for its format).</summary>
+        public void Absorb(CsvInference next) => _inference!.Absorb(next);
 
         /// <summary>The names and the inference of the first records, handed over (the plan no longer owns the inference).</summary>
         public CsvHead TakeHead()

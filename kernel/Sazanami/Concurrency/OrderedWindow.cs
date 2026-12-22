@@ -65,6 +65,9 @@ internal sealed class OrderedWindow<T> : IDisposable, IAsyncDisposable where T :
         if (opened) _open = window;
     }
 
+    /// <summary>The item taken next.</summary>
+    public int Next => _next;
+
     /// <summary>More items: <paramref name="count"/> in all (a source that finds its items as they are read); fewer change nothing.</summary>
     public void Grow(int count)
     {
@@ -95,7 +98,7 @@ internal sealed class OrderedWindow<T> : IDisposable, IAsyncDisposable where T :
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_async) throw new InvalidOperationException("An asynchronous window is taken with TakeAsync.");
-        Next(index);
+        CheckNext(index);
         StartUpTo(index);
         ref Work<T>? slot = ref _work[index % _work.Length];
         Work<T> work = slot!;
@@ -112,7 +115,7 @@ internal sealed class OrderedWindow<T> : IDisposable, IAsyncDisposable where T :
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (!_async) throw new InvalidOperationException("A blocking window is taken with Take.");
-        Next(index);
+        CheckNext(index);
         StartUpTo(index);
         ref Task<T>? slot = ref _tasks[index % _tasks.Length];
         Task<T> task = slot!;
@@ -122,7 +125,7 @@ internal sealed class OrderedWindow<T> : IDisposable, IAsyncDisposable where T :
     }
 
     // The item asked for is the next one, and it exists.
-    private void Next(int index)
+    private void CheckNext(int index)
     {
         if (index < _next) throw new InvalidOperationException($"Item {index} was taken already.");
         if (index > _next) throw new InvalidOperationException($"Items are taken in order: item {_next} comes before item {index}.");

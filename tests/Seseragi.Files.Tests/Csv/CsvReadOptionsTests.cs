@@ -127,6 +127,25 @@ public class CsvReadOptionsTests
     }
 
     [Fact]
+    public void ALongSampleIsTheSameWhereverItEnds()
+    {
+        // Units taken in side by side: the sample ends before, at and after the record that changes the columns' types.
+        var text = new StringBuilder("a,b,c\n");
+        for (int i = 1; i <= 2000; i++)
+            text.Append(i < 1500 ? $"{i},{i},2024-01-02\n" : $"{i}.5,{(i == 1700 ? "x" : i)},2024-01-02 10:00:00\n");
+        byte[] bytes = Encoding.UTF8.GetBytes(text.ToString());
+        foreach (int unit in (int[])[7, 64, 1000, 1 << 20])
+            foreach (int threads in (int[])[1, 8])
+                foreach (CsvBehaviourTests.CsvSource source in Enum.GetValues<CsvBehaviourTests.CsvSource>())
+                    foreach ((int? sample, string types) in ((int?, string)[])[(1499, "a:i64,b:i64,c:date"), (1500, "a:f64,b:i64,c:datetime[μs]"),
+                        (1699, "a:f64,b:i64,c:datetime[μs]"), (1700, "a:f64,b:str,c:datetime[μs]"), (2000, "a:f64,b:str,c:datetime[μs]"), (null, "a:f64,b:str,c:datetime[μs]")])
+                        Assert.StartsWith(types + " | ", CsvBehaviourTests.Read(bytes, new CsvReadOptions
+                        {
+                            InferSchemaLength = sample, UnitBytes = unit, MaxDegreeOfParallelism = threads, IgnoreErrors = true,
+                        }, source));
+    }
+
+    [Fact]
     public void InferringFromEveryRowCostsTheSameInLargeUnits()
     {
         // Work per record that grows with its place in the unit (its line counted from the unit's start) makes units
@@ -143,7 +162,7 @@ public class CsvReadOptionsTests
         TimeSpan Open(int unit)
         {
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
-            using CsvReader reader = CsvReader.Open(bytes, new CsvReadOptions { InferSchemaLength = null, UnitBytes = unit });
+            using CsvReader reader = CsvReader.Open(bytes, new CsvReadOptions { InferSchemaLength = null, UnitBytes = unit, MaxDegreeOfParallelism = 1 });
             return System.Diagnostics.Stopwatch.GetElapsedTime(start);
         }
     }

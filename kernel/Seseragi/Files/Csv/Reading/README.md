@@ -41,6 +41,7 @@ inference of the columns. Everything here is internal; the public API is in the 
 | `CsvColumns.cs` | `CsvValueRules` (nulls, booleans, number forms), `CsvColumn` (a field's text, refusals, the plain fast path) and a decoder per type |
 | `CsvRowColumns.cs` | The decoders typed rows add (GUIDs, enum member names, durations, half floats) and the metadata keys that mark those columns |
 | `CsvInference.cs` | The kinds of each column's values, merged into Arrow types, and the pattern group of every temporal column |
+| `CsvSample.cs` | A whole unit taken into an inference of its own, for long samples taken in side by side |
 | `CsvHead.cs` | A file's names and the inference of its first records (for a dataset) |
 | `CsvDatasetColumns.cs` | How a dataset's file maps onto the dataset: its columns take the dataset's types by name, the columns read and the filter decided once the names are known |
 
@@ -106,3 +107,8 @@ by the thousands separator as numbers. The kinds of a column merge as the engine
 Int64 with Float64 is Float64, other mixes strings), dates with naive datetimes of the same day-month-year order become
 datetimes, and a datetime needing nanoseconds makes its column datetime[ns]. A dataset unites the inference of several
 files' heads (`Absorb`), as if they were one file.
+
+A sample longer than the first unit is taken in unit by unit side by side (`CsvSample`), each into an inference of its
+own, united in file order. A unit with a record that fails or is wider than the columns known, and the unit the sample
+ends in, are walked in order instead: failures, their lines and widened columns come from one place. A record's line is
+counted only once it fails.

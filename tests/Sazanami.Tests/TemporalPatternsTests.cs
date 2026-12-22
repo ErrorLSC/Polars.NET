@@ -78,6 +78,42 @@ public class TemporalPatternsTests
         };
     }
 
+    /// <summary>The usual shapes, inferred at once, and the texts refused by their bytes give what the pattern lists give.</summary>
+    [Fact]
+    public void InfersAsThePatternListsDo()
+    {
+        var random = new Random(20261222);
+        string[] seeds =
+        [
+            "2024-01-31", "31-01-2024", "2024/02/29", "29.02.2023", "2024-01-02T03:04:05", "2024-01-02 03:04", "02/01/2024 03:04:05.123456789", "2024-01-02T03:04:60.5Z",
+            "2024-01-02 03:04:05.000001+0900", "2024-01-02T03:04-03:30", "2024.01.02 23:59:59+09", "10:20:30.123", "10:20", "23:59:60", "20240102T030405", "2024-01-02T03:04:05 UTC",
+            "+2024-01-02", " 2024-01-02", "02-01-2024T03:04:05+01:00", "2024-01-02T03:04:05.1234567890",
+        ];
+        const string Alphabet = "0123456789+-/.: TtZzUCc\"xé\u3000\t";
+        int found = 0;
+        for (int i = 0; i < 200_000; i++)
+        {
+            var text = new StringBuilder(seeds[random.Next(seeds.Length)]);
+            for (int edits = random.Next(4); edits > 0 && text.Length > 0; edits--)
+            {
+                int at = random.Next(text.Length);
+                char c = Alphabet[random.Next(random.Next(2) == 0 ? 10 : Alphabet.Length)];
+                switch (random.Next(4))
+                {
+                    case 0: text.Remove(at, 1); break;
+                    case 1: text.Insert(at, c); break;
+                    case 2: text.Length = at; break;
+                    default: text[at] = c; break;
+                }
+            }
+            byte[] value = Encoding.UTF8.GetBytes(text.ToString());
+            TemporalPattern? expected = TemporalPatterns.InferByLists(value, out int fraction), actual = TemporalPatterns.Infer(value, out int actualFraction);
+            Assert.True((expected, fraction) == (actual, actualFraction), $"'{text}': lists {expected} {fraction}, got {actual} {actualFraction}");
+            if (expected is not null) found++;
+        }
+        Assert.True(found > 50_000, $"{found}");
+    }
+
     private static string Kind(byte[] value, bool decimalComma) => ValueInference.Infer(value, true, decimalComma, out bool ns) switch
     {
         TextKind.Boolean => "bool",

@@ -56,7 +56,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, columns from every row", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet typed reader", "parquet reader, rows filtered", "parquet reader, source not local, rows by the page index", "parquet reader, a row group in slices",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
@@ -959,6 +959,9 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "csv reader":
                 Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv reader, columns from every row":
+                Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10, InferSchemaLength = null }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "csv reader, UTF-16 stream":
                 // A stream that cannot seek, transcoded in blocks side by side (ParallelTextDecodingStream): the reader
                 // decodes the next block itself when no helper has started it.

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using Apache.Arrow.Types;
 
@@ -108,6 +109,10 @@ internal static class TemporalPatterns
         "%Y%m%dT%H%M%S%.f%#z", "%Y%m%dT%H%M%S%.fZ", "%+",
     ];
 
+    /// <summary>The bytes a text some pattern reads can hold: digits, separators, whitespace, the letters of 'T', 'Z' and "UTC", anything not ASCII.</summary>
+    private static readonly SearchValues<byte> PatternBytes = SearchValues.Create(
+        [.. "0123456789+-/.: \t\n\v\f\rTtZzUuCc"u8, .. Enumerable.Range(0x80, 0x80).Select(b => (byte)b)]);
+
     private const int MinYear = -262_143, MaxYear = 262_142;
     private const long NanosPerSecond = 1_000_000_000;
 
@@ -119,6 +124,38 @@ internal static class TemporalPatterns
     /// needs: 0 none or at most microseconds, 1 nanoseconds, 2 more than nanoseconds hold.
     /// </summary>
     public static TemporalPattern? Infer(ReadOnlySpan<byte> text, out int fraction)
+    {
+        fraction = 0;
+        // The usual shapes at once: no pattern list before their own group's reads them.
+        bool dayFirst = text.Length >= 10 && text[2] is (byte)'-' or (byte)'/' or (byte)'.';
+        if (Fast(text, dayFirst, zoned: false, out Fields f))
+        {
+            fraction = f.Nanosecond % 1000 != 0 ? 1 : 0;
+            return (dayFirst, f.HasTime) switch
+            {
+                (true, false) => TemporalPattern.DateDmy,
+                (false, false) => TemporalPattern.DateYmd,
+                (true, true) => TemporalPattern.DatetimeDmy,
+                (false, true) => TemporalPattern.DatetimeYmd,
+            };
+        }
+        if (!dayFirst && Fast(text, dayFirst: false, zoned: true, out f))
+        {
+            fraction = f.Nanosecond % 1000 != 0 ? 1 : 0;
+            return TemporalPattern.DatetimeYmdZ;
+        }
+        int p = 0;
+        f = default;
+        if (Clock(text, ref p, ref f) && p == text.Length)
+        {
+            fraction = f.Nanosecond % 1000 != 0 ? 1 : 0;
+            return TemporalPattern.Time;
+        }
+        return text.ContainsAnyExcept(PatternBytes) ? null : InferByLists(text, out fraction);
+    }
+
+    /// <summary>What <see cref="Infer(ReadOnlySpan{byte}, out int)"/> gives, by the pattern lists alone.</summary>
+    internal static TemporalPattern? InferByLists(ReadOnlySpan<byte> text, out int fraction)
     {
         fraction = 0;
         // Every pattern starts with a number: whitespace, then a digit (or a year's sign).
