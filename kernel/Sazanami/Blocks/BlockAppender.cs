@@ -9,9 +9,10 @@ using Kaminari.Sazanami.Kernels;
 namespace Kaminari.Sazanami.Blocks;
 
 /// <summary>
-/// Rows given as <see cref="ColumnBlock"/>s gathered into Arrow batches of a schema: each block is copied (its memory may
-/// go once an append returns), <see cref="Take"/> gives the rows appended over memory of their own. Not
-/// thread-safe.
+/// Rows given as <see cref="ColumnBlock"/>s gathered into Arrow batches of a schema, which <see cref="Take"/> gives. A
+/// block's memory may go once an append returns: its values are copied, but for the bytes of long strings and binaries,
+/// which a batch shares with the one they came from unless told not to (it then holds that one's memory, all columns,
+/// until it is disposed). Not thread-safe.
 /// </summary>
 internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
 {
@@ -36,14 +37,14 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
     public long Rows => _rows.Length;
 
     /// <summary>Appends the <paramref name="length"/> rows of <paramref name="columns"/>: a block per column of the schema, stored as its type is (strings and binaries as views) or null.</summary>
-    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
     {
         if (columns.Length != _columns.Length) throw new ArgumentException($"{columns.Length} blocks for {_columns.Length} columns.", nameof(columns));
         foreach (ref readonly ColumnBlock block in columns)
         {
             if (block.Length != length) throw new ArgumentException($"A block of {block.Length} rows among blocks of {length}.", nameof(columns));
         }
-        for (int c = 0; c < columns.Length; c++) _columns[c].Append(BlockKernels.Flatten(columns[c], _columns[c].Storage, scratch));
+        for (int c = 0; c < columns.Length; c++) _columns[c].Append(BlockKernels.Flatten(columns[c], _columns[c].Storage, scratch), share);
         _rows.EndStructs(length);
     }
 
@@ -80,14 +81,14 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
     {
         public StorageType Storage { get; } = storage;
 
-        /// <summary>Appends the rows of a flat block of <see cref="Storage"/>.</summary>
-        public abstract void Append(in ColumnBlock block);
+        /// <summary>Appends the rows of a flat block of <see cref="Storage"/>; <paramref name="share"/>: they may hold the memory of those they come from.</summary>
+        public abstract void Append(in ColumnBlock block, bool share);
 
         public static Column For(NativeColumnBuilder builder) => builder switch
         {
             NativeNullBuilder nulls => new Nulls(nulls),
             NativeBooleanBuilder bits => new Bits(bits),
-            NativeBinaryViewBuilder views => new Bytes<NativeBinaryViewBuilder>(views, static (b, value) => b.Append(value)),
+            NativeBinaryViewBuilder views => new Views(views),
             NativeBinaryBuilder binary => new Bytes<NativeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
             NativeFixedSizeBinaryBuilder binary => new Bytes<NativeFixedSizeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
             _ => ValueTypes.Visit<FixedFactory, Column>(builder.Type, new(builder)),
@@ -98,7 +99,7 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
 
     private sealed class Nulls(NativeNullBuilder builder) : Column(StorageType.Null)
     {
-        public override void Append(in ColumnBlock block)
+        public override void Append(in ColumnBlock block, bool share)
         {
             for (int i = 0; i < block.Length; i++) builder.AppendNull();
         }
@@ -106,7 +107,7 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
 
     private sealed class Bits(NativeBooleanBuilder builder) : Column(StorageType.Bit)
     {
-        public override void Append(in ColumnBlock block)
+        public override void Append(in ColumnBlock block, bool share)
         {
             ReadOnlySpan<byte> bits = MemoryMarshal.AsBytes(block.Bits);
             if (block.Valid == null) builder.AppendBits(bits, 0, block.Length);
@@ -116,7 +117,7 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
 
     private sealed class Fixed<T>(NativeFixedWidthBuilder<T> builder) : Column(StorageTypes.Of<T>()) where T : unmanaged
     {
-        public override void Append(in ColumnBlock block) =>
+        public override void Append(in ColumnBlock block, bool share) =>
             block.As<T>().CopyTo(block.Valid == null ? builder.AppendSlots(block.Length) : builder.AppendUninitializedSlots(Mask(block)));
     }
 
@@ -125,11 +126,17 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
         public Column Visit<T>(bool floating) where T : unmanaged, INumber<T> => new Fixed<T>((NativeFixedWidthBuilder<T>)builder);
     }
 
+    private sealed class Views(NativeBinaryViewBuilder builder) : Column(StorageType.Views)
+    {
+        public override void Append(in ColumnBlock block, bool share) =>
+            builder.AppendViews(block.As<Int128>(), block.Valid == null ? default : Mask(block), block.DataBuffers, share);
+    }
+
     private delegate void AppendBytes<in TBuilder>(TBuilder builder, ReadOnlySpan<byte> value);
 
     private sealed class Bytes<TBuilder>(TBuilder builder, AppendBytes<TBuilder> append) : Column(StorageType.Views) where TBuilder : NativeColumnBuilder
     {
-        public override void Append(in ColumnBlock block)
+        public override void Append(in ColumnBlock block, bool share)
         {
             ReadOnlySpan<ulong> valid = block.ValidWords;
             for (int i = 0; i < block.Length; i++)

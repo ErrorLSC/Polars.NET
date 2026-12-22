@@ -95,7 +95,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         /// <summary>Whether a batch is there to take.</summary>
         public bool IsReady => _whole is not null || _rows.Rows >= batchRows;
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch) => _rows.Append(columns, length, scratch);
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => _rows.Append(columns, length, scratch, share);
 
         public void Append(RecordBatch piece)
         {

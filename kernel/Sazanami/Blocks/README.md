@@ -41,5 +41,10 @@ kernel that must handle offsets, dictionaries and constants itself.
   `views: true` strings and binaries of every layout come as views, which is what `BlockKernels` works on.
 * Nothing is copied where the layout allows it; validity and booleans that do not start on a word are shifted into the
   scratch, as are dictionary indices of other widths.
-* **`BlockAppender`** always copies: the batch it gives owns its memory, whatever became of the blocks. It takes whole
+* **`BlockAppender`** gives batches that own or hold all their memory, whatever became of the blocks. It takes whole
   batches too.
+* **Long strings are shared, not copied**, where that is possible and pays: `BytesBuffer.Owner` says who holds a data
+  buffer (native memory read through `ArrowBlocks` with `views: true`; none for literals, scratch and managed memory),
+  and it stays with the buffer through `Flatten`, `Compact` and `Choose`. The appender takes a reference as it appends,
+  so the source may be disposed right after. One reference holds the **whole** source batch, all columns: the caller
+  says whether the rows are worth that (`share`); else their strings are copied.

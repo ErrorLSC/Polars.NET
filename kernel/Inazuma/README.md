@@ -67,6 +67,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     appearance, and one over a few rows.
   * The failure of the rows that come first is the query's, whichever thread failed first.
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
+* **Strings come out shared** with the source (`Sazanami/Blocks`' README): a result then holds the source's batch until
+  it is disposed. Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
+  that a few rows never hold a whole batch, wherever in it they lie.
 * **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
   in its share of the cache, or threads wait for memory.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit.

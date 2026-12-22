@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 
@@ -53,11 +55,17 @@ internal enum BlockEncoding : byte
     Dictionary,
 }
 
-/// <summary>A data buffer of strings or binaries: its address and length.</summary>
-internal readonly unsafe struct BytesBuffer(byte* pointer, long length)
+/// <summary>
+/// A data buffer of strings or binaries: its address and length, and who holds its memory where that is known
+/// (<paramref name="owner"/>, a <see cref="GCHandle"/>'s value, 0: no one a result could hold it by, so it is copied).
+/// </summary>
+internal readonly unsafe struct BytesBuffer(byte* pointer, long length, nint owner = 0)
 {
     public readonly byte* Pointer = pointer;
     public readonly long Length = length;
+
+    /// <summary>What a result that shares the buffer keeps a reference to; null when it cannot be shared.</summary>
+    public NativeMemoryOwner? Owner => owner == 0 ? null : (NativeMemoryOwner?)GCHandle.FromIntPtr(owner).Target;
 
     /// <summary><paramref name="length"/> bytes from <paramref name="offset"/>, checked against the buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

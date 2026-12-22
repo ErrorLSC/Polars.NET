@@ -1,8 +1,17 @@
 using Apache.Arrow;
+using Apache.Arrow.C;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Data.Building;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Parquet;
+using Microsoft.FSharp.Collections;
 
 namespace Polars.Config.Tests;
 
@@ -88,6 +97,81 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
     }
 
     public sealed record Row(long Id, string Name, double? Value);
+
+    /// <summary>
+    /// Results of the managed engine read once their sources, and the run, are gone: strings shared with a source hold
+    /// its memory, those of a literal, a sort or a group are the result's own. A freed block is unmapped, so one missed ends the process.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void EngineResults_OutliveTheirSources_WithGuardsOn(int threads)
+    {
+        long owners = NativeMemoryOwner.Live;
+        GuardedMemory.Enabled = true;
+        ScalarExpr name = ScalarExpr.NewColumn("Name"), id = ScalarExpr.NewColumn("Id");
+        ScalarExpr Before(long i) => ScalarExpr.NewBinary(BinaryOp.Lt, id, ScalarExpr.NewLiteral(LiteralValue.NewInt64(i)));
+        List<(string Name, RecordBatch Batch)> results = [];
+        foreach (string layout in (string[])["views", "offsets", "dictionary", "slices", "imported"])
+        {
+            RecordBatch[] batches = [.. Enumerable.Range(0, 6).Select(b => Names(b * 1000, layout))];
+            MemoryBatchSource source = new("rows", batches[0].Schema, batches);
+            LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+            LogicalPlan chosen = LogicalPlan.NewProject(scan, ListModule.OfArray([Tuple.Create("Id", id), Tuple.Create("Name",
+                ScalarExpr.NewConditional(Before(3000), name, ScalarExpr.NewLiteral(LiteralValue.NewString("a literal longer than a view"))))]));
+            LogicalPlan sorted = LogicalPlan.NewSort(LogicalPlan.NewFilter(scan, Before(5500)), ListModule.OfArray([new SortOrder(name, true, false), new SortOrder(id, false, false)]));
+            LogicalPlan grouped = LogicalPlan.NewSort(LogicalPlan.NewGroupBy(scan, ListModule.OfArray([name]), ListModule.OfArray([Tuple.Create("Id", ScalarExpr.NewAggregation(AggKind.Min, id, false))]), null, false),
+                ListModule.OfArray([new SortOrder(id, false, false)]));
+            foreach (LogicalPlan plan in (LogicalPlan[])[scan, LogicalPlan.NewFilter(scan, Before(70)), chosen, sorted, grouped])
+            {
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 64, BatchRows: 700, Threads: threads, MorselRows: 256)).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch) results.Add((ReferenceEquals(plan, chosen) ? "chosen" : "", batch));
+            }
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+        Assert.True(results.Sum(static r => r.Batch.Length) > 5 * 17_500);
+        foreach (var (kind, batch) in results)
+        {
+            var ids = (Int64Array)batch.Column(batch.Schema.GetFieldIndex("Id"));
+            var names = (StringViewArray)batch.Column(batch.Schema.GetFieldIndex("Name"));
+            for (int i = 0; i < batch.Length; i++)
+            {
+                long row = ids.GetValue(i)!.Value;
+                Assert.Equal(kind == "chosen" && row >= 3000 ? "a literal longer than a view" : NameOf(row), names.GetString(i));
+            }
+            batch.Dispose();
+        }
+        GuardedMemory.Enabled = false;
+        Assert.Equal(owners, NativeMemoryOwner.Live);
+    }
+
+    private static string NameOf(long id) => id % 3 == 0 ? $"short {id % 50}" : $"a name longer than a view {id % 77}";
+
+    private static RecordBatch Names(int from, string layout)
+    {
+        using ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange([.. Enumerable.Range(from, 1000).Select(static i => new Row(i, NameOf(i), null))]);
+        RecordBatch whole = builder.ExportBatch();
+        if (layout == "views") return whole;
+        IArrowArray name = whole.Column(1);
+        IArrowArray? other = layout switch
+        {
+            "offsets" => new RelayoutConversion(StringType.Default).Convert(name),
+            "dictionary" => new DictionaryEncodeConversion(new DictionaryType(Int32Type.Default, StringType.Default, false), new RelayoutConversion(StringType.Default)).Convert(name),
+            _ => null,
+        };
+        using (whole)
+        {
+            if (layout == "imported")
+            {
+                CArrowArray array = default;
+                ArrowCExport.ExportRecordBatch(whole, &array);
+                return ArrowCImport.ImportRecordBatch(&array, whole.Schema);
+            }
+            IArrowArray[] columns = [.. Enumerable.Range(0, 3).Select(c => c == 1 && other is not null ? other : ArrowArrayFactory.BuildArray(whole.Column(c).Data.SliceShared(0, 1000)))];
+            return new RecordBatch(whole.Schema, columns, 1000);
+        }
+    }
 
     /// <summary>
     /// Typed rows written as datasets: the row batcher frees each batch once the write returns, while an unpartitioned

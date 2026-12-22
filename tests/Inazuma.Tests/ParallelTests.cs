@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Data.Building;
 
 namespace Inazuma.Tests;
 
@@ -159,6 +160,40 @@ public sealed partial class PlanTests
                 Assert.Null(Difference(new([], one) { InOrder = false }, Tables.Run(plan, source, SideBySide with { RowsApart = apart })));
             return 0;
         });
+    }
+
+    /// <summary>Strings are shared with the source where an eighth of its rows are kept, else copied: a few rows never hold a whole batch.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void StringsHoldTheirSource_WhereEnoughRowsAreKept(int threads)
+    {
+        Row[] rows = [.. Enumerable.Range(0, 4096).Select(static i => new Row(i, i % 100, null, null, null, null, $"a string longer than a view {i}", null, null, null, null, null))];
+        using ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch batch = builder.ExportBatch();
+        MemoryBatchSource source = new("rows", batch.Schema, [batch]);
+        object held = OwnerOf(batch.Column(batch.Schema.GetFieldIndex("V")).Data.Buffers[^1]) ?? OwnerOf(batch.Column(0).Data.Buffers[1])!;
+        foreach (var (percent, shared) in ((long, bool)[])[(100, true), (30, true), (3, false)])
+        {
+            LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("L"), Lit(LiteralValue.NewInt64(percent)))), ("T", Col("T")),
+                ("either", ScalarExpr.NewConditional(Bin(BinaryOp.Gt, Col("I"), Int(2000)), Col("T"), Lit(LiteralValue.NewString("a literal longer than a view")))));
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 1024, Threads: threads, MorselRows: 1024)).Execute();
+            using RecordBatch result = stream.ReadNextRecordBatch()!;
+            foreach (int c in (int[])[0, 1])
+                Assert.Equal(shared, result.Column(c).Data.Buffers.Skip(2).Any(b => OwnerOf(b) == held));
+        }
+
+        // Rows that lie together, whole blocks of them, are no more than they are.
+        foreach (LogicalPlan plan in (LogicalPlan[])[LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(400))), LogicalPlan.NewLimit(Scan(), 1000, 400), Sort(LogicalPlan.NewLimit(Scan(), 0, 400), (Col("I"), false, false))])
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 128, Threads: threads, MorselRows: 4096)).Execute();
+            using RecordBatch result = stream.ReadNextRecordBatch()!;
+            Assert.Equal(400, result.Length);
+            Assert.DoesNotContain(result.Column(result.Schema.GetFieldIndex("T")).Data.Buffers.Skip(2), b => OwnerOf(b) == held);
+        }
+
+        static object? OwnerOf(ArrowBuffer buffer) => System.Runtime.InteropServices.MemoryMarshal.TryGetMemoryManager(buffer.Memory, out Kaminari.Sazanami.Arrow.Interop.NativeBufferMemory? memory) ? memory.Owner : null;
     }
 
     [Fact]

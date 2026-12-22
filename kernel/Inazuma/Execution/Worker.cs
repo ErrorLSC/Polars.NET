@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
@@ -15,6 +16,10 @@ internal sealed unsafe class Worker : IDisposable
     private readonly BlockScratch _literalValues = new();
     private readonly ColumnBlock[] _literals;
     private readonly FilterProgram.State?[] _predicates;
+    private readonly bool _selects; // some rows are left out
+    private IRowBlocks? _from; // the rows last read, up to _read: _kept of them were kept
+    private int _read;
+    private long _kept;
     private ulong* _selection; // the rows kept, or null: every row
 
     public Worker(Pipeline pipeline, EngineOptions options)
@@ -23,6 +28,7 @@ internal sealed unsafe class Worker : IDisposable
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
+        _selects = pipeline.Steps.Any(static s => s is SelectingStep);
         _literals = [.. pipeline.Literals.Select(Load)];
         Finished = pipeline.Source is null && !pipeline.Follows || Limits.Any(static l => l.Take == 0);
     }
@@ -62,7 +68,19 @@ internal sealed unsafe class Worker : IDisposable
             if (Kept == 0) return;
         }
         if (_selection != null) Compact(_pipeline.Output);
-        result.Append(Gather(_pipeline.Output), Length, Scratch);
+        result.Append(Gather(_pipeline.Output), Length, Scratch, SharesWith(rows, start, length));
+    }
+
+    // Whether strings may keep the batch they lie in alive. Who shares holds all of it, so enough of its rows must be kept,
+    // by the same measure as the file readers': the first ones are copied until that many have come. Of a batch longer
+    // than a morsel a thread sees only that much, and needs no more.
+    private bool SharesWith(IRowBlocks rows, int start, int length)
+    {
+        if (!_selects) return true;
+        if (rows != _from || start < _read) _kept = 0;
+        (_from, _read) = (rows, start + length);
+        _kept += Length;
+        return _kept >= Math.Min(rows.Rows, _options.MorselRows) * ArrowFilter.ShareViewDataFrom;
     }
 
     /// <summary>The blocks of <paramref name="registers"/> side by side, as a program takes its columns.</summary>

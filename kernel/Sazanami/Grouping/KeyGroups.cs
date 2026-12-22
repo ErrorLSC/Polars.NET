@@ -221,7 +221,7 @@ internal sealed partial class KeyGroups : IDisposable
     }
 
     /// <summary>The native bytes it holds.</summary>
-    public long ScratchBytes
+    public unsafe long ScratchBytes
     {
         get
         {
@@ -229,7 +229,7 @@ internal sealed partial class KeyGroups : IDisposable
             foreach (StoredKeys stored in _stored) bytes += stored.ScratchBytes;
             for (int c = 0; c < _at.Length; c++) bytes += 4L * _at[c].Capacity + 16L * _images[c].Capacity;
             bytes += _codes?.ScratchBytes ?? 0;
-            foreach (NativeArray<BytesBuffer> buffers in _viewBuffers) bytes += 16L * buffers.Capacity;
+            foreach (NativeArray<BytesBuffer> buffers in _viewBuffers) bytes += (long)sizeof(BytesBuffer) * buffers.Capacity;
             return bytes;
         }
     }

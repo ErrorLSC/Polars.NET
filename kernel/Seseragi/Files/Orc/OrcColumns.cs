@@ -696,7 +696,7 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
 /// A string column's dictionary in a stripe, laid out once for all the stripe's decodes (<see cref="OrcStripe.Dictionary"/>),
 /// then only read: its bytes (DICTIONARY_DATA, decompressed), each entry's place in them, and, read as views, each
 /// entry's view, the bytes then in a block every batch of the stripe shares as a buffer
-/// (<see cref="NativeBinaryViewBuilder.AddShared"/>). Native memory, let go with the stripe (the block kept by the
+/// (<see cref="NativeBinaryViewBuilder.AddShared(SharedBlock, long)"/>). Native memory, let go with the stripe (the block kept by the
 /// batches sharing it).
 /// </summary>
 internal sealed class OrcDictionary : IDisposable

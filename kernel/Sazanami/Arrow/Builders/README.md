@@ -17,7 +17,7 @@ a validity bitmap or a constant column of your own, and before calling an Apache
 | Fixed-size binaries | `NativeFixedSizeBinaryBuilder` (`Append`, `AppendSlots`) |
 | Strings or binaries with 32-bit offsets | `NativeBinaryBuilder` (`Append`, `AppendUtf8`, `AppendValues`, `AppendNulls`) |
 | Strings or binaries with 64-bit offsets | `NativeLargeBinaryBuilder` (`Append`, `AppendUtf8`) |
-| Strings or binaries as views | `NativeBinaryViewBuilder` (`Append`, `AppendUtf8`, `AppendValues`, `AddBuffer`, `AddShared`, `View`, `AppendViewSlots`) |
+| Strings or binaries as views | `NativeBinaryViewBuilder` (`Append`, `AppendUtf8`, `AppendValues`, `AppendViews`, `AddBuffer`, `AddShared`, `View`, `AppendViewSlots`) |
 | A value written in place by a decoder, whatever the string layout | `IBytesBuilder` (`BeginValue`, `EndValue`, `CancelValue`) |
 | Dictionary-encoded strings or binaries | `NativeDictionaryBuilder` (`Symbols` or `Entries`; `Append`, `AppendSlots`, `AppendIndices`) |
 | Lists and maps / large lists / fixed-size lists | `NativeListBuilder` (`EndList`, `AppendLists`) / `NativeLargeListBuilder` / `NativeFixedSizeListBuilder` (`AppendSlots`) |
@@ -73,8 +73,10 @@ RecordBatch batch = root.ExportBatch(schema); // owns its memory: the caller dis
 
 * **Views.** Values of up to `NativeBinaryViewBuilder.MaxInline` bytes are stored inline in the view; longer ones go to
   a data buffer of the batch (a new one before an offset would pass 2 GB). `AddBuffer` copies bytes into a data buffer
-  of the batch, `AddShared` makes a `SharedBlock` one without copying (the batch keeps the block); views into them are
-  made by `View(value, buffer, offset)` and written with `AppendViewSlots`. `WritesPastCaches` makes `AppendValues`
+  of the batch, `AddShared` makes a `SharedBlock`, or memory any `NativeMemoryOwner` holds, one without copying (the batch
+  keeps the owner); views into them are
+  made by `View(value, buffer, offset)` and written with `AppendViewSlots`. `AppendViews` takes views over other
+  data buffers as they are, checked, and shares or copies the long values. `WritesPastCaches` makes `AppendValues`
   write views and long values in blocks stored non-temporally: it pays only when memory bandwidth is the limit.
 * **Dictionaries** have Int32 or UInt32 indices over Utf8, Binary or view values. The dictionary is either fixed
   (`Symbols`, written again with every batch) or built per batch in `Entries` (exported with the batch, then emptied;

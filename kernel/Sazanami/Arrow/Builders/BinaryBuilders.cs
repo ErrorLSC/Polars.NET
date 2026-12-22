@@ -1,8 +1,10 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Blocks;
 
 namespace Kaminari.Sazanami.Arrow.Builders;
 
@@ -237,7 +239,7 @@ internal sealed unsafe class NativeLargeBinaryBuilder : NativeColumnBuilder, IBy
 /// Utf8View / BinaryView: a 16-byte view per slot (the length; up to 12 bytes inline, else a 4-byte prefix, the
 /// data buffer's index and the offset in it) over data buffers. Long values appended go to a data buffer of the
 /// batch (a new one before an offset would pass 2 GB); callers may also add buffers of their own (a dictionary's bytes,
-/// copied by <see cref="AddBuffer"/> or shared by <see cref="AddShared"/>) and write views into them directly.
+/// copied by <see cref="AddBuffer"/> or shared by <see cref="AddShared(SharedBlock, long)"/>) and write views into them directly.
 /// </summary>
 internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeColumnBuilder(type), IBytesBuilder
 {
@@ -246,8 +248,9 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     private NativeGrowBuffer _views;
     private NativeGrowBuffer _data;
     private int _dataIndex = -1;                       // the buffer index of _data in this batch; -1 until used
-    // Data buffers by index (_data's slot filled on export); a shared one is its block's, referenced until exported.
-    private readonly List<(nint Pointer, long Length, SharedBlock? Shared)> _buffers = [];
+    // Data buffers by index (_data's slot filled on export); a shared one is its owner's, referenced until exported.
+    private readonly List<(nint Pointer, long Length, NativeMemoryOwner? Shared)> _buffers = [];
+    private Dictionary<nint, int>? _sharedAt; // the index of each shared buffer, by address
 
     /// <summary>Copies <paramref name="bytes"/> into a data buffer of this batch; returns its index for views to point into.</summary>
     public int AddBuffer(ReadOnlySpan<byte> bytes)
@@ -265,16 +268,28 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// </summary>
     public int AddShared(SharedBlock block, long length)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(length, block.Capacity);
-        for (int i = 0; i < _buffers.Count; i++)
-        {
-            if (ReferenceEquals(_buffers[i].Shared, block) && _buffers[i].Length == length) return i;
-        }
-        block.AddBuffer();
-        _buffers.Add(((nint)block.Pointer, length, block));
+        return AddShared(block, block.Pointer, length);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="length"/> bytes (at least one) that <paramref name="owner"/> holds a data buffer of this
+    /// batch, as <see cref="AddShared(SharedBlock, long)"/> does a block's. The owner is held from now on, whole: a
+    /// batch's owner holds all its columns.
+    /// </summary>
+    public int AddShared(NativeMemoryOwner owner, byte* pointer, long length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(length, int.MaxValue);
+        if (SharedAt(pointer, length) is >= 0 and var known) return known;
+        _buffers.Add(((nint)pointer, length, owner));
+        owner.AddBuffer();
+        (_sharedAt ??= [])[(nint)pointer] = _buffers.Count - 1;
         return _buffers.Count - 1;
     }
+
+    private int SharedAt(byte* pointer, long length) =>
+        _sharedAt is not null && _sharedAt.TryGetValue((nint)pointer, out int at) && _buffers[at].Length >= length ? at : -1;
 
     /// <summary>The view of <paramref name="value"/> if it is stored in buffer <paramref name="buffer"/> at <paramref name="offset"/> (inline when short).</summary>
     public static Int128 View(ReadOnlySpan<byte> value, int buffer, int offset)
@@ -536,6 +551,75 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
         staged = 0;
     }
 
+    /// <summary>
+    /// The most buffers a column shares through <see cref="AppendViews"/>: each costs whoever takes the batch about 0.1 µs,
+    /// and more of them come of batches of which little was kept.
+    /// </summary>
+    private const int MostShared = 100;
+
+    // The bits of an inline view of each length, two words each: what lies past the string is not its own.
+    private static ReadOnlySpan<ulong> InlineBits =>
+    [
+        0xFFFF_FFFF, 0, 0xFF_FFFF_FFFF, 0, 0xFFFF_FFFF_FFFF, 0, 0xFF_FFFF_FFFF_FFFF, 0, ulong.MaxValue, 0,
+        ulong.MaxValue, 0xFF, ulong.MaxValue, 0xFFFF, ulong.MaxValue, 0xFF_FFFF, ulong.MaxValue, 0xFFFF_FFFF,
+        ulong.MaxValue, 0xFF_FFFF_FFFF, ulong.MaxValue, 0xFFFF_FFFF_FFFF, ulong.MaxValue, 0xFF_FFFF_FFFF_FFFF, ulong.MaxValue, ulong.MaxValue,
+    ];
+
+    /// <summary>
+    /// Appends the values of <paramref name="views"/> over <paramref name="buffers"/>, null where
+    /// <paramref name="mask"/> says so (whatever the view there holds). Long values of a buffer that this column shares
+    /// already are shared; so are, with <paramref name="share"/>, those of any other buffer whose owner is known
+    /// (<see cref="BytesBuffer.Owner"/>, held from now on), up to a number of buffers; the rest is copied.
+    /// </summary>
+    /// <exception cref="InvalidDataException">A long view points outside its buffer.</exception>
+    [SkipLocalsInit] // `targets` is filled
+    public void AppendViews(ReadOnlySpan<Int128> views, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share)
+    {
+        const int Unknown = -2, Copied = -1;
+        Span<int> targets = buffers.Length <= 128 ? stackalloc int[128] : new int[buffers.Length];
+        targets = targets[..buffers.Length];
+        targets.Fill(Unknown);
+        var to = (Int128*)_views.Reserve((long)views.Length * sizeof(Int128));
+        bool allValid = mask.IsEmpty;
+        fixed (Int128* from = views)
+        fixed (ulong* inline = InlineBits)
+        for (int i = 0; i < views.Length; i++)
+        {
+            if (!allValid && !mask.IsValid(i))
+            {
+                to[i] = default;
+                continue;
+            }
+            uint length = *(uint*)(from + i);
+            if (length <= MaxInline)
+            {
+                (Vector128.Load((ulong*)(from + i)) & Vector128.Load(inline + 2 * length)).Store((ulong*)(to + i));
+                continue;
+            }
+            ulong low = *(ulong*)(from + i), high = *((ulong*)(from + i) + 1);
+            uint buffer = (uint)high;
+            if (buffer >= (uint)buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {buffers.Length}.");
+            ReadOnlySpan<byte> value = buffers[(int)buffer].Slice((int)(high >> 32), (int)length);
+            int target = targets[(int)buffer];
+            if (target == Unknown) targets[(int)buffer] = target = Target(buffers[(int)buffer], share);
+            if (target == Copied)
+            {
+                if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
+                to[i] = View(value, _dataIndex, (int)_data.Length);
+                _data.Append(value);
+            }
+            else to[i] = new(high & 0xFFFF_FFFF_0000_0000 | (uint)target, low);
+        }
+        if (mask.IsEmpty) MarkValid(views.Length);
+        else MarkMask(mask);
+
+        int Target(in BytesBuffer buffer, bool share)
+        {
+            if (SharedAt(buffer.Pointer, buffer.Length) is >= 0 and var known) return known;
+            return share && (_sharedAt?.Count ?? 0) < MostShared && buffer.Length <= int.MaxValue && buffer.Owner is { } owner ? AddShared(owner, buffer.Pointer, buffer.Length) : Copied;
+        }
+    }
+
     /// <summary>Appends <paramref name="count"/> valid slots and returns their views for the caller to fill.</summary>
     public Span<Int128> AppendViewSlots(int count)
     {
@@ -587,12 +671,13 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
             if (shared is null) buffers[2 + i] = (nint)export.Own((byte*)pointer, length);
             else
             {
-                // The batch's buffer holds the block from here on: this builder's reference let go.
-                buffers[2 + i] = shared.Share(export, length);
+                // The batch's buffer holds the owner from here on: this builder's reference let go.
+                buffers[2 + i] = export.Share(shared, (byte*)pointer, length);
                 shared.Release();
             }
         }
         _buffers.Clear();
+        _sharedAt?.Clear();
         _dataIndex = -1;
         var a = export.NewArray(Length, nulls, buffers, []);
         Length = 0;
@@ -609,6 +694,7 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
             else shared.Release();
         }
         _buffers.Clear();
+        _sharedAt?.Clear();
         _dataIndex = -1;
     }
 }

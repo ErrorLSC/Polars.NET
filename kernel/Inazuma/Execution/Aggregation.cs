@@ -100,7 +100,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         return _extremes.Count - 1;
     }
 
-    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
     {
         // The group of each row, or the one group of them all.
         int* groups = null;

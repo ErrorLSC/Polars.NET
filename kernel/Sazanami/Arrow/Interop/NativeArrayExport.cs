@@ -71,6 +71,14 @@ internal sealed unsafe class NativeBatchExport
         return true;
     }
 
+    /// <summary><paramref name="length"/> bytes that <paramref name="owner"/> holds as a buffer of this batch, which then holds them too.</summary>
+    public nint Share(NativeMemoryOwner owner, byte* pointer, long length)
+    {
+        ArrowBuffer buffer = NewBuffer(new NativeBufferMemory(owner, pointer, checked((int)length)));
+        Hold(buffer);
+        return TryShare(buffer, out nint shared) ? shared : throw new InvalidOperationException("Native memory could not be shared.");
+    }
+
     /// <summary>Takes ownership of a pointer from <see cref="NativeGrowBuffer.Detach(out long)"/> or <see cref="Allocate"/>, with its size in bytes.</summary>
     public byte* Own(byte* pointer, long bytes)
     {
@@ -309,13 +317,7 @@ internal sealed unsafe class SharedBlock : NativeMemoryOwner
     public long Capacity { get; }
 
     /// <summary>The first <paramref name="length"/> bytes as a buffer of the export's batch (which then keeps the block too).</summary>
-    public nint Share(NativeBatchExport export, long length)
-    {
-        if (length == 0) return 0;
-        ArrowBuffer buffer = NativeBatchExport.NewBuffer(new NativeBufferMemory(this, Pointer, checked((int)length)));
-        export.Hold(buffer);
-        return export.TryShare(buffer, out nint pointer) ? pointer : throw new InvalidOperationException("A shared block could not be shared.");
-    }
+    public nint Share(NativeBatchExport export, long length) => length == 0 ? 0 : export.Share(this, Pointer, length);
 
     protected override void FreeMemory() => NativeMemoryPool.Free(Pointer);
 }

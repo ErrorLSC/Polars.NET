@@ -31,10 +31,10 @@ internal sealed class SortSink(SortedColumn[] columns, (SortedColumn Column, Sor
 
         public Schema Schema => _rows.Schema;
 
-        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch)
+        public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
         {
             CheckRoom(length);
-            _rows.Append(columns, length, scratch);
+            _rows.Append(columns, length, scratch, share);
         }
 
         public void Append(RecordBatch piece)

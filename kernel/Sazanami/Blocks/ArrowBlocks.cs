@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Numerics.Tensors;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -20,6 +21,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
 {
     private readonly BlockScratch _batch = new(); // what lives as long as the batch: the columns, dictionaries, buffer tables
     private readonly Pins _pins = new();
+    private readonly List<GCHandle> _owners = []; // of the data buffers, for as long as the batch is open
     private Column* _columns;
     private int _count;
     private bool _views;
@@ -127,8 +129,22 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         {
             column.Buffers = _batch.RentPointer<BytesBuffer>(count);
             column.BufferCount = count;
-            for (int b = 0; b < count; b++) column.Buffers[b] = new(_pins.Pin(data.Buffers[b + 2]), data.Buffers[b + 2].Length);
+            for (int b = 0; b < count; b++) column.Buffers[b] = new(_pins.Pin(data.Buffers[b + 2]), data.Buffers[b + 2].Length, _views ? OwnerOf(data.Buffers[b + 2]) : 0);
         }
+    }
+
+    // A handle of who holds the buffer's memory, so that a result may share it (BytesBuffer.Owner); 0 for managed memory.
+    private nint OwnerOf(ArrowBuffer buffer)
+    {
+        if (!MemoryMarshal.TryGetMemoryManager(buffer.Memory, out NativeBufferMemory? memory)) return 0;
+        // The buffers of a batch mostly have one owner.
+        foreach (GCHandle known in _owners)
+        {
+            if (known.Target == memory.Owner) return GCHandle.ToIntPtr(known);
+        }
+        GCHandle handle = GCHandle.Alloc(memory.Owner);
+        _owners.Add(handle);
+        return GCHandle.ToIntPtr(handle);
     }
 
     /// <summary>
@@ -263,6 +279,8 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
     private void Close()
     {
         _pins.Dispose(); // usable again: it holds nothing then
+        foreach (GCHandle owner in _owners) owner.Free();
+        _owners.Clear();
         _batch.Reset();
         _columns = null;
         _count = 0;
