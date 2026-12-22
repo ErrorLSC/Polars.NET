@@ -27,6 +27,7 @@ internal static unsafe class BlockKernels
         ref readonly ColumnBlock values = ref block.Encoding == BlockEncoding.Dictionary ? ref *block.Entries : ref block;
         flat.Buffers = values.Buffers;
         flat.BufferCount = values.BufferCount;
+        flat.Bound = block.Storage == StorageType.Null ? (byte)1 : values.Bound; // null rows are written as zeros
         if (storage == StorageType.Bit)
         {
             var bits = new Span<ulong>(flat.Values = scratch.RentPointer<ulong>(words), words);
@@ -93,6 +94,7 @@ internal static unsafe class BlockKernels
                 result.Valid[w] = (a.Valid != null ? a.Valid[w] : rows) & take[w] | (b.Valid != null ? b.Valid[w] : rows) & ~take[w];
             }
         }
+        if (a.Bound != 0 && b.Bound != 0) result.Bound = Math.Max(a.Bound, b.Bound);
         if (storage == StorageType.Bit)
         {
             ulong* bits = scratch.RentPointer<ulong>(words);

@@ -399,7 +399,7 @@ internal static class ArrowWidening
     };
 
     /// <summary>The decimal digits of an integer type's largest magnitude.</summary>
-    private static int Digits(IntegerType type) => (type.BitWidth, type.IsSigned) switch
+    internal static int Digits(IntegerType type) => (type.BitWidth, type.IsSigned) switch
     {
         (8, _) => 3,
         (16, _) => 5,

@@ -14,6 +14,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | The columns of a batch read as blocks, a run of rows at a time | `ArrowBlocks` (`Open`, `Block`, `OpenAll`) |
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
 | A block made flat; rows chosen from two blocks; rows compacted by a mask | `BlockKernels` (`Flatten`, `Choose`, `Compact`) |
+| Decimal arithmetic, rescaling, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Blocks gathered into Arrow batches of a schema | `BlockAppender` (`Append`, `Take`) |
 
 ## ColumnBlock
@@ -24,6 +25,9 @@ kernel that must handle offsets, dictionaries and constants itself.
   last row are clear, as in the masks of `Filters`.
 * **Null slots hold anything.** A kernel may compute on a null's number, but must not follow a null's view into a data
   buffer.
+* **`Bound`** (decimals): all values lie within ±2^`Bound`; 0 when nobody has looked. `DecimalBlocks` finds it once per
+  block and derives its results' from it: where it proves that nothing overflows, whole blocks are computed unchecked,
+  on 64 bits when they fit.
 * **A block owns nothing.** Its memory is the batch's (`ArrowBlocks`) or a `BlockScratch`'s: it is gone once that batch
   is disposed or that scratch reset.
 * `EntriesId` is a number of its own for each dictionary read: what was computed on the entries for one block holds for

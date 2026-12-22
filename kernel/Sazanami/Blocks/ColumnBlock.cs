@@ -86,6 +86,12 @@ internal unsafe struct ColumnBlock
 
     public BlockEncoding Encoding;
 
+    /// <summary>
+    /// Of <see cref="StorageType.Int128"/> values (every one, also those of null rows): b where all lie within ±2^b, or 0
+    /// when that is not known. <see cref="DecimalBlocks"/> finds and uses it.
+    /// </summary>
+    public byte Bound;
+
     /// <summary>The bytes of each value of <see cref="StorageType.FixedBytes"/>.</summary>
     public int Width;
 
