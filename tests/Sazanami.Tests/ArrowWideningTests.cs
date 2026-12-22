@@ -227,6 +227,18 @@ public class ArrowWideningTests
 
     // ---- decimals -------------------------------------------------------------------------------------------------
 
+    /// <summary>Rounded once, to the type itself: through a double, the first is a tie that goes to 1.</summary>
+    [Fact]
+    public void Decimals_AreTheNearestFloat()
+    {
+        Decimal128Type type = new(38, 28);
+        var source = new Decimal128Array.Builder(type).Append(1.0000000596046447753906250001m).Append(-0.1m).AppendNull().Build(PooledArrowAllocator.Instance);
+        Assert.True(ArrowWidening.TryCompile(type, FloatType.Default, LossyRules, "x", out ArrowConversion? floats, out _));
+        Assert.Equal([1.0000001f, -0.1f, null], ((FloatArray)floats.Convert(source)).ToArray());
+        Assert.True(ArrowWidening.TryCompile(type, DoubleType.Default, LossyRules, "x", out ArrowConversion? doubles, out _));
+        Assert.Equal([1.0000000596046447753906250001, -0.1, null], ((DoubleArray)doubles.Convert(source)).ToArray());
+    }
+
     [Fact]
     public void Decimals_RescaleExactly_IntoDecimal128And256()
     {

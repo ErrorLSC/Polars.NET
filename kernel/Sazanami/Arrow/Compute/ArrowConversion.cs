@@ -270,22 +270,22 @@ internal sealed unsafe class DecimalToFloatConversion(IArrowType source, IArrowT
         var values = (byte*)export.AllocateUninitialized((long)length * width);
         for (int i = 0; i < length; i++)
         {
-            double value = ToDouble(Decimals.ReadBig(source, data, i), _scale);
+            BigInteger unscaled = Decimals.ReadBig(source, data, i);
             switch (width)
             {
-                case 2: ((Half*)values)[i] = (Half)value; break;
-                case 4: ((float*)values)[i] = (float)value; break;
-                default: ((double*)values)[i] = value; break;
+                case 2: ((Half*)values)[i] = Nearest<Half>(unscaled, _scale, 11, 4); break;
+                case 4: ((float*)values)[i] = Nearest<float>(unscaled, _scale, 24, 10); break;
+                default: ((double*)values)[i] = Nearest<double>(unscaled, _scale, 53, 22); break;
             }
         }
         return export.NewArray(length, nulls, [validity, (nint)values], []);
 
-        // Correctly rounded: exact operands divide exactly-rounded; else through the decimal text.
-        static double ToDouble(BigInteger unscaled, int scale)
-        {
-            if (scale <= 22 && BigInteger.Abs(unscaled) <= (BigInteger.One << 53)) return (double)unscaled / Math.Pow(10, scale);
-            return double.Parse($"{unscaled}e-{scale}", System.Globalization.CultureInfo.InvariantCulture);
-        }
+        // Rounded once, to the type itself: operands it holds exactly (integers of `bits` bits, powers of ten up to
+        // `powers`) by one division; else through the decimal text.
+        static T Nearest<T>(BigInteger unscaled, int scale, int bits, int powers) where T : IBinaryFloatingPointIeee754<T> =>
+            scale >= 0 && scale <= powers && BigInteger.Abs(unscaled) <= BigInteger.One << bits
+                ? T.CreateTruncating((long)unscaled) / T.CreateTruncating(Kernels.PowersOfTen.Int128s[scale])
+                : T.Parse($"{unscaled}e{-scale}", System.Globalization.CultureInfo.InvariantCulture);
     }
 }
 
