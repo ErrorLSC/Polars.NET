@@ -404,6 +404,45 @@ module internal FilterLowering =
             | _ -> None
         | _ -> None
 
+    /// The literal pieces of a regular expression that is made of nothing else but `.*` between them, whether it is
+    /// anchored at both ends, and whether `.` stops at a line feed; None for any other. SQL's LIKE is
+    /// `^(?s:special.*requests.*)$`, a pattern searched for anywhere `special.*requests`.
+    let private pieces (pattern: string) : struct (string list * bool * bool) option =
+        let whole = pattern.StartsWith("^(?s:", StringComparison.Ordinal) && pattern.EndsWith(")$", StringComparison.Ordinal)
+        let text = if whole then pattern.Substring(5, pattern.Length - 7) else pattern
+        let piece = Text.StringBuilder()
+        let rec go (at: int) (before: string list) =
+            if at = text.Length then
+                Some(List.rev (piece.ToString() :: before))
+            else
+                match text[at] with
+                | '.' when at + 1 < text.Length && text[at + 1] = '*' ->
+                    let ended = piece.ToString()
+                    piece.Clear() |> ignore
+                    go (at + 2) (ended :: before)
+                | '\\' when at + 1 < text.Length ->
+                    let escaped =
+                        match text[at + 1] with
+                        | 'n' -> ValueSome '\n'
+                        | 'r' -> ValueSome '\r'
+                        | 't' -> ValueSome '\t'
+                        | 'f' -> ValueSome '\012'
+                        | c when c = ' ' || Char.IsAsciiLetterOrDigit c |> not && Char.IsAscii c && not (Char.IsControl c) && c <> '<' && c <> '>' -> ValueSome c
+                        | _ -> ValueNone
+                    match escaped with
+                    | ValueSome c ->
+                        piece.Append c |> ignore
+                        go (at + 2) before
+                    | ValueNone -> None
+                | '\\' | '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' -> None
+                | c ->
+                    piece.Append c |> ignore
+                    go (at + 1) before
+        match go 0 [] with
+        // Within a line a piece that ends one is no such pattern.
+        | Some found when whole || found.Length = 1 || found |> List.forall (fun p -> not (p.Contains '\n')) -> Some(struct (found, whole, not whole))
+        | _ -> None
+
     let rec private lowerNode (columns: Columns) (schema: Schema) (expr: ScalarExpr) : FilterNode option =
         let all (exprs: ScalarExpr list) =
             let nodes = exprs |> List.map (lowerNode columns schema)
@@ -453,6 +492,16 @@ module internal FilterLowering =
         // .NET Contains (the translator's literal search; BinaryOp.Contains is a pattern for the engine).
         | ScalarExpr.Function(ScalarFunction.StrContains, [ operand; ScalarExpr.Literal pattern; ScalarExpr.Literal(LiteralValue.Bool true) ], _) ->
             stringTest columns schema operand pattern FilterNode.Contains
+        // The IR's Like is a literal substring test.
+        | ScalarExpr.Binary(BinaryOp.Like, operand, ScalarExpr.Literal pattern) -> stringTest columns schema operand pattern FilterNode.Contains
+        | ScalarExpr.Binary(BinaryOp.RegexMatch, operand, ScalarExpr.Literal(LiteralValue.String pattern))
+        | ScalarExpr.Function(ScalarFunction.StrContains, [ operand; ScalarExpr.Literal(LiteralValue.String pattern); ScalarExpr.Literal(LiteralValue.Bool false) ], _) ->
+            match pieces pattern, leaf schema operand with
+            | Some(struct ([ piece ], false, _)), _ -> stringTest columns schema operand (LiteralValue.String piece) FilterNode.Contains
+            | Some(struct (found, whole, inLine)), Some l when LiteralConversion.ofArrowType l.Values = Some ValueDomain.String ->
+                let parts = [| for piece in found -> Text.Encoding.UTF8.GetBytes piece |]
+                Some(FilterNode.Pieces(columns.Index l, parts, whole, whole, inLine) :> FilterNode)
+            | _ -> None
         | ScalarExpr.Binary(op, left, right) -> comparison columns schema op left right
         | ScalarExpr.InList(target, InListSource.Literals values, negated, nullsEqual) ->
             inList columns schema target values negated nullsEqual

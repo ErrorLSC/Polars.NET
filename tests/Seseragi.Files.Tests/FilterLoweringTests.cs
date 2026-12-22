@@ -285,6 +285,11 @@ public class FilterLoweringTests
                     piece = p[start..end];
                 }
                 ScalarExpr literal = ScalarExpr.NewLiteral(Lit(piece));
+                if (piece is string text && random.Next(3) == 0)
+                {
+                    string cut = System.Text.RegularExpressions.Regex.Escape(text[..(text.Length / 2)]) + ".*" + System.Text.RegularExpressions.Regex.Escape(text[(text.Length / 2)..]);
+                    return random.Next(2) == 0 ? Bin(BinaryOp.Like, operand, literal) : Bin(BinaryOp.RegexMatch, operand, ScalarExpr.NewLiteral(Lit($"^(?s:{cut})$")));
+                }
                 return kind switch
                 {
                     0 => Bin(BinaryOp.StartsWith, operand, literal),
@@ -624,7 +629,8 @@ public class FilterLoweringTests
         AssertDropped(Bin(BinaryOp.StartsWith, Col("i32"), ScalarExpr.NewLiteral(Lit("1"))));
         AssertDropped(Bin(BinaryOp.EndsWith, Col("i32"), ScalarExpr.NewLiteral(Lit("1"))));
         AssertDropped(Contains(Col("i32"), "1", literal: true));
-        AssertDropped(Contains(Col("utf8"), "a.", literal: false));                                 // a pattern: the engine's
+        foreach (string pattern in (string[])["a.", "a.b", "a+.*b", "(a.*b)", "a.*?b", "[ab].*", "^a.*b", "a.*b$", "a|b", @"\d.*a", @"a\n.*b", "(?i)a", "^(?s:a.b)$", "a\\"])
+            AssertDropped(Contains(Col("utf8"), pattern, literal: false));                          // more than pieces: the engine's
         AssertDropped(Bin(BinaryOp.Contains, Col("utf8"), ScalarExpr.NewLiteral(Lit("a"))));        // a pattern too
 
         static ScalarExpr Contains(ScalarExpr target, string pattern, bool literal) => ScalarExpr.NewFunction(ScalarFunction.StrContains,

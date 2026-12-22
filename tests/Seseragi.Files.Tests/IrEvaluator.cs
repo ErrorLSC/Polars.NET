@@ -68,6 +68,19 @@ internal static class IrEvaluator
                 object? l = Eval(target, column), r = Eval(pattern, column);
                 return l is null || r is null ? null : ((string)l).Contains((string)r, StringComparison.Ordinal);
             }
+            case ScalarExpr.Binary b when b.op.IsLike:
+            {
+                object? l = Eval(b.left, column), r = Eval(b.right, column);
+                return l is null || r is null ? null : ((string)l).Contains((string)r, StringComparison.Ordinal);
+            }
+            case ScalarExpr.Binary b when b.op.IsRegexMatch:
+                return Matches(Eval(b.left, column), Eval(b.right, column));
+            case ScalarExpr.Function { func.IsStrContains: true, args: [var target, var pattern, _] }:
+                return Matches(Eval(target, column), Eval(pattern, column));
+            case ScalarExpr.Function { func.IsDtYear: true, args: [var time] }:
+                return Eval(time, column) switch { DateOnly d => d.Year, DateTime d => d.Year, _ => null };
+            case ScalarExpr.Function { func.IsSlice: true, args: [var text, var start, var count] }:
+                return Eval(text, column) is string t ? string.Concat(t.EnumerateRunes().Skip((int)(long)Eval(start, column)!).Take(Eval(count, column) is long n ? (int)n : int.MaxValue)) : null;
             case ScalarExpr.Unary u when u.op.IsNegate:
                 return Eval(u.expr, column) switch
                 {
@@ -194,6 +207,7 @@ internal static class IrEvaluator
     /// </summary>
     private static object? Cast(object? value, LogicalType target)
     {
+        if (value is bool b && !target.Equals(LogicalTypes.Boolean)) value = b ? 1 : 0;
         if (value is null || target is not LogicalType.Arrow { arrowType: var type }) return value;
         if (value is not (sbyte or byte or short or ushort or int or uint or long or ulong or float or double)) return value;
         return type switch
@@ -237,6 +251,10 @@ internal static class IrEvaluator
             _ => throw new NotSupportedException(v.GetType().Name),
         };
     }
+
+    // The engine's `$` is the end of the text; .NET's may stand before a last line feed.
+    private static bool? Matches(object? text, object? pattern) => text is string t && pattern is string p
+        ? System.Text.RegularExpressions.Regex.IsMatch(t, p.EndsWith('$') ? p[..^1] + @"\z" : p) : null;
 
     public static bool IsNaN(object v) => v switch
     {

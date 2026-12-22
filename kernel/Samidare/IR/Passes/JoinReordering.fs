@@ -65,7 +65,12 @@ module internal JoinReordering =
             KeyRange: int -> string -> (float * float) option
             /// The rows a subplan was seen to produce, when an engine has reported them.
             Observed: LogicalPlan -> float option
+            /// What was estimated for a node, by reference: a shared subplan has any number of readers.
+            Known: Dictionary<LogicalPlan, struct (float * float)>
         }
+
+    /// Nothing estimated yet.
+    let noneKnown () = Dictionary<LogicalPlan, struct (float * float)>(HashIdentity.Reference)
 
     let private unixEpochDayNumber = DateOnly(1970, 1, 1).DayNumber
 
@@ -256,10 +261,16 @@ module internal JoinReordering =
 
     /// (estimated rows, rows of the table beneath before its filters).
     let rec estimate (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
-        let rows, tableRows = estimateFromInputs sources plan
-        match sources.Observed plan with
-        | Some observed -> max 1.0 observed, tableRows
-        | None -> rows, tableRows
+        match sources.Known.TryGetValue plan with
+        | true, struct (rows, tableRows) -> rows, tableRows
+        | _ ->
+            let rows, tableRows = estimateFromInputs sources plan
+            let rows =
+                match sources.Observed plan with
+                | Some observed -> max 1.0 observed
+                | None -> rows
+            sources.Known.[plan] <- struct (rows, tableRows)
+            rows, tableRows
 
     and private estimateFromInputs (sources: SourceEstimates) (plan: LogicalPlan) : float * float =
         let recurse = estimate sources
@@ -293,6 +304,12 @@ module internal JoinReordering =
         | LogicalPlan.Distinct(input, _, _, _) ->
             let rows, tableRows = recurse input
             max 1.0 (rows * 0.5), tableRows
+        // One row for certain, whatever is beneath: all rows in one group.
+        | LogicalPlan.GroupBy(input, keys, _, _, _) when keys |> List.forall (function ScalarExpr.Literal _ -> true | _ -> false) -> 1.0, snd (recurse input)
+        | LogicalPlan.Project(input, projections) when
+            projections |> List.exists (fun (_, e) -> ScalarExprOps.containsAggregation e && not (ScalarExprOps.containsWindow e))
+            ->
+            1.0, snd (recurse input)
         | LogicalPlan.GroupBy(input, _, _, _, _)
         | LogicalPlan.GroupingSets(input, _) ->
             let rows, tableRows = recurse input
@@ -415,6 +432,7 @@ module internal JoinReordering =
                         let statistics = table slot |> Option.bind (fun source -> QueryStatistics.Column(source, column))
                         knownColumns.[key] <- statistics
                         statistics
+            Known = noneKnown ()
         }
 
     /// The estimates of `sourceEstimates` without column statistics, so that the fixed selectivities decide.

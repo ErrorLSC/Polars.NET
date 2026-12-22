@@ -135,6 +135,14 @@ module internal SchemaInference =
             else Apache.Arrow.Types.StructType([ for f, t in fields -> Apache.Arrow.Field(f.Name, t, f.IsNullable) ])
         | _ -> a
 
+    /// The type of the one column two keys of a full join are merged into: of a decimal and an integer decimals of 38 digits,
+    /// as they are compared; else the wider.
+    let mergedKeyType (a: LogicalType) (b: LogicalType) : LogicalType =
+        match a, b with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d), LogicalType.Arrow(IntegerType _)
+        | LogicalType.Arrow(IntegerType _), LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> LogicalType.Arrow(Apache.Arrow.Types.Decimal128Type(38, d.Scale))
+        | _ -> wider a b
+
     let private isInteger (t: LogicalType) =
         match t with
         | LogicalType.Arrow(IntegerType _) -> true
@@ -615,8 +623,23 @@ module internal SchemaInference =
                         else
                             f)
 
+                // The one column of two keys, in rows of either side alone (a full join's), holds the values of both.
+                let leftFields =
+                    if how <> JoinKind.Full || merged.Count = 0 then leftSchema.Fields
+                    else
+                        let keys =
+                            List.zip leftOn rightOn
+                            |> List.choose (function
+                                | ScalarExpr.Column l, ScalarExpr.Column r -> Some(l, r)
+                                | _ -> None)
+                        leftSchema.Fields
+                        |> List.map (fun f ->
+                            match keys |> List.tryFind (fun (l, _) -> l = f.Name) |> Option.bind (fun (_, r) -> rightSchema.Fields |> List.tryFind (fun g -> g.Name = r)) with
+                            | Some key -> { f with DataType = mergedKeyType f.DataType key.DataType }
+                            | None -> f)
+
                 {
-                    Fields = leftSchema.Fields @ rightFields
+                    Fields = leftFields @ rightFields
                 }
 
         | LogicalPlan.Lateral(left, _, right, _, suffix) ->

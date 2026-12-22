@@ -340,6 +340,7 @@ type BoundSparkExpression(expr: ScalarExpr, valueType: LogicalType, columns: str
 [<Sealed>]
 type RowEstimates(sources: SourceBinding array) =
     let estimates = JoinReordering.sourceEstimates sources
+
     /// The rows of `plan`, about.
     member _.Rows(plan: LogicalPlan) : float = fst (JoinReordering.estimate estimates plan)
 

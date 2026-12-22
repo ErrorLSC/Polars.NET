@@ -444,7 +444,8 @@ the frontend's to cast; a backend refuses them.
 one whose name the left has under it with the suffix; a name taken even so is an error. With `Coalesce`, and with
 `Default` in inner and left joins, the right's key columns are left out, and the left's hold the key (in a full join's
 unmatched right rows, the right's value). They are when every key on both sides is a column; else none is
-(`SchemaInference.coalescedRightKeys`). A join other than `Cross` has keys.
+(`SchemaInference.coalescedRightKeys`); keys of two integer or decimal types
+have the type that holds both there; UInt64 with a signed one has none, and a backend may refuse it. A join other than `Cross` has keys.
 
 **Rows a join drops.** A backend may leave out rows of a join's input that match nothing, where the join drops those (both
 sides of `Inner`, `Semi`, the right one of `Left` and `Anti`), before it evaluates what lies between, and need not read
