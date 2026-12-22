@@ -109,6 +109,45 @@ public class CsvReadOptionsTests
         }
     }
 
+    [Theory]
+    [InlineData("4,5,6", "the record has more fields")]
+    [InlineData("4,x\"y", "field 2 holds a quote")]
+    public void AnErrorAmongManyInferredRowsNamesItsLine(string bad, string reason)
+    {
+        // Every record holds a line end in quotes: record r starts at line 2r.
+        var text = new StringBuilder("a,b\n");
+        for (int i = 0; i < 300; i++) text.Append($"{i},\"x\ny\"\n");
+        byte[] bytes = Encoding.UTF8.GetBytes($"{text}{bad}\n");
+        foreach (int unit in (int[])[1 << 20, 64, 5])
+        {
+            var e = Assert.Throws<CsvFormatException>(() => CsvBehaviourTests.Read(bytes, new CsvReadOptions { InferSchemaLength = null, UnitBytes = unit }, CsvBehaviourTests.CsvSource.Memory));
+            Assert.StartsWith($"Row 301 (line 602): {reason}", e.Message);
+            Assert.Equal((301, 602), (e.Row, e.Line));
+        }
+    }
+
+    [Fact]
+    public void InferringFromEveryRowCostsTheSameInLargeUnits()
+    {
+        // Work per record that grows with its place in the unit (its line counted from the unit's start) makes units
+        // 64 times larger many times slower; linear work makes them no slower.
+        var text = new StringBuilder("a\n");
+        for (int i = 0; i < 500_000; i++) text.Append("1\n");
+        byte[] bytes = Encoding.UTF8.GetBytes(text.ToString());
+        Open(1 << 20);
+        TimeSpan small = Best(1 << 14), large = Best(1 << 20);
+        Assert.True(large < small * 5, $"units of 1 MiB: {large.TotalMilliseconds:F0} ms, of 16 KiB: {small.TotalMilliseconds:F0} ms");
+
+        TimeSpan Best(int unit) => Enumerable.Range(0, 3).Min(_ => Open(unit));
+
+        TimeSpan Open(int unit)
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            using CsvReader reader = CsvReader.Open(bytes, new CsvReadOptions { InferSchemaLength = null, UnitBytes = unit });
+            return System.Diagnostics.Stopwatch.GetElapsedTime(start);
+        }
+    }
+
     [Fact]
     public void ErrorsPastMaxRowsAreNotRaised()
     {

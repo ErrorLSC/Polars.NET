@@ -361,9 +361,8 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
                         {
                             int start = pos;
                             FieldEnd end = tokenizer.Record(bytes, ref pos, fields, out _, out int failed);
-                            long at = lines + tokenizer.CountLines(bytes[..start]) + 1;
-                            if (end > FieldEnd.Input) throw new CsvFormatException($"The header (line {at}): {CsvDecode.Malformed(end, failed, fields.Count + 1)}", 0, at);
-                            if (values.Charset.FirstInvalid(bytes[start..pos]) >= 0) throw new CsvFormatException($"The header (line {at}): {values.Charset.Invalid}", 0, at);
+                            if (end > FieldEnd.Input) throw HeaderError(bytes[..start], CsvDecode.Malformed(end, failed, fields.Count + 1));
+                            if (values.Charset.FirstInvalid(bytes[start..pos]) >= 0) throw HeaderError(bytes[..start], values.Charset.Invalid);
                             string[] header = Names(bytes, fields, tokenizer, values.Charset);
                             names = MemberNames(options, header);
                             started = sawRecord = true;
@@ -386,7 +385,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
                     {
                         int start = pos;
                         FieldEnd end = tokenizer.Record(bytes, ref pos, fields, out bool blank, out int failed);
-                        long row = rows + 1, at = lines + tokenizer.CountLines(bytes[..start]) + 1;
+                        long row = rows + 1;
                         if (plan is null && !blank)
                         {
                             // Without a header: numbered columns, as many as the schema given or the first record's fields
@@ -397,15 +396,15 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
                             plan = new Plan(Resolved(options, names), values, names);
                         }
                         int columns = plan?.FileColumns ?? int.MaxValue;
-                        if (end > FieldEnd.Input) throw new CsvFormatException($"Row {row} (line {at}): {CsvDecode.Malformed(end, failed, columns)}", row, at);
+                        if (end > FieldEnd.Input) throw RowError(bytes[..start], row, CsvDecode.Malformed(end, failed, columns));
                         if (!blank && row <= widen) widest = Math.Max(widest, fields.Count);
                         if (fields.Count > columns)
                         {
                             if (row <= widen && !typed) plan!.Widen(fields.Count);
                             else if (!tokenizer.Truncates && !(row <= widen && options.Schema is not null))
-                                throw new CsvFormatException($"Row {row} (line {at}): {CsvDecode.Malformed(FieldEnd.TooManyFields, columns, columns)}", row, at);
+                                throw RowError(bytes[..start], row, CsvDecode.Malformed(FieldEnd.TooManyFields, columns, columns));
                         }
-                        if (values.Charset.FirstInvalid(bytes[start..pos]) >= 0) throw new CsvFormatException($"Row {row} (line {at}): {values.Charset.Invalid}", row, at);
+                        if (values.Charset.FirstInvalid(bytes[start..pos]) >= 0) throw RowError(bytes[..start], row, values.Charset.Invalid);
                         sawRecord = true;
                         rows++;
                         plan?.Observe(bytes, fields, rows, clean);
@@ -442,6 +441,22 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
                 if (head) return new Prelude { Head = plan.TakeHead() };
                 (CsvDecodeSettings settings, TemporalPattern?[] groups, bool exact) = plan.Finish();
                 return new Prelude { Settings = settings, StartUnit = startUnit, StartOffset = startOffset, Groups = groups, Exact = exact };
+            }
+
+            // The line of a record, counted from its unit's start (`before`: the unit's bytes before it): only once it
+            // fails. Counted for every record taken in, a sample of many rows would cost the square of a unit's rows.
+            long LineAt(ReadOnlySpan<byte> before) => lines + tokenizer.CountLines(before) + 1;
+
+            CsvFormatException HeaderError(ReadOnlySpan<byte> before, string reason)
+            {
+                long at = LineAt(before);
+                return new CsvFormatException($"The header (line {at}): {reason}", 0, at);
+            }
+
+            CsvFormatException RowError(ReadOnlySpan<byte> before, long row, string reason)
+            {
+                long at = LineAt(before);
+                return new CsvFormatException($"Row {row} (line {at}): {reason}", row, at);
             }
         }
 
