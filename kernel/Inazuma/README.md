@@ -56,7 +56,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
-  the rows by number, on its own thread. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
+  the rows by number, on its own thread. Rows that come in order are found to be so, and stay. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
   drops what is behind the last of them before it is kept.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
   first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.

@@ -3,6 +3,7 @@ using Apache.Arrow;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Statistics;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
@@ -10,16 +11,27 @@ namespace Kaminari.Inazuma;
 
 /// <summary>
 /// Record batches in memory as a table. They stay the caller's: what a run reads shares their memory. The optimizer learns
-/// their row count, and the range of a column of whole numbers or dates when it asks, read once (so the batches must not
-/// change).
+/// their row count, and when it asks for a column the range of whole numbers or dates and what a sample of the rows says of the values, each
+/// looked at once (so the batches must not change).
 /// </summary>
 internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyList<RecordBatch> batches) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
 {
     private readonly ConcurrentDictionary<string, Lazy<(Int128 Min, Int128 Max)?>> _ranges = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<FSharpOption<ColumnStatistics>?>> _statistics = new(StringComparer.Ordinal);
 
     public FSharpOption<long>? EstimatedRows => IrOption.Some(batches.Sum(static b => (long)b.Length));
 
-    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => null;
+    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column)
+    {
+        int index = schema.GetFieldIndex(column);
+        if (index < 0 || !ColumnSample.Reads(schema.FieldsList[index].DataType)) return null;
+        return _statistics.GetOrAdd(column, _ => new(() =>
+        {
+            ColumnSample sample = ColumnSample.Of([.. batches.Select(b => b.Column(index)).Where(static c => ColumnSample.Reads(c.Data.DataType))], batches.Sum(static b => (long)b.Length));
+            var range = TryGetColumnRange(column)?.Value is var (least, greatest) ? FSharpValueOption<ValueTuple<LiteralValue, LiteralValue>>.Some((least, greatest)) : FSharpValueOption<ValueTuple<LiteralValue, LiteralValue>>.None;
+            return IrOption.Some(SampledStatistics.Of(sample, range, null));
+        })).Value;
+    }
 
     public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column)
     {

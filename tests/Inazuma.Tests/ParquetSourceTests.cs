@@ -125,6 +125,34 @@ public sealed class ParquetSourceTests : IDisposable
         }
     }
 
+    /// <summary>A few row groups stand for the others where values are spread, not where they come in order.</summary>
+    [Fact]
+    public void ASample_IsTakenOfColumnsSpreadOverTheFiles()
+    {
+        Random random = new(6);
+        List<RecordBatch> batches = Batches([.. Enumerable.Range(0, 7000).Select(i => new Row(random.Next(50), i, i % 2 == 0 ? null : (short)1, null, null, null, $"text {random.Next(20)}", $"text {i / 700}", null, new DateOnly(2000, 1, 1).AddDays(i / 10), null, random.Next(100) / 4m))]);
+        try
+        {
+            ParquetBatchSource files = Write("sample", batches, 2);
+            ColumnStatistics Of(string column) => files.TryGetColumnStatistics(column)!.Value;
+            Assert.InRange(Of("I").DistinctCount!.Value, 45, 55);
+            Assert.InRange(Of("T").DistinctCount!.Value, 19, 21);
+            Assert.NotNull(Of("M").Histogram);
+            foreach (string inOrder in (string[])["L", "Day"])
+            {
+                Assert.Null(Of(inOrder).Histogram);
+                Assert.Null(Of(inOrder).DistinctCount);
+                Assert.NotNull(Of(inOrder).Max);
+            }
+            Assert.Null(files.TryGetColumnStatistics("V"));
+            Assert.Equal(0.5, Of("S").NullFraction!.Value, 3);
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
     /// <summary>The file's path and its rows' numbers come with every batch of the reader: a plan sees them only where it asks.</summary>
     [Fact]
     public void ColumnsOfTheFilesThemselves_AreReadWhereAskedFor()

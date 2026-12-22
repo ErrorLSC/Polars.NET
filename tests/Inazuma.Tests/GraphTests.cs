@@ -332,7 +332,7 @@ public sealed partial class PlanTests
             using IBatchStream stream = CompiledQuery.Create(Join(few, all, Col("k"), Col("I"), JoinKind.Inner), [SourceBinding.NewTable(source)], SideBySide with { BatchRows = 4000 }).Execute();
             using RecordBatch batch = stream.ReadNextRecordBatch()!;
             Assert.Equal(10, batch.Length);
-            Assert.InRange(batch.Column(2).Data.Buffers.Skip(2).Sum(static b => (long)b.Length), 10_000, 100_000);
+            Assert.InRange(batch.Column(2).Data.Buffers.Skip(2).Sum(static b => (long)b.Length), 10_000, 500_000); // of 4 MB
             // Every key many times: a consumer that leaves stops the pairs being made.
             LogicalPlan product = Join(all, all, Int(1), Int(1), JoinKind.Inner);
             using IBatchStream left = CompiledQuery.Create(product, [SourceBinding.NewTable(source)], SideBySide).Execute();

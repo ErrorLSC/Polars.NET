@@ -69,8 +69,13 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         {
             int rows = (int)Math.Min(batch.Length, most);
             order = new(Math.Max(1, rows));
-            RowSort.Order([.. keysAt.Select(batch.Column)], orders, batch.Length, order.AsSpan(0, rows), threads);
+            bool asTheyCame = RowSort.Order([.. keysAt.Select(batch.Column)], orders, batch.Length, order.AsSpan(0, rows), threads);
             int[] at = [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : At(column))];
+            if (asTheyCame && rows == batch.Length)
+            {
+                order.Dispose();
+                return new KeptRows(batch, at);
+            }
             if (rows >= batch.Length * ArrowFilter.ShareViewDataFrom) return new SortedRows(batch, order, rows, at);
             // A few of the rows do not hold all of them.
             TakenRows few = new(batch, order.AsSpan(0, rows), [.. Enumerable.Range(0, batch.ColumnCount)], at);
