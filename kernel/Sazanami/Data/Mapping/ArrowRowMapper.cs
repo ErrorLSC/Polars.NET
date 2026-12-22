@@ -9,6 +9,7 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Microsoft.FSharp.Reflection;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Marshalling;
 
 namespace Kaminari.Sazanami.Data.Mapping;
@@ -18,13 +19,17 @@ namespace Kaminari.Sazanami.Data.Mapping;
 /// </summary>
 public sealed class CompiledArrowRowMapper<T>
 {
-    private readonly Func<ColumnAccessor>[] _accessorFactories;
+    // One accessor per member read; none (a null) for a member without a column, which generated code asks about.
+    private readonly Func<ColumnAccessor>?[] _accessorFactories;
     private readonly int[] _arrowColIndices;
 
     public Func<ColumnAccessor[], int, T> HydrateRow { get; }
 
+    /// <summary>The generated code behind <see cref="HydrateRow"/>, for a caller that spares the call between; null where there is none, or more to do.</summary>
+    internal Func<RowReader, T>? Read { get; init; }
+
     internal CompiledArrowRowMapper(
-        Func<ColumnAccessor>[] accessorFactories,
+        Func<ColumnAccessor>?[] accessorFactories,
         int[] arrowColIndices,
         Func<ColumnAccessor[], int, T> hydrateRow)
     {
@@ -41,7 +46,7 @@ public sealed class CompiledArrowRowMapper<T>
         var arr = new ColumnAccessor[len];
         for (int i = 0; i < len; i++)
         {
-            arr[i] = _accessorFactories[i]();
+            arr[i] = _accessorFactories[i]?.Invoke()!;
         }
         return arr;
     }
@@ -51,7 +56,7 @@ public sealed class CompiledArrowRowMapper<T>
     {
         for (int i = 0; i < accessors.Length; i++)
         {
-            accessors[i].SetBatch(batch.Column(_arrowColIndices[i]));
+            accessors[i]?.SetBatch(batch.Column(_arrowColIndices[i]));
         }
     }
 
@@ -60,7 +65,7 @@ public sealed class CompiledArrowRowMapper<T>
     {
         for (int i = 0; i < accessors.Length; i++)
         {
-            accessors[i].SetBatch(fields[_arrowColIndices[i]]);
+            accessors[i]?.SetBatch(fields[_arrowColIndices[i]]);
         }
     }
 
@@ -93,6 +98,7 @@ public sealed class ArrowBatchCursor<T> : IDisposable
     private readonly bool _ownsBatch;
     private readonly ColumnAccessor[] _accessors;
     private readonly Func<ColumnAccessor[], int, T> _hydrateRow;
+    private readonly Func<RowReader, T>? _read;
     private bool _disposed;
     private bool _lent;
 
@@ -103,9 +109,11 @@ public sealed class ArrowBatchCursor<T> : IDisposable
         bool ownsBatch,
         ColumnAccessor[] accessors,
         Func<ColumnAccessor[], int, T> hydrateRow,
-        int length)
+        int length,
+        Func<RowReader, T>? read = null)
     {
         _batch = batch;
+        _read = read;
         _ownsBatch = ownsBatch;
         _accessors = accessors;
         _hydrateRow = hydrateRow;
@@ -113,7 +121,7 @@ public sealed class ArrowBatchCursor<T> : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public T ReadRow(int index) => _hydrateRow(_accessors, index);
+    public T ReadRow(int index) => _read is { } read ? read(new RowReader(_accessors, index)) : _hydrateRow(_accessors, index);
 
     /// <summary>
     /// Whether rows read point into the batch (members such as <see cref="Kaminari.Sazanami.Variants.Variant"/> or
@@ -190,6 +198,93 @@ internal static class RowNull
 
 internal static class ArrowRowMapperHelpers
 {
+    /// <summary>
+    /// The names and types of the columns, those within nested types to any depth: a compiled mapper reads each buffer as the
+    /// type it was compiled for, so one is used for no other.
+    /// </summary>
+    public static string SchemaSignature(Schema schema, NullFolding folding = NullFolding.None)
+    {
+        StringBuilder signature = new(schema.FieldsList.Count * 24);
+        AppendFields(schema.FieldsList);
+        signature.Append(folding switch { NullFolding.None => "", NullFolding.Nested => "|nested", _ => "|all" });
+        return signature.ToString();
+
+        void AppendFields(IReadOnlyList<Field> fields)
+        {
+            signature.Append(fields.Count).Append('(');
+            foreach (var field in fields)
+            {
+                // A name by its length: it may hold any character.
+                signature.Append(field.Name.Length).Append(':').Append(field.Name).Append(' ');
+                AppendType(field.DataType);
+                signature.Append(',');
+            }
+            signature.Append(')');
+        }
+
+        void AppendType(Apache.Arrow.Types.IArrowType type)
+        {
+            signature.Append(type.TypeId).Append(' ');
+            switch (type)
+            {
+                case Apache.Arrow.Types.TimestampType timestamp:
+                    signature.Append(timestamp.Unit).Append(' ').Append(timestamp.Timezone);
+                    break;
+                case Apache.Arrow.Types.DurationType duration:
+                    signature.Append(duration.Unit);
+                    break;
+                case Apache.Arrow.Types.TimeType time:
+                    signature.Append(time.Unit);
+                    break;
+                // Decimals among them.
+                case Apache.Arrow.Types.FixedSizeBinaryType binary:
+                    signature.Append(binary.ByteWidth);
+                    if (binary is Apache.Arrow.Types.Decimal128Type d128) signature.Append(' ').Append(d128.Precision).Append(' ').Append(d128.Scale);
+                    if (binary is Apache.Arrow.Types.Decimal256Type d256) signature.Append(' ').Append(d256.Precision).Append(' ').Append(d256.Scale);
+                    break;
+                case Apache.Arrow.Types.DictionaryType dictionary:
+                    AppendType(dictionary.IndexType);
+                    AppendType(dictionary.ValueType);
+                    break;
+                case Apache.Arrow.Types.NestedType nested:
+                    if (nested is Apache.Arrow.Types.FixedSizeListType list) signature.Append(list.ListSize);
+                    AppendFields(nested.Fields);
+                    break;
+                default:
+                    signature.Append(type.Name);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The public properties and fields of a type, for a message naming them.</summary>
+    public static List<string> MappedMembers([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type) =>
+        [.. type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(static p => p.GetIndexParameters().Length == 0).Select(static p => p.Name),
+         .. type.GetFields(BindingFlags.Public | BindingFlags.Instance).Select(static f => f.Name)];
+
+    /// <summary>Not one member found its column: the rows are of another shape, and would all be read as default values.</summary>
+    public static InvalidOperationException NoMemberHasColumn(Type type, List<string> members, Schema schema) =>
+        new($"No member of {type.Name} ({string.Join(", ", members)}) has a column of its name (columns: {string.Join(", ", schema.FieldsList.Select(static f => f.Name))}). "
+            + "Read the rows as a type whose members are named as the columns, or rename the columns.");
+
+    /// <summary>The constructor rows are read through: the one of the most parameters, a record's copy constructor aside; null when none has any.</summary>
+    public static ConstructorInfo? PrimaryConstructor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type) =>
+        type.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            .Where(c => c.GetParameters() is { Length: > 0 } parameters && !(parameters.Length == 1 && parameters[0].ParameterType == type))
+            .OrderByDescending(static c => c.GetParameters().Length)
+            .FirstOrDefault();
+
+    /// <summary>The members rows are read into, by name: the parameters of <see cref="PrimaryConstructor"/>, else the properties and fields that can be set.</summary>
+    public static IEnumerable<string> ReadMembers([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type) =>
+        PrimaryConstructor(type) is { } constructor
+            ? constructor.GetParameters().Select(static p => p.Name!)
+            :
+            [
+                .. type.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    .Where(static p => p.SetMethod is not null && p.GetIndexParameters().Length == 0).Select(static p => p.Name),
+                .. type.GetFields(BindingFlags.Public | BindingFlags.Instance).Where(static f => !f.IsInitOnly).Select(static f => f.Name),
+            ];
+
     [DoesNotReturn]
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static TField ThrowNullInNonOptionField<TField>(string fieldName, string colName, int rowIndex)
@@ -253,6 +348,65 @@ internal static class ArrowRowMapperHelpers
         typeof(ColumnAccessor).GetMethod(nameof(ColumnAccessor.GetValue), [typeof(int)])!;
 }
 
+/// <summary>The columns of a schema, found by the names of the members read from them.</summary>
+internal sealed class ColumnsByName
+{
+    // A name ignoring case finds a column only where none has it exactly: members may differ in case alone.
+    private readonly Dictionary<string, int> _exact, _folded;
+
+    public ColumnsByName(Schema schema)
+    {
+        int count = schema.FieldsList.Count;
+        _exact = new(count, StringComparer.Ordinal);
+        _folded = new(count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < count; i++) _exact[schema.GetFieldByIndex(i).Name] = _folded[schema.GetFieldByIndex(i).Name] = i;
+    }
+
+    public bool TryGet(string name, out int index) => _exact.TryGetValue(name, out index) || _folded.TryGetValue(name, out index);
+
+    /// <summary>The column of a member by its name, then by its serialized one; those of a tuple's element first (<c>name_left</c>, ...).</summary>
+    public bool TryFind(string propName, string? serializedName, int tupleIndex, out int resolvedColIdx)
+    {
+        if (tupleIndex == 0)
+        {
+            if (TryGet($"{propName}_left", out resolvedColIdx)) return true;
+            if (TryGet($"{propName}_first", out resolvedColIdx)) return true;
+            if (serializedName != null && serializedName != propName)
+            {
+                if (TryGet($"{serializedName}_left", out resolvedColIdx)) return true;
+                if (TryGet($"{serializedName}_first", out resolvedColIdx)) return true;
+            }
+        }
+        else if (tupleIndex == 1)
+        {
+            if (TryGet($"{propName}_second", out resolvedColIdx)) return true;
+            if (TryGet($"{propName}_right", out resolvedColIdx)) return true;
+            if (serializedName != null && serializedName != propName)
+            {
+                if (TryGet($"{serializedName}_second", out resolvedColIdx)) return true;
+                if (TryGet($"{serializedName}_right", out resolvedColIdx)) return true;
+            }
+        }
+        else if (tupleIndex == 2)
+        {
+            if (TryGet($"{propName}_third", out resolvedColIdx)) return true;
+            if (serializedName != null && serializedName != propName)
+            {
+                if (TryGet($"{serializedName}_third", out resolvedColIdx)) return true;
+            }
+        }
+
+        if (TryGet(propName, out resolvedColIdx)) return true;
+        if (serializedName != null && serializedName != propName && TryGet(serializedName, out resolvedColIdx))
+        {
+            return true;
+        }
+
+        resolvedColIdx = -1;
+        return false;
+    }
+}
+
 /// <summary>
 /// Unified expression-tree compiler and cache for Arrow RecordBatch row mapping across C# and F#.
 /// </summary>
@@ -260,72 +414,14 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
 {
     private static readonly ConcurrentDictionary<string, CompiledArrowRowMapper<T>> Cache = new(StringComparer.Ordinal);
 
-    public static string[] ColumnNames { get; } = CollectRequiredNames(typeof(T));
-
-    /// <summary>
-    /// The names and types of the columns, those within nested types to any depth: a compiled mapper reads each buffer as the
-    /// type it was compiled for, so one is used for no other.
-    /// </summary>
-    internal static string ComputeSchemaSignature(Schema schema)
-    {
-        StringBuilder signature = new(schema.FieldsList.Count * 24);
-        AppendFields(schema.FieldsList);
-        return signature.ToString();
-
-        void AppendFields(IReadOnlyList<Field> fields)
-        {
-            signature.Append(fields.Count).Append('(');
-            foreach (var field in fields)
-            {
-                // A name by its length: it may hold any character.
-                signature.Append(field.Name.Length).Append(':').Append(field.Name).Append(' ');
-                AppendType(field.DataType);
-                signature.Append(',');
-            }
-            signature.Append(')');
-        }
-
-        void AppendType(Apache.Arrow.Types.IArrowType type)
-        {
-            signature.Append(type.TypeId).Append(' ');
-            switch (type)
-            {
-                case Apache.Arrow.Types.TimestampType timestamp:
-                    signature.Append(timestamp.Unit).Append(' ').Append(timestamp.Timezone);
-                    break;
-                case Apache.Arrow.Types.DurationType duration:
-                    signature.Append(duration.Unit);
-                    break;
-                case Apache.Arrow.Types.TimeType time:
-                    signature.Append(time.Unit);
-                    break;
-                // Decimals among them.
-                case Apache.Arrow.Types.FixedSizeBinaryType binary:
-                    signature.Append(binary.ByteWidth);
-                    if (binary is Apache.Arrow.Types.Decimal128Type d128) signature.Append(' ').Append(d128.Precision).Append(' ').Append(d128.Scale);
-                    if (binary is Apache.Arrow.Types.Decimal256Type d256) signature.Append(' ').Append(d256.Precision).Append(' ').Append(d256.Scale);
-                    break;
-                case Apache.Arrow.Types.DictionaryType dictionary:
-                    AppendType(dictionary.IndexType);
-                    AppendType(dictionary.ValueType);
-                    break;
-                case Apache.Arrow.Types.NestedType nested:
-                    if (nested is Apache.Arrow.Types.FixedSizeListType list) signature.Append(list.ListSize);
-                    AppendFields(nested.Fields);
-                    break;
-                default:
-                    signature.Append(type.Name);
-                    break;
-            }
-        }
-    }
+    public static string[] ColumnNames => field ??= CollectRequiredNames(typeof(T));
 
     /// <summary>
     /// The mapper of rows of <paramref name="schema"/>, which reads objects of nulls alone as <paramref name="folding"/> says.
     /// </summary>
     public static CompiledArrowRowMapper<T> GetOrCreate(Schema schema, NullFolding folding = NullFolding.None)
     {
-        string signature = ComputeSchemaSignature(schema) + folding switch { NullFolding.None => "", NullFolding.Nested => "|nested", _ => "|all" };
+        string signature = ArrowRowMapperHelpers.SchemaSignature(schema, folding);
         if (Cache.TryGetValue(signature, out var cached))
         {
             return cached;
@@ -354,7 +450,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         var mapper = GetOrCreate(batch.Schema, folding);
         var accessors = mapper.CreateAccessors();
         mapper.BindBatch(accessors, batch);
-        return new ArrowBatchCursor<T>(batch, ownsBatch, accessors, mapper.HydrateRow, batch.Length);
+        return new ArrowBatchCursor<T>(batch, ownsBatch, accessors, mapper.HydrateRow, batch.Length, mapper.Read);
     }
 
     private static bool IsFSharpOption(Type t)
@@ -457,7 +553,11 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             : [.. t.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name)];
     }
 
-    private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding)
+    private static CompiledArrowRowMapper<T> BuildMapper(Schema schema, NullFolding folding) =>
+        FrameRows.Find(typeof(T)) is Registration<T> { Model: var model } ? model.BuildMapper(schema, folding) : Reflected(schema, folding);
+
+    /// <summary>The mapper found by reflection, its code compiled here (not cached).</summary>
+    internal static CompiledArrowRowMapper<T> Reflected(Schema schema, NullFolding folding)
     {
         bool foldNulls = folding != NullFolding.None;
         // Columns without names of their own (a tuple's Item1, Item2, ...) stand for an anonymous type's members at their
@@ -603,57 +703,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
         }
 
         int fieldCount = schema.FieldsList.Count;
-        // A name ignoring case finds a column only where none has it exactly: members may differ in case alone.
-        var exactColumns = new Dictionary<string, int>(fieldCount, StringComparer.Ordinal);
-        var foldedColumns = new Dictionary<string, int>(fieldCount, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < fieldCount; i++)
-        {
-            exactColumns[schema.GetFieldByIndex(i).Name] = i;
-            foldedColumns[schema.GetFieldByIndex(i).Name] = i;
-        }
-
-        bool TryGetCol(string name, out int index) => exactColumns.TryGetValue(name, out index) || foldedColumns.TryGetValue(name, out index);
-
-        bool TryFindCol(string propName, string? serializedName, int tupleIndex, out int resolvedColIdx)
-        {
-            if (tupleIndex == 0)
-            {
-                if (TryGetCol($"{propName}_left", out resolvedColIdx)) return true;
-                if (TryGetCol($"{propName}_first", out resolvedColIdx)) return true;
-                if (serializedName != null && serializedName != propName)
-                {
-                    if (TryGetCol($"{serializedName}_left", out resolvedColIdx)) return true;
-                    if (TryGetCol($"{serializedName}_first", out resolvedColIdx)) return true;
-                }
-            }
-            else if (tupleIndex == 1)
-            {
-                if (TryGetCol($"{propName}_second", out resolvedColIdx)) return true;
-                if (TryGetCol($"{propName}_right", out resolvedColIdx)) return true;
-                if (serializedName != null && serializedName != propName)
-                {
-                    if (TryGetCol($"{serializedName}_second", out resolvedColIdx)) return true;
-                    if (TryGetCol($"{serializedName}_right", out resolvedColIdx)) return true;
-                }
-            }
-            else if (tupleIndex == 2)
-            {
-                if (TryGetCol($"{propName}_third", out resolvedColIdx)) return true;
-                if (serializedName != null && serializedName != propName)
-                {
-                    if (TryGetCol($"{serializedName}_third", out resolvedColIdx)) return true;
-                }
-            }
-
-            if (TryGetCol(propName, out resolvedColIdx)) return true;
-            if (serializedName != null && serializedName != propName && TryGetCol(serializedName, out resolvedColIdx))
-            {
-                return true;
-            }
-
-            resolvedColIdx = -1;
-            return false;
-        }
+        ColumnsByName columns = new(schema);
 
         // The row's own presence (RowPresence), read in place of its members' nulls.
         int presenceCol = folding == NullFolding.All ? schema.GetFieldIndex(RowPresence.Column) : -1;
@@ -684,7 +734,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 bool anyNamedMatch = false;
                 for (int i = 0; i < fields.Length; i++)
                 {
-                    bool found = TryFindCol(fields[i].Name, ClrTypeHelper.GetSerializedName(fields[i]), tupleIndex, out int colIdx);
+                    bool found = columns.TryFind(fields[i].Name, ClrTypeHelper.GetSerializedName(fields[i]), tupleIndex, out int colIdx);
                     resolvedFieldCols[i] = found ? colIdx : -1;
                     anyNamedMatch |= found;
                 }
@@ -729,12 +779,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             }
             else
             {
-                var ctors = actualType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                var primaryCtor = ctors
-                    .Where(c => !(c.GetParameters().Length == 1 && c.GetParameters()[0].ParameterType == actualType)
-                                && c.GetParameters().Length > 0)
-                    .OrderByDescending(c => c.GetParameters().Length)
-                    .FirstOrDefault();
+                var primaryCtor = ArrowRowMapperHelpers.PrimaryConstructor(actualType);
 
                 if (primaryCtor != null)
                 {
@@ -750,7 +795,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                         var cleanParamName = param.Name?.TrimStart('@') ?? string.Empty;
                         var serializedParamName = ClrTypeHelper.GetSerializedName(param);
 
-                        if (TryFindCol(cleanParamName, serializedParamName, tupleIndex, out int colIdx))
+                        if (columns.TryFind(cleanParamName, serializedParamName, tupleIndex, out int colIdx))
                         {
                             resolvedParamCols[i] = colIdx;
                             anyNamedMatch = true;
@@ -760,7 +805,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                             var matchingProp = actualType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
                                 .FirstOrDefault(p => string.Equals(p.Name, cleanParamName, StringComparison.OrdinalIgnoreCase));
                             if (matchingProp != null &&
-                                TryFindCol(matchingProp.Name, ClrTypeHelper.GetSerializedName(matchingProp), tupleIndex, out int propColIdx))
+                                columns.TryFind(matchingProp.Name, ClrTypeHelper.GetSerializedName(matchingProp), tupleIndex, out int propColIdx))
                             {
                                 resolvedParamCols[i] = propColIdx;
                                 anyNamedMatch = true;
@@ -792,9 +837,9 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                         {
                             // Every member of an anonymous type comes from the projection: a member without a
                             // column means the projection was lost, which must not read as default values.
-                            var columns = string.Join(", ", Enumerable.Range(0, fieldCount).Select(c => schema.GetFieldByIndex(c).Name));
+                            var names = string.Join(", ", Enumerable.Range(0, fieldCount).Select(c => schema.GetFieldByIndex(c).Name));
                             throw new InvalidOperationException(
-                                $"Member '{param.Name}' of {actualType.Name} has no column in the result (columns: {columns}).");
+                                $"Member '{param.Name}' of {actualType.Name} has no column in the result (columns: {names}).");
                         }
                         else
                         {
@@ -833,7 +878,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                             continue;
 
                         string serializedPropName = ClrTypeHelper.GetSerializedName(prop);
-                        if (TryFindCol(prop.Name, serializedPropName, tupleIndex, out int colIdx))
+                        if (columns.TryFind(prop.Name, serializedPropName, tupleIndex, out int colIdx))
                         {
                             usedColIndices.Add(colIdx);
                             var readExpr = CreateReadExpr(colIdx, prop.PropertyType, prop.Name, strictNonOptionNullCheck: false);
@@ -856,7 +901,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                         if (field.IsInitOnly || field.IsLiteral) continue;
 
                         string serializedFieldName = ClrTypeHelper.GetSerializedName(field);
-                        if (TryFindCol(field.Name, serializedFieldName, tupleIndex, out int colIdx))
+                        if (columns.TryFind(field.Name, serializedFieldName, tupleIndex, out int colIdx))
                         {
                             usedColIndices.Add(colIdx);
                             var readExpr = CreateReadExpr(colIdx, field.FieldType, field.Name, strictNonOptionNullCheck: false);
@@ -871,12 +916,9 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
 
             // Not one member found its column: the rows are of another shape, and would all be read as default values.
             bool readsPresence = isRow && presenceCol >= 0;
-            if (usedColIndices.Count == 0 && fieldCount > 0 && !readsPresence && MappedMembers(actualType) is { Count: > 0 } members)
+            if (usedColIndices.Count == 0 && fieldCount > 0 && !readsPresence && ArrowRowMapperHelpers.MappedMembers(actualType) is { Count: > 0 } members)
             {
-                var columns = string.Join(", ", Enumerable.Range(0, fieldCount).Select(c => schema.GetFieldByIndex(c).Name));
-                throw new InvalidOperationException(
-                    $"No member of {actualType.Name} ({string.Join(", ", members)}) has a column of its name (columns: {columns}). "
-                    + "Read the rows as a type whose members are named as the columns, or rename the columns.");
+                throw ArrowRowMapperHelpers.NoMemberHasColumn(actualType, members, schema);
             }
 
             // Outer Join Null folding: If target accepts null and all mapped columns are null in current row, fold to null/None/ValueNone;
@@ -932,15 +974,11 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             return instanceExpr;
         }
 
-        static List<string> MappedMembers([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type) =>
-            [.. type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(static p => p.GetIndexParameters().Length == 0).Select(static p => p.Name),
-             .. type.GetFields(BindingFlags.Public | BindingFlags.Instance).Select(static f => f.Name)];
-
         Expression BuildTupleElementExpr([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type subType, int tupleIdx)
         {
             // An element packed into its own struct column (an entity of a join's tuple row) is read whole.
             if (!IsScalarLike(subType) && !IsCollectionLike(subType)
-                && TryGetCol($"Item{tupleIdx + 1}", out int packedIdx)
+                && columns.TryGet($"Item{tupleIdx + 1}", out int packedIdx)
                 && schema.GetFieldByIndex(packedIdx).DataType is Apache.Arrow.Types.StructType)
             {
                 return CreateReadExpr(packedIdx, subType, $"Item{tupleIdx + 1}", strictNonOptionNullCheck: false);
@@ -969,7 +1007,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
                 int colIdx = -1;
                 foreach (var name in candidateNames)
                 {
-                    if (TryGetCol(name, out int idx))
+                    if (columns.TryGet(name, out int idx))
                     {
                         colIdx = idx;
                         break;
@@ -1004,7 +1042,7 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             for (int i = 0; i < elemTypes.Length; i++)
             {
                 tupleArgs[i] = i == 7 && IsSystemTuple(elemTypes[i])
-                    ? offset == 0 && TryGetCol("Rest", out int restIdx) && schema.GetFieldByIndex(restIdx).DataType is Apache.Arrow.Types.StructType
+                    ? offset == 0 && columns.TryGet("Rest", out int restIdx) && schema.GetFieldByIndex(restIdx).DataType is Apache.Arrow.Types.StructType
                         ? CreateReadExpr(restIdx, elemTypes[i], "Rest", strictNonOptionNullCheck: false)
                         : BuildTupleExpr(elemTypes[i], offset + 7)
                     : BuildTupleElementExpr(elemTypes[i], offset + i);

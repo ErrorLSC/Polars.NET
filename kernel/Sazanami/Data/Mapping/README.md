@@ -33,6 +33,9 @@ without boxing. Look here before writing a row hydrator, a column reader or an A
   query's outer join leaves a missing side); without it, as an object of nulls (data read as rows). Under
   `NullFolding.All`, rows with a `RowPresence.Column` are missing exactly where it is null (an object whose members
   may all be null, which an all-null row cannot tell); that column is never a member.
+* A type marked `[FrameRow]` is read by code generated at compile time (`Generated/RowModel`), with the same columns,
+  values and errors. What decides them is shared: `ColumnsByName` finds a member's column, and the choice of the
+  constructor and of the settable members (`ArrowRowMapperHelpers`) is mirrored in the generator's `RowEmitter`.
 * Mappers are cached by schema signature; `CreateCursor` binds one to a batch. With `ownsBatch`, disposing the cursor
   disposes the batch.
 * **Values that point into the batch** (`Variant`, `Wkb`): `Borrows` says a cursor has them. Disposing the cursor copies

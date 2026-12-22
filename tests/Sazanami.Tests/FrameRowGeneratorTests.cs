@@ -29,6 +29,9 @@ public sealed class FrameRowGeneratorTests
     [InlineData("[FrameRow] public class R { public Span<int> A => default; }", "KFR002", "'R.A'", "Make it an array")]
     [InlineData("[FrameRow] public class R { int a; public ref int A => ref a; }", "KFR002", "'R.A'", "a reference")]
     [InlineData("[FrameRow] public class R { public Box<int> B { get; set; } } public class Box<T> { public T V { private get; set; } }", "KFR002", "'Box<int>.V'", "getter internal or public")]
+    [InlineData("[FrameRow] public class R { public Box<int> B { get; set; } } public class Box<T> { public T V { get; init; } }", "KFR002", "'Box<int>.V'", "Make the setter public")]
+    [InlineData("[FrameRow] public class R { public Box<int> B { get; set; } } public class Box<T> { public T V { get; } private Box(T v) => V = v; }", "KFR002", "'Box<int>..ctor'", "public constructor")]
+    [InlineData("[FrameRow] public class R { public int A { get; } public R(ref int a) => A = a; }", "KFR002", "'R.a'", "a reference")]
     [InlineData("public class B { public int A { get; set; } } [FrameRow] public class R : B { public new string A { get; set; } }", "KFR002", "'R.A'", "Rename one")]
     [InlineData("[FrameRow] public record R([property: Kaminari.Sazanami.Geo.Geometry, Kaminari.Sazanami.Geo.Geography] Kaminari.Sazanami.Geo.Wkb A);", "KFR002", "'R.A'", "Remove one")]
     public void WhatCannotBeGenerated_IsAnErrorNamingItAndTheFix(string code, string id, string subject, string advice)

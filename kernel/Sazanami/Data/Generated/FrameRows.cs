@@ -1,13 +1,18 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Data.Mapping;
+using Kaminari.Sazanami.Geo;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Sazanami.Data.Generated;
 
 /// <summary>
 /// What the code generated for a type marked <see cref="FrameRowAttribute"/> calls: the types it registers, and how each
-/// type of value is written. Not for use in code of your own.
+/// type of value is written and read. Not for use in code of your own.
 /// </summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public static class FrameRows
@@ -19,27 +24,55 @@ public static class FrameRows
 
     /// <summary>A value with a layout of its own: a number, a text, a date, a <see cref="Guid"/>, ...</summary>
     /// <exception cref="ArgumentException"><typeparamref name="T"/> has none.</exception>
-    public static RowValue<T> Scalar<T>() =>
-        RowLayout.IsScalar(typeof(T)) ? new(RowLayout.Resolve(typeof(T))) : throw new ArgumentException($"{typeof(T)} is not a scalar.");
+    public static RowValue<T> Scalar<T>() => RowLayout.IsScalar(typeof(T))
+        ? new(static () => RowLayout.Resolve(typeof(T)), Open<T>)
+        : throw new ArgumentException($"{typeof(T)} is not a scalar.");
 
     /// <summary>An enum over <typeparamref name="TUnderlying"/>.</summary>
-    public static RowValue<T> Enum<T, TUnderlying>() where T : struct, Enum where TUnderlying : unmanaged => new(RowLayout.EnumNode<T, TUnderlying>());
+    public static RowValue<T> Enum<T, TUnderlying>() where T : struct, Enum where TUnderlying : unmanaged =>
+        new(static () => RowLayout.EnumNode<T, TUnderlying>(), static (field, _) => new EnumAccessor<T>(field));
 
     /// <summary>A value or null.</summary>
-    public static RowValue<T?> Nullable<T>(RowValue<T> value) where T : struct => new(RowLayout.NullableNode<T>(value.Node));
+    public static RowValue<T?> Nullable<T>(RowValue<T> value) where T : struct =>
+        new(() => RowLayout.NullableNode<T>(value.Node), value.Open, value.AsMember);
 
     /// <summary>A collection of items.</summary>
-    public static RowValue<TList> List<TList, TItem>(RowValue<TItem> item) => new(RowLayout.ListNode<TList, TItem>(item.Node));
+    public static RowValue<TList> List<TList, TItem>(RowValue<TItem> item)
+    {
+        return new(() => RowLayout.ListNode<TList, TItem>(item.Node), Items);
+
+        ColumnAccessor Items(Field field, bool foldNulls) => field.DataType switch
+        {
+            // The items of an array or a List<T>; a collection of another kind is read as reflection reads it.
+            ListType or LargeListType or FixedSizeListType when typeof(TList).IsArray || typeof(TList).IsGenericType && typeof(TList).GetGenericArguments() is [var only] && only == typeof(TItem) =>
+                new ListAccessor<TItem>(typeof(TList), field.DataType, foldNulls, item.Open),
+            StructType when typeof(TList).IsArray || typeof(TList).IsGenericType && ColumnAccessorFactory.IsListOfFields(typeof(TList).GetGenericTypeDefinition()) =>
+                new StructToListAccessor<TItem>(typeof(TList), field.DataType, foldNulls, item.Open),
+            _ => Open<TList>(field, foldNulls),
+        };
+    }
 
     /// <summary>A dictionary.</summary>
     public static RowValue<TMap> Map<TMap, TKey, TValue>(RowValue<TKey> key, RowValue<TValue> value) where TKey : notnull =>
-        new(RowLayout.MapNode<TMap, TKey, TValue>(key.Node, value.Node));
+        new(() => RowLayout.MapNode<TMap, TKey, TValue>(key.Node, value.Node),
+            (field, foldNulls) => MapAccessorTypes.TryGetKeyValue(typeof(TMap), out _, out _) && MapAccessorTypes.Entries(field.DataType) is not null
+                ? new MapAccessor<TKey, TValue>(typeof(TMap), field.DataType, foldNulls, key.Open, value.Open)
+                : Open<TMap>(field, foldNulls));
 
     /// <summary>A record, class or struct within a row.</summary>
-    public static RowValue<T> Row<T>(RowModel<T> row) => new(RowLayout.StructNode(row.LayOut(), row.Write));
+    public static RowValue<T> Row<T>(RowModel<T> row) =>
+        new(() => RowLayout.StructNode(row.LayOut(), row.Write),
+            // Where there is no object, the struct itself is null: one of nulls alone is an object.
+            (field, foldNulls) => field.DataType is StructType fields
+                ? new StructAccessor<T>(row.Mapper(new Schema(fields.Fields, null), foldNulls ? NullFolding.Nested : NullFolding.None))
+                : Open<T>(field, foldNulls));
 
     /// <summary>A value of no layout, written as its <see cref="object.ToString"/>.</summary>
-    public static RowValue<T> Text<T>() => new(RowLayout.TextNode<T>());
+    public static RowValue<T> Text<T>() => new(static () => RowLayout.TextNode<T>(), Open<T>);
+
+    /// <summary>The accessor of a column whatever its type, a column of nulls alone without reflection.</summary>
+    private static ColumnAccessor Open<T>(Field field, bool foldNulls) =>
+        field.DataType is NullType && typeof(T) != typeof(Variant) && typeof(T) != typeof(Wkb) ? new NullAccessor<T>() : ColumnAccessorFactory.Create(field, typeof(T), foldNulls);
 
     /// <summary>The generated code of <paramref name="type"/>, or null when it has none.</summary>
     internal static Registration? Find(Type type)

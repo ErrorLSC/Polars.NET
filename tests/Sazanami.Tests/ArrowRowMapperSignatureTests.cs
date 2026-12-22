@@ -43,8 +43,8 @@ public sealed class ArrowRowMapperSignatureTests
         Assert.NotEqual(Named("a", "b:Int32 ,1:c"), Named("a:Int32 ,1:b", "c"));
 
         static StructType Struct(IArrowType field) => new([new Field("f", field, true)]);
-        static string Signature(IArrowType type) => ArrowRowMapper<Row>.ComputeSchemaSignature(new Schema([new Field("c", type, true)], null));
-        static string Named(params string[] names) => ArrowRowMapper<Row>.ComputeSchemaSignature(new Schema([.. names.Select(n => new Field(n, Int32Type.Default, true))], null));
+        static string Signature(IArrowType type) => ArrowRowMapperHelpers.SchemaSignature(new Schema([new Field("c", type, true)], null));
+        static string Named(params string[] names) => ArrowRowMapperHelpers.SchemaSignature(new Schema([.. names.Select(n => new Field(n, Int32Type.Default, true))], null));
     }
 
     /// <summary>The innermost values of a column of structs within structs, read as rows.</summary>

@@ -8,6 +8,7 @@ using Apache.Arrow.Types;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Sazanami.Data.Mapping;
@@ -29,7 +30,8 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     private readonly ITypedAccessor<TElement>? _typedChildAccessor;
     private readonly int _fixedListSize;
 
-    public ListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false)
+    // openItem makes the accessor of the items' field; without it, it is found by reflection.
+    public ListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
     {
         TargetType = targetType;
 
@@ -54,7 +56,7 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
             FixedSizeListType fslt => fslt.ValueField,
             _ => new Field("item", innerArrowType, true),
         };
-        _childAccessor = ColumnAccessorFactory.Create(itemField, typeof(TElement), foldNulls);
+        _childAccessor = openItem?.Invoke(itemField, foldNulls) ?? ColumnAccessorFactory.Create(itemField, typeof(TElement), foldNulls);
         _typedChildAccessor = _childAccessor as ITypedAccessor<TElement>;
     }
 
@@ -64,12 +66,15 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     public override void SetBatch(IArrowArray array)
     {
         _array = array;
+        BindNullBitmap(array);
         if (_array is ListArray list) _childAccessor.SetBatch(list.Values);
         else if (_array is LargeListArray largeList) _childAccessor.SetBatch(largeList.Values);
         else if (_array is FixedSizeListArray fixedList) _childAccessor.SetBatch(fixedList.Values);
     }
 
-    public override bool IsNull(int index) => _array!.IsNull(index);
+    public override bool UsesFastNullBitmap => true;
+
+    public override bool IsNull(int index) => IsNullFast(index);
 
     public override TElement[] GetTypedValue(int index)
     {
@@ -207,6 +212,16 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
     private readonly ColumnAccessor[] _childAccessors;
     private readonly string[]? _dictFieldNames;
     private readonly CompiledArrowRowMapper<T>? _compiledMapper;
+    private readonly Func<RowReader, T>? _read;
+
+    /// <summary>Reads objects through a mapper at hand (a generated row's).</summary>
+    public StructAccessor(CompiledArrowRowMapper<T> mapper)
+    {
+        TargetType = typeof(T);
+        _compiledMapper = mapper;
+        _read = mapper.Read;
+        _childAccessors = mapper.CreateAccessors();
+    }
 
     public StructAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false)
     {
@@ -245,6 +260,7 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
     public override void SetBatch(IArrowArray array)
     {
         _array = (StructArray)array;
+        BindNullBitmap(array);
         if (_compiledMapper != null)
         {
             _compiledMapper.BindBatch(_childAccessors, _array.Fields);
@@ -258,12 +274,16 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         }
     }
 
-    public override bool IsNull(int index) => _array!.IsNull(index);
+    public override bool UsesFastNullBitmap => true;
+
+    public override bool IsNull(int index) => IsNullFast(index);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override T GetTypedValue(int index)
     {
-        if (_array!.IsNull(index)) return default!;
+        if (IsNullFast(index)) return default!;
+
+        if (_read is { } read) return read(new RowReader(_childAccessors, index));
 
         if (_compiledMapper != null)
         {
@@ -312,7 +332,8 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
     private readonly ColumnAccessor[] _childAccessors;
     private readonly ITypedAccessor<TElement>?[] _typedChildAccessors;
 
-    public StructToListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false)
+    // openItem makes the accessor of the items' field; without it, it is found by reflection.
+    public StructToListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
     {
         TargetType = targetType;
 
@@ -325,7 +346,7 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
         for (int i = 0; i < count; i++)
         {
             var field = structType.Fields[i];
-            _childAccessors[i] = ColumnAccessorFactory.Create(field, typeof(TElement), foldNulls);
+            _childAccessors[i] = openItem?.Invoke(field, foldNulls) ?? ColumnAccessorFactory.Create(field, typeof(TElement), foldNulls);
             _typedChildAccessors[i] = _childAccessors[i] as ITypedAccessor<TElement>;
         }
     }
@@ -588,7 +609,9 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     private readonly ITypedAccessor<TKey>? _typedKeys;
     private readonly ITypedAccessor<TValue>? _typedValues;
 
-    public MapAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false)
+    // openKey and openValue make the accessors of the keys' and values' fields; without them, they are found by reflection.
+    public MapAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false,
+        Func<Field, bool, ColumnAccessor>? openKey = null, Func<Field, bool, ColumnAccessor>? openValue = null)
     {
         TargetType = targetType;
         StructType entries = MapAccessorTypes.Entries(arrowType) ?? throw new InvalidOperationException($"{arrowType} holds no map.");
@@ -607,8 +630,8 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
             throw new NotSupportedException(
                 $"A map keyed by {ArrowTypes.Describe(keyType)} cannot be read as a .NET dictionary: nested keys have no value equality to look them up by. "
                 + "Read the map's entries as a list of key / value records instead (e.g. List<(K Key, V Value)>, or the map's Entries()).");
-        _keys = ColumnAccessorFactory.Create(entries.Fields[_keyField], typeof(TKey), foldNulls);
-        _values = ColumnAccessorFactory.Create(entries.Fields[_valueField], typeof(TValue), foldNulls);
+        _keys = openKey?.Invoke(entries.Fields[_keyField], foldNulls) ?? ColumnAccessorFactory.Create(entries.Fields[_keyField], typeof(TKey), foldNulls);
+        _values = openValue?.Invoke(entries.Fields[_valueField], foldNulls) ?? ColumnAccessorFactory.Create(entries.Fields[_valueField], typeof(TValue), foldNulls);
         _typedKeys = _keys as ITypedAccessor<TKey>;
         _typedValues = _values as ITypedAccessor<TValue>;
     }
@@ -619,6 +642,7 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     public override void SetBatch(IArrowArray array)
     {
         _array = array;
+        BindNullBitmap(array);
         var entries = (StructArray)(array switch
         {
             ListArray list => list.Values, // a MapArray is a ListArray
@@ -629,7 +653,9 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
         _values.SetBatch(entries.Fields[_valueField]);
     }
 
-    public override bool IsNull(int index) => _array!.IsNull(index);
+    public override bool UsesFastNullBitmap => true;
+
+    public override bool IsNull(int index) => IsNullFast(index);
 
     public override Dictionary<TKey, TValue> GetTypedValue(int index)
     {

@@ -14,7 +14,7 @@ internal sealed class RowEmitter
     private readonly Compilation _compilation;
     private readonly CancellationToken _stop;
     private readonly List<DiagnosticInfo> _refusals = [];
-    private readonly Dictionary<ITypeSymbol, string> _nested = new(SymbolEqualityComparer.Default);
+    private readonly Dictionary<ITypeSymbol, string> _values = new(SymbolEqualityComparer.Default);
     private readonly HashSet<ITypeSymbol> _open = new(SymbolEqualityComparer.Default);
     private readonly StringBuilder _locals = new();
     private readonly StringBuilder _accessors = new();
@@ -23,7 +23,7 @@ internal sealed class RowEmitter
 
     private RowEmitter(INamedTypeSymbol root, Compilation compilation, CancellationToken stop) => (_root, _compilation, _stop) = (root, compilation, stop);
 
-    /// <summary>A readable member: a property, or a field of a type without properties.</summary>
+    /// <summary>A member written or read: a property, a field, or a constructor's parameter.</summary>
     private readonly record struct Member(ISymbol Symbol, ITypeSymbol Type);
 
     public static GeneratedRow Emit(INamedTypeSymbol type, Compilation compilation, CancellationToken stop)
@@ -101,42 +101,143 @@ internal sealed class RowEmitter
         ];
     }
 
-    /// <summary>The expression of the model of a row type; <paramref name="indent"/> is that of the statement it is in.</summary>
-    private string Model(ITypeSymbol type, string indent)
+    /// <summary>The constructor rows are read through, as ArrowRowMapper finds it: the one of the most parameters, a record's copy constructor aside; null when none has any.</summary>
+    private static IMethodSymbol? PrimaryConstructor(INamedTypeSymbol type) =>
+        type.InstanceConstructors
+            .Where(c => c.Parameters.Length > 0 && !(c.Parameters.Length == 1 && SymbolEqualityComparer.Default.Equals(c.Parameters[0].Type, type)))
+            .OrderByDescending(static c => c.Parameters.Length)
+            .FirstOrDefault();
+
+    /// <summary>The members a type without such a constructor is read into: its properties with a setter, whatever its access, then its public fields.</summary>
+    private static List<Member> Settable(ITypeSymbol type)
     {
-        List<Member> members = Columns(type);
-        StringBuilder columns = new(), writes = new();
-        for (int i = 0; i < members.Count; i++)
+        List<Member> members = [];
+        HashSet<string> seen = [];
+        foreach (ISymbol member in RowTypes.Hierarchy(type).SelectMany(static t => t.GetMembers()))
         {
-            _stop.ThrowIfCancellationRequested();
-            Member member = members[i];
-            columns.Append($"{indent}        new({Literal(member.Symbol.Name)}, {Value(member)}){Initializer(member)},\n");
-            writes.Append($"{indent}        writer.Write<{Name(member.Type)}>({i}, {Read(member)});\n");
+            if (member is not IPropertySymbol { IsStatic: false, Parameters.Length: 0 } property || property.ExplicitInterfaceImplementations.Length > 0 || !seen.Add(property.Name)) continue;
+            bool inherited = !SymbolEqualityComparer.Default.Equals(property.ContainingType, type);
+            if (property.SetMethod is { } setter && !(inherited && setter.DeclaredAccessibility == Accessibility.Private)) members.Add(new(property, property.Type));
         }
+        members.AddRange(RowTypes.Hierarchy(type).SelectMany(static t => t.GetMembers()).OfType<IFieldSymbol>()
+            .Where(static f => f is { IsStatic: false, IsReadOnly: false, DeclaredAccessibility: Accessibility.Public }).Select(static f => new Member(f, f.Type)));
+        return members;
+    }
+
+    /// <summary>The expression of the model of a row type; <paramref name="indent"/> is that of the statement it is in.</summary>
+    private string Model(INamedTypeSymbol type, string indent)
+    {
+        List<Member> columns = Columns(type);
+        IMethodSymbol? constructor = PrimaryConstructor(type);
+        List<Member> members = constructor is null ? Settable(type) : [.. constructor.Parameters.Select(static p => new Member(p, p.Type))];
+        string writes = string.Concat(columns.Select((c, i) => $"{indent}        writer.Write<{Name(c.Type)}>({i}, {Read(c)});\n"));
+        string external = RowTypes.Hierarchy(type).Any(t => !SymbolEqualityComparer.Default.Equals(t.ContainingAssembly, _compilation.Assembly)) ? $"{indent}    External = true,\n" : "";
         return $$"""
             new {{Api}}.RowModel<{{Name(type)}}>
             {{indent}}{
             {{indent}}    Columns =
             {{indent}}    [
-            {{columns}}{{indent}}    ],
+            {{Facts(columns, indent)}}{{indent}}    ],
             {{indent}}    Write = static (row, writer) =>
             {{indent}}    {
             {{writes}}{{indent}}    },
-            {{indent}}}
+            {{indent}}    Members =
+            {{indent}}    [
+            {{Facts(members, indent)}}{{indent}}    ],
+            {{indent}}    Read = static reader =>
+            {{indent}}    {
+            {{(constructor is null ? Set(type, members, indent) : Construct(type, constructor, members, indent))}}{{indent}}    },
+            {{external}}{{indent}}}
             """;
+    }
+
+    private string Facts(List<Member> members, string indent) =>
+        string.Concat(members.Select(m => $"{indent}        new({Literal(m.Symbol.Name)}, {Value(m)}){Initializer(m)},\n"));
+
+    /// <summary>The value of the member at <paramref name="i"/>, read from its column.</summary>
+    private static string Get(Member member, int i) =>
+        member.Type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] }
+            ? $"reader.GetNullable<{Name(core)}>({i})"
+            : $"reader.Get<{Name(member.Type)}>({i})";
+
+    /// <summary>The statements of a row made by its constructor.</summary>
+    private string Construct(INamedTypeSymbol type, IMethodSymbol constructor, List<Member> parameters, string indent) =>
+        $"{indent}        return {New(type, constructor)}({string.Join(", ", parameters.Select(Get))});\n";
+
+    /// <summary>The statements of a row made empty, then set from the members that have a column: the others keep the value the type gives them.</summary>
+    private string Set(INamedTypeSymbol type, List<Member> members, string indent)
+    {
+        IMethodSymbol? constructor = type.InstanceConstructors.FirstOrDefault(static c => c.Parameters.Length == 0 && !c.IsImplicitlyDeclared || c is { Parameters.Length: 0, ContainingType.IsValueType: false });
+        // A struct without a constructor of its own: zeroed, which new() would refuse where a member is required.
+        string row = constructor is null ? $"default({Name(type)})" : $"{New(type, constructor)}()";
+        StringBuilder statements = new($"{indent}        var row = {row};\n");
+        for (int i = 0; i < members.Count; i++) statements.Append($"{indent}        if (reader.Has({i})) {Assign(members[i], Get(members[i], i))};\n");
+        return statements.Append($"{indent}        return row;\n").ToString();
+    }
+
+    /// <summary>What to call to make a <paramref name="type"/>: <c>new</c>, or an accessor where the constructor cannot be named, or leaves required members to an initializer.</summary>
+    private string New(INamedTypeSymbol type, IMethodSymbol constructor)
+    {
+        bool required = RowTypes.Hierarchy(type).SelectMany(static t => t.GetMembers()).Any(static m => m is IPropertySymbol { IsRequired: true } or IFieldSymbol { IsRequired: true })
+            && !constructor.GetAttributes().Any(static a => a.AttributeClass?.Name == "SetsRequiredMembersAttribute");
+        if (!required && IsUsable(constructor) && IsReachable(constructor)) return $"new {Name(type)}";
+        if (RowTypes.IsGeneric(type))
+        {
+            Refuse(constructor, type, "its constructor is not accessible, or leaves required members unset, and it is a generic type, where generated code has no way around that. Give it a public constructor of all its members.");
+            return "";
+        }
+        string parameters = string.Join(", ", constructor.Parameters.Select(static (p, i) => $"{Name(p.Type)} p{i}"));
+        return Accessor("New", "Constructor", null, Name(type), parameters);
+    }
+
+    /// <summary>The statement giving a member of <c>row</c> a value: an assignment, or an accessor where there can be none.</summary>
+    private string Assign(Member member, string value)
+    {
+        if (member.Symbol is not IPropertySymbol { SetMethod: { } setter } property || IsUsable(property) && !setter.IsInitOnly && IsReachable(setter))
+            return $"row.{Identifier(member.Symbol.Name)} = {value}";
+        INamedTypeSymbol owner = property.ContainingType;
+        if (RowTypes.IsGeneric(owner)) return Refuse(property, property.Type, $"its setter is init-only or not accessible, and it is a member of a generic type ('{Show(owner)}'), where generated code has no way around that. Make the setter public, or give the type a constructor of its members.");
+        string by = owner.IsValueType ? "ref " : "";
+        return $"{Accessor("Set", "Method", setter.Name, "void", $"{by}{Name(owner)} row, {Name(property.Type)} value")}({by}row, {value})";
+    }
+
+    /// <summary>Declares an accessor of a member that code cannot name.</summary>
+    /// <returns>Its name.</returns>
+    private string Accessor(string prefix, string kind, string? member, string returns, string parameters)
+    {
+        string name = $"{prefix}{++_accessorCount}", target = member is null ? "" : $", Name = {Literal(member)}";
+        _accessors.Append($"""
+
+                [global::System.Runtime.CompilerServices.UnsafeAccessor(global::System.Runtime.CompilerServices.UnsafeAccessorKind.{kind}{target})]
+                private static extern {returns} {name}({parameters});
+
+            """);
+        return name;
     }
 
     /// <summary>The expression of how the values of <paramref name="member"/> are laid out.</summary>
     private string Value(Member member)
     {
-        if (member.Symbol is IPropertySymbol { ReturnsByRef: true } or IPropertySymbol { ReturnsByRefReadonly: true } or IFieldSymbol { IsFixedSizeBuffer: true } or IFieldSymbol { RefKind: not RefKind.None })
-            return Refuse(member.Symbol, member.Type, "it is a reference or a fixed buffer, not a value. Give the value itself by a property.");
+        if (member.Symbol is IPropertySymbol { ReturnsByRef: true } or IPropertySymbol { ReturnsByRefReadonly: true } or IFieldSymbol { IsFixedSizeBuffer: true } or IFieldSymbol { RefKind: not RefKind.None } or IParameterSymbol { RefKind: not RefKind.None })
+            return Refuse(member.Symbol, member.Type, "it is a reference or a fixed buffer, not a value. Give the value itself.");
         return Value(member.Type, member);
     }
 
-    /// <summary>The same for a <paramref name="type"/> within the member's: decided in the order of RowLayout.Build.</summary>
+    /// <summary>The same for a <paramref name="type"/> within the member's: a local variable, one per type however many members are of it.</summary>
     private string Value(ITypeSymbol type, Member member)
     {
+        if (_values.TryGetValue(type, out string? known)) return known;
+        string expression = Describe(type, member);
+        if (expression.Length == 0) return "";
+        string local = $"value{_values.Count + 1}";
+        _locals.Append($"        var {local} = {Api}.FrameRows.{expression};\n");
+        return _values[type] = local;
+    }
+
+    /// <summary>The call describing a type, decided in the order of RowLayout.Build; empty when it is refused.</summary>
+    private string Describe(ITypeSymbol type, Member member)
+    {
+        _stop.ThrowIfCancellationRequested();
         string name = Name(type);
         if (type.TypeKind == TypeKind.Error)
         {
@@ -146,18 +247,18 @@ internal sealed class RowEmitter
         if (type is { IsRefLikeType: true } or { TypeKind: TypeKind.Pointer or TypeKind.FunctionPointer })
             return Refuse(member.Symbol, member.Type, "a pointer or ref struct cannot be a value of a column. Make it an array.");
         if (!IsReachable(type)) return Refuse(member.Symbol, member.Type, $"generated code cannot reach '{Show(type)}'. Make it (and the types it is nested in) internal or public.");
-        if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying }) return $"{Api}.FrameRows.Enum<{name}, {Name(underlying)}>()";
+        if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying }) return $"Enum<{name}, {Name(underlying)}>()";
         if (RowTypes.IsFSharp(type)) return Refuse(member.Symbol, member.Type, "F# types are read and written by reflection alone. Use the C# type (T? for an option, List<T> for a list), or remove [FrameRow].");
         if (RowTypes.IsTuple(type)) return Refuse(member.Symbol, member.Type, "tuples are read and written by reflection alone. Use a record with named members.");
 
-        if (RowTypes.IsScalar(type)) return $"{Api}.FrameRows.Scalar<{name}>()";
+        if (RowTypes.IsScalar(type)) return $"Scalar<{name}>()";
         if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var core] })
-            return $"{Api}.FrameRows.Nullable<{Name(core)}>({Value(core, member)})";
+            return $"Nullable<{Name(core)}>({Value(core, member)})";
 
         if (type is IArrayTypeSymbol array)
         {
             return array.Rank == 1
-                ? $"{Api}.FrameRows.List<{name}, {Name(array.ElementType)}>({Value(array.ElementType, member)})"
+                ? $"List<{name}, {Name(array.ElementType)}>({Value(array.ElementType, member)})"
                 : Refuse(member.Symbol, member.Type, "an array of several dimensions has no column type. Use an array of arrays.");
         }
         if (RowTypes.Implemented(type, "System.Linq.IGrouping`2").Length > 0) return Refuse(member.Symbol, member.Type, "a group is read and written by reflection alone. Use a record of its key and items.");
@@ -165,42 +266,55 @@ internal sealed class RowEmitter
         {
             case [{ TypeArguments: [var item] }]:
                 if (item is INamedTypeSymbol { TypeArguments: [var key, var value] } && RowTypes.FullName(item) == "System.Collections.Generic.KeyValuePair`2" && RowTypes.IsDictionary(type))
-                    return $"{Api}.FrameRows.Map<{name}, {Name(key)}, {Name(value)}>({Value(key, member)}, {Value(value, member)})";
-                return $"{Api}.FrameRows.List<{name}, {Name(item)}>({Value(item, member)})";
+                    return $"Map<{name}, {Name(key)}, {Name(value)}>({Value(key, member)}, {Value(value, member)})";
+                return $"List<{name}, {Name(item)}>({Value(item, member)})";
             case { Length: > 1 }:
                 return Refuse(member.Symbol, member.Type, "it is a collection of more than one type of item. Use a collection of one.");
         }
 
         if (type is { SpecialType: SpecialType.System_Object } or { TypeKind: TypeKind.Interface or TypeKind.Dynamic } or { IsAbstract: true } || Columns(type).Count == 0)
-            return $"{Api}.FrameRows.Text<{name}>()";
-        return Nested(type, member);
-    }
-
-    /// <summary>The local variable holding the layout of a row type within the row, written once however many members have it.</summary>
-    private string Nested(ITypeSymbol type, Member member)
-    {
-        if (_nested.TryGetValue(type, out string? known)) return known;
+            return $"Text<{name}>()";
         if (!_open.Add(type)) return Refuse(member.Symbol, member.Type, $"'{Show(type)}' contains itself, and a column has a fixed depth. Leave the member out, or remove [FrameRow].");
-        string model = Model(type, "        ");
+        string model = Model((INamedTypeSymbol)type, "        ");
         _open.Remove(type);
-        string local = $"row{_nested.Count + 1}";
-        _locals.Append($"        var {local} = {Api}.FrameRows.Row<{Name(type)}>({model});\n");
-        return _nested[type] = local;
+        return $"Row<{name}>({model})";
     }
 
     /// <summary>The facts of a member beside its name and type.</summary>
     private string Initializer(Member member)
     {
-        AttributeData[] geo =
-        [
-            .. member.Symbol.GetAttributes().Where(static a => a.AttributeClass is { } attribute
-                && RowTypes.FullName(attribute) is "Kaminari.Sazanami.Geo.GeometryAttribute" or "Kaminari.Sazanami.Geo.GeographyAttribute"),
-        ];
+        List<string> facts = [];
+        if (JsonName(member.Symbol) is { } json) facts.Add($"JsonName = {Literal(json)}");
+        // A parameter stands for the first property of its name, whatever the case: one of the very name and no other finds no more columns.
+        if (member.Symbol is IParameterSymbol { ContainingType: { } type }
+            && RowTypes.Hierarchy(type).SelectMany(static t => t.GetMembers()).OfType<IPropertySymbol>().FirstOrDefault(p =>
+                p is { IsStatic: false, DeclaredAccessibility: Accessibility.Public } && string.Equals(p.Name, member.Symbol.Name, StringComparison.OrdinalIgnoreCase)) is { } property
+            && (JsonName(property) is not null || property.Name != member.Symbol.Name))
+        {
+            facts.Add($"Property = {Literal(property.Name)}");
+            if (JsonName(property) is { } propertyJson) facts.Add($"PropertyJsonName = {Literal(propertyJson)}");
+        }
+        AttributeData[] geo = [.. Attributes(member.Symbol, "Kaminari.Sazanami.Geo.GeometryAttribute"), .. Attributes(member.Symbol, "Kaminari.Sazanami.Geo.GeographyAttribute")];
         if (geo.Length > 1) return Refuse(member.Symbol, member.Type, "it is marked [Geometry] and [Geography], and a column is one or the other. Remove one.");
-        if (geo is not [{ AttributeClass: { } marked } mark]) return "";
-        string arguments = string.Join(", ", mark.ConstructorArguments.Select(static a => a.ToCSharpString()));
-        string properties = string.Join(", ", mark.NamedArguments.Select(static a => $"{a.Key} = {a.Value.ToCSharpString()}"));
-        return $" {{ Geo = new {Name(marked)}({arguments}){(properties.Length > 0 ? $" {{ {properties} }}" : "")} }}";
+        if (geo is [{ AttributeClass: { } marked } mark])
+        {
+            string arguments = string.Join(", ", mark.ConstructorArguments.Select(static a => a.ToCSharpString()));
+            string properties = string.Join(", ", mark.NamedArguments.Select(static a => $"{a.Key} = {a.Value.ToCSharpString()}"));
+            facts.Add($"Geo = new {Name(marked)}({arguments}){(properties.Length > 0 ? $" {{ {properties} }}" : "")}");
+        }
+        return facts.Count == 0 ? "" : $" {{ {string.Join(", ", facts)} }}";
+    }
+
+    /// <summary>The name a member's <c>[JsonPropertyName]</c> gives, or null.</summary>
+    private static string? JsonName(ISymbol member) =>
+        Attributes(member, "System.Text.Json.Serialization.JsonPropertyNameAttribute") is [{ ConstructorArguments: [{ Value: string { Length: > 0 } name }] }] ? name : null;
+
+    /// <summary>A member's attribute of a type, or as reflection has it, that of the property it overrides.</summary>
+    private static AttributeData[] Attributes(ISymbol member, string type)
+    {
+        for (ISymbol? at = member; at is not null; at = (at as IPropertySymbol)?.OverriddenProperty)
+            if (at.GetAttributes().FirstOrDefault(a => a.AttributeClass is { } attribute && RowTypes.FullName(attribute) == type) is { } found) return [found];
+        return [];
     }
 
     /// <summary>The expression of the value of a member of <c>row</c>: the member, or an accessor where it cannot be named.</summary>
@@ -209,14 +323,8 @@ internal sealed class RowEmitter
         if (member.Symbol is not IPropertySymbol { GetMethod: { } getter } property || IsUsable(property) && IsReachable(getter)) return $"row.{Identifier(member.Symbol.Name)}";
         INamedTypeSymbol owner = property.ContainingType;
         if (RowTypes.IsGeneric(owner)) return Refuse(property, property.Type, $"its getter is not accessible, and it is a member of a generic type ('{Show(owner)}'), where generated code has no way around that. Make the getter internal or public.");
-        string accessor = $"Get{++_accessorCount}", by = owner.IsValueType ? "ref " : "";
-        _accessors.Append($"""
-
-                [global::System.Runtime.CompilerServices.UnsafeAccessor(global::System.Runtime.CompilerServices.UnsafeAccessorKind.Method, Name = {Literal(getter.Name)})]
-                private static extern {Name(property.Type)} {accessor}({by}{Name(owner)} row);
-
-            """);
-        return $"{accessor}({by}row)";
+        string by = owner.IsValueType ? "ref " : "";
+        return $"{Accessor("Get", "Method", getter.Name, Name(property.Type), $"{by}{Name(owner)} row")}({by}row)";
     }
 
     /// <summary>Whether code may name a member: not one whose use is an error by [Obsolete].</summary>
@@ -237,7 +345,8 @@ internal sealed class RowEmitter
     private string Refuse(ISymbol member, ITypeSymbol type, string reason)
     {
         DiagnosticInfo refusal = DiagnosticInfo.Create(true, Here(member), $"{Show(member.ContainingType)}.{member.Name}", Show(type), reason);
-        if (!_refusals.Contains(refusal)) _refusals.Add(refusal);
+        // Once for a positional property and its parameter.
+        if (!_refusals.Any(r => (r.Subject, r.Reason) == (refusal.Subject, refusal.Reason))) _refusals.Add(refusal);
         return "";
     }
 

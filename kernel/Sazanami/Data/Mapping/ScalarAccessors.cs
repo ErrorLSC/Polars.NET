@@ -320,6 +320,9 @@ internal sealed unsafe class EnumAccessor<[DynamicallyAccessedMembers(Dynamicall
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public override Type TargetType => typeof(TEnum);
 
+    /// <summary>A dictionary's nulls are its own bitmap's; the other columns' are the inner accessor's.</summary>
+    public override bool UsesFastNullBitmap => _field.DataType is DictionaryType;
+
     public override void SetBatch(IArrowArray array)
     {
         if (array is DictionaryArray dictArr)

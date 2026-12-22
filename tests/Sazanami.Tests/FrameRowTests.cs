@@ -1,9 +1,11 @@
 using System.Numerics;
 using System.Text.Json.Serialization;
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Generated;
+using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Geo;
 using Kaminari.Sazanami.Variants;
 
@@ -13,7 +15,7 @@ namespace Sazanami.Tests;
 public sealed class FrameRowTests
 {
     [Fact]
-    public void Scalars() => WritesTheSame(
+    public void Scalars() => WritesAndReadsTheSame(
         [
             new FrameScalars(-1, -2, -3, -4, 5, 6, 7, 8, (Half)0.5, 1.5f, 2.5, 12.345m, true, 'é', "text", [1, 2], Guid.Parse("00112233-4455-6677-8899-aabbccddeeff"),
                 new DateTime(1959, 1, 2, 3, 4, 5).AddTicks(7), new DateTimeOffset(2020, 1, 2, 3, 4, 5, TimeSpan.FromHours(2)), TimeSpan.FromMilliseconds(-1.5),
@@ -23,14 +25,14 @@ public sealed class FrameRowTests
         ]);
 
     [Fact]
-    public void Nullables() => WritesTheSame(
+    public void Nullables() => WritesAndReadsTheSame(
         [
             new FrameNullables(1, 2.5m, true, 'c', Guid.Empty, DateTime.UnixEpoch, Color.Blue, Perm.Read, new FramePoint { X = 1, Y = 2 }, UInt128.One, Point(1, 2)),
             new FrameNullables(null, null, null, null, null, null, null, null, null, null, null),
         ]);
 
     [Fact]
-    public void ListsMapsAndRecords() => WritesTheSame(
+    public void ListsMapsAndRecords() => WritesAndReadsTheSame(
         [
             new FrameNested([1, 2], ["a", null], [[1], [], [2, 3]], [3, 4], new() { ["k"] = [new("in", 1)] }, new Dictionary<int, FrameChild?> { [1] = null, [2] = new("c", 2) },
                 new("one", 1), new("two", null), [new("x", 1), null!], new() { X = 3, Y = 4 }, [Color.Red, null], [new(1, "v")], [Perm.Write], ["set"]),
@@ -40,19 +42,19 @@ public sealed class FrameRowTests
     [Fact]
     public void ClassesStructsAndFields()
     {
-        WritesTheSame([new FrameClass(7) { Name = "n", Count = 3 }, new FrameClass(8, "ctor")]);
-        WritesTheSame([new FrameFields { A = 1, B = "b", @class = 2.5, Skipped = 4 }, default]);
-        WritesTheSame([new FramePoint { X = 1, Y = 2 }]);
-        WritesTheSame([new FrameDerived { Own = 1, Base = 2, Shared = 3 }]);
-        WritesTheSame([new FrameInternal(1, new FrameOuter.Inside("deep"))]);
-        WritesTheSame([new FrameOuter.Inside("nested")]);
+        WritesAndReadsTheSame([new FrameClass(7) { Name = "n", Count = 3 }, new FrameClass(8, "ctor")]);
+        WritesAndReadsTheSame([new FrameFields { A = 1, B = "b", @class = 2.5, Skipped = 4 }, default]);
+        WritesAndReadsTheSame([new FramePoint { X = 1, Y = 2 }]);
+        WritesAndReadsTheSame([new FrameDerived { Own = 1, Base = 2, Shared = 3 }]);
+        WritesAndReadsTheSame([new FrameInternal(1, new FrameOuter.Inside("deep"))]);
+        WritesAndReadsTheSame([new FrameOuter.Inside("nested")]);
     }
 
     [Fact]
     public void TextsVariantsAndGeometries()
     {
-        WritesTheSame([new FrameTexts(42, new Opaque(), new Uri("http://a/b").Host, 1.5), new FrameTexts(null, null, null, null)]);
-        WritesTheSame([new FrameValues(new Variant([0x01, 0, 0], [0x0C, 7]), Point(1, 2), Point(3, 4), Point(5, 6), null)]);
+        WritesAndReadsTheSame([new FrameTexts(42, new Opaque(), new Uri("http://a/b").Host, 1.5), new FrameTexts(null, null, null, null)]);
+        WritesAndReadsTheSame([new FrameValues(new Variant([0x01, 0, 0], [0x0C, 7]), Point(1, 2), Point(3, 4), Point(5, 6), null)]);
         Assert.Contains("vincenty", ArrowRowBuilder<FrameValues>.Schema.GetFieldByName("Area").Metadata["ARROW:extension:metadata"]);
     }
 
@@ -84,13 +86,67 @@ public sealed class FrameRowTests
         Assert.Equal(2m, ((Decimal128Array)prices.Fields[1]).GetValue(0));
     }
 
+    /// <summary>What decides how a row is made: private setters and constructors, required and init-only members, initial values, names.</summary>
+    [Fact]
+    public void ConstructorsAndSetters()
+    {
+        WritesAndReadsTheSame([FrameSettable.Of(1, "n"), FrameSettable.Of(2, null)]);
+        WritesAndReadsTheSame([FramePrivate.Of(3, "p")]);
+        WritesAndReadsTheSame([new FrameRequiredStruct { A = 1, B = 2 }]);
+        WritesAndReadsTheSame([new FrameTie(1, 2)]);
+        WritesAndReadsTheSame([new FrameLibrary(new("k", 1), Polars.TestSupport.LibraryRow.Of(2, 3))]);
+        // Columns by the serialized names, of properties and of the property behind a parameter.
+        using RecordBatch settable = Renamed(ArrowRowBuilder<FrameSettable>.RowPlan.Reflected(), FrameSettable.Of(7, "json"), ("Name", "the_name"));
+        using RecordBatch parameter = Renamed(ArrowRowBuilder<FrameRenamed>.RowPlan.Reflected(), new FrameRenamed(8), ("Id", "ident"));
+        ReadsTheSame<FrameSettable>(settable, NullFolding.None);
+        ReadsTheSame<FrameRenamed>(parameter, NullFolding.None);
+        Assert.Equal(8, ArrowRowMapper<FrameRenamed>.CreateCursor(parameter).ReadRow(0).Id);
+    }
+
+    private static RecordBatch Renamed<T>(ArrowRowBuilder<T>.RowPlan plan, T row, (string From, string To) name)
+    {
+        RecordBatch batch = Write(plan, [row]);
+        return new(new Schema([.. batch.Schema.FieldsList.Select(f => new Field(f.Name == name.From ? name.To : f.Name, f.DataType, f.IsNullable, f.Metadata))], null), batch.Arrays, batch.Length);
+    }
+
+    /// <summary>Numbers and times of other types than the members', as files hold them.</summary>
+    [Fact]
+    public void ColumnsOfOtherTypes_AreConvertedTheSame()
+    {
+        using RecordBatch wide = Write(ArrowRowBuilder<FrameWide>.RowPlan.Reflected(), [new(1, 2, 3.5, [4], 5, "text", new(6, "x"), 7), new(300, -1, double.NaN, null, 1, null, null, null)]);
+        ReadsTheSame<FrameNarrow>(wide, NullFolding.None);
+        ReadsTheSame<FrameMismatched>(wide, NullFolding.None);
+        using RecordBatch other = Write(ArrowRowBuilder<Priced>.RowPlan.Reflected(), [new(1, 2)]);
+        ReadsTheSame<FrameNarrow>(other, NullFolding.None); // no member has a column
+    }
+
+    /// <summary>A row that may be missing is told by its presence column.</summary>
+    [Fact]
+    public void Presence_TellsAMissingRow()
+    {
+        using RecordBatch rows = Write(ArrowRowBuilder<FramePresence>.RowPlan.Reflected(), [new("a", true), new(null, true), new(null, null)]);
+        RecordBatch batch = new(new Schema([rows.Schema.GetFieldByIndex(0), new Field(RowPresence.Column, BooleanType.Default, true)], null), rows.Arrays, rows.Length);
+        foreach (NullFolding folding in Enum.GetValues<NullFolding>()) ReadsTheSame<FramePresence>(batch, folding);
+        using ArrowBatchCursor<FramePresence> cursor = ArrowRowMapper<FramePresence>.CreateCursor(batch, folding: NullFolding.All);
+        Assert.Equal([true, true, false], [.. Enumerable.Range(0, 3).Select(i => cursor.ReadRow(i) is not null)]);
+    }
+
+    [Fact]
+    public void Mappers_AreTheGeneratedCode()
+    {
+        using RecordBatch batch = Write(ArrowRowBuilder<FrameCounted>.RowPlan.Generated()!, [new(1)]);
+        using ArrowBatchCursor<FrameCounted> cursor = ArrowRowMapper<FrameCounted>.CreateCursor(batch);
+        Assert.Equal(1, cursor.ReadRow(0).A);
+        Assert.Contains(nameof(RowModel<int>), ArrowRowMapper<FrameCounted>.GetOrCreate(batch.Schema).HydrateRow.Method.DeclaringType!.FullName);
+    }
+
     [Fact]
     public void UnmarkedTypes_AreReflected() => Assert.Null(ArrowRowBuilder<Priced>.RowPlan.Generated());
 
     /// <summary>A little-endian WKB point.</summary>
     private static Wkb Point(double x, double y) => new([1, 1, 0, 0, 0, .. BitConverter.GetBytes(x), .. BitConverter.GetBytes(y)]);
 
-    private static void WritesTheSame<T>(T[] rows)
+    private static void WritesAndReadsTheSame<T>(T[] rows)
     {
         ArrowRowBuilder<T>.RowPlan reflected = ArrowRowBuilder<T>.RowPlan.Reflected();
         ArrowRowBuilder<T>.RowPlan? generated = ArrowRowBuilder<T>.RowPlan.Generated();
@@ -101,7 +157,84 @@ public sealed class FrameRowTests
 
         using RecordBatch expected = Write(reflected, rows), actual = Write(generated, rows);
         for (int c = 0; c < expected.ColumnCount; c++) Same(expected.Column(c).Data, actual.Column(c).Data, expected.Schema.GetFieldByIndex(c).Name);
+
+        // Every member the runtime would find, in its order.
+        Assert.Equal(ArrowRowMapperHelpers.ReadMembers(typeof(T)), ((Registration<T>)FrameRows.Find(typeof(T))!).Model.Members.Select(static m => m.Name));
+        foreach (RecordBatch batch in (RecordBatch[])[expected, .. Variations(expected)])
+            foreach (NullFolding folding in Enum.GetValues<NullFolding>()) ReadsTheSame<T>(batch, folding);
     }
+
+    /// <summary>
+    /// The batch without each column in turn (one missing), with each alone, with each of nulls alone in the null type, and with
+    /// names in another case; the columns stay those of <paramref name="batch"/>.
+    /// </summary>
+    private static IEnumerable<RecordBatch> Variations(RecordBatch batch)
+    {
+        Field[] fields = [.. batch.Schema.FieldsList];
+        IArrowArray[] columns = [.. batch.Arrays];
+        yield return Of([.. fields.Select(static f => new Field(f.Name.ToUpperInvariant(), f.DataType, f.IsNullable, f.Metadata))], columns);
+        for (int c = 0; c < columns.Length; c++)
+        {
+            int at = c;
+            yield return Of([.. fields.Where((_, i) => i != at)], [.. columns.Where((_, i) => i != at)]);
+            yield return Of([fields[at]], [columns[at]]);
+            yield return Of([.. fields.Select((f, i) => i == at ? new Field(f.Name, NullType.Default, true) : f)], [.. columns.Select((a, i) => i == at ? new NullArray(batch.Length) : a)]);
+        }
+
+        RecordBatch Of(Field[] schema, IArrowArray[] arrays) => new(new Schema(schema, null), arrays, batch.Length);
+    }
+
+    /// <summary>Each row by both mappers: the same object, or the same refusal.</summary>
+    private static void ReadsTheSame<T>(RecordBatch batch, NullFolding folding)
+    {
+        var expected = Read(() => ArrowRowMapper<T>.Reflected(batch.Schema, folding), batch);
+        var actual = Read(() => ((Registration<T>)FrameRows.Find(typeof(T))!).Model.BuildMapper(batch.Schema, folding), batch);
+        Assert.Equal(expected, actual);
+    }
+
+    private static List<string> Read<T>(Func<CompiledArrowRowMapper<T>> build, RecordBatch batch)
+    {
+        ColumnAccessor[] accessors = [];
+        List<string> rows = [];
+        try
+        {
+            CompiledArrowRowMapper<T> mapper = build();
+            accessors = mapper.CreateAccessors();
+            mapper.BindBatch(accessors, batch);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                try
+                {
+                    rows.Add(Show(mapper.HydrateRow(accessors, i)));
+                }
+                catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+                {
+                    rows.Add($"{e.GetType().Name}: {e.Message}");
+                }
+            }
+        }
+        catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+        {
+            rows.Add($"{e.GetType().Name}: {e.Message}");
+        }
+        foreach (ColumnAccessor? accessor in accessors) accessor?.Dispose();
+        return rows;
+    }
+
+    /// <summary>A value with its type and all it holds, private fields too.</summary>
+    private static string Show(object? value) => value switch
+    {
+        null => "null",
+        string or IFormattable => $"{value.GetType().Name} {value}",
+        Wkb geometry => $"wkb {Convert.ToHexString(geometry.Bytes)}",
+        Variant variant => $"variant {Convert.ToHexString(variant.Metadata)} {Convert.ToHexString(variant.Value)}",
+        System.Collections.IEnumerable items => $"{value.GetType()} [{string.Join(", ", items.Cast<object?>().Select(Show))}]",
+        _ when value.GetType().IsPrimitive => $"{value.GetType().Name} {value}",
+        _ => $"{value.GetType().Name} {{ {string.Join(", ", Fields(value.GetType()).Select(f => $"{f.Name} = {Show(f.GetValue(value))}"))} }}",
+    };
+
+    private static IEnumerable<System.Reflection.FieldInfo> Fields(Type? type) => type is null || type == typeof(object) ? [] :
+        [.. type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly), .. Fields(type.BaseType)];
 
     private static RecordBatch Write<T>(ArrowRowBuilder<T>.RowPlan plan, T[] rows)
     {
@@ -113,7 +246,7 @@ public sealed class FrameRowTests
     /// <summary>Fields to any depth, with their types, nullability and metadata.</summary>
     private static string Describe(IReadOnlyList<Field> fields) => string.Join("\n", fields.Select(static f =>
         $"{f.Name} {f.DataType} {f.DataType.Name} {f.IsNullable} [{string.Join(";", (f.Metadata ?? new Dictionary<string, string>()).Select(m => $"{m.Key}={m.Value}"))}]"
-        + (f.DataType is Apache.Arrow.Types.NestedType nested ? $"({Describe(nested.Fields)})" : "")));
+        + (f.DataType is NestedType nested ? $"({Describe(nested.Fields)})" : "")));
 
     /// <summary>What the formats ask of a node beside its type.</summary>
     private static string Shape(RowNode node) =>
@@ -217,3 +350,73 @@ public sealed record FrameBadGeo([property: Geometry] string Text);
 
 [FrameRow]
 public sealed record FrameBadEdges([property: Geography(Edges = "flat")] Wkb Area);
+
+[FrameRow]
+public class FrameSettable
+{
+    [JsonPropertyName("the_name")] public string? Name { get; internal set; } = "initial";
+    public required int Id { get; init; }
+    public int Count { get; private set; } = 5;
+    public double Rate { get; init; } = 0.5;
+    public long? Maybe { get; set; } = 6;
+    [Obsolete("gone", error: true)] public int Old { get; set; } = 7;
+    protected int Guarded { get; set; } = 8;
+    public int Computed => Count * 2;
+    public int Fixed { get; } = 9;
+    public int Field = 10;
+    public readonly int ReadOnly = 11;
+
+    public static FrameSettable Of(int id, string? name) => new() { Id = id, Name = name, Count = 12, Rate = 1.5, Maybe = null, Field = 13 };
+}
+
+[FrameRow]
+public sealed class FramePrivate
+{
+    public int Id { get; }
+    public string? Text { get; }
+
+    public FramePrivate(int id) => Id = id;
+
+    private FramePrivate(int id, string? text) => (Id, Text) = (id, text);
+
+    public static FramePrivate Of(int id, string? text) => new(id, text);
+}
+
+[FrameRow]
+public struct FrameRequiredStruct
+{
+    public required int A { get; init; }
+    public int B { get; set; }
+}
+
+/// <summary>Two constructors of one length: the first declared is called.</summary>
+[FrameRow]
+public sealed record FrameTie(int A, int B)
+{
+    public FrameTie(long b, string a) : this(int.Parse(a), (int)b)
+    {
+    }
+}
+
+[FrameRow]
+public sealed record FrameLibrary(KeyValuePair<string, int> Pair, Polars.TestSupport.LibraryRow Row);
+
+[FrameRow]
+public sealed class FrameRenamed(int id)
+{
+    [JsonPropertyName("ident")] public int Id { get; } = id;
+}
+
+public sealed record FrameWide(long A, int B, double C, List<int>? D, decimal E, string? F, Inner? G, int? H);
+
+[FrameRow]
+public sealed record FrameNarrow(byte A, long B, float C, long[]? D, double E, char? F, FrameChild? G, short? H);
+
+[FrameRow]
+public sealed record FrameMismatched(string? A, DateTime B, Guid C, HashSet<int>? D, Color E, int F, List<int>? G, FrameChild? H);
+
+[FrameRow]
+public sealed record FramePresence(string? Name, [property: JsonPropertyName("unread")] bool? There);
+
+[FrameRow]
+public sealed record FrameCounted(int A);

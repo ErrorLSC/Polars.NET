@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Numerics;
 using System.Reflection;
-using System.Runtime.ExceptionServices;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -39,6 +38,19 @@ public abstract unsafe class ColumnAccessor : IDisposable
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
     public abstract Type TargetType { get; }
     public virtual bool UsesFastNullBitmap => false;
+
+    /// <summary>The member of a generated row this accessor reads, for its errors; null elsewhere.</summary>
+    internal ReadMember? Member { get; private set; }
+
+    /// <summary><see cref="UsesFastNullBitmap"/>, asked once (<see cref="ReadsMember"/>).</summary>
+    internal bool FastNulls { get; private set; }
+
+    internal ColumnAccessor ReadsMember(ReadMember member)
+    {
+        (Member, FastNulls) = (member, UsesFastNullBitmap);
+        return this;
+    }
+
     public abstract void SetBatch(IArrowArray array);
     public abstract bool IsNull(int index);
     public abstract object? GetValue(int index);
@@ -141,6 +153,40 @@ public abstract class TypedColumnAccessor<T> : ColumnAccessor, ITypedAccessor<T>
     }
 }
 
+/// <summary>A member and the column it is read from, by name.</summary>
+internal sealed record ReadMember(string Name, string Column);
+
+/// <summary>
+/// The accessor of <paramref name="source"/>'s column as <typeparamref name="T"/>, where that is not the one type the source
+/// itself is of: through <see cref="ITypedAccessor{T}"/> if the source has it, else by a cast of the boxed value.
+/// </summary>
+internal sealed class ConvertingAccessor<T>(ColumnAccessor source) : TypedColumnAccessor<T>
+{
+    private readonly ITypedAccessor<T>? _typed = source as ITypedAccessor<T>;
+
+    /// <summary><paramref name="source"/> as an accessor of <typeparamref name="T"/>: itself when it is one.</summary>
+    public static ColumnAccessor Of(ColumnAccessor source) => source as TypedColumnAccessor<T> ?? new ConvertingAccessor<T>(source);
+
+    [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
+    public override Type TargetType => source.TargetType;
+
+    public override bool Borrows => source.Borrows;
+
+    public override void SetBatch(IArrowArray array) => source.SetBatch(array);
+
+    public override bool IsNull(int index) => source.IsNull(index);
+
+    public override T GetTypedValue(int index) => _typed is { } typed ? typed.GetTypedValue(index) : (T)source.GetValue(index)!;
+
+    public override void KeepValues() => source.KeepValues();
+
+    public override void Dispose()
+    {
+        source.Dispose();
+        base.Dispose();
+    }
+}
+
 public static class ColumnAccessorFactory
 {
     /// <summary>
@@ -164,7 +210,7 @@ public static class ColumnAccessorFactory
                 Type accessorClass = isOption ? typeof(FSharpOptionAccessor<>) : typeof(FSharpValueOptionAccessor<>);
                 Type concreteAccessorType = accessorClass.MakeGenericType(innerType);
 
-                return (ColumnAccessor)Activator.CreateInstance(concreteAccessorType, innerAccessor, targetType)!;
+                return New(concreteAccessorType, innerAccessor, targetType);
             }
         }
 
@@ -173,22 +219,13 @@ public static class ColumnAccessorFactory
         if (effectiveType.IsEnum)
         {
             Type enumAccessorType = typeof(EnumAccessor<>).MakeGenericType(effectiveType);
-            return (ColumnAccessor)Activator.CreateInstance(enumAccessorType, field)!;
+            return New(enumAccessorType, field);
         }
 
         if (MapAccessorTypes.TryGetKeyValue(effectiveType, out Type? keyType, out Type? valueType)
             && MapAccessorTypes.Entries(field.DataType) is not null)
         {
-            Type mapAccessorType = typeof(MapAccessor<,>).MakeGenericType(keyType, valueType);
-            try
-            {
-                return (ColumnAccessor)Activator.CreateInstance(mapAccessorType, effectiveType, field.DataType, foldNulls)!;
-            }
-            catch (TargetInvocationException e) when (e.InnerException is { } refusal)
-            {
-                ExceptionDispatchInfo.Throw(refusal); // the accessor's own refusal (a nested key), not the reflection wrapper
-                throw;
-            }
+            return New(typeof(MapAccessor<,>).MakeGenericType(keyType, valueType), effectiveType, field.DataType, foldNulls, null, null);
         }
 
         if (field.DataType is Decimal128Type { Scale: 0 } && (effectiveType == typeof(Int128) || effectiveType == typeof(UInt128)))
@@ -211,7 +248,7 @@ public static class ColumnAccessorFactory
         if (field.DataType is NullType)
         {
             Type nullAccessorType = typeof(NullAccessor<>).MakeGenericType(effectiveType);
-            return (ColumnAccessor)Activator.CreateInstance(nullAccessorType)!;
+            return New(nullAccessorType);
         }
 
         return field.DataType switch
@@ -269,10 +306,13 @@ public static class ColumnAccessorFactory
             },
 
             // 6. Fallback
-            _ => (ColumnAccessor)Activator.CreateInstance(
-                typeof(JsonFallbackAccessor<>).MakeGenericType(effectiveType))!
+            _ => New(typeof(JsonFallbackAccessor<>).MakeGenericType(effectiveType))
         };
     }
+
+    /// <summary>An accessor of a type made here, whose own refusals (of a nested key, of a member) come as they are thrown.</summary>
+    private static ColumnAccessor New([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type accessor, params object?[] arguments) =>
+        (ColumnAccessor)Activator.CreateInstance(accessor, BindingFlags.Public | BindingFlags.Instance | BindingFlags.DoNotWrapExceptions, null, arguments, null)!;
 
     private static ColumnAccessor CreateListAccessor(IArrowType arrowType, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type targetType, bool foldNulls)
     {
@@ -298,8 +338,13 @@ public static class ColumnAccessorFactory
         }
 
         Type accessorClass = typeof(ListAccessor<>).MakeGenericType(elementType);
-        return (ColumnAccessor)Activator.CreateInstance(accessorClass, targetType, arrowType, foldNulls)!;
+        return New(accessorClass, targetType, arrowType, foldNulls, null);
     }
+
+    /// <summary>The collections a struct can be read as, its fields the items (an array too).</summary>
+    internal static bool IsListOfFields(Type definition) =>
+        definition == typeof(List<>) || definition == typeof(IList<>) || definition == typeof(ICollection<>) || definition == typeof(IReadOnlyList<>)
+        || definition == typeof(IReadOnlyCollection<>) || definition == typeof(IEnumerable<>) || definition == typeof(FSharpList<>) || definition == typeof(IOrderedEnumerable<>);
 
     private static ColumnAccessor CreateStructAccessor(IArrowType arrowType, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type targetType, bool foldNulls)
     {
@@ -309,28 +354,20 @@ public static class ColumnAccessorFactory
             {
                 Type elementType = targetType.GetElementType()!;
                 Type accessorClass = typeof(StructToListAccessor<>).MakeGenericType(elementType);
-                return (ColumnAccessor)Activator.CreateInstance(accessorClass, targetType, arrowType, foldNulls)!;
+                return New(accessorClass, targetType, arrowType, foldNulls, null);
             }
             if (targetType.IsGenericType)
             {
-                var def = targetType.GetGenericTypeDefinition();
-                if (def == typeof(List<>) ||
-                    def == typeof(IList<>) ||
-                    def == typeof(ICollection<>) ||
-                    def == typeof(IReadOnlyList<>) ||
-                    def == typeof(IReadOnlyCollection<>) ||
-                    def == typeof(IEnumerable<>) ||
-                    def == typeof(FSharpList<>) ||
-                    def == typeof(IOrderedEnumerable<>))
+                if (IsListOfFields(targetType.GetGenericTypeDefinition()))
                 {
                     Type elementType = targetType.GetGenericArguments()[0];
                     Type accessorClass = typeof(StructToListAccessor<>).MakeGenericType(elementType);
-                    return (ColumnAccessor)Activator.CreateInstance(accessorClass, targetType, arrowType, foldNulls)!;
+                    return New(accessorClass, targetType, arrowType, foldNulls, null);
                 }
             }
         }
 
-        return (ColumnAccessor)Activator.CreateInstance(typeof(StructAccessor<>).MakeGenericType(targetType), targetType, arrowType, foldNulls)!;
+        return New(typeof(StructAccessor<>).MakeGenericType(targetType), targetType, arrowType, foldNulls);
     }
 }
 
