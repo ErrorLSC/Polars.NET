@@ -39,7 +39,11 @@ public static class FrameRows
     /// <summary>A collection of items.</summary>
     public static RowValue<TList> List<TList, TItem>(RowValue<TItem> item)
     {
-        return new(() => RowLayout.ListNode<TList, TItem>(item.Node), Items);
+        return new(() => RowLayout.ListNode<TList, TItem>(item.Node), Items, Member);
+
+        // The items of a List<T> are read into it.
+        static ColumnAccessor Member(ColumnAccessor column) =>
+            typeof(TList) == typeof(List<TItem>) && column is ListAccessor<TItem> lists ? lists.AsLists() : ConvertingAccessor<TList>.Of(column);
 
         ColumnAccessor Items(Field field, bool foldNulls) => field.DataType switch
         {

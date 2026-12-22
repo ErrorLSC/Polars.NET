@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Data.Mapping;
@@ -129,6 +130,67 @@ public sealed class FrameRowTests
         foreach (NullFolding folding in Enum.GetValues<NullFolding>()) ReadsTheSame<FramePresence>(batch, folding);
         using ArrowBatchCursor<FramePresence> cursor = ArrowRowMapper<FramePresence>.CreateCursor(batch, folding: NullFolding.All);
         Assert.Equal([true, true, false], [.. Enumerable.Range(0, 3).Select(i => cursor.ReadRow(i) is not null)]);
+    }
+
+    /// <summary>Lists of each layout, with nulls and sliced, into each collection: both mappers share what reads them.</summary>
+    [Theory]
+    [InlineData("list", false)]
+    [InlineData("list", true)]
+    [InlineData("large", false)]
+    [InlineData("large", true)]
+    [InlineData("fixed", false)]
+    [InlineData("fixed", true)]
+    public void ListsOfEveryLayout(string layout, bool nullItem)
+    {
+        // Rows of two items, the third row null: a slice from the second on.
+        var ints = new Int32Array.Builder().AppendRange([1, 2, 3]);
+        ints = nullItem ? ints.AppendNull() : ints.Append(4);
+        Int32Array numbers = ints.AppendRange([5, 6, 7, 8]).Build(PooledArrowAllocator.Instance);
+        var strings = new StringArray.Builder().AppendRange(["a", "b", "c"]);
+        strings = nullItem ? strings.AppendNull() : strings.Append("d");
+        StringArray texts = strings.AppendRange(["e", "f", "g", "h"]).Build(PooledArrowAllocator.Instance);
+        StructArray children = new(new StructType([new Field("Name", StringType.Default, true), new Field("Value", Int32Type.Default, true)]), 8, [texts, numbers],
+            new ArrowBuffer((byte[])[nullItem ? (byte)0b1111_0111 : (byte)0xFF]), nullItem ? 1 : 0);
+
+        IArrowArray[] columns = [Lists(numbers), Lists(numbers), Lists(numbers), Lists(numbers), Lists(texts), Lists(children), Lists(children)];
+        string[] names = ["Ints", "Array", "Maybe", "Wide", "Texts", "Children", "ChildArray"];
+        using RecordBatch batch = new(new Schema([.. names.Select((n, i) => new Field(n, columns[i].Data.DataType, true))], null), columns, 3);
+
+        ReadsTheSame<FrameLists>(batch, NullFolding.None);
+        using ArrowBatchCursor<FrameLists> cursor = ArrowRowMapper<FrameLists>.CreateCursor(batch);
+        FrameLists first = cursor.ReadRow(0), missing = cursor.ReadRow(1), last = cursor.ReadRow(2);
+
+        Assert.Equal([3, nullItem ? 0 : 4], first.Ints);
+        Assert.Equal([3, nullItem ? 0 : 4], first.Array!);
+        Assert.Equal([3, nullItem ? null : 4], first.Maybe);
+        Assert.Equal([3L, nullItem ? 0 : 4], first.Wide);
+        Assert.Equal(["c", nullItem ? null : "d"], first.Texts);
+        Assert.Equal([new("c", 3), nullItem ? null : new("d", 4)], first.Children);
+        Assert.Equal(first.Children, first.ChildArray);
+        Assert.Equal(new FrameLists(null, null, null, null, null, null, null), missing);
+        Assert.Equal([7, 8], last.Ints);
+        Assert.Equal([7, 8], last.Array!);
+        Assert.Equal([7, 8], last.Maybe);
+        Assert.Equal([7L, 8], last.Wide);
+        Assert.Equal(["g", "h"], last.Texts);
+        Assert.Equal([new("g", 7), new("h", 8)], last.Children);
+        first.Ints!.Add(9); // a list of its own
+        Assert.Equal([3, nullItem ? 0 : 4], cursor.ReadRow(0).Ints);
+
+        IArrowArray Lists(IArrowArray items)
+        {
+            Field item = new("item", items.Data.DataType, true);
+            ArrowBuffer valid = new((byte[])[0b1011]);
+            IArrowArray lists = layout switch
+            {
+                "list" => new ListArray(new ListType(item), 4, new ArrowBuffer(Bytes([0, 2, 4, 6, 8])), items, valid, 1),
+                "large" => new LargeListArray(new LargeListType(item), 4, new ArrowBuffer(Bytes([0L, 2, 4, 6, 8])), items, valid, 1),
+                _ => new FixedSizeListArray(new FixedSizeListType(item, 2), 4, items, valid, 1),
+            };
+            return ArrowArrayFactory.Slice(lists, 1, 3);
+        }
+
+        static byte[] Bytes<T>(ReadOnlySpan<T> offsets) where T : unmanaged => [.. System.Runtime.InteropServices.MemoryMarshal.AsBytes(offsets)];
     }
 
     [Fact]
@@ -272,6 +334,9 @@ public sealed record FrameScalars(sbyte I8, short I16, int I32, long I64, byte U
 public sealed record FrameNullables(int? Int, decimal? Dec, bool? Flag, char? Letter, Guid? Id, DateTime? At, Color? Color, Perm? Perm, FramePoint? Point, UInt128? Wide, Wkb? Geo);
 
 public sealed record FrameChild(string? Name, int? Value);
+
+[FrameRow]
+public sealed record FrameLists(List<int>? Ints, int[]? Array, List<int?>? Maybe, IList<long>? Wide, List<string?>? Texts, List<FrameChild?>? Children, FrameChild?[]? ChildArray);
 
 [FrameRow]
 public sealed record FrameNested(List<int> Ints, string?[]? Texts, int[][] Deep, IReadOnlyList<long> ReadOnly, Dictionary<string, List<FrameChild>> Map,

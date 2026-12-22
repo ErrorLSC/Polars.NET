@@ -151,6 +151,14 @@ public abstract class TypedColumnAccessor<T> : ColumnAccessor, ITypedAccessor<T>
         if (IsNull(index)) return DBNull.Value;
         return GetTypedValue(index)!;
     }
+
+    /// <summary>Reads the values from <paramref name="start"/> on, a null as the default: a list's items.</summary>
+    internal virtual void ReadRange(int start, Span<T> values)
+    {
+        bool fastNulls = UsesFastNullBitmap;
+        for (int i = 0; i < values.Length; i++)
+            values[i] = (fastNulls ? IsNullFast(start + i) : IsNull(start + i)) ? default! : GetTypedValue(start + i);
+    }
 }
 
 /// <summary>A member and the column it is read from, by name.</summary>
@@ -177,6 +185,11 @@ internal sealed class ConvertingAccessor<T>(ColumnAccessor source) : TypedColumn
     public override bool IsNull(int index) => source.IsNull(index);
 
     public override T GetTypedValue(int index) => _typed is { } typed ? typed.GetTypedValue(index) : (T)source.GetValue(index)!;
+
+    internal override void ReadRange(int start, Span<T> values)
+    {
+        for (int i = 0; i < values.Length; i++) values[i] = source.IsNull(start + i) ? default! : GetTypedValue(start + i);
+    }
 
     public override void KeepValues() => source.KeepValues();
 

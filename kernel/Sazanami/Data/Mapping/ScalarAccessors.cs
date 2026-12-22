@@ -67,6 +67,12 @@ internal sealed unsafe class NumericAccessor<[DynamicallyAccessedMembers(Dynamic
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override TSrc GetTypedValue(int index) => _ptr[index];
 
+    internal override void ReadRange(int start, Span<TSrc> values)
+    {
+        if (_nullBitmapPtr is null && !_alwaysNull) new ReadOnlySpan<TSrc>(_ptr + start, values.Length).CopyTo(values);
+        else base.ReadRange(start, values);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static TDst To<TDst>(TSrc value) where TDst : INumberBase<TDst> => TDst.CreateTruncating(value);
 

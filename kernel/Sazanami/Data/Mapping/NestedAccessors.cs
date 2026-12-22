@@ -13,7 +13,7 @@ using Kaminari.Sazanami.Json;
 
 namespace Kaminari.Sazanami.Data.Mapping;
 
-internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement> : TypedColumnAccessor<TElement[]>,
+internal sealed unsafe class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] TElement> : TypedColumnAccessor<TElement[]>,
     ITypedAccessor<TElement[]>,
     ITypedAccessor<List<TElement>>,
     ITypedAccessor<IList<TElement>>,
@@ -25,10 +25,12 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     ITypedAccessor<FSharpSet<TElement>>,
     ITypedAccessor<IOrderedEnumerable<TElement>>
 {
-    private IArrowArray? _array;
     private readonly ColumnAccessor _childAccessor;
-    private readonly ITypedAccessor<TElement>? _typedChildAccessor;
+    private readonly TypedColumnAccessor<TElement> _items;
     private readonly int _fixedListSize;
+    // Where the items of each row start: one of them, by the list's type; neither for lists of a fixed size.
+    private int* _offsets;
+    private long* _largeOffsets;
 
     // openItem makes the accessor of the items' field; without it, it is found by reflection.
     public ListAccessor([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)] Type targetType, IArrowType arrowType, bool foldNulls = false, Func<Field, bool, ColumnAccessor>? openItem = null)
@@ -57,7 +59,7 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
             _ => new Field("item", innerArrowType, true),
         };
         _childAccessor = openItem?.Invoke(itemField, foldNulls) ?? ColumnAccessorFactory.Create(itemField, typeof(TElement), foldNulls);
-        _typedChildAccessor = _childAccessor as ITypedAccessor<TElement>;
+        _items = (TypedColumnAccessor<TElement>)ConvertingAccessor<TElement>.Of(_childAccessor);
     }
 
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
@@ -65,112 +67,94 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
 
     public override void SetBatch(IArrowArray array)
     {
-        _array = array;
-        BindNullBitmap(array);
-        if (_array is ListArray list) _childAccessor.SetBatch(list.Values);
-        else if (_array is LargeListArray largeList) _childAccessor.SetBatch(largeList.Values);
-        else if (_array is FixedSizeListArray fixedList) _childAccessor.SetBatch(fixedList.Values);
+        _offsets = null;
+        _largeOffsets = null;
+        switch (array)
+        {
+            case ListArray list:
+                _offsets = BindPrimitiveBuffer<int>(array);
+                _childAccessor.SetBatch(list.Values);
+                break;
+            case LargeListArray largeList:
+                _largeOffsets = BindPrimitiveBuffer<long>(array);
+                _childAccessor.SetBatch(largeList.Values);
+                break;
+            case FixedSizeListArray fixedList:
+                BindNullBitmap(array);
+                _childAccessor.SetBatch(fixedList.Values);
+                break;
+            default:
+                throw new InvalidDataException($"A list column cannot be {array.Data.DataType}.");
+        }
     }
 
     public override bool UsesFastNullBitmap => true;
 
     public override bool IsNull(int index) => IsNullFast(index);
 
-    public override TElement[] GetTypedValue(int index)
+    /// <summary>Where the items of a row start among those of all, and how many they are.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private (int Start, int Length) Items(int index)
     {
-        IArrowArray valuesArray;
-        int offset, length;
-
-        if (_array is ListArray list)
-        {
-            valuesArray = list.Values;
-            offset = list.ValueOffsets[index];
-            length = list.ValueOffsets[index + 1] - offset;
-        }
-        else if (_array is LargeListArray largeList)
-        {
-            valuesArray = largeList.Values;
-            offset = (int)largeList.ValueOffsets[index];
-            length = (int)(largeList.ValueOffsets[index + 1] - largeList.ValueOffsets[index]);
-        }
-        else if (_array is FixedSizeListArray fixedList)
-        {
-            valuesArray = fixedList.Values;
-            offset = (index + fixedList.Offset) * _fixedListSize;
-            length = _fixedListSize;
-        }
-        else
-        {
-            throw new InvalidDataException("Invalid List Array.");
-        }
-
-        if (length == 0) return [];
-
-        bool hasChildNulls = valuesArray.NullCount > 0;
-
-        // Fast-Path when child array has no nulls and exact primitive match
-        if (!hasChildNulls)
-        {
-            if (typeof(TElement) == typeof(int) && valuesArray is Int32Array i32)
-                return (TElement[])(object)i32.Values.Slice(offset, length).ToArray();
-
-            if (typeof(TElement) == typeof(long) && valuesArray is Int64Array i64)
-                return (TElement[])(object)i64.Values.Slice(offset, length).ToArray();
-
-            if (typeof(TElement) == typeof(double) && valuesArray is DoubleArray dbl)
-                return (TElement[])(object)dbl.Values.Slice(offset, length).ToArray();
-
-            if (typeof(TElement) == typeof(float) && valuesArray is FloatArray flt)
-                return (TElement[])(object)flt.Values.Slice(offset, length).ToArray();
-        }
-
-        if (typeof(TElement) == typeof(string))
-        {
-            var res = new string[length];
-            if (valuesArray is StringViewArray sv)
-            {
-                for (int i = 0; i < length; i++) res[i] = sv.IsNull(offset + i) ? null! : sv.GetString(offset + i);
-                return (TElement[])(object)res;
-            }
-            if (valuesArray is LargeStringArray lsa)
-            {
-                for (int i = 0; i < length; i++) res[i] = lsa.IsNull(offset + i) ? null! : lsa.GetString(offset + i);
-                return (TElement[])(object)res;
-            }
-            if (valuesArray is StringArray sa)
-            {
-                for (int i = 0; i < length; i++) res[i] = sa.IsNull(offset + i) ? null! : sa.GetString(offset + i);
-                return (TElement[])(object)res;
-            }
-        }
-
-        var result = new TElement[length];
-
-        if (_typedChildAccessor != null)
-        {
-            for (int i = 0; i < length; i++)
-            {
-                result[i] = _childAccessor.IsNull(offset + i)
-                    ? default!
-                    : _typedChildAccessor.GetTypedValue(offset + i);
-            }
-        }
-        else
-        {
-            for (int i = 0; i < length; i++)
-            {
-                result[i] = _childAccessor.IsNull(offset + i)
-                    ? default!
-                    : (TElement)_childAccessor.GetValue(offset + i)!;
-            }
-        }
-
-        return result;
+        if (_offsets != null) return (_offsets[index], _offsets[index + 1] - _offsets[index]);
+        if (_largeOffsets != null) return (checked((int)_largeOffsets[index]), (int)(_largeOffsets[index + 1] - _largeOffsets[index]));
+        return ((index + _offset) * _fixedListSize, _fixedListSize);
     }
 
-    List<TElement> ITypedAccessor<List<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
-    IList<TElement> ITypedAccessor<IList<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
-    ICollection<TElement> ITypedAccessor<ICollection<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
+    public override TElement[] GetTypedValue(int index)
+    {
+        var (start, length) = Items(index);
+        if (length == 0) return [];
+        var items = new TElement[length];
+        _items.ReadRange(start, items);
+        return items;
+    }
+
+    /// <summary>The items in a list of their own, read into its buffer.</summary>
+    private List<TElement> GetList(int index)
+    {
+        var (start, length) = Items(index);
+        List<TElement> items = new(length);
+        if (length == 0) return items;
+        CollectionsMarshal.SetCount(items, length);
+        _items.ReadRange(start, CollectionsMarshal.AsSpan(items));
+        return items;
+    }
+
+    /// <summary>This accessor as one of <see cref="List{T}"/>s, for a member of that type.</summary>
+    public TypedColumnAccessor<List<TElement>> AsLists() => new Lists(this);
+
+    private sealed class Lists(ListAccessor<TElement> source) : TypedColumnAccessor<List<TElement>>
+    {
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields | DynamicallyAccessedMemberTypes.PublicProperties)]
+        public override Type TargetType => source.TargetType;
+
+        public override bool UsesFastNullBitmap => true;
+
+        public override bool Borrows => source.Borrows;
+
+        public override void SetBatch(IArrowArray array)
+        {
+            source.SetBatch(array);
+            BindNullBitmap(array);
+        }
+
+        public override bool IsNull(int index) => IsNullFast(index);
+
+        public override List<TElement> GetTypedValue(int index) => source.GetList(index);
+
+        public override void KeepValues() => source.KeepValues();
+
+        public override void Dispose()
+        {
+            source.Dispose();
+            base.Dispose();
+        }
+    }
+
+    List<TElement> ITypedAccessor<List<TElement>>.GetTypedValue(int index) => GetList(index);
+    IList<TElement> ITypedAccessor<IList<TElement>>.GetTypedValue(int index) => GetList(index);
+    ICollection<TElement> ITypedAccessor<ICollection<TElement>>.GetTypedValue(int index) => GetList(index);
     IReadOnlyList<TElement> ITypedAccessor<IReadOnlyList<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     IReadOnlyCollection<TElement> ITypedAccessor<IReadOnlyCollection<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     IEnumerable<TElement> ITypedAccessor<IEnumerable<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
@@ -185,7 +169,8 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     public override void Dispose()
     {
         _childAccessor.Dispose();
-        _array = null;
+        _offsets = null;
+        _largeOffsets = null;
         base.Dispose();
     }
 
@@ -298,6 +283,11 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
         return (T)(object)dict;
     }
 
+    internal override void ReadRange(int start, Span<T> values)
+    {
+        for (int i = 0; i < values.Length; i++) values[i] = GetTypedValue(start + i);
+    }
+
     T ITypedAccessor<T>.GetTypedValue(int index) => GetTypedValue(index);
 
     public override bool Borrows => _childAccessors.Any(static c => c?.Borrows == true);
@@ -365,35 +355,38 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
 
     public override bool IsNull(int index) => _array!.IsNull(index);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override TElement[] GetTypedValue(int index)
     {
         if (_array!.IsNull(index)) return null!;
-
-        int count = _childAccessors.Length;
-        var result = new TElement[count];
-        for (int i = 0; i < count; i++)
-        {
-            var acc = _childAccessors[i];
-            if (acc.IsNull(index))
-            {
-                result[i] = default!;
-            }
-            else if (_typedChildAccessors[i] is { } typedAcc)
-            {
-                result[i] = typedAcc.GetTypedValue(index);
-            }
-            else
-            {
-                result[i] = (TElement)acc.GetValue(index)!;
-            }
-        }
-        return result;
+        var items = new TElement[_childAccessors.Length];
+        Read(index, items);
+        return items;
     }
 
-    List<TElement> ITypedAccessor<List<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
-    IList<TElement> ITypedAccessor<IList<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
-    ICollection<TElement> ITypedAccessor<ICollection<TElement>>.GetTypedValue(int index) => [.. GetTypedValue(index)];
+    /// <summary>The fields in a list of their own, read into its buffer.</summary>
+    private List<TElement> GetList(int index)
+    {
+        if (_array!.IsNull(index)) return null!;
+        List<TElement> items = new(_childAccessors.Length);
+        CollectionsMarshal.SetCount(items, _childAccessors.Length);
+        Read(index, CollectionsMarshal.AsSpan(items));
+        return items;
+    }
+
+    private void Read(int index, Span<TElement> items)
+    {
+        for (int i = 0; i < items.Length; i++)
+        {
+            ColumnAccessor field = _childAccessors[i];
+            items[i] = field.IsNull(index) ? default!
+                : _typedChildAccessors[i] is { } typed ? typed.GetTypedValue(index)
+                : (TElement)field.GetValue(index)!;
+        }
+    }
+
+    List<TElement> ITypedAccessor<List<TElement>>.GetTypedValue(int index) => GetList(index);
+    IList<TElement> ITypedAccessor<IList<TElement>>.GetTypedValue(int index) => GetList(index);
+    ICollection<TElement> ITypedAccessor<ICollection<TElement>>.GetTypedValue(int index) => GetList(index);
     IReadOnlyList<TElement> ITypedAccessor<IReadOnlyList<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     IReadOnlyCollection<TElement> ITypedAccessor<IReadOnlyCollection<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     IEnumerable<TElement> ITypedAccessor<IEnumerable<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
