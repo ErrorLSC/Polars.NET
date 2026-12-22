@@ -12,49 +12,60 @@ public partial class LazyFrame : IDisposable
     /// initial default. The snapshot is chosen when the frame is made; each query reads only the manifests and data files
     /// its filter may match (by partition values, partition summaries and column metrics; a LINQ query's or SQL's filter
     /// alike), and of those the columns, row groups, pages and leading rows it uses (Avro files, which have no column
-    /// metrics, are skipped by their partitions alone and filtered row by row). Tables whose data files are ORC are not read.
+    /// metrics, are skipped by their partitions alone and filtered row by row).
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
     /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
     /// Iceberg's Hadoop tables find it: <c>metadata/version-hint.text</c>, else the highest <c>vN.metadata.json</c>.</param>
     /// <param name="snapshotId">The snapshot to read; null for the current one.</param>
     /// <param name="reference">The branch or tag whose snapshot to read; null for the current one. A branch is read in
-    /// the table's current schema, a tag (like a snapshot or a time) in its snapshot's.</param>
+    /// the table's current schema, a tag (like a snapshot or a time) in its snapshot's unless <paramref name="useCurrentSchema"/>.</param>
     /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
     /// manifests name it (Spark's <c>_file</c>).</param>
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema instead of its
+    /// snapshot's: the snapshot's rows under the columns' names and types of today (a renamed column by its new name, one
+    /// added since as its initial default or null, a widened one in its wide type; one dropped since is not read, also
+    /// when a column of the same name was added again). A filter names the columns so too. No effect on the current
+    /// snapshot and branches, which are always read so.</param>
     /// <returns>A new LazyFrame.</returns>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/> and <paramref name="asOf"/> is given.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table cannot be read (a snapshot it lacks, a
     /// file it cannot read), when the frame is made or when it runs.</exception>
     public static LazyFrame ScanIceberg(string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: false, default));
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, bool useCurrentSchema = false) =>
+        DualMode.Sync(ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, useCurrentSchema, async: false, default));
 
-    /// <inheritdoc cref="ScanIceberg(string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?)"/>
+    /// <inheritdoc cref="ScanIceberg(string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?, bool)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
     /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
     /// Iceberg's Hadoop tables find it: <c>metadata/version-hint.text</c>, else the highest <c>vN.metadata.json</c>.</param>
     /// <param name="snapshotId">The snapshot to read; null for the current one.</param>
     /// <param name="reference">The branch or tag whose snapshot to read; null for the current one. A branch is read in
-    /// the table's current schema, a tag (like a snapshot or a time) in its snapshot's.</param>
+    /// the table's current schema, a tag (like a snapshot or a time) in its snapshot's unless <paramref name="useCurrentSchema"/>.</param>
     /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
     /// manifests name it (Spark's <c>_file</c>).</param>
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema instead of its
+    /// snapshot's: the snapshot's rows under the columns' names and types of today (a renamed column by its new name, one
+    /// added since as its initial default or null, a widened one in its wide type; one dropped since is not read, also
+    /// when a column of the same name was added again). A filter names the columns so too. No effect on the current
+    /// snapshot and branches, which are always read so.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
     public static Task<LazyFrame> ScanIcebergAsync(string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: true, cancellationToken).AsTask();
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, bool useCurrentSchema = false,
+        CancellationToken cancellationToken = default) =>
+        ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, useCurrentSchema, async: true, cancellationToken).AsTask();
 
     internal static async ValueTask<LazyFrame> ScanIcebergCore(string location, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, bool includeRowLineage, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        string? includePathColumn, bool includeRowLineage, CloudOptions? cloudOptions, bool useCurrentSchema, bool async, CancellationToken cancellationToken) =>
         new(await IcebergKernelScan.ScanAsync(location, snapshotId, reference, asOf, includePathColumn, CloudOptions.ToCloudArgs(cloudOptions),
-            async, cancellationToken, includeRowLineage: includeRowLineage).ConfigureAwait(false));
+            async, cancellationToken, includeRowLineage: includeRowLineage, useCurrentSchema: useCurrentSchema).ConfigureAwait(false));
 
     /// <summary>
     /// Writes the rows to an Apache Iceberg table at a path (format version 2, or 3 with the property format-version 3, as Iceberg's Hadoop catalog keeps it:

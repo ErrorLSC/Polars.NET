@@ -38,6 +38,8 @@ public static class IcebergKernelScan
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c>
     /// after the table's columns (tables of format version 3; Spark's metadata columns of those names).</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema (as the current
+    /// snapshot and branches always are) instead of its snapshot's.</param>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/>
     /// and <paramref name="asOf"/> is given.</exception>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
@@ -45,16 +47,17 @@ public static class IcebergKernelScan
     /// of a table of an earlier format version); a file read later, when the frame runs, fails with the same exception.</exception>
     public static LazyFrameHandle Scan(
         string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudArgs? cloud = null, bool includeRowLineage = false) =>
-        DualMode.Sync(ScanAsync(location, snapshotId, reference, asOf, includePathColumn, cloud, async: false, default, includeRowLineage));
+        string? includePathColumn = null, CloudArgs? cloud = null, bool includeRowLineage = false,
+        bool useCurrentSchema = false) =>
+        DualMode.Sync(ScanAsync(location, snapshotId, reference, asOf, includePathColumn, cloud, async: false, default, includeRowLineage, useCurrentSchema));
 
-    /// <inheritdoc cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool)"/>
+    /// <inheritdoc cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool, bool)"/>
     /// <param name="async">Whether the table's metadata and manifest list are read, and its scan planned, asynchronously
     /// (the schema of its first data file is read in place).</param>
     /// <param name="cancellationToken">Cancels the reads that make the frame; the frame's runs are not.</param>
     public static async ValueTask<LazyFrameHandle> ScanAsync(
         string location, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn, CloudArgs? cloud, bool async,
-        CancellationToken cancellationToken, bool includeRowLineage = false)
+        CancellationToken cancellationToken, bool includeRowLineage = false, bool useCurrentSchema = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         CheckOptions(snapshotId, reference, asOf, includePathColumn);
@@ -66,13 +69,13 @@ public static class IcebergKernelScan
             ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
             : new LocalFileSystem(root);
         return await ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
-            owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null).ConfigureAwait(false);
+            owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null, useCurrentSchema: useCurrentSchema).ConfigureAwait(false);
 
         string Resolve(string path) => StoragePaths.Combine(root, path);
     }
 
     /// <summary>
-    /// As <see cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool)"/>, over a table's storage
+    /// As <see cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool, bool)"/>, over a table's storage
     /// (metadata and manifests; read while the frame is made and as each run plans) and the paths its files are read
     /// at: <paramref name="resolve"/> gives the path of a file the metadata names (a local path or a URL of the store
     /// <paramref name="cloud"/> opens for the table's location).
@@ -83,18 +86,21 @@ public static class IcebergKernelScan
     /// <paramref name="metadataFile"/> (or find the current one).</param>
     /// <param name="hooks">Row-level operations: the data files a run may read, and what it planned.</param>
     /// <param name="planner">The catalog that plans the table's scans (server-side planning); null to plan them from the manifests.</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema.</param>
     internal static LazyFrameHandle Scan(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, Action<ScanReport>? reports = null,
-        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null) =>
+        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null,
+        bool useCurrentSchema = false) =>
         DualMode.Sync(ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, resolve, cloud, shown, async: false, default,
-            reports, owner, loaded, hooks, planner));
+            reports, owner, loaded, hooks, planner, useCurrentSchema));
 
-    /// <inheritdoc cref="Scan(IFileSystem, string?, long?, string?, DateTimeOffset?, string?, Func{string, string}, CloudArgs, string, Action{ScanReport}?, IDisposable?, TableMetadata?, ScanHooks?, IRemotePlanner?)"/>
+    /// <inheritdoc cref="Scan(IFileSystem, string?, long?, string?, DateTimeOffset?, string?, Func{string, string}, CloudArgs, string, Action{ScanReport}?, IDisposable?, TableMetadata?, ScanHooks?, IRemotePlanner?, bool)"/>
     internal static async ValueTask<LazyFrameHandle> ScanAsync(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, bool async, CancellationToken cancellationToken,
-        Action<ScanReport>? reports = null, IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null)
+        Action<ScanReport>? reports = null, IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null,
+        bool useCurrentSchema = false)
     {
         ManagedStorage? storage = null;
         IDisposable? probe = null;
@@ -107,8 +113,8 @@ public static class IcebergKernelScan
             CheckOptions(snapshotId, reference, asOf, includePathColumn);
             TableMetadata metadata = loaded ?? (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;
             // The snapshot and its manifest list: the manifests are read as runs need them.
-            TableScan scan = hooks?.Plan ?? await TableScan.PlanAsync(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()), planner,
-                async, cancellationToken).ConfigureAwait(false);
+            TableScan scan = hooks?.Plan ?? await TableScan.PlanAsync(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds(), useCurrentSchema),
+                planner, async, cancellationToken).ConfigureAwait(false);
             // The data files (and delete files) are read through a store of the bucket (or container) of each, opened as
             // they come (the first data file's, or the table location's, tells local files from buckets).
             ContentFile? first = await scan.FirstDataFileAsync(async, cancellationToken).ConfigureAwait(false);

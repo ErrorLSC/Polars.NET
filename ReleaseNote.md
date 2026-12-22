@@ -1,3 +1,15 @@
+# Polars.NET 1.3.0 Release Note (draft)
+
+## Apache Iceberg
+
+### New
+
+* `ScanIceberg`, `ScanIcebergAsync`, `ReadIceberg` and a REST catalog's `ScanTable`, `ScanTableAsync` and `ReadTable` (C# and F#) take `useCurrentSchema`: a snapshot id, a tag or a time is read in the table's current schema, as a branch is, instead of its snapshot's. A column renamed since comes back under its new name, a widened one in its wide type, one added since as its initial default or null; one dropped since is not read. Filters name the columns as they are today. The default is unchanged.
+
+### Changed
+
+* The new optional parameter changes the signatures of these methods: code compiles as before (a `cancellationToken` passed by position needs its name), assemblies built against 1.2 must be rebuilt.
+
 # Polars.NET 1.2.1 Release Note
 
 ![icon](assets/icon_lite.png)

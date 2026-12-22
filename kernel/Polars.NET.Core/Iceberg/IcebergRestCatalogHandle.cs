@@ -161,24 +161,25 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <summary>
     /// Scans a table of the catalog: loaded by the catalog (its metadata as the catalog sends it), its files read with
     /// <paramref name="cloud"/>'s settings under the catalog's (vended credentials win), as
-    /// <see cref="IcebergKernelScan.Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool)"/> reads a table at a path.
+    /// <see cref="IcebergKernelScan.Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool, bool)"/> reads a table at a path.
     /// </summary>
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c>
     /// after the table's columns (before the path column); tables of format version 3 only.</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema instead of its snapshot's.</param>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The table cannot be read (restricted reads, remote signing, a snapshot it
     /// lacks, a file it cannot read, a scan the catalog failed to plan).</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public LazyFrameHandle Scan(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn,
-        bool includeRowLineage, CloudArgs? cloud) =>
-        DualMode.Sync(ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloud, async: false, default));
+        bool includeRowLineage, CloudArgs? cloud, bool useCurrentSchema = false) =>
+        DualMode.Sync(ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloud, async: false, default, useCurrentSchema));
 
     /// <inheritdoc cref="Scan"/>
     /// <param name="async">Whether the table is loaded, and its scan planned, asynchronously (the schema of its first data
     /// file is read in place).</param>
     /// <param name="cancellationToken">Cancels the calls that make the frame; the frame's runs are not.</param>
     public async ValueTask<LazyFrameHandle> ScanAsync(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, bool includeRowLineage, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        string? includePathColumn, bool includeRowLineage, CloudArgs? cloud, bool async, CancellationToken cancellationToken, bool useCurrentSchema = false)
     {
         IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
         loaded.CheckReadable();
@@ -192,7 +193,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         ServerPlanning? planning = loaded.PlansOnServer ? new ServerPlanning(_client, ns, table, loaded, chosenFor) : null;
         if (planning is not null)
         {
-            (Snapshot? snapshot, bool ownSchema) = TableScan.Choose(loaded.Metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
+            // The same choice as the scan's below: it finds this plan kept.
+            (Snapshot? snapshot, bool ownSchema) = TableScan.Choose(loaded.Metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds(), useCurrentSchema));
             if (snapshot is not null)
                 await planning.Planner.PlanAsync(loaded.Metadata, snapshot.SnapshotId, ownSchema, null, async, cancellationToken).ConfigureAwait(false);
             if (storage.Credentials is null && planning.First is { } first) storage = IcebergFileIO.For(loaded.Config, first, chosenFor, loaded.Name);
@@ -205,7 +207,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             : new LocalFileSystem(location);
         return await IcebergKernelScan.ScanAsync(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
             async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner,
-            hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null).ConfigureAwait(false);
+            hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null, useCurrentSchema: useCurrentSchema).ConfigureAwait(false);
 
         string Resolve(string path) => StoragePaths.Combine(location, path);
     }

@@ -694,3 +694,22 @@ let ``Column defaults: added with a column, changed and removed; rows lacking th
     // A required column needs a default.
     let refused = Assert.Throws<IcebergException>(fun () -> Iceberg.AddColumns(table, [ IcebergNewColumn("Other", DataType.Int32, required = true) ]))
     Assert.Contains("is to be required, and has no default value", refused.Message)
+
+[<Fact>]
+let ``useCurrentSchema reads a tag in the table's current schema`` () =
+    use dir = new TempDirectory("iceberg-fs-current-schema-")
+    let table = dir.Path
+    use first = frame [ reading 1L "eu"; reading 2L "us" ]
+    first.WriteIceberg table
+    Iceberg.CreateTag(table, "v1")
+    Iceberg.RenameColumn(table, "Region", "Area")
+    let columns (df: DataFrame) =
+        use df = df
+        df.Columns
+    let was, now = [| "Id"; "Region"; "Day"; "Ts" |], [| "Id"; "Area"; "Day"; "Ts" |]
+    Assert.Equal<string[]>(was, columns (DataFrame.ReadIceberg(table, reference = "v1")))
+    Assert.Equal<string[]>(now, columns (DataFrame.ReadIceberg(table, reference = "v1", useCurrentSchema = true)))
+    use lf = LazyFrame.ScanIcebergAsync(table, reference = "v1", useCurrentSchema = true).GetAwaiter().GetResult()
+    use df = lf.Filter(pl.col "Area" .== pl.lit "us").Collect()
+    Assert.Equal<string[]>(now, df.Columns)
+    Assert.Equal(1L, df.Height)

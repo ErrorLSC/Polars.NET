@@ -294,7 +294,7 @@ let read = DataFrame.ReadIceberg "./lake/events" // Payload: arrow.parquet.varia
 
 ## 2. Time Travel
 
-Every commit to an Iceberg table adds a snapshot. A scan reads the current one, or the one asked for: by its id (`snapshotId`), by a branch or tag (`reference`), or the snapshot that was current at a time (`asOf`). A branch is read in the table's current schema; a tag, a snapshot id and a time in the schema of their snapshot.
+Every commit to an Iceberg table adds a snapshot. A scan reads the current one, or the one asked for: by its id (`snapshotId`), by a branch or tag (`reference`), or the snapshot that was current at a time (`asOf`). A branch is read in the table's current schema; a tag, a snapshot id and a time in the schema of their snapshot, unless `useCurrentSchema` asks for the current one.
 
 ::: code-group
 
@@ -313,6 +313,9 @@ var asOf = DataFrame.ReadIceberg("./lake/readings", asOf: firstCommitted);
 
 // 3. By branch or tag
 var main = DataFrame.ReadIceberg("./lake/readings", reference: "main");
+
+// 4. An old snapshot under the columns' names and types of today
+var inCurrentSchema = DataFrame.ReadIceberg("./lake/readings", snapshotId: first, useCurrentSchema: true);
 ```
 
 ```fsharp [F# (Pipeline)]
@@ -331,9 +334,24 @@ let asOf = DataFrame.ReadIceberg("./lake/readings", asOf = firstCommitted)
 
 // 3. By branch or tag
 let main = DataFrame.ReadIceberg("./lake/readings", reference = "main")
+
+// 4. An old snapshot under the columns' names and types of today
+let inCurrentSchema = DataFrame.ReadIceberg("./lake/readings", snapshotId = first, useCurrentSchema = true)
 ```
 
 :::
+
+**An old snapshot in the current schema.** `useCurrentSchema` (on `ScanIceberg`, `ReadIceberg` and a REST catalog's `ScanTable` and `ReadTable`) reads a snapshot id, a tag or a time as a branch is read: the snapshot's rows, its deletes applied, in the table's schema of today. Columns are matched by their field ids, so:
+
+| Changed since the snapshot | Read as |
+| :--- | :--- |
+| Renamed (nested fields too) | the new name |
+| Widened | the wide type |
+| Added | its initial default, else null |
+| Dropped | not read, although the old files hold it |
+| Dropped, and added again under the same name | another column: its initial default or null, not the old values |
+
+Filters, LINQ and SQL over the scan name the columns as they are today, and prune the snapshot's files by them. The current snapshot and branches are read so anyway: the option changes nothing for them.
 
 ### Branches & tags
 

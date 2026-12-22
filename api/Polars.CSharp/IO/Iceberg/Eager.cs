@@ -8,7 +8,7 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// <summary>
     /// Read an Apache Iceberg table into a new DataFrame.
     /// </summary>
-    /// <inheritdoc cref="LazyFrame.ScanIceberg(string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?)"/>
+    /// <inheritdoc cref="LazyFrame.ScanIceberg(string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?, bool)"/>
     public static DataFrame ReadIceberg(
         string location,
         long? snapshotId = null,
@@ -16,9 +16,10 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
         DateTimeOffset? asOf = null,
         string? includePathColumn = null,
         bool includeRowLineage = false,
-        CloudOptions? cloudOptions = null)
+        CloudOptions? cloudOptions = null,
+        bool useCurrentSchema = false)
     {
-        using var lf = LazyFrame.ScanIceberg(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions);
+        using var lf = LazyFrame.ScanIceberg(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, useCurrentSchema);
         return lf.CollectEagerRead();
     }
 

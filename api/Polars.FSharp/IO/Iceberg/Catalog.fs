@@ -1336,28 +1336,37 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// Scans a table of the catalog into a LazyFrame, as LazyFrame.ScanIceberg scans a table at a path: the catalog sends
     /// the table's metadata, and its files are read with the storage settings and credentials the catalog vends, laid
     /// over the cloud options (a key the catalog sends replaces the key of exactly the same spelling).
+    /// With useCurrentSchema, a snapshot, a tag or a time is read in the table's current schema instead of its snapshot's
+    /// (see LazyFrame.ScanIceberg).
     /// </summary>
     member this.ScanTable(ns: string array, table: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string,
-        ?includeRowLineage: bool, ?cloudOptions: CloudOptions) : LazyFrame =
+        ?includeRowLineage: bool, ?cloudOptions: CloudOptions, ?useCurrentSchema: bool) : LazyFrame =
         this.ScanTableCore(false, CancellationToken.None, ns, table, ?snapshotId = snapshotId, ?reference = reference, ?asOf = asOf,
-            ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+            ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions,
+            ?useCurrentSchema = useCurrentSchema).GetAwaiter().GetResult()
 
     /// <summary>
     /// Scans a table of the catalog into a LazyFrame, as LazyFrame.ScanIceberg scans a table at a path: the catalog sends
     /// the table's metadata, and its files are read with the storage settings and credentials the catalog vends, laid
     /// over the cloud options (a key the catalog sends replaces the key of exactly the same spelling).
+    /// With useCurrentSchema, a snapshot, a tag or a time is read in the table's current schema instead of its snapshot's
+    /// (see LazyFrame.ScanIceberg).
     /// </summary>
     member this.ScanTableAsync(ns: string array, table: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset,
-        ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions, ?useCurrentSchema: bool,
+        ?cancellationToken: CancellationToken) =
         this.ScanTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?snapshotId = snapshotId, ?reference = reference,
-            ?asOf = asOf, ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions)
+            ?asOf = asOf, ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions,
+            ?useCurrentSchema = useCurrentSchema)
 
     member internal this.ScanTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, ?snapshotId: int64,
-        ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions) : Task<LazyFrame> =
+        ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions,
+        ?useCurrentSchema: bool) : Task<LazyFrame> =
         task {
             let! __r1 = handle.ScanAsync(
                             ns, table, Option.toNullable snapshotId, Option.toObj reference, Option.toNullable asOf, Option.toObj includePathColumn,
-                            defaultArg includeRowLineage false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken).ConfigureAwait(false)
+                            defaultArg includeRowLineage false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
+                            useCurrentSchema = defaultArg useCurrentSchema false).ConfigureAwait(false)
             let h =
                 __r1
             return new LazyFrame(h)
@@ -1372,12 +1381,13 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         ?asOf: DateTimeOffset,
         ?includePathColumn: string,
         ?includeRowLineage: bool,
-        ?cloudOptions: CloudOptions
+        ?cloudOptions: CloudOptions,
+        ?useCurrentSchema: bool
     ) : DataFrame =
         use lf =
             this.ScanTable(
                 ns, table, ?snapshotId = snapshotId, ?reference = reference, ?asOf = asOf, ?includePathColumn = includePathColumn,
-                ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions)
+                ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions, ?useCurrentSchema = useCurrentSchema)
         lf.CollectEagerRead()
 
     /// <summary>What the table's current metadata tells about it, as the catalog sends it (no data file is read).</summary>

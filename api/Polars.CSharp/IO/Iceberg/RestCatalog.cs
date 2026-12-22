@@ -249,16 +249,21 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Storage settings under the catalog's (for example an endpoint or credentials the
     /// catalog does not vend).</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema instead of its
+    /// snapshot's: the snapshot's rows under the columns' names and types of today (a renamed column by its new name, one
+    /// added since as its initial default or null, a widened one in its wide type; one dropped since is not read, also
+    /// when a column of the same name was added again). A filter names the columns so too. No effect on the current
+    /// snapshot and branches, which are always read so.</param>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/> and <paramref name="asOf"/> is given.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table cannot be read (reads the catalog
     /// restricts, scans it plans itself, a snapshot it lacks, a file that cannot be read).</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public LazyFrame ScanTable(string[] ns, string table, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: false, default));
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, bool useCurrentSchema = false) =>
+        DualMode.Sync(ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, useCurrentSchema, async: false, default));
 
-    /// <inheritdoc cref="ScanTable(string[], string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?)"/>
+    /// <inheritdoc cref="ScanTable(string[], string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?, bool)"/>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="snapshotId">The snapshot to read; null for the current one.</param>
@@ -268,15 +273,21 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Storage settings under the catalog's (for example an endpoint or credentials the
     /// catalog does not vend).</param>
+    /// <param name="useCurrentSchema">Reads a snapshot, a tag or a time in the table's current schema instead of its
+    /// snapshot's: the snapshot's rows under the columns' names and types of today (a renamed column by its new name, one
+    /// added since as its initial default or null, a widened one in its wide type; one dropped since is not read, also
+    /// when a column of the same name was added again). A filter names the columns so too. No effect on the current
+    /// snapshot and branches, which are always read so.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     public Task<LazyFrame> ScanTableAsync(string[] ns, string table, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: true, cancellationToken).AsTask();
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, bool useCurrentSchema = false,
+        CancellationToken cancellationToken = default) =>
+        ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, useCurrentSchema, async: true, cancellationToken).AsTask();
 
     internal async ValueTask<LazyFrame> ScanTableCore(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, bool includeRowLineage, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        string? includePathColumn, bool includeRowLineage, CloudOptions? cloudOptions, bool useCurrentSchema, bool async, CancellationToken cancellationToken) =>
         new(await _handle.ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, CloudOptions.ToCloudArgs(cloudOptions),
-            async, cancellationToken).ConfigureAwait(false));
+            async, cancellationToken, useCurrentSchema).ConfigureAwait(false));
 
     /// <summary>Reads a table of the catalog into a new DataFrame.</summary>
     /// <inheritdoc cref="ScanTable"/>
@@ -288,9 +299,10 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
         DateTimeOffset? asOf = null,
         string? includePathColumn = null,
         bool includeRowLineage = false,
-        CloudOptions? cloudOptions = null)
+        CloudOptions? cloudOptions = null,
+        bool useCurrentSchema = false)
     {
-        using LazyFrame lf = ScanTable(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions);
+        using LazyFrame lf = ScanTable(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, useCurrentSchema);
         return lf.CollectEagerRead();
     }
 

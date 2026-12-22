@@ -13,7 +13,12 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
 /// <summary>Which snapshot a scan reads: the current one (all null), one by id, a branch's or tag's, or the one current at a time.</summary>
-internal sealed record SnapshotSelector(long? SnapshotId = null, string? Reference = null, long? AsOfMs = null)
+/// <param name="SnapshotId">The snapshot's id.</param>
+/// <param name="Reference">The branch or tag.</param>
+/// <param name="AsOfMs">The time (milliseconds since the epoch).</param>
+/// <param name="CurrentSchema">Whether a snapshot, a tag or a time is read in the table's current schema, as branches
+/// always are (false: in its snapshot's).</param>
+internal sealed record SnapshotSelector(long? SnapshotId = null, string? Reference = null, long? AsOfMs = null, bool CurrentSchema = false)
 {
     public static readonly SnapshotSelector Current = new();
 }
@@ -90,8 +95,8 @@ internal sealed class TableScan
     public Snapshot? Snapshot { get; }
 
     /// <summary>
-    /// The schema the rows are read in: the snapshot's for a snapshot, a tag or a time (its rows as they were), the
-    /// table's current one for the current snapshot and branches.
+    /// The schema the rows are read in: the snapshot's for a snapshot, a tag or a time (its rows as they were) unless
+    /// the current one is asked for, the table's current one for the current snapshot and branches.
     /// </summary>
     public IcebergSchema Schema { get; }
 
@@ -212,13 +217,13 @@ internal sealed class TableScan
         int given = (selector.SnapshotId is null ? 0 : 1) + (selector.Reference is null ? 0 : 1) + (selector.AsOfMs is null ? 0 : 1);
         if (given > 1) throw new ArgumentException("Give at most one of a snapshot id, a branch or tag, and a time.", nameof(selector));
         if (selector.SnapshotId is long id)
-            return (metadata.FindSnapshot(id) ?? throw new IcebergException($"The table has no snapshot {id} (it may have expired)."), true);
+            return (metadata.FindSnapshot(id) ?? throw new IcebergException($"The table has no snapshot {id} (it may have expired)."), !selector.CurrentSchema);
         if (selector.Reference is string name)
         {
             if (!metadata.Refs.TryGetValue(name, out SnapshotRef? reference))
                 throw new IcebergException($"The table has no branch or tag '{name}'; it has {string.Join(", ", metadata.Refs.Keys.Order().Select(k => $"'{k}'"))}.");
             Snapshot snapshot = metadata.FindSnapshot(reference.SnapshotId) ?? throw new IcebergException($"The {(reference.IsTag ? "tag" : "branch")} '{name}' names snapshot {reference.SnapshotId}, which the table does not keep.");
-            return (snapshot, reference.IsTag);
+            return (snapshot, reference.IsTag && !selector.CurrentSchema);
         }
         if (selector.AsOfMs is long at)
         {
@@ -233,7 +238,7 @@ internal sealed class TableScan
                 string first = metadata.SnapshotLog.Count > 0 ? $" (its first snapshot is from {DateTimeOffset.FromUnixTimeMilliseconds(metadata.SnapshotLog[0].TimestampMs):O})" : " (its snapshot log is empty)";
                 throw new IcebergException($"The table had no snapshot at {DateTimeOffset.FromUnixTimeMilliseconds(at):O}{first}.");
             }
-            return (metadata.FindSnapshot(found.SnapshotId) ?? throw new IcebergException($"Snapshot {found.SnapshotId}, current at that time, has expired."), true);
+            return (metadata.FindSnapshot(found.SnapshotId) ?? throw new IcebergException($"Snapshot {found.SnapshotId}, current at that time, has expired."), !selector.CurrentSchema);
         }
         return (metadata.CurrentSnapshot, false);
     }
