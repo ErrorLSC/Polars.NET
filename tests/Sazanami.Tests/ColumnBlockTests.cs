@@ -72,6 +72,13 @@ public unsafe class ColumnBlockTests
                 using ArrowBlocks back = new();
                 back.Open([batch.Column(0)], views: true);
                 AssertIs([.. left, .. kept], back.Block(0, 0, batch.Length, scratch));
+                // A batch appended as it is, after a block.
+                appender.Append([compact], kept.Length, scratch);
+                appender.Append(batch);
+                appender.Append(batch);
+                using RecordBatch twice = appender.Take();
+                back.Open([twice.Column(0)], views: true);
+                AssertIs([.. kept, .. left, .. kept, .. left, .. kept], back.Block(0, 0, twice.Length, scratch));
                 GC.KeepAlive(read);
 
                 (ColumnBlock, object?[]) Read(ArrowBlocks blocks)

@@ -41,4 +41,5 @@ kernel that must handle offsets, dictionaries and constants itself.
   `views: true` strings and binaries of every layout come as views, which is what `BlockKernels` works on.
 * Nothing is copied where the layout allows it; validity and booleans that do not start on a word are shifted into the
   scratch, as are dictionary indices of other widths.
-* **`BlockAppender`** always copies: the batch it gives owns its memory, whatever became of the blocks.
+* **`BlockAppender`** always copies: the batch it gives owns its memory, whatever became of the blocks. It takes whole
+  batches too.

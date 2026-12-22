@@ -341,6 +341,13 @@ internal sealed partial class KeyGroups : IDisposable
     {
         int group = Count;
         for (int c = 0; c < _stored.Length; c++) _stored[c].Append(group, in _batch[c], _at[c].At(row), _images[c].At(row));
+        return Added(hash, slot);
+    }
+
+    // The next group, its key stored already, into the table.
+    private int Added(ulong hash, int slot)
+    {
+        int group = Count;
         _groupHashes.Grow(group + 1, group);
         _groupHashes.At(group) = hash;
         _localOf.Grow(group + 1, group);

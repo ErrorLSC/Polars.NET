@@ -23,41 +23,24 @@ internal static class OrderedParallel
 
         static IEnumerable<TResult> Iterate(IEnumerable<TSource> source, Func<TSource, TResult> map, int window, Action<TResult>? dropped)
         {
-            var maps = new WorkGroup();
-            Queue<Work<TResult>> running = new(window);
             ExceptionDispatchInfo? failed = null;
             using IEnumerator<TSource> items = source.GetEnumerator();
+            // Every item taken is handed to its map, which owns it, also when the consumer stops.
+            using OrderedQueue<TResult> maps = new(window, dropped: dropped);
             bool more = true;
-            int open = 1;
-            try
+            while (true)
             {
-                while (true)
+                while (more && maps.HasRoom)
                 {
-                    while (more && running.Count < open)
+                    more = Next(items, ref failed);
+                    if (more)
                     {
-                        more = Next(items, ref failed);
-                        if (more)
-                        {
-                            TSource item = items.Current;
-                            running.Enqueue(maps.Fork(() => map(item)));
-                        }
+                        TSource item = items.Current;
+                        maps.Fork(() => map(item));
                     }
-                    if (running.Count == 0) break;
-                    // In order: the next result made here when no helper has started it (none of those after it run
-                    // meanwhile: they would hold the consumer past the moment its result is done).
-                    yield return maps.Join(running.Dequeue(), help: false);
-                    open = Math.Min(window, 2 * open);
                 }
-            }
-            finally
-            {
-                // Every item taken is handed to its map (which owns it): those not started are run here, their results
-                // dropped with those of the maps running.
-                foreach (Work<TResult> work in running)
-                {
-                    maps.Wait(work, help: false);
-                    if (dropped is not null && work.Failure is null) dropped(work.Result);
-                }
+                if (maps.Count == 0) break;
+                yield return DualMode.Sync(maps.TakeAsync(async: false));
             }
             failed?.Throw();
         }

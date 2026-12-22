@@ -305,14 +305,22 @@ internal sealed class StoredKeys : IDisposable
     /// Stores group <paramref name="group"/>'s key: value <paramref name="at"/> of the batch column (-1: null), whose
     /// image is <paramref name="image"/>.
     /// </summary>
-    public void Append(int group, in BatchKey key, int at, UInt128 image)
+    public void Append(int group, in BatchKey key, int at, UInt128 image) =>
+        Append(group, at < 0, image, Kind != KeyKind.Bytes || at < 0 ? default : key.Bytes(at));
+
+    /// <summary>Stores group <paramref name="group"/>'s key: that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
+    public void Append(int group, StoredKeys other, int from) => Append(group, other._nulls.At(from) != 0, other._images.At(from), other.Bytes(from));
+
+    // The bytes of a group's key; none but for byte strings.
+    private ReadOnlySpan<byte> Bytes(int group) => Kind != KeyKind.Bytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
+
+    private void Append(int group, bool isNull, UInt128 image, ReadOnlySpan<byte> bytes)
     {
         _nulls.Grow(group + 1, group);
-        _nulls.At(group) = at < 0 ? (byte)1 : (byte)0;
+        _nulls.At(group) = isNull ? (byte)1 : (byte)0;
         _images.Grow(group + 1, group);
         _images.At(group) = image;
         if (Kind != KeyKind.Bytes) return;
-        ReadOnlySpan<byte> bytes = at < 0 ? default : key.Bytes(at);
         if (bytes.Length > System.Array.MaxLength - _arenaLength) throw new NotSupportedException($"The distinct {Family!.Name} keys to group by take more than 2 GB together.");
         int end = _arenaLength + bytes.Length;
         _arena.Grow(end, _arenaLength);
@@ -333,7 +341,16 @@ internal sealed class StoredKeys : IDisposable
         if (at < 0 || isNull) return at < 0 && isNull;
         if (_images.At(group) != image) return false;
         if (Kind != KeyKind.Bytes || KeyImage.Whole(image)) return true;
-        return _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group)).SequenceEqual(key.Bytes(at));
+        return Bytes(group).SequenceEqual(key.Bytes(at));
+    }
+
+    /// <summary>Whether group <paramref name="group"/>'s key is that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
+    public bool Matches(int group, StoredKeys other, int from)
+    {
+        bool isNull = _nulls.At(group) != 0;
+        if (isNull || other._nulls.At(from) != 0) return isNull && other._nulls.At(from) != 0;
+        UInt128 image = _images.At(group);
+        return image == other._images.At(from) && (Kind != KeyKind.Bytes || KeyImage.Whole(image) || Bytes(group).SequenceEqual(other.Bytes(from)));
     }
 
     /// <summary>

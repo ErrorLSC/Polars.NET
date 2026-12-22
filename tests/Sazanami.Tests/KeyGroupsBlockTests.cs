@@ -46,7 +46,7 @@ public sealed class KeyGroupsBlockTests
             Random random = new(round);
             string[] names = [.. Names.OrderBy(_ => random.Next()).Take(random.Next(1, 4))];
             int distinct = random.Next(4) switch { 0 => 3, 1 => 100, 2 => 1000, _ => 6000 }, longest = random.Next(3) switch { 0 => 3, 1 => 7, _ => 30 };
-            using KeyGroups groups = new(names.Length);
+            using KeyGroups groups = new(names.Length), apart = new(names.Length);
             using ArrowBlocks blocks = new();
             using BlockScratch scratch = new();
             Dictionary<object?[], int> expected = new(new Same());
@@ -67,7 +67,16 @@ public sealed class KeyGroupsBlockTests
                 ColumnBlock[] keys = [.. Enumerable.Range(0, names.Length).Select(c => blocks.Block(c, 0, rows.Length, scratch))];
                 storages = [.. types.Select(static t => t is FixedSizeBinaryType and not Decimal128Type ? StorageType.Views : StorageTypes.Of(t))];
                 var ids = new int[rows.Length];
-                groups.Assign(keys, types, ids, scratch);
+                // Rows grouped apart, then taken in, are numbered as they would have been here; a table is used again.
+                if (random.Next(2) == 0) groups.Assign(keys, types, ids, scratch);
+                else
+                {
+                    apart.Clear();
+                    apart.Assign(keys, types, ids, scratch);
+                    var here = new int[apart.Count];
+                    groups.Merge(apart, here);
+                    for (int i = 0; i < ids.Length; i++) ids[i] = here[ids[i]];
+                }
                 for (int i = 0; i < rows.Length; i++)
                 {
                     object?[] key = [.. names.Select(n => Of(rows[i], n))];
@@ -159,5 +168,11 @@ public sealed class KeyGroupsBlockTests
         groups.Assign([nulls], [Int32Type.Default], ids, scratch);
         Assert.Equal([0, 0, 0], ids);
         Assert.Throws<ArgumentException>(() => groups.Assign([ColumnBlock.Nulls(3)], [Int64Type.Default], ids, scratch));
+        using KeyGroups others = new(1), pairs = new(2);
+        groups.Merge(others, []); // nothing there, of no type yet
+        others.Assign([nulls], [Int64Type.Default], ids, scratch);
+        Assert.Throws<ArgumentException>(() => groups.Merge(others, new int[1]));
+        Assert.Throws<ArgumentException>(() => groups.Merge(pairs, []));
+        Assert.Throws<ArgumentException>(() => groups.Merge(groups, []));
     }
 }

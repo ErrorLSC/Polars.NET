@@ -31,6 +31,7 @@ blocking entry point gets a case there.
 | One small reusable unit that a helper may take once, else its owner runs it | `ClaimedWork` |
 | Items run ahead of a consumer that takes the results in order | `OrderedWindow<T>` |
 | Units of many groups (files of a dataset) run ahead, taken in order | `OrderedUnits<TGroup, TResult>` |
+| Items run ahead of a consumer that finds them one by one (a source read as it goes) and takes the results in order | `OrderedQueue<T>` |
 | Map a sequence in parallel, results in source order | `OrderedParallel.Map` / `MapAsync` |
 | One implementation for the async API and the blocking API | `DualMode` (`Sync`, `Blocking` for sequences) |
 | The decode threads of one read shared by all its files | `DecodeThreads` |
@@ -62,7 +63,9 @@ group.
   the work on few things at once, their data in cache.
 * **`TryRun`** runs the item here if no one has started it.
 * **`WaitWithin`** runs it only on a free slot, else waits for a slot or for the helper.
-* **`JoinAsync`** never blocks: it runs the item when unstarted, else awaits it.
+* **`JoinAsync`** never blocks: it runs the item when unstarted, else awaits it (with `help: true`, after running the
+  group's other queued items).
+* **`joinersApart: true`** makes the budget the helpers' alone: a joiner runs items beside them, not counted.
 * **`Drop`** lets an item go: one never started is skipped, one running is waited for. Drop pending items before
   freeing memory they use.
 * **`For(from, to, maxDegreeOfParallelism, body)`**:
@@ -147,8 +150,14 @@ first belongs in a `WorkGroup` (Parquet and ORC page compression).
   * a group may find its units as it is read (`UnitGroup.FindAsync`);
   * failures come in order, and a group is freed once its last unit is taken;
   * the source is an `IUnitSource`, and it is dual-mode as the window is.
+* **`OrderedQueue<T>`** is for a consumer that makes the items itself, between one result and the next:
+  * it forks while `HasRoom`, then takes the oldest item's result with `TakeAsync(async)`, awaited or waited for as it
+    likes each time;
+  * `threads` counts the consumer in, so with one nothing runs beside it; `help: true` has it work on later items while
+    it waits (for a consumer that needs them all);
+  * every item forked runs; disposing it (never blocking on the pool, in either mode) drops the results left.
 * **`OrderedParallel.Map` / `MapAsync`** map a sequence with up to `window` maps ahead, results in source order:
-  * the blocking maps are `WorkGroup` items;
+  * the blocking maps are items of an `OrderedQueue`;
   * results dropped when the consumer stops go to `dropped`.
 
 ## DualMode

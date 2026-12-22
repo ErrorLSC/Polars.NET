@@ -12,6 +12,7 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | The group of each row of another batch, without adding keys (a probe, an anti-join's membership test) | `KeyGroups.Find(keys, nullsEqual, groups)` |
 | A batch's rows put in group order, from the ids `Assign` gives | `Ordering.CountingSort.Permutation`, then `Arrow.Compute.ArrowTake` |
 | Each row's group by columns given as column blocks, over all blocks (an aggregation); the keys of the groups as blocks | `KeyGroups.Assign(keys, types, groups, scratch)` / `KeyGroups.Keys` |
+| The keys of two tables put together (each filled by a thread) | `KeyGroups.Merge` |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
 
 The other types of the folder (`KeyKind`, `BatchKey`, `StoredKeys`, `KeyImage`, `KeyCodes`, the key readers) are how `KeyGroups`
@@ -35,6 +36,7 @@ reads and stores keys.
 * **`Assign(keys, types, groups, scratch)`** takes column blocks and gives each row's global group at once. Keys of a few
   bytes in all are looked up by a 64-bit code first (`KeyCodes`, which turns itself off for longer or many keys). A
   table takes blocks alone or arrays alone. **`Keys`** gives a column of the groups' keys as they were compared.
+* **`Merge(other, groups)`** takes in another table's keys by the hashes it kept, and tells each of its groups' id here.
 * **Columns keep their first batch's kind and type.** A later batch may change a string or binary column's layout
   (plain, large, view) or send a dictionary of the same value type; another type throws `ArgumentException`. Nested
   types are not keys (`NotSupportedException`).

@@ -10,7 +10,7 @@ namespace Kaminari.Sazanami.Blocks;
 
 /// <summary>
 /// Rows given as <see cref="ColumnBlock"/>s gathered into Arrow batches of a schema: each block is copied (its memory may
-/// go once <see cref="Append"/> returns), <see cref="Take"/> gives the rows appended over memory of their own. Not
+/// go once an append returns), <see cref="Take"/> gives the rows appended over memory of their own. Not
 /// thread-safe.
 /// </summary>
 internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
@@ -18,6 +18,8 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
     private readonly Schema _schema;
     private readonly NativeStructBuilder _rows;
     private readonly Column[] _columns;
+    private ArrowBlocks? _read; // of the batches appended
+    private BlockScratch? _scratch;
 
     /// <exception cref="ArgumentException">A column is of a type no block holds.</exception>
     public BlockAppender(Schema schema)
@@ -27,6 +29,8 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
         _rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
         _columns = [.. _rows.Children.Select(Column.For)];
     }
+
+    public Schema Schema => _schema;
 
     /// <summary>The rows appended since the last <see cref="Take"/>.</summary>
     public long Rows => _rows.Length;
@@ -43,10 +47,34 @@ internal sealed unsafe class BlockAppender : IBlockSink, IDisposable
         _rows.EndStructs(length);
     }
 
+    /// <summary>Appends the rows of a batch whose columns are of the schema's types, which stays the caller's.</summary>
+    public void Append(RecordBatch batch)
+    {
+        _read ??= new();
+        _scratch ??= new();
+        _read.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+        try
+        {
+            Span<ColumnBlock> columns = _scratch.Rent<ColumnBlock>(batch.ColumnCount);
+            for (int c = 0; c < columns.Length; c++) columns[c] = _read.Block(c, 0, batch.Length, _scratch);
+            Append(columns, batch.Length, _scratch);
+        }
+        finally
+        {
+            _read.Open([]); // lets go of the batch
+            _scratch.Reset();
+        }
+    }
+
     /// <summary>The rows appended as a batch of the schema (the appender starts empty again).</summary>
     public RecordBatch Take() => _rows.ExportBatch(_schema);
 
-    public void Dispose() => _rows.Dispose();
+    public void Dispose()
+    {
+        _rows.Dispose();
+        _read?.Dispose();
+        _scratch?.Dispose();
+    }
 
     private abstract class Column(StorageType storage)
     {

@@ -32,7 +32,8 @@ namespace Kaminari.Sazanami.Concurrency;
 /// those, and their helpers make way for it between their items. Otherwise a helper draining the finer items keeps its
 /// slot until they are all done, and the window's next unit, its helper refused, starts only when the consumer reaches it.
 /// </param>
-internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false, bool units = false) : IThreadPoolWorkItem
+/// <param name="joinersApart">Whether the budget is the helpers' alone: a thread that joins runs items beside them, not counted.</param>
+internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false, bool units = false, bool joinersApart = false) : IThreadPoolWorkItem
 {
     // Entries: an item and the run it was forked for (a reused item's entries of earlier runs never claim a later one).
     // Unordered, as forked; ordered, by order then as forked, under a lock.
@@ -279,7 +280,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false,
     // slot of the budget already: it works for it as it is, a unit of a read decoding its columns, say).
     private void RunCounted(Work work)
     {
-        using WorkBudget.Holding holding = budget?.Hold() ?? default;
+        using WorkBudget.Holding holding = joinersApart ? default : budget?.Hold() ?? default;
         work.Run();
     }
 
@@ -388,12 +389,17 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false,
 
     /// <summary>
     /// For asynchronous callers: the item run on this thread when no one has started it, else awaited (never waited
-    /// for blocking, never helped with); its failure rethrown.
+    /// for blocking); its failure rethrown. With <paramref name="help"/> the group's other items are run here meanwhile,
+    /// oldest first, before it is awaited.
     /// </summary>
-    public async ValueTask<T> JoinAsync<T>(Work<T> work)
+    public async ValueTask<T> JoinAsync<T>(Work<T> work, bool help = false)
     {
         if (work.TryClaim()) RunCounted(work);
-        else await work.Done.ConfigureAwait(false);
+        else
+        {
+            while (help && !work.IsDone && RunNextCounted()) { }
+            await work.Done.ConfigureAwait(false);
+        }
         return work.Result;
     }
 

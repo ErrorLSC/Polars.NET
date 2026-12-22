@@ -41,6 +41,48 @@ internal sealed partial class KeyGroups
         _codes.Learn(groups);
     }
 
+    /// <summary>
+    /// Takes in the keys of <paramref name="other"/>, which had the same columns: <paramref name="groups"/> receives, for
+    /// each of its groups, the group its key has here (new keys numbered on, in the order it has them). Nothing is hashed again.
+    /// </summary>
+    /// <exception cref="ArgumentException">Columns of another count, kind or type.</exception>
+    public void Merge(KeyGroups other, Span<int> groups)
+    {
+        if (other._stored.Length != _stored.Length) throw new ArgumentException($"Keys of {other._stored.Length} columns; the groups take {_stored.Length}.", nameof(other));
+        if (groups.Length != other.Count) throw new ArgumentException($"{groups.Length} groups for {other.Count} keys.", nameof(groups));
+        if (other.Count == 0) return;
+        for (int c = 0; c < _stored.Length; c++) Match(c, other._stored[c].Kind, other._stored[c].Family!, other._stored[c].Family!);
+        for (int from = 0; from < groups.Length; from++)
+        {
+            ulong hash = other._groupHashes.At(from);
+            int mask = _slotCount - 1;
+            for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
+            {
+                int entry = _slots.At(slot);
+                if (entry == 0)
+                {
+                    for (int c = 0; c < _stored.Length; c++) _stored[c].Append(Count, other._stored[c], from);
+                    groups[from] = Added(hash, slot);
+                    break;
+                }
+                if (_groupHashes.At(entry - 1) == hash && Matches(entry - 1, other, from))
+                {
+                    groups[from] = entry - 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    private bool Matches(int group, KeyGroups other, int from)
+    {
+        for (int c = 0; c < _stored.Length; c++)
+        {
+            if (!_stored[c].Matches(group, other._stored[c], from)) return false;
+        }
+        return true;
+    }
+
     /// <summary>Column <paramref name="column"/> of the keys of <paramref name="count"/> groups from <paramref name="first"/> on (see <see cref="StoredKeys.Read"/>).</summary>
     public ColumnBlock Keys(int column, int first, int count, StorageType storage, BlockScratch scratch) => _stored[column].Read(first, count, storage, scratch);
 
@@ -49,12 +91,18 @@ internal sealed partial class KeyGroups
         KeyKind kind = KeyKinds.Of(type, out IArrowType family);
         // Blocks hold binaries of every width as views, where arrays have those of a number's width as numbers.
         if (ValueTypes.IsBytes(type)) kind = KeyKind.Bytes;
+        Match(c, kind, family, type);
+        // A source may give a column of any type as nulls.
+        BatchKey.Prepare(ref _batch[c], block, block.Storage == StorageType.Null ? KeyKind.Null : kind);
+    }
+
+    // The column keeps the kind and type it was first given.
+    private void Match(int c, KeyKind kind, IArrowType family, IArrowType type)
+    {
         StoredKeys stored = _stored[c];
         if (stored.Family is null) stored.Start(kind, family);
         else if (stored.Kind != kind || !ArrowTypes.SameType(stored.Family, family))
             throw new ArgumentException($"Key column {c} holds {ArrowTypes.Describe(type)}; its first block held {ArrowTypes.Describe(stored.Family)}.");
-        // A source may give a column of any type as nulls.
-        BatchKey.Prepare(ref _batch[c], block, block.Storage == StorageType.Null ? KeyKind.Null : kind);
     }
 
     /// <summary>The group of row <paramref name="row"/> of the columns prepared, added when it is new.</summary>
