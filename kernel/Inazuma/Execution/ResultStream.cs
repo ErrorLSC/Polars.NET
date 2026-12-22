@@ -1,16 +1,21 @@
+using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Kaminari.Sazanami.Blocks;
 
 namespace Kaminari.Inazuma.Execution;
 
-/// <summary>One run of a query, pulled batch by batch: the rows in plan order. The caller disposes the batches it is given.</summary>
+/// <summary>
+/// One run of a query, pulled batch by batch: the rows in plan order. The caller disposes the batches it is given. A read
+/// that failed or was cancelled ends the run: the rows it was at are lost, so every later read fails as it did.
+/// </summary>
 internal sealed class ResultStream(Pipeline pipeline, Schema schema, EngineOptions options) : IArrowArrayStream
 {
     private readonly Worker _worker = new(pipeline, options);
     private readonly BlockAppender _result = new(schema);
     private IArrowArrayStream? _source;
     private RecordBatch? _batch;
+    private ExceptionDispatchInfo? _failure;
     private bool _disposed;
 
     public Schema Schema => schema;
@@ -18,6 +23,21 @@ internal sealed class ResultStream(Pipeline pipeline, Schema schema, EngineOptio
     public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _failure?.Throw();
+        try
+        {
+            return await ReadNextAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            _failure = ExceptionDispatchInfo.Capture(e);
+            CloseSource();
+            throw;
+        }
+    }
+
+    private async ValueTask<RecordBatch?> ReadNextAsync(CancellationToken cancellationToken)
+    {
         while (_result.Rows < options.BatchRows && !_worker.Finished)
         {
             cancellationToken.ThrowIfCancellationRequested();

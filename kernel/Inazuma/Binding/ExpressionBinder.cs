@@ -131,10 +131,8 @@ internal sealed class ExpressionBinder(List<string> unsupported)
     }
 
     /// <summary>What an expression lowers to: a predicate, or a number.</summary>
-    private sealed record Lowered(PredicateProgram? Predicate, ValueProgram? Value, int[] Inputs)
+    private sealed record Lowered(PredicateProgram? Predicate, ValueProgram? Value, int[] Inputs, IArrowType Type)
     {
-        public IArrowType Type => Value?.Type ?? BooleanType.Default;
-
         public Step Step(int target) => Predicate is not null ? new PredicateStep(target, Predicate) : new ValueStepOf(target, Value!, Inputs);
     }
 
@@ -150,10 +148,13 @@ internal sealed class ExpressionBinder(List<string> unsupported)
         {
             if (FilterLowering.tryPredicate(schema, e) is not { } predicate) return null;
             int[] inputs = Inputs(predicate.Columns);
-            return new(new PredicateProgram(predicate, inputs, _predicates++), null, inputs);
+            return new(new PredicateProgram(predicate, inputs, _predicates++), null, inputs, BooleanType.Default);
         }
         var (value, columns) = FilterLowering.tryValue(schema, e);
-        return value is null ? null : new(null, value, Inputs(columns));
+        if (value is null) return null;
+        // A decimal cast to more digits is stored as it was: the program has the operand's type, the register the cast's.
+        IArrowType stored = type is LogicalType.Arrow { arrowType: Decimal128Type declared } && ValueTypes.Same(declared, value.Type) ? declared : value.Type;
+        return new(null, value, Inputs(columns), stored);
 
         void Collect(ScalarExpr part)
         {
@@ -211,6 +212,7 @@ internal sealed class ExpressionBinder(List<string> unsupported)
         int operand = Number(c.name);
         IArrowType type = _registers[operand].Type;
         if (type is NullType && StorageTypes.TryOf(target) is not null) return Literal(LiteralValue.NewNull(cast.targetType), e, node);
+        if (type is Decimal128Type) return None; // to more digits it lowers; to fewer it checks each value
         return Common(type, target) is not null ? operand : None;
     }
 
@@ -237,9 +239,10 @@ internal sealed class ExpressionBinder(List<string> unsupported)
         return target;
     }
 
-    /// <summary>The type of a column whose values come from columns of two types: the one they share, or null when that takes a conversion.</summary>
+    /// <summary>The type of a column whose values come from columns of two types: the one they share (of decimals of one scale, the one of more digits), or null when that takes a conversion.</summary>
     private static IArrowType? Common(IArrowType a, IArrowType b) =>
         a is NullType ? b
+        : (a, b) is (Decimal128Type x, Decimal128Type y) && x.Scale == y.Scale ? (y.Precision > x.Precision ? b : a)
         : b is NullType || ValueTypes.Same(a, b) ? a
         : (a, b) is (StringType or StringViewType, StringType or StringViewType) or (BinaryType or BinaryViewType, BinaryType or BinaryViewType) ? a
         : null;

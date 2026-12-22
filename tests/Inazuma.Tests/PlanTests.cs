@@ -170,7 +170,11 @@ public sealed class PlanTests
     /// <summary>A source whose batches come over again <paramref name="times"/> times, counting what is asked of it.</summary>
     private sealed class Counting(IBatchSource source, int times) : IBatchSource
     {
-        public int Read, Closed;
+        public int Read, Closed, Asked;
+
+        /// <summary>The read that fails, once (the reads after it would give rows).</summary>
+        public int FailsAt { get; init; }
+
         public IReadOnlyList<int>? Columns;
         public string Name => source.Name;
         public LogicalSchema Schema => source.Schema;
@@ -190,6 +194,7 @@ public sealed class PlanTests
 
             public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
             {
+                if (++counting.Asked == counting.FailsAt) throw new IOException("the third read");
                 RecordBatch? batch = await _inner.ReadNextRecordBatchAsync(cancellationToken);
                 while (batch is null && --_left > 0) batch = await (_inner = source.Open(columns)).ReadNextRecordBatchAsync(cancellationToken);
                 if (batch is not null) counting.Read++;
@@ -310,6 +315,52 @@ public sealed class PlanTests
         Row[] rows = [new Row(1, null, null, null, null, null, null, null, true, null, null, null)];
         foreach (ScalarExpr predicate in (ScalarExpr[])[nothing, Lit(LiteralValue.NewNull(LogicalTypes.Boolean)), ScalarExpr.NewCoalesce(ListModule.OfArray([nothing, nothing]))])
             Assert.Empty(WithRows(new Random(3), rows, source => Tables.Run(LogicalPlan.NewFilter(Scan(), predicate), source)));
+    }
+
+    private static LogicalType Decimal(int precision, int scale) => LogicalType.NewArrow(new Decimal128Type(precision, scale));
+
+    /// <summary>Decimals of one scale chosen or cast to more digits have the type of more digits; a cast to fewer, which must check each value, is refused.</summary>
+    [Fact]
+    public void DecimalsOfOneScale_TakeTheTypeOfMoreDigits()
+    {
+        Schema schema = new([new Field("few", new Decimal128Type(3, 2), true), new Field("many", new Decimal128Type(20, 2), true)], null);
+        using NativeStructBuilder rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
+        ((NativeFixedWidthBuilder<Int128>)rows.Children[0]).AppendNull();
+        ((NativeFixedWidthBuilder<Int128>)rows.Children[1]).Append(9_999_999);
+        rows.EndStructs(1);
+        using RecordBatch batch = rows.ExportBatch(schema);
+        MemoryBatchSource source = new("decimals", schema, [batch]);
+        ScalarExpr few = Col("few"), many = Col("many"), isNull = ScalarExpr.NewUnary(UnaryOp.IsNull, few);
+        // Tables.Run compares each column's type with the inferred one.
+        Assert.Equal([99_999.99m, 99_999.99m, null, 99_999.99m], Tables.Run(Project(Scan(source.Schema),
+            ("coalesced", ScalarExpr.NewCoalesce(ListModule.OfArray([few, many]))), ("chosen", ScalarExpr.NewConditional(isNull, many, few)),
+            ("widened", ScalarExpr.NewCast(few, Decimal(9, 2), true)), ("wider", ScalarExpr.NewCast(many, Decimal(38, 2), false))), source).Single());
+        foreach (bool strict in (bool[])[false, true])
+        {
+            LogicalPlan narrowed = Project(Scan(source.Schema), ("x", ScalarExpr.NewCast(many, Decimal(3, 2), strict)));
+            Assert.Contains("CAST(col(\"many\")", Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(narrowed, [SourceBinding.NewTable(source)])).Message);
+        }
+    }
+
+    /// <summary>A read that failed or was cancelled lost its rows: the reads after it fail too, never going on with the rows behind.</summary>
+    [Fact]
+    public async Task AfterAReadThatFailed_NoRowsCome()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 10).Select(static i => new Row(i, null, null, null, null, null, null, null, null, null, null, null))];
+        List<RecordBatch> batches = Tables.Batches(new Random(5), rows);
+        MemoryBatchSource source = new("rows", batches[0].Schema, batches);
+        Counting failing = new(source, times: 5) { FailsAt = 3 };
+        using (IArrowArrayStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(failing)]).Execute())
+        {
+            for (int i = 0; i < 3; i++) Assert.Equal("the third read", (await Assert.ThrowsAsync<IOException>(async () => await stream.ReadNextRecordBatchAsync())).Message);
+            Assert.Equal(1, failing.Closed);
+        }
+        using (IArrowArrayStream stream = CompiledQuery.Create(Scan(), [SourceBinding.NewTable(source)]).Execute())
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.ReadNextRecordBatchAsync(new CancellationToken(true)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.ReadNextRecordBatchAsync());
+        }
+        foreach (RecordBatch batch in batches) batch.Dispose();
     }
 
     [Fact]
