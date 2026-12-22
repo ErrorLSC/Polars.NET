@@ -193,7 +193,7 @@ internal static unsafe class DecimalBlocks
     }
 
     // values × 10^shift (which no value leaves 128 bits by), rounded, and the bound of the results.
-    private static void Shift(Int128* values, Int128* target, int length, int shift, ref byte bound, int bits)
+    private static void Shift(Int128* values, Int128* target, int length, int shift, ref byte bound, int bits, bool awayFromZero = false)
     {
         if (shift > 0)
         {
@@ -202,8 +202,9 @@ internal static unsafe class DecimalBlocks
             return;
         }
         Int128 divisor = PowersOfTen.Int128s[-shift];
-        for (int i = 0; i < length; i++) target[i] = DecimalMath.Divide(values[i], divisor);
-        // 2^bits / 10^k is at most 2^(bits - DigitBits(k)); rounding half to even reaches a power of two, never passes it.
+        if (awayFromZero) for (int i = 0; i < length; i++) target[i] = DecimalMath.DivideAwayFromZero(values[i], divisor);
+        else for (int i = 0; i < length; i++) target[i] = DecimalMath.Divide(values[i], divisor);
+        // 2^bits / 10^k is at most 2^(bits - DigitBits(k)); rounding to the nearest reaches a power of two, never passes it.
         bound = (byte)Math.Max(1, bits - DigitBits(-shift));
     }
 
@@ -271,8 +272,11 @@ internal static unsafe class DecimalBlocks
 
     private static int Values(in ColumnBlock block) => block.Encoding == BlockEncoding.Constant ? 1 : block.Length;
 
-    /// <summary><paramref name="a"/> × 10^<paramref name="shift"/> (-38 to 38), rounded, of at most <paramref name="digits"/> digits.</summary>
-    public static ColumnBlock Rescale(ref ColumnBlock a, int shift, int digits, BlockScratch scratch, out ulong* failed)
+    /// <summary>
+    /// <paramref name="a"/> × 10^<paramref name="shift"/> (-38 to 38), rounded half to even, or
+    /// <paramref name="awayFromZero"/>, of at most <paramref name="digits"/> digits.
+    /// </summary>
+    public static ColumnBlock Rescale(ref ColumnBlock a, int shift, int digits, BlockScratch scratch, out ulong* failed, bool awayFromZero = false)
     {
         failed = null;
         if (!Load(ref a, scratch)) return ColumnBlock.Nulls(a.Length);
@@ -285,13 +289,13 @@ internal static unsafe class DecimalBlocks
         if (bits <= most)
         {
             result.Bound = (byte)bits;
-            Shift(values, target, count, shift, ref result.Bound, shift < 0 ? a.Bound : bits);
+            Shift(values, target, count, shift, ref result.Bound, shift < 0 ? a.Bound : bits, awayFromZero);
             return result;
         }
         for (int i = 0; i < count; i++)
         {
             target[i] = 0;
-            if (IsValid(result.Valid, i) && !DecimalMath.TryRescale(values[i], shift, digits, out target[i])) Fail(ref failed, i, count, scratch);
+            if (IsValid(result.Valid, i) && !DecimalMath.TryRescale(values[i], shift, digits, out target[i], awayFromZero)) Fail(ref failed, i, count, scratch);
         }
         Spread(a, ref failed, scratch);
         return result;

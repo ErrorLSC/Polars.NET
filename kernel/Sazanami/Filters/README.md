@@ -30,7 +30,7 @@ a vectorized comparison over a column, or a Bloom filter of your own.
 A `FilterNode` is true, false or null on each row (Kleene logic):
 
 * **Leaves test one column**, by its index in the program's `FilterColumn`s (a path of field names and an Arrow type):
-  `Compare`, `InList`, `StartsWith`, `EndsWith`, `Contains`, `IsNull`, `IsNan`, `BooleanColumn`. A leaf on a null value
+  `Compare`, `InList`, `StartsWith`, `EndsWith`, `Contains`, `Pieces` (LIKE with several pieces), `IsNull`, `IsNan`, `BooleanColumn`. A leaf on a null value
   is null, except `IsNull`, which is never null.
 * **Values are in the column's stored representation** (`Expressions.StoredScalar`): the builder of the tree maps
   literals onto the column, and `Create` refuses a value the column cannot hold exactly, or a test that does not fit

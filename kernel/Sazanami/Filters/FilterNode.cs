@@ -35,6 +35,13 @@ internal abstract record FilterNode
     /// <summary>Whether the column's bytes hold the pattern somewhere (an empty pattern: every value).</summary>
     public sealed record Contains(int Column, byte[] Pattern) : FilterNode;
 
+    /// <summary>
+    /// Whether the column's bytes hold the pieces one after another, anything between them: the first where they start
+    /// with <paramref name="AtStart"/>, the last where they end with <paramref name="AtEnd"/>; with
+    /// <paramref name="InLine"/> (then without the other two) all in one line, which a line feed ends.
+    /// </summary>
+    public sealed record Pieces(int Column, byte[][] Parts, bool AtStart, bool AtEnd, bool InLine) : FilterNode;
+
     /// <summary>Whether the column is null (never null itself).</summary>
     public sealed record IsNull(int Column) : FilterNode;
 

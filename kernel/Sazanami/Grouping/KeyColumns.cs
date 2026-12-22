@@ -416,6 +416,29 @@ internal sealed class StoredKeys : IDisposable
         }
     }
 
+    /// <summary>The keys of the groups <paramref name="order"/> names, each once, numbered anew in its order.</summary>
+    public void Reorder(ReadOnlySpan<int> order)
+    {
+        if (Kind == KeyKind.Bytes)
+        {
+            using NativeArray<byte> bytes = new(Math.Max(1, _arenaLength));
+            using NativeArray<int> starts = new(order.Length + 1);
+            int at = 0;
+            for (int g = 0; g < order.Length; g++)
+            {
+                starts.At(g) = at;
+                ReadOnlySpan<byte> key = Bytes(order[g]);
+                key.CopyTo(bytes.AsSpan(at, key.Length));
+                at += key.Length;
+            }
+            starts.At(order.Length) = at;
+            bytes.AsSpan(0, at).CopyTo(_arena.Span);
+            starts.AsSpan(0, order.Length + 1).CopyTo(_offsets.Span);
+        }
+        _nulls.Reorder(order);
+        _images.Reorder(order);
+    }
+
     public long ScratchBytes => _nulls.Capacity + 16L * _images.Capacity + 4L * _offsets.Capacity + _arena.Capacity;
 
     public void Dispose()

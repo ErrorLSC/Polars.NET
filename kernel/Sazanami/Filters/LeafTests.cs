@@ -165,7 +165,7 @@ internal sealed class NumericInListTest<T> : NumericLeafTest<T> where T : unmana
 internal sealed unsafe class BytesTest<TTest>(TTest test) : LeafTest where TTest : struct, IBytesTest
 {
     // An equality reads the views alone, mostly; the other tests go through the values one by one.
-    public override double Cost => typeof(TTest) == typeof(BytesTests.Equal) ? 1 : typeof(TTest) == typeof(BytesTests.Substring) ? 12 : 6;
+    public override double Cost => typeof(TTest) == typeof(BytesTests.Equal) ? 1 : typeof(TTest) == typeof(BytesTests.Substring) || typeof(TTest) == typeof(BytesTests.Pieces) ? 12 : 6;
 
     public override void Run(in ColumnBlock block, BlockScratch scratch, Span<ulong> mask)
     {

@@ -92,6 +92,21 @@ internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
     /// <summary>Sets every value (the whole capacity) to zero.</summary>
     public void Clear() => Span.Clear();
 
+    /// <summary>Keeps the items that <paramref name="order"/> names, in its order: runs of <paramref name="stride"/> of them, numbered from the start.</summary>
+    public void Reorder(ReadOnlySpan<int> order, int stride = 1)
+    {
+        if (stride == 0) return;
+        T* taken = Allocate(Math.Max(1, checked(order.Length * stride)), out int capacity);
+        for (int i = 0; i < order.Length; i++)
+        {
+            for (int s = 0; s < stride; s++) taken[(long)i * stride + s] = _ptr[(long)order[i] * stride + s];
+        }
+        Free();
+        _ptr = taken;
+        _capacity = capacity;
+        Track();
+    }
+
     /// <summary>Returns the memory to the pool; the array is empty after (and may grow again). Safe to repeat.</summary>
     public void Dispose() => Free();
 

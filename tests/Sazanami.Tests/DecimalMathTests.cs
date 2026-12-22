@@ -206,6 +206,8 @@ public unsafe class DecimalMathTests
             ColumnBlock rescaled = DecimalBlocks.Rescale(ref a, any, digits, scratch, out failed);
             Check(rescaled, failed, Each(v => Shifted(v, any)), v => BigInteger.Abs(v) < Pow(digits), what + $"rescale e{any} to {digits}");
             if (failed != null) Check(DecimalBlocks.Without(rescaled, failed, scratch), null, Each(v => Shifted(v, any)).Select(v => v is { } w && BigInteger.Abs(w) < Pow(digits) ? v : null).ToArray(), static _ => true, what + "without");
+            BigInteger Away(BigInteger v) => any >= 0 ? v * Pow(any) : (BigInteger.Abs(v) + Pow(-any) / 2) / Pow(-any) * v.Sign;
+            Check(DecimalBlocks.Rescale(ref a, any, digits, scratch, out failed, awayFromZero: true), failed, Each(Away), v => BigInteger.Abs(v) < Pow(digits), what + $"rescale away e{any} to {digits}");
             Check(DecimalBlocks.Negate(ref a, scratch), null, Each(static v => -v), Fits, what + "negate");
 
             int scale = random.Next(4) == 0 ? random.Next(39) : random.Next(5);

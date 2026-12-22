@@ -229,6 +229,7 @@ internal sealed unsafe class FilterProgram
             FilterNode.StartsWith s => new Leaf(Column(s.Column), StartsWith(columns[s.Column], s.Prefix ?? throw new ArgumentException("A prefix is needed."))),
             FilterNode.EndsWith s => new Leaf(Column(s.Column), EndsWith(columns[s.Column], s.Suffix ?? throw new ArgumentException("A suffix is needed."))),
             FilterNode.Contains c => new Leaf(Column(c.Column), Contains(columns[c.Column], c.Pattern ?? throw new ArgumentException("A pattern is needed."))),
+            FilterNode.Pieces p => new Leaf(Column(p.Column), Pieces(columns[p.Column], p)),
             FilterNode.CompareValues c => Values(ValuePredicate.Compare(c, [.. columns.Select(x => x.Type)])),
             FilterNode.ValueInList v => Values(ValuePredicate.InList(v, [.. columns.Select(x => x.Type)])),
             FilterNode.ValueIsNull n => Values(ValuePredicate.IsNull(n, [.. columns.Select(x => x.Type)])),
@@ -311,6 +312,14 @@ internal sealed unsafe class FilterProgram
     private static BytesTest<BytesTests.Substring> Contains(FilterColumn column, byte[] pattern) => IsBytes(ValueType(column.Type))
         ? new BytesTest<BytesTests.Substring>(new(pattern))
         : throw Unfit(column, "CONTAINS");
+
+    private static BytesTest<BytesTests.Pieces> Pieces(FilterColumn column, FilterNode.Pieces node)
+    {
+        if (!IsBytes(ValueType(column.Type))) throw Unfit(column, "a pattern");
+        if (node.Parts is not { Length: > 0 } parts) throw new ArgumentException("A pattern needs pieces.");
+        if (node.InLine && (node.AtStart || node.AtEnd || parts.Any(static p => p.Contains((byte)'\n')))) throw new ArgumentException("A pattern within a line has neither ends nor line feeds.");
+        return new(new(parts, node.AtStart, node.AtEnd, node.InLine));
+    }
 
     private static BooleanTest Boolean(FilterColumn column, Func<bool, bool> outcome) => ValueType(column.Type) is BooleanType
         ? new BooleanTest(outcome(false), outcome(true))

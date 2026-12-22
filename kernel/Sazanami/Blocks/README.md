@@ -14,6 +14,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | The columns of a batch read as blocks, a run of rows at a time | `ArrowBlocks` (`Open`, `Block`, `OpenAll`) |
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
 | A block made flat; rows chosen from two blocks; rows compacted by a mask | `BlockKernels` (`Flatten`, `Choose`, `Compact`) |
+| The years of dates and times; substrings of strings, as views of the same bytes | `TemporalBlocks`, `TextBlocks` |
 | Decimal arithmetic, rescaling, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
 | Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |

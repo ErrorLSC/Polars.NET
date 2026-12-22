@@ -71,12 +71,16 @@ internal static class DecimalMath
         return TrySigned(Rounded(Int256Math.Multiply(dividend, (UInt128)PowersOfTen.Int128s[shift]), Magnitude(b)), a < 0 != b < 0, out quotient);
     }
 
-    /// <summary><paramref name="value"/> × 10^<paramref name="shift"/> (-38 to 38), rounded; false when it has more than <paramref name="digits"/> digits.</summary>
-    public static bool TryRescale(Int128 value, int shift, int digits, out Int128 result)
+    /// <summary>
+    /// <paramref name="value"/> × 10^<paramref name="shift"/> (-38 to 38), rounded half to even, or
+    /// <paramref name="awayFromZero"/>; false when it has more than <paramref name="digits"/> digits.
+    /// </summary>
+    public static bool TryRescale(Int128 value, int shift, int digits, out Int128 result, bool awayFromZero = false)
     {
         if (shift < 0)
         {
-            result = Divide(value, PowersOfTen.Int128s[-shift]);
+            Int128 divisor = PowersOfTen.Int128s[-shift];
+            result = awayFromZero ? DivideAwayFromZero(value, divisor) : Divide(value, divisor);
             if (Fits(result, digits)) return true;
             result = 0;
             return false;
@@ -106,6 +110,14 @@ internal static class DecimalMath
         return value < 0 ? -(Int128)quotient : (Int128)quotient;
 
         static bool IsUp(ulong quotient, ulong rest, ulong by) => rest > by - rest || rest == by - rest && (quotient & 1) != 0;
+    }
+
+    /// <summary><paramref name="value"/> / <paramref name="divisor"/> (above zero, at most 10^38), rounded half away from zero.</summary>
+    public static Int128 DivideAwayFromZero(Int128 value, Int128 divisor)
+    {
+        (Int128 quotient, Int128 rest) = Int128.DivRem(value, divisor);
+        rest = Int128.Abs(rest);
+        return rest < divisor - rest ? quotient : value < 0 ? quotient - 1 : quotient + 1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

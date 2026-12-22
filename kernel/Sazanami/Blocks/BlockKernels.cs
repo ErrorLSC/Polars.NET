@@ -58,6 +58,16 @@ internal static unsafe partial class BlockKernels
         return flat;
     }
 
+    /// <summary>Booleans as numbers, 0 and 1.</summary>
+    public static ColumnBlock FromBits<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, INumber<T>
+    {
+        ColumnBlock flat = Flatten(block, StorageType.Bit, scratch);
+        T* target = scratch.RentPointer<T>(block.Length);
+        ulong* bits = (ulong*)flat.Values;
+        for (int row = 0; row < block.Length; row++) target[row] = T.CreateTruncating(bits[row >> 6] >> (row & 63) & 1);
+        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, block.Length);
+    }
+
     private static T* Spread<T>(in ColumnBlock block, ReadOnlySpan<ulong> valid, BlockScratch scratch) where T : unmanaged
     {
         T* target = scratch.RentPointer<T>(block.Length);

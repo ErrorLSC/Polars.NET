@@ -86,6 +86,13 @@ internal sealed partial class KeyGroups
     /// <summary>Column <paramref name="column"/> of the keys of <paramref name="count"/> groups from <paramref name="first"/> on (see <see cref="StoredKeys.Read"/>).</summary>
     public ColumnBlock Keys(int column, int first, int count, StorageType storage, BlockScratch scratch) => _stored[column].Read(first, count, storage, scratch);
 
+    /// <summary>Numbers the groups anew: <paramref name="order"/> names each once. The keys may only be read from then on (<see cref="Keys"/>), until they are cleared.</summary>
+    public void Reorder(ReadOnlySpan<int> order)
+    {
+        if (order.Length != Count) throw new ArgumentException($"{order.Length} numbers for {Count} groups.", nameof(order));
+        foreach (StoredKeys stored in _stored) stored.Reorder(order);
+    }
+
     private void Prepare(int c, in ColumnBlock block, IArrowType type)
     {
         KeyKind kind = KeyKinds.Of(type, out IArrowType family);

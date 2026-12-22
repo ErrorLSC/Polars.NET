@@ -33,6 +33,9 @@ public class FilterProgramTests
         FilterNode.InList i => column(i.Column) is { } v ? i.Values.Any(x => Compare(v, Model(x)) == 0) : null,
         FilterNode.StartsWith s => column(s.Column) is byte[] v ? v.AsSpan().StartsWith(s.Prefix) : null,
         FilterNode.EndsWith s => column(s.Column) is byte[] v ? v.AsSpan().EndsWith(s.Suffix) : null,
+        FilterNode.Pieces p => column(p.Column) is byte[] v ? new System.Text.RegularExpressions.Regex(
+            (p.AtStart ? "^" : "") + string.Join(p.InLine ? @"[^\n]*" : @"[\s\S]*", p.Parts.Select(static x => System.Text.RegularExpressions.Regex.Escape(System.Text.Encoding.Latin1.GetString(x)))) + (p.AtEnd ? @"\z" : ""))
+            .IsMatch(System.Text.Encoding.Latin1.GetString(v)) : null,
         FilterNode.Contains s => column(s.Column) is byte[] v ? v.AsSpan().IndexOf(s.Pattern) >= 0 : null,
         _ => throw new ArgumentException($"{node}"),
     };
@@ -141,6 +144,14 @@ public class FilterProgramTests
             // A prefix, a suffix or a piece of a value (empty, whole, or anything between).
             byte[] v = (byte[])Value();
             int start = random.Next(v.Length + 1), end = random.Next(start, v.Length + 1);
+            if (random.Next(3) == 0)
+            {
+                // Pieces of a value, in order or not.
+                byte[] other = (byte[])Value();
+                byte[][] parts = [v[..start], v[start..end], other[(other.Length / 2)..]];
+                bool inLine = random.Next(2) == 0 && !parts.Any(static p => p.Contains((byte)'\n'));
+                return new FilterNode.Pieces(c, parts[..random.Next(1, 4)], !inLine && random.Next(2) == 0, !inLine && random.Next(2) == 0, inLine);
+            }
             return random.Next(3) switch
             {
                 0 => new FilterNode.StartsWith(c, v[..end]),

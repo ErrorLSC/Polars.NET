@@ -128,6 +128,61 @@ internal static class BytesTests
         }
     }
 
+    /// <summary>A sequence of pieces (<see cref="FilterNode.Pieces"/>).</summary>
+    public readonly struct Pieces(byte[][] parts, bool atStart, bool atEnd, bool inLine) : IBytesTest
+    {
+        private readonly int _least = parts.Sum(static p => p.Length);
+
+        public bool Test(ReadOnlySpan<byte> value)
+        {
+            // What the whole does not hold no line of it does.
+            if (!Holds(value)) return false;
+            if (!inLine) return true;
+            while (true)
+            {
+                int end = value.IndexOf((byte)'\n');
+                if (end < 0) return Holds(value);
+                if (Holds(value[..end])) return true;
+                value = value[(end + 1)..];
+            }
+        }
+
+        // Each piece where it first comes after the one before: no other place leaves the next ones more.
+        private bool Holds(ReadOnlySpan<byte> value)
+        {
+            if (value.Length < _least) return false;
+            ReadOnlySpan<byte[]> left = parts;
+            if (atStart)
+            {
+                if (!value.StartsWith(left[0])) return false;
+                value = value[left[0].Length..];
+                left = left[1..];
+                if (left.IsEmpty) return !atEnd || value.IsEmpty;
+            }
+            if (atEnd)
+            {
+                if (!value.EndsWith(left[^1])) return false;
+                value = value[..^left[^1].Length];
+                left = left[..^1];
+            }
+            foreach (byte[] piece in left)
+            {
+                int at = value.IndexOf(piece);
+                if (at < 0) return false;
+                value = value[(at + piece.Length)..];
+            }
+            return true;
+        }
+
+        public bool? FromView(ReadOnlySpan<byte> view)
+        {
+            int length = Length(view);
+            if (length < _least) return false;
+            if (length <= MaxInline) return Test(view.Slice(4, length));
+            return atStart && !view.Slice(4, Math.Min(4, parts[0].Length)).SequenceEqual(parts[0].AsSpan(0, Math.Min(4, parts[0].Length))) ? false : null;
+        }
+    }
+
     /// <summary>Membership in a set of values, sorted and distinct (a binary search).</summary>
     public readonly struct Member(byte[][] sorted) : IBytesTest
     {
