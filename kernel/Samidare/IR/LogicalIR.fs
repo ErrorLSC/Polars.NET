@@ -1082,7 +1082,8 @@ type UdfInvoker =
     | StringTransform of transform: Func<string, string>
     | StringToList of mapper: Func<string, seq<string>>
 
-/// In-memory collection source for IN predicates
+/// In-memory collection source for IN predicates. Without nullsEqual, a null among literals is SQL's (a value not
+/// found is null: it may be the null's), one in a collection matches nothing (a value not found is false).
 [<RequireQualifiedAccess>]
 type InListSource =
     | Literals of LiteralValue list

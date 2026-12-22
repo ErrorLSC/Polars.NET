@@ -115,8 +115,11 @@ module FilterShapes =
             ScalarExpr.Binary(BinaryOp.EndsWith, canonical operand, suffix)
         | ScalarExpr.InList(target, InListSource.Collection(values, elementType), negated, nullsEqual) ->
             let literals =
-                [ for value in Seq.cast<obj> values ->
-                      if isNull value then Some(LiteralValue.Null LogicalType.Unknown)
+                [ for value in Seq.cast<obj> values do
+                      if isNull value then
+                          // Without nullsEqual a collection's null matches nothing (a miss is false), where a null among
+                          // literals is SQL's (a miss is null): it is left out.
+                          if nullsEqual then Some(LiteralValue.Null LogicalType.Unknown)
                       else
                           match ScalarExprOps.tryToLiteral value elementType with
                           | Some(ScalarExpr.Literal literal) -> Some literal
@@ -130,6 +133,7 @@ module FilterShapes =
         | ScalarExpr.Unary(op, operand) -> ScalarExpr.Unary(op, canonical operand)
         | ScalarExpr.Cast(operand, target, strict) -> ScalarExpr.Cast(canonical operand, target, strict)
         | ScalarExpr.Coalesce operands -> ScalarExpr.Coalesce(operands |> List.map canonical)
+        | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> ScalarExpr.Conditional(canonical test, canonical ifTrue, canonical ifFalse)
         | _ -> expr
 
     /// The order of two literals of one kind, where the IR's order and the CLR's agree: booleans, integers, decimals,

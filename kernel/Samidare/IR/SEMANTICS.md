@@ -179,7 +179,8 @@ Records, anonymous types and values compare by value.
 **The `nullsEqual` flag.** `InList`, `ListContains` and `IsIn` carry `nullsEqual`.
 
 - When true, a null matches a null element, as in .NET `Contains`.
-- When false, a null value gives null, as in SQL `IN`.
+- When false, a null value gives null, as in SQL `IN`. A null among an `InList`'s literals then is SQL's too: a value
+  not found is null. A null in an in-memory collection matches nothing: a value not found is false.
 
 The flag is always explicit. A backend never chooses it.
 

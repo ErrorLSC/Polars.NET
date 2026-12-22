@@ -380,6 +380,14 @@ public class ParquetPruningTests
             using var reader = file.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true });
             Assert.True(reader.FiltersExactly, filter.ToString());
         }
+        // Without nullsEqual a null in the collection matches nothing: what is not in it stays not in it (a null among
+        // literals makes that null, as SQL has it).
+        long?[] withNull = [values[0], null];
+        ScalarExpr NotIn(InListSource source) => ScalarExpr.NewInList(Col("i64"), source, true, false);
+        int[] kept = rows.Kept(NotIn(InListSource.NewCollection((long[])[values[0]], typeof(long))));
+        Assert.NotEmpty(kept);
+        Assert.Equal(kept, rows.Kept(NotIn(InListSource.NewCollection(withNull, typeof(long?)))));
+        Assert.Empty(rows.Kept(NotIn(InListSource.NewLiterals(ListModule.OfArray<LiteralValue>([LiteralValue.NewInt64(values[0]), LiteralValue.NewNull(LogicalTypes.Int64)])))));
     }
 
     [Fact]
