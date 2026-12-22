@@ -8,6 +8,7 @@ row hydrator or an `IDataReader` adapter of your own.
 |---|---|---|
 | [Building](Building/README.md) | .NET values into Arrow arrays and record batches, in native memory | `ArrowRowBuilder<T>`, `ArrowColumnBuilder<T>`, `ArrowColumnBufferFactory`, `WideIntegers` |
 | [Database](Database/README.md) | ADO.NET readers into Arrow batches, and Arrow batches as a `DbDataReader` | `DbToArrowStream`, `DataReaderExtensions`, `ArrowToDbStream`, `ArrowDataReader` |
+| [Generated](Generated) | What the code generated for a type marked `[FrameRow]` calls: its members and typed writes, over the same layout rules as reflection. Not for code of your own | `FrameRows`, `RowModel<T>`, `RowValue<T>`, `RowWriter` |
 | [Mapping](Mapping/README.md) | Arrow columns and rows read as .NET values and objects | `ArrowRowMapper<T>`, `ArrowBatchCursor<T>`, `ColumnAccessorFactory`, `ArrowReader`, `ArrowExtensions` |
 | [Udf](Udf/README.md) | Managed functions called by the engine on Arrow arrays (maps and group aggregations) | `ArrowUdfBatchAdapter` |
 

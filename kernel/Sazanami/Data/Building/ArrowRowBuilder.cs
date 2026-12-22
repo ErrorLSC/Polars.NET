@@ -4,6 +4,7 @@ using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Data.Mapping;
 
 namespace Kaminari.Sazanami.Data.Building;
@@ -34,16 +35,21 @@ public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAcces
     private static readonly Lazy<RowPlan> Plan = new(RowPlan.Create);
 
     private readonly NativeStructBuilder _root;
-    private readonly ArrowValueWriter[] _writers;
-    private readonly Action<T, ArrowValueWriter[]> _append;
+    private readonly RowPlan _plan;
+    private readonly RowWriter _writers;
+    private readonly Action<T, RowWriter> _append;
     private readonly bool _rowsAreRecords;
     private bool _faulted;
 
-    public ArrowRowBuilder()
+    public ArrowRowBuilder() : this(Plan.Value)
     {
-        RowPlan plan = Plan.Value;
+    }
+
+    internal ArrowRowBuilder(RowPlan plan)
+    {
+        _plan = plan;
         _root = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(plan.Schema.FieldsList));
-        _writers = [.. plan.Columns.Select((c, i) => c.CreateWriter(_root.Children[i]))];
+        _writers = new RowWriter([.. plan.Columns.Select((c, i) => c.CreateWriter(_root.Children[i]))]);
         _append = plan.Append;
         _rowsAreRecords = plan.RowsAreRecords;
     }
@@ -105,7 +111,7 @@ public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAcces
     public RecordBatch ExportBatch()
     {
         ThrowIfFaulted();
-        return _root.ExportBatch(Plan.Value.Schema);
+        return _root.ExportBatch(_plan.Schema);
     }
 
     public void Dispose() => _root.Dispose();
@@ -115,28 +121,39 @@ public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAcces
         if (_faulted) throw new InvalidOperationException("A row failed to append; the builder holds a partial row and cannot be used further.");
     }
 
-    private sealed class RowPlan(Schema schema, RowNode[] columns, Action<T, ArrowValueWriter[]> append, bool rowsAreRecords)
+    /// <summary>The columns of the rows and the code appending one.</summary>
+    internal sealed class RowPlan(Schema schema, RowNode[] columns, Action<T, RowWriter> append, bool rowsAreRecords)
     {
         public Schema Schema { get; } = schema;
         public RowNode[] Columns { get; } = columns;
-        public Action<T, ArrowValueWriter[]> Append { get; } = append;
+        public Action<T, RowWriter> Append { get; } = append;
         public bool RowsAreRecords { get; } = rowsAreRecords;
 
         public IReadOnlySet<string> MapColumns { get; } =
             columns.SelectMany((c, i) => RowLayout.MapPaths(c, schema.FieldsList[i].Name)).ToFrozenSet();
 
-        public static RowPlan Create()
+        /// <summary>The plan of the code generated for <typeparamref name="T"/>, else the reflected one.</summary>
+        public static RowPlan Create() => Generated() ?? Reflected();
+
+        /// <summary>The plan of the code generated for a type marked <see cref="FrameRowAttribute"/>; null for any other.</summary>
+        public static RowPlan? Generated() =>
+            FrameRows.Find(typeof(T)) is Registration<T> { Model: var model } ? OfRecords(model.LayOut(), model.Write) : null;
+
+        /// <summary>The plan found by reflection, its code compiled here.</summary>
+        public static RowPlan Reflected()
         {
             if (RowLayout.Members(typeof(T)) is { } members)
             {
-                var (nodes, append) = RowLayout.CompileMembers<T>(members);
-                Field[] fields = [.. members.Select((m, i) => new Field(m.Name, nodes[i].Type, nodes[i].Nullable, RowLayout.MemberMetadata(m, nodes[i])))];
-                return new RowPlan(new Schema(fields, null), nodes, append, rowsAreRecords: true);
+                var (columns, append) = RowLayout.CompileMembers<T>(members);
+                return OfRecords(columns, append);
             }
             RowNode node = RowLayout.Resolve(typeof(T));
-            return new RowPlan(new Schema([node.Field("value")], null), [node],
-                static (row, writers) => ((ArrowValueWriter<T>)writers[0]).Write(row), rowsAreRecords: false);
+            return new RowPlan(new Schema([node.Field("value")], null), [node], static (row, writer) => writer.Write(0, row), rowsAreRecords: false);
         }
+
+        private static RowPlan OfRecords(RowColumn[] columns, Action<T, RowWriter> append) =>
+            new(new Schema([.. columns.Select(static c => new Field(c.Name, c.Node.Type, c.Node.Nullable, c.Metadata))], null),
+                [.. columns.Select(static c => c.Node)], append, rowsAreRecords: true);
     }
 }
 

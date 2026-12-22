@@ -21,7 +21,9 @@ type known only at run time (UDF results, database cells) into a column. The lay
 
 * **Columns**: a record, class or struct gives one column per public readable property, in declaration order; any other
   `T` (a number, a string, a list) gives one column named `value`. `RowsAreRecords` says which.
-* The append code is compiled once per type and calls each member's writer directly, without boxing.
+* The append code is compiled once per type and calls each member's writer directly, without boxing; for a type marked
+  `[FrameRow]` it was generated at compile time instead. Both lay rows out by the node factories of `RowLayout`: a new
+  kind of value is added there, once, and to the generator (`RowTypes`, `RowEmitter`).
 * `Reserve(rows)` grows the top-level buffers once; `Count` is the rows appended since the last export.
 * **`ExportBatch()`** gives those rows as a `RecordBatch` over native memory, freed when the batch is disposed; the
   builder starts the next batch empty. Dispose the builder when done.

@@ -1,0 +1,33 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
+
+namespace Kaminari.Sazanami.Generators;
+
+/// <summary>What the generator refuses. Errors, not warnings: a marked type read by reflection after all would fail only later, under AOT.</summary>
+internal static class Diagnostics
+{
+    private const string Category = "Kaminari.FrameRow";
+
+    /// <summary>The marked type itself: {0} the type, {1} why and what to do.</summary>
+    public static readonly DiagnosticDescriptor Type = new("KFR001", "The type cannot be a [FrameRow]",
+        "'{0}' cannot be a [FrameRow]: {1}", Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+
+    /// <summary>A member, of the marked type or of a type within it: {0} the member, {1} its type, {2} why and what to do.</summary>
+    public static readonly DiagnosticDescriptor Member = new("KFR002", "A member of a [FrameRow] type is not supported",
+        "The member '{0}' of type '{1}' is not supported in a [FrameRow]: {2}", Category, DiagnosticSeverity.Error, isEnabledByDefault: true);
+}
+
+/// <summary>A diagnostic as values alone, which compare equal from one run of the generator to the next.</summary>
+internal sealed record DiagnosticInfo(bool OfMember, string Path, TextSpan Span, LinePositionSpan Lines, string Subject, string MemberType, string Reason)
+{
+    public static DiagnosticInfo OfType(Location at, string type, string reason) => Create(false, at, type, "", reason);
+
+    public static DiagnosticInfo Create(bool ofMember, Location at, string subject, string memberType, string reason) =>
+        new(ofMember, at.SourceTree?.FilePath ?? "", at.SourceSpan, at.GetLineSpan().Span, subject, memberType, reason);
+
+    public Diagnostic ToDiagnostic()
+    {
+        Location at = Location.Create(Path, Span, Lines);
+        return OfMember ? Diagnostic.Create(Diagnostics.Member, at, Subject, MemberType, Reason) : Diagnostic.Create(Diagnostics.Type, at, Subject, Reason);
+    }
+}

@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.FSharp.Core;
+using Kaminari.Sazanami.Data.Generated;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Marshalling;
 
@@ -239,7 +240,7 @@ internal sealed class MapWriter<TCollection, TKey, TValue>(NativeColumnBuilder b
     }
 }
 
-internal sealed class StructWriter<TStruct>(NativeStructBuilder builder, ArrowValueWriter[] members, Action<TStruct, ArrowValueWriter[]> append)
+internal sealed class StructWriter<TStruct>(NativeStructBuilder builder, RowWriter members, Action<TStruct, RowWriter> append)
     : ArrowValueWriter<TStruct>(builder)
 {
     public override void Write(TStruct value)
