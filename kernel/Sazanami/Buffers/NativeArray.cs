@@ -63,9 +63,15 @@ internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
     /// Grows to at least <paramref name="size"/> values (doubling at least), keeping the first <paramref name="keep"/>;
     /// the rest is undefined. Nothing happens when it holds that many already.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)] // called per value where values are appended
     public void Grow(int size, int keep)
     {
-        if (size <= _capacity) return;
+        if (size > _capacity) Enlarge(size, keep);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Enlarge(int size, int keep)
+    {
         ArgumentOutOfRangeException.ThrowIfNegative(keep);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(keep, _capacity);
         T* grown = Allocate(Next(size), out int capacity);

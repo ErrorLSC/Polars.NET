@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
@@ -216,6 +217,7 @@ internal sealed partial class KeyGroups
     }
 
     /// <summary>The group of row <paramref name="row"/> of the columns prepared, added when it is new.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int GroupOf(ulong hash, int row)
     {
         int mask = _slotCount - 1;

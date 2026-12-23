@@ -314,6 +314,7 @@ internal sealed class StoredKeys : IDisposable
     // The bytes of a group's key; none but for byte strings.
     private ReadOnlySpan<byte> BytesOf(int group) => Kind != KeyKind.Bytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Append(int group, bool isNull, UInt128 image, ReadOnlySpan<byte> bytes)
     {
         _nulls.Grow(group + 1, group);
@@ -492,6 +493,7 @@ internal static unsafe class KeyImage
     public const int InlineBytes = 12;
 
     /// <summary>Whether a byte string's image holds it whole.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool Whole(UInt128 image) => (uint)(ulong)image <= InlineBytes;
 
     /// <summary>The hash of a 128-bit value (or of a whole byte string's image).</summary>
@@ -531,6 +533,7 @@ internal static unsafe class KeyImage
 }
 
 /// <summary>Reads value <c>at</c> of a batch column of one kind and layout as its image and hash (a type per kind: loops specialized by it).</summary>
+/// <remarks>Read once per row and column: each is inlined by hand, since Native AOT has no profile that would tell it to.</remarks>
 internal interface IKeyReader
 {
     static abstract UInt128 Read(in BatchKey key, int at, out ulong hash);
@@ -538,32 +541,38 @@ internal interface IKeyReader
 
 internal unsafe struct Fixed8Reader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => hash = key.Values[at];
 }
 
 internal unsafe struct Fixed16Reader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => hash = Unsafe.ReadUnaligned<ushort>(key.Values + 2L * at);
 }
 
 internal unsafe struct Fixed32Reader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => hash = Unsafe.ReadUnaligned<uint>(key.Values + 4L * at);
 }
 
 internal unsafe struct Fixed64Reader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => hash = Unsafe.ReadUnaligned<ulong>(key.Values + 8L * at);
 }
 
 /// <summary>Booleans and floats: <see cref="BatchKey.Fixed"/> normalizes them.</summary>
 internal struct NormalizedReader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => hash = key.Fixed(at);
 }
 
 internal struct Fixed128Reader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash)
     {
         var value = (UInt128)key.Wide(at);
@@ -574,11 +583,13 @@ internal struct Fixed128Reader : IKeyReader
 
 internal struct ViewReader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => KeyImage.OfView(in key, at, out hash);
 }
 
 /// <summary>Byte strings with offsets (plain, large) or of a fixed width.</summary>
 internal struct BytesReader : IKeyReader
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 Read(in BatchKey key, int at, out ulong hash) => KeyImage.OfBytes(key.Bytes(at), out hash);
 }

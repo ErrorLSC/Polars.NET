@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
@@ -299,6 +300,7 @@ internal sealed unsafe class JoinTable : IDisposable
     }
 
     // The slot of an entry's key in its range, or the free one it goes to.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int Place(Slot* slots, Entry* e)
     {
         for (int at = (int)(e->Hash >> _slotShift) & _regionMask; ; at = (at + 1) & _regionMask)
