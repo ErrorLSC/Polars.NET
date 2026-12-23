@@ -36,8 +36,15 @@ public sealed class WindowTests
     /// <summary>What a function gives a row of its partition's rows in order.</summary>
     internal delegate object? WindowValue(List<object?[]> rows, Place place);
 
+    /// <summary>
+    /// The most rows the model computes windows over: it looks at every row of a frame for every row of its partition, so what joins
+    /// made of a table (ten times its rows and more) would take it minutes, and once never ended. A table itself has fewer.
+    /// </summary>
+    private const int MostModelRows = 3000;
+
     internal static (LogicalPlan, Model) WithWindows(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
+        if (model.Rows.Count > MostModelRows) return (plan, model);
         LogicalSchema schema = SchemaOf(model);
         List<(ScalarExpr Window, object?[] Values)> windows = [];
         List<(ScalarExpr[] Keys, (ScalarExpr, bool, bool)[] Orders)> known = [];

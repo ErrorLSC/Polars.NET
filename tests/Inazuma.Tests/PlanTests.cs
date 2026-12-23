@@ -154,7 +154,9 @@ public sealed partial class PlanTests
         List<string> wrong = [];
         long compared = 0, handed = 0, leftOut = 0;
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
-        for (int round = 0; round < 1000; round++)
+        // INAZUMA_ROUNDS=from-to runs other rounds than the first thousand: a step's 20000 as shards side by side (the /step skill).
+        int[] rounds = [.. (Environment.GetEnvironmentVariable("INAZUMA_ROUNDS") ?? "0-1000").Split('-').Select(int.Parse)];
+        for (int round = rounds[0]; round < rounds[1]; round++)
         {
             Random random = new(94000000 + round);
             Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
