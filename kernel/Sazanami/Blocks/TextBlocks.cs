@@ -51,58 +51,252 @@ internal static unsafe class TextBlocks
     /// </summary>
     public static ColumnBlock Concat(ReadOnlySpan<ColumnBlock> pieces, int rows, BlockScratch scratch, TextRoom? room = null)
     {
-        bool constant = true;
-        foreach (ref readonly ColumnBlock piece in pieces) constant &= piece.Encoding == BlockEncoding.Constant;
-        int length = constant ? 1 : rows;
-        Span<ColumnBlock> flat = scratch.Rent<ColumnBlock>(pieces.Length);
-        long* sizes = scratch.RentPointer<long>(length);
-        new Span<long>(sizes, length).Clear();
-        for (int p = 0; p < pieces.Length; p++)
+        // The pieces there is something to write of: one that is null or empty for every row is none.
+        bool constant = true, nulls = false;
+        Piece* parts = scratch.RentPointer<Piece>(pieces.Length);
+        int count = 0;
+        ColumnBlock last = default;
+        foreach (ref readonly ColumnBlock piece in pieces)
         {
-            ColumnBlock piece = pieces[p];
+            ColumnBlock given = piece;
             bool same = piece.Encoding == BlockEncoding.Constant;
-            if (same) piece.Length = 1;
-            piece = flat[p] = BlockKernels.Flatten(piece, StorageType.Views, scratch);
-            int* views = (int*)piece.Values;
-            if (same)
-            {
-                int size = IsValid(piece, 0) ? views[0] : 0;
-                for (int row = 0; row < length; row++) sizes[row] += size;
-            }
-            else if (piece.Valid == null) for (int row = 0; row < length; row++) sizes[row] += views[(long)row * 4];
-            else for (int row = 0; row < length; row++) sizes[row] += IsValid(piece, row) ? views[(long)row * 4] : 0;
+            if (same) given.Length = 1;
+            ColumnBlock flat = BlockKernels.Flatten(given, StorageType.Views, scratch);
+            if (same && (!IsValid(flat, 0) || *(int*)flat.Values == 0)) continue;
+            constant &= same;
+            nulls |= !same && flat.Valid != null;
+            last = flat;
+            last.Valid = same ? null : flat.Valid; // one for every row is valid here
+            parts[count++] = new(flat, same);
         }
-        long total = 0;
-        for (int row = 0; row < length; row++) total += sizes[row] > BytesTests.MaxInline ? sizes[row] : 0;
-        if (constant || total == 0) room = null;
-        ColumnBlock result = Written(length, total, scratch, room, out int used);
-        byte* bytes = result.Buffers->Pointer;
+        int length = constant ? 1 : rows;
+        if (count == 1 && !nulls) return constant ? Constant(last, rows) : last; // as it is, in the memory it has
+        ColumnBlock result = ColumnBlock.Flat(StorageType.Views, scratch.RentPointer<UInt128>(length + 1), null, length);
+        LongOnes written = new(parts, count, length, scratch, constant ? null : room);
         UInt128* target = (UInt128*)result.Values;
-        for (int row = 0; row < length; row++)
-        {
-            int size = (int)sizes[row];
-            target[row] = default;
-            byte* to = size <= BytesTests.MaxInline ? (byte*)(target + row) + 4 : bytes + used;
-            foreach (ref readonly ColumnBlock piece in flat)
+        // A loop of its own for two pieces without a null row, by which of them is the same for every row: what does not change from row to row is known where the loop is compiled.
+        // The pieces are looked at only where there are two.
+        int end = count == 2 && !nulls && (parts[0].Step | parts[1].Step) != 0
+            ? (parts[0].Step != 0, parts[1].Step != 0) switch
             {
-                int at = piece.Length == 1 ? 0 : row;
-                if (!IsValid(piece, at)) continue;
-                byte* view = (byte*)piece.Values + (long)at * 16;
-                int part = *(int*)view;
+                (true, true) => Two<Each, Each>(parts[0], parts[1], length, target, ref written),
+                (false, true) => Two<Same, Each>(parts[0], parts[1], length, target, ref written),
+                _ => Two<Each, Same>(parts[0], parts[1], length, target, ref written),
+            }
+            : Any(parts, count, length, target, (byte**)scratch.RentPointer<nint>(count), ref written);
+        if (written.Bytes != null)
+        {
+            result.Buffers = scratch.RentPointer<BytesBuffer>(1);
+            *result.Buffers = written.Room is null ? new(written.Bytes, end) : written.Room.End(end);
+            result.BufferCount = 1;
+        }
+        return constant ? Constant(result, rows) : result;
+    }
+
+    /// <summary>The bytes <see cref="Concat"/> may write behind the last string: a short piece is written with the zeros behind it (12 bytes), a long one in whole vectors.</summary>
+    private const int Slack = 16;
+
+    /// <summary>The views of a piece of <see cref="Concat"/>: row <c>i</c>'s lies <c>i * Step</c> bytes behind the first, the one of a piece that is the same for every row in its place.</summary>
+    private readonly struct Piece(in ColumnBlock flat, bool same)
+    {
+        public readonly byte* Views = (byte*)flat.Values;
+        public readonly nint Step = same ? 0 : sizeof(UInt128);
+        public readonly ulong* Valid = same ? null : flat.Valid;
+        public readonly BytesBuffer* Buffers = flat.Buffers;
+        public readonly int BufferCount = flat.BufferCount;
+
+        /// <summary>
+        /// The bytes of a long string (more than 12) with the view <paramref name="view"/>, checked against its buffer, to <paramref name="to"/>: whole vectors of them, so up to
+        /// <see cref="Slack"/> - 1 bytes more are written behind them. They are read that far only where the buffer goes on.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void CopyLong(byte* view, byte* to, uint length)
+        {
+            uint buffer = ((uint*)view)[2], offset = ((uint*)view)[3];
+            if (buffer >= (uint)BufferCount) throw NoBuffer((int)buffer, BufferCount);
+            BytesBuffer* data = Buffers + buffer;
+            if ((ulong)offset + length + (Slack - 1) > (ulong)data->Length)
+            {
+                AtTheEnd(data, offset, length, to);
+                return;
+            }
+            byte* from = data->Pointer + offset;
+            nuint at = 0;
+            do
+            {
+                Vector128.Load(from + at).Store(to + at);
+                at += (nuint)Vector128<byte>.Count;
+            }
+            while (at < length);
+        }
+
+        // One of the last strings of its buffer, or one that is not within it.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void AtTheEnd(BytesBuffer* data, uint offset, uint length, byte* to) => data->Slice((int)offset, (int)length).CopyTo(new(to, (int)length));
+
+        private static InvalidDataException NoBuffer(int buffer, int count) => new($"A view points into data buffer {buffer} of {count}.");
+    }
+
+    /// <summary>
+    /// Where the long strings of <see cref="Concat"/> go: memory taken at the first row that has one, for at most the bytes of all pieces from that row on (those of rows with short
+    /// strings among them: nobody adds up each row before it is written). Rows without a long one take none.
+    /// </summary>
+    private struct LongOnes(Piece* pieces, int count, int rows, BlockScratch scratch, TextRoom? room)
+    {
+        public readonly TextRoom? Room => room;
+
+        /// <summary>The memory, null while no row has asked.</summary>
+        public byte* Bytes;
+
+        /// <summary>The place in <see cref="Bytes"/> of the first byte to write.</summary>
+        public int Start;
+
+        public byte* Begin(int row)
+        {
+            ulong bound = 0;
+            for (int p = 0; p < count; p++)
+            {
+                Piece piece = pieces[p];
+                if (piece.Step == 0) bound += (ulong)*(uint*)piece.Views * (uint)(rows - row);
+                else if (piece.Valid == null) for (int r = row; r < rows; r++) bound += *(uint*)(piece.Views + (nint)r * sizeof(UInt128));
+                else for (int r = row; r < rows; r++) bound += *(uint*)(piece.Views + (nint)r * sizeof(UInt128)) & (0 - (uint)(piece.Valid[r >> 6] >> (r & 63) & 1)); // without a branch: which rows are null is anything
+            }
+            if (bound > int.MaxValue - Slack) throw new NotSupportedException($"Up to {bound} bytes of strings made of {rows - row} rows are more than a block holds (2 GB).");
+            int bytes = (int)bound + Slack;
+            if (room is null) Bytes = scratch.RentPointer<byte>(bytes);
+            else room.Begin(bytes, out Bytes, out Start);
+            return Bytes;
+        }
+    }
+
+    /// <summary>Where the view of a row lies behind the first, as a type: a loop is compiled for each.</summary>
+    private interface IRows
+    {
+        /// <summary>The place of the view of the row whose view of a column lies <paramref name="at"/> bytes behind the first.</summary>
+        static abstract nint Of(nint at);
+    }
+
+    /// <summary>A view for each row.</summary>
+    private readonly struct Each : IRows
+    {
+        public static nint Of(nint at) => at;
+    }
+
+    /// <summary>One view for every row.</summary>
+    private readonly struct Same : IRows
+    {
+        public static nint Of(nint at) => 0;
+    }
+
+    // Two pieces without a null row. Rows are counted by the bytes of their views: one number finds the views of both and the one written.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int Two<TFirst, TSecond>(in Piece a, in Piece b, int rows, UInt128* target, ref LongOnes written)
+        where TFirst : struct, IRows
+        where TSecond : struct, IRows
+    {
+        byte* bytes = null, firsts = a.Views, seconds = b.Views, views = (byte*)target;
+        uint used = 0;
+        for (nint at = 0, end = (nint)rows * sizeof(UInt128); at < end; at += sizeof(UInt128))
+        {
+            byte* first = firsts + TFirst.Of(at), second = seconds + TSecond.Of(at);
+            uint head = *(uint*)first, tail = *(uint*)second;
+            ulong size = (ulong)head + tail;
+            if (size <= BytesTests.MaxInline)
+            {
+                // The first with its zeros and the length of both; the second behind it with its own, which reach into the next view: that is written after them.
+                Vector128.Load(first).AsUInt32().WithElement(0, (uint)size).Store((uint*)(views + at));
+                Unsafe.WriteUnaligned(views + at + 4 + head, *(ulong*)(second + 4));
+                Unsafe.WriteUnaligned(views + at + 12 + head, *(uint*)(second + 12));
+                continue;
+            }
+            if (bytes == null)
+            {
+                bytes = written.Begin((int)(at / sizeof(UInt128)));
+                used = (uint)written.Start;
+            }
+            byte* to = bytes + used;
+            if (head <= BytesTests.MaxInline)
+            {
+                Unsafe.WriteUnaligned(to, *(ulong*)(first + 4));
+                Unsafe.WriteUnaligned(to + 8, *(uint*)(first + 12));
+            }
+            else a.CopyLong(first, to, head);
+            to += head;
+            if (tail <= BytesTests.MaxInline)
+            {
+                Unsafe.WriteUnaligned(to, *(ulong*)(second + 4));
+                Unsafe.WriteUnaligned(to + 8, *(uint*)(second + 12));
+            }
+            else b.CopyLong(second, to, tail);
+            // The view from registers: its first four bytes are those of the first piece, with those of the second behind where it has fewer.
+            uint start = ((uint*)first)[1];
+            if (head < 4) start |= ((uint*)second)[1] << (int)(head * 8);
+            *(ulong*)(views + at) = size | (ulong)start << 32;
+            *(ulong*)(views + at + 8) = (ulong)used << 32;
+            used += (uint)size;
+        }
+        return (int)used;
+    }
+
+    // Any pieces, with rows that are null: the piece of such a row is an empty string, taken without a branch (which rows are null is anything). `chosen` has room for a view of each piece.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int Any(Piece* pieces, int count, int rows, UInt128* target, byte** chosen, ref LongOnes written)
+    {
+        byte* bytes = null;
+        uint used = 0;
+        UInt128 nothing = default;
+        byte* none = (byte*)&nothing;
+        for (int row = 0; row < rows; row++)
+        {
+            ulong size = 0;
+            for (int p = 0; p < count; p++)
+            {
+                Piece* piece = pieces + p;
+                byte* from = piece->Views + row * piece->Step;
+                if (piece->Valid != null) from = none + ((from - none) & -(nint)(piece->Valid[row >> 6] >> (row & 63) & 1));
+                chosen[p] = from;
+                size += *(uint*)from;
+            }
+            byte* view = (byte*)(target + row), to = view + 4;
+            if (size <= BytesTests.MaxInline) target[row] = default;
+            else
+            {
+                if (bytes == null)
+                {
+                    bytes = written.Begin(row);
+                    used = (uint)written.Start;
+                }
+                to = bytes + used;
+            }
+            ulong start = 0, got = 0; // the first four bytes, and how many of them there are
+            for (int p = 0; p < count; p++)
+            {
+                byte* from = chosen[p];
+                uint part = *(uint*)from;
+                if (got < 4)
+                {
+                    start |= (ulong)((uint*)from)[1] << (int)(got * 8);
+                    got += part;
+                }
                 // A short one with the zeros behind it, whatever its length: there is room for them, and what comes next is written over them.
                 if (part <= BytesTests.MaxInline)
                 {
-                    Unsafe.WriteUnaligned(to, *(ulong*)(view + 4));
-                    Unsafe.WriteUnaligned(to + 8, *(uint*)(view + 12));
+                    Unsafe.WriteUnaligned(to, *(ulong*)(from + 4));
+                    Unsafe.WriteUnaligned(to + 8, *(uint*)(from + 12));
                 }
-                else piece.Bytes(at).CopyTo(new(to, part));
+                else pieces[p].CopyLong(from, to, part);
                 to += part;
             }
-            if (size <= BytesTests.MaxInline) *(int*)(target + row) = size;
-            else SetLong((int*)(target + row), bytes, ref used, size);
+            if (size <= BytesTests.MaxInline)
+            {
+                *(uint*)view = (uint)size;
+                continue;
+            }
+            ((ulong*)view)[0] = size | (ulong)(uint)start << 32;
+            ((ulong*)view)[1] = (ulong)used << 32;
+            used += (uint)size;
         }
-        if (room is not null) *result.Buffers = room.End(used);
-        return constant ? Constant(result, rows) : result;
+        return (int)used;
     }
 
     /// <summary>

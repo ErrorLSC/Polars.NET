@@ -57,3 +57,14 @@ kernel that must handle offsets, dictionaries and constants itself.
 * **`TextRoom`** goes on behind the strings of the blocks before while a result holds them, and writes over them when none does. The buffer it gives is the same memory each time,
   and longer: a column has it once.
 * **`InterleavedRows`** holds nothing of the columns it was made from but the data buffers of long strings, by a reference to each owner.
+
+## Writing a kernel
+
+* **The loop is a method of its own**, marked `NoInlining`, with nothing but the loop: a method that takes memory of the stack is compiled once and without a profile, and keeps what
+  its loop counts in memory.
+* **What does not change from row to row is told by a type** where a loop is worth compiling for each case (`TextBlocks.Concat`: which of two pieces is the same for every row), not
+  asked in the loop.
+* **Which rows are null is anything**: a loop over values that may be null chooses without a branch (a mask, an empty value in the null's place), and never follows a null's view.
+* **A view is put together in registers** and written once; no part of it is written and read back wider.
+* **Memory for long strings is taken when the first one comes**, for at most what the rows from there on can need; a block of short strings takes none. A view's length and place
+  are checked against its buffer before a byte is read, and bytes are read past a string only where its buffer goes on.

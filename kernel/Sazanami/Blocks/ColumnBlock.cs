@@ -72,7 +72,7 @@ internal readonly unsafe struct BytesBuffer(byte* pointer, long length, nint own
     public ReadOnlySpan<byte> Slice(int offset, int length)
     {
         if ((ulong)(uint)offset + (uint)length > (ulong)Length) Outside(offset, length);
-        return new ReadOnlySpan<byte>(Pointer + offset, length);
+        return new ReadOnlySpan<byte>(Pointer + (uint)offset, length);
     }
 
     /// <summary>The bytes 32-bit offsets reach: all of them, or the first 2 GB.</summary>

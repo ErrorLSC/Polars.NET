@@ -602,10 +602,19 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     [SkipLocalsInit] // `targets` is filled
     private void AppendViews(Int128* from, Int128* to, int count, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share)
     {
-        const int Unknown = -2, Copied = -1;
         Span<int> targets = buffers.Length <= MostShared ? stackalloc int[MostShared] : new int[buffers.Length]; // 4 KB, not zeroed, for a block of rows
         targets = targets[..buffers.Length];
-        targets.Fill(Unknown);
+        targets.Fill(UnknownTarget);
+        AppendViews(from, to, count, mask, buffers, share, targets);
+    }
+
+    private const int UnknownTarget = -2, CopiedTarget = -1;
+
+    // The loop, in a method of its own: one with memory of the stack is compiled once and without a profile, and keeps what the loop counts in memory.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AppendViews(Int128* from, Int128* to, int count, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share, Span<int> targets)
+    {
+        const int Unknown = UnknownTarget, Copied = CopiedTarget;
         // The shared buffer of the value before, its length and its number here: mostly the next value's too.
         (uint last, ulong reach, uint lastTarget) = (0, 0, 0);
         // The value copied last, and its view here: a join gives one many times in a row.
@@ -637,7 +646,7 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
                 if (buffer >= (uint)buffers.Length) throw new InvalidDataException($"A view points into data buffer {buffer} of {buffers.Length}.");
                 ReadOnlySpan<byte> value = buffers[(int)buffer].Slice((int)(high >> 32), (int)length);
                 int target = targets[(int)buffer];
-                if (target == Unknown) targets[(int)buffer] = target = Target(buffers[(int)buffer], share);
+                if (target == Unknown) targets[(int)buffer] = target = Target(buffers[(int)buffer], share, count);
                 if (target == Copied)
                 {
                     if (_dataIndex < 0 || _data.Length + value.Length > int.MaxValue) NewDataBuffer();
@@ -652,15 +661,15 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
         }
         if (mask.IsEmpty) MarkValid(count);
         else MarkMask(mask);
+    }
 
-        int Room() => (int)Math.Clamp((Length + count) / RowsOfShared, FewShared, MostShared);
-
-        int Target(in BytesBuffer buffer, bool share)
-        {
-            if (SharedAt(buffer.Pointer, buffer.Length) is >= 0 and var known) return known;
-            if (_sharedAt is not null && _sharedAt.ContainsKey((nint)buffer.Pointer) && buffer.Length <= int.MaxValue && buffer.Owner is { } holder) return AddShared(holder, buffer.Pointer, buffer.Length);
-            return share && (_sharedAt?.Count ?? 0) < Room() && buffer.Length <= int.MaxValue && buffer.Owner is { } owner ? AddShared(owner, buffer.Pointer, buffer.Length) : Copied;
-        }
+    // The number here of a buffer whose long values are shared (while `count` rows are appended), or CopiedTarget.
+    private int Target(in BytesBuffer buffer, bool share, int count)
+    {
+        if (SharedAt(buffer.Pointer, buffer.Length) is >= 0 and var known) return known;
+        if (_sharedAt is not null && _sharedAt.ContainsKey((nint)buffer.Pointer) && buffer.Length <= int.MaxValue && buffer.Owner is { } holder) return AddShared(holder, buffer.Pointer, buffer.Length);
+        int room = (int)Math.Clamp((Length + count) / RowsOfShared, FewShared, MostShared);
+        return share && (_sharedAt?.Count ?? 0) < room && buffer.Length <= int.MaxValue && buffer.Owner is { } owner ? AddShared(owner, buffer.Pointer, buffer.Length) : CopiedTarget;
     }
 
     /// <summary>Appends <paramref name="count"/> valid slots and returns their views for the caller to fill.</summary>

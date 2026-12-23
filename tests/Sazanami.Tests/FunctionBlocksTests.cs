@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -219,6 +220,220 @@ public sealed unsafe class FunctionBlocksTests
         }
         ColumnBlock none = TextBlocks.Concat([ColumnBlock.Nulls(3), ColumnBlock.Nulls(3)], 3, scratch);
         Assert.Equal((IEnumerable<string?>)["", "", ""], Read(none));
+    }
+
+    /// <summary>
+    /// Strings as a block of views made by hand: the long ones one behind another in memory that ends at a page nobody may read, the last one right before it; a null row's
+    /// view points nowhere.
+    /// </summary>
+    private sealed class Made : IDisposable
+    {
+        private readonly byte* _data;
+        private readonly long _bytes;
+        private readonly UInt128* _views;
+        private readonly ulong* _valid;
+        private readonly BytesBuffer* _buffer;
+
+        public Made(params string?[] texts)
+        {
+            Texts = texts;
+            byte[][] values = [.. texts.Select(static t => Encoding.UTF8.GetBytes(t ?? ""))];
+            _bytes = values.Sum(static v => v.Length > 12 ? (long)v.Length : 0);
+            _data = Kaminari.Sazanami.Buffers.GuardedMemory.Alloc(_bytes);
+            _views = (UInt128*)NativeMemory.Alloc((nuint)texts.Length + 1, 16);
+            _valid = (ulong*)NativeMemory.AllocZeroed((nuint)(texts.Length + 63) / 64 + 1, 8);
+            _buffer = (BytesBuffer*)NativeMemory.Alloc((nuint)sizeof(BytesBuffer));
+            *_buffer = new(_data, _bytes);
+            int used = 0;
+            for (int i = 0; i < texts.Length; i++)
+            {
+                int* view = (int*)(_views + i);
+                if (texts[i] is null)
+                {
+                    (view[0], view[1], view[2], view[3]) = (int.MaxValue - i, -1, 9, -5);
+                    continue;
+                }
+                _valid[i >> 6] |= 1UL << (i & 63);
+                _views[i] = default;
+                view[0] = values[i].Length;
+                if (values[i].Length <= 12) values[i].CopyTo(new Span<byte>(view + 1, 12));
+                else
+                {
+                    values[i].CopyTo(new Span<byte>(_data + used, values[i].Length));
+                    (view[1], view[3]) = (BitConverter.ToInt32(values[i]), used);
+                    used += values[i].Length;
+                }
+            }
+        }
+
+        public string?[] Texts { get; }
+
+        /// <summary>The rows; as one value for <paramref name="rows"/> rows when that is given.</summary>
+        public ColumnBlock Block(int rows = 0)
+        {
+            ColumnBlock block = ColumnBlock.Flat(StorageType.Views, _views, Texts.Contains(null) ? _valid : null, Texts.Length);
+            block.Buffers = _buffer;
+            block.BufferCount = 1;
+            if (rows > 0) (block.Encoding, block.Length) = (BlockEncoding.Constant, rows);
+            return block;
+        }
+
+        public string? At(int row) => Texts[Texts.Length == 1 ? 0 : row];
+
+        public void Dispose()
+        {
+            Kaminari.Sazanami.Buffers.GuardedMemory.Free(_data, _bytes);
+            NativeMemory.Free(_views);
+            NativeMemory.Free(_valid);
+            NativeMemory.Free(_buffer);
+        }
+    }
+
+    private static string Letters(int length, int from) => string.Create(length, from, static (to, start) =>
+    {
+        for (int i = 0; i < to.Length; i++) to[i] = (char)('a' + (start + i) % 26);
+    });
+
+    private static void AssertJoined(Made[] pieces, int rows, BlockScratch scratch, TextRoom? room)
+    {
+        scratch.Reset();
+        ColumnBlock[] blocks = [.. pieces.Select(p => p.Block(p.Texts.Length == 1 ? rows : 0))];
+        ColumnBlock joined = TextBlocks.Concat(blocks, rows, scratch, room);
+        Assert.True(joined.AllValid);
+        string?[] actual = Read(joined);
+        for (int row = 0; row < rows; row++)
+        {
+            string expected = string.Concat(pieces.Select(p => p.At(row)));
+            if (expected != actual[row]) Assert.Fail($"row {row} of {string.Join(" + ", pieces.Select(p => p.Texts.Length == 1 ? $"'{p.Texts[0]}'" : "column"))}: '{actual[row]}', not '{expected}'");
+        }
+        // What is in the room is what the long ones take, and no more.
+        long longOnes = Enumerable.Range(0, rows).Sum(row => pieces.Sum(p => (long)(p.At(row)?.Length ?? 0)) is > 12 and var size ? size : 0);
+        if (joined.Encoding == BlockEncoding.Flat && longOnes > 0) Assert.Equal(longOnes, joined.Buffers->Length - RoomBefore(joined));
+
+        static long RoomBefore(in ColumnBlock block)
+        {
+            long first = long.MaxValue;
+            for (int row = 0; row < block.Length; row++)
+            {
+                int* view = (int*)block.Values + row * 4;
+                if (view[0] > 12) first = Math.Min(first, view[3]);
+            }
+            return first;
+        }
+    }
+
+    /// <summary>Two strings of every length up to 40 one behind the other, as columns, with one of them the same for every row, and with more around them; with rows that are null.</summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void StringsBehindEachOther_OfEveryLength(bool nulls, bool inRoom)
+    {
+        const int Most = 41, Rows = Most * Most;
+        using BlockScratch scratch = new();
+        using TextRoom? room = inRoom ? new() : null;
+        using Made first = new([.. Enumerable.Range(0, Rows).Select(i => nulls && i % 3 == 0 ? null : Letters(i / Most, i))]);
+        using Made second = new([.. Enumerable.Range(0, Rows).Select(i => nulls && i % 5 == 0 ? null : Letters(i % Most, i + 7))]);
+        using Made none = new([null]);
+        AssertJoined([first, second], Rows, scratch, room);
+        AssertJoined([first], Rows, scratch, room); // one piece: with null rows it is written anew, an empty string for each
+        AssertJoined([none], Rows, scratch, room);
+        AssertJoined([none, first, none], Rows, scratch, room);
+        AssertJoined([], Rows, scratch, room);
+        AssertJoined([second, first, second], Rows, scratch, room);
+        AssertJoined([first, none], Rows, scratch, room);
+        AssertJoined([none, first, none, second], Rows, scratch, room);
+        foreach (int length in (int[])[0, 1, 3, 4, 5, 8, 11, 12, 13, 15, 16, 17, 30, 31, 32, 33, 40])
+        {
+            using Made same = new(Letters(length, 3)), other = new(Letters(Most - 1 - length, 11));
+            AssertJoined([same, first], Rows, scratch, room);
+            AssertJoined([first, same], Rows, scratch, room);
+            AssertJoined([first, same, second], Rows, scratch, room);
+            AssertJoined([same, first, second, other], Rows, scratch, room);
+            AssertJoined([same, other], Rows, scratch, room);
+            AssertJoined([same, none, other, same], Rows, scratch, room);
+        }
+    }
+
+    /// <summary>Rows whose strings are all short take no memory for long ones; one piece alone is given as it is, in the memory it has; a null row's piece counts as nothing, whatever its view says.</summary>
+    [Fact]
+    public void WhatNeedsNoMemory_TakesNone()
+    {
+        using BlockScratch scratch = new();
+        using TextRoom room = new();
+        using Made six = new([.. Enumerable.Range(0, 500).Select(i => Letters(i % 7, i))]), same = new("abcdef"), none = new([null]), empty = new("");
+        using Made longOnes = new([.. Enumerable.Range(0, 500).Select(i => Letters(13 + i % 30, i))]), holes = new([.. Enumerable.Range(0, 500).Select(i => i % 2 == 0 ? null : Letters(i % 7, i))]);
+        foreach (Made[] pieces in (Made[][])[[six, six], [same, six], [six, same], [six, none, six], [holes, six], [same, holes], [holes, holes, none]])
+        {
+            ColumnBlock joined = TextBlocks.Concat([.. pieces.Select(p => p.Block(p.Texts.Length == 1 ? 500 : 0))], 500, scratch, room);
+            Assert.Equal(0, joined.BufferCount);
+            Assert.Equal(Enumerable.Range(0, 500).Select(row => string.Concat(pieces.Select(p => p.At(row)))), Read(joined));
+        }
+        foreach (Made[] pieces in (Made[][])[[longOnes], [none, longOnes, empty], [empty, longOnes]])
+        {
+            ColumnBlock given = longOnes.Block(), joined = TextBlocks.Concat([.. pieces.Select(p => p.Block(p.Texts.Length == 1 ? 500 : 0))], 500, scratch, room);
+            Assert.True(joined.Values == given.Values && joined.Buffers == given.Buffers);
+        }
+        ColumnBlock valid = same.Block(500);
+        ulong bit = 1;
+        valid.Valid = &bit; // said to be valid, where others say nothing
+        ColumnBlock one = TextBlocks.Concat([none.Block(500), valid, empty.Block(500)], 500, scratch, room);
+        Assert.True(one.Encoding == BlockEncoding.Constant && one.AllValid);
+        Assert.True(TextBlocks.Concat([valid, six.Block()], 500, scratch, room).AllValid);
+        Assert.Equal(Enumerable.Repeat("abcdef", 500), Read(one));
+        // The memory taken is for the rows from the first long one on: 72 KB of short ones before it are not counted, the first memory of a room (64 KB) is enough.
+        using Made late = new([.. Enumerable.Range(0, 6100).Select(i => Letters(i < 6000 ? 6 : 20, i))]);
+        using TextRoom fresh = new();
+        ColumnBlock tail = TextBlocks.Concat([late.Block(), late.Block()], 6100, scratch, fresh);
+        Assert.Equal(100 * 40, tail.Buffers->Length);
+        Assert.Equal(64 * 1024, ((Kaminari.Sazanami.Arrow.Interop.SharedBlock)tail.Buffers->Owner!).Capacity);
+        using Made holesLate = new([.. Enumerable.Range(0, 6100).Select(i => i % 2 == 0 ? null : Letters(i < 6000 ? 6 : 20, i))]);
+        tail = TextBlocks.Concat([holesLate.Block(), late.Block()], 6100, scratch, fresh);
+        Assert.Equal(50 * 20L + 50 * 40, tail.Buffers->Length - ((int*)tail.Values)[6000 * 4 + 3]); // a null row's piece is empty
+        Assert.Equal(64 * 1024, ((Kaminari.Sazanami.Arrow.Interop.SharedBlock)tail.Buffers->Owner!).Capacity);
+    }
+
+    /// <summary>A view that points outside its buffers is refused, and one whose length is not one is too: nothing is read or written where it points.</summary>
+    [Fact]
+    public void AViewOutsideItsBuffer_IsRefused()
+    {
+        using BlockScratch scratch = new();
+        using Made column = new("a first long value", "short", "another long value, the last");
+        using Made other = new("a second column's long value", "s", "t");
+        foreach ((int field, int value) in ((int, int)[])[(2, 1), (2, -1), (3, 40), (3, -1), (3, int.MaxValue), (0, 60), (0, -1), (0, int.MinValue)])
+        {
+            foreach (int row in (int[])[0, 2])
+            {
+                int* view = (int*)column.Block().Values + row * 4;
+                int before = view[field];
+                view[field] = value;
+                foreach (ColumnBlock[] pieces in (ColumnBlock[][])[[column.Block(), other.Block()], [other.Block(), column.Block()], [column.Block(), other.Block(), column.Block()]])
+                {
+                    scratch.Reset();
+                    Assert.True(Record.Exception(() => TextBlocks.Concat(pieces, 3, scratch)) is InvalidDataException or NotSupportedException);
+                }
+                view[field] = before;
+            }
+        }
+    }
+
+    /// <summary>A long string that ends where its buffer does is read to its end and no further, wherever it stands among the pieces.</summary>
+    [Fact]
+    public void AStringAtTheEndOfItsBuffer_IsNotReadPast()
+    {
+        using BlockScratch scratch = new();
+        using TextRoom room = new();
+        using Made few = new("ab", "a text behind it", "c");
+        for (int length = 13; length <= 70; length++)
+        {
+            using Made column = new("a first long value", "short", Letters(length, 1)), same = new(Letters(length, 2));
+            foreach (Made[] pieces in (Made[][])[[column, column], [same, column], [column, same], [same, same], [few, column], [column, few], [few, same, column], [column, few, same]])
+            {
+                AssertJoined(pieces, 3, scratch, null);
+                AssertJoined(pieces, 3, scratch, room);
+            }
+        }
     }
 
     /// <summary>However the values are split, the same but for the last bits; equal ones lie 0 apart.</summary>
