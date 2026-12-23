@@ -1,6 +1,8 @@
 using Kaminari.Sazanami.Rows;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
@@ -438,6 +440,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
         /// <summary>The reader's column lists: the columns read, and (second) with the columns the dataset's filter reads.</summary>
         public required (IReadOnlyList<string> Columns, IReadOnlyList<string[]>? Paths)[] Lists { get; init; }
 
+        /// <summary>The tests of rows the files' readers are handed: those over columns the files hold as the dataset gives them.</summary>
+        public required IReadOnlyList<IRowTest> Tests { get; init; }
+
         /// <summary>The conversions of the readers of either list, once a file made them.</summary>
         public readonly DatasetShape.Converted?[] Converted = new DatasetShape.Converted?[2];
 
@@ -480,7 +485,15 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
     private ShapePlan MakeShapePlan(Dictionary<string, Field> has, string path, int index)
     {
         DatasetShape.FileColumns columns = _shape.ColumnsOf(has, path, index);
-        return new ShapePlan { Has = has, Missing = columns.Missing, Dropped = columns.Dropped, Lists = columns.Lists };
+        return new ShapePlan { Has = has, Missing = columns.Missing, Dropped = columns.Dropped, Lists = columns.Lists, Tests = [.. _options.RowTests.Where(Answers)] };
+
+        // A file's reader asks a test of its own columns by name: only where each of them is the dataset's column of that name, as it
+        // is read. Not a value of the path (a file may hold a column of that name too), a number or a part made here, nor one converted.
+        bool Answers(IRowTest test) => test.Columns.Zip(test.Types).All(c => Own(c.First) && _shape.Columns.TryGetValue(c.First, out Field? given)
+            && has.TryGetValue(c.First, out Field? held) && ArrowTypes.SameType(held.DataType, given.DataType) && ArrowTypes.SameType(given.DataType, c.Second));
+
+        bool Own(string name) => !(_dataset.Partitions?.IndexOf(name) >= 0) && name != _dataset.Options.FilePathColumn && name != _dataset.Options.FileRowIndexColumn
+            && name != _options.RowIndexColumn && !_made.Any(m => m.Field.Name == name);
     }
 
     /// <summary>The file's columns as these options read them, by name.</summary>
@@ -527,6 +540,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
                 RowIndexOffset = before,
                 MaxRows = remaining,
                 Filter = filter,
+                RowTests = shape.Tests,
             }, shared, Volatile.Read(ref shape.Selections[variant])) { RequestOrder = index };
             Volatile.Write(ref shape.Selections[variant], reader.ColumnSelection); // the same for every file of the shape
             return reader;
@@ -644,8 +658,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatas
             int threads = Math.Max(1, owner._options.MaxDegreeOfParallelism);
             int leaves = Math.Max(1, owner._shape.Leaves);
             Budget = new ReadBudget(threads, owner._options.InFlightBytes, (2 * leaves + 4) * owner.UnitsAhead, owner.NewRequestGate());
-            // MaxRows bounds the planning only when no row is filtered (the consumer cuts in any case).
-            _maxRows = (!owner._options.FilterRows || owner._options.Filter is null) && !owner._shape.HasExclusions ? owner._options.MaxRows : null;
+            // MaxRows bounds the planning only when no row is filtered or left out by a test (the consumer cuts in any case).
+            _maxRows = (!owner._options.FilterRows || owner._options.Filter is null && owner._options.RowTests.Count == 0) && !owner._shape.HasExclusions ? owner._options.MaxRows : null;
             Limits = new OrderedUnitsLimits(owner.UnitsAhead, Budget.Bytes, owner.FilesInFlight, _maxRows, FewUnits: Budget.Threads);
             // One budget for the window's items and the columns decoded side by side (each thread counted once).
             if (!async) Helpers = Budget.Work;

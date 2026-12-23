@@ -81,6 +81,13 @@ A read is planned when its enumeration starts, then decoded row group by row gro
   page holds a kept row, else by row ranges, passing over the pages without one. Row groups keeping no row deliver
   nothing; `MaxRows` then counts the rows delivered. `FiltersExactly` tells whether every conjunct was evaluated (the
   rest are left to the caller); without `FilterRows` the filter only prunes.
+* **Tests of rows** (`RowTests`, internal: Sazanami's `IRowTest`) are asked beside the filter, of the rows it keeps: whoever
+  reads the file knows rows that no one needs (a join, of its keys). Their columns are read first, as the filter's are. A
+  test is asked only where the file has its columns as flat columns of the types it names, and in a dataset only where
+  those are the files' own columns as the dataset gives them (not a value of the path, a number made by the reader, nor a
+  column converted); elsewhere every row is delivered. A test that no longer asks is not asked: a file opened after
+  that reads no column for it, and a filter of nothing but such tests reads its row groups as no filter does. Without offset indexes the rows tests keep are read
+  masked: they lie anywhere, so ranges would pass over no page and read the tested columns twice.
 * **Layouts.** Strings and binaries in Arrow's view layout by default (`ViewTypes`), or as `Utf8` / `Binary`;
   `BinaryAsString`; INT96 timestamps in microseconds as Spark reads them, or in nanoseconds (`Int96Unit`, checked);
   values beyond their Arrow type are errors, never truncated. `VariantFields` takes values out of VARIANT columns at a

@@ -151,6 +151,14 @@ public sealed record ParquetReadOptions
     /// </summary>
     public string? Int96Timezone { get; init; }
 
+    /// <summary>
+    /// With <see cref="FilterRows"/>: tests that leave out rows no one needs, beside the filter. Their columns are read first, as the
+    /// filter's are, and a test is asked where the file has its columns as flat columns of the types it names (a dataset: where they are
+    /// the files' own columns, read as they are); elsewhere its rows are all delivered. <see cref="ParquetReader.FiltersExactly"/> speaks
+    /// of the filter alone.
+    /// </summary>
+    internal IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> RowTests { get; init; } = [];
+
     /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
     internal long RowIndexOffset { get; init; }
 
