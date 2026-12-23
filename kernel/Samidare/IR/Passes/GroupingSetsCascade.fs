@@ -8,7 +8,7 @@ open Kaminari.Samidare.IR
 /// it can group that level's rows, which are usually far fewer. This pass declares how (`LevelMerges`) when every
 /// aggregate merges exactly: Sum and SumOrNull over integers and decimals (a floating sum rounds differently in another
 /// order; a SumOrNull level is null exactly when every finer one is), and Min and Max of either NaN order. Groups
-/// keep their order of first appearance, since a finer level lists its groups in that order.
+/// that must keep their order of first appearance do, since a finer level lists its groups in that order.
 module internal GroupingSetsCascade =
 
     let rec apply (plan: LogicalPlan) : LogicalPlan =

@@ -1239,7 +1239,7 @@ and [<RequireQualifiedAccess>] SourceBinding =
 
 /// Specification for multi-dimensional Grouping Sets (ROLLUP, CUBE, GROUPING SETS). The result is one block of
 /// rows per level, in Levels order: a level groups by its subset of KeyAliases (by index; groups in first-key
-/// order, an empty subset giving one grand-total row), leaves the keys outside the subset null, and sets the
+/// order where MaintainOrder says so, else in any, an empty subset giving one grand-total row), leaves the keys outside the subset null, and sets the
 /// columns its literal map names. OutputColumns lists the result's columns.
 and LogicalGroupingSetsSpec =
     {
@@ -1247,6 +1247,8 @@ and LogicalGroupingSetsSpec =
         Aggs: (string * ScalarExpr) list
         Levels: (int list * Map<string, ScalarExpr>) list
         OutputColumns: string list
+        /// Whether the groups of a level come in order of first appearance, as a GroupBy's do. The levels always come in theirs.
+        MaintainOrder: bool
         /// How to compute each aggregate of a level from the same aggregates of a level with more keys, reading the
         /// finer level's columns by alias, when every aggregate allows it. None computes every level from the input.
         LevelMerges: (string * ScalarExpr) list option

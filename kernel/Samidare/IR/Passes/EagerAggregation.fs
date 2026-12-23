@@ -435,7 +435,7 @@ module internal EagerAggregation =
                 LogicalPlan.GroupBy(joined, finalKeys, finalAggs, None, maintainOrder))
 
         let tryGroupingSets input (spec: LogicalGroupingSetsSpec) =
-            tryPreAggregate input (plainKeys spec.KeyAliases) spec.Aggs true
+            tryPreAggregate input (plainKeys spec.KeyAliases) spec.Aggs spec.MaintainOrder
             |> Option.map (fun (namedKeys, joined, finalAggs) ->
                 let keys = namedKeys |> List.map (fun (name, column) -> name, ScalarExpr.Column column)
                 LogicalPlan.GroupingSets(joined, { spec with KeyAliases = keys; Aggs = finalAggs }))

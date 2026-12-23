@@ -932,7 +932,7 @@ internal static class PolarsPhysicalLowerer
             }
             var grouped = subsetIndices.IsEmpty
                 ? PolarsWrapper.LazyGroupByAgg(levelInput, [PolarsWrapper.Alias(PolarsWrapper.Lit(1), "__dummy_rollup_key__")], aggregates, null!, false)
-                : PolarsWrapper.LazyGroupByAgg(levelInput, keyHandles, aggregates, null!, true);
+                : PolarsWrapper.LazyGroupByAgg(levelInput, keyHandles, aggregates, null!, spec.MaintainOrder);
             if (parents.Contains(level))
             {
                 var cachedLevel = PolarsWrapper.LazyFrameCache(grouped);

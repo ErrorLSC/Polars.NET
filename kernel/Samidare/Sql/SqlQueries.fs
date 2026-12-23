@@ -1101,7 +1101,8 @@ module internal SqlQueries =
                                   Aggs = aggs
                                   Levels = levels
                                   OutputColumns = (keyList |> List.map (snd >> keyName)) @ (aggs |> List.map fst) @ (groupingColumns.Values |> List.ofSeq)
-                                  LevelMerges = None }
+                                  LevelMerges = None
+                                  MaintainOrder = false }
                             LogicalPlan.GroupingSets(input, spec))
                 binderFor (SqlAggregates.Grouped grouping) None
 

@@ -289,7 +289,7 @@ module EagerAggregationTests =
     [<Fact>]
     let ``Grouping sets read the pre-aggregated rows`` () =
         let spec aggs : LogicalGroupingSetsSpec =
-            { KeyAliases = [ "a", col "d_a" ]; Aggs = aggs; Levels = [ [ 0 ], Map.empty; [], Map.empty ]; OutputColumns = [ "a"; "m" ]; LevelMerges = None }
+            { KeyAliases = [ "a", col "d_a" ]; Aggs = aggs; Levels = [ [ 0 ], Map.empty; [], Map.empty ]; OutputColumns = [ "a"; "m" ]; LevelMerges = None; MaintainOrder = true }
         let plan = LogicalPlan.GroupingSets(inner facts dims "f_k" "d_k", spec [ "m", ScalarExpr.Aggregation(AggKind.Mean, Some meanOfInteger, false) ])
 
         let pre = LogicalPlan.GroupBy(facts, [ col "f_k" ], meanPartials, None, true)

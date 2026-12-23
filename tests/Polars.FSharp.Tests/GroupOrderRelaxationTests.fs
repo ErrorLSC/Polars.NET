@@ -43,6 +43,26 @@ module GroupOrderRelaxationTests =
         let byAggregate = LogicalPlan.Sort(groupBy scan [ "s", sum ], [ asc "s" ])
         Assert.Equal<bool list>([ true ], groupFlags (GroupOrderRelaxation.apply byAggregate))
 
+    /// The groups of a level have keys of their own, and the levels come in their order whatever the groups do.
+    [<Fact>]
+    let ``Groups of several levels keep their order where it is observed`` () =
+        let sets aggs =
+            LogicalPlan.GroupingSets(
+                LogicalPlan.Sort(scan, [ asc "v" ]),
+                { KeyAliases = [ "k", col "k" ]; Aggs = aggs; Levels = [ [ 0 ], Map.empty; [], Map.empty ]; OutputColumns = [ "k"; "s" ]; MaintainOrder = true; LevelMerges = None })
+        let flags plan =
+            match GroupOrderRelaxation.apply plan with
+            | LogicalPlan.Sort(LogicalPlan.GroupingSets(input, spec), _)
+            | LogicalPlan.Project(LogicalPlan.GroupingSets(input, spec), _)
+            | LogicalPlan.GroupingSets(input, spec) -> spec.MaintainOrder, hasSort input
+            | _ -> failwith "no grouping sets"
+        Assert.Equal((true, true), flags (sets [ "s", sum ]))
+        Assert.Equal((false, false), flags (LogicalPlan.Sort(sets [ "s", sum ], [ asc "k" ])))
+        Assert.Equal((true, true), flags (LogicalPlan.Sort(sets [ "s", sum ], [ asc "s" ])))
+        Assert.Equal((false, false), flags (LogicalPlan.Project(sets [ "s", sum ], [ "len", len ])))
+        // A first row's value reads the order of the rows, whatever that of the groups.
+        Assert.Equal((false, true), flags (LogicalPlan.Project(sets [ "s", first ], [ "len", len ])))
+
     [<Fact>]
     let ``Counting groups frees their order`` () =
         let count = LogicalPlan.Project(groupBy scan [ "s", sum ], [ "len", len ])

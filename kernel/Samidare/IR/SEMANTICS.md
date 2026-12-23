@@ -443,10 +443,10 @@ which it is true, before anything above the GroupBy runs.
   Without `AllowEq`, `<=` / `>=` become `<` / `>`. When no row qualifies, the right columns are null. A null
   `on` or `by` key never matches, on either side. Both inputs are sorted by their `on` keys.
 - **`GroupingSets`** produces one block per level, in `Levels` order.
-  - A level groups by its subset of keys. Groups appear in first-key order, and an empty subset gives one
-    grand-total row.
+  - A level groups by its subset of keys. Groups appear in first-key order where `MaintainOrder` says so, else in
+    any, and an empty subset gives one grand-total row. The levels keep their order either way.
   - Keys outside the subset are null.
-  - Each level's own literals set their columns.
+  - Each level's own literals set their columns, of the type of the first that is not null.
 
 - An object built in place by a `let` (`let key = new { x.A, B = x.B + 1 }`, C# anonymous types of plain values) is an
   entity of the row: its members are the columns they read, or computed columns under names no query can hold.

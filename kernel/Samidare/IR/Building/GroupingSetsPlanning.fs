@@ -448,6 +448,7 @@ module internal GroupingSetsPlanning =
                             Aggs = aggs
                             Levels = levels
                             LevelMerges = None
+                            MaintainOrder = true
                             OutputColumns = keyAliasNames @ (aggs |> List.map fst) @ (groupingColList |> List.map snd)
                         }
                     Some(LogicalPlan.Project(LogicalPlan.GroupingSets(basePlan, spec), projections))

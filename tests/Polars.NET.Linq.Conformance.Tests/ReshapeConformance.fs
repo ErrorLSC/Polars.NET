@@ -115,6 +115,7 @@ let private groupingSets (t: Tables) levels =
             Levels = levels
             OutputColumns = [ "R"; "C"; "total"; "level" ]
             LevelMerges = None
+            MaintainOrder = true
         }
     LogicalPlan.GroupingSets(t.Scan sales, spec)
 
@@ -182,5 +183,6 @@ let ``Over no rows a grouping has no groups, and a grand-total level still has i
             Levels = [ [ 0 ], Map.empty; [], Map.empty ]
             OutputColumns = [ "R"; "n"; "total" ]
             LevelMerges = None
+            MaintainOrder = true
         }
     Conformance.rowsInOrder t (LogicalPlan.GroupingSets(none, spec)) [ [ null; 0L; 0L ] ]

@@ -88,6 +88,7 @@ let ``Min and Max of either NaN order merge from finer levels`` () =
             Levels = [ [ 0; 1 ], Map.empty; [ 0 ], Map.empty; [], Map.empty ]
             OutputColumns = [ "R"; "C"; "sqlMin"; "sqlMax"; "min"; "max" ]
             LevelMerges = None
+            MaintainOrder = true
         }
     let plan = LogicalPlan.GroupingSets(t.Scan data, spec)
     let cascaded = Kaminari.Samidare.IR.Passes.GroupingSetsCascade.apply plan

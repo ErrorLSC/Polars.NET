@@ -243,10 +243,20 @@ module internal GroupOrderRelaxation =
         | LogicalPlan.Union(left, right, isAll) when need = OrderNeed.Unordered ->
             LogicalPlan.Union(relax OrderNeed.Unordered left, relax OrderNeed.Unordered right, isAll)
 
-        | LogicalPlan.GroupingSets(input, spec) when
-            need = OrderNeed.Unordered && spec.Aggs |> List.forall (snd >> isOrderFreeAggregate false)
-            ->
-            LogicalPlan.GroupingSets(relax OrderNeed.Unordered input, spec)
+        // As of a GroupBy: within a level every group has keys of its own, and the levels come in their order anyway.
+        | LogicalPlan.GroupingSets(input, spec) ->
+            let unobserved =
+                match need with
+                | OrderNeed.Ordered -> false
+                | OrderNeed.Unordered -> true
+                | OrderNeed.SortedBy sortColumns -> not spec.KeyAliases.IsEmpty && spec.KeyAliases |> List.forall (fst >> sortColumns.Contains)
+            let keepsOrder = spec.MaintainOrder && not unobserved
+            let inputNeed =
+                if not keepsOrder && spec.Aggs |> List.forall (snd >> isOrderFreeAggregate false) then
+                    OrderNeed.Unordered
+                else
+                    OrderNeed.Ordered
+            LogicalPlan.GroupingSets(relax inputNeed input, { spec with MaintainOrder = keepsOrder })
 
         // Every occurrence gets the same need, so all stay equal: free only when no consumer observes the order.
         | LogicalPlan.Shared(id, input) ->

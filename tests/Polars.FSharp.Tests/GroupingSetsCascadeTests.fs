@@ -23,6 +23,7 @@ module GroupingSetsCascadeTests =
                 Levels = levels
                 OutputColumns = [ "a"; "b" ] @ (aggs |> List.map fst)
                 LevelMerges = None
+                MaintainOrder = true
             }
         )
 

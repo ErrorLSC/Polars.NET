@@ -718,7 +718,14 @@ module internal SchemaInference =
                         | None ->
                             match aggMap.TryFind name with
                             | Some e -> inferScalarType inSchema e
-                            | None -> LogicalTypes.Int32
+                            | None ->
+                                // A literal: the first level's that is not null tells the type.
+                                let literals = spec.Levels |> List.choose (fun (_, values) -> values.TryFind name)
+                                literals
+                                |> List.tryFind (function ScalarExpr.Literal(LiteralValue.Null _) -> false | _ -> true)
+                                |> Option.orElse (List.tryHead literals)
+                                |> Option.map (inferScalarType inSchema)
+                                |> Option.defaultValue LogicalTypes.Int32
                     {
                         Name = name
                         DataType = dt

@@ -265,6 +265,7 @@ let ``SumOrNull levels merge from finer levels`` () =
             Levels = [ [ 0; 1 ], Map.empty; [ 0 ], Map.empty; [], Map.empty ]
             OutputColumns = [ "R"; "C"; "total" ]
             LevelMerges = None
+            MaintainOrder = true
         }
     let plan = LogicalPlan.GroupingSets(t.Scan rows, spec)
     let cascaded = Kaminari.Samidare.IR.Passes.GroupingSetsCascade.apply plan

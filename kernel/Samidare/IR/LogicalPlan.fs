@@ -584,7 +584,7 @@ module internal LogicalPlanOps =
                 | LogicalPlan.GroupingSets(_, spec) ->
                     let keyStr = spec.KeyAliases |> List.map fst |> String.concat ", "
                     let aggStr = named spec.Aggs
-                    $"GroupingSets: keys=[{keyStr}] aggs=[{aggStr}] levels={spec.Levels.Length}"
+                    $"GroupingSets: keys=[{keyStr}] aggs=[{aggStr}] levels={spec.Levels.Length} maintainOrder={boolText spec.MaintainOrder}"
                 | LogicalPlan.Sort(_, orderings) ->
                     "Sort: [" + (orderings |> List.map (fun o -> formatScalar o.Expr + (if o.Descending then " DESC" else " ASC")) |> String.concat ", ") + "]"
                 | LogicalPlan.Limit(_, off, cnt) -> $"Limit: offset={off} count={cnt}"
