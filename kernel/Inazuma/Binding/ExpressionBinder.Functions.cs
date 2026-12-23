@@ -70,7 +70,22 @@ internal sealed partial class ExpressionBinder
     private int? Joined(ScalarExpr e, ScalarExpr[] pieces, string node)
     {
         if (!pieces.All(p => TypeOf(p) is StringType or StringViewType or NullType)) return null;
-        int[] inputs = [.. pieces.Select(p => Bind(p, node))];
+        // Literals that follow one another are one piece, and an empty one is none: fewer pieces to put behind each other for every row.
+        List<ScalarExpr> joined = [];
+        string known = "";
+        foreach (ScalarExpr piece in pieces)
+        {
+            if (piece is ScalarExpr.Literal literal && TextOf(literal) is { } text)
+            {
+                known += text;
+                continue;
+            }
+            if (known.Length > 0) joined.Add(Text(known));
+            known = "";
+            joined.Add(piece);
+        }
+        if (known.Length > 0 || joined.Count == 0) joined.Add(Text(known));
+        int[] inputs = [.. joined.Select(p => Bind(p, node))];
         if (inputs.Contains(None)) return None;
         int target = Add(StringViewType.Default, e, Under(inputs));
         Steps.Add(new ConcatStep(target, inputs));

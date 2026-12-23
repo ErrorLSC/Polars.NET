@@ -63,7 +63,7 @@ internal sealed class RandomExpressions(Random random)
             0 => ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Sub()]), LogicalTypes.String),
             1 => ScalarExpr.NewFunction(ScalarFunction.ToLower, ListModule.OfArray([Sub()]), LogicalTypes.String),
             2 => ScalarExpr.NewBinary(BinaryOp.StringConcat, Sub(), Sub()),
-            3 => ScalarExpr.NewFunction(ScalarFunction.ConcatString, ListModule.OfSeq((ScalarExpr[])[String(Any<string>(["", ",", " and then "])), .. Enumerable.Range(0, random.Next(4)).Select(_ => Sub())]), LogicalTypes.String),
+            3 => ScalarExpr.NewFunction(ScalarFunction.ConcatString, ListModule.OfSeq((ScalarExpr[])[String(Any<string>(["", ",", " and then "])), .. Enumerable.Range(0, random.Next(4)).Select(_ => random.Next(4) == 0 ? String(Any<string>(["", "x", "a text of more than twelve bytes"])) : Sub())]), LogicalTypes.String),
             _ => ScalarExpr.NewFunction(ScalarFunction.FormatString, ListModule.OfArray([String(Any<string>(["{}{}", "<{}|{}>", "{} of {}", "{}{} at the end"])), Sub(), Sub()]), LogicalTypes.String),
         };
     }
