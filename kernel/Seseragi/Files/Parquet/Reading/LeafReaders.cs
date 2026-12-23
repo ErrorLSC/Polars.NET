@@ -189,7 +189,7 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
 
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
-        // The indices were checked against the dictionary when the page was entered.
+        // The indices were checked against the dictionary as they were decoded (LeafReader.ReadIndices).
         if (!mask.IsEmpty)
         {
             MaskExpand.Gather(Dictionary, indices, _builder.AppendUninitializedSlots(mask), mask);
@@ -424,7 +424,7 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
         if (_batchBuffer < 0 && _dictionary!.Data.Length > 0) _batchBuffer = _builder.AddBuffer(_dictionary.Data);
-        // The indices were checked against the dictionary when the page was entered.
+        // The indices were checked against the dictionary as they were decoded (LeafReader.ReadIndices).
         Span<Int128> slots;
         if (mask.IsEmpty)
         {

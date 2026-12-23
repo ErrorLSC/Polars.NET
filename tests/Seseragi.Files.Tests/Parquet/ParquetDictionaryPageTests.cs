@@ -1,9 +1,13 @@
+using System.Buffers;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Files.Parquet.Encodings;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
+using Kaminari.Seseragi.Files.Parquet.Reading;
 
 namespace Seseragi.Files.Tests.Parquet;
 
@@ -86,6 +90,117 @@ public class ParquetDictionaryPageTests
                 Assert.Equal(dictionary.Length, dictionary.Distinct().Count());
             }
             Assert.Equal(CanonicalRender.Column([written], 0), CanonicalRender.Column(batches, 0));
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A page of many rows whose indices are decoded as they are read: the same values whatever the batches, and
+    /// whichever rows are selected (one, short runs near each other, far apart, across the indices decoded at once).
+    /// </summary>
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("string")]
+    public void IndicesOfAPage_ReadInAnyPieces(string kind)
+    {
+        const int Rows = 20_000;
+        var random = new Random(23);
+        Leaf leaf = Of(kind);
+        // Long and short runs of one entry, and entries at random: the encoder makes runs of both kinds.
+        List<uint> picks = [];
+        while (picks.Count < Rows)
+        {
+            uint entry = (uint)random.Next(leaf.Entries.Length);
+            picks.AddRange(random.Next(3) == 0 ? Enumerable.Repeat(entry, random.Next(1, 3000)) : Enumerable.Range(0, random.Next(1, 900)).Select(_ => (uint)random.Next(leaf.Entries.Length)));
+        }
+        byte[] present = [.. Enumerable.Range(0, Rows).Select(_ => (byte)(random.Next(8) == 0 ? 0 : 1))];
+        uint[] indices = [.. picks.Take(present.Count(p => p == 1))];
+        var values = new ArrayBufferWriter<byte>();
+        values.Write([(byte)3]);
+        RleBitPackedEncoder.Encode<uint>(indices, 3, values);
+        byte[] file = HandBuiltParquet.Build([HandBuiltParquet.Group("schema", 1, repetition: null), leaf.Element], Rows,
+            new HandBuiltParquet.Column(["v"], leaf.Type, 1, 0, present, [], values.WrittenSpan.ToArray(), Encoding: ParquetEncoding.RleDictionary,
+                Dictionary: new(leaf.Entries.Length, [.. leaf.Entries.SelectMany(e => e)])));
+        byte[] plain = HandBuiltParquet.Build([HandBuiltParquet.Group("schema", 1, repetition: null), leaf.Element], Rows,
+            new HandBuiltParquet.Column(["v"], leaf.Type, 1, 0, present, [], [.. indices.SelectMany(i => leaf.Entries[i])]));
+
+        string[] expected = Read(plain, new ParquetReadOptions());
+        foreach (int batch in (int[])[1, 7, LeafReader.IndicesAtOnce - 1, LeafReader.IndicesAtOnce, LeafReader.IndicesAtOnce + 1, 5000, Rows])
+            Assert.Equal(expected, Read(file, new ParquetReadOptions { BatchSize = batch }));
+
+        // A few rows, then more than are decoded at once: those decoded and left come first.
+        Assert.Equal([.. expected[..10], .. expected[20..15_000]], Read(file, new ParquetReadOptions { Rows = RowRanges.Of([(0, 10), (20, 14_980)]) }));
+
+        foreach (int gap in (int[])[2, 5, 100, 4000])
+        {
+            for (int round = 0; round < 10; round++)
+            {
+                List<(long Start, long Count)> ranges = [];
+                for (long at = random.Next(gap); at < Rows;)
+                {
+                    long count = Math.Min(Rows - at, random.Next(1, 1 + random.Next(1, 2 * gap)));
+                    ranges.Add((at, count));
+                    at += count + random.Next(1, 2 * gap);
+                }
+                string[] selected = [.. ranges.SelectMany(r => expected.Skip((int)r.Start).Take((int)r.Count))];
+                Assert.Equal(selected, Read(file, new ParquetReadOptions { Rows = RowRanges.Of([.. ranges]), BatchSize = random.Next(1, 3000) }));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Damaged indices fail a read that comes to them; one beyond the dictionary among rows skipped goes unseen, as in a
+    /// page skipped whole, but indices missing do not.
+    /// </summary>
+    [Fact]
+    public void DamagedIndices_FailWhereTheyAreRead()
+    {
+        const int Rows = 5000;
+        Leaf leaf = Of("int32");
+        RowRanges around = RowRanges.Of([(0, 10), (Rows - 10, 10)]);
+        int[] good = [.. Enumerable.Range(0, Rows).Select(i => i % 3)];
+
+        byte[] beyond = Encoded(HandBuiltParquet.Indices(2, [.. good.Select((v, i) => i == 2500 ? 3 : v)]));
+        Assert.Contains("a dictionary index 3 is beyond the 3 entries", Failure(beyond, null));
+        Assert.Contains("a dictionary index 3 is beyond the 3 entries", Failure(beyond, RowRanges.Of([(0, 1), (2500, 1)])));
+        string[] whole = Read(Encoded(HandBuiltParquet.Indices(2, good)), new ParquetReadOptions());
+        Assert.Equal([.. whole[..10], .. whole[^10..]], Read(beyond, new ParquetReadOptions { Rows = around }));
+
+        byte[] fewer = Encoded(HandBuiltParquet.Indices(2, good[..^5]));
+        Assert.Contains("fewer dictionary indices", Failure(fewer, null));
+        Assert.Contains("fewer dictionary indices", Failure(fewer, around));
+        // Missing where they are skipped, and nothing read of the page after: seen by the skip alone.
+        byte[] twoPages = Encoded(HandBuiltParquet.Indices(2, good[..3000]), HandBuiltParquet.Indices(2, good));
+        Assert.Contains("fewer dictionary indices", Failure(twoPages, RowRanges.Of([(0, 10), (Rows + 10, 10)])));
+
+        Assert.Contains("no bit width", Failure(Encoded([]), null));
+        Assert.Contains("bit width 33", Failure(Encoded([33, .. HandBuiltParquet.Indices(2, good)[1..]]), RowRanges.Of([(0, 1)])));
+
+        // A page of Rows values each.
+        byte[] Encoded(byte[] indices, params byte[][] more)
+        {
+            byte[] present = [.. Enumerable.Repeat((byte)1, Rows)];
+            return HandBuiltParquet.Build([HandBuiltParquet.Group("schema", 1, repetition: null), leaf.Element], Rows * (1 + more.Length),
+                new HandBuiltParquet.Column(["v"], leaf.Type, 1, 0, present, [], indices, Encoding: ParquetEncoding.RleDictionary,
+                    Dictionary: new(leaf.Entries.Length, [.. leaf.Entries.SelectMany(e => e)]),
+                    MorePages: [.. more.Select(m => new HandBuiltParquet.DataPage(present, [], m, ParquetEncoding.RleDictionary))]));
+        }
+
+        static string Failure(byte[] file, RowRanges? rows) =>
+            Assert.Throws<ParquetFormatException>(() => Read(file, new ParquetReadOptions { Rows = rows })).Message;
+    }
+
+    private static string[] Read(byte[] file, ParquetReadOptions options)
+    {
+        using var parquet = ParquetFile.Open(new MemoryStream(file));
+        using var reader = parquet.OpenReader(options);
+        List<RecordBatch> batches = [.. reader.ReadBatches()];
+        try
+        {
+            return [.. CanonicalRender.Column(batches, 0)];
         }
         finally
         {

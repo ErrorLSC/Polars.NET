@@ -54,9 +54,10 @@ and drives the decodes of one row group's columns, side by side or in slices of 
   counted with vector compares, and read or skipped from anywhere in a page.
 * **Slots.** Entries at the leaf's slot level or deeper are slots of its array, those at the maximum valid; a
   fixed-size list holds placeholders for its null and empty lists; a map key may not be null.
-* **Values.** PLAIN, dictionary indices (checked against the dictionary when the page is entered; one dictionary page
-  per chunk), RLE booleans; DELTA_BINARY_PACKED, the delta byte arrays and BYTE_STREAM_SPLIT are turned into PLAIN
-  layout when the page is entered (string kinds take the delta byte arrays as data with starts and lengths instead).
+* **Values.** PLAIN, dictionary indices (decoded as they are read, not a page at once, and checked against the
+  dictionary; those skipped are only counted; one dictionary page per chunk), RLE booleans; DELTA_BINARY_PACKED, the
+  delta byte arrays and BYTE_STREAM_SPLIT are turned into PLAIN layout when the page is entered (string kinds take the
+  delta byte arrays as data with starts and lengths instead).
   Values the Arrow type cannot hold exactly (a narrowed integer out of range, a decimal wider than its precision, a
   timestamp beyond 64 bits) are errors. STRING values are checked to be UTF-8, at once when a region is ASCII.
 * **Skipping.** Pages wholly inside a skip are passed over by their headers (a flat page holds a value per row, a

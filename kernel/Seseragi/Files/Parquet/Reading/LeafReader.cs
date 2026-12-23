@@ -16,8 +16,9 @@ namespace Kaminari.Seseragi.Files.Parquet.Reading;
 /// Reads one column chunk into an Arrow builder, a batch of records at a time. The base class walks the pages,
 /// decodes repetition and definition levels, counts records (a record starts at repetition level 0), keeps the
 /// batch's levels for the assembler of nested columns, and works out which entries are slots of the leaf's array
-/// and which of those are null; the kinds below decode the values. A page's levels (and dictionary indices) are
-/// decoded whole when the page is entered, so records can be read or skipped from anywhere in it.
+/// and which of those are null; the kinds below decode the values. A page's levels are
+/// decoded whole when the page is entered, so records can be read or skipped from anywhere in it; its dictionary
+/// indices as they are read.
 /// </summary>
 internal abstract class LeafReader : IDisposable
 {
@@ -47,8 +48,11 @@ internal abstract class LeafReader : IDisposable
     private bool _ownsEntries;
     private SharedDictionary? _sharedDictionary; // a slice's dictionary, not taken yet
     private bool _dictionaryFirst;               // taken before the first data page (else at the first one encoded by it)
+    // The page's dictionary indices: those decoded and not read yet, how many are not decoded, and where they start.
     private NativeScratch<int> _indices;
-    private int _indexAt;
+    private int _indexAt, _indexEnd;
+    private int _indicesLeft;
+    private RleBitPackedDecoder.Place _indexPlace;
 
     private NativeByteBuffer? _transcoded;    // the current page's values decoded into PLAIN layout (other encodings)
     private NativeScratch<ulong> _deltaScratch;
@@ -572,8 +576,7 @@ internal abstract class LeafReader : IDisposable
         if (_fromDictionary)
         {
             _keptStarts.Reserve(keptValid);
-            MaskCompact.Values(_indices.AsSpan(_indexAt, present), keep, valid, n, _keptStarts.Span);
-            _indexAt += present;
+            MaskCompact.Values(ReadIndices(present), keep, valid, n, _keptStarts.Span);
             AppendFromDictionary(kept, keptMask, _keptStarts.AsSpan(0, keptValid));
         }
         else if (_fromArrays)
@@ -654,8 +657,7 @@ internal abstract class LeafReader : IDisposable
         }
         else if (_fromDictionary)
         {
-            AppendFromDictionary(slots, mask, _indices.AsSpan(_indexAt, valid));
-            _indexAt += valid;
+            AppendFromDictionary(slots, mask, ReadIndices(valid));
         }
         else AppendPlain(slots, mask, valid, _values.Span, ref _valuePosition);
     }
@@ -667,7 +669,7 @@ internal abstract class LeafReader : IDisposable
         if (valid == 0) return;
         if (_other) SkipOther(valid);
         else if (_fromArrays) _arrayAt += valid;
-        else if (_fromDictionary) _indexAt += valid;
+        else if (_fromDictionary) SkipIndices(valid);
         else SkipPlain(valid, _values.Span, ref _valuePosition);
     }
 
@@ -767,7 +769,7 @@ internal abstract class LeafReader : IDisposable
             case ParquetEncoding.PlainDictionary or ParquetEncoding.RleDictionary:
                 if (!_hasDictionary) TakeSharedDictionary();
                 if (!_hasDictionary) throw new ParquetFormatException("a dictionary-encoded page comes without a dictionary page.");
-                DecodeIndices(_values.Span, valid);
+                BeginIndices(valid);
                 _fromDictionary = true;
                 break;
             case ParquetEncoding.DeltaLengthByteArray or ParquetEncoding.DeltaByteArray when TakesByteArrays && Leaf.Element.Type == ParquetType.ByteArray:
@@ -970,24 +972,81 @@ internal abstract class LeafReader : IDisposable
         }
     }
 
-    private void DecodeIndices(ReadOnlySpan<byte> values, int valid)
+    /// <summary>
+    /// The indices decoded at once at least (fewer at a page's end): rows selected in short runs do not start the
+    /// decoder for each of them. Rows selected in runs close to each other want more of them, runs far apart fewer
+    /// (measured on one thread against a whole page at once: runs of 1 to 10 rows 200 apart 1.08 times as long with
+    /// 1024, 1.04 with 2048, 1.01 with 4096; 5000 apart 0.52, 0.60, 0.71).
+    /// </summary>
+    internal const int IndicesAtOnce = 2048;
+
+    /// <summary>
+    /// A page of <paramref name="valid"/> dictionary indices starts. They are decoded as they are read, not all at once:
+    /// a chunk may be one page, whose indices as integers no cache near the thread would hold (written out, and read
+    /// back from memory).
+    /// </summary>
+    private void BeginIndices(int valid)
     {
-        _indices.Reserve(valid);
-        _indexAt = 0;
+        (_indexAt, _indexEnd, _indicesLeft, _indexPlace) = (0, 0, valid, default);
         if (valid == 0) return;
-        if (values.IsEmpty) throw new ParquetFormatException("a dictionary-encoded page has no bit width.");
-        var decoder = new RleBitPackedDecoder(values[1..], values[0]);
-        Span<int> indices = _indices.AsSpan(0, valid);
-        if (decoder.Read(indices) != valid) throw new ParquetFormatException($"the page has fewer dictionary indices than its {valid} values.");
-        uint count = (uint)DictionaryCount;
-        if (VectorKernels.MaxUnsigned(indices) >= count)
+        if (_values.IsEmpty) throw new ParquetFormatException("a dictionary-encoded page has no bit width.");
+        _ = new RleBitPackedDecoder(_values.Span[1..], _values.Span[0]); // refuses a damaged bit width
+    }
+
+    /// <summary>The page's next <paramref name="count"/> dictionary indices, checked against the dictionary; valid until the next call.</summary>
+    private ReadOnlySpan<int> ReadIndices(int count)
+    {
+        if (count > _indexEnd - _indexAt) DecodeIndices(count);
+        _indexAt += count;
+        return _indices.AsSpan(_indexAt - count, count);
+    }
+
+    /// <summary>
+    /// Passes over the page's next <paramref name="count"/> dictionary indices: they must be there, but those not decoded
+    /// yet are not checked against the dictionary (as those of a page skipped whole are not).
+    /// </summary>
+    private void SkipIndices(int count)
+    {
+        if (count <= _indexEnd - _indexAt)
+        {
+            _indexAt += count;
+            return;
+        }
+        count -= _indexEnd - _indexAt;
+        _indexAt = _indexEnd;
+        RleBitPackedDecoder decoder = Indices();
+        if (count > _indicesLeft || decoder.Skip(count) != count) throw FewerIndices();
+        _indicesLeft -= count;
+        _indexPlace = decoder.At;
+    }
+
+    // Makes the next count indices the first of the scratch, after those left of it.
+    private void DecodeIndices(int count)
+    {
+        int kept = _indexEnd - _indexAt, more = Math.Min(Math.Max(count, IndicesAtOnce) - kept, _indicesLeft);
+        if (kept + more < count) throw FewerIndices();
+        if (_indexAt > 0 && kept > 0) _indices.AsSpan(_indexAt, kept).CopyTo(_indices.Span);
+        _indices.Grow(kept + more, kept);
+        (_indexAt, _indexEnd) = (0, kept);
+        Span<int> indices = _indices.AsSpan(kept, more);
+        RleBitPackedDecoder decoder = Indices();
+        if (decoder.Read(indices) != more) throw FewerIndices();
+        uint entries = (uint)DictionaryCount;
+        if (VectorKernels.MaxUnsigned(indices) >= entries)
         {
             foreach (int index in indices)
             {
-                if ((uint)index >= count) throw new ParquetFormatException($"a dictionary index {index} is beyond the {count} entries.");
+                if ((uint)index >= entries) throw new ParquetFormatException($"a dictionary index {index} is beyond the {entries} entries.");
             }
         }
+        _indexEnd += more;
+        _indicesLeft -= more;
+        _indexPlace = decoder.At;
     }
+
+    private RleBitPackedDecoder Indices() => new(_values.Span[1..], _values.Span[0], _indexPlace);
+
+    private static ParquetFormatException FewerIndices() => new("the page has fewer dictionary indices than values.");
 
     /// <summary>
     /// Gives the page reader's buffers back once the chunk is read, rather than when the row group is done: buffers

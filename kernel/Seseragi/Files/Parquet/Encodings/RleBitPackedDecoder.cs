@@ -33,6 +33,20 @@ internal ref struct RleBitPackedDecoder
         _valueBytes = (bitWidth + 7) >> 3;
     }
 
+    /// <summary>A decoder over the same data that goes on where another was (its <see cref="At"/>).</summary>
+    /// <exception cref="ParquetFormatException">The bit width is above 32.</exception>
+    public RleBitPackedDecoder(ReadOnlySpan<byte> data, int bitWidth, Place at) : this(data, bitWidth)
+    {
+        (_position, _repeatLeft, _repeatValue, _packedIndex, _packedLeft) = (at.Position, at.RepeatLeft, at.RepeatValue, at.PackedIndex, at.PackedLeft);
+        _packed = data[at.PackedStart..];
+    }
+
+    /// <summary>Where a decoder is in its data, to be kept where a ref struct cannot be; the default is the start.</summary>
+    public readonly record struct Place(int Position, int RepeatLeft, uint RepeatValue, int PackedStart, int PackedIndex, int PackedLeft);
+
+    /// <summary>Where the decoder is.</summary>
+    public readonly Place At => new(_position, _repeatLeft, _repeatValue, _data.Length - _packed.Length, _packedIndex, _packedLeft);
+
     /// <summary>Fills <paramref name="destination"/>; returns how many values were there (fewer only at the end of the data).</summary>
     public int Read<T>(scoped Span<T> destination) where T : unmanaged, IBinaryInteger<T>
     {

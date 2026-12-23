@@ -362,6 +362,24 @@ public class ParquetKernelTests
                 Assert.Equal(expected.Count, done);
                 Assert.True(read.AsSpan(0, done).SequenceEqual(expected.ToArray()), $"width {width}, round {round}");
 
+                // Gone on with by another decoder after every few values, read or skipped.
+                RleBitPackedDecoder.Place place = default;
+                Span<int> some = new int[50];
+                for (int at = 0; at < expected.Count;)
+                {
+                    int chunk = Math.Min(random.Next(1, 50), expected.Count - at);
+                    var next = new RleBitPackedDecoder(encoded, width, place);
+                    if (random.Next(2) == 0) Assert.Equal(chunk, next.Skip(chunk));
+                    else
+                    {
+                        Assert.Equal(chunk, next.Read(some[..chunk]));
+                        Assert.Equal(expected.GetRange(at, chunk), some[..chunk].ToArray());
+                    }
+                    at += chunk;
+                    place = next.At;
+                }
+                Assert.Equal(0, new RleBitPackedDecoder(encoded, width, place).Read(some));
+
                 if (width == 1)
                 {
                     // As bits, from an odd offset, in chunks: the same values, the bits before the offset kept.

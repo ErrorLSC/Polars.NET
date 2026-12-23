@@ -10,7 +10,7 @@ pages are read by the leaf readers in `Reading/` and written by the column write
 
 | You need | Use |
 |---|---|
-| Levels, dictionary indices or booleans (the RLE / bit-packing hybrid) read | `RleBitPackedDecoder` (`Read`, `Skip`; `ReadBits` and `ReadAllBits` into a bitmap at bit width 1) |
+| Levels, dictionary indices or booleans (the RLE / bit-packing hybrid) read | `RleBitPackedDecoder` (`Read`, `Skip`; `At` to go on later; `ReadBits` and `ReadAllBits` into a bitmap at bit width 1) |
 | The same written | `RleBitPackedEncoder` (`Encode`, `MaxBytes`) |
 | Levels in the deprecated BIT_PACKED encoding read | Sazanami `BitUnpackingMsb.Unpack` |
 | DELTA_BINARY_PACKED read / written | `DeltaBinaryPacked.Decode` / `DeltaBinaryPackedEncoder.Encode` |
