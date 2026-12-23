@@ -11,7 +11,7 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
   that are not null) of every type; expressions over them.
-* **Windows:** every aggregate over a whole partition, and those without distinct values over a frame from one of its ends to the row or the rows tied with it;
+* **Windows:** every aggregate over a whole partition, and those without distinct values over a frame of rows, groups of peers or a range of the order's key, with any ends; `RollingWindow`, as such a range;
   ranks by the order or by a value, shifts, cumulative functions, the last value that is not null. A frame function stands for a window over all rows, and so does an aggregate in a filter, or in a projection beside other columns (where every column aggregates there is one row).
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
@@ -63,7 +63,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   drops what is behind the last of them before it is kept.
 * **Windows** end a stage (`WindowSink`), which keeps its rows as they came and gives them with a column more for each function; what
   is around the functions is computed behind it. A window that reads another one's values comes a stage later; all others share one. Functions with the same partitions and order
-  share the sorted row numbers (`Sazanami/Windowing`). What takes a whole partition alike uses any order of the same partitions that is
+  share the sorted row numbers, and those with the same distances the ends of their frames (`Sazanami/Windowing`). What takes a whole partition alike uses any order of the same partitions that is
   there; where none is, it is a grouping's aggregates read by the group of each row, or, of many groups, by sorted rows too: each thread looks at its first rows to tell.
   A distinct count is always a grouping's.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept

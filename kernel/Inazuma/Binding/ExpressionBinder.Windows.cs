@@ -16,18 +16,19 @@ internal sealed partial class ExpressionBinder
     public int Column(WindowFunction function) => Column(function.Of);
 
     /// <summary>
-    /// An aggregate or a function of the rows of a window whose rows are in an order or not (<paramref name="ordered"/>), without its
-    /// window yet; null when it is not supported: <paramref name="whole"/>, or a part of it, is noted then.
+    /// An aggregate or a function of the rows of a window in the order <paramref name="orderBy"/>, whose keys but for literals are in <paramref name="keys"/>,
+    /// without its window yet; null when it is not supported: <paramref name="whole"/>, or a part of it, is noted then.
     /// </summary>
-    public WindowFunction? Window(ScalarExpr function, bool ordered, WindowFrame frame, ScalarExpr whole, Scope scope, string node)
+    public WindowFunction? Window(ScalarExpr function, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys, WindowFrame frame, ScalarExpr whole, Scope scope, string node)
     {
-        if (SpanOf(frame, ordered) is not var (span, reversed)) return Refused();
+        if (SpanOf(frame, orderBy, keys) is not var (span, reversed, distances)) return Refused();
         if (function is ScalarExpr.Aggregation { expr: var over } aggregation)
         {
             // How many rows have a value that all have is how many there are.
             if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
             if (Aggregate(aggregation, scope, node, whole) is not { } aggregate) return null;
-            return aggregate.Distinct && span != WindowSpan.Partition ? Refused() : new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed };
+            WindowFunction reads = new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed, Frame = distances };
+            return aggregate.Distinct && !reads.OfWhole ? Refused() : reads;
         }
         if (function is not ScalarExpr.Function { func: var f, args: var args, returnType: var declared } || !frame.IsPartition) return Refused();
         if (f is ScalarFunction.Rank rank)
@@ -87,18 +88,26 @@ internal sealed partial class ExpressionBinder
         }
     }
 
-    /// <summary>The rows a frame holds, and whether they are told from the partition's other end; null for one that is not supported.</summary>
-    private static (WindowSpan Span, bool Reversed)? SpanOf(WindowFrame frame, bool ordered)
+    /// <summary>The rows a frame holds: a span, and whether it is told from the partition's other end, or distances; null for one that is not supported.</summary>
+    private (WindowSpan Span, bool Reversed, FrameDistances? Distances)? SpanOf(WindowFrame frame, FSharpList<SortOrder> orderBy, ReadOnlySpan<int> keys)
     {
-        if (frame is not WindowFrame.Between between) return (WindowSpan.Partition, false);
-        // Without an order all rows of a partition are tied.
-        WindowSpan running = between.unit.IsRows ? WindowSpan.ToRow : ordered ? WindowSpan.ToPeers : WindowSpan.Partition;
-        return (between.start?.Value, between.finish?.Value) switch
+        if (frame is not WindowFrame.Between { unit: var unit, start: var from, finish: var to }) return (WindowSpan.Partition, false, null);
+        (long? start, long? finish) = (from?.Value, to?.Value);
+        if (!unit.IsRows && keys.IsEmpty)
         {
-            (null, null) => (WindowSpan.Partition, false),
-            (null, 0) => (running, false),
-            (0, null) => (running, true),
-            _ => null,
-        };
+            // All rows of a partition are tied, and no distance away from each other; nulls hold each other at any distance.
+            return !(start > 0) && !(finish < 0) || unit.IsRange && orderBy is [{ Expr: ScalarExpr.Literal { value: LiteralValue.Null } }] ? (WindowSpan.Partition, false, null)
+                : (WindowSpan.Partition, false, new(FrameUnit.Groups, 1, 1));
+        }
+        WindowSpan running = unit.IsRows ? WindowSpan.ToRow : WindowSpan.ToPeers;
+        switch (start, finish)
+        {
+            case (null, null): return (WindowSpan.Partition, false, null);
+            case (null, 0): return (running, false, null);
+            case (0, null): return (running, true, null);
+        }
+        if (unit.IsRange && start is null or 0 && finish is null or 0) unit = FrameUnit.Groups; // the row's peers
+        if (unit.IsRange && (orderBy.Length != 1 || !ValueTypes.IsNumeric(TypeOf(keys[0])) || ValueTypes.IsFloating(ValueTypes.ValueType(TypeOf(keys[0]))))) return null;
+        return (WindowSpan.Partition, false, new(unit, start, finish));
     }
 }

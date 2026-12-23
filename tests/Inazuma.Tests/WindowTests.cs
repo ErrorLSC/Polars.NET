@@ -50,7 +50,8 @@ public sealed partial class PlanTests
             (ScalarExpr Key, bool Descending, bool NullsLast)[] orders = known.Count > 0 && random.Next(3) == 0 ? known[random.Next(known.Count)].Orders
                 : [.. Enumerable.Range(0, random.Next(3)).Select(_ => (expressions.Of(model.Columns, random.Next(depth)), random.Next(2) == 0, random.Next(2) == 0))];
             known.Add((keys, orders));
-            var (function, frame, value, byValue) = RandomWindow(random, model, expressions, depth, orders.Length > 0);
+            long distance = orders.Length != 1 || IrOps.InferType(schema, orders[0].Key) is not LogicalType.Arrow { arrowType: var key } || key is BooleanType or FloatType or DoubleType or StringType or StringViewType or NullType ? 0 : key is Decimal128Type ? (long)Unscaled / 2 : 1;
+            var (function, frame, value, byValue) = RandomWindow(random, model, expressions, depth, distance);
             windows.Add((byValue is null && keys.Length == 0 && orders.Length == 0 && frame.IsPartition && random.Next(2) == 0 ? function : Over(function, keys, orders, frame), Evaluated(model, keys, byValue is null ? orders : [(byValue.Value.Key, byValue.Value.Descending, true)], frame, value)));
         }
         // An expression over windows and the row reads them as columns do.
@@ -88,6 +89,8 @@ public sealed partial class PlanTests
             }
             rows = [.. rows.Order(Comparer<(int, object?[], object?[])>.Create(Sign))]; // stable
             List<object?[]> all = [.. rows.Select(static r => r.Item)];
+            int[] groupOf = new int[rows.Count];
+            for (int i = 1; i < rows.Count; i++) groupOf[i] = groupOf[i - 1] + (Sign(rows[i - 1], rows[i]) == 0 ? 0 : 1);
             int first = 0, last = -1, runs = -1;
             for (int i = 0; i < rows.Count; i++)
             {
@@ -100,8 +103,25 @@ public sealed partial class PlanTests
                 int low = 0, high = rows.Count - 1;
                 if (frame is WindowFrame.Between b)
                 {
-                    if (b.start is not null) low = b.unit.IsRows ? i : first;
-                    if (b.finish is not null) high = b.unit.IsRows ? i : last;
+                    // How far a row is from this one, in the unit of the frame's ends; null: neither before nor behind them.
+                    Int128? Away(int other)
+                    {
+                        if (b.unit.IsRows) return other - i;
+                        if (b.unit.IsGroups || orders.Length != 1) return groupOf[other] - groupOf[i];
+                        object? own = rows[i].Key[0], its = rows[other].Key[0];
+                        if (own is null || its is null) return own is null && its is null ? 0 : null;
+                        if (own is string or bool or float or double) return groupOf[other] - groupOf[i];
+                        return (Units(its) - Units(own)) * (orders[0].Descending ? -1 : 1);
+                    }
+                    // Nulls are in at any distance from each other, and beside values where there is no end on their side.
+                    bool nulls = b.unit.IsRange && orders.Length == 1 && rows[i].Key[0] is null;
+                    bool Holds(int other) => Away(other) is not { } away ? (other < i ? b.start : b.finish) is null
+                        : nulls && away == 0 || (b.start is null || away >= b.start.Value) && (b.finish is null || away <= b.finish.Value);
+                    if (b.start is not null || b.finish is not null)
+                    {
+                        while (low <= high && !Holds(low)) low++;
+                        while (high >= low && !Holds(high)) high--;
+                    }
                 }
                 values[rows[i].Index] = value(all, new(i, low, high, first, last, runs));
             }
@@ -109,8 +129,23 @@ public sealed partial class PlanTests
         return values;
     }
 
-    /// <summary>A function of a window, its frame and its values; where it ranks a value of the row, that is what the rows are ordered by.</summary>
-    private static (ScalarExpr, WindowFrame, WindowValue, (ScalarExpr Key, bool Descending)?) RandomWindow(Random random, Model model, RandomExpressions expressions, int depth, bool ordered)
+    /// <summary>A value as a number of the units a distance counts in.</summary>
+    private static Int128 Units(object value) => value switch
+    {
+        decimal m => (Int128)(m * Unscaled),
+        DateOnly day => day.DayNumber,
+        DateTime at => at.Ticks / TimeSpan.TicksPerMicrosecond,
+        _ => Convert.ToInt64(value),
+    };
+
+    /// <summary>Of <see cref="Row.M"/>'s last place in a one.</summary>
+    private static readonly decimal Unscaled = (decimal)Math.Pow(10, ((Decimal128Type)((LogicalType.Arrow)Tables.Schema.Fields.Single(static f => f.Name == "M").DataType).arrowType).Scale);
+
+    /// <summary>
+    /// A function of a window, its frame and its values; where it ranks a value of the row, that is what the rows are ordered by. <paramref name="distance"/>: a step between
+    /// values of the order's key, 0 where it has no distances.
+    /// </summary>
+    private static (ScalarExpr, WindowFrame, WindowValue, (ScalarExpr Key, bool Descending)?) RandomWindow(Random random, Model model, RandomExpressions expressions, int depth, long distance)
     {
         LogicalSchema schema = SchemaOf(model);
         ScalarExpr any = expressions.Of(model.Columns, depth);
@@ -180,7 +215,14 @@ public sealed partial class PlanTests
                 var (aggregate, value) = RandomAggregate(random, model, expressions, depth);
                 FrameUnit unit = random.Next(model.InOrder ? 3 : 2) switch { 0 => FrameUnit.Groups, 1 => FrameUnit.Range, _ => FrameUnit.Rows };
                 bool distinct = aggregate is ScalarExpr.Aggregation { isDistinct: true } || aggregate is ScalarExpr.Function;
-                WindowFrame frame = random.Next(4) switch { 1 when !distinct => Between(unit, null, 0), 2 when !distinct => Between(unit, 0, null), 3 => Between(unit, null, null), _ => WindowFrame.Partition };
+                WindowFrame frame = random.Next(distinct ? 2 : 7) switch { 0 => WindowFrame.Partition, 1 => Between(unit, null, null), 2 => Between(unit, null, 0), 3 => Between(unit, 0, null), _ => Between(unit, End(), End()) };
+                long? End() => random.Next(6) switch
+                {
+                    0 => null,
+                    1 => 0,
+                    2 => random.Next(4) switch { 0 => long.MaxValue, 1 => long.MinValue, 2 => 1000, _ => -1000 } * (unit.IsRange && distance == 0 ? 0 : 1),
+                    _ => random.Next(-4, 5) * (unit.IsRange ? distance : 1),
+                };
                 // Rows of one frame come one after another.
                 (List<object?[]>? Rows, int Low, int High, object? Value) before = default;
                 return (aggregate, frame, (rows, place) =>
@@ -250,6 +292,125 @@ public sealed partial class PlanTests
         }
     }
 
+    /// <summary>
+    /// Frames with distances over partitions of many rows, narrow and wider than the part of one whose states are kept apart: as prefix sums and tables
+    /// of extremes have them, with one thread and with several.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(100_000)]
+    public void FramesOfManyRows_AreWorkedOnInPieces(int partitions)
+    {
+        const int Count = 140_000; // three pieces
+        Random random = new(partitions + 7);
+        Row[] rows = [.. Enumerable.Range(0, Count).Select(i => new Row(random.Next(2) == 0 ? 0 : random.Next(partitions), random.Next(4) == 0 ? null : random.Next(-50, 1000), random.Next(50) == 0 ? null : (short)(random.Next(3) == 0 ? random.Next(-9000, 9000) : random.Next(100)), (uint)i,
+            null, random.Next(5) == 0 ? null : random.Next(-1000, 1000) / 4.0, random.Next(3) == 0 ? null : $"a text of row {random.Next(100, 600)}", null, null, null, null, random.Next(4) == 0 ? null : random.Next(-100, 100) / 2m))];
+        (FrameUnit Unit, long? Start, long? Finish)[] frames = [(FrameUnit.Rows, -2, 2), (FrameUnit.Rows, -3000, -5), (FrameUnit.Rows, -70_000, 30_000), (FrameUnit.Rows, null, 10), (FrameUnit.Rows, 2000, null),
+            (FrameUnit.Groups, -1, 1), (FrameUnit.Groups, -40, 40), (FrameUnit.Groups, null, 3), (FrameUnit.Range, -3, 3), (FrameUnit.Range, -2000, -1), (FrameUnit.Range, null, -5), (FrameUnit.Range, 70_000, 80_000)];
+        ScalarExpr[] of = [Agg(AggKind.Len, null), Agg(AggKind.SumOrNull, Col("L")), Agg(AggKind.Sum, Col("M")), Agg(AggKind.Mean, Col("D")), Agg(AggKind.Max, Col("L")), Agg(AggKind.Min, Col("T")), Agg(AggKind.First, Col("U")), Agg(AggKind.LastNonNull, Col("L")), Agg(AggKind.Count, Col("L"))];
+        // Descending, nulls first; rows are told apart by their number.
+        (string, ScalarExpr)[] functions = [.. frames.SelectMany(f => of.Select(e => Over(e, [Col("I")], f.Unit.IsRows ? [(Col("S"), true, false), (Col("U"), false, false)] : [(Col("S"), true, false)], Between(f.Unit, f.Start, f.Finish)))).Select(static (f, i) => ($"w{i}", f))];
+        List<object?[]> alone = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), functions), source, new(Threads: 1)));
+        List<object?[]> several = WithRows(new Random(1), rows, source => Tables.Run(Project(Scan(), functions), source, new(Threads: 6)));
+        for (int i = 0; i < Count; i++)
+        {
+            for (int f = 0; f < functions.Length; f++)
+                if (!Equals(alone[i][f], several[i][f])) Assert.Fail($"row {i}: {several[i][f] ?? "null"}, not {alone[i][f] ?? "null"}: {IrOps.Format(functions[f].Item2)}");
+        }
+        foreach (var partition in rows.GroupBy(static r => r.I))
+        {
+            Row[] own = [.. partition.OrderBy(static r => r.S is null ? 0 : 1).ThenByDescending(static r => r.S).ThenBy(static r => r.U)];
+            int n = own.Length;
+            int[] group = new int[n];
+            for (int i = 1; i < n; i++) group[i] = group[i - 1] + (own[i].S == own[i - 1].S ? 0 : 1);
+            int nulls = own.Count(static r => r.S is null);
+            int[] keys = [.. own.Skip(nulls).Select(static r => -r.S!.Value)];
+            long[] sums = new long[n + 1];
+            decimal[] totals = new decimal[n + 1];
+            double[] reals = new double[n + 1];
+            int[] counts = new int[n + 1], realCounts = new int[n + 1], lastValue = new int[n + 1];
+            lastValue[0] = -1;
+            for (int i = 0; i < n; i++)
+            {
+                (sums[i + 1], totals[i + 1], reals[i + 1]) = (sums[i] + (own[i].L ?? 0), totals[i] + (own[i].M ?? 0), reals[i] + (own[i].D ?? 0));
+                (counts[i + 1], realCounts[i + 1], lastValue[i + 1]) = (counts[i] + (own[i].L is null ? 0 : 1), realCounts[i] + (own[i].D is null ? 0 : 1), own[i].L is null ? lastValue[i] : i);
+            }
+            Func<int, int, long?> greatest = Greatest([.. own.Select(static r => r.L)]), least = Greatest([.. own.Select(static r => r.T is null ? (long?)null : -long.Parse(r.T.AsSpan(14)))]);
+            for (int f = 0; f < frames.Length; f++)
+            {
+                var (unit, start, finish) = frames[f];
+                for (int i = 0; i < n; i++)
+                {
+                    int low = start is null ? 0 : unit.IsRows ? (int)Math.Clamp(i + start.Value, 0, n) : unit.IsGroups ? First(group, group[i] + start.Value) : own[i].S is null ? 0 : nulls + First(keys, keys[i - nulls] + start.Value);
+                    int high = finish is null ? n : unit.IsRows ? (int)Math.Clamp(i + finish.Value + 1, 0, n) : unit.IsGroups ? First(group, group[i] + finish.Value + 1) : own[i].S is null ? nulls : nulls + First(keys, keys[i - nulls] + finish.Value + 1);
+                    high = Math.Max(low, high);
+                    object?[] row = alone[(int)own[i].U!.Value];
+                    int at = f * of.Length;
+                    bool any = counts[high] > counts[low];
+                    object?[] expected = [(uint)(high - low), any ? sums[high] - sums[low] : null, totals[high] - totals[low], realCounts[high] > realCounts[low] ? (reals[high] - reals[low]) / (realCounts[high] - realCounts[low]) : null,
+                        greatest(low, high), least(low, high) is { } text ? $"a text of row {-text}" : null, unit.IsRows ? low < high ? own[low].U : null : row[at + 6], any && unit.IsRows ? own[lastValue[high]].L : any ? row[at + 7] : null, (uint)(counts[high] - counts[low])];
+                    for (int e = 0; e < of.Length; e++)
+                        if (!Equals(expected[e], row[at + e])) Assert.Fail($"{row[at + e] ?? "null"}, not {expected[e] ?? "null"}, at {i} of {n}, rows {low} to {high}: {IrOps.Format(functions[at + e].Item2)}");
+                    // Which of several peers is the first is open, but it is one of them.
+                    if (!unit.IsRows && low < high) Assert.Equal(own[low].S, rows[(int)(uint)row[at + 6]!].S);
+                }
+            }
+        }
+
+        // The first place whose number is not below another.
+        static int First(int[] ascending, long bound)
+        {
+            int low = 0;
+            for (int high = ascending.Length; low < high;)
+            {
+                int middle = (low + high) / 2;
+                if (ascending[middle] < bound) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        }
+
+        // The greatest of a run of values, by those of runs of 1, 2, 4, ... of them.
+        static Func<int, int, long?> Greatest(long?[] values)
+        {
+            List<long?[]> runs = [values];
+            for (int length = 2; length <= values.Length; length *= 2)
+            {
+                long?[] half = runs[^1];
+                runs.Add([.. Enumerable.Range(0, values.Length - length + 1).Select(i => Max(half[i], half[i + length / 2]))]);
+            }
+            return (low, high) => low == high ? null : runs[System.Numerics.BitOperations.Log2((uint)(high - low))] is var level ? Max(level[low], level[high - (1 << System.Numerics.BitOperations.Log2((uint)(high - low)))]) : null;
+
+            static long? Max(long? a, long? b) => a is null || b > a ? b : a;
+        }
+    }
+
+    [Fact]
+    public void AFrameOfValues_EndsWhereItsKeyDoes()
+    {
+        static Row Of(long? l, uint? u, int i = 1, decimal? m = null) => new(i, l, null, u, null, null, null, null, null, null, null, m);
+        List<object?[]> Run(Row[] rows, ScalarExpr key, bool descending, long? start, long? finish, ScalarExpr[]? by = null) =>
+            WithRows(new Random(3), rows, source => Tables.Run(Project(Scan(), ("n", Over(Agg(AggKind.Len, null), by ?? [], [(key, descending, true)], Between(FrameUnit.Range, start, finish)))), source));
+        // A key and a distance do not wrap: nothing is behind the last value there is, nor within reach of it from far away.
+        Row[] ends = [Of(long.MinValue, 0), Of(long.MaxValue, uint.MaxValue), Of(null, null), Of(0, 7), Of(long.MaxValue - 1, 8)];
+        foreach (bool descending in (bool[])[false, true])
+        {
+            Assert.Equal([1u, 2u, 1u, 1u, 2u], Run(ends, Col("L"), descending, -1, 1).Select(static r => r[0]));
+            Assert.Equal(descending ? [0u, 1u, 1u, 0u, 0u] : [0u, 0u, 1u, 0u, 1u], Run(ends, Col("L"), descending, 1, 5).Select(static r => r[0]));
+            Assert.Equal([4u, 4u, 1u, 4u, 4u], Run(ends, ScalarExpr.NewCast(Col("U"), LogicalTypes.UInt64, false), descending, long.MinValue, long.MaxValue).Select(static r => r[0]));
+        }
+        Assert.Equal([1u, 3u, 1u, 4u, 3u], Run(ends, Col("L"), false, long.MinValue, long.MaxValue).Select(static r => r[0]));
+        // Past the last value only the nulls behind it are left.
+        Assert.Equal([1u, 3u, 1u, 2u, 2u], Run(ends, Col("L"), true, long.MaxValue, null).Select(static r => r[0]));
+        // The key of the partitions is still the frame's: a null holds the nulls at any distance.
+        Row[] same = [Of(5, 1), Of(5, 1), Of(null, 1), Of(null, 1), Of(null, 1)];
+        Assert.Equal([0u, 0u, 3u, 3u, 3u], Run(same, Col("L"), false, 1, 2, [Col("L")]).Select(static r => r[0]));
+        Assert.Equal([2u, 2u, 3u, 3u, 3u], Run(same, Col("L"), false, -1, 2, [Col("L")]).Select(static r => r[0]));
+        // Literals as keys.
+        Assert.Equal([0u, 0u, 0u, 0u, 0u], Run(same, Int(3), false, 1, 2).Select(static r => r[0]));
+        Assert.Equal([5u, 5u, 5u, 5u, 5u], Run(same, Lit(LiteralValue.NewNull(LogicalTypes.Int32)), false, 1, 2).Select(static r => r[0]));
+    }
+
     /// <summary>Each function in its own column, and only what is read is worked out; equal ones once, and in one stage where none reads another.</summary>
     [Fact]
     public void WindowsShareAStage_AndOnlyThoseReadAreThere()
@@ -300,6 +461,12 @@ public sealed partial class PlanTests
             foreach (ScalarExpr window in (ScalarExpr[])[running, Over(Fn(ScalarFunction.CumSum, Col("v"), Flag(false)), by)])
                 Assert.StartsWith("A total has more than the 38 digits a decimal holds: ", Assert.Throws<OverflowException>(() => OverDecimals(back, scan => Project(scan, ("w", window)), threads: threads)).Message);
             Assert.Throws<OverflowException>(() => OverDecimals([.. back, (1, 1)], scan => Project(scan, ("w", all)), threads: threads));
+            // A frame's total counts, not that of the rows it is put together of: here one that leaves 128 bits.
+            ScalarExpr Framed(long? start, long? finish) => Over(Agg(AggKind.Sum, Col("v")), by, null, Between(FrameUnit.Rows, start, finish));
+            (int, Int128?)[] high = [(1, most), (1, most), (1, 1 - most), (1, -most)];
+            Assert.Equal([1m, 1m, 1m, 1m], OverDecimals(high, scan => Project(scan, ("w", Framed(null, 5))), threads: threads).Select(static r => r[0]));
+            Assert.Equal([1m, 1m, 0m, -1m], OverDecimals([(1, 1), (1, 0), (1, 1), (1, -1)], scan => Project(scan, ("w", Framed(0, 1))), threads: threads).Select(static r => r[0]));
+            Assert.Throws<OverflowException>(() => OverDecimals(high, scan => Project(scan, ("w", Framed(-1, 0))), threads: threads));
         }
     }
 
@@ -324,11 +491,18 @@ public sealed partial class PlanTests
     {
         string[] Parts(ScalarExpr e) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Project(Scan(), ("x", e)), [SourceBinding.NewTable(NoRows)])).Parts];
         (ScalarExpr, bool, bool)[] order = [(Col("L"), false, false)];
-        Assert.Equal(["Project: Sum(col(\"L\")) OVER ( PARTITION BY col(\"I\") ORDER BY col(\"L\") ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"], Parts(Bin(BinaryOp.Add, Over(Agg(AggKind.Sum, Col("L")), [Col("I")], order, Between(FrameUnit.Rows, -2, 0)), Col("L"))));
+        Assert.Equal(["Project: Count(DISTINCT col(\"L\")) OVER ( PARTITION BY col(\"I\") ORDER BY col(\"L\") ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"], Parts(Bin(BinaryOp.Add, Over(Agg(AggKind.Count, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, -2, 0)), Col("L"))));
         Assert.Contains("Median(", Assert.Single(Parts(Over(Agg(AggKind.Median, Col("L")), [Col("I")]))));
         Assert.Contains("OVER", Assert.Single(Parts(Over(Agg(AggKind.Count, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, null, 0)))));
         Assert.Contains("rank", Assert.Single(Parts(Fn(ScalarFunction.NewRank(RankMethod.Random, null)))));
         Assert.Contains("cum_prod", Assert.Single(Parts(Over(Fn(ScalarFunction.CumProd, Col("L"), Flag(false)), []))));
+        // Distances of a key without any, of several keys; a rolling aggregate by something else than the window's order.
+        foreach (string key in (string[])["T", "D", "B"]) Assert.Contains("RANGE BETWEEN 1 PRECEDING", Assert.Single(Parts(Over(Agg(AggKind.Len, null), [], [(Col(key), false, false)], Between(FrameUnit.Range, -1, 0)))));
+        Assert.Contains("RANGE BETWEEN 1 PRECEDING", Assert.Single(Parts(Over(Agg(AggKind.Len, null), [], [.. order, (Col("I"), false, false)], Between(FrameUnit.Range, -1, 0)))));
+        ScalarExpr rolling = Fn(ScalarFunction.NewRollingWindow(-2, 2), Agg(AggKind.Len, null), Col("I"));
+        Assert.Contains("rolling_window", Assert.Single(Parts(Over(rolling, [], order))));
+        Assert.Contains("rolling_window", Assert.Single(Parts(rolling)));
+        Assert.Contains("cum_sum", Assert.Single(Parts(Over(Fn(ScalarFunction.NewRollingWindow(-2, 2), Fn(ScalarFunction.CumSum, Col("L"), Flag(false)), Col("L")), [], order))));
         // Of a window around a window, the one that is not supported, in the plan's own columns.
         Assert.Contains("cum_prod(Sum(col(\"L\")) OVER ( PARTITION BY col(\"I\"))", Assert.Single(Parts(Over(Fn(ScalarFunction.CumProd, Over(Agg(AggKind.Sum, Col("L")), [Col("I")]), Flag(false)), []))));
         // What a window reads is named alone.

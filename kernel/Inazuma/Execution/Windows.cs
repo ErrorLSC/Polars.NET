@@ -31,14 +31,22 @@ internal enum WindowKind
     ShiftNonNull,
 }
 
+/// <summary>
+/// Which rows of its partition a row reads: those from <paramref name="Start"/> to <paramref name="Finish"/> away from it, both with it, null being the partition's end on that side.
+/// </summary>
+internal sealed record FrameDistances(FrameUnit Unit, long? Start, long? Finish);
+
 /// <summary>A function of the rows around each row, in the order <paramref name="Order"/> (by number) of a <see cref="WindowSink"/>.</summary>
 /// <param name="Kind">What it does.</param>
 /// <param name="Of">The aggregate, or at least the input and the type of the values.</param>
 /// <param name="Order">The order.</param>
 internal sealed record WindowFunction(WindowKind Kind, Aggregate Of, int Order = -1)
 {
-    /// <summary>The rows an aggregate reads.</summary>
+    /// <summary>The rows an aggregate reads, but for a <see cref="Frame"/>.</summary>
     public WindowSpan Span { get; init; }
+
+    /// <summary>The rows an aggregate reads where they begin or end at a distance; values are those of the one key of the order.</summary>
+    public FrameDistances? Frame { get; init; }
 
     /// <summary>Whether those are told from the partition's end, against the order.</summary>
     public bool Reversed { get; init; }
@@ -52,10 +60,10 @@ internal sealed record WindowFunction(WindowKind Kind, Aggregate Of, int Order =
     public TiedRanks Tied { get; init; }
 
     /// <summary>Whether it depends on the order of the rows within their partition.</summary>
-    public bool ReadsOrder => Kind != WindowKind.Aggregate || Span != WindowSpan.Partition || Of.Picks;
+    public bool ReadsOrder => !OfWhole || Of.Picks;
 
     /// <summary>Whether it takes all rows of a partition alike: it can be worked out as a grouping's aggregates are.</summary>
-    public bool OfWhole => Kind == WindowKind.Aggregate && Span == WindowSpan.Partition;
+    public bool OfWhole => Kind == WindowKind.Aggregate && Span == WindowSpan.Partition && Frame is null;
 
     /// <summary>Whether it gives the same values as <paramref name="other"/>, whatever their texts.</summary>
     public bool IsSame(WindowFunction other) => this with { Of = other.Of } == other && Of.Input == other.Of.Input && Of.Kind.Equals(other.Of.Kind) && Of.Distinct == other.Of.Distinct;
@@ -174,17 +182,21 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 WindowOrder order = _orders[o];
                 using RowPartitions partitions = RowPartitions.Of([.. order.PartitionBy.Select(Array)], [.. order.OrderBy.Select(x => Array(x.Column))], [.. order.OrderBy.Select(static x => x.Order)], _rows, threads);
                 RowPartitions? reversed = null;
+                Dictionary<FrameDistances, RowFrames> known = [];
                 try
                 {
                     foreach (var (at, function) in sorted[o])
                     {
                         if (stop.IsSet) return false;
-                        result.Set(at, Sorted(function, function.Reversed ? reversed ??= partitions.Reversed(threads) : partitions));
+                        RowFrames? frames = null;
+                        if (function.Frame is { } distances && !known.TryGetValue(distances, out frames)) known.Add(distances, frames = Frames(distances, order, partitions));
+                        result.Set(at, Sorted(function, new(function.Reversed ? reversed ??= partitions.Reversed(threads) : partitions, frames)));
                     }
                 }
                 finally
                 {
                     reversed?.Dispose();
+                    foreach (RowFrames frames in known.Values) frames.Dispose();
                 }
             }
             return true;
@@ -197,6 +209,22 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
             ref ColumnBlock? block = ref _blocks[sink.Inputs.IndexOf(register)];
             block ??= result.Whole(sink.Inputs.IndexOf(register));
             return ref Nullable.GetValueRefOrDefaultRef(in block);
+        }
+
+        private RowFrames Frames(FrameDistances distances, WindowOrder order, RowPartitions partitions)
+        {
+            var (unit, start, finish) = distances;
+            if (unit.IsRows) return RowFrames.OfRows(partitions, start, finish);
+            if (unit.IsGroups) return RowFrames.OfPeers(partitions, start, finish, threads);
+            var (key, by) = order.OrderBy.Single();
+            ColumnBlock keys = Block(key.Register);
+            return ValueTypes.Visit<Distant, RowFrames>(key.Type, new(partitions, keys, Valid(keys), by.Descending, start, finish, threads));
+        }
+
+        private readonly struct Distant(RowPartitions partitions, ColumnBlock keys, ulong* valid, bool descending, long? start, long? finish, int threads) : INumericVisitor<RowFrames>
+        {
+            public RowFrames Visit<T>(bool floating) where T : unmanaged, INumber<T> =>
+                RowFrames.OfValues(partitions, (T*)keys.Values, new(valid), descending, start, finish, threads);
         }
 
         // The rows with a value; null: all.
@@ -318,16 +346,20 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
         // -----------------------------------------------------------------------------------------------------------
         // Over the rows of each partition together
 
-        private WindowColumn Sorted(WindowFunction function, RowPartitions partitions)
+        /// <summary>The rows in their partitions, and the frames of them that a function reads, if it does.</summary>
+        private sealed record Around(RowPartitions Partitions, RowFrames? Frames);
+
+        private WindowColumn Sorted(WindowFunction function, Around around)
         {
             Aggregate of = function.Of;
+            RowPartitions partitions = around.Partitions;
             if (of.Input < 0)
             {
                 if (function is { Kind: WindowKind.Rank, Tied: TiedRanks.Average }) return Written<double>(null, column => WindowRanks.Averages(partitions, column.Values, threads));
                 return Written<uint>(null, column =>
                 {
                     if (function.Kind == WindowKind.Rank) WindowRanks.Ranks(partitions, function.Tied, column.Values, threads);
-                    else WindowRanks.Rows(partitions, function.Span, column.Values, threads);
+                    else Sizes(column.Values);
                 });
             }
             ColumnBlock input = Block(of.Input);
@@ -348,16 +380,20 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
             {
                 // From the other end the first one is the last.
                 RowOf fold = new(new(kind.IsFirstNonNull || kind.IsLastNonNull ? valid : null), last: (kind.IsLast || kind.IsLastNonNull) != function.Reversed);
-                return Rows(input, rows => WindowFolds.Run<RowOf, int, int>(partitions, function.Span, fold, rows, null, threads));
+                return Rows(input, rows =>
+                {
+                    if (around.Frames is { } frames && (valid == null || kind.IsFirst || kind.IsLast)) frames.Edges(kind.IsLast || kind.IsLastNonNull, rows, threads);
+                    else Fold<RowOf, int, int>(function, around, fold, rows, null);
+                });
             }
-            if (kind.IsCount && valid == null) return Written<uint>(null, column => WindowRanks.Rows(partitions, function.Span, column.Values, threads));
+            if (kind.IsCount && valid == null) return Written<uint>(null, column => Sizes(column.Values));
             if (kind.IsCount) return Folded<ValueCount, uint, uint>(new(new(valid)), nullable: false);
             if (input.Storage == StorageType.Views)
             {
                 TextExtreme fold = new(input, new(valid), greatest: kind.IsMax || kind.IsMaxNanLargest);
                 return Rows(input, rows =>
                 {
-                    WindowFolds.Run<TextExtreme, int, int>(partitions, function.Span, fold, rows, null, threads);
+                    Fold<TextExtreme, int, int>(function, around, fold, rows, null);
                     if (!function.NullWhereInputIs || valid == null) return;
                     ValidRows own = new(valid);
                     RowPartitions.Each(_rows, threads, (start, end) =>
@@ -374,13 +410,19 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                     : kind.IsMin || kind.IsMinNanLargest ? Folded<Extreme<byte, AggregateKernels.Least>, Found<byte>, byte>(new(bytes, new(valid)), nullable: true, bits: true)
                     : Folded<Extreme<byte, AggregateKernels.GreatestNanLargest>, Found<byte>, byte>(new(bytes, new(valid)), nullable: true, bits: true);
             }
-            return ValueTypes.Visit<Numbers, WindowColumn>(of.InputType, new(this, function, partitions, input, valid));
+            return ValueTypes.Visit<Numbers, WindowColumn>(of.InputType, new(this, function, around, input, valid));
+
+            void Sizes(uint* counts)
+            {
+                if (around.Frames is { } frames) frames.Sizes(counts, threads);
+                else WindowRanks.Rows(partitions, function.Span, counts, threads);
+            }
 
             WindowColumn Folded<TFold, TState, TValue>(TFold fold, bool nullable, bool bits = false) where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged =>
-                this.Folded<TFold, TState, TValue>(function, partitions, fold, nullable, valid, bits);
+                this.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits);
         }
 
-        private readonly struct Numbers(WindowWork work, WindowFunction function, RowPartitions partitions, ColumnBlock input, ulong* valid) : INumericVisitor<WindowColumn>
+        private readonly struct Numbers(WindowWork work, WindowFunction function, Around around, ColumnBlock input, ulong* valid) : INumericVisitor<WindowColumn>
         {
             public WindowColumn Visit<T>(bool floating) where T : unmanaged, INumber<T>
             {
@@ -412,17 +454,24 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 Folded<Extreme<T, TPick>, Found<T>, T>(new((T*)input.Values, new(valid)), nullable: true);
 
             private WindowColumn Folded<TFold, TState, TValue>(TFold fold, bool nullable) where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged =>
-                work.Folded<TFold, TState, TValue>(function, partitions, fold, nullable, valid, bits: false);
+                work.Folded<TFold, TState, TValue>(function, around, fold, nullable, valid, bits: false);
 
             private static Func<Exception> TooLarge(ScalarExpr shown) => () => new OverflowException($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
         }
 
-        // Every row reads one at least: without nulls all have a value.
-        private WindowColumn Folded<TFold, TState, TValue>(WindowFunction function, RowPartitions partitions, TFold fold, bool nullable, ulong* valid, bool bits)
+        // Where every row reads one at least, all have a value without nulls.
+        private WindowColumn Folded<TFold, TState, TValue>(WindowFunction function, Around around, TFold fold, bool nullable, ulong* valid, bool bits)
             where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
         {
-            ValuesColumn<TValue> column = new(_rows, nullable && valid != null && !function.NullWhereInputIs, function.NullWhereInputIs ? valid : null) { AsBits = bits };
-            return Made(column, c => WindowFolds.Run<TFold, TState, TValue>(partitions, function.Span, fold, c.Values, c.Valid, threads));
+            ValuesColumn<TValue> column = new(_rows, nullable && (valid != null || around.Frames is { HoldsRow: false }) && !function.NullWhereInputIs, function.NullWhereInputIs ? valid : null) { AsBits = bits };
+            return Made(column, c => Fold<TFold, TState, TValue>(function, around, fold, c.Values, c.Valid));
+        }
+
+        private void Fold<TFold, TState, TValue>(WindowFunction function, Around around, TFold fold, TValue* values, byte* valid)
+            where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
+        {
+            if (around.Frames is { } frames) WindowFolds.Run<TFold, TState, TValue>(around.Partitions, frames, fold, values, valid, threads);
+            else WindowFolds.Run<TFold, TState, TValue>(around.Partitions, function.Span, fold, values, valid, threads);
         }
 
         private ValuesColumn<T> Written<T>(ulong* mask, Action<ValuesColumn<T>> write) where T : unmanaged => Made(new ValuesColumn<T>(_rows, nullable: false, mask), write);

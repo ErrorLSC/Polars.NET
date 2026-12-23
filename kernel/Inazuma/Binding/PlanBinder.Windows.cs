@@ -91,6 +91,14 @@ internal sealed partial class PlanBinder
                 ScalarExpr count = Taken(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), true), around, rows, round, node);
                 return type is LogicalType.Arrow ? ScalarExpr.NewCast(count, type, false) : count;
             }
+            case ScalarExpr.Function { func: ScalarFunction.RollingWindow rolling, args: [var value, var index] } when !ReadsOtherRows(index):
+            {
+                // The frame of values from behind `offset` on, `length` of them, of the window's key.
+                if (!around.Frame.IsPartition || around.OrderBy is not [{ Descending: false, Expr: var key }] || !key.Equals(index) || rolling.offset == long.MaxValue) return Refused();
+                long finish = (long)Int128.Clamp((Int128)rolling.offset + rolling.length, long.MinValue, long.MaxValue);
+                ScalarExpr inner = Taken(value, around with { Frame = WindowFrame.NewBetween(FrameUnit.Range, FSharpOption<long>.Some(rolling.offset + 1), FSharpOption<long>.Some(finish)) }, rows, round, node);
+                return ReadsOtherRows(inner) ? ScalarExpr.NewFunction(rolling, ListModule.OfArray([inner, index]), LogicalType.Unknown) : inner;
+            }
             case ScalarExpr.Aggregation:
             case ScalarExpr.Function { func: var f } when ScalarExprOps.isFrameFunction(f):
                 // An aggregate over aggregates has no rows of its own to read.
@@ -124,7 +132,7 @@ internal sealed partial class PlanBinder
             int[] partitionBy = [.. around.PartitionBy.Where(static p => p is not ScalarExpr.Literal).Select(p => binder.Bind(p, rows.Scope, node)).Distinct()];
             var orderBy = around.OrderBy.Where(static o => o.Expr is not ScalarExpr.Literal).Select(o => (Register: binder.Bind(o.Expr, rows.Scope, node), Order: new SortKey(o.Descending, !o.NullsLast))).ToArray();
             if (partitionBy.Contains(ExpressionBinder.None) || orderBy.Any(static o => o.Register == ExpressionBinder.None)
-                || binder.Window(e, orderBy.Length > 0, around.Frame, shown, rows.Scope, node) is not { } function)
+                || binder.Window(e, around.OrderBy, [.. orderBy.Select(static o => o.Register)], around.Frame, shown, rows.Scope, node) is not { } function)
             {
                 round.Failed = true;
                 return e;
@@ -133,8 +141,8 @@ internal sealed partial class PlanBinder
             if (function is { Kind: WindowKind.Rank, Of.Input: >= 0 and var ranked })
                 orderBy = [(ranked, new SortKey(((ScalarExpr.Literal)((ScalarExpr.Function)e).args.Tail.Head).value is LiteralValue.Bool { Item: true }, NullsFirst: false))];
             else if (!function.ReadsOrder) orderBy = [];
-            // A key says nothing behind an equal one, nor where all rows of a partition have the same.
-            orderBy = [.. orderBy.DistinctBy(static o => o.Register).Where(o => !partitionBy.Contains(o.Register))];
+            // A key says nothing behind an equal one, nor where all rows of a partition have the same: but for its distances.
+            orderBy = [.. orderBy.DistinctBy(static o => o.Register).Where(o => function.Frame is { Unit.IsRange: true } || !partitionBy.Contains(o.Register))];
             function = function with { Order = round.Add(new([.. partitionBy.Select(r => ColumnOf(rows, r))], [.. orderBy.Select(o => (ColumnOf(rows, o.Register), o.Order))])) };
             int known = round.Functions.FindIndex(f => f.Function.IsSame(function));
             if (known < 0)
