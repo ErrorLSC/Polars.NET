@@ -20,6 +20,7 @@ a vectorized comparison over a column, or a Bloom filter of your own.
 | A test of every value of a fixed-width column against a scalar, or of two columns pairwise, into a mask | `CompareKernels.Run` with a `ValueTests` test (`Eq`, `Lt`, `TotalLt`, `IsNaN`, …) |
 | A test of every string or binary value, per Arrow layout (offsets, views, fixed width) | `BinaryKernels` with a `BytesTests` test (`Equal`, `Order`, `Prefix`, `Suffix`, `Substring`, `Member`) |
 | The bytes of a long string view, out of its data buffer | `BinaryKernels.Long` (views up to `BytesTests.MaxInline` bytes hold theirs inline) |
+| A test of rows that a reader is handed beside its filter, by whoever knows which rows are needed (a join, of its keys) | `IRowTest` (`Columns`, `Types`, `Asks`, `Keep`): it may leave out only rows no one needs, and a reader may apply it or not |
 | Parquet's split block Bloom filter | `SplitBlockBloomFilter` (`Insert`, `MightContain`, `BlocksFor`, `Bitset`) |
 | Hive's and ORC's Bloom filter | `HiveBloomFilter` (`AddLong` / `AddDouble` / `AddBytes`, `TestLong` / `TestDouble` / `TestBytes`, `Size`, `FromBytes`) |
 
