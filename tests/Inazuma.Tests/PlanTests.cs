@@ -69,7 +69,7 @@ public sealed partial class PlanTests
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
         // Which rows a limit keeps, and how they are numbered, depends on their order.
-        switch (random.Next(model.InOrder ? 17 : 14))
+        switch (random.Next(model.InOrder ? 18 : 15))
         {
             case 0 or 1:
             {
@@ -111,6 +111,8 @@ public sealed partial class PlanTests
             case 12 or 13:
                 return WithWindows(random, plan, model, expressions, depth);
             case 14:
+                return Leading(random, plan, model, expressions, depth);
+            case 15:
                 return Numbered(random, plan, model);
             default:
             {

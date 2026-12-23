@@ -68,6 +68,7 @@ internal sealed partial class PlanBinder
             if (round.Functions.Count == 0) continue; // windows of a value of the row itself, or refused ones
             WindowSink sink = new([.. Carried(rows).Select(r => ColumnOf(rows, r))], [.. round.Orders], [.. round.Functions.Select(static f => f.Function)]);
             Bound next = Moved(rows, Follow(rows.Draft, sink));
+            next.Draft.OwnsWindows = true;
             rows = next with { Scope = new([.. next.Scope.Columns, .. round.Functions.Select(f => (f.Name, next.Draft.Read(next.Expressions.Column(f.Function)), (string?)null))]) };
         }
         return (rows, left);
@@ -153,6 +154,23 @@ internal sealed partial class PlanBinder
                 round.Functions.Add((function, name));
             }
             return ScalarExpr.NewColumn(round.Functions[known].Name);
+        }
+    }
+
+    /// <summary>
+    /// Has rows left out before the windows that <paramref name="rows"/> are read from, where a filter by <paramref name="predicate"/> drops them for their rank
+    /// (<see cref="WindowSink.Leading"/>). Not where another reader has those rows too, or something in between looks at every row: a limit, their numbers, a check that may fail.
+    /// </summary>
+    private static void AskForLeading(Bound rows, ScalarExpr predicate)
+    {
+        if (rows.Draft is not { OwnsWindows: true, Reads: { Sink: WindowSink sink } before, Limits.Count: 0 } || rows.Draft.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber) || rows.Expressions.Steps.Any(static s => s is CheckedStep or CountCheckStep or SelectingStep and not FilterStep)) return;
+        foreach (var (register, most) in rows.Expressions.Bounds(predicate, rows.Scope, "Filter"))
+        {
+            if (rows.Draft.Columns.Find(c => c.Register == register) is { } column && sink.Leading(column.Ordinal, most) is { } leading)
+            {
+                before.Expressions.Steps.Add(leading);
+                return;
+            }
         }
     }
 

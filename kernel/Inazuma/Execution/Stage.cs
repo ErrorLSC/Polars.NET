@@ -25,7 +25,7 @@ internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
 }
 
 /// <summary>Where a stage ends that must see all its rows: what it computes of them is the next stage's input. Immutable; <see cref="Start"/> begins a run.</summary>
-internal abstract class StageSink
+internal abstract class StageSink : IDisposable
 {
     /// <summary>The registers it takes of each row, each once.</summary>
     public abstract int[] Inputs { get; }
@@ -34,6 +34,12 @@ internal abstract class StageSink
     public abstract StageSink Pruned(IReadOnlySet<int> read);
 
     public abstract IGathering Start();
+
+    /// <summary>The same for one run, with what its gatherings share; the run disposes it.</summary>
+    public virtual StageSink ForRun() => this;
+
+    /// <summary>Lets go of what <see cref="ForRun"/> made, once no gathering is left.</summary>
+    public virtual void Dispose() { }
 
     /// <summary>Whether what it starts are <see cref="IPartialGathering"/>s; else they are <see cref="IOrderedSink"/>s.</summary>
     public abstract bool Merges { get; }

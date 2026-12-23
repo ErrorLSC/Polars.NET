@@ -39,6 +39,7 @@ internal sealed class StageRun : IDisposable
     /// <param name="options">How to work.</param>
     public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options)
     {
+        stage = stage with { Sink = stage.Sink?.ForRun() };
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options.Workers));
         // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
@@ -330,6 +331,7 @@ internal sealed class StageRun : IDisposable
         _workers?.Dispose();
         _gathering?.Dispose();
         _gathering = null;
+        _stage.Sink?.Dispose();
         _input.Dispose();
     }
 }

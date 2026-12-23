@@ -12,7 +12,8 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>
 /// The first rows of a <see cref="SortSink"/> that asks for few, of those one thread sees: rows are kept until there are several times
 /// as many as asked for, then all but the first are dropped. The last one left is a bound: a row whose first key is behind
-/// its own is not kept at all. Each row has its place among all with it, by which tied ones are told apart.
+/// its own is not kept at all. Where that key is a number the threads share what they know (<see cref="FirstImages"/>): the bound
+/// is that of the rows all of them saw. Each row has its place among all with it, by which tied ones are told apart.
 /// </summary>
 internal sealed unsafe class TopGathering : IPartialGathering
 {
@@ -28,6 +29,10 @@ internal sealed unsafe class TopGathering : IPartialGathering
     private readonly long _full;
     private long _count, _morsel, _row;
     private FilterProgram? _bound; // of the first key: what may still be among the first rows
+    private ulong _boundImage = ulong.MaxValue; // what it was made of, where the threads share theirs
+    private readonly FirstImages? _first; // theirs
+    private readonly NativeArray<ulong> _images = new(); // of rows kept, not told to the others yet
+    private int _untold;
 
     public TopGathering(SortSink sort, int most)
     {
@@ -36,6 +41,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         _keys = [.. sort.KeysAt, _columns.Length - 2, _columns.Length - 1];
         _orders = [.. sort.Orders, default, default];
         _rows = new(_columns);
+        _first = sort.First;
     }
 
     public int Rows => (int)_count;
@@ -54,6 +60,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         all[^2].Encoding = BlockEncoding.Constant;
         all[^1] = ColumnBlock.Flat(StorageType.Int64, rows, null, length);
         int kept = length;
+        if (_first is not null && _first.Bound is var least && least != _boundImage) (_boundImage, _bound) = (least, Bound(least));
         if (_bound is null) _rows.Append(all, length, scratch, share: false);
         else
         {
@@ -62,9 +69,36 @@ internal sealed unsafe class TopGathering : IPartialGathering
             kept = Masks.Count(isTrue);
             if (kept == 0) return;
             _rows.Append(all, length, isTrue, kept, scratch, share: false);
+            if (_first is not null) all[_keys[0]] = BlockKernels.Compact(all[_keys[0]], isTrue, kept, scratch);
         }
+        if (_first is not null) Tell(_first, all[_keys[0]], scratch);
         _count += kept;
         if (_count > _full) Cut();
+    }
+
+    // The first keys of rows just kept, for the bound of all.
+    private void Tell(FirstImages first, in ColumnBlock key, BlockScratch scratch)
+    {
+        _images.Grow(_untold + key.Length, _untold);
+        OrderedPrefix.Write(BlockKernels.Flatten(key, key.Storage, scratch), _orders[0], _images.AsSpan(_untold, key.Length));
+        _untold += key.Length;
+        if (_untold < first.Worth) return;
+        first.Add(_images.AsSpan(0, _untold));
+        _untold = 0;
+    }
+
+    // The rows whose first key is not above a number of theirs.
+    private FilterProgram Bound(ulong image)
+    {
+        IArrowType type = _columns[_keys[0]].Type;
+        return Bound(type, OrderedPrefix.Value(image, StorageTypes.Of(type), _orders[0].Descending), _orders[0]);
+    }
+
+    private static FilterProgram Bound(IArrowType type, StoredScalar value, SortKey order)
+    {
+        FilterNode node = new FilterNode.Compare(0, order.Descending ? CompareOp.GtEq : CompareOp.LtEq, value);
+        if (order.NullsFirst) node = new FilterNode.Or([new FilterNode.IsNull(0), node]);
+        return FilterProgram.Create([new FilterColumn(["key"], type)], node);
     }
 
     // The first rows alone.
@@ -79,7 +113,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         {
             // Long strings are copied: a few rows do not hold those dropped.
             for (int c = 0; c < first.Length; c++) first[c] = ArrowTake.Take(batch.Column(c), order.AsSpan(0, rows), shareViewData: false);
-            if (rows == _most) _bound = Bound(first[_keys[0]], rows - 1, _orders[0]);
+            if (rows == _most && _first is null) _bound = Bound(first[_keys[0]], rows - 1, _orders[0]);
         }
         catch
         {
@@ -90,43 +124,14 @@ internal sealed unsafe class TopGathering : IPartialGathering
         _count = rows;
     }
 
-    /// <summary>The rows whose value is not behind that of <paramref name="row"/>; null where every row may be before it, or that is not told by a comparison.</summary>
+    /// <summary>The rows whose string is not behind that of <paramref name="row"/>; null where every row may be before it, or for values not worth a bound (two booleans).</summary>
     private static FilterProgram? Bound(IArrowArray key, int row, SortKey order)
     {
-        IArrowType type = key.Data.DataType;
-        FilterNode isNull = new FilterNode.IsNull(0);
-        FilterNode? node = null;
-        if (type is NullType) return null;
-        if (key.IsNull(row)) node = order.NullsFirst ? isNull : null; // nulls last: anything is before it
-        else if (Value(key, row) is { } value)
-        {
-            node = new FilterNode.Compare(0, order.Descending ? CompareOp.GtEq : CompareOp.LtEq, value);
-            if (order.NullsFirst) node = new FilterNode.Or([isNull, node]);
-        }
-        return node is null ? null : FilterProgram.Create([new FilterColumn(["key"], type)], node);
+        if (key is not (BinaryViewArray or BinaryArray)) return null;
+        if (!key.IsNull(row)) return Bound(key.Data.DataType, StoredScalar.Bytes(ArrowBytes.Of(key, row).ToArray()), order);
+        // Nulls last: anything is before it.
+        return order.NullsFirst ? FilterProgram.Create([new FilterColumn(["key"], key.Data.DataType)], new FilterNode.IsNull(0)) : null;
     }
-
-    private static StoredScalar? Value(IArrowArray key, int row) => key switch
-    {
-        BooleanArray => null, // two values: no bound worth looking at
-        BinaryViewArray or BinaryArray => StoredScalar.Bytes(ArrowBytes.Of(key, row).ToArray()),
-        HalfFloatArray a => StoredScalar.Float((double)a.Values[row]),
-        FloatArray a => StoredScalar.Float(a.Values[row]),
-        DoubleArray a => StoredScalar.Float(a.Values[row]),
-        Int8Array a => StoredScalar.Integer(a.Values[row]),
-        Int16Array a => StoredScalar.Integer(a.Values[row]),
-        Int32Array a => StoredScalar.Integer(a.Values[row]),
-        Int64Array a => StoredScalar.Integer(a.Values[row]),
-        UInt8Array a => StoredScalar.Integer(a.Values[row]),
-        UInt16Array a => StoredScalar.Integer(a.Values[row]),
-        UInt32Array a => StoredScalar.Integer(a.Values[row]),
-        UInt64Array a => StoredScalar.Integer(a.Values[row]),
-        Date32Array a => StoredScalar.Integer(a.Values[row]),
-        Date64Array a => StoredScalar.Integer(a.Values[row]),
-        TimestampArray a => StoredScalar.Integer(a.Values[row]),
-        _ when key.Data.DataType is Decimal128Type => StoredScalar.Integer(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Int128>(key.Data.Buffers[1].Span)[key.Data.Offset + row]),
-        _ => null,
-    };
 
     public void Merge(IPartialGathering other)
     {
@@ -145,5 +150,9 @@ internal sealed unsafe class TopGathering : IPartialGathering
         return rows;
     }
 
-    public void Dispose() => _rows.Dispose();
+    public void Dispose()
+    {
+        _rows.Dispose();
+        _images.Dispose();
+    }
 }

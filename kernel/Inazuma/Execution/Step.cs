@@ -1,7 +1,10 @@
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Ordering;
+using Kaminari.Sazanami.Windowing;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -212,5 +215,30 @@ internal sealed class LimitStep(long offset, long count, int number) : Selecting
             worker.Keep(keep, this);
         }
         if (left.Take == 0) worker.Finished = true;
+    }
+}
+
+/// <summary>
+/// Leaves out rows that are not among the first <paramref name="most"/> of their partition: the way to a <see cref="WindowSink"/> whose ranks nobody
+/// looks at beyond that number (<see cref="LeadingRows"/>). Some that are not may stay.
+/// </summary>
+/// <param name="partitionBy">The partitions' keys.</param>
+/// <param name="key">The first key of the order they are ranked by; null: as they come.</param>
+/// <param name="most">How many.</param>
+internal sealed class LeadingStep(KeptColumn[] partitionBy, (int Register, SortKey Order)? key, int most) : SelectingStep
+{
+    private readonly int[] _keys = [.. partitionBy.Select(static k => k.Register)];
+    private readonly IArrowType[] _types = [.. partitionBy.Select(static k => k.Type)];
+
+    public override IEnumerable<int> Reads => key is var (register, _) ? [.. _keys, register] : _keys;
+
+    public override void Run(Worker worker)
+    {
+        LeadingRows rows = worker.State(this, () => new LeadingRows(_types, most));
+        if (!rows.Pays) return;
+        Span<ulong> keep = worker.Scratch.RentMask(worker.Length);
+        worker.LoadKept(keep);
+        rows.Keep(worker.Gather(_keys), key is var (register, _) ? worker.Registers[register] : null, key?.Order ?? default, worker.Morsel, worker.Length, keep, worker.Scratch);
+        worker.Keep(keep, this);
     }
 }

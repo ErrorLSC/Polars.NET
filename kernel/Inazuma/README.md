@@ -60,12 +60,14 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
   the rows by number, on its own thread. Rows that come in order are found to be so, and stay. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
-  drops what is behind the last of them before it is kept.
+  drops what is behind the last of them before it is kept; where the first key is a number, behind the last of those all threads saw.
 * **Windows** end a stage (`WindowSink`), which keeps its rows as they came and gives them with a column more for each function; what
   is around the functions is computed behind it. A window that reads another one's values comes a stage later; all others share one. Functions with the same partitions and order
   share the sorted row numbers, and those with the same distances the ends of their frames (`Sazanami/Windowing`). What takes a whole partition alike uses any order of the same partitions that is
   there; where none is, it is a grouping's aggregates read by the group of each row, or, of many groups, by sorted rows too: each thread looks at its first rows to tell.
   A distinct count is always a grouping's.
+* **A filter that bounds a rank** (`LeadingStep`): rows with as many of their partition before them never reach the windows. Only where every function of the
+  windows counts rows up to the row's own, nobody else reads them, and nothing between them and the filter looks at every row (a limit, a check that may fail).
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
   first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.
 * **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name. A thread takes

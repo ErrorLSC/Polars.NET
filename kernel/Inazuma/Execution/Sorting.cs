@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
@@ -17,10 +18,18 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
     public override StageSink Pruned(IReadOnlySet<int> read) => new SortSink(columns, keys, most, read);
 
     /// <summary>The same, of which only the first <paramref name="rows"/> are asked for.</summary>
-    public SortSink First(long rows) => new(columns, keys, Math.Min(most, rows), read);
+    public SortSink Leading(long rows) => new(columns, keys, Math.Min(most, rows), read);
 
     /// <summary>The rows up to which each thread keeps the first of its own (<see cref="TopGathering"/>); of more all are kept and sorted.</summary>
     private const int FewRows = 16384;
+
+    /// <summary>What the threads of a run know of the first rows by the first key: of numbers, and only when few are asked for.</summary>
+    public FirstImages? First { get; private init; }
+
+    public override StageSink ForRun() => Merges && most > 0 && OrderedPrefix.HasValue(ValueTypes.IsBytes(keys[0].Column.Type) ? StorageType.Views : StorageTypes.Of(keys[0].Column.Type))
+        ? new SortSink(columns, keys, most, read) { First = new((int)most) } : this;
+
+    public override void Dispose() => First?.Dispose();
 
     public override IGathering Start() => Merges ? new TopGathering(this, (int)most) : new Gathering(this);
 

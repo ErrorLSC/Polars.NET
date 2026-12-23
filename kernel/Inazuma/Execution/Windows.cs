@@ -86,6 +86,30 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
 
     public override bool Merges => false;
 
+    /// <summary>
+    /// What leaves out rows on their way here when only those are asked for whose value of column <paramref name="column"/> is at most <paramref name="most"/>; null where
+    /// that takes no effect, or would change other values. A rank counts rows before the row, or tied with it: where it is at most
+    /// that number, all of those stay; where it is not, enough of them do.
+    /// </summary>
+    public LeadingStep? Leading(int column, long most)
+    {
+        if (column < columns.Length || most is < 1 or > int.MaxValue || !CountsRows(functions[column - columns.Length], alsoDense: false)) return null;
+        int by = functions[column - columns.Length].Order;
+        if (!functions.All(f => f.Order == by && CountsRows(f, alsoDense: true))) return null;
+        WindowOrder order = orders[by];
+        // Without an order all rows are tied: only what goes by their places tells one from another.
+        if (order.OrderBy.Length == 0 && !functions.All(static f => f.Kind == WindowKind.Rank ? f.Tied == TiedRanks.Ordinal : f.Span == WindowSpan.ToRow)) return null;
+        return new(order.PartitionBy, order.OrderBy is [var (first, key), ..] ? (first.Register, key) : null, (int)most);
+    }
+
+    // Whether a function is a rank, or counts the rows up to the row: a dense rank may stay low however many rows come before.
+    private static bool CountsRows(WindowFunction function, bool alsoDense) => function switch
+    {
+        { Kind: WindowKind.Rank } => alsoDense || function.Tied != TiedRanks.Dense,
+        { Kind: WindowKind.Aggregate, Of.Input: < 0, Frame: null, Reversed: false } => function.Span != WindowSpan.Partition,
+        _ => false,
+    };
+
     private static bool IsRead(IReadOnlySet<int>? read, int column) => read?.Contains(column) != false;
 
     private static IEnumerable<KeptColumn> InputsOf(WindowFunction function, WindowOrder order) =>

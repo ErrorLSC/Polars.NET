@@ -19,6 +19,7 @@ internal sealed unsafe class Worker : IDisposable
     private readonly ColumnBlock[] _literals;
     private readonly FilterProgram.State?[] _predicates;
     private readonly JoinTable.Memory[] _joins;
+    private readonly Dictionary<Step, IDisposable> _states = [];
     private BlockScratch? _pairs; // the rows a join gives, one block of them after another
     private long _taken; // of the build side, by the join at the end
     private ulong* _selection; // the rows kept, or null: every row
@@ -49,6 +50,18 @@ internal sealed unsafe class Worker : IDisposable
 
     /// <summary>Whether no more rows are needed.</summary>
     public bool Finished { get; set; }
+
+    /// <summary>The number of the run of rows at hand: those of a greater one come behind them.</summary>
+    public long Morsel => _all.Morsel;
+
+    /// <summary>What <paramref name="step"/> keeps between blocks.</summary>
+    public T State<T>(Step step, Func<T> start) where T : class, IDisposable
+    {
+        if (_states.TryGetValue(step, out IDisposable? known)) return (T)known;
+        T state = start();
+        _states.Add(step, state);
+        return state;
+    }
 
     /// <summary>Runs the <paramref name="length"/> rows from <paramref name="start"/> on, a block of them, and what comes after this pipeline.</summary>
     /// <param name="rows">A batch's rows or a stage's, which others may read at the same time.</param>
@@ -312,5 +325,6 @@ internal sealed unsafe class Worker : IDisposable
         _pairs?.Dispose();
         _literalValues.Dispose();
         foreach (FilterProgram.State? state in _predicates) state?.Dispose();
+        foreach (IDisposable state in _states.Values) state.Dispose();
     }
 }

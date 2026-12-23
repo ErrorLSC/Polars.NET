@@ -71,6 +71,57 @@ public sealed partial class PlanTests
         return (random.Next(2) == 0 ? WithColumns(plan, written) : Project(plan, [.. model.Columns.Select(static c => (c.Name, Col(c.Name))), .. written]), result);
     }
 
+    /// <summary>The first rows of each partition, by a rank that a filter bounds, among other functions and other conditions.</summary>
+    private static (LogicalPlan, Model) Leading(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    {
+        LogicalSchema schema = SchemaOf(model);
+        // Mostly keys of few values, so that there are more rows than are asked for.
+        ScalarExpr[] keys = [.. Enumerable.Range(0, random.Next(3)).Select(_ => random.Next(3) == 0 ? OneZero(expressions.Of(model.Columns, 0)) : expressions.Of(LogicalTypes.Boolean, model.Columns, random.Next(depth)))];
+        (ScalarExpr Key, bool Descending, bool NullsLast)[] orders = [.. Enumerable.Range(0, random.Next(model.InOrder ? 0 : 1, 3)).Select(_ => (expressions.Of(model.Columns, random.Next(2)), random.Next(2) == 0, random.Next(2) == 0))];
+        List<(ScalarExpr Window, object?[] Values)> ranks = [];
+        for (int r = random.Next(1, 4); r > 0; r--)
+        {
+            (WindowFrame Frame, ScalarExpr Function, WindowValue Value) = random.Next(model.InOrder ? 7 : 5) switch
+            {
+                0 or 1 => (WindowFrame.Partition, Ranked(RankMethod.Min), (_, place) => (uint)place.First + 1),
+                2 => (WindowFrame.Partition, Ranked(RankMethod.Max), (_, place) => (uint)place.Last + 1),
+                3 => (WindowFrame.Partition, Ranked(RankMethod.Dense), (_, place) => (uint)place.Runs + 1),
+                4 => (Between(FrameUnit.Groups, null, 0), Agg(AggKind.Len, null), (_, place) => (uint)place.Last + 1),
+                5 => (WindowFrame.Partition, Ranked(RankMethod.Ordinal), (_, place) => (uint)place.At + 1),
+                _ => (WindowFrame.Partition, Fn(ScalarFunction.CumCount, Flag(true), Flag(false)), (WindowValue)((_, place) => (uint)place.At + 1)),
+            };
+            ranks.Add((Over(Function, keys, orders, Frame), Evaluated(model, keys, orders, Frame, Value)));
+        }
+        if (random.Next(3) == 0)
+        {
+            // By a value of the row, whose nulls have no rank.
+            ScalarExpr any = expressions.Of(model.Columns, random.Next(2));
+            bool descending = random.Next(2) == 0;
+            (ScalarExpr, object?[]) byValue = (Over(Fn(ScalarFunction.NewRank(RankMethod.Min, null), any, Flag(descending)), keys),
+                Evaluated(model, keys, [(any, descending, true)], WindowFrame.Partition, (rows, place) => IrEvaluator.Eval(any, model.At(rows[place.At])) is null ? null : (uint)place.First + 1));
+            if (random.Next(2) == 0) ranks = [byValue];
+            else ranks.Insert(random.Next(ranks.Count + 1), byValue);
+        }
+        // At times one that reads rows left out: then none may be.
+        if (random.Next(4) == 0) ranks.Add((Over(Agg(AggKind.Len, null), keys, orders), Evaluated(model, keys, orders, WindowFrame.Partition, static (rows, _) => (uint)rows.Count)));
+        int first = model.Columns.Count;
+        bool cast = random.Next(2) == 0;
+        (string Name, ScalarExpr Value)[] added = [.. ranks.Select((r, i) => ($"r{first + i}", cast ? ScalarExpr.NewCast(r.Window, LogicalTypes.Int64, false) : r.Window))];
+        Model with = new([.. model.Columns, .. added.Select(a => (a.Name, IrOps.InferType(schema, a.Value)))],
+            [.. model.Rows.Select((r, i) => (object?[])[.. r, .. ranks.Select(k => k.Values[i] is uint v && cast ? (long)v : k.Values[i])])]) { InOrder = model.InOrder };
+        int bounded = random.Next(ranks.Count);
+        long most = random.Next(4) switch { 0 => 1, 1 => random.Next(0, 5), 2 => random.Next(1, 40), _ => random.Next(1, 1000) };
+        ScalarExpr rank = Col(added[bounded].Name), limit = Lit(cast || random.Next(2) == 0 ? LiteralValue.NewInt64(most) : LiteralValue.NewUInt32((uint)most));
+        ScalarExpr predicate = random.Next(5) switch { 0 => Bin(BinaryOp.Lt, rank, limit), 1 => Bin(BinaryOp.Eq, limit, rank), 2 => Bin(BinaryOp.GtEq, limit, rank), _ => Bin(BinaryOp.LtEq, rank, limit) };
+        if (random.Next(3) == 0) predicate = Bin(BinaryOp.And, expressions.Of(LogicalTypes.Boolean, with.Columns, depth), predicate);
+        plan = LogicalPlan.NewFilter(random.Next(2) == 0 ? WithColumns(plan, added) : Project(plan, [.. model.Columns.Select(static c => (c.Name, Col(c.Name))), .. added]), predicate);
+        return (plan, with with { Rows = [.. with.Rows.Where(r => IrEvaluator.Eval(predicate, with.At(r)) is true)] });
+
+        static ScalarExpr Ranked(RankMethod method) => Fn(ScalarFunction.NewRank(method, null));
+
+        ScalarExpr OneZero(ScalarExpr key) => PlanTests.OneZero(key, IrOps.InferType(schema, key));
+    }
+
     private static object?[] Evaluated(Model model, ScalarExpr[] keys, (ScalarExpr Key, bool Descending, bool NullsLast)[] orders, WindowFrame frame, WindowValue value)
     {
         object?[] values = new object?[model.Rows.Count];
@@ -288,6 +339,89 @@ public sealed partial class PlanTests
                 if (row.L is { } value) sum = (sum ?? 0) + value;
                 Assert.Equal(sum, alone[i][total]);
                 Assert.Equal(((object)sums[row.I!.Value].Sum, (object)(uint)sums[row.I!.Value].Texts, (object?)sums[row.I!.Value].Last), (alone[i][whole]!, alone[i][whole + 1]!, alone[i][whole + 2]));
+            }
+        }
+    }
+
+    /// <summary>Which filters by a rank leave out rows before the windows: only where nothing else sees those.</summary>
+    [Fact]
+    public void AFilterByARank_LeavesOutRowsEarly_WhereNothingElseSeesThem()
+    {
+        ScalarExpr[] by = [Col("I")];
+        (ScalarExpr, bool, bool)[] order = [(Col("L"), true, false)];
+        ScalarExpr rank = Over(Fn(ScalarFunction.NewRank(RankMethod.Min, null)), by, order), number = Over(Fn(ScalarFunction.CumCount, Flag(true), Flag(false)), by, order), three = Int(3), r = Col("r");
+        LogicalPlan ranked = WithColumns(Scan(), ("r", rank));
+        ScalarExpr atMost = Bin(BinaryOp.LtEq, r, three);
+        Assert.True(Leads(LogicalPlan.NewFilter(ranked, atMost)));
+        Assert.True(Leads(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, number, three))));
+        Assert.True(Leads(LogicalPlan.NewFilter(LogicalPlan.NewFilter(ranked, Bin(BinaryOp.Gt, Col("S"), Int(0))), Bin(BinaryOp.And, Col("B"), Bin(BinaryOp.Eq, Int(1), r)))));
+        Assert.True(Leads(LogicalPlan.NewFilter(Project(ranked, ("x", ScalarExpr.NewCast(r, LogicalTypes.Int64, false))), Bin(BinaryOp.LtEq, Col("x"), three))));
+        Assert.True(Leads(LogicalPlan.NewFilter(WithColumns(Scan(), ("r", rank), ("dense", Over(Fn(ScalarFunction.NewRank(RankMethod.Dense, null)), by, order))), atMost)));
+        // From the other side, by another number, or by one that says little of the rows before.
+        Assert.False(Leads(LogicalPlan.NewFilter(ranked, Bin(BinaryOp.GtEq, r, three))));
+        Assert.False(Leads(LogicalPlan.NewFilter(ranked, Bin(BinaryOp.Or, atMost, Col("B")))));
+        Assert.False(Leads(LogicalPlan.NewFilter(ranked, Bin(BinaryOp.LtEq, Col("I"), three))));
+        Assert.False(Leads(LogicalPlan.NewFilter(WithColumns(Scan(), ("r", Over(Fn(ScalarFunction.NewRank(RankMethod.Dense, null)), by, order))), atMost)));
+        Assert.False(Leads(LogicalPlan.NewFilter(WithColumns(Scan(), ("r", Over(Fn(ScalarFunction.NewRank(RankMethod.Min, null)), by))), atMost)));
+        // Another function that reads the rows behind, or has an order of its own.
+        Assert.False(Leads(LogicalPlan.NewFilter(WithColumns(Scan(), ("r", rank), ("n", Over(Agg(AggKind.Len, null), by))), atMost)));
+        Assert.False(Leads(LogicalPlan.NewFilter(WithColumns(Scan(), ("r", rank), ("n", Over(Fn(ScalarFunction.CumCount, Flag(true), Flag(false)), by, [(Col("S"), false, false)]))), atMost)));
+        // Every row is looked at in between: by a limit, by a cast that may fail; or by another reader.
+        Assert.False(Leads(LogicalPlan.NewFilter(LogicalPlan.NewLimit(ranked, 0, 100), atMost)));
+        Assert.False(Leads(LogicalPlan.NewFilter(WithColumns(ranked, ("x", ScalarExpr.NewCast(Col("L"), LogicalTypes.Int16, true))), atMost)));
+        LogicalPlan shared = LogicalPlan.NewShared(1, ranked);
+        Assert.False(Leads(LogicalPlan.NewUnion(LogicalPlan.NewFilter(shared, atMost), shared, true)));
+        // Also with a window of a row's own value, which gathers nothing itself; and where the rows are numbered.
+        (string, ScalarExpr)[] own = [("I", Over(Col("I"), by)), ("r", r)];
+        Assert.False(Leads(LogicalPlan.NewUnion(LogicalPlan.NewFilter(Project(shared, own), atMost), Project(shared, ("I", Col("I")), ("r", r)), true)));
+        Assert.False(Leads(LogicalPlan.NewUnion(LogicalPlan.NewFilter(shared, Bin(BinaryOp.LtEq, Over(r, by), three)), shared, true)));
+        Assert.False(Leads(LogicalPlan.NewFilter(Project(LogicalPlan.NewWithRowIndex(ranked, "n", FSharpOption<uint>.None), [.. own, ("n", Col("n"))]), atMost)));
+        Assert.True(Leads(LogicalPlan.NewFilter(Project(ranked, own), atMost)));
+
+        static bool Leads(LogicalPlan plan) => Kaminari.Inazuma.Binding.PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages.SelectMany(static s => s.Pipelines).SelectMany(static p => p.Steps).Any(static s => s is LeadingStep);
+    }
+
+    /// <summary>The first rows of partitions of many rows, by one thread and by several, are those of a plan that leaves none out before.</summary>
+    [Theory]
+    [InlineData(1, 3)]
+    [InlineData(1, 5000)]
+    [InlineData(40, 1)]
+    [InlineData(3000, 2)]
+    [InlineData(30_000, 1)]
+    public void TheFirstRowsOfManyRows_AreThoseOfAllOfThem(int partitions, int most)
+    {
+        Random random = new(partitions);
+        Row[] rows = [.. Enumerable.Range(0, 40_000).Select(i => new Row(random.Next(partitions), random.Next(9) == 0 ? null : random.Next(1_000_000), null, (uint)i, null, random.Next(20) == 0 ? double.NaN : random.Next(500), null, null, null, null, null, null))];
+        ScalarExpr[] by = partitions == 1 ? [] : [Col("I")];
+        ScalarExpr number = Fn(ScalarFunction.NewRank(RankMethod.Ordinal, null));
+        foreach (ScalarExpr rank in (ScalarExpr[])[Over(Fn(ScalarFunction.NewRank(RankMethod.Min, null)), by, [(Col("L"), false, true)]), Over(number, by, [(Col("L"), true, false)]), Over(number, by, [(Col("D"), true, true), (Col("L"), false, false)]), Over(number, by)])
+        {
+            (string, ScalarExpr)[] asked = [("U", Col("U")), ("r", rank)];
+            ScalarExpr atMost = Bin(BinaryOp.LtEq, Col("r"), Int(most));
+            LogicalPlan whole = Project(LogicalPlan.NewFilter(Project(Scan(), [.. asked, ("n", Over(Agg(AggKind.Len, null), by))]), atMost), ("U", Col("U")), ("r", Col("r")));
+            List<object?[]> expected = WithRows(new Random(1), rows, source => Tables.Run(whole, source, new(Threads: 1)));
+            Assert.NotEmpty(expected);
+            foreach (int threads in (int[])[1, 6]) Assert.Equal(expected, WithRows(new Random(1), rows, source => Tables.Run(LogicalPlan.NewFilter(Project(Scan(), asked), atMost), source, new(Threads: threads, MorselRows: 4096))));
+        }
+    }
+
+    /// <summary>The first rows of a sort by numbers of every kind, whose bound the threads share, are those of the whole sort.</summary>
+    [Fact]
+    public void TheFirstRowsOfASort_AreThoseOfAllOfIt()
+    {
+        Random random = new(5);
+        Row[] rows = [.. Enumerable.Range(0, 20_000).Select(i => Tables.Random(random, 0.1) with { U = (uint)i })];
+        foreach (string key in (string[])["I", "L", "S", "F", "D", "Day", "At", "M", "B", "T"])
+        {
+            foreach (var (descending, nullsLast) in ((bool, bool)[])[(false, true), (true, false), (true, true)])
+            {
+                LogicalPlan sorted = LogicalPlan.NewSort(Project(Scan(), ("k", Col(key)), ("U", Col("U"))), ListModule.OfArray([new SortOrder(Col("k"), descending, nullsLast)]));
+                List<object?[]> all = WithRows(new Random(1), rows, source => Tables.Run(sorted, source, new(Threads: 6)));
+                foreach (var (most, threads) in ((uint, int)[])[(3, 6), (2000, 6), (2000, 1)])
+                {
+                    List<object?[]> first = WithRows(new Random(1), rows, source => Tables.Run(LogicalPlan.NewLimit(sorted, 0, most), source, new(Threads: threads, MorselRows: 2048)));
+                    if (!first.Select(static r => r[1]).SequenceEqual(all.Take((int)most).Select(static r => r[1]))) Assert.Fail($"the first {most} by {key}, {(descending ? "descending" : "ascending")}, nulls {(nullsLast ? "last" : "first")}, {threads} threads");
+                }
             }
         }
     }

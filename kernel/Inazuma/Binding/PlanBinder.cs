@@ -36,6 +36,9 @@ internal sealed partial class PlanBinder
         /// <summary>The last pipeline of the stage whose rows it reads, if it reads one's.</summary>
         public Draft? Reads { get; init; }
 
+        /// <summary>Whether that stage is of windows, and no one else reads it.</summary>
+        public bool OwnsWindows { get; set; }
+
         /// <summary>The pipelines whose rows it takes, one after another (none: rows enter the stage at it).</summary>
         public Draft[] Inputs { get; init; } = [];
 
@@ -221,11 +224,19 @@ internal sealed partial class PlanBinder
                 if (ReadsOtherRows(filter.predicate))
                 {
                     var (all, taken) = Windowed(input, [filter.predicate], "Filter");
-                    if (taken[0] is { } over && all.Expressions.BindPredicate(over, all.Scope, "Filter") is { } kept) all.Expressions.Steps.Add(new FilterStep(kept));
+                    if (taken[0] is { } over && all.Expressions.BindPredicate(over, all.Scope, "Filter") is { } kept)
+                    {
+                        AskForLeading(all, over);
+                        all.Expressions.Steps.Add(new FilterStep(kept));
+                    }
                     return Without(all, input.Scope.Columns.Count);
                 }
                 if (LeftBySource(input, filter.predicate) is not { } left) return input;
-                if (input.Expressions.BindPredicate(left, input.Scope, "Filter") is { } predicate) input.Expressions.Steps.Add(new FilterStep(predicate));
+                if (input.Expressions.BindPredicate(left, input.Scope, "Filter") is { } predicate)
+                {
+                    AskForLeading(input, left);
+                    input.Expressions.Steps.Add(new FilterStep(predicate));
+                }
                 return input;
             }
 
@@ -304,7 +315,7 @@ internal sealed partial class PlanBinder
                     return null;
                 }
                 // Of rows sorted for this limit alone no more need be put in order.
-                if (IsSorted(limit.input) && input.Draft.Reads is { Sink: SortSink sort } sorted) sorted.Sink = sort.First(limit.offset > long.MaxValue - limit.count ? long.MaxValue : limit.offset + limit.count);
+                if (IsSorted(limit.input) && input.Draft.Reads is { Sink: SortSink sort } sorted) sorted.Sink = sort.Leading(limit.offset > long.MaxValue - limit.count ? long.MaxValue : limit.offset + limit.count);
                 return Limited(input, limit.offset, limit.count);
 
                 static bool IsSorted(LogicalPlan plan) => plan switch
@@ -386,6 +397,7 @@ internal sealed partial class PlanBinder
         }
         Bound? rows = Node(input);
         if (rows is { Draft.IsUntouched: false }) rows = Kept(rows);
+        if (rows is not null) rows.Draft.OwnsWindows = false; // others will read what it does
         _shared.Add(id, rows is null ? null : (rows, [.. rows.Draft.Columns]));
         return rows;
     }

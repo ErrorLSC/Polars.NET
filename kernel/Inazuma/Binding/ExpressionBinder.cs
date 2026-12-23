@@ -61,6 +61,38 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// <summary>A predicate whose true rows are asked for; null when it is not supported.</summary>
     public PredicateProgram? BindPredicate(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Predicate(e, node) : null;
 
+    /// <summary>The greatest whole number that a register may hold in a row where <paramref name="predicate"/> is true, for each register one of its parts bounds by a literal.</summary>
+    public IEnumerable<(int Register, long Most)> Bounds(ScalarExpr predicate, Scope scope, string node)
+    {
+        foreach (ScalarExpr part in FilterShapes.conjuncts(predicate))
+        {
+            if (InRegisters(part, scope, node) is not ScalarExpr.Binary b) continue;
+            var (e, literal, op) = (b.left, b.right) switch
+            {
+                (var l, ScalarExpr.Literal r) => (l, r, b.op),
+                (ScalarExpr.Literal l, var r) => (r, l, b.op.IsGt ? BinaryOp.Lt : b.op.IsGtEq ? BinaryOp.LtEq : b.op.IsEq ? BinaryOp.Eq : BinaryOp.Gt),
+                _ => (b.left, null, b.op),
+            };
+            if (literal is null || !(op.IsLt || op.IsLtEq || op.IsEq) || Whole(literal) is not { } value || Source(e) is not { } register) continue;
+            yield return (register, op.IsLt ? value - (value == long.MinValue ? 0 : 1) : value);
+        }
+    }
+
+    /// <summary>The register whose values <paramref name="e"/> has, as they are or cast to a type that holds them all.</summary>
+    private int? Source(ScalarExpr e)
+    {
+        switch (e)
+        {
+            case ScalarExpr.Column c:
+                int register = Number(c.name);
+                return _known.FirstOrDefault(k => k.Key is ScalarExpr.Cast { expr: var from } && !from.Equals(c) && k.Value.Contains(register)).Key is { } made && Source(made) is { } source ? source : register;
+            case ScalarExpr.Cast cast when Source(cast.expr) is { } from && FilterShapes.castKeepsValuesOf(LogicalType.NewArrow(TypeOf(from)), cast.targetType):
+                return from;
+            default:
+                return null;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // Expressions over registers: their columns are named "0", "1", ...
 
