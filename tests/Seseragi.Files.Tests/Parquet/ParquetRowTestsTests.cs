@@ -340,6 +340,11 @@ public sealed class ParquetRowTestsTests : IDisposable
         Delivery filtered = Read(path, options with { Filter = filter });
         Assert.Equal(tested.Ids, filtered.Ids);
         Assert.Equal(5, filtered.Sparse);
+
+        // Beside that filter, a test that stops asking in the second row group: the first is read masked, the others as the filter's are.
+        Delivery once = Read(path, options with { Filter = filter, RowTests = [new Chosen(["g"], [Int32Type.Default], static _ => true) { OffAfter = 2 }] });
+        Assert.Equal(tested.Ids, once.Ids);
+        Assert.Equal((0, 4, 1), (once.Dense, once.Sparse, once.Masked));
     }
 
     private static List<long> ReadDataset(ParquetDataset dataset, ParquetReadOptions options)

@@ -984,7 +984,6 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         var kept = new int[predicates.Batches];
         long read = 0, total = 0;
         var arguments = new IArrowArray[late.Arguments.Length];
-        IArrowArray[][] tested = [.. late.TestArguments.Select(static at => new IArrowArray[at.Length])];
         for (int b = 0; b < predicates.Batches; b++)
         {
             int length = predicates.Lengths[b];
@@ -999,20 +998,53 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 Masks.Fill(masks[b], length, true);
                 kept[b] = length;
             }
-            for (int t = 0; t < late.Tests.Length && kept[b] > 0; t++)
+        }
+        if (late.Tests.Any(static t => t.Asks))
+        {
+            // The tests, each asked of the rows the program and those before it kept. Their columns of every batch lie behind one
+            // another; the batches are asked side by side where the row group's columns are decoded so: a test's search of a row group
+            // of many rows is work for more than one thread, as it is for whoever handed it in.
+            IArrowArray[][] tested = [.. late.TestArguments.Select(at => new IArrowArray[at.Length * predicates.Batches])];
+            for (int t = 0; t < tested.Length; t++)
             {
-                if (!late.Tests[t].Asks) continue;
                 int[] at = late.TestArguments[t];
-                for (int a = 0; a < at.Length; a++) tested[t][a] = predicates.Columns[at[a]][b]!;
-                late.Tests[t].Keep(tested[t], length, masks[b]);
-                kept[b] = Masks.Count(masks[b]);
+                for (int b = 0; b < predicates.Batches; b++)
+                {
+                    for (int a = 0; a < at.Length; a++) tested[t][b * at.Length + a] = predicates.Columns[at[a]][b]!;
+                }
             }
+            if (parallel && kept.Count(static k => k > 0) > 1)
+            {
+                await SideBySideAsync(predicates.Batches, null, b =>
+                {
+                    Ask(b);
+                    return [];
+                }, blocking: !useAsync, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                for (int b = 0; b < predicates.Batches; b++) Ask(b);
+            }
+
+            void Ask(int b)
+            {
+                for (int t = 0; t < late.Tests.Length && kept[b] > 0; t++)
+                {
+                    if (!late.Tests[t].Asks) continue;
+                    int keys = late.TestArguments[t].Length;
+                    late.Tests[t].Keep(tested[t].AsSpan(b * keys, keys), predicates.Lengths[b], masks[b]);
+                    kept[b] = Masks.Count(masks[b]);
+                }
+            }
+        }
+        for (int b = 0; b < predicates.Batches; b++)
+        {
             if (scattered is not null)
             {
                 Masks.And(masks[b], scattered.Keeping.Masks[b]);
                 kept[b] = Masks.Count(masks[b]);
             }
-            read += length;
+            read += predicates.Lengths[b];
             total += kept[b];
         }
         Interlocked.Add(ref _rowsKept, total);

@@ -82,7 +82,8 @@ A read is planned when its enumeration starts, then decoded row group by row gro
   nothing; `MaxRows` then counts the rows delivered. `FiltersExactly` tells whether every conjunct was evaluated (the
   rest are left to the caller); without `FilterRows` the filter only prunes.
 * **Tests of rows** (`RowTests`, internal: Sazanami's `IRowTest`) are asked beside the filter, of the rows it keeps: whoever
-  reads the file knows rows that no one needs (a join, of its keys). Their columns are read first, as the filter's are. A
+  reads the file knows rows that no one needs (a join, of its keys). Their columns are read first, as the filter's are,
+  and the batches of a row group are asked side by side where its columns are decoded so (a test's search is work too). A
   test is asked only where the file has its columns as flat columns of the types it names, and in a dataset only where
   those are the files' own columns as the dataset gives them (not a value of the path, a number made by the reader, nor a
   column converted); elsewhere every row is delivered. A test that no longer asks is not asked: a file opened after
