@@ -13,7 +13,8 @@ The step: $ARGUMENTS (none given: the one the Inazuma design note in memory call
    step has no approved design, show the plan and wait for the go.
 2. **Write.** Look in Sazanami before writing a kernel, a queue or a helper. What the step leaves out is refused by name.
 3. **Test.** In `tests/Inazuma.Tests`: extend the random plans against the row model (`PlanTests.Grow`) to reach the new
-   code, run them once with 20000 rounds, then set the count back. Add direct tests for what random plans cannot reach
+   code, then run 20000 rounds once: `${CLAUDE_SKILL_DIR}/rounds.sh` (8 shards side by side, minutes; the test itself keeps its thousand).
+   A shard that gets no result hung: find the round before going on. Add direct tests for what random plans cannot reach
    (failures, limits, extremes). New blocking entry points get a case in `Polars.Config.Tests/StarvedPoolTests`. Every
    run under the limits of `AGENTS.md`.
 4. **Time.** `${CLAUDE_SKILL_DIR}/measure/run.sh` (without arguments: its usage): `data` once, `build` after every
