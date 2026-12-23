@@ -67,8 +67,9 @@ A `SortKey(Descending, NullsFirst)` gives each key its direction and where its n
 
 * **`RowSort.Order(keys, orders, rows, order, threads)`** writes the numbers of the rows in order, ties as they came; as many
   as there are places, the first ones. It says when they came in order. Keys become numbers of the bits they need and are packed into 64; a radix sort of those does the
-  work, in parts cut by sampled bounds where there are many rows. Values are compared only among rows whose numbers are equal and do not
-  say all. A key that is not all in its number ends the packing: one behind it would be looked at too early.
+  work, in parts cut by sampled bounds where there are many rows. Bits that are the same in all values of a key take no room, and long
+  strings of few distinct values become their ranks. Values are compared only among rows whose numbers are equal and do not
+  say all, from the first key on that is not all in them. A key that is not all in its number ends the packing: one behind it would be looked at too early.
 
 ## Counting sorts
 

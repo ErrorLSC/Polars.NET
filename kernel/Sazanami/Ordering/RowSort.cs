@@ -7,6 +7,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Grouping;
 
 namespace Kaminari.Sazanami.Ordering;
 
@@ -16,8 +17,8 @@ namespace Kaminari.Sazanami.Ordering;
 /// number does not hold all of a row's keys (long strings, keys of many bits).
 /// </summary>
 /// <remarks>
-/// A key takes the bits its values need between the least and the greatest; strings first lose the bytes all of them begin with. The first
-/// key that does not fit, or whose values are longer than a number, gives its upper bits, and the ones behind it none. Many rows are cut into parts by bounds drawn from a sample, each
+/// A key takes the bits its values need between the least and the greatest; strings first lose the bytes all of them begin with, and long
+/// ones that are few become their ranks. The first key that does not fit, or whose values are longer than a number, gives its upper bits, and the ones behind it none. Many rows are cut into parts by bounds drawn from a sample, each
 /// sorted by one thread in its cache. Which rows come first when only some are asked for is known once the parts before
 /// theirs are counted: the others are not sorted.
 /// </remarks>
@@ -31,6 +32,12 @@ internal static unsafe class RowSort
 
     /// <summary>Below this many rows of a part comparing words is faster than counting digits.</summary>
     private const int FewRows = 128;
+
+    /// <summary>The most distinct strings that become ranks, and the rows at the start that tell whether there may be so few.</summary>
+    private const int MostRanks = 4096, ProbedRows = 2048;
+
+    /// <summary>The longest strings that become ranks: the distinct ones are copied, a chunk of rows by each thread before it knows that they are many.</summary>
+    private const int LongestRanked = 128;
 
     /// <summary>
     /// Writes the numbers of the rows of <paramref name="keys"/>, all of one length, in the order of <paramref name="orders"/> to
@@ -52,13 +59,14 @@ internal static unsafe class RowSort
         fixed (int* target = order)
         {
             ulong* packed = (ulong*)Unsafe.AsPointer(ref words.At(0)); // native memory
-            int bits = Pack(keys, orders, rows, packed, threads, out bool whole);
+            int bits = Pack(keys, orders, rows, packed, threads, out int told);
+            bool whole = told == keys.Length;
             if (IsAscending(packed, rows, strictly: !whole, threads))
             {
                 for (int i = 0; i < order.Length; i++) target[i] = i;
                 return true;
             }
-            Ties? ties = whole ? null : new(ArrowOrder.Columns([.. keys.ToArray().Select(static k => new OrderColumn(k))]), [.. orders]);
+            Ties? ties = whole ? null : new(ArrowOrder.Columns([.. keys[told..].ToArray().Select(static k => new OrderColumn(k))]), [.. orders[told..]]);
             int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
             if (bits + rowBits <= 64) Sort<OneWord>(packed, rows, bits, rowBits, target, order.Length, ties, threads);
             else Sort<WordAndRow>(packed, rows, bits, rowBits, target, order.Length, ties, threads);
@@ -86,21 +94,21 @@ internal static unsafe class RowSort
     // ---------------------------------------------------------------------------------------------------------------
     // Keys as numbers
 
-    /// <summary>The keys of each row in one number of so many bits; <paramref name="whole"/>: equal ones are equal keys.</summary>
-    private static int Pack(ReadOnlySpan<IArrowArray> keys, ReadOnlySpan<SortKey> orders, int rows, ulong* words, int threads, out bool whole)
+    /// <summary>The keys of each row in one number of so many bits; <paramref name="told"/>: how many of the first keys are equal where those are.</summary>
+    private static int Pack(ReadOnlySpan<IArrowArray> keys, ReadOnlySpan<SortKey> orders, int rows, ulong* words, int threads, out int told)
     {
         new Span<ulong>(words, rows).Clear();
         using NativeArray<ulong> images = new(rows);
         ulong* image = (ulong*)Unsafe.AsPointer(ref images.At(0));
-        whole = true;
+        told = keys.Length;
         int used = 0;
         for (int k = 0; k < keys.Length; k++)
         {
             IArrowArray key = keys[k];
             SortKey direction = orders[k];
-            bool all = Images(key, rows, image, threads, out ulong least, out ulong greatest);
+            bool all = Images(key, rows, image, threads, out ulong least, out ulong greatest, out int idle);
             bool nulls = key.NullCount > 0;
-            if (nulls && greatest - least == ulong.MaxValue)
+            if (nulls && greatest - least >> idle == ulong.MaxValue)
             {
                 // No number is left for a null: half as many for the values.
                 Each(rows, threads, (start, end) =>
@@ -109,7 +117,8 @@ internal static unsafe class RowSort
                 });
                 (least, greatest, all) = (least >> 1, greatest >> 1, false);
             }
-            ulong range = greatest - least, above = nulls && direction.NullsFirst ? 1UL : 0, ofNull = direction.NullsFirst ? 0 : range + 1;
+            // Their lowest bits, where they are the same for all, tell nothing: a short string's image ends in zeros.
+            ulong range = greatest - least >> idle, above = nulls && direction.NullsFirst ? 1UL : 0, ofNull = direction.NullsFirst ? 0 : range + 1;
             int bits = 64 - BitOperations.LeadingZeroCount(range + (nulls ? 1UL : 0)), left = 64 - used, dropped = Math.Max(0, bits - left);
             if (bits == 0 && all) continue; // one value
             int shift = left - (bits - dropped);
@@ -118,7 +127,7 @@ internal static unsafe class RowSort
             {
                 for (int i = start; i < end; i++)
                 {
-                    ulong value = (down ? greatest - image[i] : image[i] - least) + above;
+                    ulong value = ((down ? greatest - image[i] : image[i] - least) >> idle) + above;
                     if (nulls && key.IsNull(i)) value = ofNull;
                     words[i] |= value >> dropped << shift;
                 }
@@ -127,7 +136,7 @@ internal static unsafe class RowSort
             // Behind a key that is not all there no other one may count: its values are compared before theirs.
             if (!all || dropped > 0 || used == 64)
             {
-                whole = all && dropped == 0 && k == keys.Length - 1;
+                told = all && dropped == 0 ? k + 1 : k;
                 break;
             }
         }
@@ -140,11 +149,14 @@ internal static unsafe class RowSort
         return used;
     }
 
+    /// <summary>Some rows of a key, which holds the key's memory until it is disposed.</summary>
+    private static IArrowArray Slice(IArrowArray key, int start, int end) => ArrowArrayFactory.BuildArray(key.Data.SliceShared(start, end - start));
+
     private static void Each(int rows, int threads, Action<int, int> body) =>
         WorkGroup.For(0, (int)(((long)rows + ChunkRows - 1) / ChunkRows), threads, c => body(c * ChunkRows, (int)Math.Min(rows, (c + 1L) * ChunkRows)));
 
-    /// <summary>Numbers that sort as the values of <paramref name="key"/> do, with the least and the greatest of them (of rows without a value: any number, not counted); whether equal ones are equal values.</summary>
-    private static bool Images(IArrowArray key, int rows, ulong* images, int threads, out ulong least, out ulong greatest)
+    /// <summary>Numbers that sort as the values of <paramref name="key"/> do, with the least and the greatest of them and how many of their lowest bits are the same in all (of rows without a value: any number, not counted); whether equal ones are equal values.</summary>
+    private static bool Images(IArrowArray key, int rows, ulong* images, int threads, out ulong least, out ulong greatest, out int idle)
     {
         bool whole = true;
         IArrowType type = key.Data.DataType;
@@ -154,22 +166,30 @@ internal static unsafe class RowSort
         {
             if (type is DictionaryType || !OrderedPrefix.CanImage(type)) throw new NotSupportedException($"Values of type {type.Name} have no order here.");
             whole = type is not FixedSizeBinaryType || type is Decimal32Type or Decimal64Type; // of bytes a prefix
-            Each(rows, threads, (start, end) => OrderedPrefix.Write(ArrowArrayFactory.BuildArray(key.Data.SliceShared(start, end - start)), new(images + start, end - start)));
+            Each(rows, threads, (start, end) =>
+            {
+                using IArrowArray own = Slice(key, start, end);
+                OrderedPrefix.Write(own, new(images + start, end - start));
+            });
         }
-        ulong low = ulong.MaxValue, high = 0;
+        ulong low = ulong.MaxValue, high = 0, differ = 0;
         object merging = new();
         bool nulls = key.NullCount > 0;
         Each(rows, threads, (start, end) =>
         {
-            ulong a = ulong.MaxValue, b = 0;
+            ulong a = ulong.MaxValue, b = 0, set = 0, clear = 0;
             for (int i = start; i < end; i++)
             {
                 if (nulls && key.IsNull(i)) continue;
                 a = Math.Min(a, images[i]);
                 b = Math.Max(b, images[i]);
+                set |= images[i];
+                clear |= ~images[i];
             }
-            lock (merging) (low, high) = (Math.Min(low, a), Math.Max(high, b));
+            if (a > b) return; // nulls alone
+            lock (merging) (low, high, differ) = (Math.Min(low, a), Math.Max(high, b), differ | set & clear | (high < low ? 0 : low ^ a));
         });
+        idle = differ == 0 ? 0 : BitOperations.TrailingZeroCount(differ);
         (least, greatest) = low > high ? (0, 0) : (low, high); // nulls alone
         return whole;
     }
@@ -208,12 +228,12 @@ internal static unsafe class RowSort
         while (first < rows && key.IsNull(first)) first++;
         if (first == rows) return true;
         byte[] model = ArrowBytes.Of(key, first).ToArray(); // one value of a sort
-        int common = model.Length;
+        int common = model.Length, longest = 0;
         bool oneLength = true;
         object merging = new();
         Each(rows, threads, (start, end) =>
         {
-            int own = model.Length;
+            int own = model.Length, most = 0;
             bool same = true;
             for (int i = start; i < end; i++)
             {
@@ -221,8 +241,9 @@ internal static unsafe class RowSort
                 ReadOnlySpan<byte> value = ArrowBytes.Of(key, i);
                 own = value.CommonPrefixLength(model.AsSpan(0, own));
                 same &= value.Length == model.Length;
+                most = Math.Max(most, value.Length);
             }
-            lock (merging) (common, oneLength) = (Math.Min(common, own), oneLength & same);
+            lock (merging) (common, oneLength, longest) = (Math.Min(common, own), oneLength & same, Math.Max(longest, most));
         });
         Each(rows, threads, (start, end) =>
         {
@@ -241,7 +262,63 @@ internal static unsafe class RowSort
                 }
             }
         });
-        return oneLength && model.Length - common <= 8;
+        return oneLength && model.Length - common <= 8 || longest <= LongestRanked && Ranks(key, rows, images, threads);
+    }
+
+    /// <summary>
+    /// Strings as their places among the distinct ones, where those are few: they then take few bits, and none is compared once
+    /// the rows are sorted. False, and nothing written, where they are many: the first rows tell most such columns.
+    /// </summary>
+    private static bool Ranks(IArrowArray key, int rows, ulong* images, int threads)
+    {
+        if (rows < FewRows) return false;
+        using NativeArray<int> ids = new(rows); // of each row the group, in its chunk and then among all
+        int* idOf = (int*)Unsafe.AsPointer(ref ids.At(0));
+        int probed = Math.Min(rows, ProbedRows);
+        using (KeyGroups first = new(1))
+        using (NativeArray<int> groups = new(probed), firsts = new(probed))
+        {
+            if (Group(first, 0, probed, groups, firsts) > probed / 2) return false;
+        }
+        using KeyGroups all = new(1);
+        List<int> rowOf = []; // one of each distinct string
+        bool many = false;
+        Each(rows, threads, (start, end) =>
+        {
+            if (Volatile.Read(ref many)) return;
+            using KeyGroups own = new(1);
+            using NativeArray<int> groups = new(end - start), firsts = new(end - start);
+            int count = Group(own, start, end, groups, firsts);
+            if (count > MostRanks)
+            {
+                Volatile.Write(ref many, true);
+                return;
+            }
+            lock (all)
+            {
+                all.Merge(own, groups.AsSpan(0, count));
+                // New ones are numbered on in their order.
+                for (int g = 0; g < count; g++) if (groups.At(g) == rowOf.Count) rowOf.Add(start + firsts.At(g));
+                if (all.Count > MostRanks) Volatile.Write(ref many, true);
+            }
+            for (int i = start; i < end; i++) idOf[i] = groups.At(idOf[i]);
+        });
+        if (many) return false;
+        int[] sorted = [.. Enumerable.Range(0, rowOf.Count)];
+        System.Array.Sort(sorted, (x, y) => ArrowBytes.Of(key, rowOf[x]).SequenceCompareTo(ArrowBytes.Of(key, rowOf[y]))); // a null's place counts nowhere
+        ulong[] ranks = new ulong[sorted.Length];
+        for (int rank = 0; rank < sorted.Length; rank++) ranks[sorted[rank]] = (ulong)rank;
+        Each(rows, threads, (start, end) =>
+        {
+            for (int i = start; i < end; i++) images[i] = ranks[idOf[i]];
+        });
+        return true;
+
+        int Group(KeyGroups table, int start, int end, NativeArray<int> groups, NativeArray<int> firsts)
+        {
+            using IArrowArray own = Slice(key, start, end);
+            return table.Assign([own], new(idOf + start, end - start), groups.Span, firsts.Span);
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------------------

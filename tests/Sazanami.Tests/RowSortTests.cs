@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -26,6 +28,9 @@ public sealed class RowSortTests
         new(FloatType.Default, static (r, way) => way == 0 ? (r.Next(3) == 0 ? float.NaN : -0f) : r.NextSingle() - 0.5f, Number<float>),
         new(Date32Type.Default, static (r, _) => r.Next(9000, 11000), Number<int>),
         new(new Decimal128Type(38, 2), static (r, way) => way switch { 0 => (Int128)r.Next(-500, 500), 1 => (Int128)r.NextInt64() * r.Next(-9, 9) * 1_000_000, _ => (Int128)r.Next(3) << 64 }, Number<Int128>),
+        // Bits set at the top alone, over the whole range or a part of it.
+        new(UInt64Type.Default, static (r, way) => (ulong)r.Next(way == 0 ? 4 : 1 << 16) << (way == 0 ? 62 : 48), Number<ulong>),
+        new(StringViewType.Default, static (r, _) => Utf8($"Brand#{r.Next(1, 6)}{r.Next(1, 6)}"), Text),
         new(BooleanType.Default, static (r, _) => r.Next(2) == 0, static (b, v) => ((NativeBooleanBuilder)b).Append((bool)v)),
         new(NullType.Default, static (_, _) => 0, static (b, _) => b.AppendNull()),
         new(StringViewType.Default, static (r, way) => Utf8(way switch
@@ -34,6 +39,9 @@ public sealed class RowSortTests
             1 => $"Customer#{r.Next(100_000):000000000}",
             _ => $"the same beginning of all, {(r.Next(2) == 0 ? "" : "longer ")}{r.Next(40)}",
         }), Text),
+        // Long strings, few or many of them, as offsets and data.
+        new(BinaryType.Default, static (r, way) => Utf8($"{(way == 0 ? "" : "of one beginning ")}{r.Next(way == 2 ? 9000 : 300) * 7919L % 9001:0000} and then an end{(r.Next(9) == 0 ? "\0" : "")}"),
+            static (b, v) => ((NativeBinaryBuilder)b).Append((byte[])v)),
     ];
 
     private static IArrowArray Column(Kind kind, Random random, int rows, double nulls)
@@ -61,6 +69,58 @@ public sealed class RowSortTests
             Assert.True(RowSort.Order([up, steps], [default, default], 200_000, order, threads));
             Assert.Equal(Enumerable.Range(0, 200_000), order);
             Assert.False(RowSort.Order([steps], [new SortKey(Descending: true)], 200_000, order, threads));
+        }
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
+    private static extern ArrowBuffer OwnedBuffer(IMemoryOwner<byte> owner);
+
+    private sealed class Owned(byte[] bytes) : IMemoryOwner<byte>
+    {
+        public bool Disposed { get; private set; }
+
+        public Memory<byte> Memory => bytes;
+
+        public void Dispose() => Disposed = true;
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void KeysAreNotHeld_BySlicesOfThem(int threads)
+    {
+        const int Rows = 200_000;
+        Owned numbers = new([.. Enumerable.Range(0, Rows).SelectMany(static i => BitConverter.GetBytes(i * 7919L % 1000))]);
+        // Few strings, told apart by more than eight bytes: they become ranks.
+        Owned views = new([.. Enumerable.Range(0, Rows).SelectMany(static i => (byte[])[.. BitConverter.GetBytes(12), .. Utf8($"{i * 7919L % 1000:000}-----{i * 7919L % 1000:0000}")])]);
+        using (Int64Array first = new(new ArrayData(Int64Type.Default, Rows, 0, 0, [ArrowBuffer.Empty, OwnedBuffer(numbers)])))
+        using (StringViewArray second = new(new ArrayData(StringViewType.Default, Rows, 0, 0, [ArrowBuffer.Empty, OwnedBuffer(views)])))
+        {
+            RowSort.Order([second, first], [default, default], Rows, new int[Rows], threads);
+        }
+        Assert.True(numbers.Disposed && views.Disposed);
+    }
+
+    /// <summary>Strings that begin with a few repeated ones, and are then many: more in a chunk than become ranks, or only in all chunks together; or too long for it.</summary>
+    [Theory]
+    [InlineData(200_000, 0)]
+    [InlineData(3000, 0)]
+    [InlineData(3000, 200)]
+    [InlineData(300, 0)]
+    [InlineData(300, 200)]
+    public void ManyStringsBehindFew_ComeInOrder(int inChunk, int padding)
+    {
+        const int Rows = 200_000;
+        string[] texts = [.. Enumerable.Range(0, Rows).Select(i => $"{(i < 4000 ? i % 7 : i * 7919L % inChunk + i / 65536 * inChunk):000000000}{new string('-', padding + 9)}{(i < 4000 ? i % 3 : i % 5)}")];
+        using NativeColumnBuilder builder = NativeColumnBuilder.Create(StringViewType.Default);
+        foreach (string text in texts) Text(builder, Utf8(text));
+        using IArrowArray column = builder.ExportArray();
+        int[] expected = [.. Enumerable.Range(0, Rows).OrderBy(i => texts[i], StringComparer.Ordinal)]; // stable
+        foreach (int threads in (int[])[1, 4])
+        {
+            int[] order = new int[Rows];
+            RowSort.Order([column], [default], Rows, order, threads);
+            Assert.Equal(expected, order);
         }
     }
 
