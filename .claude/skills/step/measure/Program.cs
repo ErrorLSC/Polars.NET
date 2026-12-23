@@ -129,6 +129,13 @@ else
     foreach (string k in (string[])["s0", "s2"]) Case($"fn: upper {k}", P(scan, ("x", Call(ScalarFunction.ToUpper, LogicalTypes.String, C(k)))), src, n);
     foreach (string k in (string[])["s0", "s2"]) Case($"fn: concat store, {k}", P(scan, ("x", Call(ScalarFunction.ConcatString, LogicalTypes.String, L(LiteralValue.NewString("")), L(LiteralValue.NewString("store")), C(k)))), src, n);
     Case("fn: concat s0, s1", P(scan, ("x", Call(ScalarFunction.ConcatString, LogicalTypes.String, L(LiteralValue.NewString("")), C("s0"), C("s1")))), src, n);
+    ScalarExpr Text(string between, params ScalarExpr[] of) => Call(ScalarFunction.ConcatString, LogicalTypes.String, [L(LiteralValue.NewString(between)), .. of]);
+    ScalarExpr half = ScalarExpr.NewConditional(B(BinaryOp.Lt, C("sel"), L(LiteralValue.NewInt64(50))), C("s2"), L(LiteralValue.NewNull(LogicalTypes.String)));
+    Case("fn: concat s2, store", P(scan, ("x", Text("", C("s2"), L(LiteralValue.NewString("store"))))), src, n);
+    Case("fn: concat s2, s2", P(scan, ("x", Text("", C("s2"), C("s2")))), src, n);
+    Case("fn: concat s0 - s1", P(scan, ("x", Text("-", C("s0"), C("s1")))), src, n);
+    Case("fn: concat s2 - s0 - s1", P(scan, ("x", Text("-", C("s2"), C("s0"), C("s1")))), src, n);
+    Case("fn: concat store, half of s2", P(scan, ("x", Text("", L(LiteralValue.NewString("store")), half))), src, n);
     Case("fn: round d1 to 2", P(scan, ("x", Call(ScalarFunction.NewRound(RoundMode.HalfAwayFromZero), LogicalTypes.Float64, C("d1"), L(LiteralValue.NewInt32(2))))), src, n);
     foreach (string k in (string[])["n0", "i0", "s0"]) Case($"in order by {k}: len, sum, mean, max", LogicalPlan.NewGroupBy(scan, ListModule.OfArray([C(k)]), ListModule.OfSeq(a.Select(x => Tuple.Create(x.Item1, x.Item2))), FSharpOption<ScalarExpr>.None, true), src, n);
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);

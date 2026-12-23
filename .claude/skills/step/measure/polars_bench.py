@@ -37,7 +37,9 @@ sorts=[("sort by i0, 12 columns",T.sort("i0",maintain_order=True))]+[(f"sort by 
  (f"first {m} over {k} by i1, {w}",T.select(*x,r=c("i1").rank("min").over(k)).filter(c("r")<=m)) for k,m in(("sel",3),("n0",3),("n0",50),("i0",1)) for w,x in(("12 columns",[pl.all()]),("2 columns",[c(k),c("i1")]))]
 up=lambda k:(f"fn: upper {k}",T.select(c(k).str.to_uppercase())); cat=lambda *k:pl.concat_str(*k,ignore_nulls=True)
 sorts+=[(f"std by {k}: d1",T.group_by(k).agg(c("d1").std())) for k in("sel","n0","i0")]+[("std by n0: d1, n1, mean",T.group_by("n0").agg(c("d1").std(),c("n1").cast(pl.Float64).std(),m=c("d1").mean())),("std of all: d1",T.select(c("d1").std()))]+[
- (f"window: std over {k}",T.select(c("d1").std().over(k))) for k in("n0","i0")]+[up("s0"),up("s2"),("fn: concat store, s0",T.select(cat(pl.lit("store"),"s0"))),("fn: concat store, s2",T.select(cat(pl.lit("store"),"s2"))),("fn: concat s0, s1",T.select(cat("s0","s1"))),
+ (f"window: std over {k}",T.select(c("d1").std().over(k))) for k in("n0","i0")]+[up("s0"),up("s2"),("fn: concat store, s0",T.select(cat(pl.lit("store"),"s0"))),("fn: concat store, s2",T.select(cat(pl.lit("store"),"s2"))),("fn: concat s0, s1",T.select(cat("s0","s1"))),("fn: concat s2, store",T.select(cat("s2",pl.lit("store")))),("fn: concat s2, s2",T.select(cat("s2","s2"))),
+ ("fn: concat s0 - s1",T.select(pl.concat_str("s0","s1",separator="-",ignore_nulls=True))),("fn: concat s2 - s0 - s1",T.select(pl.concat_str("s2","s0","s1",separator="-",ignore_nulls=True))),
+ ("fn: concat store, half of s2",T.select(cat(pl.lit("store"),pl.when(c("sel")<50).then(c("s2"))))),
  ("fn: round d1 to 2",T.select(c("d1").round(2,mode="half_away_from_zero"))),("fn: round l_extendedprice to 0",li.lazy().select(c("l_extendedprice").round(0,mode="half_away_from_zero")))]
 for n,q in sorts+[("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
   if len(sys.argv)>2 and sys.argv[2] not in n: continue
