@@ -14,7 +14,6 @@ Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null witho
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	6B3AC5CA2CD5	Project: SumOrNull(DISTINCT col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	9BD26419183A	GroupBy: SumOrNull(DISTINCT col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	A6E8F1F3BA3F	GroupBy: SumOrNull(DISTINCT col("V")) (over Int64)
-Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull levels merge from finer levels	3298CDF376BA	GroupingSets: the operator
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.A decimal quotient is rounded half away from zero at the result's scale	84B5A8AD12B1	Project: checked_divide(col("D"), col("E"), true) (over Decimal128(38, 18), Decimal128(38, 18), Boolean)
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.A zero divisor of a value fails with DivideByZero, for every kind	0A099EA69F7A	Project: checked_divide(col("A"), 0L, true) (over Int64, Int64, Boolean)
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.A zero divisor of a value fails with DivideByZero, for every kind	EA130C92FD1C	Project: checked_divide(col("A"), col("Z"), true) (over Int64, Int64, Boolean)
@@ -40,7 +39,6 @@ Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.RaisingGuards: the 
 Polars.NET.Linq.Conformance.Tests.CheckedDivisionConformance.Rows off the guard are null and never fail	D5A682926918	Project: checked_divide(col("A"), col("Z"), (col("Z") != 0L)) (over Int64, Int64); Project: checked_divide(col("A"), col("Z"), CASE WHEN (col("K") == 2L) THEN null(Boolean) ELSE (col("K") == 1L) END) (over Int64, Int64)
 Polars.NET.Linq.Conformance.Tests.FloatConformance.DecimalToFloating rounds once, FloatingToDecimal takes the exact value to the scale	261B9B0A9DC7	Project: floating_to_decimal(col("X")) (over Double); Project: floating_to_decimal(col("F")) (over Float)
 Polars.NET.Linq.Conformance.Tests.FloatConformance.FloatingToDecimal is null on NaN, infinities and beyond the precision	4A0CB2875319	Project: floating_to_decimal(col("X")) (over Double)
-Polars.NET.Linq.Conformance.Tests.FloatConformance.Min and Max of either NaN order merge from finer levels	FAA90D49B62C	GroupingSets: the operator
 Polars.NET.Linq.Conformance.Tests.LateralConformance.Each left row gets the rows its right side gives for it, in order	19F07A370724	Limit: counted from the end
 Polars.NET.Linq.Conformance.Tests.LateralConformance.Each left row gets the rows its right side gives for it, in order	33B4A46824CF	Limit: counted from the end
 Polars.NET.Linq.Conformance.Tests.LateralConformance.Each left row gets the rows its right side gives for it, in order	8C2A89A4751B	Limit: counted from the end
@@ -86,9 +84,6 @@ Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode lists elements in o
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode lists elements in order and handles empty and null lists by its flags	FC70AAB7A86B	Explode: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	2B7BB8B0B90B	Explode: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	8039BE73C262	Explode: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.GroupingSets lists one block per level, each with its own literals	1489E615EA41	GroupingSets: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.GroupingSets without a level of every key	FCD7D9DC5C38	GroupingSets: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Over no rows a grouping has no groups, and a grand-total level still has its row	345C83CB2528	GroupingSets: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	3649860561AF	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	405F6F2EDF9E	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	60000265FC98	SkipLast: the operator

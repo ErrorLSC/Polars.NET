@@ -84,7 +84,7 @@ internal interface IPartialGathering : IGathering
 
     /// <summary>
     /// What <paramref name="parts"/>, partitioned all, hold together, a partition at a time by several threads; they are disposed then.
-    /// Null, and they are as they were, once <paramref name="stop"/> is set.
+    /// Null once <paramref name="stop"/> is set: no one wants them, and they are only to be disposed. After a failure they hold what was not merged yet.
     /// </summary>
     IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => throw new NotSupportedException();
 

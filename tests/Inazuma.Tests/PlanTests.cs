@@ -69,7 +69,7 @@ public sealed partial class PlanTests
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
         // Which rows a limit keeps, and how they are numbered, depends on their order.
-        switch (random.Next(model.InOrder ? 18 : 15))
+        switch (random.Next(model.InOrder ? 19 : 16))
         {
             case 0 or 1:
             {
@@ -113,6 +113,8 @@ public sealed partial class PlanTests
             case 14:
                 return Leading(random, plan, model, expressions, depth);
             case 15:
+                return Leveled(random, plan, model, expressions, depth);
+            case 16:
                 return Numbered(random, plan, model);
             default:
             {
@@ -152,7 +154,7 @@ public sealed partial class PlanTests
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         for (int round = 0; round < 1000; round++)
         {
-            Random random = new(20261222 + round);
+            Random random = new(31262223 + round);
             Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
             s_start = Start(rows);
             var (plan, model) = (Scan(), s_start);

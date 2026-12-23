@@ -71,7 +71,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
         "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
         "database read (prefetched batches)", "ordered maps, stopped early",
-        "managed engine, a filter", "managed engine, a filter left early", "managed engine, groups sorted", "managed engine, rows joined", "managed engine, rows windowed",
+        "managed engine, a filter", "managed engine, a filter left early", "managed engine, groups sorted", "managed engine, rows joined", "managed engine, rows windowed", "managed engine, groups leveled",
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
         "excel writer", "excel reader", "excel reader, stream that cannot seek",
         "excel reader, ods", "excel reader, xls", "excel workbook sheets, ods", "excel workbook sheets, xls",
@@ -698,7 +698,11 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             : call.EndsWith("windowed") ? LogicalPlan.NewWithColumns(rows, ListModule.OfSeq([
                 Tuple.Create("n", ScalarExpr.NewWindow(ScalarExpr.NewAggregation(AggKind.Len, null, false), ListModule.OfSeq([ScalarExpr.NewColumn(id)]), ListModule.OfSeq<SortOrder>([]), WindowFrame.Partition)),
                 Tuple.Create("r", ScalarExpr.NewWindow(ScalarExpr.NewFunction(ScalarFunction.NewRank(Kaminari.Samidare.IR.RankMethod.Dense, null), ListModule.OfSeq<ScalarExpr>([]), LogicalType.Unknown), ListModule.OfSeq<ScalarExpr>([]), ListModule.OfSeq([new SortOrder(ScalarExpr.NewColumn(id), true, false)]), WindowFrame.Partition))]))
+            // More groups than one thread puts together: every row, then each id of theirs.
+            : call.EndsWith("leveled") ? LogicalPlan.NewGroupingSets(LogicalPlan.NewWithRowIndex(rows, "row", null), new(ListModule.OfSeq([Tuple.Create("row", ScalarExpr.NewColumn("row")), Tuple.Create("id", ScalarExpr.NewColumn(id))]),
+                ListModule.OfSeq([Tuple.Create("n", ScalarExpr.NewAggregation(AggKind.Len, null, false))]), ListModule.OfSeq([Level(0, 1), Level(1), Level()]), ListModule.OfSeq(["row", "id", "n"]), false, null))
             : rows;
+        static Tuple<FSharpList<int>, FSharpMap<string, ScalarExpr>> Level(params int[] keys) => Tuple.Create(ListModule.OfArray(keys), MapModule.Empty<string, ScalarExpr>());
         using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048)).Execute();
         long count = 0;
         while (stream.ReadNextRecordBatch() is { } batch)
@@ -706,7 +710,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             using (batch) count += batch.Length;
             if (call.EndsWith("early")) break;
         }
-        if (!call.EndsWith("early")) Assert.Equal(call.EndsWith("sorted") ? 10_000 : 80_000, count);
+        if (!call.EndsWith("early")) Assert.Equal(call.EndsWith("sorted") ? 10_000 : call.EndsWith("leveled") ? 90_001 : 80_000, count);
         foreach (RecordBatch batch in batches) batch.Dispose();
     }
 
@@ -1032,7 +1036,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     var sums = frame.AsQueryable<Row>().GroupBy(r => r.Part).Select(g => new { g.Key, S = Spread(g.Select(r => r.Id)) }).ToList();
                     Assert.Equal(2000, sums.Count);
                 };
-            case "managed engine, a filter" or "managed engine, a filter left early" or "managed engine, groups sorted" or "managed engine, rows joined" or "managed engine, rows windowed":
+            case "managed engine, a filter" or "managed engine, a filter left early" or "managed engine, groups sorted" or "managed engine, rows joined" or "managed engine, rows windowed" or "managed engine, groups leveled":
                 return () => Engine(call);
             case "ordered maps, stopped early":
                 // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)

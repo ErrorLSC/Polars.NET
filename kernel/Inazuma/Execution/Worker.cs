@@ -31,7 +31,7 @@ internal sealed unsafe class Worker : IDisposable
         Limits = [.. pipeline.Limits];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
         _joins = new JoinTable.Memory[pipeline.Joins];
-        _literals = [.. pipeline.Literals.Select(Load)];
+        _literals = [.. pipeline.Literals.Select(l => l.Load(_literalValues))];
     }
 
     /// <summary>The columns of the block at hand, by register.</summary>
@@ -298,24 +298,6 @@ internal sealed unsafe class Worker : IDisposable
     {
         ColumnBlock block = _literals[number];
         block.Length = Length;
-        return block;
-    }
-
-    // A literal's value in native memory that lives as long as the worker.
-    private ColumnBlock Load(Literal literal)
-    {
-        if (literal.Bytes is not { } bytes) return ColumnBlock.Nulls(0);
-        byte* value = _literalValues.RentPointer<byte>(Math.Max(16, bytes.Length));
-        bytes.CopyTo(new Span<byte>(value, bytes.Length));
-        ColumnBlock block = ColumnBlock.Flat(literal.Storage, value, null, 0);
-        block.Encoding = BlockEncoding.Constant;
-        if (literal.Storage != StorageType.Views) return block;
-        Int128* view = _literalValues.RentPointer<Int128>(1);
-        *view = Sazanami.Arrow.Builders.NativeBinaryViewBuilder.View(bytes, 0, 0);
-        block.Values = view;
-        block.Buffers = _literalValues.RentPointer<BytesBuffer>(1);
-        *block.Buffers = new(value, bytes.Length);
-        block.BufferCount = 1;
         return block;
     }
 

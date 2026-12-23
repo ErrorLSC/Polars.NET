@@ -1,11 +1,31 @@
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Blocks;
 
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>A literal's value: its type, how a block stores it, and its bytes (null for a null).</summary>
-internal sealed record Literal(IArrowType Type, StorageType Storage, byte[]? Bytes);
+internal sealed unsafe record Literal(IArrowType Type, StorageType Storage, byte[]? Bytes)
+{
+    /// <summary>A block of no rows yet with the value for each, in memory of <paramref name="lasting"/>.</summary>
+    public ColumnBlock Load(BlockScratch lasting)
+    {
+        if (Bytes is null) return ColumnBlock.Nulls(0);
+        byte* value = lasting.RentPointer<byte>(Math.Max(16, Bytes.Length));
+        Bytes.CopyTo(new Span<byte>(value, Bytes.Length));
+        ColumnBlock block = ColumnBlock.Flat(Storage, value, null, 0);
+        block.Encoding = BlockEncoding.Constant;
+        if (Storage != StorageType.Views) return block;
+        Int128* view = lasting.RentPointer<Int128>(1);
+        *view = NativeBinaryViewBuilder.View(Bytes, 0, 0);
+        block.Values = view;
+        block.Buffers = lasting.RentPointer<BytesBuffer>(1);
+        *block.Buffers = new(value, Bytes.Length);
+        block.BufferCount = 1;
+        return block;
+    }
+}
 
 /// <summary>
 /// A column a pipeline reads: its place among those of the source, the stage or the pipelines before it, its type, and the

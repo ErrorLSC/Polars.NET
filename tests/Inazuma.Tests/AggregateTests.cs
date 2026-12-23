@@ -43,6 +43,35 @@ public sealed partial class PlanTests
         public int GetHashCode(object?[] key) => key.Aggregate(0, HashCode.Combine);
     }
 
+    private static LogicalPlan GroupingSets(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, (int[] Keys, (string, ScalarExpr)[] Values)[] levels, bool inOrder = true) =>
+        LogicalPlan.NewGroupingSets(input, new(
+            ListModule.OfSeq(keys.Select(static k => Tuple.Create(k.Item1, k.Item2))), ListModule.OfSeq(results.Select(static r => Tuple.Create(r.Item1, r.Item2))),
+            ListModule.OfSeq(levels.Select(static l => Tuple.Create(ListModule.OfArray(l.Keys), new FSharpMap<string, ScalarExpr>(l.Values.Select(static v => Tuple.Create(v.Item1, v.Item2)))))),
+            ListModule.OfSeq([.. keys.Select(static k => k.Item1), .. results.Select(static r => r.Item1), .. levels.SelectMany(static l => l.Values.Select(static v => v.Item1)).Distinct()]),
+            inOrder, FSharpOption<FSharpList<Tuple<string, ScalarExpr>>>.None));
+
+    /// <summary>Groups by several sets of keys, each a block of rows. (Compared as a bag where the groups come in any order; that the levels stay in theirs has a test of its own.)</summary>
+    private static (LogicalPlan, Model) Leveled(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    {
+        LogicalSchema schema = SchemaOf(model);
+        (string Name, ScalarExpr Value)[] keys = [.. Enumerable.Range(0, random.Next(1, 5)).Select(i =>
+        {
+            ScalarExpr key = expressions.Of(model.Columns, random.Next(depth));
+            return ($"k{i}", OneZero(key, IrOps.InferType(schema, key)));
+        })];
+        List<(ScalarExpr Aggregate, Func<List<object?[]>, object?> Value)> aggregates = [.. Enumerable.Range(0, random.Next(0, 6)).Select(_ => RandomAggregate(random, model, expressions, depth))];
+        int[][] sets = random.Next(3) == 0 ? [.. Enumerable.Range(0, keys.Length + 1).Select(n => (int[])[.. Enumerable.Range(0, keys.Length - n)])]
+            : [.. Enumerable.Range(0, random.Next(1, 5)).Select(_ => (int[])[.. Enumerable.Range(0, keys.Length).Where(_ => random.Next(2) == 0).OrderBy(_ => random.Next())])];
+        List<(object?[] Key, object?[] Row)> keyed = [.. model.Rows.Select(r => ((object?[])[.. keys.Select(k => IrEvaluator.Eval(k.Value, model.At(r)))], r))];
+        List<(object?[] Key, List<object?[]> Rows)>[] groups = [.. sets.Select(set => set.Length == 0 ? [(new object?[keys.Length], model.Rows)]
+            : keyed.GroupBy(r => (object?[])[.. r.Key.Select((k, i) => set.Contains(i) ? k : null)], static r => r.Row, new Keys()).Select(static g => (g.Key, g.ToList())).ToList())];
+        bool inOrder = model.InOrder && random.Next(2) == 0;
+        Model result = new([.. keys.Select(k => (k.Name, IrOps.InferType(schema, k.Value))), .. aggregates.Select((a, i) => ($"a{i}", IrOps.InferType(schema, a.Aggregate))), ("level", LogicalTypes.Int32), ("text", LogicalTypes.String)],
+            [.. groups.SelectMany((level, l) => level.Select(g => (object?[])[.. g.Key, .. aggregates.Select(a => a.Value(g.Rows)), l, l % 3 == 1 ? null : $"the text of level {l}"]))]) { InOrder = inOrder };
+        return (GroupingSets(plan, keys, [.. aggregates.Select(static (a, i) => ($"a{i}", a.Aggregate))],
+            [.. sets.Select((set, l) => (set, ((string, ScalarExpr)[])[("level", Int(l)), ("text", Lit(l % 3 == 1 ? LiteralValue.NewNull(LogicalTypes.String) : LiteralValue.NewString($"the text of level {l}")))]))], inOrder), result);
+    }
+
     private static (LogicalPlan, Model) Aggregated(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         LogicalSchema schema = SchemaOf(model);

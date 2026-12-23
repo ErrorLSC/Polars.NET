@@ -87,7 +87,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
             Enter(next);
         }
         most = Math.Max(1, most / Math.Max(1, _fanOut / spread));
-        Morsel morsel = new(_rows, _next, Math.Min(most, _rows.Count - _next), _at, _number);
+        Morsel morsel = new(_rows, _next, Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next), _at, _number);
         _next += morsel.Length;
         _number += morsel.Length;
         _rows.Hold();

@@ -5,8 +5,8 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 
 ## What it runs
 
-* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty, Shared (computed once), GroupBy with its having,
-  a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
+* **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty, Shared (computed once), GroupBy with its having, GroupingSets (any
+  sets of up to 128 keys, with every aggregate a GroupBy has), a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
@@ -31,7 +31,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -76,6 +76,12 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
   in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are
   told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value.
+* **Groupings by several sets of keys** (`GroupingSetsSink`): the rows are grouped once for each set that is no part of
+  another; at the end every other level is made of the groups of a finer one, that with the fewest, by merging their states
+  (`AggregateTable.MergeFiner`), never what is made of them: so a mean and a distinct count can be too. Each thread puts groups
+  together in tables of its own, merged by partitions as those of the rows are. The levels are read one behind another as they lie,
+  in pieces no block spans (`IRowBlocks.EndOfPiece`); a key a level does not group by is a block of nulls. How the IR says levels
+  may be merged (`LevelMerges`) is for backends without states.
 * **First and last values** go by places, as groups in order do: that of a row is the number of its morsel and its own in it
   (`Sazanami/Blocks`' `RowPlaces`). A group keeps the value of its row and whether it is null (`ValueSlots`); its strings
   are copied, for one of them should not hold a batch.

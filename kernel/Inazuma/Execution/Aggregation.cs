@@ -41,19 +41,28 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
 
     public Aggregate[] Aggregates => aggregates;
 
+    /// <summary>Whether it is of groups made from others, of more keys.</summary>
+    private bool IsLevel { get; init; }
+
     /// <summary>Whether anyone reads an aggregate.</summary>
     public bool Reads(int aggregate) => read?.Contains(keys.Length + aggregate) != false;
 
     /// <summary>Whether the groups must come in order of first appearance.</summary>
-    public bool InOrder => inOrder && keys.Length > 0;
+    public bool InOrder => inOrder && (keys.Length > 0 || IsLevel);
 
     /// <summary>Whether the places of the rows are needed: for that, or to find a first or a last one.</summary>
     public bool ReadsOrder => InOrder || aggregates.Where((a, i) => a.Picks && Reads(i)).Any();
 
-    public override int[] Inputs => field ??=
+    public override int[] Inputs => _inputs ??=
         [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).Select(static a => a.Input)).Distinct()];
 
+    private int[]? _inputs;
+
     public override StageSink Pruned(IReadOnlySet<int> read) => new AggregateSink(keys, aggregates, inOrder, read);
+
+    /// <summary>The same for groups made from this one's by some of its keys: a state of either is one of the other's.</summary>
+    public AggregateSink OfLevel(int[] of) => new([.. of.Select(k => keys[k])], aggregates, inOrder,
+        read is null ? null : read.Where(c => c >= keys.Length).Select(c => c - keys.Length + of.Length).ToHashSet()) { IsLevel = true, _inputs = Inputs };
 
     public override IGathering Start() => new AggregateTable(this);
 
@@ -261,6 +270,12 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             _groups.Merge(other._groups!, first, groups);
             Grow(_groups.Count);
         }
+        MergeStates(other, first, groups);
+    }
+
+    // The states of the groups there from `first` on into those of `groups` here.
+    private void MergeStates(AggregateTable other, int first, ReadOnlySpan<int> groups)
+    {
         Add(_rows, other._rows, groups, first);
         for (int i = 0; i < _nulls.Length; i++)
         {
@@ -289,6 +304,35 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         }
     }
 
+    /// <summary>Whether some of its groups may be merged without the others.</summary>
+    public bool Splits => _distincts.All(static d => d.IsSealed);
+
+    /// <summary>
+    /// Takes in <paramref name="count"/> groups of <paramref name="finer"/> from <paramref name="first"/> on, a table of the same aggregates
+    /// by more keys: those with equal <paramref name="columns"/> of its keys, which are the keys here, are one group.
+    /// </summary>
+    public void MergeFiner(AggregateTable finer, int[] columns, int first, int count)
+    {
+        if (count == 0) return;
+        using NativeArray<int> map = new(count);
+        Span<int> groups = map.AsSpan(0, count);
+        if (_groups is null) groups.Clear();
+        else
+        {
+            using BlockScratch scratch = new();
+            for (int start = 0; start < count; start += Step)
+            {
+                scratch.Reset();
+                int length = Math.Min(Step, count - start);
+                Span<ColumnBlock> keys = scratch.Rent<ColumnBlock>(columns.Length);
+                for (int k = 0; k < keys.Length; k++) keys[k] = finer._groups!.Keys(columns[k], first + start, length, _sink.Keys[k].Storage, scratch);
+                _groups.Assign(keys, _keyTypes, groups.Slice(start, length), scratch);
+            }
+            Grow(_groups.Count);
+        }
+        MergeStates(finer, first, groups);
+    }
+
     // ---------------------------------------------------------------------------------------------------------------
     // Many groups: small tables, each put in order of partitions once it is full, then merged a partition at a time
 
@@ -305,7 +349,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     }
 
     /// <summary>The groups a table takes in at a time where that can be chosen: what stays in a thread's cache.</summary>
-    private const int GroupsAtOnce = 16384;
+    public const int GroupsAtOnce = 16384;
 
     /// <summary>What comes after this table, full: another one, or where grouping hardly makes fewer of the rows, those as they are (<see cref="PartitionedRows"/>).</summary>
     public IPartialGathering Next() => Shrinks ? new AggregateTable(_sink) : new PartitionedRows(_sink);
@@ -322,7 +366,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
     public IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
     {
-        if (Merged(parts, threads, stop, partitioned: false) is not { } tables) return null;
+        if (Merged(_sink, parts, threads, stop, partitioned: false) is not { } tables) return null;
         try
         {
             return tables.Length == 0 ? new AggregateTable(_sink) : Concatenated(_sink, tables, threads);
@@ -333,10 +377,10 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         }
     }
 
-    public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => Merged(parts, threads, stop, partitioned: true);
+    public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop) => Merged(_sink, parts, threads, stop, partitioned: true);
 
-    // A table for each range of partitions, with what the parts have of it; those without groups are left out.
-    private AggregateTable[]? Merged(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop, bool partitioned)
+    /// <summary>A table for each range of partitions, with what the parts, partitioned all, have of it; those without groups are left out. The parts are disposed then. Null once <paramref name="stop"/> is set.</summary>
+    public static AggregateTable[]? Merged(AggregateSink sink, IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop, bool partitioned)
     {
         long held = parts.Sum(static p => (long)p.Rows);
         // Neighbouring partitions together: enough of them for every thread, none larger than need be.
@@ -348,7 +392,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             WorkGroup.For(0, ranges, threads, r =>
             {
                 int low = (int)((long)r * KeyGroups.Partitions / ranges), high = (int)((r + 1L) * KeyGroups.Partitions / ranges);
-                AggregateTable table = merged[r] = new(_sink);
+                AggregateTable table = merged[r] = new(sink);
                 foreach (IPartialGathering part in parts)
                 {
                     if (stop.IsSet) return;
@@ -371,8 +415,8 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         return [.. merged.OfType<AggregateTable>().Where(static t => t._count > 0)];
     }
 
-    // The groups of tables without a key in common, one behind another. No more rows are added to it.
-    private static AggregateTable Concatenated(AggregateSink sink, AggregateTable[] parts, int threads)
+    /// <summary>The groups of tables without a key in common, one behind another. No more rows are added to it.</summary>
+    public static AggregateTable Concatenated(AggregateSink sink, AggregateTable[] parts, int threads)
     {
         long count = parts.Sum(static p => (long)p._count);
         Check(sink, count);
@@ -515,6 +559,13 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
     public IRowBlocks Finish(int threads, StopFlag stop)
     {
+        Settle(threads);
+        return this;
+    }
+
+    /// <summary>Puts the groups in order where that is asked for, and lets go of what only more rows would need.</summary>
+    public void Settle(int threads)
+    {
         // Those of one thread, or of few rows, are in order already.
         if (_sink.InOrder && !_picked[0].Places.InOrder(_count))
         {
@@ -526,7 +577,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             Renumber(groups, places: false, threads);
         }
         foreach (Picked picked in _picked) picked.Places.Dispose();
-        return this;
+        foreach (Distincts distincts in _distincts) distincts.Settle();
     }
 
     private const int Step = 2048;
@@ -843,6 +894,8 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
         public int Pairs => _pairs.Count;
 
+        public bool IsSealed => _sealed;
+
         public long BytesUsed => _pairs.TextBytes;
 
         public ReadOnlySpan<long> Counts(int start, int length) => _counts.AsSpan(start, length);
@@ -928,6 +981,13 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         public void Reorder(ReadOnlySpan<int> order) => _counts.Reorder(order);
 
         public void Clear() => _pairs.Clear();
+
+        /// <summary>Nothing but the counts is read from now on.</summary>
+        public void Settle()
+        {
+            _pairs.Dispose();
+            _groupOf.Dispose();
+        }
 
         public void Dispose()
         {

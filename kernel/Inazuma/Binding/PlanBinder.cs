@@ -251,6 +251,9 @@ internal sealed partial class PlanBinder
                 return Aggregation(keys, [.. group.aggs.Select(static a => (a.Item1, a.Item2))], group.having?.Value, group.maintainOrder, input, "GroupBy");
             }
 
+            case LogicalPlan.GroupingSets sets:
+                return Node(sets.input) is { } grouped ? GroupingSets(sets.spec, grouped, IrOps.InferSchema(plan)) : null;
+
             case LogicalPlan.Sort sort:
                 return Node(sort.input) is { } unsorted ? Sort([.. sort.orderings], unsorted) : null;
 
@@ -671,8 +674,9 @@ internal sealed partial class PlanBinder
         return Moved(rows, Follow(rows.Draft, sink));
     }
 
-    /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), <paramref name="inOrder"/> of first appearance or in any, as the keys, then <paramref name="results"/>: expressions over aggregates.</summary>
-    private Bound? Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Bound input, string node)
+    /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), <paramref name="inOrder"/> of first appearance or in any, as the keys, then <paramref name="results"/>: expressions over aggregates; with <paramref name="sets"/> of each level, and behind them the columns that are the levels' own.</summary>
+    private Bound? Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Bound input, string node,
+        (GroupingLevel[] Levels, (string Name, IArrowType Type)[] Own)? sets = null)
     {
         if (WindowedArguments(input, [.. keys.Select(static k => k.Value)], [.. results.Select(static r => r.Value)], node) is not var (with, keyValues, values)) return null;
         input = with;
@@ -683,14 +687,51 @@ internal sealed partial class PlanBinder
         List<Aggregate> aggregates = [];
         ScalarExpr?[] over = [.. results.Select(r => OverAggregates(r.Value, input, aggregates, node))];
         ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node);
-        Draft after = Follow(input.Draft, new AggregateSink([.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))], [.. aggregates], inOrder));
+        if (sets is not null && keyRegisters.Contains(ExpressionBinder.None)) return null; // noted
+        GroupKey[] groups = [.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))];
+        Draft after = Follow(input.Draft, sets is null ? new AggregateSink(groups, [.. aggregates], inOrder) : new GroupingSetsSink(groups, [.. aggregates], inOrder, sets.Value.Levels));
 
         List<(string, int, string?)> columns = [.. keys.Zip(keyRegisters, (key, register) =>
             (key.Name, register == ExpressionBinder.None ? register : after.Read(after.Expressions.Column(before, register)), (string?)null))];
         Scope computed = new([.. aggregates.Select((a, i) => (AggregateName(i), after.Read(after.Expressions.Column(a)), (string?)null))]);
+        (string, int, string?)[] own = [.. (sets?.Own ?? []).Select(c => (c.Name, after.Read(after.Expressions.Column(c.Name, c.Type)), (string?)null))];
         if (kept is not null && after.Expressions.BindPredicate(kept, computed, node) is { } predicate) after.Expressions.Steps.Add(new FilterStep(predicate));
         columns.AddRange(results.Zip(over, (result, e) => (result.Name, e is null ? ExpressionBinder.None : after.Expressions.Bind(e, computed, node), (string?)null)));
-        return new(after, new(columns));
+        return new(after, new([.. columns, .. own]));
+    }
+
+    /// <summary>The groups of the rows by each level's keys, one level behind another, as the columns of <paramref name="schema"/>.</summary>
+    private Bound? GroupingSets(LogicalGroupingSetsSpec spec, Bound input, LogicalSchema schema)
+    {
+        const string node = "GroupingSets";
+        int before = _unsupported.Count;
+        if (spec.KeyAliases.Length > GroupingSetsSink.MostKeys) _unsupported.Add($"{node}: more than {GroupingSetsSink.MostKeys} keys");
+        HashSet<string> computed = [.. spec.KeyAliases.Select(static k => k.Item1), .. spec.Aggs.Select(static a => a.Item1)];
+        // The other columns are the levels' own.
+        (string Name, IArrowType Type)[] own = [.. schema.Fields.Where(f => !computed.Contains(f.Name)).Select(static f => (f.Name, f.DataType is LogicalType.Arrow { arrowType: var type } ? type : NullType.Default))];
+        List<GroupingLevel> levels = [];
+        foreach (var (keys, values) in spec.Levels)
+        {
+            if (values.FirstOrDefault(v => computed.Contains(v.Key)).Key is { } twice) _unsupported.Add($"{node}: a level's own value for the column '{twice}'");
+            levels.Add(new([.. keys.Distinct()], [.. own.Select(c => Own(c.Name, c.Type, values)).OfType<Literal>()]));
+        }
+        if (_unsupported.Count > before) return null;
+        if (Aggregation([.. spec.KeyAliases.Select(static k => (k.Item1, k.Item2))], [.. spec.Aggs.Select(static a => (a.Item1, a.Item2))], null, spec.MaintainOrder, input, node, ([.. levels], own)) is not { } groups) return null;
+        return groups with { Scope = new([.. spec.OutputColumns.Select(name => groups.Scope.Columns.First(c => c.Name == name))]) };
+
+        // The value of a level for a column of its own; null when it has none that the column holds (noted).
+        Literal? Own(string name, IArrowType type, FSharpMap<string, ScalarExpr> values)
+        {
+            if (values.TryGetValue(name, out ScalarExpr? value) && value is ScalarExpr.Literal literal)
+            {
+                if (literal.value is LiteralValue.Null) return new(type, StorageType.Null, null);
+                ExpressionBinder alone = new([]);
+                if (alone.Bind(literal, new([]), node) is var register and not ExpressionBinder.None && ValueTypes.Same(alone.TypeOf(register), type)) return alone.Literals.Single();
+            }
+            string part = $"{node}: the column '{name}', which is not a literal of one type in each level";
+            if (!_unsupported.Contains(part)) _unsupported.Add(part);
+            return null;
+        }
     }
 
     // The columns an expression over aggregates reads them as.
@@ -837,7 +878,6 @@ internal sealed partial class PlanBinder
     {
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
-        LogicalPlan.GroupingSets => "GroupingSets",
         LogicalPlan.Explode => "Explode",
         LogicalPlan.Unpivot => "Unpivot",
         LogicalPlan.Reverse or { IsReverse: true } => "Reverse",

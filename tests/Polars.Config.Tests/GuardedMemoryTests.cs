@@ -126,10 +126,18 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
             LogicalPlan Windowed(AggKind kind, WindowFrame frame) => LogicalPlan.NewProject(scan, ListModule.OfArray([Tuple.Create("Id", id),
                 Tuple.Create("Name", ScalarExpr.NewWindow(ScalarExpr.NewAggregation(kind, name, false), ListModule.OfArray([name]), ListModule.OfArray<SortOrder>([]), frame))]));
             LogicalPlan windowed = Windowed(AggKind.First, WindowFrame.NewBetween(FrameUnit.Rows, 0, null)), byGroup = Windowed(AggKind.Max, WindowFrame.Partition);
-            foreach (LogicalPlan plan in (LogicalPlan[])[scan, LogicalPlan.NewFilter(scan, Before(70)), chosen, sorted, grouped, windowed, byGroup])
+            // Its groups by name out of those by name and number; and a level's own text.
+            LogicalPlan Levels(params Tuple<FSharpList<int>, FSharpMap<string, ScalarExpr>>[] levels) => LogicalPlan.NewGroupingSets(scan, new(ListModule.OfArray([Tuple.Create("Key", name), Tuple.Create("Id", id)]),
+                ListModule.OfArray([Tuple.Create("Least", ScalarExpr.NewAggregation(AggKind.Min, id, false))]), ListModule.OfArray(levels), ListModule.OfArray(["Key", "Id", "Least", "Name"]), false, null));
+            Tuple<FSharpList<int>, FSharpMap<string, ScalarExpr>> Level(int[] keys, string text) => Tuple.Create(ListModule.OfArray(keys), new FSharpMap<string, ScalarExpr>([Tuple.Create("Name", ScalarExpr.NewLiteral(LiteralValue.NewString(text)))]));
+            LogicalPlan byName = LogicalPlan.NewProject(LogicalPlan.NewFilter(Levels(Level([0, 1], "finer"), Level([0], "coarser")), ScalarExpr.NewUnary(UnaryOp.IsNull, ScalarExpr.NewColumn("Id"))),
+                ListModule.OfArray([Tuple.Create("Id", ScalarExpr.NewColumn("Least")), Tuple.Create("Name", ScalarExpr.NewColumn("Key"))]));
+            LogicalPlan ownText = LogicalPlan.NewProject(LogicalPlan.NewFilter(Levels(Level([0, 1], "a literal longer than a view")), ScalarExpr.NewBinary(BinaryOp.GtEq, id, ScalarExpr.NewLiteral(LiteralValue.NewInt64(3000)))),
+                ListModule.OfArray([Tuple.Create("Id", id), Tuple.Create("Name", name)]));
+            foreach (LogicalPlan plan in (LogicalPlan[])[scan, LogicalPlan.NewFilter(scan, Before(70)), chosen, sorted, grouped, windowed, byGroup, byName, ownText])
             {
                 using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 64, BatchRows: 700, Threads: threads, MorselRows: 256)).Execute();
-                while (stream.ReadNextRecordBatch() is { } batch) results.Add((ReferenceEquals(plan, chosen) ? "chosen" : "", batch));
+                while (stream.ReadNextRecordBatch() is { } batch) results.Add((ReferenceEquals(plan, chosen) || ReferenceEquals(plan, ownText) ? "chosen" : "", batch));
             }
             foreach (RecordBatch batch in batches) batch.Dispose();
         }
@@ -146,7 +154,7 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
             batch.Dispose();
         }
         GuardedMemory.Enabled = false;
-        Assert.Equal(owners, NativeMemoryOwner.Live);
+        Assert.InRange(NativeMemoryOwner.Live, 0, owners); // fewer: those a test before left to the finalizer are gone
     }
 
     private static string NameOf(long id) => id % 3 == 0 ? $"short {id % 50}" : $"a name longer than a view {id % 77}";
