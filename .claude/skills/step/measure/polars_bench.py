@@ -25,7 +25,13 @@ of=dict(sum="i1",mean="d1",max="d1")
 windows+=[("window: frame, "+k,t.lazy().select(*q)) for k,q in [x for f,e in of.items() for x in ((f"{f} of 4 rows over n0 by i0",[R(e,f,4,"n0")]),(f"{f} of 100 rows over sel by i0",[R(e,f,100,"sel")]),(f"{f} of 10001 rows over sel by i0",[R(e,f,10001,"sel",center=True)]),
   (f"{f} of values over n0 by i0",[getattr(c(e),f"rolling_{f}_by")("i0","10001i").over("n0")]))]+
  [("sum of 4 rows by i0",[R("i1","sum",4,pl.lit(1))]),("sum, mean, max of 4 rows over n0 by i0",[R(e,f,4,"n0").alias(f) for f,e in of.items()])]]
-for n,q in [("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
+few=t.select("i0","i1",x=c("n0").cast(pl.Int64)*7919%10007).select("i0","i1",wide=c("x").replace_strict({v:(v*0x1E3779B97F4A7C15+2**63)%2**64-2**63 for v in range(10007)},return_dtype=pl.Int64),long=pl.format("a longer text, one of few: {}, and its end",c("x").cast(pl.String).str.zfill(5)))
+T=t.lazy()
+sorts=[("sort by i0, 12 columns",T.sort("i0",maintain_order=True))]+[(f"sort by {k}, first {m}, 12 columns",T.sort(k,maintain_order=True).head(m)) for k,m in(("i0",10),("i0",10000),("s2",10))]+[
+ (f"sort by {k}, i0",T.select(k,"i0").sort(k,"i0",maintain_order=True)) for k in("s2","s0","d1")]+[(f"sort by few {k}, i0",few.lazy().select(k,"i0").sort(k,"i0",maintain_order=True)) for k in("long","wide")]+[
+ (f"window: running sum over few {k} by i0",few.lazy().select(c("i1").cum_sum().over(k,order_by="i0"))) for k in("long","wide")]+[
+ (f"first {m} over {k} by i1, {w}",T.select(*x,r=c("i1").rank("min").over(k)).filter(c("r")<=m)) for k,m in(("sel",3),("n0",3),("n0",50),("i0",1)) for w,x in(("12 columns",[pl.all()]),("2 columns",[c(k),c("i1")]))]
+for n,q in sorts+[("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
   if len(sys.argv)>2 and sys.argv[2] not in n: continue
   for e in("in-memory","streaming"):
     ts=[];s=time.time()

@@ -197,6 +197,33 @@ else
     Case("sort by i0, 12 columns", S(scan, "i0"), src, n);
     foreach (var (k, count) in ((string, uint)[])[("i0", 10), ("i0", 10000), ("s2", 10)]) Case($"sort by {k}, first {count}, 12 columns", LogicalPlan.NewLimit(S(scan, k), 0, count), src, n);
     Case("sort by s2, i0", S(P(scan, ("s2", C("s2")), ("i0", C("i0"))), "s2", "i0"), src, n);
+    Case("sort by s0, i0", S(P(scan, ("s0", C("s0")), ("i0", C("i0"))), "s0", "i0"), src, n);
+    Case("sort by d1, i0", S(P(scan, ("d1", C("d1")), ("i0", C("i0"))), "d1", "i0"), src, n);
+    // Keys of 10K values each: numbers over the whole range of 64 bits, long strings.
+    if (args.Length < 3 || "sort by few long, i0 sort by few wide, i0 window: running sum over few long by i0 window: running sum over few wide by i0".Contains(args[2]))
+    {
+        List<RecordBatch> few = [.. bs.Select(b =>
+        {
+            StringViewArray.Builder text = new(); Int64Array.Builder wide = new();
+            foreach (int? v in (Int32Array)b.Column("n0")) { long x = v!.Value * 7919L % 10007; wide.Append(unchecked(x * 0x1E37_79B9_7F4A_7C15)); text.Append($"a longer text, one of few: {x:00000}, and its end"); }
+            return new RecordBatch(new Schema([new Field("long", Apache.Arrow.Types.StringViewType.Default, true), new Field("wide", Apache.Arrow.Types.Int64Type.Default, true), new Field("i0", Apache.Arrow.Types.Int64Type.Default, true), new Field("i1", Apache.Arrow.Types.Int64Type.Default, true)], null), [text.Build(), wide.Build(), b.Column("i0"), b.Column("i1")], b.Length);
+        })];
+        MemoryBatchSource fewSource = new("few", few[0].Schema, few);
+        LogicalPlan fewScan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), fewSource.Schema);
+        foreach (string k in (string[])["long", "wide"])
+        {
+            Case($"sort by few {k}, i0", S(P(fewScan, (k, C(k)), ("i0", C("i0"))), k, "i0"), fewSource, n);
+            Case($"window: running sum over few {k} by i0", P(fewScan, ("w", W(sum, [k], "i0", true))), fewSource, n);
+        }
+    }
+    // The first rows of each partition, by a rank that a filter bounds.
+    foreach (var (k, most) in ((string, int)[])[("sel", 3), ("n0", 3), ("n0", 50), ("i0", 1)])
+    {
+        string[] all = [.. src.Schema.Fields.Select(static f => f.Name)];
+        LogicalPlan Ranked(string[] columns) => LogicalPlan.NewFilter(P(scan, [.. columns.Select(c => (c, C(c))), ("r", W(rank, [k], "i1"))]), B(BinaryOp.LtEq, C("r"), L(LiteralValue.NewInt64(most))));
+        Case($"first {most} over {k} by i1, 12 columns", Ranked(all), src, n);
+        Case($"first {most} over {k} by i1, 2 columns", Ranked([k, "i1"]), src, n);
+    }
 }
 long Count(CompiledQuery q) { long n = 0; using var s = q.Execute(); while (s.ReadNextRecordBatch() is { } b) using (b) n += b.Length; return n; }
 IEnumerable<string> Lines(CompiledQuery q)
