@@ -7,10 +7,10 @@
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory
-#   run.sh prof <li|syn|tpch> <name>    where the time goes (perf, with JIT names)
+#   run.sh prof <li|syn|tpch> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars                  the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
-# Environment: AOT=1 times the Native AOT build; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
+# Environment: AOT=1 times the Native AOT build; ISA=<set> (with aot and AOT=1) one built for that instruction set; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
 # keeps apart; CPUS pins (e.g. 3,11 with T=1); INAZUMA_BENCH the working directory; BENCH_PYTHON a Python with polars,
 # DUCK_PYTHON one with duckdb and pyarrow.
 set -euo pipefail
@@ -20,6 +20,7 @@ work=${INAZUMA_BENCH:-$HOME/.cache/seseragi/inazuma-bench}
 python=${BENCH_PYTHON:-$HOME/.cache/seseragi/polars22-venv/bin/python}
 export TPCH_DATA=${TPCH_DATA:-$repo/Polars.Benchmarks/Data/tpch-sf1}
 mkdir -p "$work/data" "$work/src"
+aot=aot${ISA:+-$ISA}
 limited() { systemd-run --user --scope -q -p MemoryMax=12G "$@"; }
 pin=(); [ -n "${CPUS:-}" ] && pin=(taskset -c "$CPUS")
 command=${1:-}; shift || true
@@ -29,14 +30,16 @@ case "$command" in
         cp "$here/bench.csproj" "$here/Program.cs" "$work/src/"
         limited timeout 10m dotnet build "$work/src/bench.csproj" -c Release -o "$work/bin" -p:Repo="$repo" -v q -nologo || { rm -f "$work/bin/Inazuma.Tests.dll"; exit 1; } ;; # never time an old build
     aot)
-        cp "$here/bench.csproj" "$here/Program.cs" "$work/src/"
-        limited timeout 10m dotnet publish "$work/src/bench.csproj" -c Release -r linux-x64 -o "$work/aot" -p:Repo="$repo" -p:Aot=true -v q -nologo || { rm -f "$work/aot/Inazuma.Tests"; exit 1; } ;;
+        # Sources (and obj) of its own for each instruction set: the native compiler does not run again for a changed property.
+        mkdir -p "$work/src-$aot"; cp "$here/bench.csproj" "$here/Program.cs" "$work/src-$aot/"
+        limited timeout 10m dotnet publish "$work/src-$aot/bench.csproj" -c Release -r linux-x64 -o "$work/$aot" -p:Repo="$repo" -p:Aot=true ${ISA:+-p:IlcInstructionSet="$ISA"} -v q -nologo || { rm -f "$work/$aot/Inazuma.Tests"; exit 1; } ;;
     time)
-        run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/aot/Inazuma.Tests")
+        run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
         limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
+        run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
         limited env T="${T:-1}" SECS="${SECS:-6}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
-            perf record -q -F 1000 -D 4500 -o "$work/perf.data" dotnet "$work/bin/Inazuma.Tests.dll" "$work/data" "$@"
+            perf record -q -F 1000 -D 4500 -o "$work/perf.data" "${run[@]}" "$work/data" "$@"
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;

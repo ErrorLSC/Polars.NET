@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Apache.Arrow;
 using Kaminari.Inazuma; using Kaminari.Samidare; using Kaminari.Samidare.IR; using Kaminari.Samidare.Sql; using Kaminari.Seseragi.Files.Ipc; using Kaminari.Seseragi.Files.Parquet; using Microsoft.FSharp.Collections; using Microsoft.FSharp.Core;
 string data = args[0];
+double seconds = double.Parse(Environment.GetEnvironmentVariable("SECS") ?? "1.2"); // how long a case is timed (prof: 6)
 ScalarExpr C(string n) => ScalarExpr.NewColumn(n);
 ScalarExpr L(LiteralValue v) => ScalarExpr.NewLiteral(v);
 ScalarExpr B(BinaryOp op, ScalarExpr l, ScalarExpr r) => ScalarExpr.NewBinary(op, l, r);
@@ -27,16 +28,17 @@ string Show(CompiledQuery q)
     return t.ToString();
 }
 void Run(CompiledQuery q) { using var s = q.Execute(); while (s.ReadNextRecordBatch() is { } b) b.Dispose(); }
-void Case(string name, LogicalPlan p, MemoryBatchSource src, long rows, bool show = false)
+void Case(string name, LogicalPlan p, MemoryBatchSource src, long rows, bool show = false) => CaseOf(name, p, [src], rows, show);
+void CaseOf(string name, LogicalPlan p, MemoryBatchSource[] sources, long rows, bool show = false)
 {
     if (args.Length > 2 && !name.Contains(args[2])) return;
     foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,2,4,8,16").Split(','))
     {
     int E(string v, int d) => int.TryParse(Environment.GetEnvironmentVariable(v), out int x) ? x : d;
-    var q = CompiledQuery.Create(p, [SourceBinding.NewTable(src)], new(BlockRows: E("B", EngineOptions.Default.BlockRows), Threads: int.Parse(o), MorselRows: E("M", EngineOptions.Default.MorselRows), RowsApart: E("A", EngineOptions.Default.RowsApart)));
+    var q = CompiledQuery.Create(p, [.. sources.Select(SourceBinding.NewTable)], new(BlockRows: E("B", EngineOptions.Default.BlockRows), Threads: int.Parse(o), MorselRows: E("M", EngineOptions.Default.MorselRows), RowsApart: E("A", EngineOptions.Default.RowsApart)));
     if (show) Console.WriteLine("      " + Show(q));
     var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 1.2) Run(q);
-    List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < 1.2 || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); Run(q); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+    List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); Run(q); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
     ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-40} T{o,-3} {m,8:F2} ms {m * 1e6 / rows,7:F2} ns/row"); show = false;
     }
 }
@@ -119,6 +121,29 @@ else
     }
     foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Case($"group by {k}: len, sum, mean, max", G(scan, [C(k)], a), src, n);
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);
+    // Joins alone: t against its own distinct keys, in another order, with one column to take; summed, so that no result is written.
+    MemoryBatchSource Keys(LogicalPlan rows, string[] keys)
+    {
+        using var stream = CompiledQuery.Create(G(rows, [.. keys.Select(C)], ("v", A(AggKind.Max, C("i1")))), [SourceBinding.NewTable(src)], new(Threads: 1)).Execute();
+        List<RecordBatch> batches = [];
+        while (stream.ReadNextRecordBatch() is { } b) batches.Add(b);
+        return new("keys", batches[0].Schema, batches);
+    }
+    void Joined(string name, LogicalPlan probe, JoinKind kind, params string[] keys)
+    {
+        if (args.Length > 2 && !name.Contains(args[2])) return;
+        MemoryBatchSource right = Keys(probe, keys);
+        FSharpList<ScalarExpr> on = ListModule.OfArray([.. keys.Select(C)]);
+        LogicalPlan join = LogicalPlan.NewJoin(probe, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), right.Schema), on, on, kind, null, JoinKeyCoalescing.Default, false, false);
+        CaseOf(name, P(join, ("n", A(AggKind.Len, null)), ("s", A(AggKind.Sum, C(kind.IsSemi ? "i1" : "v")))), [src, right], n);
+    }
+    LogicalPlan wide = P(scan, ("w", B(BinaryOp.Multiply, C("i0"), L(LiteralValue.NewInt64(1_000_003)))), ("i1", C("i1")));
+    Joined("join by n0 (10K keys)", scan, JoinKind.Inner, "n0");
+    Joined("join by i0 (0.9M keys, a short range)", scan, JoinKind.Inner, "i0");
+    Joined("join by w (0.9M keys, hashed)", wide, JoinKind.Inner, "w");
+    Joined("join by sel, n0 (two keys)", scan, JoinKind.Inner, "sel", "n0");
+    Joined("join by s0 (strings)", scan, JoinKind.Inner, "s0");
+    Joined("semi join by n0", scan, JoinKind.Semi, "n0");
     Case("sort by i0, 12 columns", S(scan, "i0"), src, n);
     foreach (var (k, count) in ((string, uint)[])[("i0", 10), ("i0", 10000), ("s2", 10)]) Case($"sort by {k}, first {count}, 12 columns", LogicalPlan.NewLimit(S(scan, k), 0, count), src, n);
     Case("sort by s2, i0", S(P(scan, ("s2", C("s2")), ("i0", C("i0"))), "s2", "i0"), src, n);
