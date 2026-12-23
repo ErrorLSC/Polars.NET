@@ -33,7 +33,10 @@ internal static class EngineQueries
         "SELECT Open, Lots % 3 AS Part, count(*) AS Many, count(Note) AS Noted, sum(Lots) AS Lots, sum(Fee) AS Fees, avg(Fee) AS Fee, avg(Price) AS Price, min(At) AS First, max(Price) AS Most FROM sales WHERE Id > 100 GROUP BY Open, Lots % 3 HAVING count(*) > 400 ORDER BY 1, 2 NULLS LAST",
         "SELECT Note, sum(Fee * (1 - Fee)) AS Total FROM sales GROUP BY Note ORDER BY Total DESC, Note LIMIT 7",
         "SELECT max(Fee), sum(Price), count(*) FROM sales WHERE Id < 0",
-        "SELECT min(Note), count(DISTINCT Lots) FROM sales",
+        "SELECT min(Note), max(Note), count(DISTINCT Lots), max(abs(Lots - 30)), min(abs(Fee - 2.5)), max(abs(Price - 20)) FROM sales",
+        "SELECT Lots, min(Note) AS Least, max(Note) AS Most FROM sales GROUP BY Lots ORDER BY Lots NULLS FIRST LIMIT 9",
+        "SELECT Id, (SELECT Note FROM sales WHERE Id = 5) AS One FROM sales WHERE Id < 3",
+        "SELECT stddev(Price), count(DISTINCT Lots) FROM sales",
         "SELECT upper(Note), Fee * 2 FROM sales",
     ];
 

@@ -27,6 +27,7 @@ internal sealed class RandomExpressions(Random random)
                 ? ScalarExpr.NewConditional(Sub(LogicalTypes.Boolean), Sub(type), Sub(type))
                 : ScalarExpr.NewCoalesce(ListModule.OfSeq(Enumerable.Range(0, random.Next(1, 4)).Select(_ => Sub(type)).ToArray()));
         }
+        if (random.Next(20) == 0) return Checked(type, columns, depth);
         if (type.Equals(LogicalTypes.Boolean)) return Predicate(columns, depth);
         if (type.Equals(LogicalTypes.String))
             return ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewInt64(random.Next(random.Next(20)))), Lit(random.Next(6) == 0 ? LiteralValue.NewNull(LogicalTypes.Int64) : LiteralValue.NewInt64(random.Next(18)))]), type);
@@ -35,14 +36,28 @@ internal sealed class RandomExpressions(Random random)
         if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int32))
             return ScalarExpr.NewFunction(ScalarFunction.DtYear, ListModule.OfArray([Sub(random.Next(2) == 0 ? LogicalTypes.Date : LogicalTypes.Datetime)]), type);
         if (!floating && !Integers.Contains(type)) return Leaf(type, columns);
-        return random.Next(6) switch
+        return random.Next(7) switch
         {
+            6 => ScalarExpr.NewUnary(UnaryOp.Abs, Sub(type)),
             0 when !type.Equals(LogicalTypes.UInt32) => ScalarExpr.NewUnary(UnaryOp.Negate, Sub(type)),
             1 => ScalarExpr.NewCast(Sub(floating && random.Next(2) == 0 ? Any(Floats) : Any(Integers)), type, false),
             2 => ScalarExpr.NewBinary(BinaryOp.Modulo, Sub(type), Sub(type)),
             3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : BinaryOp.TruncatedDivide, Sub(type), Sub(type)),
             _ => ScalarExpr.NewBinary(Any<BinaryOp>([BinaryOp.Add, BinaryOp.Subtract, BinaryOp.Multiply]), Sub(type), Sub(type)),
         };
+    }
+
+    /// <summary>A value under a count that is in its range where the guard is true, and most often not elsewhere.</summary>
+    private ScalarExpr Checked(LogicalType type, IReadOnlyList<(string Name, LogicalType Type)> columns, int depth)
+    {
+        ScalarExpr guard = random.Next(4) == 0 ? Lit(LiteralValue.NewBool(true)) : Of(LogicalTypes.Boolean, columns, depth - 1);
+        QueryError no = new(QueryErrorKind.InvalidOperation, "a count that no one asked for");
+        CountCheck check = new(1, Microsoft.FSharp.Core.FSharpOption<long>.Some(2), no, no);
+        LogicalType counts = Any(Integers);
+        LiteralValue Count(int n) => counts.Equals(LogicalTypes.Int32) ? LiteralValue.NewInt32(n) : counts.Equals(LogicalTypes.Int64) ? LiteralValue.NewInt64(n)
+            : counts.Equals(LogicalTypes.Int16) ? LiteralValue.NewInt16((short)n) : LiteralValue.NewUInt32((uint)n);
+        ScalarExpr count = ScalarExpr.NewConditional(guard, Lit(Count(random.Next(1, 3))), Lit(random.Next(3) == 0 ? LiteralValue.NewNull(counts) : Count(random.Next(5))));
+        return ScalarExpr.NewFunction(ScalarFunction.NewAssertCount(check), ListModule.OfArray([count, Of(type, columns, depth - 1), guard]), LogicalType.Unknown);
     }
 
     private ScalarExpr Predicate(IReadOnlyList<(string Name, LogicalType Type)> columns, int depth)

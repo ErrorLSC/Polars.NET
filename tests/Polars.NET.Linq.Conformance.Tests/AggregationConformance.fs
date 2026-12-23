@@ -95,6 +95,44 @@ let ``FirstNonNull and LastNonNull skip nulls, First and Last do not`` () =
             true)
     Conformance.rowsInOrder t groups [ [ 1L; null; null; 2L; 3L ]; [ 2L; null; null; null; null ] ]
 
+/// A distinct Count counts null as one value; NUnique is the same count.
+[<Fact>]
+let ``A distinct count counts null as one value`` () =
+    let t = Tables()
+    let rows = [| { K = 1L; V = nul }; { K = 1L; V = n 2L }; { K = 1L; V = nul }; { K = 1L; V = n 2L }; { K = 2L; V = nul }; { K = 3L; V = n 4L }; { K = 3L; V = n 5L } |]
+    let counts = [ "d", ScalarExpr.Aggregation(AggKind.Count, Some(col "V"), true); "u", fn ScalarFunction.NUnique [ col "V" ]; "c", agg AggKind.Count (col "V") ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], counts, None, true)) [ [ 1L; 2L; 2L; 2L ]; [ 2L; 1L; 1L; 0L ]; [ 3L; 2L; 2L; 2L ] ]
+    Conformance.rowsInOrder t (project (t.Scan rows) counts) [ [ 4L; 4L; 4L ] ]
+
+type KS = { K: int64; S: string }
+
+/// Min and Max of strings follow the order of their bytes, whatever their length; nulls are skipped.
+[<Fact>]
+let ``Min and Max of strings are ordinal`` () =
+    let t = Tables()
+    let rows =
+        [| { K = 1L; S = "a text of some length b" }; { K = 1L; S = null }; { K = 1L; S = "a text of some length a" }; { K = 1L; S = "a text" }
+           { K = 2L; S = null }
+           { K = 3L; S = "Banana" }; { K = 3L; S = "äpfel" }; { K = 3L; S = "apple" }; { K = 3L; S = "" } |]
+    let ends = [ "least", agg AggKind.Min (col "S"); "most", agg AggKind.Max (col "S") ]
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], ends, None, true)) [ [ 1L; "a text"; "a text of some length b" ]; [ 2L; null; null ]; [ 3L; ""; "äpfel" ] ]
+    Conformance.rowsInOrder t (project (t.Scan rows) ends) [ [ ""; "äpfel" ] ]
+
+type Signed = { L: Nullable<int64>; D: Nullable<double>; M: Nullable<decimal> }
+
+/// Abs of the least integer wraps to itself, as its negation does; -0.0 loses its sign, a NaN stays one.
+[<Fact>]
+let ``Abs is without its sign, but for the least integer`` () =
+    let t = Tables()
+    let rows =
+        [| { L = n Int64.MinValue; D = Nullable -0.0; M = Nullable -1.5m }; { L = n -7L; D = Nullable nan; M = Nullable 2.5m }
+           { L = nul; D = Nullable(); M = Nullable() }; { L = n 7L; D = Nullable -infinity; M = Nullable 0m } |]
+    let abs e = ScalarExpr.Unary(UnaryOp.Abs, e)
+    let one = ScalarExpr.Literal(LiteralValue.Float64 1.0)
+    // The sign of a zero shows in its reciprocal.
+    Conformance.rowsInOrder t (project (t.Scan rows) [ "l", abs (col "L"); "d", bin BinaryOp.Divide one (abs (col "D")); "m", abs (col "M") ])
+        [ [ Int64.MinValue; infinity; 1.5m ]; [ 7L; nan; 2.5m ]; [ null; null; null ]; [ 7L; 0.0; 0m ] ]
+
 type KI = { K: int64; I: Nullable<int> }
 
 /// A value as an integer type, checked (the function's result type).

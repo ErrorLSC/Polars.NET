@@ -62,10 +62,10 @@ internal sealed partial class ExpressionBinder
                 if (TypeOf(e) is not Decimal128Type type || !IsExact(TypeOf(b.left)) || !IsExact(TypeOf(b.right))) return null;
                 return Arithmetic(e, o.IsAdd ? DecimalOp.Add : o.IsSubtract ? DecimalOp.Subtract : o.IsMultiply ? DecimalOp.Multiply : DecimalOp.Divide, b.left, b.right, type, node);
             }
-            case ScalarExpr.Unary { op.IsNegate: true } u when TypeOf(u.expr) is Decimal128Type type:
+            case ScalarExpr.Unary { op: { IsNegate: true } or { IsAbs: true } } u when TypeOf(u.expr) is Decimal128Type type:
             {
                 int operand = Bind(u.expr, node); // as it is: the result has its type
-                return operand == None ? None : Convert(new(operand, type.Scale, _registers[operand].Digits), PlainConversion.Negate, type, e);
+                return operand == None ? None : Convert(new(operand, type.Scale, _registers[operand].Digits), u.op.IsAbs ? PlainConversion.Abs : PlainConversion.Negate, type, e);
             }
             case ScalarExpr.Function { func.IsDecimalToFloating: true, args: [var value], returnType: LogicalType.Arrow { arrowType: FloatType or DoubleType } floating } when TypeOf(value) is Decimal128Type { Scale: >= 0 }:
                 return AsOperand(value, node) is { } number ? Convert(number, floating.arrowType is FloatType ? PlainConversion.ToSingle : PlainConversion.ToDouble, floating.arrowType, e) : None;
@@ -81,6 +81,15 @@ internal sealed partial class ExpressionBinder
                 if (TypeOf(value) is not { } source || !IsExact(source)) return null;
                 ScalarExpr cast = ScalarExpr.NewCast(value, narrow, true);
                 return FilterShapes.castKeepsValues(source, narrow.arrowType) ? Bind(cast, node) : ToInteger(e, (ScalarExpr.Cast)cast, source, narrow.arrowType, node, ofNet: true);
+            }
+            case ScalarExpr.Function { func: ScalarFunction.AssertCount { check: var check }, args: [var count, var value, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] } when TypeOf(count) is IntegerType counts:
+            {
+                int counted = Bind(counts is Int64Type ? count : ScalarExpr.NewCast(count, LogicalTypes.Int64, false), node), values = Bind(value, node);
+                if (counted == None || values == None) return None;
+                // On a row of another branch the value stands for nothing.
+                int target = Add(_registers[values].Type, e, _guard ?? Under(values), _registers[values].Digits);
+                Steps.Add(new CountCheckStep(target, counted, values, check, Active(node)));
+                return target;
             }
             default:
                 return null;

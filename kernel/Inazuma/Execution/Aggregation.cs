@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
@@ -22,8 +23,11 @@ internal readonly record struct GroupKey(int Register, IArrowType Type, StorageT
 /// </summary>
 internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, int Digits, IArrowType Type, ScalarExpr Shown)
 {
-    /// <summary>Whether equal values count once (of a Count; null is none).</summary>
+    /// <summary>Whether equal values count once (of a Count; null is one of them).</summary>
     public bool Distinct { get; init; }
+
+    /// <summary>Whether it is the value of one row, the first or the last: the order of the rows tells which.</summary>
+    public bool Picks => Kind.IsFirst || Kind.IsLast || Kind.IsFirstNonNull || Kind.IsLastNonNull;
 }
 
 /// <summary>
@@ -43,6 +47,9 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     /// <summary>Whether the groups must come in order of first appearance.</summary>
     public bool InOrder => inOrder && keys.Length > 0;
 
+    /// <summary>Whether the places of the rows are needed: for that, or to find a first or a last one.</summary>
+    public bool ReadsOrder => InOrder || aggregates.Where((a, i) => a.Picks && Reads(i)).Any();
+
     public override int[] Inputs => field ??=
         [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).Select(static a => a.Input)).Distinct()];
 
@@ -56,8 +63,9 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
 /// <summary>
 /// The groups seen so far and what their aggregates need: the rows of each, the nulls of each input, and sums and
 /// extremes by kind. Counts are rows less nulls, and an aggregate over no values is told by them; equal states are kept
-/// once. One thread's at a time; what it holds as rows any number may read. Groups are numbered as they appear; of rows
-/// that came by morsels the first row of each group is known too where their order is asked for, and they are put in it at the end.
+/// once. First and last values (<see cref="Picked"/>) go by the places of the rows. One thread's at a time; what it holds
+/// as rows any number may read. Groups are numbered as they appear; the first row of each is known too where their order is
+/// asked for, and they are put in it at the end.
 /// </summary>
 internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 {
@@ -74,8 +82,10 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     private readonly Sums<double> _doubles = new();
     private readonly List<Extremes> _extremes = [];
     private readonly List<Distincts> _distincts = [];
-    private NativeArray<Int128>? _firsts; // the first row of each group in the order of all: its morsel's number, then its own there; null: they are numbered in it
-    private Int128 _row;         // the next row's place in it
+    private readonly List<Picked> _picked = []; // one for each way to choose a row: where the groups' order is asked for the first is by their first rows
+    private readonly List<ValueSlots> _values = []; // what they take of those rows
+    private readonly bool[] _countsNulls; // by input: whether an aggregate asks how many there are
+    private Int128 _row;         // the next row's place in the order of all: its morsel's number, then its own there
     private long _newest = -1;  // the last morsel begun so far: a later one opens groups, and is the first row of no other
     private bool _late;         // whether the rows at hand are of one before that
     private readonly int[] _states; // where each aggregate's state is among those of its kind
@@ -92,6 +102,8 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
         _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
+        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct).Any())];
+        if (sink.InOrder) _ = PickedBy(false, -1);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i]))];
         _groups = groups;
         if (_groups is null) Grow(1);
@@ -119,42 +131,48 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             };
         }
         if (kind.IsCount || kind.IsLen) return -1;
+        StorageType storage = ValueTypes.IsBytes(aggregate.InputType) ? StorageType.Views : StorageTypes.Of(aggregate.InputType);
+        if (aggregate.Picks)
+        {
+            PickedBy(kind.IsLast || kind.IsLastNonNull, kind.IsFirstNonNull || kind.IsLastNonNull ? input : -1).Values.Add((input, _values.Count));
+            _values.Add(ValueSlots.Create(storage));
+            return _values.Count - 1;
+        }
         int known = _extremes.FindIndex(e => e.Input == input && e.Kind.Equals(kind));
         if (known >= 0) return known;
-        _extremes.Add(ValueTypes.Visit<ExtremesOf, Extremes>(aggregate.InputType, new(kind, input)));
+        _extremes.Add(storage == StorageType.Views ? new TextExtremes(kind, input) : ValueTypes.Visit<ExtremesOf, Extremes>(aggregate.InputType, new(kind, input)));
         return _extremes.Count - 1;
+    }
+
+    // The aggregates that go by the first or the last row, or by that of those with a value of an input: all by the same rows.
+    private Picked PickedBy(bool last, int nonNull)
+    {
+        if (_picked.Find(p => p.Last == last && p.NonNull == nonNull) is { } known) return known;
+        _picked.Add(new(last, nonNull));
+        return _picked[^1];
     }
 
     public void Begin(long number, IPartialGathering? after = null)
     {
-        if (!_sink.InOrder) return;
-        if (_firsts is null)
-        {
-            _firsts = new();
-            Extend(_firsts, 0, _count, Int128.MaxValue);
-        }
         _late = number < _newest;
         _newest = Math.Max(_newest, number);
-        _row = after is AggregateTable before ? before._row : (Int128)number << 64;
+        _row = PlaceOf(number, after);
     }
 
-    // Where in the order of all rows the groups of these begin.
-    private void Place(int* groups, int only, int length, int known)
+    /// <summary>The place of the next row of a morsel in the order of all rows: of its first one, or behind those that <paramref name="after"/> took.</summary>
+    public static Int128 PlaceOf(long number, IPartialGathering? after) => after switch
     {
-        Int128* firsts = Pointer(_firsts!);
-        if (groups == null) firsts[only] = Int128.Min(firsts[only], _row);
-        else if (_late) for (int i = 0; i < length; i++) firsts[groups[i]] = Int128.Min(firsts[groups[i]], _row + i);
-        else
-        {
-            for (int i = 0, next = known; next < _count; i++)
-            {
-                if (groups[i] == next) firsts[next++] = _row + i;
-            }
-        }
-        _row += length;
-    }
+        AggregateTable table => table._row,
+        PartitionedRows rows => rows.NextPlace,
+        _ => (Int128)number << 64,
+    };
 
-    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => Append(columns, length, null, scratch);
+
+    /// <summary>Appends rows; with <paramref name="places"/> those they have in the order of all, else they come after one another.</summary>
+    /// <remarks>Not inlined: the loops that are, here, would share their registers with all that the caller does.</remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, Int128* places, BlockScratch scratch)
     {
         // The group of each row, or the one group of them all.
         int* groups = null;
@@ -179,7 +197,6 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
                 _groups.Assign(keys, _keyTypes, new(groups, length), scratch);
             }
             Grow(_groups.Count);
-            if (_firsts is not null) Place(groups, only, length, known);
         }
         if (groups == null) _rows.At(only) += length;
         else AggregateKernels.Count(groups, length, Pointer(_rows));
@@ -189,6 +206,27 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _doubles.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
         foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], groups, only, length, scratch);
+        foreach (Picked picked in _picked) Pick(picked, columns, groups, only, length, known, places, scratch);
+        _row += length;
+    }
+
+    // The rows of a block that groups go by from now on, and their values.
+    private void Pick(Picked picked, ReadOnlySpan<ColumnBlock> columns, int* groups, int only, int length, int known, Int128* places, BlockScratch scratch)
+    {
+        ulong* valid = null;
+        if (picked.NonNull >= 0)
+        {
+            ulong* loaded = scratch.RentPointer<ulong>(Masks.Words(length));
+            if (!columns[picked.NonNull].LoadValid(new(loaded, Masks.Words(length)))) valid = loaded;
+        }
+        int* rows = scratch.RentPointer<int>(length), slots = scratch.RentPointer<int>(length);
+        if (places != null && groups == null)
+        {
+            groups = scratch.RentPointer<int>(length);
+            new Span<int>(groups, length).Fill(only);
+        }
+        int taken = places != null ? picked.Places.Take(groups, length, valid, places, rows, slots) : picked.Places.Take(groups, only, length, valid, _row, known, _late, rows, slots);
+        foreach (var (input, values) in picked.Values) _values[values].Set(columns[input], rows, slots, taken, scratch);
     }
 
     public void Merge(IPartialGathering other)
@@ -221,12 +259,17 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _doubles.Merge(other._doubles, groups, first);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Merge(other._extremes[i], groups, first);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Merge(other._distincts[i], groups, first);
-        if (other._firsts is { } firsts)
+        if (_picked.Count > 0)
         {
-            if (_firsts is null) Extend(_firsts = new(), 0, _count, Int128.MaxValue);
-            for (int g = 0; g < groups.Length; g++) _firsts.At(groups[g]) = Int128.Min(_firsts.At(groups[g]), firsts.At(first + g));
-            _newest = Math.Max(_newest, other._newest);
+            using NativeArray<int> room = new(2 * groups.Length);
+            int* from = room.Pointer, slots = from + groups.Length;
+            for (int p = 0; p < _picked.Count; p++)
+            {
+                int taken = _picked[p].Places.Merge(other._picked[p].Places, groups, first, from, slots);
+                foreach (var (_, values) in _picked[p].Values) _values[values].Set(other._values[values], from, slots, taken);
+            }
         }
+        _newest = Math.Max(_newest, other._newest);
 
         static void Add(NativeArray<long> counts, NativeArray<long> others, ReadOnlySpan<int> groups, int first)
         {
@@ -246,18 +289,14 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _starts = new int[KeyGroups.Partitions + 1];
         _groups!.Partition(groups, _starts);
         foreach (Distincts distincts in _distincts) distincts.Seal(groups);
-        Renumber(groups);
+        Renumber(groups, places: true, threads: 1);
     }
 
     /// <summary>The groups a table takes in at a time where that can be chosen: what stays in a thread's cache.</summary>
     private const int GroupsAtOnce = 16384;
 
     /// <summary>What comes after this table, full: another one, or where grouping hardly makes fewer of the rows, those as they are (<see cref="PartitionedRows"/>).</summary>
-    public IPartialGathering Next()
-    {
-        // Groups in order are placed by their rows' numbers, which partitioned rows no longer have.
-        return _sink.InOrder || Shrinks ? new AggregateTable(_sink) : new PartitionedRows(_sink);
-    }
+    public IPartialGathering Next() => Shrinks ? new AggregateTable(_sink) : new PartitionedRows(_sink);
 
     public bool Shrinks
     {
@@ -331,7 +370,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             all.Reserve(parts, (int)count);
             int[] starts = new int[parts.Length];
             for (int p = 1; p < parts.Length; p++) starts[p] = starts[p - 1] + parts[p - 1]._count;
-            WorkGroup.For(0, parts.Length, threads, p => all.Put(parts[p], starts[p]));
+            WorkGroup.For(0, parts.Length, threads, p => all.Put(parts[p], p, starts[p]));
             return all;
         }
         catch
@@ -353,13 +392,15 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Reserve(count, [.. parts.Select(static p => p._wide)]);
         _longs.Reserve(count);
         _doubles.Reserve(count);
-        foreach (Extremes extremes in _extremes) extremes.Reserve(count);
+        foreach (Extremes extremes in _extremes) extremes.Reserve(count, parts.Length);
         foreach (Distincts distincts in _distincts) distincts.Reserve(count);
-        if (parts.Any(static p => p._firsts is not null)) (_firsts = new()).Reserve(count);
+        if (_sink.InOrder) _picked[0].Places.Reserve(count);
+        foreach (ValueSlots values in _values) values.Reserve(count, parts.Length);
     }
 
-    // The states of a part as those of the groups from `at` on; side by side with others.
-    private void Put(AggregateTable part, int at)
+    // The states of a part, by its number, as those of the groups from `at` on; side by side with others. Of the places only those the groups
+    // are put in order by are needed still.
+    private void Put(AggregateTable part, int number, int at)
     {
         int count = part._count;
         part._rows.AsSpan(0, count).CopyTo(_rows.AsSpan(at));
@@ -372,23 +413,30 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Put(part._wide, count, at);
         _longs.Put(part._longs, count, at);
         _doubles.Put(part._doubles, count, at);
-        for (int i = 0; i < _extremes.Count; i++) _extremes[i].Put(part._extremes[i], count, at);
+        for (int i = 0; i < _extremes.Count; i++) _extremes[i].Put(part._extremes[i], number, count, at);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Put(part._distincts[i], count, at);
-        part._firsts?.AsSpan(0, count).CopyTo(_firsts!.AsSpan(at));
+        if (_sink.InOrder) _picked[0].Places.Put(part._picked[0].Places, count, at);
+        for (int i = 0; i < _values.Count; i++) _values[i].Put(part._values[i], number, count, at);
     }
 
-    // The groups in another order. No more rows are added.
-    private void Renumber(ReadOnlySpan<int> order)
+    // The groups in another order. No more rows are added; with `places`, they are merged into others.
+    private void Renumber(ReadOnlySpan<int> order, bool places, int threads)
     {
-        _groups!.Seal(order);
-        _rows.Reorder(order);
-        foreach (NativeArray<long>? nulls in _nulls) nulls?.Reorder(order);
-        _wide.Reorder(order);
-        _longs.Reorder(order);
-        _doubles.Reorder(order);
-        foreach (Extremes extremes in _extremes) extremes.Reorder(order);
-        foreach (Distincts distincts in _distincts) distincts.Reorder(order);
-        _firsts?.Reorder(order);
+        // Side by side: each looks through all of its memory.
+        List<Action<ReadOnlySpan<int>>> states = [_groups!.Seal, By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder];
+        states.AddRange(_nulls.OfType<NativeArray<long>>().Select(By));
+        states.AddRange(_extremes.Select(static e => (Action<ReadOnlySpan<int>>)e.Reorder));
+        states.AddRange(_distincts.Select(static d => (Action<ReadOnlySpan<int>>)d.Reorder));
+        states.AddRange(_values.Select(static v => (Action<ReadOnlySpan<int>>)v.Reorder));
+        if (places) states.AddRange(_picked.Select(static p => (Action<ReadOnlySpan<int>>)p.Places.Reorder));
+        int length = order.Length;
+        fixed (int* groups = order)
+        {
+            int* all = groups;
+            WorkGroup.For(0, states.Count, length < GroupsAtOnce ? 1 : threads, i => states[i](new(all, length)));
+        }
+
+        static Action<ReadOnlySpan<int>> By(NativeArray<long> counts) => order => counts.Reorder(order);
     }
 
     // No rows yet, the memory kept.
@@ -397,6 +445,8 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _groups?.Clear();
         _wide.Clear();
         foreach (Distincts distincts in _distincts) distincts.Clear();
+        foreach (Extremes extremes in _extremes) extremes.Clear();
+        foreach (ValueSlots values in _values) values.Clear();
         (_count, _newest) = (0, -1);
         if (_groups is null) Grow(1);
     }
@@ -412,7 +462,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
     private void CountNulls(int input, in ColumnBlock block, int* groups, int only, BlockScratch scratch)
     {
-        if (block.AllValid && block.Encoding != BlockEncoding.Dictionary || !_inputs.Contains(input)) return;
+        if (block.AllValid && block.Encoding != BlockEncoding.Dictionary || !_countsNulls[input]) return;
         AggregateKernels.CountNulls(block, groups, Pointer(NullsOf(input)) + only, scratch);
     }
 
@@ -430,7 +480,8 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _doubles.Grow(_count, count);
         foreach (Extremes extremes in _extremes) extremes.Grow(_count, count);
         foreach (Distincts distincts in _distincts) distincts.Grow(_count, count);
-        if (_firsts is not null) Extend(_firsts, _count, count, Int128.MaxValue);
+        foreach (Picked picked in _picked) picked.Places.Grow(_count, count);
+        foreach (ValueSlots values in _values) values.Grow(_count, count);
         _count = count;
     }
 
@@ -439,7 +490,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         if (groups * Math.Max(1, sink.Aggregates.Length) > System.Array.MaxLength) throw new NotSupportedException($"{groups} groups of {sink.Aggregates.Length} aggregates are more than a query holds.");
     }
 
-    private static T* Pointer<T>(NativeArray<T> array) where T : unmanaged => (T*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref array.Span.GetPinnableReference()); // native memory
+    private static T* Pointer<T>(NativeArray<T> array) where T : unmanaged => array.Pointer;
 
     private static void Extend<T>(NativeArray<T> states, int from, int to, T initial) where T : unmanaged
     {
@@ -452,30 +503,26 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
     public IRowBlocks Finish(int threads)
     {
-        if (_firsts is null) return this;
-        // Those of one thread, or of few rows, are in it already.
-        bool ordered = true;
-        for (int g = 1; ordered && g < _count; g++) ordered = _firsts.At(g - 1) < _firsts.At(g);
-        if (ordered)
+        // Those of one thread, or of few rows, are in order already.
+        if (_sink.InOrder && !_picked[0].Places.InOrder(_count))
         {
-            _firsts.Dispose();
-            _firsts = null;
-            return this;
+            // The states are put in order, not what is made of them: that is worked out for the groups someone reads.
+            using NativeArray<int> order = new(Math.Max(1, _count));
+            Span<int> groups = order.AsSpan(0, _count);
+            _picked[0].Places.Sort(groups, threads);
+            foreach (Picked picked in _picked) picked.Places.Dispose();
+            Renumber(groups, places: false, threads);
         }
-        // The states are put in order, not what is made of them: that is worked out for the groups someone reads.
-        using NativeArray<int> order = new(Math.Max(1, _count));
-        Span<int> groups = order.AsSpan(0, _count);
-        for (int g = 0; g < groups.Length; g++) groups[g] = g;
-        _firsts.AsSpan(0, _count).Sort(groups);
-        _firsts.Dispose();
-        _firsts = null;
-        Renumber(groups);
+        foreach (Picked picked in _picked) picked.Places.Dispose();
         return this;
     }
 
     private const int Step = 2048;
 
     int IPartialGathering.Rows => Math.Max(_count, _distincts.Count == 0 ? 0 : _distincts.Max(static d => d.Pairs));
+
+    public long Held => Math.Max(((IPartialGathering)this).Rows,
+        ((_groups?.TextBytes ?? 0) + _values.Sum(static v => (long)v.BytesUsed) + _extremes.Sum(static e => e.BytesUsed) + _distincts.Sum(static d => d.BytesUsed)) / IPartialGathering.BytesOfARow);
 
     int IRowBlocks.Rows => _count;
 
@@ -497,8 +544,9 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             }
             return ColumnBlock.Flat(StorageType.UInt32, result, null, length);
         }
+        if (aggregate.Picks) return _values[_states[number]].Read(start, length, scratch);
         ColumnBlock block = kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
-            : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length)
+            : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length, scratch)
             : aggregate.InputType switch
             {
                 Decimal128Type => _wide.Read(_states[number], start, length, aggregate.Shown, scratch),
@@ -541,7 +589,8 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _doubles.Dispose();
         foreach (Extremes extremes in _extremes) extremes.Dispose();
         foreach (Distincts distincts in _distincts) distincts.Dispose();
-        _firsts?.Dispose();
+        foreach (Picked picked in _picked) picked.Places.Dispose();
+        foreach (ValueSlots values in _values) values.Dispose();
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -768,7 +817,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         }
     }
 
-    /// <summary>The distinct values of an input in each group, counted: every pair of a group and a value is kept once.</summary>
+    /// <summary>The distinct values of an input in each group, null as one of them, counted: every pair of a group and a value is kept once.</summary>
     private sealed class Distincts(int input, IArrowType type) : IDisposable
     {
         private readonly KeyGroups _pairs = new(2);
@@ -782,13 +831,14 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
         public int Pairs => _pairs.Count;
 
+        public long BytesUsed => _pairs.TextBytes;
+
         public ReadOnlySpan<long> Counts(int start, int length) => _counts.AsSpan(start, length);
 
         public void Grow(int from, int to) => Extend(_counts, from, to, 0);
 
         public void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch)
         {
-            if (block.Storage == StorageType.Null) return;
             Span<ColumnBlock> pair = scratch.Rent<ColumnBlock>(2);
             pair[0] = ColumnBlock.Flat(StorageType.Int32, groups == null ? &only : groups, null, rows);
             if (groups == null) pair[0].Encoding = BlockEncoding.Constant;
@@ -798,15 +848,13 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             _pairs.Assign(pair, _types, new(pairs, rows), scratch);
             if (next == _pairs.Count) return;
             _groupOf.Grow(_pairs.Count, next);
-            Span<ulong> valid = scratch.RentMask(rows);
-            bool all = block.LoadValid(valid);
-            // Pairs are numbered as they appear: a row brings a new one when its number is the next. One with a null is no value.
+            // Pairs are numbered as they appear: a row brings a new one when its number is the next.
             for (int i = 0; next < _pairs.Count; i++)
             {
                 if (pairs[i] != next) continue;
                 int group = groups == null ? only : groups[i];
                 _groupOf.At(next++) = group;
-                if (all || (valid[i >> 6] >> (i & 63) & 1) != 0) _counts.At(group)++;
+                _counts.At(group)++;
             }
         }
 
@@ -884,6 +932,9 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
         public int Input => input;
 
+        /// <summary>The bytes of the strings among its states.</summary>
+        public virtual long BytesUsed => 0;
+
         public abstract void Grow(int from, int to);
 
         public abstract void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch);
@@ -891,11 +942,15 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         /// <summary>Picks among each state of <paramref name="other"/>, of the same type, and that of its group here.</summary>
         public abstract void Merge(Extremes other, ReadOnlySpan<int> groups, int first);
 
-        public abstract void Reserve(int count);
+        public abstract void Reserve(int count, int parts);
 
-        public abstract void Put(Extremes part, int count, int at);
+        public abstract void Put(Extremes part, int number, int count, int at);
 
-        public abstract ColumnBlock Read(int start, int length);
+        public abstract ColumnBlock Read(int start, int length, BlockScratch scratch);
+
+        public virtual void Clear()
+        {
+        }
 
         public abstract void Reorder(ReadOnlySpan<int> order);
 
@@ -916,9 +971,9 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             else _states.At(only) = TPick.Pick(_states.At(only), TPick.Pick(new ReadOnlySpan<T>(values, rows)));
         }
 
-        public override void Reserve(int count) => _states.Reserve(count);
+        public override void Reserve(int count, int parts) => _states.Reserve(count);
 
-        public override void Put(Extremes part, int count, int at) => ((Extremes<T, TPick>)part)._states.AsSpan(0, count).CopyTo(_states.AsSpan(at));
+        public override void Put(Extremes part, int number, int count, int at) => ((Extremes<T, TPick>)part)._states.AsSpan(0, count).CopyTo(_states.AsSpan(at));
 
         public override void Merge(Extremes other, ReadOnlySpan<int> groups, int first)
         {
@@ -926,11 +981,54 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             for (int g = 0; g < groups.Length; g++) _states.At(groups[g]) = TPick.Pick(_states.At(groups[g]), others.At(first + g));
         }
 
-        public override ColumnBlock Read(int start, int length) => ColumnBlock.Flat(StorageTypes.Of<T>(), Pointer(_states) + start, null, length);
+        public override ColumnBlock Read(int start, int length, BlockScratch scratch) => ColumnBlock.Flat(StorageTypes.Of<T>(), Pointer(_states) + start, null, length);
 
         public override void Reorder(ReadOnlySpan<int> order) => _states.Reorder(order);
 
         public override void Dispose() => _states.Dispose();
+    }
+
+    /// <summary>Of strings and binaries, by their bytes.</summary>
+    private sealed class TextExtremes(AggKind kind, int input) : Extremes(kind, input)
+    {
+        private readonly TextSlots _values = new();
+        private readonly bool _greatest = kind.IsMax || kind.IsMaxNanLargest;
+
+        public override long BytesUsed => _values.BytesUsed;
+
+        public override void Grow(int from, int to) => _values.Grow(from, to);
+
+        public override void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch) => _values.Pick(block, groups, only, _greatest, scratch);
+
+        public override void Merge(Extremes other, ReadOnlySpan<int> groups, int first) => _values.Pick(((TextExtremes)other)._values, groups, first, _greatest);
+
+        public override void Reserve(int count, int parts) => _values.Reserve(count, parts);
+
+        public override void Put(Extremes part, int number, int count, int at) => _values.Put(((TextExtremes)part)._values, number, count, at);
+
+        public override ColumnBlock Read(int start, int length, BlockScratch scratch) => _values.Read(start, length, scratch);
+
+        public override void Reorder(ReadOnlySpan<int> order) => _values.Reorder(order);
+
+        public override void Clear() => _values.Clear();
+
+        public override void Dispose() => _values.Dispose();
+    }
+
+    /// <summary>
+    /// The aggregates that take a value of each group's first row, or of its <paramref name="last"/> one: of all its rows, or of those with
+    /// a value of the input <paramref name="nonNull"/> (-1: all).
+    /// </summary>
+    private sealed class Picked(bool last, int nonNull)
+    {
+        public bool Last => last;
+
+        public int NonNull => nonNull;
+
+        public RowPlaces Places { get; } = new(last, skips: nonNull >= 0);
+
+        /// <summary>What is taken of the row: the input, and where its values are kept.</summary>
+        public List<(int Input, int Values)> Values { get; } = [];
     }
 
     private readonly struct ExtremesOf(AggKind kind, int input) : INumericVisitor<Extremes>
@@ -960,8 +1058,11 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
     private readonly RowGatherer _rows;
     private readonly int[] _starts = new int[KeyGroups.Partitions + 1];
     private readonly int _before; // how many came before it
+    private readonly List<(int Row, Int128 Place)> _runs = []; // where the places of the rows do not follow from the one before: from which row on, and its place
+    private readonly NativeArray<int> _order = new(); // of the rows by partition, where their places are asked for
     private TakenRows? _sorted;
     private int _count;
+    private long _bytes; // of long strings
 
     public PartitionedRows(AggregateSink sink, int before = 0)
     {
@@ -980,7 +1081,15 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
 
     public int Rows => _count / RowsPerGroup;
 
+    /// <summary>Known once it is partitioned.</summary>
+    public long Held => Math.Max(Rows, _bytes / IPartialGathering.BytesOfARow);
+
     public bool Partitions => true;
+
+    /// <summary>The place of the row that comes next.</summary>
+    public Int128 NextPlace => _runs is [.., var (row, place)] ? place + (_count - row) : 0;
+
+    public void Begin(long number, IPartialGathering? after = null) => _runs.Add((_count, AggregateTable.PlaceOf(number, after)));
 
     public IPartialGathering Next() => _before + 1 < MostInARow ? new PartitionedRows(_sink, _before + 1) : new AggregateTable(_sink);
 
@@ -1005,6 +1114,13 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         }
         int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];
         _sorted = new(batch, rows, all, all);
+        using (BlockScratch reading = new())
+        {
+            foreach (int c in all) _bytes += _count == 0 ? 0 : BlockKernels.LongBytes(_sorted.Block(c, 0, _count, reading));
+        }
+        if (!_sink.ReadsOrder) return;
+        _order.Reserve(Math.Max(1, _count));
+        rows.CopyTo(_order.Span);
     }
 
     /// <summary>The rows of the partitions from <paramref name="low"/> to before <paramref name="high"/> into their table; from any thread.</summary>
@@ -1017,8 +1133,22 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
             int length = Math.Min(Step, _starts[high] - start);
             Span<ColumnBlock> columns = scratch.Rent<ColumnBlock>(_sink.Inputs.Length);
             for (int c = 0; c < columns.Length; c++) columns[c] = _sorted!.Block(c, start, length, scratch);
-            table.Append(columns, length, scratch);
+            table.Append(columns, length, _sink.ReadsOrder ? Places(start, length, scratch) : null, scratch);
         }
+    }
+
+    // The places of rows by partition. Those of a partition are in the order they came: so are the runs they are of.
+    private Int128* Places(int start, int length, BlockScratch scratch)
+    {
+        Int128* places = scratch.RentPointer<Int128>(length);
+        for (int i = 0, run = 0; i < length; i++)
+        {
+            int row = _order.At(start + i);
+            if (row < _runs[run].Row) run = 0; // the next partition
+            while (run + 1 < _runs.Count && _runs[run + 1].Row <= row) run++;
+            places[i] = _runs[run].Place + (row - _runs[run].Row);
+        }
+        return places;
     }
 
     private const int Step = 2048;
@@ -1042,6 +1172,7 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
     public void Dispose()
     {
         _rows.Dispose();
+        _order.Dispose();
         _sorted?.Dispose();
     }
 }

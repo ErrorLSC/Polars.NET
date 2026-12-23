@@ -97,6 +97,36 @@ internal abstract unsafe class CheckedStep(int target, ActiveRows? active, Scala
     }
 }
 
+/// <summary>
+/// The values of a register, given on: a count beside them (another register, of integers; null is 0) outside of the range of
+/// <paramref name="check"/> on one of the rows of <paramref name="active"/> fails the query with the check's own error.
+/// </summary>
+internal sealed unsafe class CountCheckStep(int target, int count, int value, CountCheck check, ActiveRows active) : Step
+{
+    public override IEnumerable<int> Reads => [count, value, .. active.Tests.Select(static t => t.Test)];
+
+    public override int Writes => target;
+
+    public override bool Computes => false;
+
+    /// <summary>Whether every row is checked, whatever is done with it later.</summary>
+    public bool Always => active.Tests.Length == 0;
+
+    public override void Run(Worker worker)
+    {
+        int rows = worker.Length;
+        ColumnBlock counts = BlockKernels.Flatten(worker.Registers[count], StorageType.Int64, worker.Scratch);
+        Span<ulong> failed = worker.Scratch.RentMask(rows);
+        failed.Clear();
+        long most = check.Max?.Value ?? long.MaxValue;
+        for (int i = 0; i < rows; i++) failed[i >> 6] |= (Of(counts, i) is var n && (n < check.Min || n > most) ? 1UL : 0) << (i & 63);
+        if (!Masks.IsZero(failed) && active.TryFind(worker, failed, out int row)) throw (Of(counts, row) < check.Min ? check.TooFew : check.TooMany).ToException();
+        worker.Registers[target] = worker.Registers[value];
+
+        static long Of(in ColumnBlock counts, int row) => counts.Valid == null || (counts.Valid[row >> 6] >> (row & 63) & 1) != 0 ? ((long*)counts.Values)[row] : 0;
+    }
+}
+
 /// <summary>The arithmetic of decimals.</summary>
 internal enum DecimalOp
 {
@@ -239,6 +269,8 @@ internal enum PlainConversion
 
     Negate,
 
+    Abs,
+
     /// <summary>The nearest float.</summary>
     ToSingle,
 
@@ -263,6 +295,7 @@ internal sealed class PlainConversionStep(int target, DecimalOperand source, Pla
             PlainConversion.Same => block,
             PlainConversion.OfIntegers => DecimalBlocks.FromIntegers(block, worker.Scratch),
             PlainConversion.Negate => DecimalBlocks.Negate(ref block, worker.Scratch),
+            PlainConversion.Abs => DecimalBlocks.Abs(ref block, worker.Scratch),
             PlainConversion.ToSingle => DecimalBlocks.ToFloating<float>(ref block, source.Scale, worker.Scratch),
             _ => DecimalBlocks.ToFloating<double>(ref block, source.Scale, worker.Scratch),
         };

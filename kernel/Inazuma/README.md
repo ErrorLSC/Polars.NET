@@ -9,11 +9,12 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   a Project of aggregates (one row), Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
-  digits) and durations, Mean of numbers, the four Min and Max of numbers, dates and times; expressions over them.
+  digits) and durations, Mean of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
+  that are not null) of every type; expressions over them.
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
   expressions that are pieces with `.*` between them, null and NaN tests, conditionals, coalesce, the year of a date or
-  time, a substring counted from the start, booleans as numbers, checked casts under a guard.
+  time, a substring counted from the start, booleans as numbers, checked casts and checked counts under a guard, absolute values.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
   footers say of rows and values for the optimizer.
@@ -65,7 +66,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
   in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are
-  told by it too. A count of distinct values keeps every pair of a group and a value once.
+  told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value.
+* **First and last values** go by places, as groups in order do: that of a row is the number of its morsel and its own in it
+  (`Sazanami/Blocks`' `RowPlaces`). A group keeps the value of its row and whether it is null (`ValueSlots`); its strings
+  are copied, for one of them should not hold a batch.
   Groups come in order of first appearance where the plan asks for it, else in any.
 * **Group keys** are given back as they were compared: 0.0 for -0.0, one NaN for all.
 
@@ -83,6 +87,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Digits are proved when the plan is bound** where they can be: each decimal register knows how many digits its values
   have at most. A cast that changes no value is left out, so a product widened to the places of both operands is the
   product of the unscaled values, and a step that cannot fail needs no guard.
+* **A count that is checked** (`CountCheckStep`) fails with the check's own error. That of a subquery's one row is checked
+  whenever the plan runs: its pipeline is not spared where a join on its way has no rows to match (`Pipeline.ChecksOneRow`).
 * **Constants** (`0.06 - 0.01`, a cast literal, a date moved by an interval) are computed when the plan is bound
   (`Constants`), so that a filter compares with a literal.
 * **Selections.** A filter's rows are compacted at once when that saves work: when values are computed from them next and
@@ -103,8 +109,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * Where a full table is hardly smaller than its rows were, the next ones are not grouped but only partitioned
     (`PartitionedRows`); after a while a table is tried again. One thread sets aside only then: a table that shrinks its
     rows goes on growing.
-  * Groups that must come in order of first appearance are put in it at the end: each thread knows the first row of its
-    groups by the number of the morsel and the place in it, and a merge keeps the lesser.
+  * Groups that must come in order of first appearance are put in it at the end: each thread knows the place of the first row of its
+    groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
   * One thread runs a stage with a limit (it counts rows in order), a distinct that keeps the first of equal rows, and a
     stage over a few rows.
   * The failure of the rows that come first is the query's, whichever thread failed first.

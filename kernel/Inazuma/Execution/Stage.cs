@@ -55,6 +55,12 @@ internal interface IPartialGathering : IGathering
     /// <summary>How many rows it holds the state of, about: those it would give, or more.</summary>
     int Rows { get; }
 
+    /// <summary>The same as a measure of its memory: more where long strings take more than rows of a common size (<see cref="BytesOfARow"/>).</summary>
+    long Held => Rows;
+
+    /// <summary>The bytes of long strings that count as one row held.</summary>
+    const int BytesOfARow = 128;
+
     /// <summary>The rows that come next, up to the next call, are those of morsel <paramref name="number"/>: what the order of all rows is told by. With <paramref name="after"/>: the rest of them, behind those that one took.</summary>
     void Begin(long number, IPartialGathering? after = null) { }
 

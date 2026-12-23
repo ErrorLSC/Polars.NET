@@ -22,13 +22,20 @@ internal sealed partial class ExpressionBinder
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: (IntegerType or FloatType or DoubleType) and var number } } c when TypeOf(c.expr) is BooleanType:
                 return Mapped(e, c.expr, number, node, (target, input) => new BooleanCastStep(target, input, number));
             // Where a guard is not true there is null, and no failure.
-            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow) && guard is not ScalarExpr.Literal:
-            {
-                ScalarExpr always = ScalarExpr.NewLiteral(LiteralValue.NewBool(true));
-                return Bind(ScalarExpr.NewConditional(guard, ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type), ScalarExpr.NewLiteral(LiteralValue.NewNull(type))), node);
-            }
+            case ScalarExpr.Function { func: var f, args: [var value, var guard], returnType: var type } when (f.IsCheckedRescale || f.IsCheckedNarrow) && !IsTrue(guard):
+                return Guarded(guard, type, always => ScalarExpr.NewFunction(f, Microsoft.FSharp.Collections.ListModule.OfArray([value, always]), type));
+            case ScalarExpr.Function { func: { IsAssertCount: true } check, args: [var count, var value, var guard] } when !IsTrue(guard) && TypeOf(value) is { } held:
+                return Guarded(guard, LogicalType.NewArrow(held), always => ScalarExpr.NewFunction(check, Microsoft.FSharp.Collections.ListModule.OfArray([count, value, always]), LogicalType.NewArrow(held)));
             default:
                 return null;
+        }
+
+        static bool IsTrue(ScalarExpr guard) => guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };
+
+        int Guarded(ScalarExpr guard, LogicalType type, Func<ScalarExpr, ScalarExpr> under)
+        {
+            ScalarExpr none = ScalarExpr.NewLiteral(LiteralValue.NewNull(type));
+            return Bind(guard is ScalarExpr.Literal ? none : ScalarExpr.NewConditional(guard, under(ScalarExpr.NewLiteral(LiteralValue.NewBool(true))), none), node);
         }
     }
 

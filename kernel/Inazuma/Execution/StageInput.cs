@@ -205,8 +205,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
 
     private JoinRows Built(int number) => (JoinRows)gathered[number]!.Blocks;
 
-    // Whether a join on the way has no rows on its build side, and needs some: then no row gets through.
-    private bool MeetsNone(int entry) => stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).Table!.Rows == 0);
+    // Whether a join on the way has no rows on its build side, and needs some: then no row gets through. The one row of a subquery is
+    // looked at all the same where it is checked (SEMANTICS.md, No short-circuit).
+    private bool MeetsNone(int entry) => !stage.Pipelines[entry].ChecksOneRow && stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).Table!.Rows == 0);
 
     // The columns a source gives: the numbers of its rows are none of them.
     private static IEnumerable<SourceColumn> Read(Pipeline pipeline) => pipeline.Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);

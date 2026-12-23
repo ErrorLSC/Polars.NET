@@ -162,7 +162,8 @@ public sealed class DecimalTests
                 case 0:
                 {
                     Node operand = Decimal(depth - 1);
-                    return new(ScalarExpr.NewUnary(UnaryOp.Negate, operand.Expr), operand.Type, row => -operand.Number(row));
+                    return random.Next(2) == 0 ? new(ScalarExpr.NewUnary(UnaryOp.Negate, operand.Expr), operand.Type, row => -operand.Number(row))
+                        : new(ScalarExpr.NewUnary(UnaryOp.Abs, operand.Expr), operand.Type, row => operand.Number(row) is { } v ? BigInteger.Abs(v) : null);
                 }
                 case 1 or 2:
                 {
@@ -566,10 +567,11 @@ public sealed class DecimalTests
     {
         MemoryBatchSource source = new("t", new Schema([new Field("d", new Decimal128Type(38, 2), true), new Field("e", new Decimal128Type(38, 2), true), new Field("n", new Decimal128Type(10, -2), true), new Field("b", BooleanType.Default, true)], null), []);
         string[] Refused(ScalarExpr e) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Project(Scan(source), ("x", e)), [SourceBinding.NewTable(source)])).Parts];
-        ScalarExpr d = Col("d"), e = Col("e"), n = Col("n"), absD = ScalarExpr.NewUnary(UnaryOp.Abs, d), absE = ScalarExpr.NewUnary(UnaryOp.Abs, e);
-        Assert.Equal(2, Refused(Bin(BinaryOp.Add, absD, absE)).Length);
-        Assert.Equal(2, Refused(Bin(BinaryOp.Lt, absD, Cast(absE, Type(38, 4), false))).Length);
-        Assert.Single(Refused(ScalarExpr.NewConditional(Bin(BinaryOp.Gt, absD, Dec(1m)), Bin(BinaryOp.Add, d, e), Dec(0m))));
+        ScalarExpr d = Col("d"), e = Col("e"), n = Col("n"), floorD = Floor(d), floorE = Floor(e);
+        static ScalarExpr Floor(ScalarExpr x) => ScalarExpr.NewFunction(ScalarFunction.Floor, ListModule.OfArray([x]), LogicalType.Unknown);
+        Assert.Equal(2, Refused(Bin(BinaryOp.Add, floorD, floorE)).Length);
+        Assert.Equal(2, Refused(Bin(BinaryOp.Lt, floorD, Cast(floorE, Type(38, 4), false))).Length);
+        Assert.Single(Refused(ScalarExpr.NewConditional(Bin(BinaryOp.Gt, floorD, Dec(1m)), Bin(BinaryOp.Add, d, e), Dec(0m))));
         // A negative scale, which nothing computes with.
         ScalarExpr toDouble = ScalarExpr.NewFunction(ScalarFunction.DecimalToFloating, ListModule.OfArray([n]), LogicalTypes.Float64);
         foreach (ScalarExpr scaled in (ScalarExpr[])[ScalarExpr.NewConditional(Col("b"), n, d), ScalarExpr.NewCoalesce(ListModule.OfArray([n, d])), Bin(BinaryOp.Lt, n, d), Bin(BinaryOp.Add, n, d), Cast(n, Type(38, 2), false), toDouble])

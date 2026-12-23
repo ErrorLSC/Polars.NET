@@ -44,6 +44,9 @@ internal sealed record Pipeline(
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 
+    /// <summary>Whether it reads the one row of an aggregation and checks a count there: that is done whenever the plan runs, also when no one gets to see the row.</summary>
+    public bool ChecksOneRow { get; init; }
+
     /// <summary>The stages whose tables it probes.</summary>
     public IEnumerable<int> Tables => Steps.OfType<JoinStep>().Select(static s => s.Table).Concat(Probe is null ? [] : [Probe.Table]);
 

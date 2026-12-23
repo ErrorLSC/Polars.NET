@@ -7,6 +7,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Expressions;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
@@ -81,17 +82,29 @@ public sealed partial class PlanTests
         LogicalSchema schema = SchemaOf(model);
         if (random.Next(8) == 0) return (Agg(AggKind.Len, null), static rows => (uint)rows.Count);
         Func<List<object?[]>, List<object>> Values(ScalarExpr e) => rows => [.. rows.Select(r => IrEvaluator.Eval(e, model.At(r))).OfType<object>()];
-        switch (random.Next(4))
+        switch (random.Next(5))
         {
+            // The first and the last of rows whose order is known.
+            case 4 when model.InOrder:
+            {
+                ScalarExpr any = expressions.Of(model.Columns, depth);
+                bool last = random.Next(2) == 0, nonNull = random.Next(2) == 0;
+                return (Agg(last ? nonNull ? AggKind.LastNonNull : AggKind.Last : nonNull ? AggKind.FirstNonNull : AggKind.First, any), rows =>
+                {
+                    IEnumerable<object?> values = rows.Select(r => IrEvaluator.Eval(any, model.At(r))).Where(v => !nonNull || v is not null);
+                    return last ? values.LastOrDefault() : values.FirstOrDefault();
+                });
+            }
             case 0:
             {
                 ScalarExpr any = expressions.Of(model.Columns, depth);
                 var values = Values(any);
-                int Distinct(List<object?[]> rows) => values(rows).DistinctBy(static v => (object?[])[v], new Keys()).Count();
+                // Null is one of the values.
+                int Distinct(List<object?[]> rows) => values(rows).DistinctBy(static v => (object?[])[v], new Keys()).Count() + (values(rows).Count < rows.Count ? 1 : 0);
                 return random.Next(4) switch
                 {
                     0 => (ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(any), true), rows => (uint)Distinct(rows)),
-                    1 => (ScalarExpr.NewFunction(ScalarFunction.NUnique, ListModule.OfArray([any]), LogicalTypes.UInt32), rows => (uint)(Distinct(rows) + (values(rows).Count < rows.Count ? 1 : 0))),
+                    1 => (ScalarExpr.NewFunction(ScalarFunction.NUnique, ListModule.OfArray([any]), LogicalTypes.UInt32), rows => (uint)Distinct(rows)),
                     _ => (Agg(AggKind.Count, any), rows => (uint)values(rows).Count),
                 };
             }
@@ -123,7 +136,7 @@ public sealed partial class PlanTests
             }
             default:
             {
-                (string Name, LogicalType Type)[] ordered = [.. model.Columns.Where(static c => !c.Type.Equals(LogicalTypes.Boolean) && !c.Type.Equals(LogicalTypes.String))];
+                (string Name, LogicalType Type)[] ordered = [.. model.Columns.Where(static c => !c.Type.Equals(LogicalTypes.Boolean))];
                 LogicalType type = ordered.Length == 0 ? LogicalTypes.Int32 : ordered[random.Next(ordered.Length)].Type;
                 ScalarExpr value = expressions.Of(type, model.Columns, depth);
                 if (IrOps.InferType(schema, value) is LogicalType.Arrow { arrowType: NullType }) value = ScalarExpr.NewCast(value, type, false);
@@ -283,7 +296,7 @@ public sealed partial class PlanTests
         Row[] rows = [.. Enumerable.Range(0, count).Select(i =>
         {
             int key = i < count / 2 ? random.Next(300_000) : random.Next(60_000);
-            return new Row(random.Next(50) == 0 ? null : key, key % 7, null, null, null, key % 3, random.Next(9) == 0 ? null : $"key {key} of the strings", null, null, null, null, random.Next(5));
+            return new Row(random.Next(50) == 0 ? null : key, key % 7, null, null, null, key % 3, random.Next(9) == 0 ? null : $"key {key} of the strings", random.Next(4) == 0 ? null : $"{random.Next(1000):D3}{(random.Next(2) == 0 ? "" : " and some more")}", null, null, null, random.Next(3) == 0 ? null : random.Next(5));
         })];
         List<RecordBatch> batches = Tables.Batches(random, rows);
         try
@@ -293,8 +306,10 @@ public sealed partial class PlanTests
             {
                 foreach (bool inOrder in (bool[])[false, true])
                 {
-                    LogicalPlan plan = GroupBy(Scan(), [("k", Col(text ? "T" : "I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.SumOrNull, Col("M"))), ("m", Agg(AggKind.Max, Col("L"))), ("a", Agg(AggKind.Mean, Col("D"))), ("d", Agg(AggKind.Count, Col("M"), true)), ("c", Agg(AggKind.Count, Col("I")))], null, inOrder);
-                    var expected = rows.GroupBy(r => text ? (object?)r.T : r.I).Select(static g => (Key: g.Key, Values: (object?[])[g.Key, (uint)g.Count(), g.Sum(static r => r.M), g.Max(static r => r.L), g.Average(static r => r.D), (uint)g.Select(static r => r.M).Distinct().Count(), (uint)g.Count(static r => r.I is not null)])).ToList();
+                    LogicalPlan plan = GroupBy(Scan(), [("k", Col(text ? "T" : "I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.SumOrNull, Col("M"))), ("m", Agg(AggKind.Max, Col("L"))), ("a", Agg(AggKind.Mean, Col("D"))), ("d", Agg(AggKind.Count, Col("M"), true)), ("c", Agg(AggKind.Count, Col("I"))),
+                        ("first", Agg(AggKind.First, Col("M"))), ("last", Agg(AggKind.Last, Col("T"))), ("some", Agg(AggKind.LastNonNull, Col("T"))), ("least", Agg(AggKind.Min, Col("V"))), ("most", Agg(AggKind.MaxNanLargest, Col("V")))], null, inOrder);
+                    var expected = rows.GroupBy(r => text ? (object?)r.T : r.I).Select(static g => (Key: g.Key, Values: (object?[])[g.Key, (uint)g.Count(), g.Any(static r => r.M is not null) ? g.Sum(static r => r.M) : null, g.Max(static r => r.L), g.Average(static r => r.D), (uint)g.Select(static r => r.M).Distinct().Count(), (uint)g.Count(static r => r.I is not null),
+                        g.First().M, g.Last().T, g.LastOrDefault(static r => r.T is not null)?.T, g.Min(static r => r.V), g.Max(static r => r.V)])).ToList();
                     List<object?[]> actual = Tables.Run(plan, source, new(Threads: threads));
                     Assert.Equal(expected.Count, actual.Count);
                     Dictionary<object, object?[]> byKey = actual.ToDictionary(static r => r[0] ?? "", static r => r);
@@ -340,6 +355,35 @@ public sealed partial class PlanTests
         });
     }
 
+    /// <summary>The same of long strings kept of each group: what is set aside is measured by them too.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MemoryFollowsTheStringsOfTheGroups(bool least)
+    {
+        Random random = new(20);
+        const int groups = 3000, times = 60, length = 2000;
+        int[] keys = [.. Enumerable.Range(0, groups)];
+        random.Shuffle(keys);
+        string text = new('x', length);
+        // Each key several times among a few: tables that shrink their rows, and copy a string of each group.
+        Row[] rows = [.. keys.Chunk(20).SelectMany(static some => Enumerable.Repeat(some, 6).SelectMany(static k => k)).Select(k => new Row(k, null, null, null, null, null, null, $"{k:D4}{text}", null, null, null, null))];
+        WithRows(random, rows, source =>
+        {
+            Counting many = new(source, times);
+            LogicalPlan plan = GroupBy(Scan(), [("k", Col("I"))], [("s", Agg(least ? AggKind.Min : AggKind.Last, Col("V")))], null, false);
+            NativeMemoryLedger.ResetPeak();
+            long before = NativeMemoryLedger.Bytes;
+            // By their number alone no groups would be condensed.
+            List<object?[]> result = Tables.Run(plan, many, new(Threads: 4, BlockRows: 512, MorselRows: 4096, RowsApart: 500, MostApart: 200_000));
+            Assert.Equal(groups, result.Count);
+            Assert.All(result, static r => Assert.StartsWith($"{r[0]:D4}", (string)r[1]!));
+            // 6 MB of strings, each of the times they come.
+            Assert.InRange(NativeMemoryLedger.Peak - before, 0, 300_000_000);
+            return 0;
+        });
+    }
+
     /// <summary>A few rows of which a join makes millions are grouped as they come, not kept.</summary>
     [Theory]
     [InlineData(1)]
@@ -358,15 +402,128 @@ public sealed partial class PlanTests
         });
     }
 
+    /// <summary>Every type a block holds, the first and the last value of rows with a null in front of or behind some of them.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void FirstAndLast_OfEveryTypeHeld(int threads)
+    {
+        IArrowType[] types =
+        [
+            NullType.Default, BooleanType.Default, Int8Type.Default, UInt16Type.Default, Int32Type.Default, UInt64Type.Default, HalfFloatType.Default, FloatType.Default, DoubleType.Default, Date32Type.Default,
+            Date64Type.Default, new Time32Type(TimeUnit.Second), new TimestampType(TimeUnit.Millisecond, "UTC"), DurationType.Microsecond, new Decimal128Type(20, 3), StringType.Default, BinaryType.Default,
+            StringViewType.Default, BinaryViewType.Default, new FixedSizeBinaryType(5), new FixedSizeBinaryType(16),
+        ];
+        Schema schema = new([new Field("n", Int32Type.Default, false), .. types.Select(static (t, i) => new Field($"c{i}", t, true))], null);
+        using NativeStructBuilder rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
+        const int count = 900;
+        for (int i = 0; i < count; i++)
+        {
+            ((NativeFixedWidthBuilder<int>)rows.Children[0]).Append(i % 3);
+            // Group 0 has a null first and a value last, group 1 the other way round, group 2 only nulls.
+            bool isNull = (i % 3) switch { 0 => i < 450, 1 => i >= 450, _ => true };
+            foreach (NativeColumnBuilder column in rows.Children.AsSpan(1))
+            {
+                if (isNull) column.AppendNull();
+                else column.AppendDefault();
+            }
+        }
+        rows.EndStructs(count);
+        using RecordBatch batch = rows.ExportBatch(schema);
+        MemoryBatchSource source = new("types", schema, [batch]);
+        AggKind[] kinds = [AggKind.First, AggKind.Last, AggKind.FirstNonNull, AggKind.LastNonNull];
+        (string, ScalarExpr)[] all = [.. types.SelectMany((_, t) => kinds.Select((kind, k) => ($"a{t}_{k}", Agg(kind, Col($"c{t}")))))];
+        foreach (bool grouped in (bool[])[true, false])
+        {
+            LogicalPlan plan = grouped ? GroupBy(Scan(source.Schema), [("n", Col("n"))], all) : Project(Scan(source.Schema), all);
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 64, Threads: threads, MorselRows: 128)).Execute();
+            using RecordBatch result = stream.ReadNextRecordBatch()!;
+            Assert.Equal(grouped ? 3 : 1, result.Length);
+            for (int t = 0; t < types.Length; t++)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    IArrowArray column = result.Column((grouped ? 1 : 0) + 4 * t + k);
+                    IArrowType expected = types[t] switch { StringType => StringViewType.Default, BinaryType => BinaryViewType.Default, var other => other };
+                    Assert.True(ValueTypes.Same(expected, column.Data.DataType), $"{types[t].Name} came as {column.Data.DataType.Name}");
+                    // By group: first, last, first with a value, last with one. Ungrouped: the first row has a null, as has the last one.
+                    bool[] isNull = grouped ? k switch { 0 => [true, false, true], 1 => [false, true, true], _ => [false, false, true] } : [k < 2];
+                    for (int g = 0; g < isNull.Length; g++) Assert.True((types[t] is NullType || isNull[g]) == column.IsNull(g), $"{types[t].Name}, {kinds[k]}, group {g}");
+                }
+            }
+            Assert.Null(stream.ReadNextRecordBatch());
+        }
+    }
+
+    private static ScalarExpr CountCheck(ScalarExpr count, ScalarExpr value, QueryError few, QueryError many, long least = 0, long? most = 1, ScalarExpr? guard = null) => ScalarExpr.NewFunction(
+        ScalarFunction.NewAssertCount(new(least, most is { } m ? FSharpOption<long>.Some(m) : FSharpOption<long>.None, few, many)),
+        ListModule.OfArray([count, value, guard ?? Lit(LiteralValue.NewBool(true))]), LogicalType.Unknown);
+
+    [Fact]
+    public void ACountOutOfItsRange_FailsWithItsOwnError()
+    {
+        QueryError few = new(QueryErrorKind.InvalidOperation, "too few"), many = new(QueryErrorKind.ArgumentOutOfRange, "");
+        static Row Of(int? i, long? l) => new(i, l, null, null, null, null, null, null, null, null, null, null);
+        object?[][] Run(ScalarExpr e, params Row[] rows) => [.. WithRows(new Random(11), rows, source => Tables.Run(Project(Scan(), ("x", e)), source, new(BlockRows: 64)))];
+        ScalarExpr one = CountCheck(Agg(AggKind.Len, null), Agg(AggKind.First, Col("L")), few, many, least: 1);
+        Assert.Equal([5L], Run(one, Of(1, 5)).Single());
+        Assert.Equal([null], Run(one, Of(1, null)).Single());
+        Assert.Equal("too few", Assert.Throws<InvalidOperationException>(() => Run(one)).Message);
+        Assert.Equal("index", Assert.Throws<ArgumentOutOfRangeException>(() => Run(one, Of(1, 5), Of(2, 6))).ParamName);
+        // Row by row: null counts as 0; where the guard is not true there is no value, and no failure.
+        ScalarExpr each = CountCheck(Col("L"), Col("I"), few, many, least: 1, most: null, guard: Bin(BinaryOp.Gt, Col("I"), Int(0)));
+        Assert.Equal([[1], [null], [null], [2]], Run(each, Of(1, 1), Of(0, 0), Of(null, null), Of(2, long.MaxValue)));
+        Assert.Equal("too few", Assert.Throws<InvalidOperationException>(() => Run(each, Of(1, 1), Of(2, null))).Message);
+        // What a filter dropped before is not looked at, and what no one reads is not either.
+        LogicalPlan kept = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Gt, Col("L"), Lit(LiteralValue.NewInt64(0)))), ("x", CountCheck(Col("L"), Col("I"), few, many, least: 1, most: null)));
+        Row[] rows = [Of(1, 0), Of(2, 1), Of(3, null)];
+        Assert.Equal([[2]], WithRows(new Random(12), rows, source => Tables.Run(kept, source)));
+        LogicalPlan unread = Project(Project(Scan(), ("x", CountCheck(Col("L"), Col("I"), few, many, least: 1)), ("y", Col("I"))), ("y", Col("y")));
+        Assert.Equal(3, WithRows(new Random(13), rows, source => Tables.Run(unread, source)).Count);
+        foreach (var (kind, message, type) in ((QueryErrorKind, string, Type)[])
+        [
+            (QueryErrorKind.Overflow, "", typeof(OverflowException)), (QueryErrorKind.DivideByZero, "zero", typeof(DivideByZeroException)),
+            (QueryErrorKind.InvalidCast, "cast", typeof(InvalidCastException)), (QueryErrorKind.ArgumentNull, "key", typeof(ArgumentNullException)),
+        ])
+        {
+            Exception error = Assert.Throws(type, () => Run(CountCheck(Col("L"), Col("I"), new(kind, message), many, least: 1), Of(1, 0)));
+            if (message.Length > 0) Assert.Contains(message, error.Message);
+        }
+    }
+
+    /// <summary>The count of a subquery that reads no outer row is checked whenever the plan runs, also beside an outer side without rows (SEMANTICS.md, No short-circuit).</summary>
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 1)]
+    [InlineData(true, 4)]
+    [InlineData(false, 4)]
+    public void ACheckedSubquery_FailsBesideNoRows(bool buildsLeft, int threads)
+    {
+        QueryError many = new(QueryErrorKind.InvalidOperation, "more than one row");
+        LogicalPlan one = Project(Scan(), ("v", CountCheck(Agg(AggKind.Len, null), Agg(AggKind.First, Col("L")), many, many)));
+        LogicalPlan none = LogicalPlan.NewFilter(Project(Scan(), ("I", Col("I"))), Bin(BinaryOp.Gt, Col("I"), Int(1000)));
+        foreach (LogicalPlan plan in (LogicalPlan[])
+        [
+            LogicalPlan.NewJoin(none, one, FSharpList<ScalarExpr>.Empty, FSharpList<ScalarExpr>.Empty, JoinKind.Cross, null, JoinKeyCoalescing.Default, false, false),
+            LogicalPlan.NewJoin(one, none, FSharpList<ScalarExpr>.Empty, FSharpList<ScalarExpr>.Empty, JoinKind.Cross, null, JoinKeyCoalescing.Default, false, false),
+        ])
+        {
+            static Row Of(int i) => new(i, i, null, null, null, null, null, null, null, null, null, null);
+            List<object?[]> Run(params Row[] rows) => WithRows(new Random(14), rows, source => Tables.Run(plan, source, new(Threads: threads, Build: buildsLeft ? JoinSide.Left : JoinSide.Right)));
+            Assert.Empty(Run(Of(1)));
+            Assert.Equal("more than one row", Assert.Throws<InvalidOperationException>(() => Run(Of(1), Of(2))).Message);
+        }
+    }
+
     [Fact]
     public void WhatIsNotAggregated_IsNamed()
     {
         string[] Parts(LogicalPlan plan) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)])).Parts];
         Assert.Equal(["Project: column 'I' beside aggregates: (Sum(col(\"I\")) + col(\"I\"))"], Parts(Project(Scan(), ("x", Bin(BinaryOp.Add, Agg(AggKind.Sum, Col("I")), Col("I"))))));
-        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("first", Agg(AggKind.First, Col("L"))), ("text", Agg(AggKind.Min, Col("T"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
+        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("middle", Agg(AggKind.Median, Col("L"))), ("truth", Agg(AggKind.Min, Col("B"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
         Assert.Equal(3, parts.Length);
-        Assert.StartsWith("GroupBy: First(col(\"L\"))", parts[0]);
-        Assert.StartsWith("GroupBy: Min(col(\"T\"))", parts[1]);
+        Assert.StartsWith("GroupBy: Median(col(\"L\"))", parts[0]);
+        Assert.StartsWith("GroupBy: Min(col(\"B\"))", parts[1]);
         Assert.StartsWith("GroupBy: ", parts[2]);
         // What is above a grouping is looked at too.
         Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("D")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_upper"));

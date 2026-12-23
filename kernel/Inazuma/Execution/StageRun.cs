@@ -28,7 +28,7 @@ internal sealed class StageRun : IDisposable
     private ExceptionDispatchInfo? _failedRead;
     private readonly StopFlag _stop = new();
     private long _most; // the rows one thread's gathering holds before it is looked at
-    private long _held, _mostHeld; // the rows of what is set aside, and how many there may be before it is condensed
+    private long _held, _mostHeld; // what is set aside, in rows (IPartialGathering.Held), and how much there may be before it is condensed
     private long _morsels;
     private long _made; // rows in pieces of theirs, by all threads
     private readonly SharedRows?[] _gathered;
@@ -229,9 +229,9 @@ internal sealed class StageRun : IDisposable
         IPartialGathering next = full.Next();
         next.Begin(lane.Morsel, full);
         lane.Sink = next;
-        long rows = full.Rows;
+        long held = full.Held;
         _full.Add(full);
-        if (Interlocked.Add(ref _held, rows) > Volatile.Read(ref _mostHeld)) Condense();
+        if (Interlocked.Add(ref _held, held) > Volatile.Read(ref _mostHeld)) Condense();
     }
 
     // Much is set aside: what of it is of the same groups becomes one, so that memory follows the groups and not the rows. The other
@@ -249,10 +249,10 @@ internal sealed class StageRun : IDisposable
             if (Volatile.Read(ref _held) <= _mostHeld) return;
             while (_full.TryTake(out IPartialGathering? part)) parts.Add(part);
             if (parts.Count == 0) return;
-            long before = parts.Sum(static p => (long)p.Rows);
+            long before = parts.Sum(static p => p.Held);
             if (parts[0].Condense(parts, _options.Workers, _stop) is not { } condensed) return; // no one wants them
             parts = [.. condensed];
-            long after = parts.Sum(static p => (long)p.Rows);
+            long after = parts.Sum(static p => p.Held);
             // Next when as much again has come: each row is then merged a few times at most.
             Volatile.Write(ref _mostHeld, after + Math.Max(_options.MostApart, after));
             Interlocked.Add(ref _held, after - before);

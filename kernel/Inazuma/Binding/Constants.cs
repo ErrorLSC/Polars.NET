@@ -43,6 +43,8 @@ internal sealed record Constant(IArrowType Type, Int128? Value)
             }
             case ScalarExpr.Unary { op.IsNegate: true } negated:
                 return Of(negated.expr) is { Type: Decimal128Type } operand ? operand with { Value = -operand.Value } : null;
+            case ScalarExpr.Unary { op.IsAbs: true } absolute:
+                return Of(absolute.expr) is { Type: Decimal128Type } signed ? signed with { Value = signed.Value is { } any ? Int128.Abs(any) : null } : null;
             case ScalarExpr.Binary { op: var op } b when op.IsAdd || op.IsSubtract || op.IsMultiply || op.IsDivide:
             {
                 if (Of(b.left) is not { } left || Of(b.right) is not { } right) return null;

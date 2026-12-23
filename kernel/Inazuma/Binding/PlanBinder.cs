@@ -169,6 +169,7 @@ internal sealed class PlanBinder
                 Pipeline pipeline = pipelines[draft];
                 return pipeline with
                 {
+                    ChecksOneRow = draft.Reads?.Sink is AggregateSink { Keys: [] } && pipeline.Steps.Any(static s => s is CountCheckStep { Always: true }),
                     Next = next.TryGetValue(draft, out Draft? taker) ? own.IndexOf(taker) : -1,
                     // Its columns as the pipelines before it give them: those read alone.
                     Columns = pipeline.Enters ? pipeline.Columns : [.. pipeline.Columns.Select(static (c, i) => c with { Ordinal = i })],
@@ -692,7 +693,10 @@ internal sealed class PlanBinder
                     return ScalarExpr.NewColumn(AggregateName(known));
                 }
                 case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
-                    return Map(DistinctOf(values, type));
+                {
+                    ScalarExpr count = Map(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), true));
+                    return type is LogicalType.Arrow ? ScalarExpr.NewCast(count, type, false) : count;
+                }
                 case ScalarExpr.Column c:
                     supported = false;
                     Note($"{node}: column '{c.name}' beside aggregates: {ExactExpressions.Text(expression)}");
@@ -718,14 +722,6 @@ internal sealed class PlanBinder
 
     /// <summary>Whether an aggregate in an expression is one of other rows than its node's (a window's, a subquery's), or orders them.</summary>
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
-
-    /// <summary>The number of distinct values, null as one of them: those that are not null, and 1 where there are more rows than values.</summary>
-    private static ScalarExpr DistinctOf(ScalarExpr values, LogicalType type)
-    {
-        ScalarExpr Count(bool distinct) => ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), distinct);
-        ScalarExpr hasNull = ScalarExpr.NewBinary(BinaryOp.Lt, Count(false), ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false));
-        return ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewCast(Count(true), type, false), ScalarExpr.NewCast(hasNull, type, false));
-    }
 
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
     private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);

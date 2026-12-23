@@ -75,7 +75,7 @@ public sealed class NativeAotTests(PublishedApp app) : IClassFixture<PublishedAp
         Assert.Equal(expected, rows);
         // All queries run but two, which are refused, each part named.
         Assert.Equal(2, expected.Split("does not run this plan").Length - 1);
-        Assert.Contains("MinNanLargest(", expected);
+        Assert.Contains("Std 1(", expected);
         Assert.Contains("to_upper(col(\"Note\"))", expected);
         Assert.Contains("\n2994\ttrue\tconstant text beyond a view\n", expected);
     }
