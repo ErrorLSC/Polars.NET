@@ -279,6 +279,9 @@ internal abstract class NativeMemoryOwner
     /// <summary>Whether the memory was let go of (for tests).</summary>
     internal bool IsFreed => Volatile.Read(ref _freed) != 0;
 
+    /// <summary>Whether someone holds the memory beside the one who asks, who has a reference: if not, only the asker can give the next one.</summary>
+    public bool IsShared => Volatile.Read(ref _buffers) > 1;
+
     public void AddBuffer() => Interlocked.Increment(ref _buffers);
 
     /// <summary>The import is complete: from now on the buffers alone keep the memory.</summary>

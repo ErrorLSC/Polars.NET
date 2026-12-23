@@ -47,9 +47,9 @@ internal static unsafe class TextBlocks
 
     /// <summary>
     /// The strings of <paramref name="pieces"/> of <paramref name="rows"/> rows one behind another, a null one as an empty one: no
-    /// row is null.
+    /// row is null. With <paramref name="room"/> long ones lie there, else in the scratch.
     /// </summary>
-    public static ColumnBlock Concat(ReadOnlySpan<ColumnBlock> pieces, int rows, BlockScratch scratch)
+    public static ColumnBlock Concat(ReadOnlySpan<ColumnBlock> pieces, int rows, BlockScratch scratch, TextRoom? room = null)
     {
         bool constant = true;
         foreach (ref readonly ColumnBlock piece in pieces) constant &= piece.Encoding == BlockEncoding.Constant;
@@ -74,10 +74,10 @@ internal static unsafe class TextBlocks
         }
         long total = 0;
         for (int row = 0; row < length; row++) total += sizes[row] > BytesTests.MaxInline ? sizes[row] : 0;
-        ColumnBlock result = Written(length, total, scratch);
+        if (constant || total == 0) room = null;
+        ColumnBlock result = Written(length, total, scratch, room, out int used);
         byte* bytes = result.Buffers->Pointer;
         UInt128* target = (UInt128*)result.Values;
-        int used = 0;
         for (int row = 0; row < length; row++)
         {
             int size = (int)sizes[row];
@@ -101,33 +101,37 @@ internal static unsafe class TextBlocks
             if (size <= BytesTests.MaxInline) *(int*)(target + row) = size;
             else SetLong((int*)(target + row), bytes, ref used, size);
         }
+        if (room is not null) *result.Buffers = room.End(used);
         return constant ? Constant(result, rows) : result;
     }
 
-    /// <summary>Each string in upper case, or in <paramref name="lower"/> case, as .NET's invariant culture has it: a character for a character. Bytes that are not UTF-8 stay.</summary>
-    public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch)
+    /// <summary>
+    /// Each string in upper case, or in <paramref name="lower"/> case, as .NET's invariant culture has it: a character for a character. Bytes that are not UTF-8 stay. With
+    /// <paramref name="room"/> long ones lie there, else in the scratch.
+    /// </summary>
+    public static ColumnBlock Cased(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? room = null)
     {
         ColumnBlock given = texts;
         if (texts.Encoding == BlockEncoding.Constant)
         {
             given.Length = 1;
-            return Constant(Flat(given, lower, scratch), texts.Length);
+            return Constant(Flat(given, lower, scratch, null), texts.Length);
         }
-        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Flat(given, lower, scratch);
+        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Flat(given, lower, scratch, room);
         // Each entry once. The rows are given flat: a dictionary of other entries would want a number of its own for every block.
         given.Entries = scratch.RentPointer<ColumnBlock>(1);
-        *given.Entries = Flat(*texts.Entries, lower, scratch);
+        *given.Entries = Flat(*texts.Entries, lower, scratch, room);
         return BlockKernels.Flatten(given, StorageType.Views, scratch);
     }
 
-    private static ColumnBlock Flat(in ColumnBlock texts, bool lower, BlockScratch scratch)
+    private static ColumnBlock Flat(in ColumnBlock texts, bool lower, BlockScratch scratch, TextRoom? shared)
     {
         ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
         long total = 0;
         for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? ((int*)flat.Values)[(long)row * 4] : 0;
-        ColumnBlock result = Written(flat.Length, total + total / 2, scratch); // of two bytes a character may become one of three
+        ColumnBlock result = Written(flat.Length, total + total / 2, scratch, shared, out int used); // of two bytes a character may become one of three
         result.Valid = flat.Valid;
-        int room = (int)result.Buffers->Length, used = 0;
+        int room = (int)result.Buffers->Length;
         byte* bytes = result.Buffers->Pointer;
         UInt128* target = (UInt128*)result.Values;
         Vector128<byte> first = Vector128.Create(lower ? (byte)'A' : (byte)'a'), last = Vector128.Create((byte)25), bit = Vector128.Create((byte)0x20);
@@ -157,6 +161,7 @@ internal static unsafe class TextBlocks
             to[..written].CopyTo(new((byte*)(target + row) + 4, written));
             *(int*)(target + row) = written;
         }
+        if (shared is not null) *result.Buffers = shared.End(used);
         return result;
     }
 
@@ -178,13 +183,19 @@ internal static unsafe class TextBlocks
         return written;
     }
 
-    /// <summary>Views to be written, over one buffer of <paramref name="bytes"/> bytes; behind both there is room for a short string more.</summary>
-    private static ColumnBlock Written(int rows, long bytes, BlockScratch scratch)
+    /// <summary>
+    /// Views to be written, over one buffer with <paramref name="bytes"/> bytes to write from <paramref name="start"/> on, in <paramref name="room"/> or the scratch; behind both there is room for a short string more.
+    /// </summary>
+    private static ColumnBlock Written(int rows, long bytes, BlockScratch scratch, TextRoom? room, out int start)
     {
         if (bytes > int.MaxValue - BytesTests.MaxInline) throw new NotSupportedException($"{bytes} bytes of strings made of {rows} rows are more than a block holds (2 GB).");
         ColumnBlock result = ColumnBlock.Flat(StorageType.Views, scratch.RentPointer<UInt128>(rows + 1), null, rows);
         result.Buffers = scratch.RentPointer<BytesBuffer>(1);
-        *result.Buffers = new(scratch.RentPointer<byte>((int)bytes + BytesTests.MaxInline), bytes);
+        byte* memory;
+        start = 0;
+        if (room is null) memory = scratch.RentPointer<byte>((int)bytes + BytesTests.MaxInline);
+        else room.Begin((int)bytes + BytesTests.MaxInline, out memory, out start);
+        *result.Buffers = new(memory, start + bytes);
         result.BufferCount = 1;
         return result;
     }

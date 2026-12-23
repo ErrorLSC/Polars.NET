@@ -11,6 +11,12 @@ internal interface IRowBlocks : IDisposable
 
     /// <summary><paramref name="length"/> rows of column <paramref name="column"/> from <paramref name="start"/> on, all of one piece (<see cref="EndOfPiece"/>), valid until the scratch is reset.</summary>
     ColumnBlock Block(int column, int start, int length, BlockScratch scratch);
+
+    /// <summary>The same of several columns at once, into <paramref name="blocks"/>: less work where the values of a row lie together.</summary>
+    void Blocks(ReadOnlySpan<int> columns, int start, int length, BlockScratch scratch, Span<ColumnBlock> blocks)
+    {
+        for (int c = 0; c < columns.Length; c++) blocks[c] = Block(columns[c], start, length, scratch);
+    }
 }
 
 /// <summary>What takes rows as blocks, a run after another; the memory of the blocks is not its own.</summary>

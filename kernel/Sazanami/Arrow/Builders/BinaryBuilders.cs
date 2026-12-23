@@ -281,7 +281,12 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(length, int.MaxValue);
-        if (SharedAt(pointer, length) is >= 0 and var known) return known;
+        if (_sharedAt is not null && _sharedAt.TryGetValue((nint)pointer, out int known))
+        {
+            // The same memory, held already, of which more was written since.
+            if (_buffers[known].Length < length) _buffers[known] = _buffers[known] with { Length = length };
+            return known;
+        }
         _buffers.Add(((nint)pointer, length, owner));
         owner.AddBuffer();
         (_sharedAt ??= [])[(nint)pointer] = _buffers.Count - 1;
@@ -552,10 +557,13 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     }
 
     /// <summary>
-    /// The most buffers a column shares through <c>AppendViews</c>: each costs whoever takes the batch about 0.1 µs,
-    /// and more of them come of batches of which little was kept.
+    /// The buffers a column of few rows shares through <c>AppendViews</c> at most: each costs whoever takes the batch about
+    /// 0.1 µs, and more of them come of batches of which little was kept. One of many rows shares one for every
+    /// <see cref="RowsOfShared"/>, up to <see cref="MostShared"/>: their strings cost more to copy.
     /// </summary>
-    private const int MostShared = 100;
+    private const int FewShared = 100;
+
+    private const int MostShared = 1024, RowsOfShared = 8;
 
     // The bits of an inline view of each length, two words each: what lies past the string is not its own.
     private static ReadOnlySpan<ulong> InlineBits =>
@@ -595,7 +603,7 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     private void AppendViews(Int128* from, Int128* to, int count, Kernels.SlotMask mask, ReadOnlySpan<BytesBuffer> buffers, bool share)
     {
         const int Unknown = -2, Copied = -1;
-        Span<int> targets = buffers.Length <= 128 ? stackalloc int[128] : new int[buffers.Length];
+        Span<int> targets = buffers.Length <= MostShared ? stackalloc int[MostShared] : new int[buffers.Length]; // 4 KB, not zeroed, for a block of rows
         targets = targets[..buffers.Length];
         targets.Fill(Unknown);
         // The shared buffer of the value before, its length and its number here: mostly the next value's too.
@@ -645,10 +653,13 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
         if (mask.IsEmpty) MarkValid(count);
         else MarkMask(mask);
 
+        int Room() => (int)Math.Clamp((Length + count) / RowsOfShared, FewShared, MostShared);
+
         int Target(in BytesBuffer buffer, bool share)
         {
             if (SharedAt(buffer.Pointer, buffer.Length) is >= 0 and var known) return known;
-            return share && (_sharedAt?.Count ?? 0) < MostShared && buffer.Length <= int.MaxValue && buffer.Owner is { } owner ? AddShared(owner, buffer.Pointer, buffer.Length) : Copied;
+            if (_sharedAt is not null && _sharedAt.ContainsKey((nint)buffer.Pointer) && buffer.Length <= int.MaxValue && buffer.Owner is { } holder) return AddShared(holder, buffer.Pointer, buffer.Length);
+            return share && (_sharedAt?.Count ?? 0) < Room() && buffer.Length <= int.MaxValue && buffer.Owner is { } owner ? AddShared(owner, buffer.Pointer, buffer.Length) : Copied;
         }
     }
 

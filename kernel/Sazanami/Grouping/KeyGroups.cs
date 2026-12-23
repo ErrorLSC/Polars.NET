@@ -66,6 +66,9 @@ internal sealed partial class KeyGroups : IDisposable
         EmptyTable(1024);
     }
 
+    /// <summary>The key columns.</summary>
+    public int KeyCount => _stored.Length;
+
     /// <summary>The distinct keys seen so far, over all batches (the next new key gets this id).</summary>
     public int Count { get; private set; }
 

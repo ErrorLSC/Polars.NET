@@ -21,6 +21,8 @@ kernel that must handle offsets, dictionaries and constants itself.
 | Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots` |
 | The first or the last row of each group, whatever the order blocks come in | `RowPlaces` |
 | Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |
+| Many rows taken in an order of their own, of several columns | `InterleavedRows` (`MayPay`, `AreScattered`, `Take`); of few rows or columns `BlockKernels.Take` |
+| Memory for the long strings a kernel makes, which a result can hold | `TextRoom` |
 | Blocks gathered into Arrow batches of a schema | `BlockAppender` (`Append`, `Take`) |
 
 ## ColumnBlock
@@ -51,4 +53,7 @@ kernel that must handle offsets, dictionaries and constants itself.
   buffer (native memory read through `ArrowBlocks` with `views: true`; none for literals, scratch and managed memory),
   and it stays with the buffer through `Flatten`, `Compact` and `Choose`. The appender takes a reference as it appends,
   so the source may be disposed right after. One reference holds the **whole** source batch, all columns: the caller
-  says whether the rows are worth that (`share`); else their strings are copied.
+  says whether the rows are worth that (`share`); else their strings are copied. A column shares a number of buffers that grows with its rows.
+* **`TextRoom`** goes on behind the strings of the blocks before while a result holds them, and writes over them when none does. The buffer it gives is the same memory each time,
+  and longer: a column has it once.
+* **`InterleavedRows`** holds nothing of the columns it was made from but the data buffers of long strings, by a reference to each owner.
