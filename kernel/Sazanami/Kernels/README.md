@@ -16,6 +16,7 @@ comparison of your own.
 | The values of the slots a keep mask selects, packed in order (row filtering, in decoding and after) | `MaskCompact` (`Values<T>`, `Values` of any byte width, `Bits`) |
 | The least and greatest of a run of integers or floats, for statistics | `MinMax` (`Integers`, `Floating`) |
 | The prefix each string shares with the one before it; whether neighbours are in order | `AdjacentBytes` (`Prefixes`, `Order`, `CommonPrefix`, `Compare`) |
+| Of 64-bit words the bits a mask names, moved together in their order (keys that differ in few bits: digits as text) | `BitGather` (`Of`, `InPlace`) |
 | A short byte string copied without a call per value | `ShortCopy.Copy` (up to `MaxInline` bytes inline) |
 | An offset added to every int; the largest int read as unsigned; the n-th zero byte | `VectorKernels` (`AddInPlace`, `MaxUnsigned`, `IndexOfNthZero`) |
 | Guids (16 bytes in .NET order) as bytes that order as `Guid.CompareTo`, and back | `GuidOrder.Keys` |

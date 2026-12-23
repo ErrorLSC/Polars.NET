@@ -21,6 +21,7 @@ check, a sampler of range boundaries or a counting sort of your own.
 | Liquid clustering: Hilbert keys, bucket boundaries from a sample, each row's bucket | `ClusteringKeys.HilbertKeys` / `BucketBoundaries` / `Buckets` / `Bucket` |
 | A range id spread over a number of bits; the bits a range id takes | `ClusteringKeys.Scaled` / `BitsFor` |
 | The order of rows by several keys, or its first rows, by several threads | `RowSort.Order` |
+| A bound for the first rows of a sort that several threads look for | `FirstImages`, over the numbers `OrderedPrefix.Write` gives a block's values (`Value`: back) |
 | Rows in partitions, each in an order of its own, and where partitions and tied rows begin | `RowSort.Partition` (read through `Windowing.RowPartitions`) |
 | Rows put in group order from dense group ids (stable, no comparisons) | `CountingSort.Permutation` |
 | 64-bit hashes sorted and deduplicated by buckets of their top 16 bits | `HashKeys` (`Bucket`, `SortDistinct`) |
@@ -68,12 +69,12 @@ A `SortKey(Descending, NullsFirst)` gives each key its direction and where its n
 
 * **`RowSort.Order(keys, orders, rows, order, threads)`** writes the numbers of the rows in order, ties as they came; as many
   as there are places, the first ones. It says when they came in order. Keys become numbers of the bits they need and are packed into 64; a radix sort of those does the
-  work, in parts cut by sampled bounds where there are many rows. Bits that are the same in all values of a key take no room, and long
-  strings of few distinct values become their ranks. Values are compared only among rows whose numbers are equal and do not
+  work, in parts cut by sampled bounds where there are many rows. Bits that are the same in all values of a key take no room (digits as text: 4 of each 8), and values
+  that are few, though many rows have them, become their ranks where they are long strings or leave no room for the next key. Values are compared only among rows whose numbers are equal and do not
   say all, from the first key on that is not all in them. A key that is not all in its number ends the packing: one behind it would be looked at too early.
 * **`RowSort.Partition(keys, partitionBy, orders, rows, order, breaks, threads)`** needs no order of the partitions, only that their rows
   come together: where the first `partitionBy` keys do not go into the number whole, or leave no room for those behind them,
-  they are replaced by dense ids, unless most rows seem to have a partition of their own. What begins at each place is read off the sorted numbers.
+  they are replaced by dense ids, unless most rows seem to have a partition of their own. Many partitions of like size go into parts by a hash, few or uneven ones by the bounds. What begins at each place is read off the sorted numbers.
 
 ## Counting sorts
 

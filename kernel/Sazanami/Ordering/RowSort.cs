@@ -1,13 +1,14 @@
-using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Grouping;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Sazanami.Ordering;
 
@@ -17,8 +18,8 @@ namespace Kaminari.Sazanami.Ordering;
 /// number does not hold all of a row's keys (long strings, keys of many bits).
 /// </summary>
 /// <remarks>
-/// A key takes the bits its values need between the least and the greatest; strings first lose the bytes all of them begin with, and long
-/// ones that are few become their ranks. The first key that does not fit, or whose values are longer than a number, gives its upper bits, and the ones behind it none. Many rows are cut into parts by bounds drawn from a sample, each
+/// A key takes the bits its values need between the least and the greatest; strings first lose the bytes all of them begin with, bits in between that are the same in all are left out, and values
+/// that are few become their ranks where they would take many bits, or are longer than a number. The first key that does not fit, or whose values are longer than a number, gives its upper bits, and the ones behind it none. Many rows are cut into parts by bounds drawn from a sample, each
 /// sorted by one thread in its cache. Which rows come first when only some are asked for is known once the parts before
 /// theirs are counted: the others are not sorted.
 /// </remarks>
@@ -33,8 +34,20 @@ internal static unsafe class RowSort
     /// <summary>Below this many rows of a part comparing words is faster than counting digits.</summary>
     private const int FewRows = 128;
 
-    /// <summary>The most distinct strings that become ranks, and the rows at the start that tell whether there may be so few.</summary>
-    private const int MostRanks = 4096, ProbedRows = 2048;
+    /// <summary>
+    /// The most distinct values that become ranks, and the rows at the start of a large table that tell whether there may be so few: of as many
+    /// values, equally frequent, a sixteenth of those rows has one that came before.
+    /// </summary>
+    private const int MostRanks = 65536, ProbedRows = 8192;
+
+    /// <summary>The same of a table that is not many times as large, or where any number of values will do: half of them must have come before, for a hash table of nearly as many values as rows does not pay.</summary>
+    private const int FewProbedRows = 2048;
+
+    /// <summary>The bits above which a key's values become ranks where they are few and another key comes behind it: it leaves no room for that one.</summary>
+    private const int WideBits = 40;
+
+    /// <summary>The bits of a key that must be the same in all rows for it to be worth leaving them out: a pass over the rows.</summary>
+    private const int WorthLeavingOut = 4;
 
     /// <summary>The longest strings that become ranks: the distinct ones are copied, a chunk of rows by each thread before it knows that they are many.</summary>
     private const int LongestRanked = 128;
@@ -125,6 +138,8 @@ internal static unsafe class RowSort
     {
         public bool Wanted => at != null;
 
+        public int OrderBits => orderBits;
+
         public void First() => *at = NewPartition;
 
         /// <summary>By the bits in which the word of a row differs from that of the one before.</summary>
@@ -214,7 +229,7 @@ internal static unsafe class RowSort
             if (k == partitionBy) ofPartition = used;
             IArrowArray key = keys[k];
             SortKey direction = orders[k];
-            bool all = Images(key, rows, image, threads, out ulong least, out ulong greatest, out int idle);
+            bool all = Images(key, isLast: k == keys.Length - 1, rows, image, threads, out ulong least, out ulong greatest, out int idle);
             bool nulls = key.NullCount > 0;
             if (nulls && greatest - least >> idle == ulong.MaxValue)
             {
@@ -265,11 +280,11 @@ internal static unsafe class RowSort
         WorkGroup.For(0, (int)(((long)rows + ChunkRows - 1) / ChunkRows), threads, c => body(c * ChunkRows, (int)Math.Min(rows, (c + 1L) * ChunkRows)));
 
     /// <summary>Numbers that sort as the values of <paramref name="key"/> do, with the least and the greatest of them and how many of their lowest bits are the same in all (of rows without a value: any number, not counted); whether equal ones are equal values.</summary>
-    private static bool Images(IArrowArray key, int rows, ulong* images, int threads, out ulong least, out ulong greatest, out int idle)
+    private static bool Images(IArrowArray key, bool isLast, int rows, ulong* images, int threads, out ulong least, out ulong greatest, out int idle)
     {
-        bool whole = true;
+        bool whole = true, ranked = true;
         IArrowType type = key.Data.DataType;
-        if (key is BinaryViewArray or BinaryArray or LargeBinaryArray) whole = Bytes(key, rows, images, threads);
+        if (key is BinaryViewArray or BinaryArray or LargeBinaryArray) whole = Bytes(key, rows, images, threads, out ranked);
         else if (type is Decimal128Type) whole = Decimals(key, rows, images, threads);
         else
         {
@@ -300,6 +315,17 @@ internal static unsafe class RowSort
         });
         idle = differ == 0 ? 0 : BitOperations.TrailingZeroCount(differ);
         (least, greatest) = low > high ? (0, 0) : (low, high); // nulls alone
+        int bits = 64 - BitOperations.LeadingZeroCount(greatest - least >> idle), held = BitOperations.PopCount(differ);
+        if (ranked && (!whole || !isLast && Math.Min(bits, held) > WideBits) && Ranks(key, whole, rows, images, threads) is { } count)
+        {
+            (least, greatest, idle) = (0, (ulong)count - 1, 0);
+            return true;
+        }
+        if (held + WorthLeavingOut > bits) return whole;
+        // Bits in between that are the same in all: of digits as text one half.
+        BitGather varying = new(differ);
+        Each(rows, threads, (start, end) => varying.InPlace(new(images + start, end - start)));
+        (least, greatest, idle) = (varying.Of(least), varying.Of(greatest), 0);
         return whole;
     }
 
@@ -331,81 +357,144 @@ internal static unsafe class RowSort
     }
 
     // Eight bytes behind those that all have in common; they are all there is where the values have one length and end with them.
-    private static bool Bytes(IArrowArray key, int rows, ulong* images, int threads)
+    private static bool Bytes(IArrowArray key, int rows, ulong* images, int threads, out bool ranked)
     {
+        if (key is LargeBinaryArray) return Bytes(new ArrayTexts(key), rows, images, threads, out ranked);
+        using ArrowBlocks blocks = new();
+        using BlockScratch scratch = new();
+        blocks.Open([key]);
+        return Bytes(new BlockTexts(blocks.Block(0, 0, rows, scratch)), rows, images, threads, out ranked);
+    }
+
+    /// <summary>Strings by row (a type of its own for each layout: they are read in the innermost loops).</summary>
+    private interface ITexts
+    {
+        bool IsNull(int row);
+
+        ReadOnlySpan<byte> this[int row] { get; }
+    }
+
+    private readonly struct BlockTexts(ColumnBlock block) : ITexts
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsNull(int row) => block.Valid != null && (block.Valid[row >> 6] >> (row & 63) & 1) == 0;
+
+        public ReadOnlySpan<byte> this[int row]
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => block.Bytes(row);
+        }
+    }
+
+    private readonly struct ArrayTexts(IArrowArray array) : ITexts
+    {
+        public bool IsNull(int row) => array.IsNull(row);
+
+        public ReadOnlySpan<byte> this[int row] => ArrowBytes.Of(array, row);
+    }
+
+    // `ranked`: whether they are short enough to become ranks.
+    private static bool Bytes<T>(T texts, int rows, ulong* images, int threads, out bool ranked) where T : struct, ITexts
+    {
+        ranked = false;
         int first = 0;
-        while (first < rows && key.IsNull(first)) first++;
+        while (first < rows && texts.IsNull(first)) first++;
         if (first == rows) return true;
-        byte[] model = ArrowBytes.Of(key, first).ToArray(); // one value of a sort
+        byte[] model = texts[first].ToArray(); // one value of a sort
+        // What some of them have in common is mostly what all have: the images are made of what is behind that at once, and again where it was too much.
         int common = model.Length, longest = 0;
+        for (int s = 0; s < 64; s++)
+        {
+            int row = (int)((long)rows * s / 64);
+            if (!texts.IsNull(row)) common = texts[row].CommonPrefixLength(model.AsSpan(0, common));
+        }
         bool oneLength = true;
         object merging = new();
-        Each(rows, threads, (start, end) =>
+        for (int assumed = -1; assumed != common;)
         {
-            int own = model.Length, most = 0;
-            bool same = true;
+            assumed = common;
+            Each(rows, threads, (start, end) =>
+            {
+                Write(texts, model, start, end, images, out int own, out int most, out bool same);
+                lock (merging) (common, oneLength, longest) = (Math.Min(common, own), oneLength & same, Math.Max(longest, most));
+            });
+        }
+        ranked = longest <= LongestRanked;
+        return oneLength && model.Length - common <= 8;
+
+        // The images of some rows behind what is assumed; how much they have in common with the first value (at most that), the longest one, and whether all are as long.
+        void Write(T texts, ReadOnlySpan<byte> model, int start, int end, ulong* images, out int own, out int most, out bool same)
+        {
+            own = common;
+            (most, same) = (0, true);
+            ReadOnlySpan<byte> begin = model[..own];
+            ulong beginning = OrderedPrefix.OfBytes(begin);
+            int others = own > 8 ? 0 : 64 - 8 * own; // the bits of the first eight bytes that are not all of what they begin with
             for (int i = start; i < end; i++)
             {
-                if (key.IsNull(i)) continue;
-                ReadOnlySpan<byte> value = ArrowBytes.Of(key, i);
-                own = value.CommonPrefixLength(model.AsSpan(0, own));
+                if (texts.IsNull(i))
+                {
+                    images[i] = 0;
+                    continue;
+                }
+                ReadOnlySpan<byte> value = texts[i];
                 same &= value.Length == model.Length;
                 most = Math.Max(most, value.Length);
-            }
-            lock (merging) (common, oneLength, longest) = (Math.Min(common, own), oneLength & same, Math.Max(longest, most));
-        });
-        Each(rows, threads, (start, end) =>
-        {
-            Span<byte> last = stackalloc byte[8];
-            for (int i = start; i < end; i++)
-            {
-                images[i] = 0;
-                if (key.IsNull(i)) continue;
-                ReadOnlySpan<byte> rest = ArrowBytes.Of(key, i)[common..];
-                if (rest.Length >= 8) images[i] = BinaryPrimitives.ReadUInt64BigEndian(rest);
-                else
+                if (own > 0 && (value.Length < own || (OrderedPrefix.OfBytes(value) ^ beginning) >> others != 0 || own > 8 && !value[8..].StartsWith(begin[8..])))
                 {
-                    last.Clear();
-                    rest.CopyTo(last);
-                    images[i] = BinaryPrimitives.ReadUInt64BigEndian(last);
+                    own = value.CommonPrefixLength(model[..own]);
+                    begin = model[..own];
+                    beginning = OrderedPrefix.OfBytes(begin);
+                    others = own > 8 ? 0 : 64 - 8 * own;
                 }
+                images[i] = OrderedPrefix.OfBytes(value[own..]);
             }
-        });
-        return oneLength && model.Length - common <= 8 || longest <= LongestRanked && Ranks(key, rows, images, threads);
+        }
     }
 
     /// <summary>
-    /// Strings as their places among the distinct ones, where those are few: they then take few bits, and none is compared once
-    /// the rows are sorted. False, and nothing written, where they are many: the first rows tell most such columns.
+    /// Values as their places among the distinct ones, where those are few: they then take few bits, and none is compared once
+    /// the rows are sorted. How many there are; null, and the images as they were, where they are many: the first rows tell most such columns.
     /// </summary>
-    private static bool Ranks(IArrowArray key, int rows, ulong* images, int threads)
+    /// <param name="key">The values.</param>
+    /// <param name="whole">Whether those of one image are equal.</param>
+    /// <param name="rows">How many.</param>
+    /// <param name="images">Their images, which become the places.</param>
+    /// <param name="threads">The threads at work.</param>
+    private static int? Ranks(IArrowArray key, bool whole, int rows, ulong* images, int threads)
     {
         using NativeArray<int> ids = new(rows); // of each row
         int* idOf = ids.Pointer;
-        if (Distinct([key], rows, idOf, MostRanks, threads) is not { } rowOf) return false;
+        if (Distinct([key], rows, idOf, MostRanks, threads) is not { } rowOf) return null;
+        ArrowOrder.Column[] column = ArrowOrder.Columns([new OrderColumn(key)]);
         int[] sorted = [.. Enumerable.Range(0, rowOf.Count)];
-        System.Array.Sort(sorted, (x, y) => ArrowBytes.Of(key, rowOf[x]).SequenceCompareTo(ArrowBytes.Of(key, rowOf[y]))); // a null's place counts nowhere
+        System.Array.Sort(sorted, (x, y) => // a null's place counts nowhere
+        {
+            int order = images[rowOf[x]].CompareTo(images[rowOf[y]]);
+            return order != 0 || whole ? order : ArrowOrder.Compare(column[0], rowOf[x], column[0], rowOf[y], default);
+        });
         ulong[] ranks = new ulong[sorted.Length];
         for (int rank = 0; rank < sorted.Length; rank++) ranks[sorted[rank]] = (ulong)rank;
         Each(rows, threads, (start, end) =>
         {
             for (int i = start; i < end; i++) images[i] = ranks[idOf[i]];
         });
-        return true;
+        return sorted.Length;
     }
 
     /// <summary>
     /// The rows' distinct keys, numbered (<paramref name="idOf"/>), and a row of each; null where there are more than
-    /// <paramref name="most"/>, or most of the first rows have one of their own: those tell most such columns.
+    /// <paramref name="most"/>, or the first rows seldom repeat one: those tell most such columns.
     /// </summary>
     private static List<int>? Distinct(IArrowArray[] keys, int rows, int* idOf, int most, int threads)
     {
         if (rows < FewRows) return null;
-        int probed = Math.Min(rows, ProbedRows);
+        bool large = rows >= 8 * ProbedRows && most < int.MaxValue;
+        int probed = large ? ProbedRows : Math.Min(rows, FewProbedRows);
         using (KeyGroups first = new(keys.Length))
         using (NativeArray<int> groups = new(probed), firsts = new(probed))
         {
-            if (Group(first, 0, probed, groups, firsts) > probed / 2) return null;
+            if (Group(first, 0, probed, groups, firsts) > (large ? probed - probed / 16 : probed / 2)) return null;
         }
         using KeyGroups all = new(keys.Length);
         List<int> rowOf = [];
@@ -497,7 +586,9 @@ internal static unsafe class RowSort
             Begin(0);
             return;
         }
-        ulong[] bounds = Bounds(words, rows);
+        ulong[] sample = Sample(words, rows), bounds = Bounds(sample);
+        int below = breaks.OrderBits;
+        bool scatters = breaks.Wanted && below < bits && Scatters(sample, below);
         int chunks = (int)(((long)rows + ChunkRows - 1) / ChunkRows);
         using NativeArray<int> counts = new(chunks * Parts);
         using NativeArray<byte> partOf = new(rows);
@@ -507,6 +598,16 @@ internal static unsafe class RowSort
         {
             int* own = count + start / ChunkRows * Parts;
             new Span<int>(own, Parts).Clear();
+            if (scatters)
+            {
+                for (int i = start; i < end; i++)
+                {
+                    byte part = PartOf(words[i] >> below);
+                    parts[i] = part;
+                    own[part]++;
+                }
+                return;
+            }
             fixed (ulong* bound = bounds)
             {
                 for (int i = start; i < end; i++)
@@ -584,18 +685,37 @@ internal static unsafe class RowSort
         }
     }
 
-    /// <summary>Bounds that cut the words into <see cref="Parts"/> of about equal size, by a sample; the last is above every part's start.</summary>
-    private static ulong[] Bounds(ulong* words, int rows)
+    private const int SampledOfPart = 16;
+
+    /// <summary>Some of the words, evenly spread, each at a place of its stretch that differs from the others'.</summary>
+    private static ulong[] Sample(ulong* words, int rows)
     {
-        const int PerPart = 16;
-        ulong[] sample = new ulong[Parts * PerPart];
-        // Evenly spread, each at a place of its stretch that differs from the others'.
+        ulong[] sample = new ulong[Parts * SampledOfPart];
         for (int s = 0; s < sample.Length; s++) sample[s] = words[(int)(((ulong)s * 0x9E37_79B9UL % 1024 + (ulong)s * 1024) * (ulong)rows / ((ulong)sample.Length * 1024))];
+        return sample;
+    }
+
+    /// <summary>Bounds that cut the words into <see cref="Parts"/> of about equal size, by a sample; the last is above every part's start.</summary>
+    private static ulong[] Bounds(ulong[] sample)
+    {
         System.Array.Sort(sample);
         ulong[] bounds = new ulong[Parts];
-        for (int p = 1; p < Parts; p++) bounds[p - 1] = sample[p * PerPart];
+        for (int p = 1; p < Parts; p++) bounds[p - 1] = sample[p * SampledOfPart];
         bounds[Parts - 1] = ulong.MaxValue;
         return bounds;
+    }
+
+    /// <summary>The part of a partition's rows where the partitions may lie in any order: no bounds are searched.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte PartOf(ulong partition) => (byte)(partition * 0x9E37_79B9_7F4A_7C15UL >> (64 - PartBits));
+
+    /// <summary>Whether that makes parts of about equal size: not where partitions are few, or some large.</summary>
+    private static bool Scatters(ulong[] sample, int orderBits)
+    {
+        Span<int> counts = stackalloc int[Parts]; // 1 KB, once for a sort
+        counts.Clear();
+        foreach (ulong word in sample) counts[PartOf(word >> orderBits)]++;
+        return counts.IndexOfAnyExceptInRange(0, 3 * SampledOfPart) < 0;
     }
 
     /// <summary>Sorts by the words, equal ones as they lie, a digit of 8 bits at a time from the lowest on; where the result is: one of the two.</summary>

@@ -14,6 +14,7 @@ place. Look here before walking sorted rows partition by partition.
 | An aggregate over such a frame; its size, its first or last row | `WindowFolds.Run` with the frames; `RowFrames.Sizes`, `Edges` |
 | Sums, means, extremes, counts; the first or last row, that of the least or greatest string | `IntegerSum`, `RealSum`, `DecimalSum`, `Extreme`, `ValueCount`, `RowOf`, `TextExtreme` |
 | Ranks, row numbers, sizes of frames; which row is some places before | `WindowRanks` |
+| Which rows of a block may still be among the first ones of their partition, before the rows are gathered (a rank with an upper bound) | `LeadingRows` |
 | The results read as column blocks | `WindowColumn`: `ValuesColumn` (values), `RowsColumn` (another row's value, by its number), `GroupsColumn` (a value of each group) |
 
 ## Rules
@@ -33,6 +34,8 @@ place. Look here before walking sorted rows partition by partition.
   (`WindowFolds.Frames.cs`). The first part has at most a constant number of rows; what is behind it in a wide frame is put together of a tree of states.
   Time and memory follow the rows, not the frames' sizes. Threads take the same pieces however many they are, so sums of floating values do not depend on them.
 * **Values are read in loops of their own**, some hundred rows ahead: they lie anywhere in memory, and a loop that does little else waits for many at a time.
+* **`LeadingRows` leaves out only what surely is not among the first**: as many rows as are asked for were seen before it. It looks at the order's first key alone, tied rows
+  stay, and each thread knows its own rows: whoever asks still ranks what is left. Where partitions are many or hold few rows it gives up, and says so (`Pays`).
 * **A key plus a distance does not wrap**: it is beyond all keys then.
 * **A value of another row is a row number** (-1: null), whatever the type: strings are not copied, and the reader takes
   the values block by block.

@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -56,7 +58,7 @@ public sealed record PrefixOptions
 /// by their high 64 bits). Booleans: 0 and <see cref="PrefixOptions.TrueImage"/>. Strings and binaries: their first
 /// eight bytes, big-endian, zero-padded. Dictionary-encoded values: their values' images.
 /// </remarks>
-public static class OrderedPrefix
+public static partial class OrderedPrefix
 {
     private const ulong SignBit = 0x8000_0000_0000_0000UL;
 
@@ -217,18 +219,31 @@ public static class OrderedPrefix
 
     private static void Bytes(IArrowArray column, Span<ulong> images, bool wholeCharacters)
     {
-        Span<byte> prefix = stackalloc byte[8];
         for (int i = 0; i < images.Length; i++)
         {
             ReadOnlySpan<byte> value = column.IsNull(i) ? [] : ArrowBytes.Of(column, i);
-            int length = Math.Min(8, value.Length);
             // A character that straddles the eighth byte is left out whole: the bytes after the prefix's end continue it.
-            if (wholeCharacters) length = Text.Utf8Text.CharacterEnd(value, 8);
-            prefix.Clear();
-            value[..length].CopyTo(prefix);
-            images[i] = BinaryPrimitives.ReadUInt64BigEndian(prefix);
+            images[i] = OfBytes(wholeCharacters ? value[..Text.Utf8Text.CharacterEnd(value, 8)] : value);
         }
     }
+
+    /// <summary>The image of a string: its first eight bytes, the first one the uppermost, zeros behind a shorter one's.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong OfBytes(ReadOnlySpan<byte> value)
+    {
+        int length = value.Length;
+        ref byte first = ref MemoryMarshal.GetReference(value);
+        if (length >= 8) return BigEndian(Unsafe.ReadUnaligned<ulong>(ref first));
+        // Two reads that may overlap, or the three bytes there may be.
+        if (length >= 4) return (ulong)BigEndian(Unsafe.ReadUnaligned<uint>(ref first)) << 32 | (ulong)BigEndian(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref first, length - 4))) << 8 * (8 - length);
+        if (length == 0) return 0;
+        int middle = length >> 1, last = length - 1;
+        return (ulong)first << 56 | (ulong)Unsafe.Add(ref first, middle) << 56 - 8 * middle | (ulong)Unsafe.Add(ref first, last) << 56 - 8 * last;
+    }
+
+    private static ulong BigEndian(ulong word) => BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(word) : word;
+
+    private static uint BigEndian(uint word) => BitConverter.IsLittleEndian ? BinaryPrimitives.ReverseEndianness(word) : word;
 
     private static void Dictionary(DictionaryArray column, Span<ulong> images, PrefixOptions options)
     {

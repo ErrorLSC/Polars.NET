@@ -43,6 +43,18 @@ public sealed class RowSortTests
         // Long strings, few or many of them, as offsets and data.
         new(BinaryType.Default, static (r, way) => Utf8($"{(way == 0 ? "" : "of one beginning ")}{r.Next(way == 2 ? 9000 : 300) * 7919L % 9001:0000} and then an end{(r.Next(9) == 0 ? "\0" : "")}"),
             static (b, v) => ((NativeBinaryBuilder)b).Append((byte[])v)),
+        // Few or many numbers over the whole range: they leave no room for the key behind them, unless they become ranks.
+        new(Int64Type.Default, static (r, way) => unchecked(r.Next(way switch { 0 => 40, 1 => 6000, _ => 100_000 }) * 0x1E37_79B9_7F4A_7C15), Number<long>),
+        // Wide decimals of one upper half; bits that are the same in all, between those that are not.
+        new(new Decimal128Type(38, 0), static (r, way) => ((Int128)1 << 80) + r.Next(way == 0 ? 50 : 5000), Number<Int128>),
+        new(UInt64Type.Default, static (r, _) => (ulong)(uint)r.Next(16) << 60 | 0x0_0F0F_0000UL | (ulong)(uint)r.Next(16) << 32 | (uint)r.Next(16), Number<ulong>),
+        // Digits with something in front, short of twelve bytes and longer; a beginning that only a late row does not have.
+        new(StringViewType.Default, static (r, way) => Utf8(way switch
+        {
+            0 => $"k{r.Next(10_000_000):0000000}",
+            1 => $"{r.Next(100):00}-{r.Next(1000)}",
+            _ => r.Next(2000) == 0 ? "aa" : $"abcdefghijklm{r.Next(1000)}",
+        }), Text),
     ];
 
     private static IArrowArray Column(Kind kind, Random random, int rows, double nulls)
