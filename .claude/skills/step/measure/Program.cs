@@ -238,6 +238,25 @@ else
             Case($"window: running sum over few {k} by i0", P(fewScan, ("w", W(sum, [k], "i0", true))), fewSource, n);
         }
     }
+    // The same where every row, or every second one, comes before all others so far: the threads' bounds fall all the time.
+    if (args.Length < 3 || "first 3 over sel by down first 3 over sel by half down first 3 by down first 3 by half down".Contains(args[2]))
+    {
+        long row = n;
+        List<RecordBatch> falling = [.. bs.Select(b =>
+        {
+            Int64Array.Builder down = new(), half = new(), sel = new();
+            foreach (long? v in (Int64Array)b.Column("sel")) { row--; down.Append(row); half.Append((row & 1) == 0 ? row : row + 2L * n); sel.Append(v!.Value); }
+            return new RecordBatch(new Schema([.. ((string[])["down", "half", "sel"]).Select(static c => new Field(c, Apache.Arrow.Types.Int64Type.Default, true))], null), [down.Build(), half.Build(), sel.Build()], b.Length);
+        })];
+        MemoryBatchSource fallingSource = new("falling", falling[0].Schema, falling);
+        LogicalPlan fallingScan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), fallingSource.Schema);
+        foreach (string by in (string[])["down", "half"])
+        {
+            string shown = by == "half" ? "half down" : by;
+            foreach (string[] keys in (string[][])[["sel"], []])
+                Case($"first 3 {(keys.Length > 0 ? "over sel " : "")}by {shown}", LogicalPlan.NewFilter(P(fallingScan, (by, C(by)), ("sel", C("sel")), ("r", W(rank, keys, by))), B(BinaryOp.LtEq, C("r"), L(LiteralValue.NewInt64(3)))), fallingSource, n);
+        }
+    }
     // The first rows of each partition, by a rank that a filter bounds.
     foreach (var (k, most) in ((string, int)[])[("sel", 3), ("n0", 3), ("n0", 50), ("i0", 1)])
     {
