@@ -154,6 +154,23 @@ else
     Window("lag over n0 by i0: s2", W(Fn(ScalarFunction.Shift, C("s2"), L(LiteralValue.NewInt64(1))), ["n0"], "i0"));
     Window("running max over n0 by i0", W(A(AggKind.Max, C("d1")), ["n0"], "i0", true));
     Window("sum, rank, lag over n0 by i0", W(sum, ["n0"], "i0", true), W(rank, ["n0"], "i0"), W(Fn(ScalarFunction.Shift, C("i1"), L(LiteralValue.NewInt64(1))), ["n0"], "i0"));
+    // Frames with distances: narrow, wider than a cache, by values, to an end of the partition.
+    ScalarExpr Fr(ScalarExpr e, string by, string order, FrameUnit unit, long? from, long? to) => ScalarExpr.NewWindow(e, ListModule.OfArray<ScalarExpr>(by is null ? [] : [C(by)]), ListModule.OfArray<SortOrder>([new SortOrder(C(order), false, true)]),
+        WindowFrame.NewBetween(unit, from is { } f ? FSharpOption<long>.Some(f) : FSharpOption<long>.None, to is { } t ? FSharpOption<long>.Some(t) : FSharpOption<long>.None));
+    ScalarExpr mean = A(AggKind.Mean, C("d1")), max = A(AggKind.Max, C("d1"));
+    foreach (var (name, e) in ((string, ScalarExpr)[])[("sum", sum), ("mean", mean), ("max", max)])
+    {
+        Window($"frame, {name} of 4 rows over n0 by i0", Fr(e, "n0", "i0", FrameUnit.Rows, -3, 0));
+        Window($"frame, {name} of 100 rows over sel by i0", Fr(e, "sel", "i0", FrameUnit.Rows, -99, 0));
+        Window($"frame, {name} of 10001 rows over sel by i0", Fr(e, "sel", "i0", FrameUnit.Rows, -5000, 5000));
+        Window($"frame, {name} of values over n0 by i0", Fr(e, "n0", "i0", FrameUnit.Range, -10000, 0));
+    }
+    Window("frame, sum of 4 rows by i0", Fr(sum, null, "i0", FrameUnit.Rows, -3, 0));
+    Window("frame, sum to 2 rows behind over n0 by i0", Fr(sum, "n0", "i0", FrameUnit.Rows, null, 2));
+    Window("frame, sum of 3 groups over n0 by i0", Fr(sum, "n0", "i0", FrameUnit.Groups, -1, 1));
+    Window("frame, last of 4 rows over n0 by i0", Fr(A(AggKind.Last, C("i1")), "n0", "i0", FrameUnit.Rows, 0, 3));
+    Window("frame, max of 4 rows over n0 by i0: s2", Fr(A(AggKind.Max, C("s2")), "n0", "i0", FrameUnit.Rows, -3, 0));
+    Window("frame, sum, mean, max of 4 rows over n0 by i0", Fr(sum, "n0", "i0", FrameUnit.Rows, -3, 0), Fr(mean, "n0", "i0", FrameUnit.Rows, -3, 0), Fr(max, "n0", "i0", FrameUnit.Rows, -3, 0));
     // Joins alone: t against its own distinct keys, in another order, with one column to take; summed, so that no result is written.
     MemoryBatchSource Keys(LogicalPlan rows, string[] keys)
     {

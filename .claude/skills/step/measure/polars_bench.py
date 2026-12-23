@@ -20,6 +20,11 @@ windows=[("window: "+k,t.lazy().select(*q)) for k,q in [("sum of all",[s1.over(p
  [("running sum by i0",[c("i1").cum_sum().over(**o(pl.lit(1)))]),("running sum over n0 by d1",[c("i1").cum_sum().over("n0",order_by="d1")]),("rank over n0 by i0",[c("i0").rank("min").over("n0")]),("lag over n0 by i0",[c("i1").shift(1).over(**o("n0"))]),
   ("lag over n0 by i0: s2",[c("s2").shift(1).over(**o("n0"))]),("running max over n0 by i0",[c("d1").cum_max().over(**o("n0"))]),
   ("sum, rank, lag over n0 by i0",[c("i1").cum_sum().over(**o("n0")),c("i0").rank("min").over("n0"),c("i1").shift(1).over(**o("n0")).alias("l")])]]
+R=lambda e,f,w,k,**x:getattr(c(e),"rolling_"+f)(w,min_samples=1,**x).over(**o(k))
+of=dict(sum="i1",mean="d1",max="d1")
+windows+=[("window: frame, "+k,t.lazy().select(*q)) for k,q in [x for f,e in of.items() for x in ((f"{f} of 4 rows over n0 by i0",[R(e,f,4,"n0")]),(f"{f} of 100 rows over sel by i0",[R(e,f,100,"sel")]),(f"{f} of 10001 rows over sel by i0",[R(e,f,10001,"sel",center=True)]),
+  (f"{f} of values over n0 by i0",[getattr(c(e),f"rolling_{f}_by")("i0","10001i").over("n0")]))]+
+ [("sum of 4 rows by i0",[R("i1","sum",4,pl.lit(1))]),("sum, mean, max of 4 rows over n0 by i0",[R(e,f,4,"n0").alias(f) for f,e in of.items()])]]
 for n,q in [("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
   if len(sys.argv)>2 and sys.argv[2] not in n: continue
   for e in("in-memory","streaming"):
