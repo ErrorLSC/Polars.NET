@@ -12,7 +12,7 @@ place. Look here before walking sorted rows partition by partition.
 | An aggregate of the whole partition, of the rows up to each one, or up to the last one tied with it (`WindowSpan`) | `WindowFolds.Run` with an `IFold` |
 | Frames that begin or end at a distance from the row, in rows, in runs of peers or in values of the order's key | `RowFrames.OfRows`, `OfPeers`, `OfValues` |
 | An aggregate over such a frame; its size, its first or last row | `WindowFolds.Run` with the frames; `RowFrames.Sizes`, `Edges` |
-| Sums, means, extremes, counts; the first or last row, that of the least or greatest string | `IntegerSum`, `RealSum`, `DecimalSum`, `Extreme`, `ValueCount`, `RowOf`, `TextExtreme` |
+| Sums, means, extremes, counts; the first or last row, that of the least or greatest string | `IntegerSum`, `RealSum`, `DecimalSum`, `Spread` (variances), `Extreme`, `ValueCount`, `RowOf`, `TextExtreme` |
 | Ranks, row numbers, sizes of frames; which row is some places before | `WindowRanks` |
 | Which rows of a block may still be among the first ones of their partition, before the rows are gathered (a rank with an upper bound) | `LeadingRows` |
 | The results read as column blocks | `WindowColumn`: `ValuesColumn` (values), `RowsColumn` (another row's value, by its number), `GroupsColumn` (a value of each group) |

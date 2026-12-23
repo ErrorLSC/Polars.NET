@@ -9,7 +9,7 @@ arithmetic over Arrow columns, or a mapping of Arrow types to their storage type
 
 | You need | Use |
 |---|---|
-| An expression tree: a column, a scalar, `+ - * / %`, negation, a cast | `ValueNode` (`Column`, `Scalar`, `Arithmetic`, `Negate`, `Cast`), `ArithmeticOp` |
+| An expression tree: a column, a scalar, `+ - * / %`, negation, a date moved by a duration, a cast | `ValueNode` (`Column`, `Scalar`, `Arithmetic`, `Negate`, `Moved`, `Cast`), `ArithmeticOp` |
 | A literal in a column's stored representation | `StoredScalar` (`Integer`, `Float`, `Bytes`) |
 | The expression checked and compiled once, then computed on each batch | `ValueProgram` (`Create`, `Evaluate`, `Type`, `Reads`) |
 | A comparison operator of the filters and value comparisons | `CompareOp` |

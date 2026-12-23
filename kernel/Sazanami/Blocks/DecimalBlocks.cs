@@ -202,10 +202,32 @@ internal static unsafe class DecimalBlocks
             return;
         }
         Int128 divisor = PowersOfTen.Int128s[-shift];
-        if (awayFromZero) for (int i = 0; i < length; i++) target[i] = DecimalMath.DivideAwayFromZero(values[i], divisor);
+        if (bits <= LongBound && -shift <= 18) Divide64(values, target, length, (ulong)divisor, awayFromZero);
+        else if (awayFromZero) for (int i = 0; i < length; i++) target[i] = DecimalMath.DivideAwayFromZero(values[i], divisor);
         else for (int i = 0; i < length; i++) target[i] = DecimalMath.Divide(values[i], divisor);
         // 2^bits / 10^k is at most 2^(bits - DigitBits(k)); rounding to the nearest reaches a power of two, never passes it.
         bound = (byte)Math.Max(1, bits - DigitBits(-shift));
+    }
+
+    // values / divisor (below 2^63) of values within ±2^62, rounded to the nearest: by a product with 2^64 / divisor, which is at most one too few.
+    private static void Divide64(Int128* values, Int128* target, int length, ulong divisor, bool awayFromZero)
+    {
+        ulong inverse = (ulong)((UInt128.One << 64) / divisor);
+        for (int i = 0; i < length; i++)
+        {
+            long value = *(long*)(values + i), sign = value >> 63;
+            ulong magnitude = (ulong)((value ^ sign) - sign), quotient = Math.BigMul(magnitude, inverse, out _), rest = magnitude - quotient * divisor;
+            if (rest >= divisor)
+            {
+                quotient++;
+                rest -= divisor;
+            }
+            ulong other = divisor - rest;
+            if (rest > other || rest == other && (awayFromZero || (quotient & 1) != 0)) quotient++;
+            long result = ((long)quotient ^ sign) - sign;
+            ((long*)(target + i))[0] = result;
+            ((long*)(target + i))[1] = result >> 63;
+        }
     }
 
     /// <summary>
@@ -317,6 +339,29 @@ internal static unsafe class DecimalBlocks
         return result;
 
         int Needed(int bound) => shift >= 0 ? bound + ShiftBits(shift) : Math.Max(1, bound - DigitBits(-shift));
+    }
+
+    /// <summary>
+    /// <paramref name="a"/> without its last <paramref name="places"/> digits (0 to 38), which are 0 then: rounded to the nearest,
+    /// halves to even or away from zero, or cut. Those of more than 38 digits failed.
+    /// </summary>
+    public static ColumnBlock Round(ref ColumnBlock a, int places, MidpointRounding mode, BlockScratch scratch, out ulong* failed)
+    {
+        failed = null;
+        if (places == 0) return a;
+        if (mode != MidpointRounding.ToZero)
+        {
+            ColumnBlock rounded = Rescale(ref a, -places, DecimalMath.MaxDigits, scratch, out _, mode == MidpointRounding.AwayFromZero);
+            return Rescale(ref rounded, places, DecimalMath.MaxDigits, scratch, out failed);
+        }
+        if (!Load(ref a, scratch)) return ColumnBlock.Nulls(a.Length);
+        ColumnBlock result = Like<Int128>(a, scratch);
+        result.Bound = a.Bound;
+        ReadOnlySpan<Int128> values = a.As<Int128>();
+        var cut = (Int128*)result.Values;
+        Int128 unit = PowersOfTen.Int128s[places];
+        for (int i = 0; i < values.Length; i++) cut[i] = values[i] - values[i] % unit;
+        return result;
     }
 
     /// <summary>

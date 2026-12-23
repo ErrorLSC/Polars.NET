@@ -24,6 +24,7 @@ comparison of your own.
 | A big-endian two's complement decimal of any length as a `long`, an `Int128` or Decimal256's 256 bits; a little-endian value checked against a width and written big-endian at any width; big-endian bytes resized to another width; two of any lengths ordered by value; an `Int128` in the fewest bytes (Iceberg's decimal bounds) | `TwosComplement` (`ReadLong`, `TryReadInt128`, `TryReadInt256`, `FitsIn`, `TryWriteBigEndian`, `TryResizeBigEndian`, `CompareBigEndian`, `MinimalBigEndian`) |
 | A number's little-endian bytes as a new array (a statistics bound: Parquet PLAIN, Iceberg single values) | `LittleEndianBytes` (`Int32`, `Int64`, `Single`, `Double`) |
 | Decimal256's 256 bits checked against a precision, negated, added; the 256-bit product of two 128-bit numbers, and its quotient by one | `Int256Math` (`FitsDigits`, `Negate`, `Add`, `Multiply`, `DivRem`) |
+| Floating values rounded to decimal places by their exact value, as .NET 11's `Math.Round` (the tensors' `Round` scales and rounds twice) | `RoundToPlaces` (`Round`) |
 | Decimals of up to 38 digits added, multiplied, divided or rescaled exactly, rounded half to even, or refused (columns: `Blocks.DecimalBlocks`) | `DecimalMath` (`TryAdd`, `TryMultiply`, `TryDivide`, `TryRescale`, `Divide`, `Digits`, `Fits`) |
 
 Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `Filters.Masks`.

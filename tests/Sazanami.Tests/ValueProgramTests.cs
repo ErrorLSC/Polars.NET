@@ -116,6 +116,18 @@ public class ValueProgramTests
     }
 
     [Fact]
+    public void DatesAndTimes_MoveByTheirUnits()
+    {
+        ColumnKind date = Kind("date32");
+        object?[] days = [(Int128)0, (Int128)(-3), null, (Int128)int.MaxValue];
+        Assert.Equal([(Int128)5, (Int128)2, null, (Int128)(int.MinValue + 4)], Run(date, days, new ValueNode.Moved(Col(0), 5), out _));
+        Assert.Equal([(Int128)(-400), (Int128)(-403), null, (Int128)(int.MaxValue - 400)], Run(date, days, new ValueNode.Moved(Col(0), -400), out _));
+        // By more days than a date has, or what is no date.
+        Assert.Throws<ArgumentException>(() => ValueProgram.Create([Date32Type.Default], new ValueNode.Moved(Col(0), 1L << 40)));
+        Assert.Throws<ArgumentException>(() => ValueProgram.Create([Int32Type.Default], new ValueNode.Moved(Col(0), 1)));
+    }
+
+    [Fact]
     public void Floats_FollowIeee_InTheirWidth()
     {
         ColumnKind f64 = Kind("f64"), f32 = Kind("f32");

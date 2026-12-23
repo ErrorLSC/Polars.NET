@@ -1,6 +1,8 @@
 using System.Numerics;
 using System.Numerics.Tensors;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 
@@ -15,6 +17,87 @@ internal interface IExtremum
 
     /// <summary>The value any other is picked over.</summary>
     static abstract T Identity<T>(bool floating) where T : unmanaged, INumber<T>;
+}
+
+/// <summary>How many values there are, their mean, and the sum of the squares of their distances from it: enough for a variance, and to put two such together.</summary>
+internal struct Deviation
+{
+    public double Values;
+    public double Mean;
+    public double Squares;
+
+    /// <summary>One more value (Welford).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Add(double value)
+    {
+        double count = Values + 1, apart = value - Mean, mean = Mean + apart / count;
+        Squares += Math.Abs(apart * (value - mean)); // below 0 only where a distance is beyond a double
+        (Values, Mean) = (count, mean);
+    }
+
+    /// <summary>Takes in other values (Chan, Golub and LeVeque).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Merge(in Deviation other)
+    {
+        if (other.Values == 0) return;
+        if (Values == 0)
+        {
+            this = other;
+            return;
+        }
+        double count = Values + other.Values, apart = other.Mean - Mean;
+        Squares += other.Squares + apart * apart * (Values * other.Values / count);
+        Mean += apart * (other.Values / count);
+        Values = count;
+    }
+
+    /// <summary>That of <paramref name="values"/>, one at least.</summary>
+    public static Deviation Of(ReadOnlySpan<double> values)
+    {
+        // The mean by the distances from one of them: equal values have none.
+        double first = values[0], mean = first + Distances(values, first).Sum / values.Length;
+        var (sum, squares) = Distances(values, mean);
+        if (double.IsFinite(mean) && double.IsFinite(squares))
+        {
+            // What the mean was rounded by is taken out again.
+            return new() { Values = values.Length, Mean = mean + sum / values.Length, Squares = Math.Max(0, squares - sum * sum / values.Length) };
+        }
+        Deviation one = default;
+        foreach (double value in values) one.Add(value);
+        return one;
+    }
+
+    private static (double Sum, double Squares) Distances(ReadOnlySpan<double> values, double from)
+    {
+        ref double start = ref MemoryMarshal.GetReference(values);
+        Vector256<double> origin = Vector256.Create(from), sum = default, sum2 = default, squares = default, squares2 = default;
+        int i = 0;
+        for (; i <= values.Length - 8; i += 8)
+        {
+            Vector256<double> a = Vector256.LoadUnsafe(ref start, (nuint)i) - origin, b = Vector256.LoadUnsafe(ref start, (nuint)i + 4) - origin;
+            sum += a;
+            sum2 += b;
+            squares += a * a;
+            squares2 += b * b;
+        }
+        double total = Vector256.Sum(sum + sum2), square = Vector256.Sum(squares + squares2);
+        for (; i < values.Length; i++)
+        {
+            double apart = values[i] - from;
+            total += apart;
+            square += apart * apart;
+        }
+        return (total, square);
+    }
+
+    /// <summary>Their variance, or its <paramref name="root"/>, with <paramref name="ddof"/> values fewer than there are to divide by; false where none are left.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool Read(int ddof, bool root, out double value)
+    {
+        value = Squares / (Values - ddof);
+        if (root) value = Math.Sqrt(value);
+        return Values > ddof;
+    }
 }
 
 /// <summary>
@@ -139,6 +222,33 @@ internal static unsafe class AggregateKernels
                 }
             }
         }
+    }
+
+    /// <summary>Takes the values of the rows <paramref name="valid"/> has (null: all) into the state of their group, <c>states[groups[i] * stride]</c>, or, without groups, into the one state.</summary>
+    public static void Deviate(double* values, ulong* valid, int* groups, int rows, Deviation* states, int stride, BlockScratch scratch)
+    {
+        if (groups != null)
+        {
+            if (valid == null) for (int i = 0; i < rows; i++) states[(long)groups[i] * stride].Add(values[i]);
+            else for (int i = 0; i < rows; i++)
+            {
+                if ((valid[i >> 6] >> (i & 63) & 1) != 0) states[(long)groups[i] * stride].Add(values[i]);
+            }
+            return;
+        }
+        if (valid != null)
+        {
+            double* there = scratch.RentPointer<double>(rows);
+            int count = 0;
+            for (int i = 0; i < rows; i++)
+            {
+                there[count] = values[i];
+                count += (int)(valid[i >> 6] >> (i & 63) & 1);
+            }
+            values = there;
+            rows = count;
+        }
+        if (rows > 0) states->Merge(Deviation.Of(new(values, rows)));
     }
 
     /// <summary>Adds one to the count of each row's group.</summary>

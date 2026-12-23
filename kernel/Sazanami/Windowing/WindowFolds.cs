@@ -383,3 +383,21 @@ internal readonly struct TextExtreme(ColumnBlock texts, ValidRows valid, bool gr
         return true;
     }
 }
+
+/// <summary>Variances of numbers, or their roots (standard deviations); null over no more than <paramref name="ddof"/> values.</summary>
+internal readonly unsafe struct Spread<TFrom>(TFrom* values, ValidRows valid, int ddof, bool root) : IFold<Deviation, double> where TFrom : unmanaged, INumber<TFrom>
+{
+    public Deviation None => default;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Add(ref Deviation state, int row)
+    {
+        if (valid[row]) state.Add(double.CreateTruncating(values[row]));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Merge(ref Deviation state, in Deviation next) => state.Merge(next);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Read(in Deviation state, out double value) => state.Read(ddof, root, out value);
+}

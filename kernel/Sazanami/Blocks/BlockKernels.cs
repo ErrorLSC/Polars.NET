@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Numerics.Tensors;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
 
@@ -78,6 +79,18 @@ internal static unsafe partial class BlockKernels
         T* target = scratch.RentPointer<T>(block.Length);
         ulong* bits = (ulong*)flat.Values;
         for (int row = 0; row < block.Length; row++) target[row] = T.CreateTruncating(bits[row >> 6] >> (row & 63) & 1);
+        return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, block.Length);
+    }
+
+    /// <summary>Floating values rounded to <paramref name="digits"/> places, of a double up to 15, of a float up to 6 (<see cref="RoundToPlaces"/>).</summary>
+    public static ColumnBlock Round<T>(in ColumnBlock block, int digits, MidpointRounding mode, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        ColumnBlock flat = Flatten(block, StorageTypes.Of<T>(), scratch);
+        T* target = scratch.RentPointer<T>(block.Length);
+        ReadOnlySpan<T> values = flat.As<T>();
+        if (digits == 0) TensorPrimitives.Round(values, mode, new(target, values.Length));
+        else if (typeof(T) == typeof(float)) RoundToPlaces.Round(flat.As<float>(), digits, mode, new((float*)target, values.Length));
+        else RoundToPlaces.Round(flat.As<double>(), digits, mode, new((double*)target, values.Length));
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, block.Length);
     }
 

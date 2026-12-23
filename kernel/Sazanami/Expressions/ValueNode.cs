@@ -115,6 +115,9 @@ internal abstract record ValueNode
     /// <summary>The operand without its sign, of an integer (that of <c>MinValue</c> wraps to itself) or floating value.</summary>
     public sealed record Abs(ValueNode Operand) : ValueNode;
 
+    /// <summary>A date (<c>date32</c>) or timestamp moved by <paramref name="By"/> of the units it is stored in (days, microseconds, ...), as an integer sum: it wraps.</summary>
+    public sealed record Moved(ValueNode Operand, long By) : ValueNode;
+
     /// <summary>
     /// The operand converted to <paramref name="Type"/> as .NET's unchecked conversion does: integers to integers
     /// truncated, integers to floating values rounded to nearest, Float64 to Float32 rounded, Float32 to Float64

@@ -367,6 +367,7 @@ internal static class ValueCompiler
         },
         ValueNode.Negate n => TypeOf(n.Operand, columns) ?? throw new ArgumentException("A negated scalar is to be computed before (folded)."),
         ValueNode.Abs a => TypeOf(a.Operand, columns) ?? throw new ArgumentException("The absolute value of a scalar is to be computed before (folded)."),
+        ValueNode.Moved m => TypeOf(m.Operand, columns) ?? throw new ArgumentException("A scalar moved in time is to be computed before (folded)."),
         ValueNode.Cast c => c.Type ?? throw new ArgumentException("A cast needs a type."),
         _ => throw new ArgumentException($"Unknown value {node}."),
     };
@@ -401,6 +402,12 @@ internal static class ValueCompiler
             {
                 if (!ValueTypes.IsArithmetic(type)) throw new ArgumentException($"{type.Name} values have no absolute value.");
                 return ValueTypes.Visit<AbsFactory, ValueStep>(type, new(Compile(a.Operand, columns, type), type));
+            }
+            case ValueNode.Moved m:
+            {
+                if (type is not (Date32Type or TimestampType)) throw new ArgumentException($"{type.Name} values are not moved in time.");
+                ValueStep by = ValueTypes.Visit<ScalarFactory, ValueStep>(type, new(StoredScalar.Integer(m.By), type));
+                return ValueTypes.Visit<ArithmeticFactory, ValueStep>(type, new(ArithmeticOp.Add, Compile(m.Operand, columns, type), by, type));
             }
             case ValueNode.Cast c:
             {

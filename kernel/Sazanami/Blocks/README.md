@@ -13,10 +13,11 @@ kernel that must handle offsets, dictionaries and constants itself.
 | How an Arrow type is stored, and whether a block can hold it | `StorageTypes` (`TryOf`, `Of`, `Size`) |
 | The columns of a batch read as blocks, a run of rows at a time | `ArrowBlocks` (`Open`, `Block`, `OpenAll`) |
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
-| A block made flat; rows chosen from two blocks; rows compacted by a mask | `BlockKernels` (`Flatten`, `Choose`, `Compact`) |
-| The years of dates and times; substrings of strings, as views of the same bytes | `TemporalBlocks`, `TextBlocks` |
-| Decimal arithmetic, rescaling, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
+| A block made flat; rows chosen from two blocks; rows compacted by a mask; floating values rounded to places | `BlockKernels` (`Flatten`, `Choose`, `Compact`, `Round`) |
+| The years of dates and times; substrings of strings, as views of the same bytes; strings in upper or lower case, or one behind another | `TemporalBlocks`, `TextBlocks` (`Substring`, `Cased`, `Concat`) |
+| Decimal arithmetic, rescaling, rounding to places, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
+| Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |
 | Values of some rows kept by number (one of each group, say) and replaced; the least or greatest string of each | `ValueSlots`, `TextSlots` |
 | The first or the last row of each group, whatever the order blocks come in | `RowPlaces` |
 | Rows in memory to read by blocks, whoever holds them; something that takes blocks of rows, or some rows of them | `IRowBlocks`, `IBlockSink`, `ISelectingBlockSink` |
