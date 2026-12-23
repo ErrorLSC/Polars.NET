@@ -38,7 +38,7 @@ internal interface IFold<TState, TValue> where TState : unmanaged where TValue :
 }
 
 /// <summary>Folds over the rows of partitions: a value for each row, written at the row's own place.</summary>
-internal static unsafe class WindowFolds
+internal static unsafe partial class WindowFolds
 {
     /// <summary>
     /// Writes the value of each row, over the <paramref name="span"/> it reads. Partitions may be of any size: one that several threads
@@ -218,6 +218,7 @@ internal readonly unsafe struct IntegerSum<TFrom, TValue>(TFrom* values, ValidRo
         state.Values++;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref Total<long> state, in Total<long> next) => (state.Sum, state.Values) = (state.Sum + next.Sum, state.Values + next.Values);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -241,6 +242,7 @@ internal readonly unsafe struct RealSum<TFrom, TValue>(TFrom* values, ValidRows 
         state.Values++;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref Total<double> state, in Total<double> next) => (state.Sum, state.Values) = (state.Sum + next.Sum, state.Values + next.Values);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -268,6 +270,7 @@ internal readonly unsafe struct DecimalSum(Int128* values, ValidRows valid, bool
         state.Values++;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref WideTotal state, in WideTotal next)
     {
         AggregateKernels.AddCarrying(ref state.Sum, ref state.Carries, next.Sum);
@@ -296,6 +299,7 @@ internal readonly unsafe struct Extreme<T, TPick>(T* values, ValidRows valid) : 
         state.Any = true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref Found<T> state, in Found<T> next)
     {
         if (next.Any) (state.Value, state.Any) = (state.Any ? TPick.Pick(state.Value, next.Value) : next.Value, true);
@@ -317,6 +321,7 @@ internal readonly struct ValueCount(ValidRows valid) : IFold<uint, uint>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(ref uint state, int row) => state += valid[row] ? 1u : 0;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref uint state, in uint next) => state += next;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -335,6 +340,7 @@ internal readonly struct RowOf(ValidRows valid, bool last) : IFold<int, int>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Add(ref int state, int row) => state = (last || state < 0) && valid[row] ? row : state;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref int state, in int next) => state = next >= 0 && (last || state < 0) ? next : state;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -358,6 +364,7 @@ internal readonly struct TextExtreme(ColumnBlock texts, ValidRows valid, bool gr
         if (valid[row]) Merge(ref state, row);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Merge(ref int state, in int next)
     {
         if (next < 0) return;
