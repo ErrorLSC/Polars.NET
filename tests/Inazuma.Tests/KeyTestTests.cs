@@ -1,0 +1,484 @@
+using Apache.Arrow;
+using Kaminari.Inazuma;
+using Kaminari.Inazuma.Execution;
+using Kaminari.Samidare;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
+
+namespace Inazuma.Tests;
+
+/// <summary>
+/// A source that applies the tests of rows it is handed (<see cref="SourceRead.Tests"/>) as a file's reader does: it reads their columns
+/// beside those asked for, asks each test, and leaves out what they allow: all of it, some of it or none, by <paramref name="random"/>.
+/// </summary>
+internal sealed class Tested(IBatchSource source, Random? random = null) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+{
+    private readonly Lock _lock = new();
+
+    /// <summary>The tests it was handed, over all runs.</summary>
+    public List<IRowTest> Handed { get; } = [];
+
+    /// <summary>The rows it read, and those it left out.</summary>
+    public long Read, LeftOut;
+
+    public string Name => source.Name;
+
+    public LogicalSchema Schema => source.Schema;
+
+    public FSharpOption<long>? EstimatedRows => (source as ISourceStatistics)?.EstimatedRows;
+
+    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => (source as IColumnStatisticsSource)?.TryGetColumnStatistics(column);
+
+    public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => (source as IColumnStatisticsSource)?.TryGetColumnRange(column);
+
+    public bool Filters(ScalarExpr filter) => source.Filters(filter);
+
+    public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
+
+    public IBatchStream Open(SourceRead read)
+    {
+        string[] names = [.. Schema.Fields.Select(static f => f.Name)];
+        List<int> columns = [.. read.Columns];
+        int[][] at = [.. read.Tests.Select(t => t.Columns.Select(name =>
+        {
+            int ordinal = System.Array.IndexOf(names, name);
+            Assert.True(ordinal >= 0, $"a test of the column '{name}', which the source has not");
+            if (!columns.Contains(ordinal)) columns.Add(ordinal);
+            return columns.IndexOf(ordinal);
+        }).ToArray())];
+        int seed;
+        lock (_lock)
+        {
+            Handed.AddRange(read.Tests);
+            seed = random?.Next() ?? 0;
+        }
+        return new Stream(this, source.Open(read with { Columns = columns, Tests = [] }), read, at, random is null ? null : new Random(seed));
+    }
+
+    private sealed class Stream(Tested owner, IBatchStream inner, SourceRead read, int[][] at, Random? random) : IBatchStream
+    {
+        public Schema Schema { get; } = new([.. inner.Schema.FieldsList.Take(read.Columns.Count)], null);
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            while (inner.ReadNextRecordBatch(cancellationToken) is { } batch)
+            {
+                using (batch)
+                {
+                    int length = batch.Length;
+                    var keep = new ulong[Math.Max(1, Masks.Words(length))];
+                    Masks.Fill(keep, length, true);
+                    for (int t = 0; t < at.Length; t++)
+                    {
+                        IRowTest test = read.Tests[t];
+                        IArrowArray[] columns = [.. at[t].Select(batch.Column)];
+                        // A column read as another type is not tested (dictionaries are of their values' type to the engine).
+                        if (!columns.Zip(test.Types).All(static c => ValueTypes.Same(c.First.Data.DataType, c.Second) || ValueTypes.IsBytes(ValueTypes.ValueType(c.First.Data.DataType)) && ValueTypes.IsBytes(c.Second))) continue;
+                        if (test.Asks) test.Keep(columns, length, keep);
+                    }
+                    // What the tests allow to be left out may stay: all of it, or some.
+                    for (int i = 0, mode = random?.Next(4) ?? 0; i < length && mode > 1; i++)
+                    {
+                        if (mode == 3 || random!.Next(2) == 0) keep[i >> 6] |= 1UL << (i & 63);
+                    }
+                    int kept = Masks.Count(keep);
+                    Interlocked.Add(ref owner.Read, length);
+                    Interlocked.Add(ref owner.LeftOut, length - kept);
+                    if (kept == 0 && length > 0) continue;
+                    List<IArrowArray> given = [];
+                    for (int c = 0; c < read.Columns.Count; c++) given.Add(ArrowFilter.Filter(batch.Column(c), keep));
+                    return new RecordBatch(Schema, given, kept);
+                }
+            }
+            return null;
+        }
+
+        public void Dispose() => inner.Dispose();
+    }
+}
+
+/// <summary>A source as it is, counting the rows it gives and keeping what it was asked.</summary>
+internal sealed class Counted(IBatchSource source) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+{
+    private readonly Lock _lock = new();
+
+    public long Rows;
+
+    public List<SourceRead> Reads { get; } = [];
+
+    public string Name => source.Name;
+
+    public LogicalSchema Schema => source.Schema;
+
+    public FSharpOption<long>? EstimatedRows => (source as ISourceStatistics)?.EstimatedRows;
+
+    public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => (source as IColumnStatisticsSource)?.TryGetColumnStatistics(column);
+
+    public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => (source as IColumnStatisticsSource)?.TryGetColumnRange(column);
+
+    public bool Filters(ScalarExpr filter) => source.Filters(filter);
+
+    public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
+
+    public IBatchStream Open(SourceRead read)
+    {
+        lock (_lock) Reads.Add(read);
+        return new Stream(this, source.Open(read));
+    }
+
+    private sealed class Stream(Counted owner, IBatchStream inner) : IBatchStream
+    {
+        public Schema Schema => inner.Schema;
+
+        public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => Count(await inner.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default) => Count(inner.ReadNextRecordBatch(cancellationToken));
+
+        private RecordBatch? Count(RecordBatch? batch)
+        {
+            Interlocked.Add(ref owner.Rows, batch?.Length ?? 0);
+            return batch;
+        }
+
+        public void Dispose() => inner.Dispose();
+    }
+}
+
+/// <summary>
+/// What joins tell the sources on the way of their rows (<see cref="JoinKeyTest"/>): the rows a source may leave out are those no join
+/// keeps, whatever the kind of join, its keys and what else the plan does; a side whose rows all stay is told nothing.
+/// </summary>
+public sealed class KeyTestTests
+{
+    private static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);
+
+    private static LogicalPlan Scan(int slot) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), Tables.Schema);
+
+    private static LogicalPlan Join(LogicalPlan left, LogicalPlan right, JoinKind kind, string[] leftKeys, string[]? rightKeys = null, bool nullsEqual = false, string suffix = "_r") =>
+        LogicalPlan.NewJoin(left, right, ListModule.OfSeq(leftKeys.Select(Col)), ListModule.OfSeq((rightKeys ?? leftKeys).Select(Col)), kind, FSharpOption<string>.Some(suffix), JoinKeyCoalescing.KeepBoth, nullsEqual, false);
+
+    private static MemoryBatchSource Table(string name, IEnumerable<Row> rows, List<RecordBatch> made)
+    {
+        int first = made.Count;
+        foreach (Row[] some in rows.Chunk(5000))
+        {
+            using ArrowRowBuilder<Row> builder = new();
+            builder.AppendRange(some);
+            made.Add(builder.ExportBatch());
+        }
+        return new(name, made[first].Schema, made.Skip(first).ToList());
+    }
+
+    private static Row Of(int i, long? l, string? t = null, short? s = null) => new(i, l, s, null, null, null, t, null, null, null, null, null);
+
+    private static List<object?[]> Run(LogicalPlan plan, IBatchSource[] sources, EngineOptions options)
+    {
+        CompiledQuery query = CompiledQuery.Create(plan, [.. sources.Select(static s => SourceBinding.NewTable(s))], options);
+        using IBatchStream stream = query.Execute();
+        return Tables.Rows(stream);
+    }
+
+    private static string[] Sorted(List<object?[]> rows) => [.. rows.Select(static r => string.Join("|", r.Select(static v => v ?? "null"))).Order(StringComparer.Ordinal)];
+
+    // The big side is read as a probe: the other one is built.
+    private static EngineOptions Options(int threads = 2, long keyTestRows = 0) => new(Threads: threads, BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: keyTestRows);
+
+    /// <summary>
+    /// For each kind of join and of key: the rows are those of the same plan without tests, and the source is handed a test exactly
+    /// where rows without a match are left out, which it then leaves out itself.
+    /// </summary>
+    [Fact]
+    public void AJoin_TellsTheSourceOfItsRowsWhichOnesItKeeps()
+    {
+        List<RecordBatch> made = [];
+        try
+        {
+            // 20000 rows with keys 0..9999 twice, a null key each 50th; the other side has each 10th key (some twice) and a null key.
+            MemoryBatchSource big = Table("big", Enumerable.Range(0, 20_000).Select(static i => Of(i, i % 50 == 0 ? null : i % 10_000, $"text of key {i % 10_000}", (short)(i % 7))), made);
+            MemoryBatchSource small = Table("small", Enumerable.Range(0, 1200).Select(static i => Of(i, i == 7 ? null : i % 1000 * 10L, $"text of key {i % 1000 * 10}", (short)(i % 7))), made);
+            (string Name, LogicalPlan Plan, bool Told, bool Drops)[] cases =
+            [
+                ("inner", Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), true, true),
+                ("inner, nulls equal", Join(Scan(0), Scan(1), JoinKind.Inner, ["L"], nullsEqual: true), true, true),
+                ("semi", Join(Scan(0), Scan(1), JoinKind.Semi, ["L"]), true, true),
+                ("inner, a string key", Join(Scan(0), Scan(1), JoinKind.Inner, ["T"]), true, true),
+                ("inner, two keys", Join(Scan(0), Scan(1), JoinKind.Inner, ["L", "S"]), true, true),
+                ("inner, two keys, nulls equal", Join(Scan(0), Scan(1), JoinKind.Inner, ["L", "T"], nullsEqual: true), true, true),
+                ("inner, keys of other columns", Join(Scan(0), Scan(1), JoinKind.Inner, ["I"], ["I"]), true, true),
+                ("left: every row stays", Join(Scan(0), Scan(1), JoinKind.Left, ["L"]), false, false),
+                ("anti: the rows without a match stay", Join(Scan(0), Scan(1), JoinKind.Anti, ["L"]), false, false),
+                ("full", Join(Scan(0), Scan(1), JoinKind.Full, ["L"]), false, false),
+                ("a limit before the join", Join(LogicalPlan.NewLimit(Scan(0), 0, 15_000), Scan(1), JoinKind.Inner, ["L"]), false, false),
+                ("numbered rows", Join(LogicalPlan.NewWithRowIndex(Scan(0), "n", null), Scan(1), JoinKind.Inner, ["L"]), false, false),
+                ("a computed key", LogicalPlan.NewJoin(Scan(0), Scan(1), ListModule.OfArray([ScalarExpr.NewBinary(BinaryOp.Add, Col("L"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0)))]), ListModule.OfArray([Col("L")]), JoinKind.Inner, FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, false), false, false),
+                ("a filter of the engine's before it", Join(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.Lt, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(15_000)))), Scan(1), JoinKind.Inner, ["L"]), true, true),
+                ("two joins after one another", Join(Join(Scan(0), Scan(1), JoinKind.Semi, ["L"]), Scan(1), JoinKind.Inner, ["I"]), true, true),
+                // The left side built: the source's rows mark those they find, and what the join after it drops would mark none.
+                ("a left join whose left side is built, then an inner one", Join(Join(Scan(1), Scan(0), JoinKind.Left, ["L"], suffix: "_b"), Scan(1), JoinKind.Inner, ["I_b"], ["I"], suffix: "_s"), true, true),
+                ("a left join, then an inner one", Join(Join(Scan(0), Scan(1), JoinKind.Left, ["T"]), Scan(1), JoinKind.Inner, ["L"], suffix: "_s"), true, true),
+            ];
+            foreach (var (name, plan, told, drops) in cases)
+            {
+                foreach (int threads in (int[])[1, 4])
+                {
+                    // (Which side is built is the engine's to choose where the case says which it must be: the one of fewer rows.)
+                    EngineOptions options = name.Contains("is built") ? Options(threads) with { Build = null } : Options(threads);
+                    string[] expected = Sorted(Run(plan, [big, small], options with { KeyTestRows = long.MaxValue }));
+                    Tested tested = new(big);
+                    string[] actual = Sorted(Run(plan, [tested, small], options));
+                    Assert.True(expected.SequenceEqual(actual), $"{name}, {threads} threads: {actual.Length} rows, not {expected.Length}");
+                    Assert.True(tested.Handed.Count > 0 == told, $"{name}: {tested.Handed.Count} tests handed to the source");
+                    // Of the join that marks alone: none of those behind it.
+                    if (name.Contains("is built")) Assert.Equal(["L"], Assert.Single(tested.Handed).Columns);
+                    Assert.True(tested.LeftOut > 0 == drops, $"{name}: {tested.LeftOut} of {tested.Read} rows left out");
+                    // The side that is built reads its source whole.
+                    Tested built = new(small);
+                    Assert.True(expected.SequenceEqual(Sorted(Run(plan, [big, built], options))), name);
+                    Assert.Empty(built.Handed);
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in made) batch.Dispose();
+        }
+    }
+
+    /// <summary>What is left out is all the join would drop: the rows of a key with a match, and of a null where nulls are equal, stay.</summary>
+    [Fact]
+    public void TheRowsLeftOut_AreThoseWithoutAMatch()
+    {
+        List<RecordBatch> made = [];
+        try
+        {
+            MemoryBatchSource big = Table("big", Enumerable.Range(0, 20_000).Select(static i => Of(i, i % 50 == 0 ? null : i % 10_000)), made);
+            MemoryBatchSource small = Table("small", Enumerable.Range(0, 1000).Select(static i => Of(i, i == 7 ? null : i * 10L)), made);
+            long matching = Enumerable.Range(0, 20_000).LongCount(static i => i % 50 != 0 && i % 10_000 % 10 == 0 && i % 10_000 != 70), nulls = 20_000 / 50;
+            foreach (bool nullsEqual in (bool[])[false, true])
+            {
+                Tested tested = new(big);
+                List<object?[]> rows = Run(Join(Scan(0), Scan(1), JoinKind.Semi, ["L"], nullsEqual: nullsEqual), [tested, small], Options());
+                long expected = matching + (nullsEqual ? nulls : 0);
+                Assert.Equal(expected, rows.Count);
+                Assert.Equal((20_000, 20_000 - expected), (tested.Read, tested.LeftOut));
+                var test = Assert.IsType<JoinKeyTest>(Assert.Single(tested.Handed));
+                Assert.Equal((20_000, expected), test.Counts);
+                Assert.Equal(["L"], test.Columns);
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in made) batch.Dispose();
+        }
+    }
+
+    /// <summary>A source of few rows is told nothing, nor is one asked for the keys one by one or by a filter of the plan.</summary>
+    [Fact]
+    public void ASourceIsHandedNoTest_WhereItHasFewRows_OrIsAskedForKeysOrByAFilter()
+    {
+        List<RecordBatch> made = [];
+        try
+        {
+            MemoryBatchSource big = Table("big", Enumerable.Range(0, 20_000).Select(static i => Of(i, i)), made);
+            MemoryBatchSource small = Table("small", Enumerable.Range(0, 100).Select(static i => Of(i, i * 100L, $"text {i}")), made);
+            LogicalPlan plan = Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]);
+
+            Tested few = new(big);
+            Assert.Equal(100, Run(plan, [few, small], Options(keyTestRows: 20_001)).Count);
+            Assert.Empty(few.Handed);
+            Tested enough = new(big);
+            Assert.Equal(100, Run(plan, [enough, small], Options(keyTestRows: 20_000)).Count);
+            Assert.Single(enough.Handed);
+
+            // A source that takes filters is asked for the hundred keys, one by one: that says all, and leaves few rows.
+            Filtering listed = new(big);
+            Assert.Equal(100, Run(plan, [listed, small], Options()).Count);
+            Assert.Empty(listed.Handed);
+            Assert.Contains("IN", listed.Asked.Single());
+
+            // And of a second join on the way nothing is said then, though its keys are no numbers: the list leaves few rows to ask about.
+            Filtering second = new(big);
+            LogicalPlan two = Join(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]);
+            Run(two, [second, small], Options());
+            Assert.Empty(second.Handed);
+            Assert.Contains("IN", second.Asked.Single());
+            // (Without a list both joins are told of.)
+            Filtering unlisted = new(big);
+            Run(Join(Join(Scan(0), Scan(2), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]), [unlisted, small, Table("gaps2", Enumerable.Range(0, 6000).Select(static i => Of(i, 2000 + i * 2L)), made)], Options());
+            Assert.Equal(2, unlisted.Handed.Count);
+
+            // Beside a filter of the plan that the source applies, a test's columns would be read for every row.
+            Filtering filtered = new(big);
+            LogicalPlan beside = Join(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)))), Scan(1), JoinKind.Inner, ["T"], ["T"]);
+            Run(beside, [filtered, small], Options());
+            Assert.Empty(filtered.Handed);
+
+            // Every number of a range is a key: the range says all there is to say.
+            MemoryBatchSource all = Table("all", Enumerable.Range(5000, 6000).Select(static i => Of(i, i)), made);
+            Filtering ranged = new(big);
+            Assert.Equal(6000, Run(plan, [ranged, all], Options()).Count);
+            Assert.Empty(ranged.Handed);
+            Assert.Contains(">=", ranged.Asked.Single());
+
+            // Many keys with gaps: their range is asked for, and the test beside it.
+            MemoryBatchSource gaps = Table("gaps", Enumerable.Range(0, 6000).Select(static i => Of(i, 2000 + i * 2L)), made);
+            Filtering both = new(big);
+            Assert.Equal(6000, Run(plan, [both, gaps], Options()).Count);
+            Assert.Single(both.Handed);
+            Assert.Contains(">=", both.Asked.Single());
+        }
+        finally
+        {
+            foreach (RecordBatch batch in made) batch.Dispose();
+        }
+    }
+
+    /// <summary>A source that says it applies every filter (and applies none: the joins decide) and records what it is handed.</summary>
+    private sealed class Filtering(MemoryBatchSource source) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+    {
+        public List<IRowTest> Handed { get; } = [];
+
+        public List<string> Asked { get; } = [];
+
+        public string Name => source.Name;
+
+        public LogicalSchema Schema => source.Schema;
+
+        public FSharpOption<long>? EstimatedRows => source.EstimatedRows;
+
+        public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => source.TryGetColumnStatistics(column);
+
+        public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => source.TryGetColumnRange(column);
+
+        // A filter of the plan is the source's to apply exactly: only what joins ask beside it may be taken and left undone.
+        public bool Filters(ScalarExpr filter) => true;
+
+        public IBatchStream Open(IReadOnlyList<int> columns) => source.Open(columns);
+
+        public IBatchStream Open(SourceRead read)
+        {
+            Handed.AddRange(read.Tests);
+            if (read.Filter is not null) Asked.Add(IrOps.Format(read.Filter));
+            return source.Open(read.Columns);
+        }
+    }
+
+    /// <summary>Once most rows turned out to have a match, the test no longer asks: every row passes, and a reader need not ask.</summary>
+    [Fact]
+    public void ATestWhoseRowsMostlyPass_NoLongerAsks()
+    {
+        List<RecordBatch> made = [];
+        try
+        {
+            // Nine rows in ten have a match.
+            MemoryBatchSource big = Table("big", Enumerable.Range(0, 200_000).Select(static i => Of(i, i % 1000)), made);
+            MemoryBatchSource small = Table("small", Enumerable.Range(0, 900).Select(static i => Of(i, i)), made);
+            Tested tested = new(big);
+            Assert.Equal(180_000, Run(Join(Scan(0), Scan(1), JoinKind.Semi, ["L"]), [tested, small], Options(threads: 1)).Count);
+            var test = Assert.IsType<JoinKeyTest>(Assert.Single(tested.Handed));
+            Assert.False(test.Asks);
+            var (asked, passed) = test.Counts;
+            Assert.InRange(asked, JoinKeyTest.JudgedAfter, JoinKeyTest.JudgedAfter + 5000); // judged at the end of the batch that got there
+            Assert.Equal(asked * 9 / 10, passed);
+            Assert.Equal(asked - passed, tested.LeftOut);
+
+            // One row in ten: it goes on asking to the end.
+            MemoryBatchSource fewer = Table("fewer", Enumerable.Range(0, 100).Select(static i => Of(i, i)), made);
+            Tested other = new(big);
+            Assert.Equal(20_000, Run(Join(Scan(0), Scan(1), JoinKind.Semi, ["L"]), [other, fewer], Options(threads: 1)).Count);
+            var asking = Assert.IsType<JoinKeyTest>(Assert.Single(other.Handed));
+            Assert.True(asking.Asks);
+            Assert.Equal((200_000, 20_000), asking.Counts);
+        }
+        finally
+        {
+            foreach (RecordBatch batch in made) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The table is held by whoever asks it: closed by the stages that probed it while a source asks, it is there until that one lets
+    /// go; asked after it, with the rows still held, or after the rows are gone, a test lets every row pass.
+    /// </summary>
+    [Fact]
+    public unsafe void TheTable_IsThereForWhoeverHoldsIt_AndATestAskedAfterItLetsEveryRowPass()
+    {
+        using ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange([.. Enumerable.Range(0, 100).Select(static i => Of(i, i * 10L))]);
+        RecordBatch built = builder.ExportBatch(); // the rows' from here on
+        int key = built.Schema.GetFieldIndex("L");
+        Apache.Arrow.Types.IArrowType type = built.Schema.GetFieldByIndex(key).DataType;
+        JoinRows rows = new(built, [.. Enumerable.Range(0, built.ColumnCount)], [key], new Kaminari.Sazanami.Joining.JoinKeys([type], false), [type], false, 1);
+        SharedRows shared = new(rows, built.Length);
+        JoinKeyTest test = new(shared, ["L"], [type]);
+        using ArrowRowBuilder<Row> probe = new();
+        probe.AppendRange([.. Enumerable.Range(0, 1000).Select(static i => Of(i, i))]);
+        using RecordBatch asked = probe.ExportBatch();
+        IArrowArray keys = asked.Column("L");
+        var keep = new ulong[Masks.Words(keys.Length)];
+        int Kept()
+        {
+            Masks.Fill(keep, keys.Length, true);
+            test.Keep([keys], keys.Length, keep);
+            return Masks.Count(keep);
+        }
+
+        Assert.Equal(100, Kept());
+        // Held by a source that is asking: the stages' closing it leaves it there.
+        Assert.True(rows.TryHoldTable(out Kaminari.Sazanami.Joining.JoinTable? table));
+        rows.CloseTable();
+        Assert.Null(rows.Table);
+        Assert.Equal(100, table!.Rows);
+        Assert.Equal(100, Kept()); // and another may still take it
+        rows.ReleaseTable();
+        // Gone: no one takes it any more, and every row passes.
+        Assert.False(rows.TryHoldTable(out _));
+        Assert.Equal(1000, Kept());
+        Assert.Equal((2000, 200), test.Counts); // asked twice, not a third time
+        rows.CloseTable(); // twice is once
+        shared.Release();
+        Assert.False(shared.TryHold());
+        Assert.Equal(1000, Kept());
+    }
+
+    /// <summary>
+    /// A source may ask on threads of its own after the query is done with and gone: the test then lets every row pass, and reads
+    /// nothing of the table that is no more.
+    /// </summary>
+    [Fact]
+    public void ATestAskedAfterTheQueryIsGone_LetsEveryRowPass()
+    {
+        List<RecordBatch> made = [];
+        try
+        {
+            MemoryBatchSource big = Table("big", Enumerable.Range(0, 20_000).Select(static i => Of(i, i)), made);
+            MemoryBatchSource small = Table("small", Enumerable.Range(0, 100).Select(static i => Of(i, i * 100L)), made);
+            Tested tested = new(big);
+            CompiledQuery query = CompiledQuery.Create(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), [SourceBinding.NewTable(tested), SourceBinding.NewTable(small)], Options());
+            IRowTest test;
+            IArrowArray keys = made[0].Column("L");
+            var keep = new ulong[Masks.Words(keys.Length)];
+            using (IBatchStream stream = query.Execute())
+            {
+                Assert.Equal(100, Tables.Rows(stream).Count);
+                test = Assert.Single(tested.Handed);
+                Assert.Equal(19_900, tested.LeftOut); // while the query ran it answered
+            }
+            Masks.Fill(keep, keys.Length, true);
+            test.Keep([keys], keys.Length, keep);
+            Assert.Equal(keys.Length, Masks.Count(keep));
+            Assert.Equal(20_000, ((JoinKeyTest)test).Counts.Asked); // and was not asked again
+        }
+        finally
+        {
+            foreach (RecordBatch batch in made) batch.Dispose();
+        }
+    }
+}

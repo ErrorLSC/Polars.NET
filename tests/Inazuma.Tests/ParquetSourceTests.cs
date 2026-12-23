@@ -40,21 +40,23 @@ public sealed class ParquetSourceTests : IDisposable
     }
 
     // The batches as files, a few of them in each, with row groups of a few hundred rows.
-    private ParquetBatchSource Write(string name, List<RecordBatch> batches, int files)
+    private ParquetBatchSource Write(string name, List<RecordBatch> batches, int files) => Write(name, batches, files, new ParquetWriteOptions { RowGroupRows = 500 });
+
+    private ParquetBatchSource Write(string name, List<RecordBatch> batches, int files, ParquetWriteOptions options)
     {
         string folder = Path.Combine(_directory, name);
         Directory.CreateDirectory(folder);
         foreach (var (f, some) in batches.Chunk((batches.Count + files - 1) / files).Index())
         {
-            using ParquetWriter writer = ParquetWriter.Create(Path.Combine(folder, $"{f:000}.parquet"), batches[0].Schema, new ParquetWriteOptions { RowGroupRows = 500 });
+            using ParquetWriter writer = ParquetWriter.Create(Path.Combine(folder, $"{f:000}.parquet"), batches[0].Schema, options);
             foreach (RecordBatch batch in some) writer.Write(batch);
         }
         return ParquetBatchSource.Open(folder);
     }
 
-    private static List<object?[]> Run(LogicalPlan plan, IBatchSource[] sources, int threads)
+    private static List<object?[]> Run(LogicalPlan plan, IBatchSource[] sources, int threads, EngineOptions? options = null)
     {
-        CompiledQuery query = CompiledQuery.Create(plan, [.. sources.Select(static s => SourceBinding.NewTable(s))], new(Threads: threads, BlockRows: 256, MorselRows: 1024));
+        CompiledQuery query = CompiledQuery.Create(plan, [.. sources.Select(static s => SourceBinding.NewTable(s))], (options ?? new(BlockRows: 256, MorselRows: 1024)) with { Threads = threads });
         using IBatchStream stream = query.Execute();
         return Tables.Rows(stream);
     }
@@ -100,6 +102,70 @@ public sealed class ParquetSourceTests : IDisposable
         finally
         {
             foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A join tells the files' reader which rows it keeps (<see cref="JoinKeyTest"/>): the reader decodes the key columns, asks, and
+    /// gives the engine the rows with a match alone; the plan's rows are those of the same tables in memory, where no one is told.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AJoin_TellsTheFilesWhichRowsItKeeps(bool pageIndex)
+    {
+        Random random = new(pageIndex ? 3 : 4);
+        // 30000 rows whose keys are spread over 0..5999; the other side has a few hundred of them, and nulls.
+        Row[] rows = [.. Enumerable.Range(0, 30_000).Select(i => Tables.Random(random, 0.05) with { I = i, L = random.Next(20) == 0 ? null : random.Next(6000), T = $"key {random.Next(6000)}" })];
+        Row[] few = [.. Enumerable.Range(0, 400).Select(i => Tables.Random(random, 0.05) with { I = i, L = i == 9 ? null : random.Next(6000), T = i == 11 ? null : $"key {random.Next(6000)}" })];
+        Row[] many = [.. Enumerable.Range(0, 9000).Select(i => Tables.Random(random, 0) with { I = i, L = 1000 + i % 4500 * 2 })]; // more keys than are asked for one by one, with gaps
+        List<RecordBatch> batches = Batches(rows), fewBatches = Batches(few), manyBatches = Batches(many);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches), large = new("many", manyBatches[0].Schema, manyBatches);
+            ParquetBatchSource files = Write($"joined-{pageIndex}", batches, 3, new ParquetWriteOptions { RowGroupRows = 4000, DataPageRows = 700, PageIndex = pageIndex });
+            EngineOptions told = new(BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: 0), untold = told with { KeyTestRows = long.MaxValue };
+            LogicalPlan Join(JoinKind kind, bool nullsEqual, int right, params string[] keys) => LogicalPlan.NewJoin(Scan(), Scan(right), ListModule.OfSeq(keys.Select(Col)), ListModule.OfSeq(keys.Select(Col)), kind,
+                Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, nullsEqual, false);
+            (string Name, LogicalPlan Plan, int Tests)[] cases =
+            [
+                ("two keys", Join(JoinKind.Inner, false, 1, "L", "S"), 1),
+                ("a string key", Join(JoinKind.Semi, false, 1, "T"), 1),
+                ("a string key, nulls equal", Join(JoinKind.Inner, true, 1, "T"), 1),
+                ("a key and nulls equal", Join(JoinKind.Semi, true, 1, "L"), 1),
+                ("many keys with gaps", Join(JoinKind.Semi, false, 2, "L"), 1),
+                ("few keys: asked for one by one", Join(JoinKind.Inner, false, 1, "L"), 0),
+                ("a left join", Join(JoinKind.Left, false, 1, "L", "S"), 0),
+                ("an anti join", Join(JoinKind.Anti, false, 1, "T"), 0),
+            ];
+            foreach (var (name, plan, tests) in cases)
+            {
+                foreach (int threads in (int[])[1, 4])
+                {
+                    IBatchSource[] others = [small, large];
+                    List<object?[]> expected = Run(plan, [memory, .. others], threads, untold);
+                    Counted counted = new(files), whole = new(files);
+                    List<object?[]> actual = Run(plan, [counted, .. others], threads, told), without = Run(plan, [whole, .. others], threads, untold);
+                    string where = $"{name}, {threads} threads";
+                    foreach (List<object?[]> got in (List<object?[]>[])[actual, without])
+                    {
+                        Assert.True(expected.Count == got.Count, $"{where}: {got.Count} rows, not {expected.Count}");
+                        string[] a = [.. expected.Select(static r => string.Join("|", r)).Order(StringComparer.Ordinal)], b = [.. got.Select(static r => string.Join("|", r)).Order(StringComparer.Ordinal)];
+                        Assert.True(a.SequenceEqual(b), where);
+                    }
+                    Assert.Equal(tests, counted.Reads.Single().Tests.Count);
+                    Assert.Empty(whole.Reads.Single().Tests);
+                    if (tests == 0) continue;
+                    // The rows the join drops are not given: those it keeps are few (each key of the other side has some five rows here).
+                    long kept = plan is LogicalPlan.Join { how.IsSemi: true } ? expected.Count : expected.Select(static r => r[0]).Distinct().Count();
+                    Assert.True(counted.Rows == kept, $"{where}: the files gave {counted.Rows} rows, the join keeps {kept} of them");
+                    Assert.True(2 * whole.Rows > 3 * counted.Rows, $"{where}: {whole.Rows} rows without the test, {counted.Rows} with it");
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches.Concat(fewBatches).Concat(manyBatches)) batch.Dispose();
         }
     }
 

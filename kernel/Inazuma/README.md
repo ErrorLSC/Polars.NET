@@ -141,6 +141,12 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
+* **A join tells a source which rows it keeps.** Where the keys are many, or of several columns, or no numbers, a source of many rows is
+  handed the join's own table to ask (`JoinKeyTest`, an `IRowTest` of `Sazanami/Filters`): a file's reader decodes the key columns
+  first and the others for the rows with a match. The join still looks for every row it gets: the test is no promise, and stops asking
+  once most rows pass. A source is told only of joins that leave out the rows without a match, before any limit and where rows are not
+  numbered; and of none beside a filter of the plan or a list of keys, which leave few rows to decode the key columns for. The table is
+  held by whoever asks it: a source may ask on threads of its own, after the stage that read it is done.
 
 ## Rules
 

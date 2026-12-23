@@ -79,6 +79,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
         "parquet footers, tails read", "parquet footers, sizes listed",
         "linq method over groups, a batch in parts",
+        "managed engine, files joined by their keys",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1038,6 +1039,43 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 };
             case "managed engine, a filter" or "managed engine, a filter left early" or "managed engine, groups sorted" or "managed engine, rows joined" or "managed engine, rows windowed" or "managed engine, groups leveled":
                 return () => Engine(call);
+            case "managed engine, files joined by their keys":
+            {
+                // A join tells the files' reader which rows it keeps: the reader asks the join's table as it decodes, on whichever thread
+                // that is, and the last to let go of the table frees it.
+                string folder = At("joined");
+                Directory.CreateDirectory(folder);
+                Written(Path.Combine("joined", "rows.parquet"), path =>
+                {
+                    using RecordBatch ids = SortedIds(20_000);
+                    ParquetWriter.Write(path, ids.Schema, [.. Enumerable.Range(0, 4).Select(_ => ids)], new ParquetWriteOptions { RowGroupRows = 10_000 });
+                });
+                return () =>
+                {
+                    using ParquetDataset dataset = ParquetDataset.Open(folder);
+                    Kaminari.Inazuma.Files.ParquetBatchSource files = new("rows", dataset);
+                    // More keys than a reader is asked for one by one, with gaps: their range, and the table itself, which has a
+                    // match for one row in four.
+                    var keys = new Int64Array.Builder();
+                    for (int i = 1; i < 20_000; i += 4) keys.Append(i);
+                    Int64Array key = keys.Build();
+                    using RecordBatch few = new(new Schema([new Apache.Arrow.Field("id", key.Data.DataType, false)], null), [key], key.Length);
+                    MemoryBatchSource built = new("keys", few.Schema, [few]);
+                    LogicalPlan plan = LogicalPlan.NewJoin(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema), LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), built.Schema),
+                        ListModule.OfSeq([ScalarExpr.NewColumn("id")]), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), JoinKind.Semi, null, JoinKeyCoalescing.Default, false, false);
+                    Told told = new(files);
+                    using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(told), SourceBinding.NewTable(built)],
+                        new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Build: Kaminari.Inazuma.JoinSide.Right, KeyTestRows: 0)).Execute();
+                    long count = 0;
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch) count += batch.Length;
+                    }
+                    Assert.Equal(4 * 5000, count);
+                    // The reader asked the join's table, and gave the rows with a match alone.
+                    Assert.Equal((1, 4 * 5000), (told.Tests, told.Rows));
+                };
+            }
             case "ordered maps, stopped early":
                 // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)
                 // are run all the same: each map owns its item.
@@ -1237,6 +1275,50 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     }
 
     private void Written(string name, Action<string> write) => write(At(name));
+
+    /// <summary>A source as it is, saying how many tests of rows it was handed and how many rows it gave.</summary>
+    private sealed class Told(Kaminari.Inazuma.Files.ParquetBatchSource source) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+    {
+        public int Tests;
+        public long Rows;
+
+        public string Name => source.Name;
+
+        public LogicalSchema Schema => source.Schema;
+
+        public Microsoft.FSharp.Core.FSharpOption<long>? EstimatedRows => source.EstimatedRows;
+
+        public Microsoft.FSharp.Core.FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => source.TryGetColumnStatistics(column);
+
+        public Microsoft.FSharp.Core.FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => source.TryGetColumnRange(column);
+
+        public bool Filters(ScalarExpr filter) => source.Filters(filter);
+
+        public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
+
+        public IBatchStream Open(SourceRead read)
+        {
+            Tests += read.Tests.Count;
+            return new Counting(this, source.Open(read));
+        }
+
+        private sealed class Counting(Told owner, IBatchStream inner) : IBatchStream
+        {
+            public Schema Schema => inner.Schema;
+
+            public async ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => Count(await inner.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false));
+
+            public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default) => Count(inner.ReadNextRecordBatch(cancellationToken));
+
+            private RecordBatch? Count(RecordBatch? batch)
+            {
+                Interlocked.Add(ref owner.Rows, batch?.Length ?? 0);
+                return batch;
+            }
+
+            public void Dispose() => inner.Dispose();
+        }
+    }
 
     private sealed record Row(long Id, string Part, double X, string Text);
 

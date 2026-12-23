@@ -1,9 +1,13 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Joining;
 using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -17,6 +21,18 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
     public int Count => count;
 
     public void Hold() => Interlocked.Increment(ref _holders);
+
+    /// <summary>Holds them if someone still does: for whoever may come after the last one let go.</summary>
+    public bool TryHold()
+    {
+        for (int holders = Volatile.Read(ref _holders); holders > 0;)
+        {
+            int seen = Interlocked.CompareExchange(ref _holders, holders + 1, holders);
+            if (seen == holders) return true;
+            holders = seen;
+        }
+        return false;
+    }
 
     public void Release()
     {
@@ -41,7 +57,8 @@ internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, i
 /// <param name="stage">The stage.</param>
 /// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
 /// <param name="threads">The threads of the query, for its sources.</param>
-internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int threads) : IDisposable
+/// <param name="keyTestRows">The rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>).</param>
+internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int threads, long keyTestRows) : IDisposable
 {
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
@@ -118,7 +135,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
         }
         else
         {
-            _source = pipeline.Source?.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], Asked(pipeline), threads));
+            if (pipeline.Source is null) return;
+            var (asked, tests) = Asked(pipeline);
+            _source = pipeline.Source.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], asked, threads) { Tests = tests });
         }
     }
 
@@ -134,34 +153,55 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
     }
 
     // What the source is asked to filter by: the plan's filter, and the keys that joins on the way look for where they are few, or their
-    // range. Other rows match none.
-    private ScalarExpr? Asked(Pipeline pipeline)
+    // range (other rows match none); and the tests it is handed beside that, each a join's own table to ask for the keys of its rows.
+    private (ScalarExpr? Filter, IReadOnlyList<IRowTest> Tests) Asked(Pipeline pipeline)
     {
         ScalarExpr? asked = pipeline.Filter;
-        if (pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) return asked;
+        List<IRowTest> tests = [];
+        bool listed = false; // keys are asked for one by one
         // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
         Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
-        for (Pipeline at = pipeline; ;)
+        if (!pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) Walk();
+        // A source decodes a test's columns for every row before anything else. Beside a filter of the plan or a list of keys, which leave
+        // few rows, that is more to decode, not less; and a source of few rows is read in fewer pieces with a test than without one.
+        // (The rows are asked for only where there is a test: a source may have to read for them.)
+        if (tests.Count > 0 && (pipeline.Filter is not null || listed || pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < keyTestRows)) tests.Clear();
+        return (asked, tests);
+
+        void Walk()
         {
-            foreach (Step step in at.Steps)
+            for (Pipeline at = pipeline; ;)
             {
-                if (step is LimitStep) return asked; // takes the first of all rows
-                if (step is JoinStep { NeedsMatch: true } join) Add(join.Table, join.Keys);
+                foreach (Step step in at.Steps)
+                {
+                    // A limit takes the first of all rows; whatever else keeps rows by those it saw may keep others of fewer.
+                    if (step is SelectingStep and not FilterStep and not JoinStep) return;
+                    if (step is JoinStep { NeedsMatch: true } join) Add(join.Table, join.Keys);
+                }
+                if (at.Probe is { } probe)
+                {
+                    if (!probe.KeepsUnmatched) Add(probe.Table, probe.Keys);
+                    if (probe.Marks) return; // a row that finds something tells of the build side's
+                }
+                if (at.Next < 0) return;
+                Pipeline next = stage.Pipelines[at.Next];
+                known = next.Columns.Where(c => c.Ordinal >= 0 && c.Ordinal < at.Output.Length && known.ContainsKey(at.Output[c.Ordinal])).ToDictionary(static c => c.Register, c => known[at.Output[c.Ordinal]]);
+                at = next;
             }
-            if (at.Probe is { } probe)
-            {
-                if (!probe.KeepsUnmatched) Add(probe.Table, probe.Keys);
-                if (probe.Marks) return asked; // a row that finds something tells of the build side's
-            }
-            if (at.Next < 0) return asked;
-            Pipeline next = stage.Pipelines[at.Next];
-            known = next.Columns.Where(c => c.Ordinal >= 0 && c.Ordinal < at.Output.Length && known.ContainsKey(at.Output[c.Ordinal])).ToDictionary(static c => c.Register, c => known[at.Output[c.Ordinal]]);
-            at = next;
         }
 
+        // A join that leaves out the rows without a match: what the source can be told of its keys.
         void Add(int built, int[] keys)
         {
-            if (keys.Length != 1 || Built(built).Table is not { KeyRange: var (least, greatest) } table || !known.TryGetValue(keys[0], out SourceColumn? column)) return;
+            if (Built(built).Table is not { Rows: > 0 } table) return;
+            bool told = keys.Length == 1 && table.KeyRange is var (least, greatest) && known.TryGetValue(keys[0], out SourceColumn? column) && Told(table, least, greatest, column);
+            if (!told && Test(built, keys) is { } test) tests.Add(test);
+        }
+
+        // Asks for the keys of one whole number one by one where they are few, else for their range; whether the source then leaves out
+        // every row without a match, or has none.
+        bool Told(JoinTable table, Int128 least, Int128 greatest, SourceColumn column)
+        {
             ScalarExpr key = ScalarExpr.NewColumn(column.Name);
             // The values the source has, where it says so: what it has no others of is not worth asking.
             Int128 values = Int128.MaxValue;
@@ -173,19 +213,38 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
             }
             // Beside a filter of the plan the key column would be decoded for every row, not for those the filter leaves: only worth it for
             // whole parts of the file left out.
-            if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return;
+            if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
             if (2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
             {
-                Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
-                return;
+                bool taken = Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
+                listed |= taken;
+                return taken;
             }
-            if (inRange || Literal(least, column.Type) is not { } first || Literal(greatest, column.Type) is not { } last) return;
-            Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last)));
+            // Every number between the least key and the greatest is one: the range says all there is to say.
+            bool whole = table.Distinct == greatest - least + 1;
+            if (inRange) return whole;
+            if (Literal(least, column.Type) is not { } first || Literal(greatest, column.Type) is not { } last) return false;
+            return Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last))) && whole;
         }
 
-        void Ask(ScalarExpr more)
+        // The join's table itself for the source to ask, where the keys are columns of the source as the join compares them.
+        JoinKeyTest? Test(int built, int[] keys)
         {
-            if (pipeline.Source!.Filters(more)) asked = asked is null ? more : ScalarExpr.NewBinary(BinaryOp.And, asked, more);
+            if (keys.Length == 0 || !keys.All(known.ContainsKey)) return null;
+            SourceColumn[] of = [.. keys.Select(k => known[k])];
+            IArrowType[] types = Built(built).KeyTypes;
+            for (int k = 0; k < of.Length; k++)
+            {
+                if (!ArrowTypes.SameType(ValueTypes.ValueType(of[k].Type), ValueTypes.ValueType(types[k])) && !(ValueTypes.IsBytes(of[k].Type) && ValueTypes.IsBytes(types[k]))) return null;
+            }
+            return new(gathered[built]!, [.. of.Select(static c => c.Name)], [.. of.Select(static c => c.Type)]);
+        }
+
+        bool Ask(ScalarExpr more)
+        {
+            if (!pipeline.Source!.Filters(more)) return false;
+            asked = asked is null ? more : ScalarExpr.NewBinary(BinaryOp.And, asked, more);
+            return true;
         }
 
         static Int128? Whole(LiteralValue value) => value switch { LiteralValue.Int64 v => v.Item, LiteralValue.UInt64 v => v.Item, _ => null };

@@ -26,4 +26,8 @@ internal interface IBatchSource : ILogicalTableSource
 /// <param name="Columns">The columns, as in <see cref="IBatchSource.Open(IReadOnlyList{int})"/>.</param>
 /// <param name="Filter">Which rows are asked for: only parts <see cref="IBatchSource.Filters"/> said yes to; null for all.</param>
 /// <param name="Threads">The threads the query runs on.</param>
-internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter = null, int Threads = 1);
+internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter = null, int Threads = 1)
+{
+    /// <summary>Tests of the rows needed that a source may apply too, each over columns of its own by name.</summary>
+    public IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> Tests { get; init; } = [];
+}

@@ -57,7 +57,8 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset) : 
         {
             Columns = names,
             Filter = read.Filter,
-            FilterRows = read.Filter is not null,
+            FilterRows = read.Filter is not null || read.Tests.Count > 0,
+            RowTests = read.Tests,
             MaxDegreeOfParallelism = read.Threads,
         });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.

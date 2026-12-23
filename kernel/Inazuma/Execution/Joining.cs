@@ -44,7 +44,7 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 
         public IRowBlocks Finish(int threads, StopFlag stop)
         {
-            JoinRows rows = new(_rows.Take(threads), sink.Places(sink.Columns), sink.Places(sink.Keys), new(sink.Types, sink.NullsEqual), sink.Marks, threads);
+            JoinRows rows = new(_rows.Take(threads), sink.Places(sink.Columns), sink.Places(sink.Keys), new(sink.Types, sink.NullsEqual), sink.Types, sink.Marks, threads);
             Dispose();
             return rows;
         }
@@ -78,10 +78,12 @@ internal sealed unsafe class JoinRows : IRowBlocks
     /// <param name="at">Where each column lies in the batch; -1: it is not read.</param>
     /// <param name="keysAt">Where each key does.</param>
     /// <param name="keys">How the keys are compared.</param>
+    /// <param name="keyTypes">The types the keys are compared as.</param>
     /// <param name="marks">Whether the probes mark the rows they find.</param>
     /// <param name="threads">The threads that build the table.</param>
-    public JoinRows(RecordBatch batch, int[] at, int[] keysAt, JoinKeys keys, bool marks, int threads)
+    public JoinRows(RecordBatch batch, int[] at, int[] keysAt, JoinKeys keys, IArrowType[] keyTypes, bool marks, int threads)
     {
+        KeyTypes = keyTypes;
         _at = at;
         _rows = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
         try
@@ -89,7 +91,7 @@ internal sealed unsafe class JoinRows : IRowBlocks
             ColumnBlock[] all = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => _rows.Block(c, 0, batch.Length, _lasting))];
             _columns = [.. at.Select(c => c < 0 ? ColumnBlock.Nulls(batch.Length) : all[c])];
             _copied = [.. _columns.Select(Unheld)];
-            Table = new(keys, [.. keysAt.Select(c => all[c])], batch.Length, threads);
+            Table = _table = new(keys, [.. keysAt.Select(c => all[c])], batch.Length, threads);
             if (!marks) return;
             _marks = (byte*)NativeMemoryPool.Alloc(Math.Max(1, batch.Length));
             new Span<byte>(_marks, batch.Length).Clear();
@@ -102,6 +104,47 @@ internal sealed unsafe class JoinRows : IRowBlocks
     }
 
     public JoinTable? Table { get; private set; }
+
+    private JoinTable? _table; // the same, until the last one lets go of it
+    private int _tableHolders = 1; // the stages that probe it, as one
+
+    /// <summary>The types the keys are compared as.</summary>
+    public IArrowType[] KeyTypes { get; }
+
+    /// <summary>
+    /// The table, held until <see cref="ReleaseTable"/>, if it is still there: for a source that asks it of its own rows, on threads of
+    /// its own. Only by whoever holds the rows themselves (<see cref="SharedRows.TryHold"/>), which the table reads.
+    /// </summary>
+    public bool TryHoldTable(out JoinTable? table)
+    {
+        for (int holders = Volatile.Read(ref _tableHolders); holders > 0;)
+        {
+            int seen = Interlocked.CompareExchange(ref _tableHolders, holders + 1, holders);
+            if (seen == holders)
+            {
+                table = _table; // there while someone holds it
+                return table is not null || Released();
+            }
+            holders = seen;
+        }
+        table = null;
+        return false;
+
+        // Never built: nothing to hold.
+        bool Released()
+        {
+            ReleaseTable();
+            return false;
+        }
+    }
+
+    /// <summary>Lets go of the table; the last to do so frees it.</summary>
+    public void ReleaseTable()
+    {
+        if (Interlocked.Decrement(ref _tableHolders) > 0) return;
+        _table?.Dispose();
+        _table = null;
+    }
 
     /// <summary>Marks the keys that rows found (<see cref="JoinTable.Find"/>); from any thread.</summary>
     public void Mark(int* firsts, int* counts, int length)
@@ -151,8 +194,9 @@ internal sealed unsafe class JoinRows : IRowBlocks
     /// <summary>Lets go of the table: no more rows are looked for in it. The rows stay.</summary>
     public void CloseTable()
     {
-        Table?.Dispose();
+        if (Table is null) return;
         Table = null;
+        ReleaseTable(); // a source asking it right now frees it when it is done
     }
 
     public void Dispose()
