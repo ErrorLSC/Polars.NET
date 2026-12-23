@@ -111,13 +111,23 @@ internal sealed class Counted(IBatchSource source) : IBatchSource, ISourceStatis
 
     public long Rows;
 
+    /// <summary>How often its rows were asked for.</summary>
+    public int Estimates;
+
     public List<SourceRead> Reads { get; } = [];
 
     public string Name => source.Name;
 
     public LogicalSchema Schema => source.Schema;
 
-    public FSharpOption<long>? EstimatedRows => (source as ISourceStatistics)?.EstimatedRows;
+    public FSharpOption<long>? EstimatedRows
+    {
+        get
+        {
+            Interlocked.Increment(ref Estimates);
+            return (source as ISourceStatistics)?.EstimatedRows;
+        }
+    }
 
     public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => (source as IColumnStatisticsSource)?.TryGetColumnStatistics(column);
 
@@ -333,6 +343,38 @@ public sealed class KeyTestTests
             Assert.Equal(6000, Run(plan, [both, gaps], Options()).Count);
             Assert.Single(both.Handed);
             Assert.Contains(">=", both.Asked.Single());
+        }
+        finally
+        {
+            foreach (RecordBatch batch in made) batch.Dispose();
+        }
+    }
+
+    /// <summary>A source is asked for its rows (which may cost it reading: the footers of many files) only where a join has something to tell it.</summary>
+    [Fact]
+    public void ASourceWithoutAJoinOnTheWay_IsNotAskedForItsRows()
+    {
+        List<RecordBatch> made = [];
+        try
+        {
+            MemoryBatchSource big = Table("big", Enumerable.Range(0, 20_000).Select(static i => Of(i, i)), made);
+            MemoryBatchSource small = Table("small", Enumerable.Range(0, 6000).Select(static i => Of(i, 2000 + i * 2L)), made);
+            (LogicalPlan Plan, bool Asked)[] plans =
+            [
+                (Scan(0), false),
+                (LogicalPlan.NewLimit(Scan(0), 0, 10), false),
+                (LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.Lt, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(5)))), false),
+                (Join(LogicalPlan.NewLimit(Scan(0), 0, 15_000), Scan(1), JoinKind.Inner, ["L"]), false), // behind a limit: nothing to tell
+                (Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), true),
+            ];
+            foreach (var (plan, asked) in plans)
+            {
+                Counted counted = new(big);
+                CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(counted), SourceBinding.NewTable(small)], Options());
+                int before = counted.Estimates; // the binder's own, for the side to build
+                using (IBatchStream stream = query.Execute()) Tables.Rows(stream);
+                Assert.True(counted.Estimates > before == asked, $"{counted.Estimates - before} times asked for its rows:\n{IrOps.Format(plan)}");
+            }
         }
         finally
         {

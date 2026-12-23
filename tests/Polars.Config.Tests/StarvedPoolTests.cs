@@ -1041,14 +1041,14 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () => Engine(call);
             case "managed engine, files joined by their keys":
             {
-                // A join tells the files' reader which rows it keeps: the reader asks the join's table as it decodes, on whichever thread
-                // that is, and the last to let go of the table frees it.
+                // A join tells the files' reader which rows it keeps: the reader asks the join's table as it decodes, the batches of a
+                // row group side by side (work forked and joined), and the last to let go of the table frees it.
                 string folder = At("joined");
                 Directory.CreateDirectory(folder);
                 Written(Path.Combine("joined", "rows.parquet"), path =>
                 {
                     using RecordBatch ids = SortedIds(20_000);
-                    ParquetWriter.Write(path, ids.Schema, [.. Enumerable.Range(0, 4).Select(_ => ids)], new ParquetWriteOptions { RowGroupRows = 10_000 });
+                    ParquetWriter.Write(path, ids.Schema, [.. Enumerable.Range(0, 8).Select(_ => ids)], new ParquetWriteOptions { RowGroupRows = 80_000 });
                 });
                 return () =>
                 {
@@ -1071,9 +1071,9 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     {
                         using (batch) count += batch.Length;
                     }
-                    Assert.Equal(4 * 5000, count);
+                    Assert.Equal(8 * 5000, count);
                     // The reader asked the join's table, and gave the rows with a match alone.
-                    Assert.Equal((1, 4 * 5000), (told.Tests, told.Rows));
+                    Assert.Equal((1, 8 * 5000), (told.Tests, told.Rows));
                 };
             }
             case "ordered maps, stopped early":

@@ -100,7 +100,8 @@ internal static class Tables
         return rows;
     }
 
-    private static object? Value(IArrowArray array, int i) => array.IsNull(i) ? null : array switch
+    /// <summary>A value of a result's column, as the IR's literals hold it.</summary>
+    public static object? Value(IArrowArray array, int i) => array.IsNull(i) ? null : array switch
     {
         BooleanArray a => a.GetValue(i),
         Int8Array a => a.GetValue(i),

@@ -169,6 +169,52 @@ public sealed class ParquetSourceTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Read by awaiting, the files' reader decodes ahead on threads of its own, and is let go without being waited for: it asks the
+    /// join's table while the query runs, and may ask after the query is gone, when every row passes and no one reads what was freed.
+    /// </summary>
+    [Fact]
+    public async Task AJoinsTable_IsAskedByAReaderThatMayOutliveTheQuery()
+    {
+        Random random = new(8);
+        Row[] rows = [.. Enumerable.Range(0, 40_000).Select(i => Tables.Random(random, 0.05) with { I = i, L = random.Next(2000), T = $"key {random.Next(2000)}" })];
+        Row[] few = [.. Enumerable.Range(0, 300).Select(i => Tables.Random(random, 0.05) with { I = i, L = random.Next(2000), T = $"key {random.Next(2000)}" })];
+        List<RecordBatch> batches = Batches(rows), fewBatches = Batches(few);
+        try
+        {
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches);
+            ParquetBatchSource files = Write("outlived", batches, 4, new ParquetWriteOptions { RowGroupRows = 1000 });
+            LogicalPlan plan = LogicalPlan.NewJoin(Scan(), Scan(1), ListModule.OfArray([Col("L"), Col("T")]), ListModule.OfArray([Col("L"), Col("T")]), JoinKind.Semi,
+                Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, true, false);
+            // Batches of a few rows: the first is there long before the files are read to their end.
+            EngineOptions told = new(BlockRows: 256, MorselRows: 1024, BatchRows: 4, Threads: 4, Build: JoinSide.Right, KeyTestRows: 0);
+            string[] expected = [.. Run(plan, [memory, small], 4, told with { KeyTestRows = long.MaxValue }).Select(static r => string.Join("|", r)).Order(StringComparer.Ordinal)];
+            Assert.NotEmpty(expected);
+            for (int round = 0; round < 40; round++)
+            {
+                Counted counted = new(files);
+                CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(counted), SourceBinding.NewTable(small)], told);
+                using IBatchStream stream = query.Execute();
+                List<string> got = [];
+                while (await stream.ReadNextRecordBatchAsync() is { } batch)
+                {
+                    using (batch)
+                    {
+                        for (int i = 0; i < batch.Length; i++) got.Add(string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(c => Tables.Value(batch.Column(c), i))));
+                    }
+                    if (round % 4 != 0) break; // left after the first rows: the reader is still at work
+                }
+                Assert.Single(counted.Reads.Single().Tests);
+                if (round % 4 == 0) Assert.True(expected.SequenceEqual(got.Order(StringComparer.Ordinal)), $"round {round}: {got.Count} rows, not {expected.Length}");
+            }
+            await Task.Delay(300); // what was read ahead is let go of by then
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches.Concat(fewBatches)) batch.Dispose();
+        }
+    }
+
     /// <summary>What the reader filters by itself the engine does not look at again, and reads no column for.</summary>
     [Fact]
     public void AFilterTheReaderApplies_IsNoStep()
