@@ -194,6 +194,7 @@ module SqlExpressionTests =
         Assert.StartsWith("Unknown function uper()", e.Message)
         Assert.Contains("Did you mean upper?", e.Message)
         Assert.StartsWith("round() takes 1 or 2 argument(s), not 3", (fails plainScope "round(ratio, 1, 2)").Message)
+        Assert.StartsWith("round() to tens, hundreds and so on is not supported", (fails plainScope "round(ratio, -2)").Message)
 
     // ----------------------------------------------------------------------------------------------------------
     // Aggregates and windows

@@ -81,6 +81,33 @@ internal static class IrEvaluator
                 return Eval(time, column) switch { DateOnly d => d.Year, DateTime d => d.Year, _ => null };
             case ScalarExpr.Function { func.IsSlice: true, args: [var text, var start, var count] }:
                 return Eval(text, column) is string t ? string.Concat(t.EnumerateRunes().Skip((int)(long)Eval(start, column)!).Take(Eval(count, column) is long n ? (int)n : int.MaxValue)) : null;
+            case ScalarExpr.Function { func.IsToUpper: true, args: [var text] }:
+                return ((string?)Eval(text, column))?.ToUpperInvariant();
+            case ScalarExpr.Function { func.IsToLower: true, args: [var text] }:
+                return ((string?)Eval(text, column))?.ToLowerInvariant();
+            case ScalarExpr.Binary b when b.op.IsStringConcat:
+                return (string?)Eval(b.left, column) + (string?)Eval(b.right, column);
+            case ScalarExpr.Function { func.IsConcatString: true } f:
+                return string.Join((string?)Eval(f.args.Head, column), f.args.Tail.Select(x => (string?)Eval(x, column)));
+            case ScalarExpr.Function { func.IsFormatString: true } f:
+            {
+                string[] pieces = ((string)Eval(f.args.Head, column)!).Split("{}");
+                return pieces[0] + string.Concat(f.args.Tail.Select((x, i) => (string?)Eval(x, column) + pieces[i + 1]));
+            }
+            case ScalarExpr.Function { func: ScalarFunction.Round { mode: var mode } } f:
+            {
+                int places = f.args.Tail.IsEmpty ? 0 : System.Convert.ToInt32(Eval(f.args.Tail.Head, column), System.Globalization.CultureInfo.InvariantCulture);
+                MidpointRounding midpoint = mode.IsHalfToEven ? MidpointRounding.ToEven : mode.IsToZero ? MidpointRounding.ToZero : MidpointRounding.AwayFromZero;
+                return Eval(f.args.Head, column) switch
+                {
+                    double v => Math.Round(v, places, midpoint),
+                    float v => MathF.Round(v, places, midpoint),
+                    decimal v => Math.Round(v, places, midpoint),
+                    var v => v, // integers, null
+                };
+            }
+            case ScalarExpr.Function { func.IsDtOffsetBy: true, args: [var time, ScalarExpr.Literal { value: LiteralValue.TimeSpan { Item: var by } }] }:
+                return Eval(time, column) switch { DateOnly d => d.AddDays(by.Days), DateTime d => d + by, DateTimeOffset d => d + by, _ => null };
             case ScalarExpr.Unary u when u.op.IsNegate:
                 return Eval(u.expr, column) switch
                 {

@@ -143,6 +143,13 @@ module internal SchemaInference =
         | LogicalType.Arrow(IntegerType _), LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> LogicalType.Arrow(Apache.Arrow.Types.Decimal128Type(38, d.Scale))
         | _ -> wider a b
 
+    /// The type of a number rounded (not cut) to `digits` places. It keeps its type, a decimal its scale too; where a decimal loses
+    /// places, rounding may carry into one more digit (9.999 to 10.000).
+    let roundedType (digits: int64) (t: LogicalType) : LogicalType =
+        match t with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) when digits < int64 d.Scale -> LogicalTypes.decimalOf (min 38 (d.Precision + 1)) d.Scale
+        | _ -> t
+
     let private isInteger (t: LogicalType) =
         match t with
         | LogicalType.Arrow(IntegerType _) -> true
@@ -294,14 +301,19 @@ module internal SchemaInference =
                 | ScalarFunction.MinBy
                 | ScalarFunction.MaxBy
                 | ScalarFunction.Filter
-                // A number rounded or made positive keeps its type: a decimal stays a decimal (its Average too).
+                // A number made positive or cut keeps its type: a decimal stays a decimal (its Average too).
                 | ScalarFunction.Abs
-                | ScalarFunction.Round _
-                | ScalarFunction.Floor
-                | ScalarFunction.Ceil
+                | ScalarFunction.Round RoundMode.ToZero
                 | ScalarFunction.Truncate ->
                     match args with
                     | left :: _ -> inferScalarType schema left
+                    | [] -> LogicalType.Unknown
+                | ScalarFunction.Round _
+                | ScalarFunction.Floor
+                | ScalarFunction.Ceil ->
+                    match args with
+                    | [ value; ScalarExpr.Literal(IntegerLiteral digits) ] -> roundedType digits (inferScalarType schema value)
+                    | value :: _ -> roundedType 0L (inferScalarType schema value)
                     | [] -> LogicalType.Unknown
                 // The sum, least or greatest element of a list of decimals is a decimal of their scale (an Average of
                 // such values is then a decimal's).

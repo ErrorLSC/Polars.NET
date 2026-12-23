@@ -269,6 +269,20 @@ module internal FilterLowering =
            && not (ValueTypes.IsFloating source && not (ValueTypes.IsFloating target))
            && (not strict || FilterShapes.castKeepsValues source target || not (ValueTypes.IsFloating source) && ValueTypes.IsFloating target)
 
+    /// The count of `t`'s stored units in a duration, where a date or time of type `t` may be moved by it: whole units, and a
+    /// type whose units are of one length (a wall clock with summer time has days of 23 hours).
+    let private movedBy (t: IArrowType) (offset: TimeSpan) : int64 option =
+        let whole (ticks: int64) = if offset.Ticks % ticks = 0L then Some(offset.Ticks / ticks) else None
+        match t with
+        | :? Date32Type -> whole TimeSpan.TicksPerDay
+        | :? TimestampType as s when String.IsNullOrEmpty s.Timezone || s.Timezone = "UTC" ->
+            match s.Unit with
+            | TimeUnit.Second -> whole TimeSpan.TicksPerSecond
+            | TimeUnit.Millisecond -> whole TimeSpan.TicksPerMillisecond
+            | TimeUnit.Microsecond -> whole TimeSpan.TicksPerMicrosecond
+            | _ -> if abs offset.Ticks <= Int64.MaxValue / TimeSpan.NanosecondsPerTick then Some(offset.Ticks * TimeSpan.NanosecondsPerTick) else None
+        | _ -> None
+
     let rec private typing (schema: Schema) (expr: ScalarExpr) : Typing =
         match expr with
         | ScalarExpr.Alias(inner, _) -> typing schema inner
@@ -292,6 +306,10 @@ module internal FilterLowering =
         | ScalarExpr.Unary(UnaryOp.Abs, operand) ->
             match typing schema operand with
             | Typing.Of t when ValueTypes.IsArithmetic t -> Typing.Of t
+            | _ -> Typing.No
+        | ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ operand; ScalarExpr.Literal(LiteralValue.TimeSpan offset) ], _) ->
+            match typing schema operand with
+            | Typing.Of t when (movedBy t offset).IsSome -> Typing.Of t
             | _ -> Typing.No
         | ScalarExpr.Cast(operand, LogicalType.Arrow target, strict) ->
             match typing schema operand with
@@ -320,7 +338,7 @@ module internal FilterLowering =
             | _ -> None
 
     /// A value expression computed in type `t` (its typing): columns, literals of `t` (beside an operand of `t`),
-    /// arithmetic, negation and casts.
+    /// arithmetic, negation, casts, and dates and times moved by a duration.
     let rec private lowerValue (columns: Columns) (schema: Schema) (t: IArrowType) (expr: ScalarExpr) : ValueNode option =
         match expr with
         | ScalarExpr.Alias(inner, _) -> lowerValue columns schema t inner
@@ -349,6 +367,10 @@ module internal FilterLowering =
             lowerValue columns schema t operand |> Option.map (fun v -> ValueNode.Negate v :> ValueNode)
         | ScalarExpr.Unary(UnaryOp.Abs, operand) when ValueTypes.IsArithmetic t ->
             lowerValue columns schema t operand |> Option.map (fun v -> ValueNode.Abs v :> ValueNode)
+        | ScalarExpr.Function(ScalarFunction.DtOffsetBy, [ operand; ScalarExpr.Literal(LiteralValue.TimeSpan offset) ], _) ->
+            match movedBy t offset, lowerValue columns schema t operand with
+            | Some by, Some v -> Some(ValueNode.Moved(v, by) :> ValueNode)
+            | _ -> None
         | ScalarExpr.Cast(operand, LogicalType.Arrow target, strict) when ValueTypes.Same(target, t) ->
             match typing schema operand with
             | Typing.Of source when castLowers source target strict ->

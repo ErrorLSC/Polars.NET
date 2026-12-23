@@ -110,6 +110,9 @@ scale (2.500, not 2.5), while its value is the same.
   (`QueryErrorKind.Overflow`). Only a node's total counts: partial sums beyond 38 digits, which depend on the order of
   the rows, never fail it. It fails for any group, also one the `having` drops or whose `Conditional` takes another
   branch: the total is the node's, not a row's. A pass may split a sum into sums of sums, each of them a node of its own.
+- `Round`, `Floor` and `Ceil` keep the scale of a decimal (2.675 to two places is 2.680). Where places are lost the result has
+  one digit more than the value, up to 38, unless they are cut: rounding may carry (9.999, of 4 digits, is 10.000). A result of more than 38
+  digits fails the query, as one of arithmetic does.
 
 The Polars backend fails with its own error rather than an overflow's, evaluates in its in-memory engine the branches a
 row does not take, and there does not check a grouped sum; elsewhere a partial sum beyond 128 bits fails it.
@@ -118,6 +121,10 @@ row does not take, and there does not check a grouped sum; elsewhere a partial s
 raises). The frontend guards a decimal divisor, because the engine raises. Integer overflow wraps, as unchecked
 .NET arithmetic does: `MinValue / -1` is `MinValue` and `MinValue % -1` is 0 (.NET raises for both). `Abs` is a negation of
 what is below zero: that of `MinValue` is `MinValue` (.NET raises), that of -0.0 is 0.0, that of an unsigned number the number.
+
+**Rounding.** `Round` to a number of places is .NET's `Math.Round` with its mode: of a floating value the exact value
+rounded, as .NET 11 does (2.675 to two places is 2.67, for the double is below 2.675), of an integer the integer. The Polars
+backend scales by a power of ten, rounds and scales back, as .NET did before (2.68).
 
 **Power.** `Power` is the C library's `pow` (IEEE 754, C99 Annex F) for every pair of values, as .NET's `Math.Pow`: a
 constant exponent is no special case, so `(-inf) ** 0.5` is +inf and `(-0) ** 0.5` is +0 (a square root gives NaN and
@@ -165,6 +172,7 @@ deliberately follows .NET 11. Integer-to-integer narrowing still wraps. The fron
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
 is zero, and `Hour`, `DateTime` and `Ticks` are the UTC hour, time and ticks. `DtOffsetMonths` moves a date or time by calendar
 months, keeping the day unless the month is shorter (then its last day: 2000-01-31 plus one month is 2000-02-29).
+`DtOffsetBy` moves it by a duration. The frontends move a date by whole days alone.
 `DtInZone` reads an instant (a date-time with a time zone) as the wall clock of a time zone: 2021-03-05 04:00 UTC in
 `America/Los_Angeles` is 2021-03-04 20:00, a date-time without a zone, whose date and parts are those of that zone.
 
@@ -173,6 +181,10 @@ months, keeping the day unless the month is shorter (then its last day: 2000-01-
 **Null as the empty string.** `StringConcat`, `ConcatString`, `FormatString` and `ListJoin` follow .NET
 `String.Concat`, `String.Format` and `String.Join`. A null operand, argument or element contributes `""`.
 The result is never null on account of a null operand.
+
+**Upper and lower case.** `ToUpper` and `ToLower` follow .NET's `ToUpperInvariant` and `ToLowerInvariant`: one character
+becomes one character, whatever the culture or its neighbours, so "ß" has no upper case and "Σ" is "σ" at the end of a
+word too. The Polars backend maps by Unicode's full rules ("ß" to "SS", "ΑΣ" to "ας").
 
 **Ordinal string order.** Strings compare and sort ordinally, by code point (the UTF-8 byte order), not by
 culture: `"Banana" < "apple" < "äpfel"`. This holds for `Sort`, comparisons, `Min` / `Max`, F#'s `max` and `min` of two strings
@@ -410,7 +422,8 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
   depend on the order of the rows and on how a backend splits them.
 - `First` and `Last` take the first and the last row's value, null or not; `FirstNonNull` and `LastNonNull` (SQL's
   `first_value` / `last_value` `IGNORE NULLS`) the first and the last non-null value, null when there is none.
-- `Std` / `Var` with ddof d are null with at most d values.
+- `Std` / `Var` with ddof d are null with at most d values. As for a floating `Sum`, the last bits may depend on the order of
+  the rows; an infinity or a NaN among the values gives NaN, distances whose squares are beyond a double infinity or NaN.
 - A `Project` whose projections all aggregate (outside windows) yields exactly one row, even over no input rows. A `GroupBy`
   over no rows yields no rows, and a `GroupingSets` level with an empty key subset still yields its one
   grand-total row.

@@ -584,6 +584,27 @@ public class FilterLoweringTests
     }
 
     [Fact]
+    public void DatesAndTimesMoved_LowerByWholeUnits()
+    {
+        ScalarExpr Moved(string column, TimeSpan by) => ScalarExpr.NewFunction(ScalarFunction.DtOffsetBy, ListModule.OfSeq([Col(column), ScalarExpr.NewLiteral(Lit(by))]), Kaminari.Samidare.IR.LogicalType.Unknown);
+        foreach (BinaryOp op in Comparisons)
+        {
+            foreach (int days in (int[])[-1, 0, 5])
+            {
+                AssertExact(Bin(op, Moved("date32", TimeSpan.FromDays(days)), ScalarExpr.NewLiteral(Lit(new DateOnly(2024, 3, 5)))));
+                AssertExact(Bin(op, Col("date32"), Moved("date32", TimeSpan.FromDays(days))));
+                AssertExact(Bin(op, Moved("ts_s", TimeSpan.FromDays(days)), ScalarExpr.NewLiteral(Lit(T0))));
+            }
+            AssertExact(Bin(op, Moved("ts_ms", TimeSpan.FromMilliseconds(1)), ScalarExpr.NewLiteral(Lit(T0.AddMilliseconds(1)))));
+            AssertExact(Bin(op, Moved("ts_ns_utc", TimeSpan.FromTicks(-1)), ScalarExpr.NewLiteral(Lit(O0))));
+            // A part of the unit a column counts in, and by more than it holds.
+            AssertDropped(Bin(op, Moved("date32", TimeSpan.FromHours(30)), ScalarExpr.NewLiteral(Lit(new DateOnly(2024, 3, 5)))));
+            AssertDropped(Bin(op, Moved("ts_s", TimeSpan.FromMilliseconds(500)), ScalarExpr.NewLiteral(Lit(T0))));
+            AssertDropped(Bin(op, Moved("ts_ns_utc", TimeSpan.MaxValue), ScalarExpr.NewLiteral(Lit(O0))));
+        }
+    }
+
+    [Fact]
     public void DroppedConjuncts_TakeTheirColumnsAlong()
     {
         // i8 > 1 AND (f64 ** 2 < f64): the second conjunct is left to the engine (powers do not lower).

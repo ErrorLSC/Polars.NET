@@ -1082,7 +1082,9 @@ module internal SqlExpressions =
             arity [ 1; 2 ]
             expectNumeric binder span "round()" args.[0]
             let digits = if args.Length = 2 then integerLiteral 1 else 0
-            value (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ args.[0].Expr; lit (LiteralValue.Int32 digits) ], args.[0].Type)) args.[0].Type
+            if digits < 0 then fail binder call.Arguments.[1].Span "round() to tens, hundreds and so on is not supported" (Some "Divide by the power of ten first, and multiply the rounded value by it.")
+            let rounded = SchemaInference.roundedType (int64 digits) args.[0].Type
+            value (ScalarExpr.Function(ScalarFunction.Round RoundMode.HalfAwayFromZero, [ args.[0].Expr; lit (LiteralValue.Int32 digits) ], rounded)) rounded
         | "upper"
         | "lower" ->
             arity [ 1 ]

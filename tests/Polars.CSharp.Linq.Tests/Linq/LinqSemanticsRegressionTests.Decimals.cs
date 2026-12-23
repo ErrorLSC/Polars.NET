@@ -248,4 +248,26 @@ public partial class LinqSemanticsRegressionTests
         var grand = wide.AsQueryable<Added>().GroupBy(x => x.K).Select(g => new { K = g.Key, Total = g.Sum(y => y.Amount) });
         Assert.Equal([1_200_000_000_000_000_000_000_000m], grand.GroupBy(x => 1).Select(g => g.Average(y => y.Total)).ToList());
     }
+
+    private sealed record WideText(string X);
+
+    private sealed record WideValue(decimal X);
+
+    /// <summary>
+    /// A decimal of 37 digits rounded has 38, which are its own and not System.Decimal's 20 before the point: a quotient of it
+    /// keeps as few places as one of the value itself.
+    /// </summary>
+    [Fact]
+    public void ARoundedDecimalOf37Digits_IsDividedAsTheValueIs()
+    {
+        const decimal Large = 10_000_000_000_000_000_000_000_000m;
+        using var text = DataFrame.From<WideText>([new("10000000000000000000000000")]);
+        using var df = text.Select(Polars.Col("X").Cast(DataType.Decimal(37, 2)));
+        var rows = df.AsQueryable<WideValue>();
+        decimal third = rows.Select(x => x.X / 3m).Single();
+        Assert.Equal(third, rows.Select(x => Math.Round(x.X, 1) / 3m).Single());
+        Assert.Equal(third, rows.Select(x => Math.Floor(x.X) / 3m).Single());
+        Assert.Equal(third, rows.Select(x => Math.Ceiling(x.X) / 3m).Single());
+        Assert.Equal(Large, rows.Average(x => Math.Round(x.X, 1)));
+    }
 }

@@ -285,6 +285,11 @@ module internal EnumResolution =
         | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> Some d.Scale
         | _ -> None
 
+    let private precisionOf (t: LogicalType) : int option =
+        match t with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) -> Some d.Precision
+        | _ -> None
+
     /// How many integer digits the values of `expr` have at most, from what reads them: a decimal's declared precision,
     /// an integer type's, a literal's digits, the sum of a product's operands', one more than the larger of a sum's.
     /// `assumed`: a decimal of precision 38 (the IR's own: a column of System.Decimal, a value the engine computed) is
@@ -316,6 +321,9 @@ module internal EnumResolution =
             | ScalarExpr.Conditional(_, a, b) -> max (digits a) (digits b)
             | ScalarExpr.Coalesce exprs when not exprs.IsEmpty -> exprs |> List.map digits |> List.max
             | ScalarExpr.Unary((UnaryOp.Negate | UnaryOp.Abs), inner) -> digits inner
+            // Rounding gives a digit more: of 37 the 38 of the type are declared ones, not System.Decimal's.
+            | ScalarExpr.Function((ScalarFunction.Round _ | ScalarFunction.Floor | ScalarFunction.Ceil), inner :: _, _) when assumed && precisionOf (typeOf inner) = Some 37 ->
+                ofType (typeOf inner) + 1
             | _ -> ofType (typeOf expr)
         max 1 (min 38 n)
 
