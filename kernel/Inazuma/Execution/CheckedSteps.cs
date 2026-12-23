@@ -177,6 +177,17 @@ internal sealed unsafe class DecimalCastStep(int target, DecimalOperand source, 
         : $"The decimal {Failure(worker, row)}, the type the query gives it ({type.Precision - type.Scale} integer digits and {type.Scale} places), where System.Decimal holds up to 7.9e28: the engine's decimals are fixed-point. Compute it as a double, or scale the values down first.";
 }
 
+/// <summary>Decimals without their last <paramref name="places"/> digits, rounded away.</summary>
+internal sealed unsafe class DecimalRoundStep(int target, DecimalOperand source, int places, MidpointRounding mode, ActiveRows active, ScalarExpr shown) : CheckedStep(target, active, shown)
+{
+    protected override int[] Inputs => [source.Register];
+
+    protected override ColumnBlock Compute(Worker worker, out ulong* failed) => DecimalBlocks.Round(ref worker.Registers[source.Register], places, mode, worker.Scratch, out failed);
+
+    protected override string Failure(Worker worker, int row) =>
+        $"{Text(worker, source.Register, source.Scale, row)} rounded to {source.Scale - places} decimal places has more than the 38 digits a decimal holds";
+}
+
 /// <summary>Decimals at a larger scale to be compared alone: those of more than 38 digits there as a number beyond every decimal's.</summary>
 internal sealed class DecimalCompareStep(int target, DecimalOperand source, int scale) : Step
 {

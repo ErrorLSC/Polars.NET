@@ -36,8 +36,10 @@ internal static class EngineQueries
         "SELECT min(Note), max(Note), count(DISTINCT Lots), max(abs(Lots - 30)), min(abs(Fee - 2.5)), max(abs(Price - 20)) FROM sales",
         "SELECT Lots, min(Note) AS Least, max(Note) AS Most FROM sales GROUP BY Lots ORDER BY Lots NULLS FIRST LIMIT 9",
         "SELECT Id, (SELECT Note FROM sales WHERE Id = 5) AS One FROM sales WHERE Id < 3",
-        "SELECT stddev(Price), count(DISTINCT Lots) FROM sales",
-        "SELECT upper(Note), Fee * 2 FROM sales",
+        "SELECT upper(Note) AS Loud, lower('ÜBER') AS Low, concat('note: ', Note, ' of ', Note) AS Twice, Note || '!' AS Cried, round(Fee, 1) AS Fee, round(Price * 1.337, 2) AS Price, At + INTERVAL '5' DAY > TIMESTAMP '2026-01-07 00:00:00' AS Late FROM sales WHERE Id % 3 = 0",
+        "SELECT Lots, round(stddev(Price), 9) AS Spread, round(var_pop(Lots), 9) AS None FROM sales GROUP BY Lots ORDER BY Lots NULLS FIRST LIMIT 9",
+        "SELECT sum(DISTINCT Lots), count(DISTINCT Lots) FROM sales",
+        "SELECT length(Note), Fee * 2 FROM sales",
     ];
 
     /// <summary>Each query's text and what it gave, over a file of rows written to <paramref name="directory"/>.</summary>

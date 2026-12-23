@@ -13,7 +13,7 @@ internal sealed record Constant(IArrowType Type, Int128? Value)
 {
     /// <summary>
     /// The value of an expression without columns: literals, their casts to decimals and integers, decimal arithmetic, a
-    /// date moved by months (<c>0.06 - 0.01</c>, <c>DATE '1994-01-01' + INTERVAL '1' YEAR</c>). Null for any other
+    /// date moved by months or days (<c>0.06 - 0.01</c>, <c>DATE '1994-01-01' + INTERVAL '1' YEAR</c>). Null for any other
     /// expression, and for one that would fail: it does so when a row needs it, not when the plan is bound.
     /// </summary>
     public static Constant? Of(ScalarExpr e)
@@ -66,6 +66,13 @@ internal sealed record Constant(IArrowType Type, Int128? Value)
                 DateOnly start = DateOnly.FromDayNumber((int)day);
                 long month = start.Year * 12L + start.Month - 1 + (long)count;
                 return month is >= 12 and < 120_000 ? new(date.Type, start.AddMonths((int)count).DayNumber - s_epoch) : null;
+            }
+            case ScalarExpr.Function { func.IsDtOffsetBy: true, args: [var from, ScalarExpr.Literal { value: LiteralValue.TimeSpan { Item: var by } }] }:
+            {
+                if (Of(from) is not { Type: Date32Type } date || by.Ticks % TimeSpan.TicksPerDay != 0) return null;
+                if (date.Value is not { } days) return date;
+                Int128 day = days + by.Days;
+                return s_epoch + day is var number && number >= 0 && number <= DateOnly.MaxValue.DayNumber ? new(date.Type, day) : null;
             }
             default:
                 return null;

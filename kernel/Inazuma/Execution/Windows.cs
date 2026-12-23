@@ -453,6 +453,8 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 Aggregate of = function.Of;
                 AggKind kind = of.Kind;
                 T* values = (T*)input.Values;
+                if (kind is AggKind.Std std) return Folded<Spread<T>, Deviation, double>(new(values, new(valid), std.ddof, root: true), nullable: true);
+                if (kind is AggKind.Var var) return Folded<Spread<T>, Deviation, double>(new(values, new(valid), var.ddof, root: false), nullable: true);
                 if (kind.IsMean) return Folded<RealSum<T, double>, Total<double>, double>(new(values, new(valid), orNull: true, mean: true), nullable: true);
                 if (kind.IsSum || kind.IsSumOrNull)
                 {
@@ -483,11 +485,11 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
             private static Func<Exception> TooLarge(ScalarExpr shown) => () => new OverflowException($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
         }
 
-        // Where every row reads one at least, all have a value without nulls.
+        // Where every row reads one at least, all have a value without nulls (a variance wants more than one).
         private WindowColumn Folded<TFold, TState, TValue>(WindowFunction function, Around around, TFold fold, bool nullable, ulong* valid, bool bits)
             where TFold : struct, IFold<TState, TValue> where TState : unmanaged where TValue : unmanaged
         {
-            ValuesColumn<TValue> column = new(_rows, nullable && (valid != null || around.Frames is { HoldsRow: false }) && !function.NullWhereInputIs, function.NullWhereInputIs ? valid : null) { AsBits = bits };
+            ValuesColumn<TValue> column = new(_rows, nullable && (valid != null || function.Of.Spreads || around.Frames is { HoldsRow: false }) && !function.NullWhereInputIs, function.NullWhereInputIs ? valid : null) { AsBits = bits };
             return Made(column, c => Fold<TFold, TState, TValue>(function, around, fold, c.Values, c.Valid));
         }
 

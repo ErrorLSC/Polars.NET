@@ -28,6 +28,34 @@ internal sealed class SubstringStep(int target, int input, long start, long coun
     protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TextBlocks.Substring(block, start, count, scratch);
 }
 
+/// <summary>Strings in upper case, or in <paramref name="lower"/> case.</summary>
+internal sealed class CaseStep(int target, int input, bool lower) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TextBlocks.Cased(block, lower, scratch);
+}
+
+/// <summary>The strings of registers one behind another, null as an empty one.</summary>
+internal sealed class ConcatStep(int target, int[] inputs) : Step
+{
+    public override IEnumerable<int> Reads => inputs;
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker)
+    {
+        Span<ColumnBlock> pieces = worker.Scratch.Rent<ColumnBlock>(inputs.Length);
+        for (int i = 0; i < inputs.Length; i++) pieces[i] = worker.Registers[inputs[i]];
+        worker.Registers[target] = TextBlocks.Concat(pieces, worker.Length, worker.Scratch);
+    }
+}
+
+/// <summary>Floating values of <paramref name="type"/> rounded to <paramref name="digits"/> places, as .NET does.</summary>
+internal sealed class RoundStep(int target, int input, IArrowType type, int digits, MidpointRounding mode) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) =>
+        type is FloatType ? BlockKernels.Round<float>(block, digits, mode, scratch) : BlockKernels.Round<double>(block, digits, mode, scratch);
+}
+
 /// <summary>Booleans as the numbers 0 and 1 of <paramref name="type"/>.</summary>
 internal sealed class BooleanCastStep(int target, int input, IArrowType type) : MappingStep(target, input)
 {

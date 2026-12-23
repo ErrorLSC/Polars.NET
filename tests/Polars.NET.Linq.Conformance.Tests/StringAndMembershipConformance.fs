@@ -35,6 +35,29 @@ let ``String building reads null as empty`` () =
     ]
 
 [<Fact>]
+let ``Upper and lower case leave nulls, and what has none`` () =
+    let t = Tables()
+    let rows: SR array = [| for id, a in [ 1L, "Straight 1"; 2L, null; 3L, "GRÜN, a longer text"; 4L, "" ] -> { Id = id; A = a; B = "b"; Tags = List [] } |]
+    let plan = project (t.Scan rows) [ "upper", fn ScalarFunction.ToUpper [ col "A" ]; "lower", fn ScalarFunction.ToLower [ col "A" ] ]
+    Conformance.rowsInOrder t plan [ [ "STRAIGHT 1"; "straight 1" ]; [ null; null ]; [ "GRÜN, A LONGER TEXT"; "grün, a longer text" ]; [ ""; "" ] ]
+
+[<Fact>]
+let ``The strings of a row behind each other`` () =
+    let t = Tables()
+    let plan =
+        project (t.Scan rows) [
+            "plus", bin BinaryOp.StringConcat (col "A") (col "B")
+            "concat", fn ScalarFunction.ConcatString [ str ","; col "A"; col "B"; str "a literal of some length" ]
+            "format", fn ScalarFunction.FormatString [ str "{}|{}"; col "A"; col "B" ]
+        ]
+    Conformance.rowsInOrder t plan [
+        [ "x"; "x,,a literal of some length"; "x|" ]
+        [ "y"; ",y,a literal of some length"; "|y" ]
+        [ ""; ",,a literal of some length"; "|" ]
+        [ "zw"; "z,w,a literal of some length"; "z|w" ]
+    ]
+
+[<Fact>]
 let ``InList matches null to null exactly when nullsEqual`` () =
     let t = Tables()
     let source = InListSource.Collection([| "x"; null |], typeof<string>)

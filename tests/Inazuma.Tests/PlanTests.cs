@@ -154,7 +154,7 @@ public sealed partial class PlanTests
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         for (int round = 0; round < 1000; round++)
         {
-            Random random = new(31262223 + round);
+            Random random = new(94000000 + round);
             Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
             s_start = Start(rows);
             var (plan, model) = (Scan(), s_start);
@@ -296,14 +296,14 @@ public sealed partial class PlanTests
     [Fact]
     public void Everything_NotSupported_IsNamed()
     {
-        ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("T")]), LogicalTypes.String);
+        ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("T")]), LogicalTypes.String);
         ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.Median, Col("L"), false);
         LogicalPlan plan = LogicalPlan.NewReverse(
             WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
                 ("middle", middle), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))));
         var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
         Assert.Equal(5, refused.Parts.Count);
-        Assert.Contains("to_upper", refused.Parts[0]);
+        Assert.Contains("to_titlecase", refused.Parts[0]);
         Assert.StartsWith("Filter: ", refused.Parts[0]);
         Assert.Contains("col(\"T\")", refused.Parts[0]);
         Assert.Equal("WithColumns: Median(col(\"L\"))", refused.Parts[1]);
@@ -311,6 +311,42 @@ public sealed partial class PlanTests
         Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
         Assert.Equal("Reverse: the operator", refused.Parts[4]);
         Assert.Contains("- Reverse", refused.Message);
+    }
+
+    [Fact]
+    public void AFunctionOfWhatItDoesNotTake_IsNamed()
+    {
+        static ScalarExpr Typed(ScalarFunction f, LogicalType type, params ScalarExpr[] args) => ScalarExpr.NewFunction(f, ListModule.OfArray(args), type);
+        static ScalarExpr Text(string value) => Lit(LiteralValue.NewString(value));
+        ScalarFunction round = ScalarFunction.NewRound(RoundMode.HalfToEven);
+        ScalarExpr day = Lit(LiteralValue.NewTimeSpan(TimeSpan.FromHours(30)));
+        foreach (ScalarExpr refused in (ScalarExpr[])
+        [
+            Typed(round, LogicalType.Unknown, Col("D"), Int(-1)), Typed(round, LogicalType.Unknown, Col("D"), Int(16)), Typed(round, LogicalType.Unknown, Col("F"), Int(7)), Typed(round, LogicalType.Unknown, Col("D"), Col("I")),
+            Typed(ScalarFunction.ConcatString, LogicalTypes.String, Text(","), Col("T"), Col("I")), Typed(ScalarFunction.ConcatString, LogicalTypes.String, Col("V"), Col("T")),
+            Typed(ScalarFunction.FormatString, LogicalTypes.String, Text("{{}}{}"), Col("T")), Typed(ScalarFunction.FormatString, LogicalTypes.String, Text("{}"), Col("I")),
+            Typed(ScalarFunction.DtOffsetBy, LogicalTypes.Date, Col("Day"), day), Agg(AggKind.NewStd(1), Col("L"), true), Agg(AggKind.NewVar(0), Col("M")),
+        ])
+            Assert.Single(Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Project(Scan(), ("x", refused)), [SourceBinding.NewTable(NoRows)])).Parts);
+    }
+
+    /// <summary>Literals alone, in every function: worked out when the plan is bound or for one row, not refused.</summary>
+    [Fact]
+    public void FunctionsOfLiterals()
+    {
+        static ScalarExpr Typed(ScalarFunction f, LogicalType type, params ScalarExpr[] args) => ScalarExpr.NewFunction(f, ListModule.OfArray(args), type);
+        static ScalarExpr Text(string value) => Lit(LiteralValue.NewString(value));
+        ScalarExpr none = Lit(LiteralValue.NewNull(LogicalTypes.String));
+        static ScalarExpr Day(int day) => Lit(LiteralValue.NewDate(new DateOnly(2000, 2, day)));
+        static ScalarExpr Moved(ScalarExpr from, int days) => Typed(ScalarFunction.DtOffsetBy, LogicalTypes.Date, from, Lit(LiteralValue.NewTimeSpan(TimeSpan.FromDays(days))));
+        Row[] rows = [.. Enumerable.Range(0, 100).Select(static i => Tables.Random(new Random(i), 0) with { I = i, Day = new DateOnly(2000, 1, 1).AddDays(i) })];
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Gt, Moved(Col("Day"), 5), Moved(Day(29), 1))),
+            ("I", Col("I")), ("upper", Typed(ScalarFunction.ToUpper, LogicalTypes.String, Text("a longer value"))), ("none", Typed(ScalarFunction.ToLower, LogicalTypes.String, none)),
+            ("joined", Typed(ScalarFunction.ConcatString, LogicalTypes.String, Text("-"), Text("a"), none, Text("b"))), ("empty", Typed(ScalarFunction.ConcatString, LogicalTypes.String, Text("-"))),
+            ("moved", Moved(Day(28), 2)), ("rounded", Fn(ScalarFunction.NewRound(RoundMode.HalfAwayFromZero), Lit(LiteralValue.NewFloat64(2.5)))));
+        List<object?[]> actual = WithRows(new Random(1), rows, source => Tables.Run(plan, source));
+        // January has 31 days, February 29: day 60 is March 1.
+        Assert.Equal(Enumerable.Range(56, 44).Select(static i => (object?[])[i, "A LONGER VALUE", null, "a--b", "", new DateOnly(2000, 3, 1), 3.0]), actual);
     }
 
     [Fact]

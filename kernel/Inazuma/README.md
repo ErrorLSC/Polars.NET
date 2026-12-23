@@ -9,14 +9,15 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   sets of up to 128 keys, with every aggregate a GroupBy has), a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
-  digits) and durations, Mean of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
+  digits) and durations, Mean, variance and standard deviation of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
   that are not null) of every type; expressions over them.
 * **Windows:** every aggregate over a whole partition, and those without distinct values over a frame of rows, groups of peers or a range of the order's key, with any ends; `RollingWindow`, as such a range;
   ranks by the order or by a value, shifts, cumulative functions, the last value that is not null. A frame function stands for a window over all rows, and so does an aggregate in a filter, or in a projection beside other columns (where every column aggregates there is one row).
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
   expressions that are pieces with `.*` between them, null and NaN tests, conditionals, coalesce, the year of a date or
-  time, a substring counted from the start, booleans as numbers, checked casts and checked counts under a guard, absolute values.
+  time, dates and times moved by a duration, a substring counted from the start, strings in upper and lower case and behind each other,
+  numbers rounded to places, booleans as numbers, checked casts and checked counts under a guard, absolute values.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
   footers say of rows and values for the optimizer.
@@ -74,7 +75,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   fewer rows at a time where a join has many matches for each, on average; the pairs of those it took are held at once.
 * **Aggregates** are taken out of the expressions around them, equal ones once; the expression itself and the having are
   steps of the next stage. The states (`AggregateTable`) are few in kind: rows of each group, nulls of each input, sums
-  in 128 bits, 64 bits and doubles, extremes. A count is rows less nulls, a mean a sum by that count, and no values are
+  in 128 bits, 64 bits and doubles, extremes, and for variances how many values, their mean and the squares of their distances from it. A count is rows less nulls, a mean a sum by that count, and no values are
   told by it too. A count of distinct values keeps every pair of a group and a value once, null as a value.
 * **Groupings by several sets of keys** (`GroupingSetsSink`): the rows are grouped once for each set that is no part of
   another; at the end every other level is made of the groups of a finer one, that with the fewest, by merging their states

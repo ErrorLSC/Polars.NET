@@ -3,13 +3,9 @@ Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal read it once per row	966B6C33855A	Project: filter(4L, (col("V") > 1L))
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal read it once per row	BAA0FD328683	GroupBy: filter(4L, (col("V") > 1L)) (over Int64); GroupBy: 4L[1:6] (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates of a literal read it once per row	F8510AC71EF9	GroupBy: filter(4L, (col("V") > 1L)) (over Int64); GroupBy: 4L[1:6] (over Int64)
-Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates over no rows	4714C5963356	Project: Std 1(col("V")) (over Int64)
-Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates over only nulls	C7A1C68186FD	Project: Std 1(col("V")) (over Int64)
-Polars.NET.Linq.Conformance.Tests.AggregationConformance.Aggregates skip nulls	C7A1C68186FD	Project: Std 1(col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	5F9EB05B5B2C	Project: CASE WHEN (col("K") == 1L) THEN Len(*) ELSE Min(col("V")) END (over UInt32, Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.Counts beside signed integers keep both values	E0CC5B5662FA	Project: COALESCE(Min(col("V")), Len(*)) (over Int64, UInt32)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.NarrowOrNull truncates, null outside the range	38AC1E45F4A3	Project: narrow_or_null(col("L")) (over Int64); Project: narrow_or_null(col("X")) (over Double); Project: narrow_or_null(col("M")) (over Decimal128(38, 18))
-Polars.NET.Linq.Conformance.Tests.AggregationConformance.Std is null with no more than ddof values	724967F962B6	GroupBy: Std 1(col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	53B5F7A08ED7	Project: SumOrNull(DISTINCT col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	6B3AC5CA2CD5	Project: SumOrNull(DISTINCT col("V")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.AggregationConformance.SumOrNull is null without values	9BD26419183A	GroupBy: SumOrNull(DISTINCT col("V")) (over Int64)
@@ -94,7 +90,7 @@ Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.CheckedCast converts,
 Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.CheckedCast converts, and fails naming the value that does not convert	F1EFA6FA7B83	Project: checked_cast(col("S"), COALESCE((col("K") == 1L), false)) (over StringView)
 Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.DtInZone reads an instant as the zone's wall clock	B6531CA46EBF	Project: dt_in_zone(col("T")) (over Timestamp(us, UTC)); Project: dt_hour(dt_in_zone(col("T")))
 Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.ListContains matches a null item to a null element exactly when nullsEqual	8F659988A919	Project: Scan column 'Tags' of type LargeList<StringView>
-Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.String building reads null as empty	D70EE7146528	Project: (col("A") + col("B")) (over StringView, StringView); Project: concat_str(",", col("A"), col("B")) (over StringView, StringView, StringView); Project: format_string("{}|{}", col("A"), col("B")) (over StringView, StringView, StringView); Project: Scan column 'Tags' of type LargeList<StringVie ...
+Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.String building reads null as empty	D70EE7146528	Project: Scan column 'Tags' of type LargeList<StringView>
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	BAC9ED7981D0	GroupBy: List(col("Day")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	EF402527DC7C	GroupBy: List(col("Day")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Operators over several rows run for each outer row's rows apart	3A89755865F1	Reverse: the operator

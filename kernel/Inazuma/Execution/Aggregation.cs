@@ -28,6 +28,9 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
 
     /// <summary>Whether it is the value of one row, the first or the last: the order of the rows tells which.</summary>
     public bool Picks => Kind.IsFirst || Kind.IsLast || Kind.IsFirstNonNull || Kind.IsLastNonNull;
+
+    /// <summary>Whether it is a variance or its root: null over few values too, not over none alone.</summary>
+    public bool Spreads => Kind.IsStd || Kind.IsVar;
 }
 
 /// <summary>
@@ -89,6 +92,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     private readonly WideSums _wide = new();
     private readonly Sums<long> _longs = new();
     private readonly Sums<double> _doubles = new();
+    private readonly Deviations _deviations = new();
     private readonly List<Extremes> _extremes = [];
     private readonly List<Distincts> _distincts = [];
     private readonly List<Picked> _picked = []; // one for each way to choose a row: where the groups' order is asked for the first is by their first rows
@@ -111,7 +115,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
         _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
-        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct).Any())];
+        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i]))];
         _groups = groups;
@@ -128,6 +132,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             _distincts.Add(new(input, aggregate.InputType));
             return _distincts.Count - 1;
         }
+        if (aggregate.Spreads) return _deviations.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default));
         if (kind.IsMean) return _doubles.Of(input, ValueTypes.Visit<Converter<double>, Loader<double>>(aggregate.InputType, default));
         if (kind.IsSum || kind.IsSumOrNull)
         {
@@ -214,6 +219,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Add(columns, groups, only, length, scratch);
         _longs.Add(columns, groups, only, length, scratch);
         _doubles.Add(columns, groups, only, length, scratch);
+        _deviations.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
         foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], groups, only, length, scratch);
         foreach (Picked picked in _picked) Pick(picked, columns, groups, only, length, known, places, scratch);
@@ -284,6 +290,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Merge(other._wide, groups, first);
         _longs.Merge(other._longs, groups, first);
         _doubles.Merge(other._doubles, groups, first);
+        _deviations.Merge(other._deviations, groups, first);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Merge(other._extremes[i], groups, first);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Merge(other._distincts[i], groups, first);
         if (_picked.Count > 0)
@@ -448,6 +455,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Reserve(count, [.. parts.Select(static p => p._wide)]);
         _longs.Reserve(count);
         _doubles.Reserve(count);
+        _deviations.Reserve(count);
         foreach (Extremes extremes in _extremes) extremes.Reserve(count, parts.Length);
         foreach (Distincts distincts in _distincts) distincts.Reserve(count);
         if (_sink.InOrder) _picked[0].Places.Reserve(count);
@@ -469,6 +477,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Put(part._wide, count, at);
         _longs.Put(part._longs, count, at);
         _doubles.Put(part._doubles, count, at);
+        _deviations.Put(part._deviations, count, at);
         for (int i = 0; i < _extremes.Count; i++) _extremes[i].Put(part._extremes[i], number, count, at);
         for (int i = 0; i < _distincts.Count; i++) _distincts[i].Put(part._distincts[i], count, at);
         if (_sink.InOrder) _picked[0].Places.Put(part._picked[0].Places, count, at);
@@ -479,7 +488,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     private void Renumber(ReadOnlySpan<int> order, bool places, int threads)
     {
         // Side by side: each looks through all of its memory.
-        List<Action<ReadOnlySpan<int>>> states = [_groups!.Seal, By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder];
+        List<Action<ReadOnlySpan<int>>> states = [_groups!.Seal, By(_rows), _wide.Reorder, _longs.Reorder, _doubles.Reorder, _deviations.Reorder];
         states.AddRange(_nulls.OfType<NativeArray<long>>().Select(By));
         states.AddRange(_extremes.Select(static e => (Action<ReadOnlySpan<int>>)e.Reorder));
         states.AddRange(_distincts.Select(static d => (Action<ReadOnlySpan<int>>)d.Reorder));
@@ -534,6 +543,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Grow(_count, count);
         _longs.Grow(_count, count);
         _doubles.Grow(_count, count);
+        _deviations.Grow(_count, count);
         foreach (Extremes extremes in _extremes) extremes.Grow(_count, count);
         foreach (Distincts distincts in _distincts) distincts.Grow(_count, count);
         foreach (Picked picked in _picked) picked.Places.Grow(_count, count);
@@ -608,6 +618,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             return ColumnBlock.Flat(StorageType.UInt32, result, null, length);
         }
         if (aggregate.Picks) return _values[_states[number]].Read(start, length, scratch);
+        if (aggregate.Spreads) return _deviations.Read(_states[number], start, length, kind, scratch);
         ColumnBlock block = kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
             : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length, scratch)
             : aggregate.InputType switch
@@ -650,6 +661,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _wide.Dispose();
         _longs.Dispose();
         _doubles.Dispose();
+        _deviations.Dispose();
         foreach (Extremes extremes in _extremes) extremes.Dispose();
         foreach (Distincts distincts in _distincts) distincts.Dispose();
         foreach (Picked picked in _picked) picked.Places.Dispose();
@@ -750,6 +762,70 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         public virtual void Put(Sums<T> part, int count, int at) => part.States.AsSpan(0, count * Stride).CopyTo(States.AsSpan(at * Stride));
 
         public virtual void Dispose() => States.Dispose();
+    }
+
+    /// <summary>What variances are made of, those of a group side by side: one for each input, whatever is asked of it.</summary>
+    private sealed class Deviations : IDisposable
+    {
+        private readonly List<(int Input, Loader<double> Loader)> _columns = [];
+        private readonly NativeArray<Deviation> _states = new();
+
+        private int Stride => _columns.Count;
+
+        public int Of(int input, Loader<double> loader)
+        {
+            int known = _columns.FindIndex(c => c.Input == input);
+            if (known >= 0) return known;
+            _columns.Add((input, loader));
+            return _columns.Count - 1;
+        }
+
+        public void Grow(int from, int to) => Extend(_states, from * Stride, to * Stride, default);
+
+        public void Add(ReadOnlySpan<ColumnBlock> blocks, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            for (int c = 0; c < Stride; c++)
+            {
+                ref readonly ColumnBlock block = ref blocks[_columns[c].Input];
+                ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
+                if (block.LoadValid(new(valid, Masks.Words(rows)))) valid = null;
+                AggregateKernels.Deviate(_columns[c].Loader.Load(block, scratch), valid, groups, rows, Pointer(_states) + (long)only * Stride + c, Stride, scratch);
+            }
+        }
+
+        /// <summary>Takes in the states of <paramref name="other"/>: those of its group <c>first + g</c> into those of <c>groups[g]</c>.</summary>
+        public void Merge(Deviations other, ReadOnlySpan<int> groups, int first)
+        {
+            if (Stride == 0) return;
+            Deviation* states = Pointer(_states), others = Pointer(other._states) + (long)first * Stride;
+            for (int g = 0; g < groups.Length; g++)
+            {
+                Deviation* state = states + (long)groups[g] * Stride;
+                for (int c = 0; c < Stride; c++) state[c].Merge(*others++);
+            }
+        }
+
+        public ColumnBlock Read(int state, int start, int length, AggKind kind, BlockScratch scratch)
+        {
+            (int ddof, bool root) = kind is AggKind.Std std ? (std.ddof, true) : (((AggKind.Var)kind).ddof, false);
+            double* result = scratch.RentPointer<double>(length);
+            Span<ulong> valid = scratch.RentMask(length);
+            valid.Clear();
+            Deviation* states = Pointer(_states) + (long)start * Stride + state;
+            for (int i = 0; i < length; i++) valid[i >> 6] |= (states[(long)i * Stride].Read(ddof, root, out result[i]) ? 1UL : 0) << (i & 63);
+            ColumnBlock block = ColumnBlock.Flat(StorageType.Float64, result, null, length);
+            if (Masks.IsFull(valid, length)) return block;
+            fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
+            return block;
+        }
+
+        public void Reorder(ReadOnlySpan<int> order) => _states.Reorder(order, Stride);
+
+        public void Reserve(int count) => _states.Reserve(count * Stride);
+
+        public void Put(Deviations part, int count, int at) => part._states.AsSpan(0, count * Stride).CopyTo(_states.AsSpan(at * Stride));
+
+        public void Dispose() => _states.Dispose();
     }
 
     /// <summary>

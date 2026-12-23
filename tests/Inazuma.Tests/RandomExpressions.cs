@@ -29,12 +29,19 @@ internal sealed class RandomExpressions(Random random)
         }
         if (random.Next(20) == 0) return Checked(type, columns, depth);
         if (type.Equals(LogicalTypes.Boolean)) return Predicate(columns, depth);
+        if (type.Equals(LogicalTypes.String) && random.Next(2) == 0) return Text(columns, depth);
         if (type.Equals(LogicalTypes.String))
             return ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewInt64(random.Next(random.Next(20)))), Lit(random.Next(6) == 0 ? LiteralValue.NewNull(LogicalTypes.Int64) : LiteralValue.NewInt64(random.Next(18)))]), type);
         bool floating = Floats.Contains(type);
         if (random.Next(8) == 0 && (floating || Integers.Contains(type))) return ScalarExpr.NewCast(Sub(LogicalTypes.Boolean), type, random.Next(2) == 0);
         if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int32))
             return ScalarExpr.NewFunction(ScalarFunction.DtYear, ListModule.OfArray([Sub(random.Next(2) == 0 ? LogicalTypes.Date : LogicalTypes.Datetime)]), type);
+        if (type.Equals(LogicalTypes.Date) || type.Equals(LogicalTypes.Datetime))
+        {
+            TimeSpan by = type.Equals(LogicalTypes.Date) ? TimeSpan.FromDays(random.Next(-400, 400)) : TimeSpan.FromMicroseconds(random.Next(-3, 4) * (random.Next(2) == 0 ? 1 : 86_400_000_000));
+            return ScalarExpr.NewFunction(ScalarFunction.DtOffsetBy, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewTimeSpan(by))]), type);
+        }
+        if (random.Next(8) == 0 && (floating || Integers.Contains(type) || type is LogicalType.Arrow { arrowType: Apache.Arrow.Types.Decimal128Type })) return Rounded(Sub(type));
         if (!floating && !Integers.Contains(type)) return Leaf(type, columns);
         return random.Next(7) switch
         {
@@ -45,6 +52,27 @@ internal sealed class RandomExpressions(Random random)
             3 => ScalarExpr.NewBinary(floating ? BinaryOp.Divide : BinaryOp.TruncatedDivide, Sub(type), Sub(type)),
             _ => ScalarExpr.NewBinary(Any<BinaryOp>([BinaryOp.Add, BinaryOp.Subtract, BinaryOp.Multiply]), Sub(type), Sub(type)),
         };
+    }
+
+    private ScalarExpr Text(IReadOnlyList<(string Name, LogicalType Type)> columns, int depth)
+    {
+        ScalarExpr Sub() => Of(LogicalTypes.String, columns, depth - 1);
+        ScalarExpr String(string value) => Lit(LiteralValue.NewString(value));
+        return random.Next(5) switch
+        {
+            0 => ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Sub()]), LogicalTypes.String),
+            1 => ScalarExpr.NewFunction(ScalarFunction.ToLower, ListModule.OfArray([Sub()]), LogicalTypes.String),
+            2 => ScalarExpr.NewBinary(BinaryOp.StringConcat, Sub(), Sub()),
+            3 => ScalarExpr.NewFunction(ScalarFunction.ConcatString, ListModule.OfSeq((ScalarExpr[])[String(Any<string>(["", ",", " and then "])), .. Enumerable.Range(0, random.Next(4)).Select(_ => Sub())]), LogicalTypes.String),
+            _ => ScalarExpr.NewFunction(ScalarFunction.FormatString, ListModule.OfArray([String(Any<string>(["{}{}", "<{}|{}>", "{} of {}", "{}{} at the end"])), Sub(), Sub()]), LogicalTypes.String),
+        };
+    }
+
+    private ScalarExpr Rounded(ScalarExpr value)
+    {
+        ScalarFunction round = ScalarFunction.NewRound(Any<RoundMode>([RoundMode.HalfToEven, RoundMode.HalfAwayFromZero, RoundMode.ToZero]));
+        ScalarExpr[] places = random.Next(4) == 0 ? [] : [Lit(LiteralValue.NewInt32(random.Next(4)))];
+        return ScalarExpr.NewFunction(round, ListModule.OfArray([value, .. places]), LogicalType.Unknown);
     }
 
     /// <summary>A value under a count that is in its range where the guard is true, and most often not elsewhere.</summary>

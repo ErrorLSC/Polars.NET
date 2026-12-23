@@ -144,6 +144,7 @@ public sealed partial class PlanTests
                 ScalarExpr number = random.Next(2) == 0 ? whole : ScalarExpr.NewConditional(expressions.Of(LogicalTypes.Boolean, model.Columns, depth),
                     Lit(LiteralValue.NewFloat64(random.Next(4) switch { 0 => double.NaN, 1 => double.PositiveInfinity, _ => 0.5 })), whole);
                 var values = Values(number);
+                if (random.Next(3) == 0) return Spread(random, number, values);
                 bool mean = random.Next(2) == 0;
                 return (Agg(mean ? AggKind.Mean : AggKind.SumOrNull, number), rows => values(rows) is { Count: > 0 } v ? v.Sum(static x => (double)x) / (mean ? v.Count : 1) : null);
             }
@@ -181,6 +182,26 @@ public sealed partial class PlanTests
                 });
             }
         }
+    }
+
+    /// <summary>A variance or its root, rounded: its last bits depend on how the rows were split. (Multiplied before, so that no value lies between two.)</summary>
+    private static (ScalarExpr, Func<List<object?[]>, object?>) Spread(Random random, ScalarExpr number, Func<List<object?[]>, List<object>> values)
+    {
+        bool root = random.Next(2) == 0;
+        byte ddof = (byte)random.Next(3);
+        int places = root ? 5 : 0;
+        const double Off = 0.7310585786300049;
+        ScalarExpr spread = Agg(root ? AggKind.NewStd(ddof) : AggKind.NewVar(ddof), number);
+        return (Fn(ScalarFunction.NewRound(RoundMode.HalfToEven), Bin(BinaryOp.Multiply, spread, Lit(LiteralValue.NewFloat64(Off))), Int(places)), rows =>
+        {
+            double[] all = [.. values(rows).Cast<double>()];
+            if (all.Length <= ddof) return null;
+            if (all.Any(static v => !double.IsFinite(v))) return double.NaN;
+            // Halves of integers of 16 bits: the sums are exact.
+            decimal sum = (decimal)all.Sum(), squares = (decimal)all.Sum(static v => v * v);
+            double variance = (double)((all.Length * squares - sum * sum) / ((decimal)all.Length * (all.Length - ddof)));
+            return Math.Round((root ? Math.Sqrt(variance) : variance) * Off, places);
+        });
     }
 
     private static int Order(object a, object b, bool nanLargest = true)
@@ -555,6 +576,6 @@ public sealed partial class PlanTests
         Assert.StartsWith("GroupBy: Min(col(\"B\"))", parts[1]);
         Assert.StartsWith("GroupBy: ", parts[2]);
         // What is above a grouping is looked at too.
-        Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("D")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_upper"));
+        Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("D")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_titlecase"));
     }
 }

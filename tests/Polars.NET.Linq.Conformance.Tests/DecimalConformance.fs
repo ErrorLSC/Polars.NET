@@ -3,6 +3,7 @@ module Polars.NET.Linq.Conformance.Tests.DecimalConformance
 open System
 open Xunit
 open Kaminari.Samidare.IR
+open Polars.NET.Core.Linq.Backend
 
 /// Decimal arithmetic, casts and comparisons (SEMANTICS.md, Decimals): the scale of a result, its rounding, and what a
 /// value without room in its type gives.
@@ -44,6 +45,48 @@ let ``Decimal arithmetic keeps the larger scale and rounds half to even`` () =
         [ 1234559.64m; -1234566.89m; -10185185.09m; -149644.59m; 1234567890.00m; -1234567.89m ]
         [ null; null; null; null; null; null ]
     ]
+
+let private round mode (digits: int) e = fn (ScalarFunction.Round mode) [ e; ScalarExpr.Literal(LiteralValue.Int32 digits) ]
+
+[<Fact>]
+let ``A rounded decimal keeps its scale`` () =
+    let t = Tables()
+    let plan =
+        project (t.Scan rows) [
+            "even", round RoundMode.HalfToEven 1 a
+            "away", round RoundMode.HalfAwayFromZero 1 a
+            "cut", round RoundMode.ToZero 1 a
+            "whole", round RoundMode.HalfAwayFromZero 0 b
+            "as it is", round RoundMode.HalfAwayFromZero 5 a
+        ]
+    Conformance.rowsInOrder t plan [
+        [ 0m; 0.1m; 0m; 1m; 0.05m ]
+        [ 0.2m; 0.2m; 0.1m; 1m; 0.15m ]
+        [ 0m; -0.1m; 0m; 1m; -0.05m ]
+        [ 1234567.9m; 1234567.9m; 1234567.8m; -8m; 1234567.89m ]
+        [ null; null; null; 1m; null ]
+    ]
+
+/// Rounding may carry into a digit more: 9.99, of 3 digits, is 10.00.
+[<Fact>]
+let ``A decimal that loses places has a digit more, in the engine's type too`` () =
+    let t = Tables()
+    let modes = [ "even", RoundMode.HalfToEven; "away", RoundMode.HalfAwayFromZero; "cut", RoundMode.ToZero ]
+    let values = [ "small", dec 3 2; "full", dec 38 2; "whole", dec 5 0 ]
+    let plan =
+        project (t.Scan [| { A = Nullable 9.99m; B = Nullable(); I = Nullable() } |]) [
+            for value, target in values do
+                let e = cast false target (col "A")
+                for mode, m in modes do
+                    for digits in 0 .. 3 -> $"{value}, {mode} to {digits}", round m digits e
+                yield $"{value}, floor", fn ScalarFunction.Floor [ e ]
+                yield $"{value}, ceil", fn ScalarFunction.Ceil [ e ]
+        ]
+    let expected = PolarsPhysicalLowerer.SchemaOfLazyFrame(PolarsPhysicalLowerer.LowerPlan(t.Sources, plan)).Fields
+    let actual = (SchemaInference.inferPlanSchema plan).Fields
+    Assert.Equal<(string * string) list>([ for f in expected -> f.Name, f.DataType.Display ], [ for f in actual -> f.Name, f.DataType.Display ])
+    let carried = project (t.Scan [| { A = Nullable 9.99m; B = Nullable(); I = Nullable() } |]) [ "x", round RoundMode.HalfAwayFromZero 1 (cast false (dec 3 2) (col "A")) ]
+    Conformance.rowsInOrder t carried [ [ 10m ] ]
 
 [<Fact>]
 let ``A product widened to the places of both operands is exact`` () =

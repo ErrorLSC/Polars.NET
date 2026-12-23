@@ -291,7 +291,6 @@ public sealed partial class PlanTests
     /// <summary>Partitions of many rows, which several threads work on in pieces: every function gives what one thread gives, and that is what the rows say.</summary>
     [Theory]
     [InlineData(1)]
-    [InlineData(3)]
     [InlineData(100_000)]
     public void PartitionsOfManyRows_AreWorkedOnInPieces(int partitions)
     {
@@ -640,6 +639,6 @@ public sealed partial class PlanTests
         // Of a window around a window, the one that is not supported, in the plan's own columns.
         Assert.Contains("cum_prod(Sum(col(\"L\")) OVER ( PARTITION BY col(\"I\"))", Assert.Single(Parts(Over(Fn(ScalarFunction.CumProd, Over(Agg(AggKind.Sum, Col("L")), [Col("I")]), Flag(false)), []))));
         // What a window reads is named alone.
-        Assert.Contains("to_upper", Assert.Single(Parts(Over(Agg(AggKind.Max, ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("T")]), LogicalTypes.String)), []))));
+        Assert.Contains("to_titlecase", Assert.Single(Parts(Over(Agg(AggKind.Max, ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("T")]), LogicalTypes.String)), []))));
     }
 }

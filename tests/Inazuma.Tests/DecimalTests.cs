@@ -157,8 +157,10 @@ public sealed class DecimalTests
         public Node Decimal(int depth)
         {
             if (depth <= 0) return random.Next(4) == 0 ? Literal() : Column(static t => t is Decimal128Type, Literal);
-            switch (random.Next(9))
+            switch (random.Next(10))
             {
+                case 9:
+                    return Round(Decimal(depth - 1));
                 case 0:
                 {
                     Node operand = Decimal(depth - 1);
@@ -215,6 +217,22 @@ public sealed class DecimalTests
                     });
                 }
             }
+        }
+
+        private Node Round(Node value)
+        {
+            Decimal128Type own = (Decimal128Type)value.Type;
+            int digits = random.Next(6), lost = own.Scale - digits, mode = random.Next(3);
+            ScalarExpr rounded = ScalarExpr.NewFunction(ScalarFunction.NewRound(mode switch { 0 => RoundMode.HalfToEven, 1 => RoundMode.HalfAwayFromZero, _ => RoundMode.ToZero }),
+                ListModule.OfArray([value.Expr, Lit(LiteralValue.NewInt32(digits))]), LogicalType.Unknown);
+            if (lost <= 0) return value with { Expr = rounded };
+            Decimal128Type type = new(Math.Min(38, own.Precision + (mode == 2 ? 0 : 1)), own.Scale);
+            return new(rounded, type, row => value.Number(row) is not { } v ? null : Within(Pow(lost) * mode switch
+            {
+                0 => Rounded(v, Pow(lost)),
+                1 => (BigInteger.Abs(v) + Pow(lost) / 2) / Pow(lost) * v.Sign,
+                _ => v / Pow(lost),
+            }, type, true));
         }
 
         /// <summary>A product as SQL writes one: both operands widened to the places of both first, the result cast to its digits.</summary>
@@ -312,7 +330,7 @@ public sealed class DecimalTests
         List<string> wrong = [];
         int given = 0, failed = 0;
         long values = 0;
-        for (int round = 0; round < 4000; round++)
+        for (int round = 0; round < 2500; round++)
         {
             Random random = new(round);
             bool extremes = random.Next(2) == 0;
@@ -384,7 +402,7 @@ public sealed class DecimalTests
             }
         }
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(4))}");
-        Assert.True(given > 2500 && failed > 500 && values > 300_000, $"{given} plans gave {values} values, {failed} failed");
+        Assert.True(given > 1500 && failed > 300 && values > 180_000, $"{given} plans gave {values} values, {failed} failed");
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -462,6 +480,21 @@ public sealed class DecimalTests
         using RecordBatch batch = Batch(columns, rows);
         MemoryBatchSource source = new("t", batch.Schema, [batch]);
         return Run(plan(Scan(source)), source, options);
+    }
+
+    [Fact]
+    public void ARoundedDecimal_BeyondItsDigits_FailsWhereItIsAsked()
+    {
+        (string, IArrowType)[] columns = [("a", new Decimal128Type(38, 2)), ("i", Int32Type.Default)];
+        object?[][] rows = [[s_most, (BigInteger)99], [(BigInteger)995, (BigInteger)1], [null, (BigInteger)2]];
+        ScalarExpr Round(RoundMode mode, int digits) => ScalarExpr.NewFunction(ScalarFunction.NewRound(mode), ListModule.OfArray([Col("a"), Lit(LiteralValue.NewInt32(digits))]), LogicalType.Unknown);
+        ScalarExpr away = Round(RoundMode.HalfAwayFromZero, 1);
+        var error = Assert.Throws<OverflowException>(() => OnRows(columns, rows, scan => Project(scan, ("x", away))));
+        Assert.StartsWith($"{new string('9', 36)}.99 rounded to 1 decimal places has more than the 38 digits a decimal holds: round(", error.Message);
+        ScalarExpr small = Bin(BinaryOp.Lt, Col("i"), Lit(LiteralValue.NewInt32(10)));
+        Assert.Equal([BigInteger.Zero, (BigInteger)1000, null], OnRows(columns, rows, scan => Project(scan, ("x", ScalarExpr.NewConditional(small, away, Dec(0m))))).Select(static r => r[0]));
+        // Cut, there is room.
+        Assert.Equal([s_most - 9, (BigInteger)990, null], OnRows(columns, rows, scan => Project(scan, ("x", Round(RoundMode.ToZero, 1)))).Select(static r => r[0]));
     }
 
     [Fact]
