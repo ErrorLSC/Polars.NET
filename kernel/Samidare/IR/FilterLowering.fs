@@ -289,6 +289,10 @@ module internal FilterLowering =
             match typing schema operand with
             | Typing.Of t when ValueTypes.IsSigned t -> Typing.Of t
             | _ -> Typing.No
+        | ScalarExpr.Unary(UnaryOp.Abs, operand) ->
+            match typing schema operand with
+            | Typing.Of t when ValueTypes.IsArithmetic t -> Typing.Of t
+            | _ -> Typing.No
         | ScalarExpr.Cast(operand, LogicalType.Arrow target, strict) ->
             match typing schema operand with
             | Typing.Of source when castLowers source target strict -> Typing.Of(valueType target)
@@ -343,6 +347,8 @@ module internal FilterLowering =
                 | _ -> None
         | ScalarExpr.Unary(UnaryOp.Negate, operand) when ValueTypes.IsSigned t ->
             lowerValue columns schema t operand |> Option.map (fun v -> ValueNode.Negate v :> ValueNode)
+        | ScalarExpr.Unary(UnaryOp.Abs, operand) when ValueTypes.IsArithmetic t ->
+            lowerValue columns schema t operand |> Option.map (fun v -> ValueNode.Abs v :> ValueNode)
         | ScalarExpr.Cast(operand, LogicalType.Arrow target, strict) when ValueTypes.Same(target, t) ->
             match typing schema operand with
             | Typing.Of source when castLowers source target strict ->

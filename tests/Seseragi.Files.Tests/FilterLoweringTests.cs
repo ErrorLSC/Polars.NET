@@ -335,8 +335,11 @@ public class FilterLoweringTests
                     ? Bin(ops[random.Next(ops.Length)], Argument(), operand)
                     : Bin(ops[random.Next(ops.Length)], operand, Argument());
                 IArrowType result = type;
-                switch (random.Next(5))
+                switch (random.Next(6))
                 {
+                    case 5:
+                        value = ScalarExpr.NewUnary(UnaryOp.Abs, value);
+                        break;
                     case 0 when type is Int8Type or Int16Type or Int32Type or Int64Type or FloatType or DoubleType:
                         value = ScalarExpr.NewUnary(UnaryOp.Negate, value);
                         break;

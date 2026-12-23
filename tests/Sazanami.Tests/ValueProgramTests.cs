@@ -102,6 +102,7 @@ public class ValueProgramTests
         object?[] divisors = [(Int128)2, (Int128)0, (Int128)(-1), null];
         Assert.Equal([(Int128)5, null, (Int128)(-10), null], Run(i32, divisors, Op(ArithmeticOp.Divide, Int(10), Col(0)), out _));
         Assert.Equal([(Int128)(-int.MaxValue), (Int128)int.MinValue, (Int128)7, (Int128)(-7), null], Run(i32, values, new ValueNode.Negate(Col(0)), out _));
+        Assert.Equal([(Int128)int.MaxValue, (Int128)int.MinValue, (Int128)7, (Int128)7, null], Run(i32, values, new ValueNode.Abs(Col(0)), out _));
         // Narrowing wraps; to floating rounds to nearest.
         Assert.Equal([(Int128)(-1), (Int128)0, (Int128)(-7), (Int128)7, null], Run(i32, values, new ValueNode.Cast(Col(0), Int8Type.Default), out _));
         ColumnKind i64 = Kind("i64");
@@ -122,6 +123,9 @@ public class ValueProgramTests
         object?[] negated = Run(f64, values, new ValueNode.Negate(Col(0)), out _);
         Assert.Equal(BitConverter.DoubleToInt64Bits(-0.0), BitConverter.DoubleToInt64Bits((double)negated[0]!)); // the sign flips: -0
         Assert.Equal(0L, BitConverter.DoubleToInt64Bits((double)negated[1]!));
+        object?[] absolute = Run(f64, values, new ValueNode.Abs(Col(0)), out _);
+        Assert.Equal([0.0, 0.0, 1.0, double.NaN, double.PositiveInfinity, 7.5, null], absolute);
+        Assert.Equal(0L, BitConverter.DoubleToInt64Bits((double)absolute[1]!));
         Assert.Equal([double.PositiveInfinity, double.NegativeInfinity, 1.0, double.NaN, 0.0, 1 / -7.5, null], Run(f64, values, Op(ArithmeticOp.Divide, Float(1), Col(0)), out _));
         Assert.Equal([0.0, -0.0, 1.0, double.NaN, double.NaN, -1.5, null], Run(f64, values, Op(ArithmeticOp.Remainder, Col(0), Float(2)), out _));
         // Float32 arithmetic rounds in Float32: 1 + 2^-24 is 1 there.

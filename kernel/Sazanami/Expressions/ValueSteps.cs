@@ -310,6 +310,28 @@ internal sealed class NegateStep<T>(ValueStep<T> operand, IArrowType type) : Val
     }
 }
 
+/// <summary>A value without its sign: of <c>MinValue</c> itself, as negation wraps; 0 of -0.</summary>
+internal sealed class AbsStep<T>(ValueStep<T> operand, IArrowType type) : ValueStep<T>(type) where T : unmanaged, INumber<T>
+{
+    public override void CollectColumns(ISet<int> columns) => operand.CollectColumns(columns);
+
+    public override ReadOnlySpan<T> Evaluate(in ValueContext context, Span<ulong> valid, out bool allValid)
+    {
+        ReadOnlySpan<T> x = operand.Evaluate(context, valid, out allValid);
+        if (T.IsPositive(T.Zero - T.One)) return x; // unsigned
+        Span<T> result = context.Scratch.Rent<T>(context.Length);
+        if (typeof(T) == typeof(double) || typeof(T) == typeof(float) || typeof(T) == typeof(Half))
+        {
+            TensorPrimitives.Abs(x, result);
+            return result;
+        }
+        // TensorPrimitives.Abs raises for MinValue.
+        TensorPrimitives.Subtract(T.Zero, x, result);
+        TensorPrimitives.Max(x, result, result);
+        return result;
+    }
+}
+
 /// <summary>A value converted as .NET's unchecked conversion does (<see cref="INumberBase{TSelf}.CreateTruncating{TOther}"/>).</summary>
 internal sealed class CastStep<TFrom, TTo>(ValueStep<TFrom> operand, IArrowType type) : ValueStep<TTo>(type)
     where TFrom : unmanaged, INumber<TFrom>
@@ -344,6 +366,7 @@ internal static class ValueCompiler
             var (l, r) => l ?? r,
         },
         ValueNode.Negate n => TypeOf(n.Operand, columns) ?? throw new ArgumentException("A negated scalar is to be computed before (folded)."),
+        ValueNode.Abs a => TypeOf(a.Operand, columns) ?? throw new ArgumentException("The absolute value of a scalar is to be computed before (folded)."),
         ValueNode.Cast c => c.Type ?? throw new ArgumentException("A cast needs a type."),
         _ => throw new ArgumentException($"Unknown value {node}."),
     };
@@ -373,6 +396,11 @@ internal static class ValueCompiler
             {
                 if (!ValueTypes.IsSigned(type)) throw new ArgumentException($"{type.Name} values are not negated.");
                 return ValueTypes.Visit<NegateFactory, ValueStep>(type, new(Compile(n.Operand, columns, type), type));
+            }
+            case ValueNode.Abs a:
+            {
+                if (!ValueTypes.IsArithmetic(type)) throw new ArgumentException($"{type.Name} values have no absolute value.");
+                return ValueTypes.Visit<AbsFactory, ValueStep>(type, new(Compile(a.Operand, columns, type), type));
             }
             case ValueNode.Cast c:
             {
@@ -419,6 +447,11 @@ internal static class ValueCompiler
     private readonly struct NegateFactory(ValueStep operand, IArrowType type) : INumericVisitor<ValueStep>
     {
         public ValueStep Visit<T>(bool floating) where T : unmanaged, INumber<T> => new NegateStep<T>((ValueStep<T>)operand, type);
+    }
+
+    private readonly struct AbsFactory(ValueStep operand, IArrowType type) : INumericVisitor<ValueStep>
+    {
+        public ValueStep Visit<T>(bool floating) where T : unmanaged, INumber<T> => new AbsStep<T>((ValueStep<T>)operand, type);
     }
 
     private readonly struct CastSourceFactory(ValueStep operand, IArrowType target) : INumericVisitor<ValueStep>

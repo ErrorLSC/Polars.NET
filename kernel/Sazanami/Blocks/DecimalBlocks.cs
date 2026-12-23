@@ -262,6 +262,22 @@ internal static unsafe class DecimalBlocks
         return result;
     }
 
+    /// <summary>|<paramref name="a"/>|.</summary>
+    public static ColumnBlock Abs(ref ColumnBlock a, BlockScratch scratch)
+    {
+        if (!Load(ref a, scratch)) return ColumnBlock.Nulls(a.Length);
+        ColumnBlock result = Like<Int128>(a, scratch);
+        result.Bound = a.Bound;
+        ReadOnlySpan<Int128> values = a.As<Int128>();
+        var absolute = (Int128*)result.Values;
+        for (int i = 0; i < values.Length; i++)
+        {
+            Int128 sign = values[i] >> 127;
+            absolute[i] = unchecked((values[i] ^ sign) - sign);
+        }
+        return result;
+    }
+
     /// <summary>A block of as many values as <paramref name="block"/> (flat or constant), valid where it is.</summary>
     private static ColumnBlock Like<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged
     {

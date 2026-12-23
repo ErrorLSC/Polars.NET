@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Kaminari.Samidare.IR;
 
 namespace Polars.NET.Core.Exceptions;
 
@@ -83,20 +84,16 @@ internal static class ManagedErrorRelay
             return null;
         var text = marked[(close + Suffix.Length)..];
         if (text.IndexOfAny('\r', '\n') is var lineEnd and >= 0) text = text[..lineEnd];
-        string message = text.ToString();
-        return (kind, message) switch
+        QueryErrorKind? raised = kind switch
         {
-            (0, _) => new InvalidOperationException(message),
-            (1, "") => new ArgumentOutOfRangeException("index"),
-            (1, _) => new ArgumentOutOfRangeException(message),
-            (2, "") => new OverflowException(),
-            (2, _) => new OverflowException(message),
-            (3, "") => new DivideByZeroException(),
-            (3, _) => new DivideByZeroException(message),
-            (4, "") => new InvalidCastException(),
-            (4, _) => new InvalidCastException(message),
-            (5, _) => new ArgumentNullException(message),
+            0 => QueryErrorKind.InvalidOperation,
+            1 => QueryErrorKind.ArgumentOutOfRange,
+            2 => QueryErrorKind.Overflow,
+            3 => QueryErrorKind.DivideByZero,
+            4 => QueryErrorKind.InvalidCast,
+            5 => QueryErrorKind.ArgumentNull,
             _ => null,
         };
+        return raised is null ? null : new QueryError(raised, text.ToString()).ToException();
     }
 }

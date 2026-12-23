@@ -357,6 +357,13 @@ internal static class ValueModel
             double d => type is FloatType ? (double)-(float)d : -d,
             var v => throw new ArgumentException($"-{v}"),
         },
+        ValueNode.Abs a => Value(a.Operand, column, types, type) switch
+        {
+            null => null,
+            Int128 x => Wrap(Int128.Abs(x), type),
+            double d => Math.Abs(d),
+            var v => throw new ArgumentException($"|{v}|"),
+        },
         ValueNode.Cast c => Cast(Value(c.Operand, column, types, ValueCompiler.TypeOf(c.Operand, types)!), ValueCompiler.TypeOf(c.Operand, types)!, c.Type),
         ValueNode.Arithmetic a => Arithmetic(a.Op, Value(a.Left, column, types, type), Value(a.Right, column, types, type), type),
         _ => throw new ArgumentException($"{node}"),
@@ -455,8 +462,11 @@ internal static class ValueModel
         {
             IArrowType current = type;
             int[] partners = [.. Enumerable.Range(0, types.Count).Where(i => ValueTypes.ValueType(types[i]).TypeId == current.TypeId)];
-            switch (random.Next(6))
+            switch (random.Next(7))
             {
+                case 6:
+                    node = new ValueNode.Abs(node);
+                    break;
                 case 0 or 1:
                 {
                     ValueNode scalar = new ValueNode.Scalar(Scalar(random, type));

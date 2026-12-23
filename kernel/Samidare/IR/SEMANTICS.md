@@ -116,7 +116,8 @@ row does not take, and there does not check a grouped sum; elsewhere a partial s
 
 **Division by zero and overflow.** Integer or decimal division and remainder by zero give null (.NET
 raises). The frontend guards a decimal divisor, because the engine raises. Integer overflow wraps, as unchecked
-.NET arithmetic does: `MinValue / -1` is `MinValue` and `MinValue % -1` is 0 (.NET raises for both).
+.NET arithmetic does: `MinValue / -1` is `MinValue` and `MinValue % -1` is 0 (.NET raises for both). `Abs` is a negation of
+what is below zero: that of `MinValue` is `MinValue` (.NET raises), that of -0.0 is 0.0, that of an unsigned number the number.
 
 **Power.** `Power` is the C library's `pow` (IEEE 754, C99 Annex F) for every pair of values, as .NET's `Math.Pow`: a
 constant exponent is no special case, so `(-inf) ** 0.5` is +inf and `(-0) ** 0.5` is +0 (a square root gives NaN and

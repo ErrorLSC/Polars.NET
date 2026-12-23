@@ -93,6 +93,26 @@ internal static class IrEvaluator
                     double v => -v,
                     var v => throw new NotSupportedException($"-{v.GetType().Name}"),
                 };
+            case ScalarExpr.Unary u when u.op.IsAbs:
+                return Eval(u.expr, column) switch
+                {
+                    null => null,
+                    sbyte v => v < 0 ? unchecked((sbyte)-v) : v,
+                    short v => v < 0 ? unchecked((short)-v) : v,
+                    int v => v < 0 ? unchecked(-v) : v,
+                    long v => v < 0 ? unchecked(-v) : v,
+                    float v => MathF.Abs(v),
+                    double v => Math.Abs(v),
+                    decimal v => Math.Abs(v),
+                    var v => v, // unsigned
+                };
+            case ScalarExpr.Function { func: ScalarFunction.AssertCount { check: var check }, args: [var count, var value, var guard] }:
+            {
+                if (Eval(guard, column) is not true) return null;
+                long rows = Eval(count, column) is { } counted ? System.Convert.ToInt64(counted, System.Globalization.CultureInfo.InvariantCulture) : 0;
+                if (rows < check.Min) throw check.TooFew.ToException();
+                return check.Max is { Value: var most } && rows > most ? throw check.TooMany.ToException() : Eval(value, column);
+            }
             case ScalarExpr.Binary b when IsArithmetic(b.op):
             {
                 object? l = Eval(b.left, column), r = Eval(b.right, column);

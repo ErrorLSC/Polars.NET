@@ -286,7 +286,22 @@ type QueryErrorKind =
 
 /// An error a query raises when a check fails while it runs. An empty message stands for the error kind's
 /// default message; the message of an ArgumentOutOfRange or ArgumentNull error is the parameter's name.
-type QueryError = { Kind: QueryErrorKind; Message: string }
+type QueryError =
+    { Kind: QueryErrorKind; Message: string }
+
+    /// The .NET exception a caller sees.
+    member e.ToException() : exn =
+        match e.Kind, e.Message with
+        | QueryErrorKind.InvalidOperation, message -> InvalidOperationException message
+        | QueryErrorKind.ArgumentOutOfRange, "" -> ArgumentOutOfRangeException "index"
+        | QueryErrorKind.ArgumentOutOfRange, parameter -> ArgumentOutOfRangeException parameter
+        | QueryErrorKind.Overflow, "" -> OverflowException()
+        | QueryErrorKind.Overflow, message -> OverflowException message
+        | QueryErrorKind.DivideByZero, "" -> DivideByZeroException()
+        | QueryErrorKind.DivideByZero, message -> DivideByZeroException message
+        | QueryErrorKind.InvalidCast, "" -> InvalidCastException()
+        | QueryErrorKind.InvalidCast, message -> InvalidCastException message
+        | QueryErrorKind.ArgumentNull, parameter -> ArgumentNullException parameter
 
 /// A key that LINQ takes no null for (CountBy's, as Dictionary's): the frontend writes `NonNullKey.Of(key)` around it.
 /// Translated, it is the key checked in the engine (ScalarExprOps.nonNull); run as is, the key or LINQ's exception.

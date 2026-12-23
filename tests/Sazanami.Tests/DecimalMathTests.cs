@@ -209,6 +209,7 @@ public unsafe class DecimalMathTests
             BigInteger Away(BigInteger v) => any >= 0 ? v * Pow(any) : (BigInteger.Abs(v) + Pow(-any) / 2) / Pow(-any) * v.Sign;
             Check(DecimalBlocks.Rescale(ref a, any, digits, scratch, out failed, awayFromZero: true), failed, Each(Away), v => BigInteger.Abs(v) < Pow(digits), what + $"rescale away e{any} to {digits}");
             Check(DecimalBlocks.Negate(ref a, scratch), null, Each(static v => -v), Fits, what + "negate");
+            Check(DecimalBlocks.Abs(ref a, scratch), null, Each(BigInteger.Abs), Fits, what + "abs");
 
             int scale = random.Next(4) == 0 ? random.Next(39) : random.Next(5);
             ToIntegers<sbyte>();

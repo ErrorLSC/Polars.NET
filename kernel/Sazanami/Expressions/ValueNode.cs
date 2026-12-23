@@ -112,6 +112,9 @@ internal abstract record ValueNode
     /// <summary><c>-operand</c> of a signed integer (wrapping) or floating value.</summary>
     public sealed record Negate(ValueNode Operand) : ValueNode;
 
+    /// <summary>The operand without its sign, of an integer (that of <c>MinValue</c> wraps to itself) or floating value.</summary>
+    public sealed record Abs(ValueNode Operand) : ValueNode;
+
     /// <summary>
     /// The operand converted to <paramref name="Type"/> as .NET's unchecked conversion does: integers to integers
     /// truncated, integers to floating values rounded to nearest, Float64 to Float32 rounded, Float32 to Float64
