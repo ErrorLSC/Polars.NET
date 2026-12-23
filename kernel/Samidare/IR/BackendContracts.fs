@@ -12,6 +12,10 @@ type IBackendCapabilities =
     abstract IsDateTextSupported: format: string * culture: string -> bool
     /// Whether the backend can evaluate ScalarFunction.AssertCount (fail the query while it runs).
     abstract SupportsAssertions: bool
+    /// Whether the backend runs windows as the IR has them: frames, ranks by the window's order, shifts over nulls. The
+    /// SQL front end refuses what has no other form (WindowFrames) for one that does not, which writes
+    /// that form as it lowers the plan.
+    abstract RunsWindowFrames: bool
     /// Whether the backend computes this repeated subplan once by itself, and better than beneath a shared
     /// computation the plan declares. Common subplan sharing leaves such a subplan, with everything inside it, alone.
     abstract SharesRepeatedSubplanItself: subplan: LogicalPlan -> bool

@@ -45,7 +45,7 @@ module SharedConsumerFiltersTests =
 
     [<Fact>]
     let ``A filter reading other rows is left out`` () =
-        let windowed = ScalarExpr.Binary(BinaryOp.Gt, ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Sum, Some(col "s"), false), [ col "k" ], []), ScalarExpr.Literal(LiteralValue.Int64 0L))
+        let windowed = ScalarExpr.Binary(BinaryOp.Gt, ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Sum, Some(col "s"), false), [ col "k" ], [], WindowFrame.Partition), ScalarExpr.Literal(LiteralValue.Int64 0L))
         let plan = union (LogicalPlan.Filter(shared body, windowed)) (LogicalPlan.Filter(shared body, eq "k" 2))
         // The first consumer's only conjunct reads other rows: it reads every row as far as the shared plan knows.
         Assert.Equal(plan, SharedConsumerFilters.apply plan)

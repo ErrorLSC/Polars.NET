@@ -279,7 +279,7 @@ module internal WindowAndMethodTranslator =
                             | other -> other.Type
                         NaNSemantics.sortOrders keyType { SortOrder.Expr = e; Descending = isDescending; NullsLast = false })
 
-                Some(ScalarExpr.Window(targetS, pExprs, orderings))
+                Some(ScalarExpr.Window(targetS, pExprs, orderings, WindowFrame.Partition))
             | _ -> None
 
     let private translateReductionMethod (eval: ScalarExprEvaluator)

@@ -29,19 +29,6 @@ type internal SqlAggregates =
     | Refused of where: string
     | Grouped of SqlGrouping
 
-/// A window aggregate over SQL's RANGE frame (ORDER BY and no frame: the partition's rows up to the current row's last
-/// peer, the rows equal to it in the ORDER BY), which the query binder computes by peers (SqlQueries.rangeWindows).
-type internal SqlRangeWindow =
-    { Partition: ScalarExpr list
-      Orders: SortOrder list
-      /// The aggregate's expression over the input (the aggregates in it, running over the peers, give the value).
-      Value: ScalarExpr
-      /// GROUPS: the frame ends this many groups of peers after the current row's (before it when negative).
-      Shift: int64
-      /// RANGE with an offset: the frame ends at the last peer whose order key, the one ascending Int64 index in
-      /// Orders (nulls at ±2^60), is at most the current row's plus this; a null key's frame ends at its own peers.
-      Reach: int64 option }
-
 /// What an expression is bound in.
 type internal SqlBinder =
     { Text: string
@@ -53,10 +40,8 @@ type internal SqlBinder =
       Subquery: SqlBinder -> SqlQuery -> SqlSubquery
       /// A scope number no subquery of the translation has (for one more subquery over a bound subquery's plan).
       NextScope: unit -> int
-      /// The column a RANGE frame's window aggregate is computed into, where window functions are allowed.
-      RangeWindow: SqlRangeWindow -> ScalarExpr
-      /// A column computed below the expressions (a frame's index), where window functions are allowed.
-      Staged: ScalarExpr -> ScalarExpr }
+      /// Why the engine does not run a window, as what follows the function's name, and what to write instead.
+      WindowRefusal: ScalarExpr -> (string * string option) option }
 
 /// Binds expressions (sql-frontend design, S2): names to columns, SQL's types and functions to the IR's.
 module internal SqlExpressions =
@@ -74,9 +59,6 @@ module internal SqlExpressions =
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
     /// Window functions reading other rows' values.
     let private navigationNames = set [ "lag"; "lead"; "first_value"; "last_value" ]
-    /// The aggregates whose value over a RANGE frame is computed (by peers, running).
-    let private runningKinds =
-        set [ AggKind.Len; AggKind.Count; AggKind.Sum; AggKind.SumOrNull; AggKind.Mean; AggKind.Min; AggKind.Max; AggKind.MinNanLargest; AggKind.MaxNanLargest ]
     let private scalarNames =
         set [ "abs"; "round"; "upper"; "lower"; "substr"; "substring"; "left"; "right"; "concat"; "coalesce"; "nullif"; "length"; "char_length"; "isnan"; "grouping"
               "map"; "element_at"; "map_contains_key"; "map_contains"; "cardinality"; "map_keys"; "map_values" ]
@@ -267,26 +249,6 @@ module internal SqlExpressions =
     let private expectNumeric (binder: SqlBinder) (span: SqlSpan) (what: string) (v: SqlValue) =
         if not (SqlTypes.isNumeric v.Type || SqlTypes.isNull v.Type) then
             fail binder span $"{what} needs a number, not a value of type {SqlTypes.display v.Type}" None
-
-    /// A running value (`cumulative`: CumSum, CumMin or CumMax) of `input` of type `t`, each cumulative value wrapped by
-    /// `window` (its window), skipping nulls as SQL does. For a minimum or maximum of floating values NaN is above
-    /// every number, as in SQL's MIN and MAX, which the engine's running extremes skip: NaN is set aside and counted.
-    let runningValue (cumulative: ScalarFunction) (t: LogicalType) (input: ScalarExpr) (window: ScalarExpr -> ScalarExpr) : ScalarExpr =
-        let cum (f: ScalarFunction) (e: ScalarExpr) = ScalarExpr.Function(f, [ e; lit (LiteralValue.Bool false) ], LogicalType.Unknown)
-        // The engine's cumulative value is null where its input is: the last value before stands for it.
-        let filled (e: ScalarExpr) = ScalarExpr.Function(ScalarFunction.ForwardFill, [ e ], LogicalType.Unknown)
-        match cumulative, SqlTypes.classify t with
-        | (ScalarFunction.CumMin | ScalarFunction.CumMax), SqlTypeClass.Floating _ ->
-            let isNan = ScalarExpr.Function(ScalarFunction.FillNull, [ ScalarExpr.Unary(UnaryOp.IsNan, input); lit (LiteralValue.Bool false) ], LogicalTypes.Boolean)
-            let none = lit (LiteralValue.Null t)
-            let extreme = window (filled (cum cumulative (ScalarExpr.Conditional(isNan, none, input))))
-            let nanSeen =
-                ScalarExpr.Binary(BinaryOp.Gt, window (cum ScalarFunction.CumSum (ScalarExpr.Cast(isNan, LogicalTypes.Int64, false))), lit (LiteralValue.Int64 0L))
-            let nan = ScalarExpr.Cast(lit (LiteralValue.Float64 Double.NaN), t, false)
-            match cumulative with
-            | ScalarFunction.CumMax -> ScalarExpr.Conditional(nanSeen, nan, extreme)
-            | _ -> ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNotNull, extreme), extreme, ScalarExpr.Conditional(nanSeen, nan, none))
-        | _ -> window (filled (cum cumulative input))
 
     /// The type an interval of months stands as until it is added to a date (it is never a value of its own).
     let private monthsType = LogicalTypes.Duration
@@ -918,13 +880,11 @@ module internal SqlExpressions =
             | SqlNullOrder.Default -> descending
         { Expr = v.Expr; Descending = descending; NullsLast = nullsLast }, v
 
-    /// A window's frame as bounds relative to the current row (None: unbounded), in rows (ROWS), groups of peers
-    /// (GROUPS) or the units of its one order key (RANGE: the key's integer value, a decimal's in units of its scale, a
-    /// date's in days, a timestamp's in microseconds). No frame: the whole partition without ORDER BY, else RANGE up to
-    /// the current row.
-    and private frameOf (binder: SqlBinder) (window: SqlWindow) (orders: (SortOrder * SqlValue) list) : SqlFrameUnit * int64 option * int64 option =
+    /// A window's frame, a RANGE offset in the units of its one order key. No frame: the whole partition without ORDER BY,
+    /// else RANGE up to the current row.
+    and private frameOf (binder: SqlBinder) (window: SqlWindow) (orders: (SortOrder * SqlValue) list) : WindowFrame =
         match window.Frame with
-        | None -> if orders.IsEmpty then SqlFrameUnit.Rows, None, None else SqlFrameUnit.Range, None, Some 0L
+        | None -> if orders.IsEmpty then WindowFrame.Partition else WindowFrame.Between(FrameUnit.Range, None, Some 0L)
         | Some frame ->
             let offset (e: SqlExpr) : int64 =
                 let whole (text: string) =
@@ -948,14 +908,25 @@ module internal SqlExpressions =
                         whole (string (Decimal.Truncate units))
                     | (SqlTypeClass.Date | SqlTypeClass.Timestamp) as kind, SqlExprKind.Literal(SqlLiteral.Interval(text, unit)) ->
                         let n = whole (text.Trim())
+                        let seconds (n: int64) =
+                            match key.Type with
+                            | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType as t) ->
+                                match t.Unit with
+                                | Apache.Arrow.Types.TimeUnit.Second -> n
+                                | Apache.Arrow.Types.TimeUnit.Millisecond -> n * 1_000L
+                                | Apache.Arrow.Types.TimeUnit.Microsecond -> n * 1_000_000L
+                                | _ -> n * 1_000_000_000L
+                            // A date of milliseconds.
+                            | _ -> n * 1_000L
                         let perUnit =
                             match kind, unit with
-                            | SqlTypeClass.Date, ("DAY" | "DAYS") -> 1L
-                            | SqlTypeClass.Timestamp, ("DAY" | "DAYS") -> 86_400_000_000L
-                            | SqlTypeClass.Timestamp, ("HOUR" | "HOURS") -> 3_600_000_000L
-                            | SqlTypeClass.Timestamp, ("MINUTE" | "MINUTES") -> 60_000_000L
-                            | SqlTypeClass.Timestamp, ("SECOND" | "SECONDS") -> 1_000_000L
+                            | SqlTypeClass.Date, ("DAY" | "DAYS") when key.Type = LogicalTypes.Date -> 1L
+                            | (SqlTypeClass.Date | SqlTypeClass.Timestamp), ("DAY" | "DAYS") -> seconds 86_400L
+                            | SqlTypeClass.Timestamp, ("HOUR" | "HOURS") -> seconds 3_600L
+                            | SqlTypeClass.Timestamp, ("MINUTE" | "MINUTES") -> seconds 60L
+                            | SqlTypeClass.Timestamp, ("SECOND" | "SECONDS") -> seconds 1L
                             | _ -> fail binder e.Span $"A RANGE offset of {unit.ToLowerInvariant()}s over a {SqlTypes.display key.Type} is not supported" (Some "Days (and for timestamps hours, minutes, seconds) are.")
+                        if n > (1L <<< 61) / perUnit then fail binder e.Span $"The offset of {n} {unit.ToLowerInvariant()}s is too large" None
                         n * perUnit
                     | (SqlTypeClass.Date | SqlTypeClass.Timestamp), _ ->
                         fail binder e.Span "A RANGE offset over a date or a timestamp is an interval: INTERVAL '7' DAY" None
@@ -979,120 +950,36 @@ module internal SqlExpressions =
                 fail binder frame.Span "A RANGE frame needs ORDER BY in its window" None
             if frame.Unit = SqlFrameUnit.Rows && orders.IsEmpty && (start, finish) <> (None, None) then
                 fail binder frame.Span "A ROWS frame needs ORDER BY in its window" None
-            match frame.Unit, start, finish with
-            // GROUPS without ORDER BY: the partition is one group of peers, so the frame is all of it when it holds the
-            // current group, else empty (bounded around group 0 without holding it, for `rolling`).
-            | SqlFrameUnit.Groups, _, _ when orders.IsEmpty ->
-                let first = defaultArg start Int64.MinValue
-                let last = defaultArg finish Int64.MaxValue
-                if first <= 0L && last >= 0L then SqlFrameUnit.Groups, None, None
-                elif first > 0L then SqlFrameUnit.Groups, Some first, Some first
-                else SqlFrameUnit.Groups, Some last, Some last
-            | unit, start, finish -> unit, start, finish
+            match start, finish with
+            | None, None -> WindowFrame.Partition
+            | _ ->
+                let unit =
+                    match frame.Unit with
+                    | SqlFrameUnit.Rows -> FrameUnit.Rows
+                    | SqlFrameUnit.Groups -> FrameUnit.Groups
+                    | SqlFrameUnit.Range -> FrameUnit.Range
+                WindowFrame.Between(unit, start, finish)
 
     and private bindWindow (binder: SqlBinder) (span: SqlSpan) (name: string) (call: SqlFunctionCall) (window: SqlWindow) : SqlValue =
         let inWindow = { binder with WindowsRefused = Some "inside a window function" }
-        let declared = window.PartitionBy |> List.map (fun p -> (bind inWindow p).Expr)
+        let partition = window.PartitionBy |> List.map (fun p -> (bind inWindow p).Expr)
         let orders = window.OrderBy |> List.map (orderOf inWindow)
         let sorts = orders |> List.map fst
-        // OVER () is one partition of every row: partitioned by a constant (an engine needs a partition or an order).
-        let partition = if declared.IsEmpty then [ lit (LiteralValue.Bool true) ] else declared
-        let windowed (e: ScalarExpr) = ScalarExpr.Window(e, partition, sorts)
-        let reversed = sorts |> List.map (fun o -> { o with Descending = not o.Descending; NullsLast = not o.NullsLast })
-        // Each key as its dense rank over the whole input in its own direction, nulls at its end of the order (the
-        // engine ranks a null as null): integers ranked ascending, several of them as one struct, field by field.
-        let rankKey () =
-            let normalized =
-                orders
-                |> List.map (fun (order, key) ->
-                    let dense = ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Dense, None), [ key.Expr; lit (LiteralValue.Bool order.Descending) ], LogicalTypes.UInt32)
-                    let nullRank = if order.NullsLast then Int64.MaxValue else 0L
-                    ScalarExpr.Function(ScalarFunction.FillNull, [ ScalarExpr.Cast(dense, LogicalTypes.Int64, false); lit (LiteralValue.Int64 nullRank) ], LogicalTypes.Int64))
-            match normalized with
-            | [] -> fail binder span $"{name}() needs ORDER BY in its window" None
-            | [ single ] -> single
-            | several -> ScalarExpr.Function(ScalarFunction.AsStruct, several |> List.mapi (fun i k -> ScalarExpr.Alias(k, $"k{i}")), LogicalType.Unknown)
-        let ranked (method: RankMethod) =
-            let r = ScalarExpr.Function(ScalarFunction.Rank(method, None), [ rankKey (); lit (LiteralValue.Bool false) ], LogicalTypes.Int64)
-            // Without PARTITION BY the rank is over the whole input: no window.
-            ScalarExpr.Cast((if declared.IsEmpty then r else ScalarExpr.Window(r, declared, [])), LogicalTypes.Int64, false)
-        /// `e` (an aggregate's expression) over the frame [start, finish] around each row, bounded at both ends: by the
-        /// engine's rolling groups over an index computed below (the row number for ROWS; the order key in its units for
-        /// RANGE, negated when descending, nulls far beyond its values, where their frames hold only them). The rows
-        /// are ordered by that index, so where the nulls go is the index's affair alone.
-        /// The one order key in its units (RANGE offsets'), ascending in `order` (negated when descending), a null at
-        /// 2^60 or -2^60, beyond the values, at the end `nullsLast` puts it.
-        let keyIndex (order: SortOrder) (nullsLast: bool) =
-            let key = snd orders.Head
-            let units =
-                match SqlTypes.classify key.Type with
-                | SqlTypeClass.Decimal(_, scale) ->
-                    ScalarExpr.Cast(ScalarExpr.Binary(BinaryOp.Multiply, key.Expr, ScalarExpr.Cast(lit (LiteralValue.Decimal(pown 10m scale)), key.Type, false)), LogicalTypes.Int64, false)
-                // An integer as itself, a date as its days, a timestamp as its microseconds.
-                | _ -> ScalarExpr.Cast(key.Expr, LogicalTypes.Int64, false)
-            let signed = if order.Descending then ScalarExpr.Unary(UnaryOp.Negate, units) else units
-            ScalarExpr.Function(ScalarFunction.FillNull, [ signed; lit (LiteralValue.Int64(if nullsLast then 1L <<< 60 else -(1L <<< 60))) ], LogicalTypes.Int64)
-        /// `e` (an aggregate's expression) over the rows whose `index` (Int64, ascending in the window's order) lies in
-        /// (i + offset, i + offset + length], i the current row's.
-        let rollingOver (index: ScalarExpr) (offset: int64) (length: int64) (e: ScalarExpr) =
-            let index = binder.Staged index
-            ScalarExpr.Window(
-                ScalarExpr.Function(ScalarFunction.RollingWindow(offset, length), [ e; index ], LogicalType.Unknown),
-                partition,
-                [ { Expr = index; Descending = false; NullsLast = false } ])
-        /// `e` (an aggregate's expression) over the frame [start, finish] around each row, bounded at both ends: by the
-        /// engine's rolling groups over an index: the row number (ROWS), the dense rank of the order keys in the
-        /// partition (GROUPS), the order key in its units (RANGE; nulls far beyond its values, where their frames hold
-        /// only them). The rows are ordered by that index, so where the nulls go is the index's affair alone.
-        let rolling (unit: SqlFrameUnit) (start: int64) (finish: int64) (e: ScalarExpr) =
-            let index =
-                match unit with
-                | SqlFrameUnit.Rows -> ranked RankMethod.Ordinal
-                | SqlFrameUnit.Groups when orders.IsEmpty -> lit (LiteralValue.Int64 0L)
-                | SqlFrameUnit.Groups -> ranked RankMethod.Dense
-                | SqlFrameUnit.Range -> keyIndex (fst orders.Head) true
-            rollingOver index (start - 1L) (finish - start + 1L) e
-        /// `e` (an aggregate's expression of type `t`) over the rows from the partition's start to `shift` rows after
-        /// the current one, in `order`: running values, moved by `shift` (past the end the last one; before the start
-        /// none, a count 0).
-        let cumulative (order: SortOrder list) (shift: int64) (t: LogicalType) (e: ScalarExpr) =
-            let window (inner: ScalarExpr) =
-                let over (x: ScalarExpr) = ScalarExpr.Window(x, partition, order)
-                let moved = over (ScalarExpr.Function(ScalarFunction.Shift, [ inner; lit (LiteralValue.Int64 -shift) ], LogicalType.Unknown))
-                if shift = 0L then over inner
-                elif shift > 0L then
-                    // Past the partition's end (where a test that is never null, moved alike, is null) the last running
-                    // value: a short partition may lie past its end on every row.
-                    let marker = ScalarExpr.Unary(UnaryOp.IsNull, (List.head orders |> snd).Expr)
-                    let outside = ScalarExpr.Unary(UnaryOp.IsNull, over (ScalarExpr.Function(ScalarFunction.Shift, [ marker; lit (LiteralValue.Int64 -shift) ], LogicalType.Unknown)))
-                    ScalarExpr.Conditional(outside, over (ScalarExpr.Aggregation(AggKind.Last, Some inner, false)), moved)
-                else moved
-            let counted (c: ScalarExpr) = if shift < 0L then ScalarExpr.Function(ScalarFunction.FillNull, [ c; lit (LiteralValue.Int64 0L) ], LogicalTypes.Int64) else c
-            let countOf (x: ScalarExpr) =
-                counted (window (ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.CumCount, [ x; lit (LiteralValue.Bool false) ], LogicalTypes.UInt32), LogicalTypes.Int64, false)))
-            let rec go (x: ScalarExpr) =
-                match x with
-                // Every row counts: a test of a key is never null.
-                | ScalarExpr.Aggregation(AggKind.Len, None, false) -> countOf (ScalarExpr.Unary(UnaryOp.IsNull, (List.head orders |> snd).Expr))
-                | ScalarExpr.Aggregation(AggKind.Count, Some a, false) -> countOf a
-                | ScalarExpr.Aggregation(AggKind.SumOrNull, Some a, false) -> runningValue ScalarFunction.CumSum t a window
-                | ScalarExpr.Aggregation((AggKind.MinNanLargest | AggKind.Min), Some a, false) -> runningValue ScalarFunction.CumMin t a window
-                | ScalarExpr.Aggregation((AggKind.MaxNanLargest | AggKind.Max), Some a, false) -> runningValue ScalarFunction.CumMax t a window
-                | ScalarExpr.Aggregation(AggKind.Mean, Some a, false) ->
-                    let sum = runningValue ScalarFunction.CumSum t a window
-                    ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(sum, LogicalTypes.Float64, false), ScalarExpr.Cast(countOf a, LogicalTypes.Float64, false))
-                | ScalarExpr.Aggregation(_, _, true) -> fail binder span $"{name}(DISTINCT ...) over this frame is not supported" None
-                | ScalarExpr.Aggregation _ -> fail binder span $"{name}() over a frame unbounded at one end is not supported" (Some "Over a frame bounded at both ends (n PRECEDING / FOLLOWING) it is.")
-                | _ -> ScalarExprOps.mapChildren go x
-            go e
+        let windowed (order: SortOrder list) (frame: WindowFrame) (e: ScalarExpr) =
+            let window = ScalarExpr.Window(e, partition, order, frame)
+            match binder.WindowRefusal window with
+            | Some(reason, suggestion) -> fail binder span (name + reason) suggestion
+            | None -> window
         if rankNames.Contains name then
             if not call.Arguments.IsEmpty then fail binder span $"{name}() takes no arguments" None
+            if orders.IsEmpty then fail binder span $"{name}() needs ORDER BY in its window" None
             let method =
                 match name with
                 | "rank" -> RankMethod.Min
                 | "dense_rank" -> RankMethod.Dense
                 | _ -> RankMethod.Ordinal
-            value (ranked method) LogicalTypes.Int64
+            let rank = ScalarExpr.Function(ScalarFunction.Rank(method, None), [], LogicalType.Unknown)
+            value (ScalarExpr.Cast(windowed sorts WindowFrame.Partition rank, LogicalTypes.Int64, false)) LogicalTypes.Int64
         elif name = "lag" || name = "lead" then
             if orders.IsEmpty then fail binder span $"{name}() needs ORDER BY in its window" None
             let args = call.Arguments |> List.map (bind inWindow)
@@ -1108,145 +995,43 @@ module internal SqlExpressions =
                 else
                     let a, b, t = unify binder span "combine" args.[0] args.[2]
                     a, Some b, t
-            let shifted (e: ScalarExpr) = ScalarExpr.Function(ScalarFunction.Shift, [ e; lit (LiteralValue.Int64(if name = "lag" then n else -n)) ], LogicalType.Unknown)
+            let moved (shift: ScalarFunction) (e: ScalarExpr) =
+                ScalarExpr.Function(shift, [ e; lit (LiteralValue.Int64(if name = "lag" then n else -n)) ], LogicalType.Unknown)
             let result =
                 match fallback with
                 | _ when n = 0L -> x.Expr
+                // The n-th value before or after the row that is not null; null without one, where the default goes.
                 | _ when call.IgnoreNulls ->
-                    // The n-th non-null value before the row (lead: after it, in the other order); null without one, where
-                    // the default goes.
-                    let order = if name = "lag" then sorts else reversed
-                    let found =
-                        if n = 1L then
-                            ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.ForwardFill, [ ScalarExpr.Function(ScalarFunction.Shift, [ x.Expr; lit (LiteralValue.Int64 1L) ], LogicalType.Unknown) ], LogicalType.Unknown), partition, order)
-                        else
-                            // Indexed by the count of non-null values before it, the rows of one index hold one non-null
-                            // value, the next after them: the rows of index i - n hold the n-th before row i.
-                            let counted = ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.CumCount, [ x.Expr; lit (LiteralValue.Bool false) ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
-                            let before = ScalarExpr.Function(ScalarFunction.Shift, [ counted; lit (LiteralValue.Int64 1L) ], LogicalType.Unknown)
-                            let index = ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.FillNull, [ before; lit (LiteralValue.Int64 0L) ], LogicalTypes.Int64), partition, order)
-                            rollingOver index (-n - 1L) 1L (ScalarExpr.Aggregation(AggKind.LastNonNull, Some x.Expr, false))
+                    let found = windowed sorts WindowFrame.Partition (moved ScalarFunction.ShiftNonNull x.Expr)
                     match fallback with
                     | Some d -> ScalarExpr.Coalesce [ found; d.Expr ]
                     | None -> found
-                | None -> windowed (shifted x.Expr)
+                | None -> windowed sorts WindowFrame.Partition (moved ScalarFunction.Shift x.Expr)
                 // The default only where the row is outside the partition (not where its value is null): a test that is
                 // never null, moved alike, is null there.
-                | Some d -> windowed (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, shifted (ScalarExpr.Unary(UnaryOp.IsNull, x.Expr))), d.Expr, shifted x.Expr))
+                | Some d ->
+                    let outside = ScalarExpr.Unary(UnaryOp.IsNull, moved ScalarFunction.Shift (ScalarExpr.Unary(UnaryOp.IsNull, x.Expr)))
+                    windowed sorts WindowFrame.Partition (ScalarExpr.Conditional(outside, d.Expr, moved ScalarFunction.Shift x.Expr))
             value result t
         elif name = "first_value" || name = "last_value" then
             let x =
                 match call.Arguments with
                 | [ a ] -> bind inWindow a
                 | args -> fail binder span $"{name}() takes one argument, not {args.Length}" None
-            let first = name = "first_value"
             let kind =
-                match first, call.IgnoreNulls with
-                | true, false -> AggKind.First
-                | false, false -> AggKind.Last
-                | true, true -> AggKind.FirstNonNull
-                | false, true -> AggKind.LastNonNull
-            let aggregate = ScalarExpr.Aggregation(kind, Some x.Expr, false)
-            let ignoreNulls = call.IgnoreNulls
-            let over (order: SortOrder list) (e: ScalarExpr) = ScalarExpr.Window(e, partition, order)
-            let fn (f: ScalarFunction) (args: ScalarExpr list) = ScalarExpr.Function(f, args, LogicalType.Unknown)
-            let shift (e: ScalarExpr) (by: int64) = fn ScalarFunction.Shift [ e; lit (LiteralValue.Int64 -by) ]
-            let none = lit (LiteralValue.Null x.Type)
-            let positive (count: ScalarExpr) = ScalarExpr.Binary(BinaryOp.Gt, ScalarExpr.Cast(count, LogicalTypes.Int64, false), lit (LiteralValue.Int64 0L))
-            let firstOf (order: SortOrder list) =
-                over order (ScalarExpr.Aggregation((if ignoreNulls then AggKind.FirstNonNull else AggKind.First), Some x.Expr, false))
-            let lastOf (order: SortOrder list) =
-                over order (ScalarExpr.Aggregation((if ignoreNulls then AggKind.LastNonNull else AggKind.Last), Some x.Expr, false))
-            /// The first (`first`) or last value of the ROWS frame from the partition's start to `f` rows after the
-            /// current one in `order`. A test that is never null, moved by `f`, is null where row i + f is outside the
-            /// partition.
-            let rowsUpTo (order: SortOrder list) (f: int64) (first: bool) =
-                let outside = ScalarExpr.Unary(UnaryOp.IsNull, over order (shift (ScalarExpr.Unary(UnaryOp.IsNull, x.Expr)) f))
-                let filled = fn ScalarFunction.ForwardFill [ x.Expr ]
-                match first, ignoreNulls with
-                // The partition's first row, unless the frame ends before the start.
-                | true, false -> if f >= 0L then firstOf order else ScalarExpr.Conditional(outside, none, firstOf order)
-                // Its first non-null value, once the frame holds one.
-                | true, true ->
-                    let counted = fn ScalarFunction.CumCount [ x.Expr; lit (LiteralValue.Bool false) ]
-                    let upTo =
-                        if f = 0L then over order counted
-                        elif f > 0L then ScalarExpr.Conditional(outside, over order (ScalarExpr.Aggregation(AggKind.Count, Some x.Expr, false)), over order (shift counted f))
-                        // Before the start no count: no value either.
-                        else over order (shift counted f)
-                    ScalarExpr.Conditional(positive upTo, firstOf order, none)
-                // Row i + f's value; past the end the partition's last, before the start none.
-                | false, false ->
-                    if f = 0L then x.Expr
-                    elif f > 0L then ScalarExpr.Conditional(outside, lastOf order, over order (shift x.Expr f))
-                    else over order (shift x.Expr f)
-                // The last non-null value up to row i + f; past the end the partition's last.
-                | false, true ->
-                    if f = 0L then over order filled
-                    elif f > 0L then ScalarExpr.Conditional(outside, lastOf order, over order (shift filled f))
-                    else over order (shift filled f)
-            /// The first or last value of the RANGE / GROUPS frame from the partition's start to the current row's last
-            /// peer in `order`: the first from the window, the last by peers.
-            let peersUpTo (order: SortOrder list) (first: bool) =
-                let byPeers (value: ScalarExpr) = binder.RangeWindow { Partition = declared; Orders = order; Value = value; Shift = 0L; Reach = None }
-                match first, ignoreNulls with
-                | true, false -> firstOf order
-                | true, true -> ScalarExpr.Conditional(positive (byPeers (ScalarExpr.Aggregation(AggKind.Count, Some x.Expr, false))), firstOf order, none)
-                | false, _ -> byPeers (ScalarExpr.Aggregation((if ignoreNulls then AggKind.LastNonNull else AggKind.Last), Some x.Expr, false))
-            // A frame from an offset to the partition's end is one from its start in the other order, where the first
-            // value is the last.
-            let result =
-                match frameOf binder window orders with
-                | _, None, None -> if first then firstOf sorts else lastOf sorts
-                | SqlFrameUnit.Rows, None, Some f -> rowsUpTo sorts f first
-                | SqlFrameUnit.Rows, Some s, None -> rowsUpTo reversed -s (not first)
-                | _, None, Some 0L -> peersUpTo sorts first
-                | _, Some 0L, None -> peersUpTo reversed (not first)
-                | unit, Some s, Some f -> rolling unit s f aggregate
-                | _ ->
-                    fail binder span $"{name}() over a RANGE or GROUPS frame unbounded at one end and with an offset at the other is not supported"
-                        (Some "Use ROWS, bound it at both ends, or end it at the current row.")
-            value result x.Type
+                match name, call.IgnoreNulls with
+                | "first_value", false -> AggKind.First
+                | "first_value", true -> AggKind.FirstNonNull
+                | _, false -> AggKind.Last
+                | _, true -> AggKind.LastNonNull
+            value (windowed sorts (frameOf binder window orders) (ScalarExpr.Aggregation(kind, Some x.Expr, false))) x.Type
         elif aggregateNames.Contains name then
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups
             // in an aggregating query (`avg(sum(x)) OVER ()` averages the groups' sums).
             let over = aggregate inWindow span name call
-            let peers (order: SortOrder list) (shift: int64) (reach: int64 option) =
-                let rec check (e: ScalarExpr) =
-                    match e with
-                    | ScalarExpr.Aggregation(_, _, true) -> fail binder span $"{name}(DISTINCT ...) OVER (ORDER BY ...) is not supported" None
-                    | ScalarExpr.Aggregation(kind, _, false) when runningKinds.Contains kind -> ()
-                    | ScalarExpr.Aggregation _ ->
-                        fail binder span $"{name}() OVER (ORDER BY ...) is not supported: its running value is not computed yet"
-                            (Some "Over the whole partition, or a frame bounded at both ends (n PRECEDING / FOLLOWING), it is.")
-                    | _ -> ScalarExprOps.children e |> List.iter check
-                check over.Expr
-                binder.RangeWindow { Partition = declared; Orders = order; Value = over.Expr; Shift = shift; Reach = reach }
-            // RANGE with an offset: the peers by the order key's index, ascending, nulls where `order` puts them.
-            let byKey (order: SortOrder) = [ { Expr = keyIndex order order.NullsLast; Descending = false; NullsLast = false } ]
-            let result =
-                match frameOf binder window orders with
-                | _, None, None -> ScalarExpr.Window(over.Expr, partition, [])
-                // SQL's RANGE frame (the default with ORDER BY): up to the current row's last peer, by peers; from the
-                // current row's first peer to the end, by peers in the other order.
-                | (SqlFrameUnit.Range | SqlFrameUnit.Groups), None, Some 0L -> peers sorts 0L None
-                | (SqlFrameUnit.Range | SqlFrameUnit.Groups), Some 0L, None -> peers reversed 0L None
-                // GROUPS from or to an offset: the running values by peers, moved by groups.
-                | SqlFrameUnit.Groups, None, Some f -> peers sorts f None
-                | SqlFrameUnit.Groups, Some s, None -> peers reversed -s None
-                // RANGE from or to an offset: the running values of the last peers in reach.
-                | SqlFrameUnit.Range, None, Some f -> peers (byKey sorts.Head) 0L (Some f)
-                | SqlFrameUnit.Range, Some s, None -> peers (byKey reversed.Head) 0L (Some -s)
-                | SqlFrameUnit.Rows, None, Some f -> cumulative sorts f over.Type over.Expr
-                | SqlFrameUnit.Rows, Some s, None -> cumulative reversed -s over.Type over.Expr
-                | unit, Some s, Some f ->
-                    let rec check (e: ScalarExpr) =
-                        match e with
-                        | ScalarExpr.Aggregation(_, _, true) -> fail binder span $"{name}(DISTINCT ...) over a frame is not supported" None
-                        | _ -> ScalarExprOps.children e |> List.iter check
-                    check over.Expr
-                    rolling unit s f over.Expr
-            value result over.Type
+            let frame = frameOf binder window orders
+            // Over the whole partition an aggregate reads no order.
+            value (windowed (if frame = WindowFrame.Partition then [] else sorts) frame over.Expr) over.Type
         else fail binder span $"{name}() is not a window function" None
 
     /// The value of a key in a map (null where the map lacks it): `m[k]`, `element_at(m, k)`.

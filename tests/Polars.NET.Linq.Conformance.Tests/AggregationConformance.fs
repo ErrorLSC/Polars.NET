@@ -245,7 +245,7 @@ let ``SumOrNull is null without values`` () =
     let grouped = [ "s", sumOrNull (col "V"); "d", distinctSum (col "V") ]
     Conformance.rowsInOrder t (LogicalPlan.GroupBy(twice, [ col "K" ], grouped, None, true)) [ [ 1L; 7L; 5L ]; [ 2L; null; null ] ]
     Conformance.rowsInOrder t (LogicalPlan.GroupBy(twice, [ col "K" ], grouped, Some(bin BinaryOp.Gt (distinctSum (col "V")) (i64 4L)), true)) [ [ 1L; 7L; 5L ] ]
-    Conformance.rowsInOrder t (project scan [ "K", col "K"; "w", ScalarExpr.Window(sumOrNull (col "V"), [ col "K" ], []) ])
+    Conformance.rowsInOrder t (project scan [ "K", col "K"; "w", ScalarExpr.Window(sumOrNull (col "V"), [ col "K" ], [], WindowFrame.Partition) ])
         [ [ 1L; 2L ]; [ 1L; 2L ]; [ 2L; null ]; [ 3L; 7L ]; [ 3L; 7L ] ]
 
 type RCA = { R: string; C: string; A: Nullable<int64> }
@@ -472,7 +472,7 @@ let ``Aggregates of a literal read it once per row`` () =
     let first, second = [ 1L :> obj; 8L; 8L; 2L; 0L; 4.0; 4L; 0L; 4L ], [ 2L :> obj; 4L; 4L; 1L; 0L; 4.0; 4L; 4L; 0L ]
     Conformance.rowsInOrder t (grouped None) [ first; second ]
     Conformance.rowsInOrder t (grouped (Some(bin BinaryOp.Gt (agg AggKind.Sum four) (i64 4L)))) [ first ]
-    let windowed = project source [ "k", col "K"; "s", ScalarExpr.Window(agg AggKind.Sum four, [ col "K" ], []) ]
+    let windowed = project source [ "k", col "K"; "s", ScalarExpr.Window(agg AggKind.Sum four, [ col "K" ], [], WindowFrame.Partition) ]
     Conformance.rowsInOrder t windowed [ [ 1L; 8L ]; [ 2L; 4L ]; [ 1L; 8L ] ]
 
 /// A projection of what stands beside aggregates (a constant) still has their one row, also when it reads no aggregate.

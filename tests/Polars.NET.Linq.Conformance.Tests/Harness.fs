@@ -107,6 +107,8 @@ module Refusals =
             Some result
         with :? UnsupportedPlanException as e ->
             let reasons = e.Parts |> Seq.map (fun p -> p.ReplaceLineEndings " ") |> String.concat "; "
+            // The hash tells the plan; the reasons are for reading.
+            let reasons = if reasons.Length > 300 then reasons.Substring(0, 300) + " ..." else reasons
             let line = $"{key plan}\t{reasons}"
             if not (isNull out) then lock writing (fun () -> File.AppendAllLines(out, [ line ]))
             elif not (listed.Value.Contains(key plan)) then Assert.Fail $"{engine.Name} refuses a plan not listed in inazuma-refused.tsv:\n{line}"

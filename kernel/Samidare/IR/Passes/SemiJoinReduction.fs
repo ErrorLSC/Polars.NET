@@ -129,7 +129,7 @@ module internal SemiJoinReduction =
     let private readsWithinKeys (keys: string list) (expr: ScalarExpr) =
         let rec withoutOwnWindows (e: ScalarExpr) =
             match e with
-            | ScalarExpr.Window(inner, partitionBy, orderBy) when
+            | ScalarExpr.Window(inner, partitionBy, orderBy, _) when
                 keys |> List.forall (fun key -> partitionBy |> List.contains (ScalarExpr.Column key))
                 && not (ScalarExprOps.containsWindow inner || ScalarExprOps.containsSubquery inner)
                 && not (partitionBy |> List.exists ScalarExprOps.dependsOnOtherRows)

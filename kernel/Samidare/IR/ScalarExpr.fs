@@ -288,7 +288,7 @@ module ScalarExprOps =
         | ScalarExpr.Function(_, args, _) -> args |> List.map collectColumns |> Set.unionMany
         | ScalarExpr.Aggregation(_, innerOpt, _) ->
             innerOpt |> Option.map collectColumns |> Option.defaultValue Set.empty
-        | ScalarExpr.Window(inner, partitionBy, orderBy) ->
+        | ScalarExpr.Window(inner, partitionBy, orderBy, _) ->
             let innerCols = collectColumns inner
             let partCols = partitionBy |> List.map collectColumns |> Set.unionMany
             let orderCols = orderBy |> List.map (fun o -> collectColumns o.Expr) |> Set.unionMany
@@ -324,7 +324,7 @@ module ScalarExprOps =
         | ScalarExpr.Cast(inner, _, _)
         | ScalarExpr.EnumConvert(_, inner, _) -> containsAggregation inner
         | ScalarExpr.Function(_, args, _) -> args |> List.exists containsAggregation
-        | ScalarExpr.Window(inner, _, _)
+        | ScalarExpr.Window(inner, _, _, _)
         | ScalarExpr.SortBy(inner, _) -> containsAggregation inner
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             containsAggregation test || containsAggregation ifTrue || containsAggregation ifFalse
@@ -351,7 +351,7 @@ module ScalarExprOps =
         | ScalarExpr.Function(_, args, _) -> args |> List.exists containsSubquery
         | ScalarExpr.Aggregation(_, innerOpt, _) ->
             innerOpt |> Option.map containsSubquery |> Option.defaultValue false
-        | ScalarExpr.Window(inner, partitionBy, orderBy) ->
+        | ScalarExpr.Window(inner, partitionBy, orderBy, _) ->
             containsSubquery inner
             || partitionBy |> List.exists containsSubquery
             || orderBy |> List.exists (fun o -> containsSubquery o.Expr)
@@ -385,7 +385,7 @@ module ScalarExprOps =
         | ScalarExpr.Udf(_, args, _, _)
         | ScalarExpr.Coalesce args -> args
         | ScalarExpr.Aggregation(_, innerOpt, _) -> Option.toList innerOpt
-        | ScalarExpr.Window(inner, partitionBy, orderBy) -> inner :: partitionBy @ (orderBy |> List.map (fun o -> o.Expr))
+        | ScalarExpr.Window(inner, partitionBy, orderBy, _) -> inner :: partitionBy @ (orderBy |> List.map (fun o -> o.Expr))
         | ScalarExpr.SortBy(inner, orderBy) -> inner :: (orderBy |> List.map (fun o -> o.Expr))
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> [ test; ifTrue; ifFalse ]
         | ScalarExpr.ItemAccess(target, idx) -> [ target; idx ]
@@ -394,6 +394,17 @@ module ScalarExprOps =
             | SubqueryKind.In(target, _) -> [ target ]
             | SubqueryKind.Scalar
             | SubqueryKind.Exists -> []
+
+    /// Whether an expression aggregates the rows of its node: it holds an aggregate, not one of a window, which gives each
+    /// row a value over the window's rows, nor one of a subquery.
+    let rec aggregatesRows (expr: ScalarExpr) : bool =
+        match expr with
+        | ScalarExpr.Window _
+        | ScalarExpr.Subquery _ -> false
+        | ScalarExpr.Aggregation _
+        | ScalarExpr.Udf(_, _, _, (UdfInvoker.GroupSingleBatch _ | UdfInvoker.GroupMultiBatch _)) -> true
+        | ScalarExpr.SortBy(inner, _) -> aggregatesRows inner
+        | _ -> children expr |> List.exists aggregatesRows
 
     /// Whether an expression calls back into .NET. Each place it is written in is a call of its own.
     let rec containsCallback (expr: ScalarExpr) : bool =
@@ -412,7 +423,7 @@ module ScalarExprOps =
         | ScalarExpr.Cast(e, t, strict) -> ScalarExpr.Cast(f e, t, strict)
         | ScalarExpr.Function(fn, args, t) -> ScalarExpr.Function(fn, List.map f args, t)
         | ScalarExpr.Aggregation(kind, e, distinct) -> ScalarExpr.Aggregation(kind, Option.map f e, distinct)
-        | ScalarExpr.Window(e, partitionBy, orderBy) -> ScalarExpr.Window(f e, List.map f partitionBy, orders orderBy)
+        | ScalarExpr.Window(e, partitionBy, orderBy, frame) -> ScalarExpr.Window(f e, List.map f partitionBy, orders orderBy, frame)
         | ScalarExpr.SortBy(e, by) -> ScalarExpr.SortBy(f e, orders by)
         | ScalarExpr.Conditional(t, a, b) -> ScalarExpr.Conditional(f t, f a, f b)
         | ScalarExpr.Coalesce es -> ScalarExpr.Coalesce(List.map f es)
@@ -485,6 +496,7 @@ module ScalarExprOps =
     let isFrameFunction (fn: ScalarFunction) : bool =
         match fn with
         | ScalarFunction.Shift
+        | ScalarFunction.ShiftNonNull
         | ScalarFunction.Diff _
         | ScalarFunction.Rank _
         | ScalarFunction.RollingWindow _
@@ -575,7 +587,7 @@ module ScalarExprOps =
             ScalarExpr.Function(fn, args |> List.map (substitute subst), ret)
         | ScalarExpr.Aggregation(kind, innerOpt, dist) ->
             ScalarExpr.Aggregation(kind, innerOpt |> Option.map (substitute subst), dist)
-        | ScalarExpr.Window(inner, partBy, orderBy) ->
+        | ScalarExpr.Window(inner, partBy, orderBy, frame) ->
             ScalarExpr.Window(
                 substitute subst inner,
                 partBy |> List.map (substitute subst),
@@ -583,7 +595,8 @@ module ScalarExprOps =
                 |> List.map (fun o ->
                     { o with
                         Expr = substitute subst o.Expr
-                    })
+                    }),
+                frame
             )
         | ScalarExpr.SortBy(inner, orderBy) ->
             ScalarExpr.SortBy(

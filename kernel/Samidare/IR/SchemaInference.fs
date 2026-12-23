@@ -171,6 +171,14 @@ module internal SchemaInference =
         (schema: LogicalSchema)
         (expr: ScalarExpr)
         : LogicalType =
+        // Integers of 8 and 16 bits are added as Int64, booleans counted; a total of decimals may have any number of digits
+        // before the point.
+        let totalOf (values: LogicalType) =
+            match values with
+            | t when narrowIntegers.Contains t -> LogicalTypes.Int64
+            | t when t = LogicalTypes.Boolean -> LogicalTypes.UInt32
+            | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) when not digits -> LogicalTypes.decimalOf 38 d.Scale
+            | t -> t
         let inferScalarType (other: LogicalSchema) (e: ScalarExpr) =
             inferShared digits (if obj.ReferenceEquals(other, schema) then arithmetic else ref null) other e
         let inferPlanSchema = inferPlan digits
@@ -281,6 +289,7 @@ module internal SchemaInference =
                 | ScalarFunction.ReverseRows
                 | ScalarFunction.ShuffleRows
                 | ScalarFunction.Shift
+                | ScalarFunction.ShiftNonNull
                 | ScalarFunction.ForwardFill
                 | ScalarFunction.MinBy
                 | ScalarFunction.MaxBy
@@ -328,13 +337,10 @@ module internal SchemaInference =
                     match args with
                     | value :: _ -> inferScalarType schema value
                     | [] -> LogicalType.Unknown
-                // A running total: integers of 8 and 16 bits are added as Int64.
+                // A running total has the type of a total.
                 | ScalarFunction.CumSum ->
                     match args with
-                    | value :: _ ->
-                        match inferScalarType schema value with
-                        | t when narrowIntegers.Contains t -> LogicalTypes.Int64
-                        | t -> t
+                    | value :: _ -> totalOf (inferScalarType schema value)
                     | [] -> LogicalType.Unknown
                 // A running product: every integer but UInt64 is multiplied as Int64.
                 | ScalarFunction.CumProd ->
@@ -421,17 +427,10 @@ module internal SchemaInference =
             | AggKind.Median -> LogicalTypes.Float64
             | AggKind.Std _
             | AggKind.Var _ -> LogicalTypes.Float64
-            // Integers of 8 and 16 bits are added as Int64, booleans counted; a total of decimals may have any number of
-            // digits before the point.
             | AggKind.Sum
             | AggKind.SumOrNull ->
                 match innerOpt with
-                | Some inner ->
-                    match inferScalarType schema inner with
-                    | t when narrowIntegers.Contains t -> LogicalTypes.Int64
-                    | t when t = LogicalTypes.Boolean -> LogicalTypes.UInt32
-                    | LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type as d) when not digits -> LogicalTypes.decimalOf 38 d.Scale
-                    | t -> t
+                | Some inner -> totalOf (inferScalarType schema inner)
                 | None -> LogicalType.Unknown
             | AggKind.Min
             | AggKind.Max
@@ -453,7 +452,7 @@ module internal SchemaInference =
                     | element -> element
                 | None -> LogicalType.Unknown
 
-        | ScalarExpr.Window(inner, _, _)
+        | ScalarExpr.Window(inner, _, _, _)
         | ScalarExpr.SortBy(inner, _) -> inferScalarType schema inner
 
         // The null of one branch has the type of the other.

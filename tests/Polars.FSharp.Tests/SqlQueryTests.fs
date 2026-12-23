@@ -23,7 +23,12 @@ module SqlQueryTests =
         c.Register("stock", table "stock" [ "s_id", LogicalTypes.Int64; "qty", LogicalTypes.Int64 ])
         c :> ISqlCatalog
 
-    let private translate text = SqlQueries.translate catalog true text
+    /// The plan as an engine without window frames lowers it, other forms in their place (WindowFrames).
+    let private translate text =
+        let sql = SqlQueries.translate catalog true false text
+        { sql with Plan = Passes.WindowFrames.expand sql.Plan }
+    /// The plan as the IR has it.
+    let private translated text = SqlQueries.translate catalog true true text
 
     let private fails (text: string) =
         Assert.Throws<SqlException>(fun () -> translate text |> ignore)
@@ -323,6 +328,57 @@ module SqlQueryTests =
         Assert.StartsWith("A RANGE frame with an offset needs a number, a date or a timestamp", (fails "SELECT sum(s_id) OVER (ORDER BY s_name RANGE 1 PRECEDING) AS c FROM store").Message)
         Assert.StartsWith("lag() needs ORDER BY", (fails "SELECT lag(ss_qty) OVER () AS c FROM sales").Message)
         Assert.StartsWith("lead() needs OVER", (fails "SELECT lead(ss_qty) AS c FROM sales").Message)
+
+    [<Fact>]
+    let ``Windows keep their frames for an engine that runs them`` () =
+        let window (text: string) =
+            let plan = (translated $"SELECT {text} AS c FROM sales").Plan
+            Assert.Empty(joinsOf plan)
+            let rec found (e: ScalarExpr) =
+                match e with
+                | ScalarExpr.Window _ -> [ e ]
+                | _ -> ScalarExprOps.children e |> List.collect found
+            match nodes plan |> List.ofSeq |> List.collect LogicalPlanOps.expressionsOf |> List.collect found with
+            | [ ScalarExpr.Window(e, partition, orders, frame) ] -> e, partition.Length, orders.Length, frame
+            | other -> failwithf "unexpected %A" other
+        let frame over =
+            let _, _, _, frame = window $"sum(ss_qty) OVER ({over})"
+            frame
+        Assert.Equal(WindowFrame.Partition, frame "")
+        Assert.Equal(WindowFrame.Partition, frame "ORDER BY ss_item ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")
+        Assert.Equal(WindowFrame.Between(FrameUnit.Range, None, Some 0L), frame "ORDER BY ss_item")
+        Assert.Equal(WindowFrame.Between(FrameUnit.Rows, None, Some 0L), frame "ORDER BY ss_item ROWS UNBOUNDED PRECEDING")
+        Assert.Equal(WindowFrame.Between(FrameUnit.Groups, Some -2L, Some 1L), frame "ORDER BY ss_item GROUPS BETWEEN 2 PRECEDING AND 1 FOLLOWING")
+        // A decimal key's distance in its last place.
+        Assert.Equal(WindowFrame.Between(FrameUnit.Range, Some -150L, None), frame "ORDER BY ss_price RANGE BETWEEN 1.5 PRECEDING AND UNBOUNDED FOLLOWING")
+        // An aggregate over the whole partition reads no order; no partition is all rows.
+        match window "sum(ss_qty) OVER (ORDER BY ss_item ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)" with
+        | ScalarExpr.Aggregation(AggKind.SumOrNull, _, _), 0, 0, WindowFrame.Partition -> ()
+        | other -> failwithf "unexpected %A" other
+        match window "rank() OVER (PARTITION BY ss_store ORDER BY ss_item DESC, ss_qty)" with
+        | ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Min, None), [], _), 1, 2, WindowFrame.Partition -> ()
+        | other -> failwithf "unexpected %A" other
+        match window "lead(ss_qty, 2 IGNORE NULLS) OVER (ORDER BY ss_item)" with
+        | ScalarExpr.Function(ScalarFunction.ShiftNonNull, [ _; ScalarExpr.Literal(LiteralValue.Int64 -2L) ], _), 0, 1, WindowFrame.Partition -> ()
+        | other -> failwithf "unexpected %A" other
+        // What has no other form is refused only for an engine without frames.
+        for text in
+            [ "stddev(ss_qty) OVER (ORDER BY ss_item)"
+              "first_value(ss_qty) OVER (ORDER BY ss_item RANGE BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING)" ] do
+            window text |> ignore
+            Assert.Contains("is not supported", (fails $"SELECT {text} AS c FROM sales").Message)
+        // As text: the frame as SQL writes it.
+        let shown = LogicalPlanOps.formatPlan (translated "SELECT sum(ss_qty) OVER (PARTITION BY ss_store ORDER BY ss_item ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS c FROM sales").Plan
+        Assert.Contains("ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", shown)
+
+    /// The parts of a comparison with ALL read the same rows: a window in them is computed once.
+    [<Fact>]
+    let ``ALL over a correlated window computes it once`` () =
+        for frame in [ ""; "ROWS UNBOUNDED PRECEDING" ] do
+            let plan = (translated $"SELECT s_id FROM store WHERE s_id > ALL (SELECT sum(ss_qty) OVER (ORDER BY ss_item {frame}) FROM sales WHERE ss_store = s_id)").Plan
+            let windows =
+                nodes plan |> List.collect LogicalPlanOps.expressionsOf |> List.filter ScalarExprOps.containsWindow
+            Assert.Single windows |> ignore
 
     [<Fact>]
     let ``VALUES gives rows of columns col0, col1 in the type their values meet in`` () =

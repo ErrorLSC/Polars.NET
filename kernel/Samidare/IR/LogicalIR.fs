@@ -583,7 +583,14 @@ type ScalarFunction =
 
     // --- Window & Series ---
     | Shift
+    /// The value of the n-th row before this one (after it for a negative n) whose value is not null, in the order of
+    /// the window it stands in; null where there are fewer. The arguments are the value and n, a literal; 0 is the row's
+    /// own value. SQL's lag and lead with IGNORE NULLS.
+    | ShiftNonNull
     | Diff of nullBehavior: NullBehavior
+    /// The rank of a value among those of the rows (arguments: the value, and whether the greatest is first), null for a
+    /// null, which does not count. Without arguments, the rank of the row in the order of the window it stands in, whose
+    /// nulls rank where the order puts them: SQL's rank, dense_rank and row_number.
     | Rank of method: RankMethod * seed: uint64 option
     /// An aggregate (the first argument) over a frame of rows by an index (the second, an Int64 column ascending in
     /// the window's order): for each row, the aggregate over the rows of its partition whose index lies in
@@ -867,6 +874,7 @@ type ScalarFunction =
         | ScalarFunction.StructJsonEncode -> "struct_json_encode"
         | ScalarFunction.StrJsonDecode _ -> "str_json_decode"
         | ScalarFunction.Shift -> "shift"
+        | ScalarFunction.ShiftNonNull -> "shift_non_null"
         | ScalarFunction.Diff _ -> "diff"
         | ScalarFunction.Rank _ -> "rank"
         | ScalarFunction.RollingWindow _ -> "rolling_window"
@@ -1056,6 +1064,7 @@ type ScalarFunction =
         | "struct_json_encode" -> ScalarFunction.StructJsonEncode
         | "str_json_decode" -> raise (NotSupportedException "str_json_decode carries its target schema and cannot be created from a function name.")
         | "shift" -> ScalarFunction.Shift
+        | "shift_non_null" -> ScalarFunction.ShiftNonNull
         | "diff" -> ScalarFunction.Diff NullBehavior.Ignore
         | "rank" -> ScalarFunction.Rank(RankMethod.Average, None)
         | "pct_change" -> ScalarFunction.PctChange
@@ -1134,6 +1143,28 @@ type EnumConversion =
     /// Whether an enum is one of its members (`Enum.IsDefined`): a boolean.
     | IsDefined
 
+/// What the ends of a window's frame are counted in. Peers are rows the window's order leaves tied: all rows of the
+/// partition without an order.
+[<RequireQualifiedAccess>]
+type FrameUnit =
+    /// Rows, in the window's order.
+    | Rows
+    /// Groups of peers, in the window's order.
+    | Groups
+    /// Values of the window's one order key: an integer's, a decimal's in its last place, a date's in days, a timestamp's
+    /// in its unit. A null's peers are the nulls, whatever the distance. The distance 0 is the row's peers, and needs
+    /// neither one key nor a key of numbers.
+    | Range
+
+/// The rows of a row's partition that the aggregates of a window read (SEMANTICS.md, Frames).
+[<RequireQualifiedAccess>]
+type WindowFrame =
+    /// All of them.
+    | Partition
+    /// Those from `start` to `finish`, both with it, as distances from the row in the direction of the window's order
+    /// (negative before it, 0 the row itself or its peers); None is the partition's end on that side.
+    | Between of unit: FrameUnit * start: int64 option * finish: int64 option
+
 /// Pure symbolic scalar and column expression tree
 type [<RequireQualifiedAccess>] ScalarExpr =
     | Column of name: string
@@ -1143,7 +1174,10 @@ type [<RequireQualifiedAccess>] ScalarExpr =
     | Cast of expr: ScalarExpr * targetType: LogicalType * isStrict: bool
     | Function of func: ScalarFunction * args: ScalarExpr list * returnType: LogicalType
     | Aggregation of kind: AggKind * expr: ScalarExpr option * isDistinct: bool
-    | Window of expr: ScalarExpr * partitionBy: ScalarExpr list * orderBy: SortOrder list
+    /// `expr` over the rows of each row's partition (all rows without `partitionBy`), in the order `orderBy` gives them.
+    /// Its aggregates read the rows of `frame`; functions of the order (ranks, shifts, cumulative ones) read the
+    /// partition, and stand in a window of the Partition frame alone.
+    | Window of expr: ScalarExpr * partitionBy: ScalarExpr list * orderBy: SortOrder list * frame: WindowFrame
     | SortBy of expr: ScalarExpr * by: SortOrder list
     | Conditional of test: ScalarExpr * ifTrue: ScalarExpr * ifFalse: ScalarExpr
     | Coalesce of exprs: ScalarExpr list

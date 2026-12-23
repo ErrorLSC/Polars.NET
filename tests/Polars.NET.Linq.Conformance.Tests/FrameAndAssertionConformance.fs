@@ -5,6 +5,8 @@ module Polars.NET.Linq.Conformance.Tests.FrameAndAssertionConformance
 
 open System
 open Xunit
+open Polars.NET.Core.Enums
+open Polars.NET.Core.Wrappers
 open Kaminari.Samidare.IR
 open Polars.NET.Core.Linq.Backend
 
@@ -29,7 +31,7 @@ let ``A filter above a window does not change the window values`` () =
     let windowed =
         project (t.Scan rows) [
             "Id", col "Id"
-            "s", ScalarExpr.Window(agg AggKind.Sum (col "V"), [ col "G" ], [])
+            "s", ScalarExpr.Window(agg AggKind.Sum (col "V"), [ col "G" ], [], WindowFrame.Partition)
         ]
     Conformance.rowsInOrder t (filter windowed (bin BinaryOp.NotEq (col "Id") (i64 2L))) [ [ 1L; 40L ]; [ 3L; 60L ]; [ 4L; 60L ] ]
 
@@ -44,7 +46,7 @@ let ``ForwardFill over a cumulative maximum skips nulls in the window's order`` 
         [| { Id = 1L; G = 1L; O = 3L; V = n 5L }; { Id = 2L; G = 1L; O = 1L; V = nul }; { Id = 3L; G = 1L; O = 2L; V = n 7L }
            { Id = 4L; G = 1L; O = 4L; V = nul }; { Id = 5L; G = 2L; O = 1L; V = n 2L }; { Id = 6L; G = 2L; O = 2L; V = nul } |]
     let running = fn ScalarFunction.ForwardFill [ fn ScalarFunction.CumMax [ col "V"; bool false ] ]
-    let plan = project (t.Scan data) [ "Id", col "Id"; "m", ScalarExpr.Window(running, [ col "G" ], [ asc (col "O") ]) ]
+    let plan = project (t.Scan data) [ "Id", col "Id"; "m", ScalarExpr.Window(running, [ col "G" ], [ asc (col "O") ], WindowFrame.Partition) ]
     Conformance.rowsInOrder t plan [ [ 1L; 7L ]; [ 2L; null ]; [ 3L; 7L ]; [ 4L; 7L ]; [ 5L; 2L ]; [ 6L; 2L ] ]
 
 /// RollingWindow(offset, length) aggregates, for each row, the rows of its partition whose index lies in
@@ -57,7 +59,7 @@ let ``RollingWindow aggregates the rows of a frame by an index`` () =
         [| { Id = 1L; G = 1L; O = 1L; V = n 1L }; { Id = 2L; G = 1L; O = 2L; V = n 2L }; { Id = 3L; G = 1L; O = 2L; V = nul }
            { Id = 4L; G = 1L; O = 4L; V = n 8L }; { Id = 5L; G = 2L; O = 1L; V = n 16L }; { Id = 6L; G = 2L; O = 9L; V = nul } |]
     // The frame [O - 1, O]: offset -2, length 2.
-    let framed (aggregate: ScalarExpr) = ScalarExpr.Window(fn (ScalarFunction.RollingWindow(-2L, 2L)) [ aggregate; col "O" ], [ col "G" ], [ asc (col "O") ])
+    let framed (aggregate: ScalarExpr) = ScalarExpr.Window(fn (ScalarFunction.RollingWindow(-2L, 2L)) [ aggregate; col "O" ], [ col "G" ], [ asc (col "O") ], WindowFrame.Partition)
     let plan = project (t.Scan data) [ "Id", col "Id"; "s", framed (agg AggKind.Sum (col "V")); "n", framed len; "m", framed (agg AggKind.Max (col "V")) ]
     Conformance.rowsInAnyOrder t plan
         [ [ 1L; 1L; 1L; 1L ]; [ 2L; 3L; 3L; 2L ]; [ 3L; 3L; 3L; 2L ]; [ 4L; 8L; 1L; 8L ]; [ 5L; 16L; 1L; 16L ]; [ 6L; 0L; 1L; null ] ]
@@ -145,5 +147,34 @@ let ``Functions of no declared type are of the engine's types`` () =
             "text", fn ScalarFunction.ConcatString [ str ""; col "S"; col "S" ]
         ]
     let expected = PolarsPhysicalLowerer.SchemaOfLazyFrame(PolarsPhysicalLowerer.LowerPlan(t.Sources, plan)).Fields
+    let actual = (SchemaInference.inferPlanSchema plan).Fields
+    Assert.Equal<(string * string) list>([ for f in expected -> f.Name, f.DataType.Display ], [ for f in actual -> f.Name, f.DataType.Display ])
+
+type BMV = { Id: int64; B: Nullable<bool>; M: decimal; I8: sbyte; V: int; X: double }
+
+/// Totals, running or over a frame, have the type of a total, whatever they add: 38 digits for decimals, a count's for
+/// booleans. The types are those of the columns the engine computes (its plan gives a running total its values' digits).
+[<Fact>]
+let ``Running totals and aggregates over frames have a total's type`` () =
+    let t = Tables()
+    let rows = [| for id in 1L .. 4L -> { Id = id; B = Nullable(id % 2L = 0L); M = 1.5m; I8 = 3y; V = 4; X = 0.5 } |]
+    let columns = [ "B"; "M"; "I8"; "V"; "X" ]
+    let framed (kind: AggKind) unit start finish c = ScalarExpr.Window(agg kind (col c), [], [ asc (col "Id") ], WindowFrame.Between(unit, start, finish))
+    let plan =
+        project (t.Scan rows) [
+            for c in columns do
+                "running_" + c, fn ScalarFunction.CumSum [ col c; bool false ]
+                for name, unit, start, finish in
+                    [ "rows", FrameUnit.Rows, None, Some 0L; "moved", FrameUnit.Rows, None, Some -1L; "peers", FrameUnit.Range, None, Some 0L
+                      "groups", FrameUnit.Groups, None, Some -1L; "bounded", FrameUnit.Rows, Some -1L, Some 0L ] do
+                    for kind, aggregate in [ "total", AggKind.SumOrNull; "sum", AggKind.Sum; "count", AggKind.Count; "last", AggKind.Last ] do
+                        if (name, kind) <> ("groups", "last") then $"{name}_{kind}_{c}", framed aggregate unit start finish c
+            for c in [ "M"; "I8"; "V"; "X" ] do
+                "mean_" + c, framed AggKind.Mean FrameUnit.Rows None (Some 0L) c
+                "least_" + c, framed AggKind.MinNanLargest FrameUnit.Range None (Some 0L) c
+            "shifted", ScalarExpr.Window(fn ScalarFunction.ShiftNonNull [ col "M"; i64 2L ], [], [ asc (col "Id") ], WindowFrame.Partition)
+        ]
+    use collected = PolarsWrapper.LazyCollect(PolarsPhysicalLowerer.LowerPlan(t.Sources, plan), PlEngine.Auto)
+    let expected = PolarsPhysicalLowerer.SchemaOfLazyFrame(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame collected)).Fields
     let actual = (SchemaInference.inferPlanSchema plan).Fields
     Assert.Equal<(string * string) list>([ for f in expected -> f.Name, f.DataType.Display ], [ for f in actual -> f.Name, f.DataType.Display ])

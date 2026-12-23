@@ -372,7 +372,7 @@ module internal GroupStages =
         let row, group = CompilationScope.Current.FreshName "row", CompilationScope.Current.FreshName "group"
         let ascending column = { SortOrder.Expr = ScalarExpr.Column column; Descending = false; NullsLast = false }
         let ofGroup (value: ScalarExpr) (orders: SortOrder list) =
-            ScalarExpr.Cast(ScalarExpr.Window(value, [ ScalarExpr.Column group ], orders), LogicalTypes.Int64, false)
+            ScalarExpr.Cast(ScalarExpr.Window(value, [ ScalarExpr.Column group ], orders, WindowFrame.Partition), LogicalTypes.Int64, false)
         let count = ofGroup (ScalarExpr.Aggregation(AggKind.Len, None, false)) []
         // `run` are the keys of the last OrderBy and its ThenBys, `ties` the order of the rows before it; `placed`, the column
         // of the rows' places in their group in that order, when a Take or Skip computed them (a filter keeps them in order).
@@ -432,7 +432,7 @@ module internal GroupStages =
             // A group is known by its first row: the groups come in that order.
             let numbered = LogicalPlan.WithRowIndex(plan, row, Some 0u)
             let grouped =
-                LogicalPlan.WithColumns(numbered, [ group, ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Min, Some(ScalarExpr.Column row), false), keys, []) ])
+                LogicalPlan.WithColumns(numbered, [ group, ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Min, Some(ScalarExpr.Column row), false), keys, [], WindowFrame.Partition) ])
             apply grouped [] [ ascending row ] None None operators)
 
     /// A lambda over a group and one of its rows as a lambda over the row alone, which gives the group's key. None when it
@@ -598,7 +598,7 @@ module internal GroupStages =
                             |> Option.bind (fun body -> AggTranslator.tryTranslateAggWithScalarColAndScope value.Parameters.[0].Name scalarColumn element rowShape body "")
                             |> Option.map (ScalarExprOps.substitute (fun column -> keys |> List.indexed |> List.tryPick (fun (i, key) -> if column = keyColumn i then Some key else None)))
                             |> Option.bind (fun s -> if (ScalarExprOps.tryEnumUnderlyingType value.ReturnType).IsSome then Some s else ScalarExprOps.tryTranslateCast value.ReturnType s)
-                            |> Option.map (fun s -> name, ScalarExpr.Window(s, keys, [])))
+                            |> Option.map (fun s -> name, ScalarExpr.Window(s, keys, [], WindowFrame.Partition)))
                     if values |> List.forall Option.isSome then Some(LogicalPlan.WithColumns(state.Plan, values |> List.map Option.get)) else None)
         // After the selection the rows no longer have the values of their group, nor do whole rows.
         let compile (plan: LogicalPlan) (selection: LambdaExpression option) (stages: LinqStage list) =

@@ -24,6 +24,7 @@ module CommonSubplanSharingTests =
             member _.IsRegexPatternSupported _ = true
             member _.IsDateTextSupported(_, _) = true
             member _.SupportsAssertions = true
+            member _.RunsWindowFrames = true
             member _.SharesRepeatedSubplanItself subplan = sharesItself subplan
             member _.IsEngineAssembly _ = false }
 

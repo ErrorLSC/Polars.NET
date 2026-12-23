@@ -380,6 +380,24 @@ module internal LogicalPlanOps =
         | EnumConversion.Ordered -> "ORDERED"
         | EnumConversion.IsDefined -> "ISDEFINED"
 
+    /// A window's frame as SQL writes it, a RANGE distance in the units of its key; nothing for the whole partition.
+    let private formatFrame (frame: WindowFrame) : string =
+        match frame with
+        | WindowFrame.Partition -> ""
+        | WindowFrame.Between(unit, start, finish) ->
+            let name =
+                match unit with
+                | FrameUnit.Rows -> "ROWS"
+                | FrameUnit.Groups -> "GROUPS"
+                | FrameUnit.Range -> "RANGE"
+            let bound (side: string) (distance: int64 option) =
+                match distance with
+                | None -> "UNBOUNDED " + side
+                | Some 0L -> "CURRENT ROW"
+                | Some n when n < 0L -> $"{-n} PRECEDING"
+                | Some n -> $"{n} FOLLOWING"
+            " " + name + " BETWEEN " + bound "PRECEDING" start + " AND " + bound "FOLLOWING" finish
+
     let private boolText (value: bool) : string = if value then "true" else "false"
     let private nameList (names: string list) : string = "[" + (names |> List.map (fun n -> "\"" + n + "\"") |> String.concat "; ") + "]"
     let private optional (text: 'T -> string) (value: 'T option) : string =
@@ -474,14 +492,14 @@ module internal LogicalPlanOps =
                 | None -> "*"
             $"{aggregationName kind}({innerStr})"
 
-        | ScalarExpr.Window(inner, partitionBy, orderBy) ->
+        | ScalarExpr.Window(inner, partitionBy, orderBy, frame) ->
             let partStr =
                 if partitionBy.IsEmpty then ""
                 else " PARTITION BY " + (partitionBy |> List.map formatScalar |> String.concat ", ")
             let orderStr =
                 if orderBy.IsEmpty then ""
                 else " ORDER BY " + (orderBy |> List.map (fun o -> formatScalar o.Expr + (if o.Descending then " DESC" else " ASC")) |> String.concat ", ")
-            $"{formatScalar inner} OVER ({partStr}{orderStr})"
+            $"{formatScalar inner} OVER ({partStr}{orderStr}{formatFrame frame})"
 
         | ScalarExpr.SortBy(inner, orderBy) ->
             let orderStr =

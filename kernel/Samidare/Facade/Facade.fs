@@ -38,6 +38,19 @@ type IrOps =
 /// The optimizer's passes and entry points for C# callers (part of Samidare's facade; see IrOps).
 [<AbstractClass; Sealed>]
 type PlanOptimizer =
+    /// The plan with its windows in forms an engine without window frames runs (WindowFrames): the same plan where it has
+    /// none to change. Fails with NotSupportedException where a window has no such form.
+    static member ExpandWindowFrames(plan: LogicalPlan) : LogicalPlan =
+        let expanded = WindowFrames.expand plan
+        if obj.ReferenceEquals(expanded, plan) then plan
+        else
+            // The joins it wrote keep an order only where somebody reads it.
+            GroupOrderRelaxation.applyCollectingUnorderedJoins
+                Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
+                Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
+                expanded
+            |> fst
+
     /// Enum conversions resolved in a plan: every IR plan goes through this before a backend lowers it.
     static member ResolveEnums(plan: LogicalPlan) : LogicalPlan = EnumResolution.resolvePlan plan
 
@@ -392,7 +405,7 @@ type SqlFrontend =
     static member Plan(catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string) : struct (LogicalPlan * SourceBinding array) =
         // Each pass infers schemas of the nodes it meets: once per node for the whole translation, as a LINQ compile does.
         use _schemas = PlanSchemaCache.Enter()
-        let sql = Kaminari.Samidare.Sql.SqlQueries.translate catalog backend.SupportsAssertions text
+        let sql = Kaminari.Samidare.Sql.SqlQueries.translate catalog backend.SupportsAssertions backend.RunsWindowFrames text
         // The frontend shares a common table expression's plan among its references; their filters move down to it
         // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
         // shared plan is filtered by what its references read. What decorrelation wrote twice, to join it by row

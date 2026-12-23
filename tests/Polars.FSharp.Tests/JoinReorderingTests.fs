@@ -300,14 +300,14 @@ module JoinReorderingTests =
 
     [<Fact>]
     let ``A window reading order inside partitions frees groups covered by its partition and the sort`` () =
-        let shift = ScalarExpr.Window(col "s", [ col "p" ], [])
+        let shift = ScalarExpr.Window(col "s", [ col "p" ], [], WindowFrame.Partition)
         let plan = LogicalPlan.WithColumns(LogicalPlan.Sort(groups, [ asc "y" ]), [ ("prev", shift) ])
         let outer = LogicalPlan.Sort(plan, [ asc "p"; asc "y" ])
         Assert.Equal<bool list>([ false ], groupFlags (Kaminari.Samidare.IR.Passes.GroupOrderRelaxation.apply outer))
 
     [<Fact>]
     let ``A partition that does not cover the keys keeps the group order`` () =
-        let shift = ScalarExpr.Window(col "s", [ col "y" ], [])
+        let shift = ScalarExpr.Window(col "s", [ col "y" ], [], WindowFrame.Partition)
         let plan = LogicalPlan.WithColumns(LogicalPlan.Sort(groups, [ asc "y" ]), [ ("prev", shift) ])
         let outer = LogicalPlan.Sort(plan, [ asc "y" ])
         Assert.Equal<bool list>([ true ], groupFlags (Kaminari.Samidare.IR.Passes.GroupOrderRelaxation.apply outer))

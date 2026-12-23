@@ -17,7 +17,7 @@ module PredicatePushdownTests =
     let private join how l r =
         LogicalPlan.Join(l, r, [ col "k" ], [ col "rk" ], how, None, JoinKeyCoalescing.Default, false, true)
     let private sum = ScalarExpr.Aggregation(AggKind.Sum, Some(col "v"), false)
-    let private windowed = ScalarExpr.Window(sum, [ col "k" ], [])
+    let private windowed = ScalarExpr.Window(sum, [ col "k" ], [], WindowFrame.Partition)
 
     [<Fact>]
     let ``An inner join takes a predicate down the side that has its columns`` () =

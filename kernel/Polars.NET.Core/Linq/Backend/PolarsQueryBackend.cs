@@ -28,6 +28,9 @@ internal sealed class PolarsQueryBackend : IQueryBackend
     // leaves them in the engine too.
     public bool SupportsAssertions => true;
 
+    // Windows order by one direction and hold cumulative functions, ranks of values and frames by an index alone.
+    public bool RunsWindowFrames => false;
+
     // A row-indexed query read twice is how a correlated EXISTS is decorrelated: one selective outer query, whose
     // filters do the work. Polars finds this repeat itself and still pushes the filters into the scans, which it does
     // not do beneath an explicit cache.

@@ -709,11 +709,12 @@ module internal EnumResolution =
                 ScalarExpr.Function(by, [ inner'; valueOfNames mapping innerType inner' ], innerType)
             | _ -> ScalarExpr.Aggregation(kind, Some inner', distinct)
         | ScalarExpr.Aggregation(kind, inner, distinct) -> ScalarExpr.Aggregation(kind, inner |> Option.map resolve, distinct)
-        | ScalarExpr.Window(inner, partitionBy, orderBy) ->
+        | ScalarExpr.Window(inner, partitionBy, orderBy, frame) ->
             ScalarExpr.Window(
                 resolve inner,
                 partitionBy |> List.map resolve,
-                orderBy |> List.map (fun o -> { o with Expr = resolve o.Expr })
+                orderBy |> List.map (fun o -> { o with Expr = resolve o.Expr }),
+                frame
             )
         | ScalarExpr.SortBy(inner, orderBy) ->
             ScalarExpr.SortBy(resolve inner, orderBy |> List.map (fun o -> { o with Expr = resolve o.Expr }))

@@ -111,6 +111,8 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
         int register = e switch
         {
             ScalarExpr.Literal l => Literal(l.value, e, node),
+            // Refused whole: what is inside is over its rows, not these.
+            ScalarExpr.Window => None,
             _ when Constant.Of(e) is { } constant => ConstantOf(constant, e, node),
             ScalarExpr.Conditional x => Conditional(x, node),
             ScalarExpr.Coalesce x when Lower(e) is not { } => Coalesce(x, node),

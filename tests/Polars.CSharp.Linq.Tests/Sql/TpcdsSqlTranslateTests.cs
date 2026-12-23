@@ -26,7 +26,7 @@ public class TpcdsSqlTranslateTests
     [MemberData(nameof(TpcdsSqlParseTests.Queries), MemberType = typeof(TpcdsSqlParseTests))]
     public void Query_translates_to_an_IR_plan(int n)
     {
-        var plan = SqlQueries.translate(Catalog.Value, true, TpcdsSqlParseTests.Text(n));
+        var plan = SqlQueries.translate(Catalog.Value, true, false, TpcdsSqlParseTests.Text(n));
         Assert.NotEmpty(plan.Columns);
     }
 

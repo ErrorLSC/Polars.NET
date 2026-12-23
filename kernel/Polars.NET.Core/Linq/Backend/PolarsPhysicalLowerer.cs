@@ -987,7 +987,8 @@ internal static class PolarsPhysicalLowerer
         var hinted = ScanFilterHints.apply(sources, plan);
         try
         {
-            return LowerNode(hinted, shared, plan);
+            // The engine has no frames: windows are lowered in the functions it has.
+            return LowerNode(hinted, shared, PlanOptimizer.ExpandWindowFrames(plan));
         }
         finally
         {

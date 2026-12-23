@@ -187,7 +187,7 @@ internal static class PolarsScalarLowerer
     private static ExprHandle[] LowerAll(IEnumerable<ScalarExpr> exprs) => [.. exprs.Select(Lower)];
 
     /// <summary>
-    /// The argument of an aggregate or a sequence function (a filter, a slice, a list, …), which the IR reads as a value
+    /// The argument of an aggregate, of a sequence function (a filter, a slice, a list, …), a shift or a cumulative function, which the IR reads as a value
     /// per row (SEMANTICS.md, Aggregates read a value per row). The engine keeps an expression that reads no column one
     /// value long, so such a one is repeated to the length of its context: the group, the window's partition, the frame.
     /// </summary>
@@ -541,8 +541,10 @@ internal static class PolarsScalarLowerer
 
     private static ExprHandle LowerWindow(ScalarExpr.Window w)
     {
+        if (!w.frame.IsPartition) throw new InvalidOperationException("[Polars.NET.Linq Bug] a window with a frame reached the engine (WindowFrames).");
         var inner = Lower(w.expr);
-        var partitions = LowerAll(w.partitionBy);
+        // The engine's window needs a partition or an order: all rows are those of one value.
+        var partitions = w.partitionBy.IsEmpty ? [PolarsWrapper.Lit(true)] : LowerAll(w.partitionBy);
         // The engine orders a window by its keys in one direction, nulls at one end: keys in mixed directions or null
         // placements are each replaced by its dense rank in its own direction, nulls at its own end.
         IReadOnlyList<SortOrder> orderBy = w.orderBy;
@@ -929,7 +931,7 @@ internal static class PolarsScalarLowerer
             }
 
             // Window & Extensions
-            case ({ IsShift: true }, [var a, var b]): return PolarsWrapper.Shift(L(a), L(b));
+            case ({ IsShift: true }, [var a, var b]): return PolarsWrapper.Shift(LowerPerRow(a), L(b));
             // The engine's rolling groups: the window (index + offset, index + offset + length] of an integer index.
             case (ScalarFunction.RollingWindow rolling, [var aggregate, ScalarExpr.Column index]):
                 return PolarsWrapper.ExprRolling(L(aggregate), PolarsWrapper.Col(index.name), $"{rolling.length}i", $"{rolling.offset}i", PlClosedInterval.Right);
@@ -939,17 +941,17 @@ internal static class PolarsScalarLowerer
             case ({ IsPctChange: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Int64 n }]): return PolarsWrapper.PctChange(L(a), n.Item);
             case (ScalarFunction.Interpolate interpolate, [var a]): return PolarsWrapper.Interpolate(L(a), PolarsVocabulary.InterpolationMethod(interpolate.method));
             case ({ IsInterpolateBy: true }, [var a, var b]): return PolarsWrapper.InterpolateBy(L(a), L(b));
-            case ({ IsCumSum: true }, [var a]): return PolarsWrapper.CumSum(L(a), false);
-            case ({ IsCumSum: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumSum(L(a), reverse.Item);
-            case ({ IsCumMin: true }, [var a]): return PolarsWrapper.CumMin(L(a), false);
-            case ({ IsCumMin: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumMin(L(a), reverse.Item);
-            case ({ IsCumMax: true }, [var a]): return PolarsWrapper.CumMax(L(a), false);
-            case ({ IsForwardFill: true }, [var a]): return PolarsWrapper.FillNullWithStrategy(L(a), PlFillNullStrategy.Forward, null);
-            case ({ IsCumMax: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumMax(L(a), reverse.Item);
-            case ({ IsCumProd: true }, [var a]): return PolarsWrapper.CumProd(L(a), false);
-            case ({ IsCumProd: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumProd(L(a), reverse.Item);
-            case ({ IsCumCount: true }, [var a]): return PolarsWrapper.CumCount(L(a), false);
-            case ({ IsCumCount: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumCount(L(a), reverse.Item);
+            case ({ IsCumSum: true }, [var a]): return PolarsWrapper.CumSum(LowerPerRow(a), false);
+            case ({ IsCumSum: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumSum(LowerPerRow(a), reverse.Item);
+            case ({ IsCumMin: true }, [var a]): return PolarsWrapper.CumMin(LowerPerRow(a), false);
+            case ({ IsCumMin: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumMin(LowerPerRow(a), reverse.Item);
+            case ({ IsCumMax: true }, [var a]): return PolarsWrapper.CumMax(LowerPerRow(a), false);
+            case ({ IsForwardFill: true }, [var a]): return PolarsWrapper.FillNullWithStrategy(LowerPerRow(a), PlFillNullStrategy.Forward, null);
+            case ({ IsCumMax: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumMax(LowerPerRow(a), reverse.Item);
+            case ({ IsCumProd: true }, [var a]): return PolarsWrapper.CumProd(LowerPerRow(a), false);
+            case ({ IsCumProd: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumProd(LowerPerRow(a), reverse.Item);
+            case ({ IsCumCount: true }, [var a]): return PolarsWrapper.CumCount(LowerPerRow(a), false);
+            case ({ IsCumCount: true }, [var a, ScalarExpr.Literal { value: LiteralValue.Bool reverse }]): return PolarsWrapper.CumCount(LowerPerRow(a), reverse.Item);
             case ({ IsRegexEscape: true }, [var a]): return PolarsWrapper.StrEscapeRegex(L(a));
             case ({ IsHead: true }, [var a, var b]): return PolarsWrapper.StrHead(L(a), L(b));
             case ({ IsTail: true }, [var a, var b]): return PolarsWrapper.StrTail(L(a), L(b));

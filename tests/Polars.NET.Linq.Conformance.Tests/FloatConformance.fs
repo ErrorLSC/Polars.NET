@@ -67,7 +67,7 @@ let ``MinNanLargest and MaxNanLargest order NaN above every number`` () =
     let odd = ScalarExpr.Binary(BinaryOp.Modulo, col "Id", i64 2L)
     Conformance.rowsInOrder t (LogicalPlan.GroupBy(scan, [ odd ], [ "min", sqlMin (col "Y"); "max", sqlMax (col "Y") ], None, true))
         [ [ 1L; nan; nan ]; [ 0L; 1.0; 2.0 ] ]
-    Conformance.rowsInOrder t (project scan [ "Id", col "Id"; "w", ScalarExpr.Window(sqlMin (col "X"), [ odd ], []) ])
+    Conformance.rowsInOrder t (project scan [ "Id", col "Id"; "w", ScalarExpr.Window(sqlMin (col "X"), [ odd ], [], WindowFrame.Partition) ])
         [ [ 1L; 1.0 ]; [ 2L; nan ]; [ 3L; 1.0 ]; [ 4L; nan ] ]
 
 type RCX = { R: string; C: string; X: Nullable<float> }

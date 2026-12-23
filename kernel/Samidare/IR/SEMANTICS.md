@@ -328,21 +328,74 @@ skipped.
 that computes them. A `Filter` above that node never changes their values, so predicate pushdown must not
 move a filter below it.
 
-**Order within a window.** A window's `orderBy` orders each partition; rows tied on it come in an order the backend
-chooses (an engine's sort within a window need not be stable), so a frontend that needs their input order among ties
-makes the row number the last key. Likewise `Rank` with `Ordinal` numbers tied rows in an order the backend chooses,
-and `Random` at random. `Rank` with `Average`, `Min`, `Max` or `Dense` gives tied rows one rank, so its value does not
-depend on the input's order: a window of it reads no order (`GroupOrderRelaxation` frees the order beneath it).
+**Windows.** `Window(e, partitionBy, orderBy, frame)` gives each row the value of `e` over the rows of its partition: those
+whose `partitionBy` values equal its own, as grouping keys are equal (all rows without `partitionBy`), in the order of
+`orderBy`, or in the input's without one. In `e`
 
-**Frames.** `RollingWindow(offset, length)` aggregates, for each row, the rows of its window partition whose index
+- an aggregate reads the rows of the row's frame, and skips nulls as everywhere: SQL's running `SUM` is a `SumOrNull` over
+  the rows from the partition's start to the row;
+- a function of the rows (a rank, a shift, a cumulative function) reads the whole partition. Its window has the `Partition`
+  frame;
+- everything else reads the row itself.
+
+An aggregate in a window is none of the node's rows: a `Project` of windows gives a row for each of its input's.
+
+**Order within a window.** Rows tied on `orderBy` come in an order the backend chooses, so a frontend that needs their input
+order among ties makes the row number the last key. Rows tied on it are *peers*; without `orderBy` all rows of a partition
+are. Whatever treats peers alike (`Groups` and `Range` frames of aggregates that read no order, `Rank` but for `Ordinal`)
+does not depend on the input's order: a window of it reads none (`GroupOrderRelaxation` frees the order beneath it).
+
+**Frames.** `Partition` is the whole partition. `Between(unit, start, finish)` holds the rows from `start` to `finish`, both
+with it. An end is a distance from the row in the direction of the window's order: negative before it, positive after it,
+`None` the partition's end on that side. A frame past the partition's ends holds the rows inside it; one without rows gives
+an aggregate over none (`Len` and `Count` 0, `First` null). The distances count
+
+- `Rows`: rows, 0 the row itself;
+- `Groups`: groups of peers, 0 the row's;
+- `Range`: values of the window's one order key, 0 the row's peers. The units are those of the key's type: an integer's, a
+  decimal's in its last place, a date's in days, a timestamp's in its unit. A key plus a distance does not wrap. A
+  descending key counts downwards. A null is no distance away from a value: the frame of a null key holds the nulls,
+  whatever its distances, and that of a value holds the nulls only where it has no end on their side. Floating keys and
+  several keys have peers and no distances but 0.
+
+`First` and `Last` over a frame are the values of its first and last rows, whichever of several peers the backend puts there.
+
+**Ranks.** `Rank` without arguments is the row's in the window's order, from 1: with `Min`, `Max` and `Average` by the number
+of rows before its peers, with `Dense` by the number of groups of peers, with `Ordinal` the row's number (without `orderBy`
+in the input's order). Null keys rank where the order puts them, as other keys do. `Rank` with `[value; descending]` ranks
+the values that are not null among each other, NaN above every number, and is null for a null; it reads no window order.
+`Ordinal` numbers tied rows in an order the backend chooses, and `Random` ranks them at random.
+
+**Shifts.** `Shift [value; n]` is the value `n` rows before the row in the partition's order (after it for a negative `n`),
+null outside the partition. `ShiftNonNull [value; n]` counts only the rows whose value is not null: the n-th such value
+before the row, null where there are fewer; with `n` 0 it is the row's own value.
+
+**Cumulative functions.** `CumSum`, `CumMin`, `CumMax`, `CumProd` and `CumCount` give each row a value over the rows up to it (from it on
+with a second argument of true). They are the public API's functions; a running aggregate of SQL is an aggregate over a frame.
+
+- `CumCount` counts the values that are not null, and is never null.
+- The others are null where their input is, and go on after it. `ForwardFill` is the last value that is not null at or
+  before the row.
+- `CumMin` and `CumMax` pass over NaN once a number was seen: NaN only while every value so far is. Booleans too are
+  ordered: false before true.
+- `CumSum` has the type of a `Sum`: 38 digits for decimals, `UInt32` for booleans.
+
+**Frames by an index.** `RollingWindow(offset, length)` aggregates, for each row, the rows of its window partition whose index
 (an Int64 column ascending in the window's order) lies in `(index + offset, index + offset + length]`: rows with
-equal indexes share their frames (SQL's RANGE peers), and a frame reaching past the partition's ends holds the
-rows inside it (none: the aggregate over no values).
+equal indexes share their frames, and a frame reaching past the partition's ends holds the rows inside it (none: the
+aggregate over no values). `WindowFrames` writes frames bounded at both ends with it.
+
+**Engines without frames.** A backend that says so (`IBackendCapabilities.RunsWindowFrames`) runs every window in functions it
+has: as it lowers a plan, which the passes read with its windows, `WindowFrames.expand` replaces frames, ranks by the window's order and `ShiftNonNull` by cumulative functions, ranks
+of values, `RollingWindow` and groupings of the peers joined back. The values are the same, but for `Range` distances
+of keys of 2^62 or more (a decimal's in its last place; a nanosecond timestamp from 2116 on), which these forms do not
+hold. What has no such form (a
+running `Median`, distinct aggregates over a frame) is refused by name, by the SQL front end as the query is bound.
 
 **Order-reading aggregates.** `First`, `Last`, `FirstNonNull`, `LastNonNull` and `List` read their input's order, so a pass must keep every order
 guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free aggregates.
 
-**Aggregates read a value per row.** The argument of an aggregate, or of a function over a sequence (`Filter`,
+**Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
 reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
 
@@ -358,7 +411,7 @@ reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.
 - `First` and `Last` take the first and the last row's value, null or not; `FirstNonNull` and `LastNonNull` (SQL's
   `first_value` / `last_value` `IGNORE NULLS`) the first and the last non-null value, null when there is none.
 - `Std` / `Var` with ddof d are null with at most d values.
-- A `Project` whose projections all aggregate yields exactly one row, even over no input rows. A `GroupBy`
+- A `Project` whose projections all aggregate (outside windows) yields exactly one row, even over no input rows. A `GroupBy`
   over no rows yields no rows, and a `GroupingSets` level with an empty key subset still yields its one
   grand-total row.
 

@@ -127,7 +127,7 @@ module SemiJoinReductionTests =
 
     [<Fact>]
     let ``A filter reading other rows stops the reduction`` () =
-        let ranked = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Window(col "f_v", [ col "f_t" ], []), ScalarExpr.Literal(LiteralValue.Int32 1))
+        let ranked = ScalarExpr.Binary(BinaryOp.Eq, ScalarExpr.Window(col "f_v", [ col "f_t" ], [], WindowFrame.Partition), ScalarExpr.Literal(LiteralValue.Int32 1))
         let plan = inner (LogicalPlan.Filter(inner facts returns "f_k" "r_k", ranked)) selective "f_k" "d_k"
 
         Assert.Equal(plan, SemiJoinReduction.apply sources plan)
@@ -346,7 +346,7 @@ module SemiJoinReductionTests =
         let names = outerKeys |> List.mapi (fun i _ -> $"__semi_key{i}")
         join JoinKind.Semi nullsEqual input (LogicalPlan.Project(outer, List.zip names outerKeys)) (keys |> List.map col) names
 
-    let private rankOver keys = ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.CumCount, [ col "f_v"; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32), keys |> List.map col, [])
+    let private rankOver keys = ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.CumCount, [ col "f_v"; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32), keys |> List.map col, [], WindowFrame.Partition)
     let private byValue : SortOrder list = [ { Expr = col "f_v"; Descending = false; NullsLast = false } ]
 
     let private firstOfEach keys copies input =
@@ -373,6 +373,21 @@ module SemiJoinReductionTests =
         let keys = [ col "d_k"; col "d_a" ]
         let expected = join JoinKind.Inner true selective (ranked (filteredBy true selective keys facts [ "f_k"; "f_t" ])) keys [ "f_k"; "f_t" ]
         Assert.Equal(expected, SemiJoinReduction.apply sources (join JoinKind.Inner true selective (ranked facts) keys [ "f_k"; "f_t" ]))
+
+    /// A frame holds rows of the partition alone. The engine without frames writes the window as a grouping joined back, which
+    /// reads the rows twice: it must see the reduced ones.
+    [<Fact>]
+    let ``Rows of a window with a frame by the key are filtered beneath it, also in the form without frames`` () =
+        let running input =
+            LogicalPlan.WithColumns(input, [ "total", ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.SumOrNull, Some(col "f_v"), false), [ col "f_k" ], byValue, WindowFrame.Between(FrameUnit.Range, None, Some 0L)) ])
+        let reduced = SemiJoinReduction.apply sources (join JoinKind.Inner false selective (running facts) [ col "d_k" ] [ "f_k" ])
+        Assert.Equal(join JoinKind.Inner false selective (running (filteredBy false selective [ col "d_k" ] facts [ "f_k" ])) [ col "d_k" ] [ "f_k" ], reduced)
+        let rec scansUnreduced (plan: LogicalPlan) =
+            match plan with
+            | LogicalPlan.Join(_, _, _, _, JoinKind.Semi, _, _, _, _) -> 0
+            | LogicalPlan.Scan _ when plan = facts -> 1
+            | _ -> LogicalPlanOps.getInputs plan |> List.sumBy scansUnreduced
+        Assert.Equal(0, scansUnreduced (WindowFrames.expand reduced))
 
     [<Fact>]
     let ``Rows ranked by one key of two are left alone`` () =

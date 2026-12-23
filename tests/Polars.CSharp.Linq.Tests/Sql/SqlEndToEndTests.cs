@@ -13,7 +13,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 [Trait("Category", "Sql")]
 public class SqlEndToEndTests
 {
-    /// Two tables written as Parquet by DuckDB, read by both sides.
+    /// Tables written as Parquet by DuckDB, read by both sides.
     internal static readonly Lazy<(string Dir, ISqlCatalog Catalog)> Data = new(() =>
     {
         var dir = Directory.CreateTempSubdirectory("sql-e2e-").FullName;
@@ -33,6 +33,9 @@ public class SqlEndToEndTests
                 CREATE TABLE u AS SELECT * FROM (VALUES (1, 'one'), (2, 'two'), (NULL, 'none'), (2, 'deux')) v(k, label);
                 COPY t TO '{dir}/t.parquet' (FORMAT parquet);
                 COPY u TO '{dir}/u.parquet' (FORMAT parquet);
+                COPY (SELECT * FROM (VALUES
+                    ('2020-01-01 10:00:00'::TIMESTAMP_NS, 1), ('2020-01-01 11:30:00'::TIMESTAMP_NS, 2), (NULL, 4), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 8), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 16)
+                ) w(ts, v)) TO '{dir}/n.parquet' (FORMAT parquet);
                 """;
             command.ExecuteNonQuery();
         }
@@ -229,6 +232,21 @@ public class SqlEndToEndTests
     [InlineData("SELECT p, i, first_value(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) AS a, first_value(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS b, last_value(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) AS c, last_value(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 2 PRECEDING) AS e, first_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS f, first_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) AS h, last_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS j, last_value(s IGNORE NULLS) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING) AS l FROM (VALUES ('a', 1, 1, 10, 'p'), ('a', 2, 1, NULL, NULL), ('a', 3, 2, NULL, 'q'), ('a', 4, 2, 30, NULL), ('a', 5, NULL, NULL, 'r'), ('a', 6, 4, 60, NULL), ('a', 7, 4, NULL, NULL), (NULL, 1, 1, NULL, NULL), (NULL, 2, 3, 5, 'z'), ('b', 1, NULL, NULL, NULL), ('b', 2, 3, NULL, NULL)) v(p, i, k, x, s) ORDER BY p, i")]
     [InlineData("SELECT p, i, first_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, last_value(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS b, first_value(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS c, last_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) AS e, first_value(s) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 2 FOLLOWING AND UNBOUNDED FOLLOWING) AS f, last_value(x) OVER (ORDER BY p, i DESC ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) AS h, first_value(x) OVER (ORDER BY p, i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS j, last_value(s IGNORE NULLS) OVER (ORDER BY p, i ROWS BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING) AS l FROM (VALUES ('a', 1, 1, 10, 'p'), ('a', 2, 1, NULL, NULL), ('a', 3, 2, NULL, 'q'), ('a', 4, 2, 30, NULL), ('a', 5, NULL, NULL, 'r'), ('a', 6, 4, 60, NULL), ('a', 7, 4, NULL, NULL), (NULL, 1, 1, NULL, NULL), (NULL, 2, 3, 5, 'z'), ('b', 1, NULL, NULL, NULL), ('b', 2, 3, NULL, NULL)) v(p, i, k, x, s) ORDER BY p, i")]
     [InlineData("SELECT p, k, x, first_value(x) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a, last_value(x) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS b, first_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS c, last_value(x IGNORE NULLS) OVER (PARTITION BY p ORDER BY k DESC RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS e, first_value(x) OVER (ORDER BY k NULLS LAST GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS f, last_value(x IGNORE NULLS) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS h FROM (VALUES ('a', 1, 10), ('a', 1, 10), ('a', 2, NULL), ('a', 3, 30), ('a', NULL, 40), ('a', 4, NULL), ('a', 4, NULL), ('b', 5, NULL), ('b', 6, 60), (NULL, 9, 7)) v(p, k, x) ORDER BY p, k, x")]
+    // RANGE frames away from the row: a null key's holds the nulls, whatever the offsets; from peers to peers, the frame
+    // needs neither one key nor numbers.
+    [InlineData("SELECT g, o, sum(o) OVER (ORDER BY k RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS a, count(*) OVER (PARTITION BY g ORDER BY k DESC NULLS LAST RANGE BETWEEN 1 FOLLOWING AND 3 FOLLOWING) AS b, max(x) OVER (ORDER BY k NULLS LAST RANGE BETWEEN 3 PRECEDING AND 2 PRECEDING) AS c, sum(o) OVER (ORDER BY g, k RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS e, count(*) OVER (ORDER BY s RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS f FROM t ORDER BY g, o")]
+    // A constant has a value on each row.
+    [InlineData("SELECT g, o, count(1) OVER (ORDER BY g, o ROWS UNBOUNDED PRECEDING) AS a, sum(1) OVER (PARTITION BY g ORDER BY o ROWS UNBOUNDED PRECEDING) AS b, count(1) OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) AS c, last_value(7) OVER (ORDER BY g, o ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS d, lag(7) OVER (ORDER BY g, o) AS e, lag(7, 1, 0) OVER (ORDER BY g, o) AS f, lag(7, 2 IGNORE NULLS) OVER (ORDER BY g, o) AS h, sum(2) OVER (ORDER BY k) AS i, max(3) OVER (ORDER BY g, o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS j FROM t ORDER BY g, o")]
+    // Distances of nanosecond timestamps, whose numbers are large; null keys beside them.
+    [InlineData("SELECT v, count(*) OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL 2 HOUR FOLLOWING) AS a, sum(v) OVER (ORDER BY ts DESC RANGE BETWEEN INTERVAL 90 MINUTE PRECEDING AND UNBOUNDED FOLLOWING) AS b, sum(v) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 90 MINUTE PRECEDING AND CURRENT ROW) AS c FROM n ORDER BY v")]
+    [InlineData("SELECT g, o FROM t WHERE o > ALL (SELECT sum(a.k) OVER (ORDER BY a.o) FROM t a WHERE a.g = t.k) ORDER BY g, o")]
+    // Windows in a correlated subquery run over each outer row's rows; over aggregates without GROUP BY, over their one row.
+    [InlineData("SELECT g, o, (SELECT max(r) FROM (SELECT sum(a.o) OVER (ORDER BY a.g, a.o ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r FROM t a WHERE a.g <= t.g) b) AS v, (SELECT sum(r) FROM (SELECT dense_rank() OVER (ORDER BY a.k DESC) AS r FROM t a WHERE a.g <= t.g) b) AS w FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT max(r) FROM (SELECT sum(a.o) OVER (ORDER BY a.k) AS r FROM t a WHERE a.g <= t.g) b) AS v FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o, (SELECT max(r) FROM (SELECT count(*) OVER () + sum(a.o) OVER (PARTITION BY a.k) AS r FROM t a WHERE a.g <= t.g) b) AS v, (SELECT count(*) FROM (SELECT count(*) OVER () AS r FROM t a WHERE a.g = t.g) b WHERE r > 1) AS w FROM t ORDER BY g, o")]
+    [InlineData("SELECT g, o FROM t WHERE o IN (SELECT row_number() OVER (ORDER BY a.g, a.o) FROM t a WHERE a.g = t.g AND a.o > 1) ORDER BY g, o")]
+    [InlineData("SELECT g, o, o IN (SELECT dense_rank() OVER (ORDER BY a.k) FROM t a WHERE a.g = t.g) AS i, g NOT IN (SELECT count(*) OVER (ORDER BY u.k) FROM u) AS j FROM t ORDER BY g, o")]
+    [InlineData("SELECT sum(sum(o)) OVER (ORDER BY sum(g)) AS a, rank() OVER (ORDER BY sum(o)) AS b, lag(sum(o)) OVER (ORDER BY sum(g)) AS c, count(*) OVER () AS d FROM t")]
     // A subquery in a subquery, reading the row around it, the one two levels out, or both.
     [InlineData("SELECT g, o FROM t WHERE EXISTS (SELECT 1 FROM t a WHERE a.k = t.g AND EXISTS (SELECT 1 FROM u WHERE u.k = a.g AND u.k >= t.o)) ORDER BY g, o")]
     [InlineData("SELECT g, o FROM t WHERE NOT EXISTS (SELECT 1 FROM t a WHERE a.g = t.g AND NOT EXISTS (SELECT 1 FROM u WHERE u.k = a.o AND u.k <> t.o)) ORDER BY g, o")]

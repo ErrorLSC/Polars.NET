@@ -91,14 +91,15 @@ module internal GroupOrderRelaxation =
             let parts = exprs |> List.map orderReadingPartitions
             if parts |> List.forall Option.isSome then Some(parts |> List.collect Option.get) else None
         match expr with
-        | ScalarExpr.Window(inner, partitionBy, _) ->
+        | ScalarExpr.Window(inner, partitionBy, _, frame) ->
             let columns =
                 partitionBy
                 |> List.choose (function
                     | ScalarExpr.Column name -> Some name
                     | _ -> None)
             if partitionBy.IsEmpty || columns.Length <> partitionBy.Length then None
-            elif isOrderFreeAggregate false inner || isOrderFreeRank inner then Some []
+            // Which rows a frame of rows holds depends on the order of those the window's leaves tied.
+            elif (match frame with WindowFrame.Between(FrameUnit.Rows, _, _) -> false | _ -> isOrderFreeAggregate false inner || isOrderFreeRank inner) then Some []
             else Some [ Set.ofList columns ]
         | ScalarExpr.Column _
         | ScalarExpr.Literal _ -> Some []

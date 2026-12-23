@@ -395,7 +395,7 @@ let ``Windows and frame functions read each outer row's rows apart`` () =
     let running p = LogicalPlan.WithColumns(p, [ "r", fn ScalarFunction.CumSum [ col "Day"; bool false ] ])
     sums true "r" running [ 4L; 5L; 0L; 2L; 0L ]
     sums false "r" running [ 6L; 20L; 33L; 33L; 33L ]
-    let total p = LogicalPlan.WithColumns(p, [ "w", ScalarExpr.Window(agg AggKind.Sum (col "OrderId"), [ col "Day" ], []) ])
+    let total p = LogicalPlan.WithColumns(p, [ "w", ScalarExpr.Window(agg AggKind.Sum (col "OrderId"), [ col "Day" ], [], WindowFrame.Partition) ])
     sums true "w" total [ 3L; 7L; 0L; 6L; 0L ]
     sums false "w" total [ 27L; 43L; 47L; 47L; 47L ]
     // A filter over other rows: the rows of more than a third of their own count.

@@ -30,7 +30,7 @@ type internal SqlJoinCore =
       Filters: ScalarExpr list }
 
 /// One translation's state: the text (for errors), the catalog, the sources read, fresh names, subquery scopes.
-type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool) =
+type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAssertions: bool, runsWindowFrames: bool) =
     let sources = ResizeArray<SourceBinding>()
     let slots = Dictionary<ILogicalTableSource, int>(HashIdentity.Reference)
     let mutable names = 0
@@ -38,6 +38,9 @@ type internal SqlTranslation(text: string, catalog: ISqlCatalog, supportsAsserti
     let mutable shared = 0
     member _.Text = text
     member _.SupportsAssertions = supportsAssertions
+
+    /// Why the engine does not run a window (see SqlBinder.WindowRefusal): one without frames, what has no other form.
+    member _.WindowRefusal(window: ScalarExpr) = if runsWindowFrames then None else Passes.WindowFrames.refusal window
 
     /// An id for a common table expression's shared plan.
     member _.NextShared() =
@@ -385,149 +388,6 @@ module internal SqlQueries =
                     | _ -> t.JoinCores.[key] <- ResizeArray [ core ]
         | _ -> ()
 
-    /// The plan with the values of window aggregates over RANGE frames (`SqlRangeWindow`) as columns: the source grouped
-    /// by partition and order keys, one row per group of peers with the aggregates' values over it; each aggregate's
-    /// running value over those rows in the window's order (the keys are unique within a partition, so a row's running
-    /// value is its peers' as well); for GROUPS offsets moved by groups, for RANGE offsets taken at the last group of
-    /// peers in reach (an as-of join of the groups with themselves); joined back by the keys, nulls matching. A window's
-    /// value is its expression over the running aggregates (an average is the running sum over the running count).
-    let private rangeWindows (t: SqlTranslation) (source: LogicalPlan) (ranges: (string * SqlRangeWindow) list) : LogicalPlan =
-        match ranges with
-        | [] -> source
-        | _ ->
-            let shared = LogicalPlan.Shared(t.NextShared(), source)
-            let schema = SchemaInference.inferPlanSchema source
-            ranges
-            |> List.fold
-                (fun plan (name, r) ->
-                    let partition = r.Partition |> List.map (fun p -> t.Fresh "part", p)
-                    let orders = r.Orders |> List.map (fun o -> t.Fresh "peer", o)
-                    let keys = (partition |> List.map fst) @ (orders |> List.map fst)
-                    let keyColumns = keys |> List.map (fun k -> k, col k)
-                    let over = if partition.IsEmpty then [ ScalarExpr.Literal(LiteralValue.Bool true) ] else partition |> List.map (fst >> col)
-                    let peerOrder = orders |> List.map (fun (n, o) -> { o with Expr = col n })
-                    let window (e: ScalarExpr) = ScalarExpr.Window(e, over, peerOrder)
-                    let partials = ResizeArray<string * ScalarExpr>()
-                    // Each running aggregate over the groups of peers: its column, its value and whether it counts (0
-                    // over no rows, where the others are null).
-                    let runs = ResizeArray<string * ScalarExpr * bool>()
-                    let run (partial: ScalarExpr) (counts: bool) (value: ScalarExpr -> ScalarExpr) =
-                        let column = t.Fresh "peers"
-                        partials.Add((column, partial))
-                        let name = t.Fresh "run"
-                        runs.Add((name, value (col column), counts))
-                        col name
-                    let running (cumulative: ScalarFunction) (aggregate: ScalarExpr) (counts: bool) =
-                        let t =
-                            match aggregate with
-                            | ScalarExpr.Aggregation(_, Some argument, _) -> SchemaInference.inferScalarType schema argument
-                            | _ -> LogicalTypes.Int64
-                        run aggregate counts (fun c -> SqlExpressions.runningValue cumulative t c window)
-                    let rec overPeers (e: ScalarExpr) =
-                        match e with
-                        | ScalarExpr.Aggregation((AggKind.Len | AggKind.Count), _, _) -> running ScalarFunction.CumSum e true
-                        | ScalarExpr.Aggregation((AggKind.Sum | AggKind.SumOrNull), _, _) -> running ScalarFunction.CumSum e false
-                        | ScalarExpr.Aggregation((AggKind.Min | AggKind.MinNanLargest), _, _) -> running ScalarFunction.CumMin e false
-                        | ScalarExpr.Aggregation((AggKind.Max | AggKind.MaxNanLargest), _, _) -> running ScalarFunction.CumMax e false
-                        // last_value over the default frame: the current row's last peer, its peers' last value; with
-                        // IGNORE NULLS the last non-null value of the peers so far.
-                        | ScalarExpr.Aggregation(AggKind.Last, _, _) -> run e false id
-                        | ScalarExpr.Aggregation(AggKind.LastNonNull, _, _) ->
-                            run e false (fun c -> window (ScalarExpr.Function(ScalarFunction.ForwardFill, [ c ], LogicalType.Unknown)))
-                        | ScalarExpr.Aggregation(AggKind.Mean, argument, _) ->
-                            let sum = running ScalarFunction.CumSum (ScalarExpr.Aggregation(AggKind.SumOrNull, argument, false)) false
-                            let count = running ScalarFunction.CumSum (ScalarExpr.Aggregation(AggKind.Count, argument, false)) true
-                            ScalarExpr.Binary(BinaryOp.Divide, ScalarExpr.Cast(sum, LogicalTypes.Float64, false), ScalarExpr.Cast(count, LogicalTypes.Float64, false))
-                        | ScalarExpr.Aggregation _ -> invalidOp "an aggregate without a running value"
-                        | _ -> ScalarExprOps.mapChildren overPeers e
-                    let value = overPeers r.Value
-                    let peers =
-                        LogicalPlan.GroupBy(
-                            shared,
-                            (partition |> List.map (fun (n, p) -> ScalarExpr.Alias(p, n))) @ (orders |> List.map (fun (n, o) -> ScalarExpr.Alias(o.Expr, n))),
-                            List.ofSeq partials,
-                            None,
-                            false)
-                    let running = LogicalPlan.Project(peers, keyColumns @ (runs |> Seq.map (fun (n, v, _) -> n, v) |> List.ofSeq))
-                    // Over no rows (a frame before the partition's start or out of reach) a count is 0.
-                    let counted (counts: bool) (e: ScalarExpr) =
-                        if counts then ScalarExpr.Function(ScalarFunction.FillNull, [ e; lit (LiteralValue.Int64 0L) ], LogicalTypes.Int64) else e
-                    let framed =
-                        match r.Shift, r.Reach with
-                        | 0L, None -> running
-                        // GROUPS: the running values `shift` groups later (past the end the last one) or earlier.
-                        | shift, None ->
-                            // Past the partition's end (where a test that is never null, moved alike, is null) the last
-                            // group's value: a partition of few groups may lie past its end on every group.
-                            let marker = ScalarExpr.Unary(UnaryOp.IsNull, col keys.Head)
-                            let outside =
-                                ScalarExpr.Unary(UnaryOp.IsNull, window (ScalarExpr.Function(ScalarFunction.Shift, [ marker; lit (LiteralValue.Int64 -shift) ], LogicalType.Unknown)))
-                            let moved (n: string, _, counts) =
-                                let shifted = window (ScalarExpr.Function(ScalarFunction.Shift, [ col n; lit (LiteralValue.Int64 -shift) ], LogicalType.Unknown))
-                                let value =
-                                    if shift > 0L then ScalarExpr.Conditional(outside, window (ScalarExpr.Aggregation(AggKind.Last, Some(col n), false)), shifted)
-                                    else shifted
-                                n, counted counts value
-                            LogicalPlan.Project(running, keyColumns @ (runs |> Seq.map moved |> List.ofSeq))
-                        // RANGE: the running values of the last group whose index is at most the current one's plus
-                        // `reach` (a null key's own: nulls sit at ±2^60, beyond every reach), in its partition: an
-                        // as-of join of the groups, sorted by the index, with themselves. The engine's as-of join
-                        // matches no null partition key, so partitions are matched by their dense rank.
-                        | _, Some reach ->
-                            let index = col (fst orders.Head)
-                            let partitionId = t.Fresh "partition"
-                            let identified =
-                                let id =
-                                    match partition with
-                                    | [] -> lit (LiteralValue.Int64 0L)
-                                    | parts ->
-                                        let key =
-                                            match parts with
-                                            | [ (n, _) ] -> col n
-                                            | several -> ScalarExpr.Function(ScalarFunction.AsStruct, several |> List.map (fst >> col), LogicalType.Unknown)
-                                        let dense = ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Dense, None), [ key; lit (LiteralValue.Bool false) ], LogicalTypes.UInt32)
-                                        ScalarExpr.Function(ScalarFunction.FillNull, [ ScalarExpr.Cast(dense, LogicalTypes.Int64, false); lit (LiteralValue.Int64 0L) ], LogicalTypes.Int64)
-                                let withId = LogicalPlan.WithColumns(running, [ partitionId, id ])
-                                LogicalPlan.Shared(t.NextShared(), LogicalPlan.Sort(withId, [ { Expr = index; Descending = false; NullsLast = false } ]))
-                            let probe = t.Fresh "probe"
-                            let sentinel = lit (LiteralValue.Int64(1L <<< 60))
-                            let isNullKey = ScalarExpr.Binary(BinaryOp.GtEq, ScalarExpr.Unary(UnaryOp.Abs, index), sentinel)
-                            let reached = ScalarExpr.Conditional(isNullKey, index, ScalarExpr.Binary(BinaryOp.Add, index, lit (LiteralValue.Int64 reach)))
-                            let left = LogicalPlan.Project(identified, keyColumns @ [ partitionId, col partitionId; probe, reached ])
-                            let renamed = runs |> Seq.map (fun (n, _, counts) -> n, t.Fresh "reached", counts) |> List.ofSeq
-                            let rightId = t.Fresh "partition"
-                            let rightIndex = t.Fresh "index"
-                            let right =
-                                LogicalPlan.Project(
-                                    identified,
-                                    [ rightId, col partitionId; rightIndex, index ] @ (renamed |> List.map (fun (n, r, _) -> r, col n)))
-                            let joined =
-                                LogicalPlan.JoinAsOf(
-                                    left,
-                                    right,
-                                    { LeftOn = col probe
-                                      RightOn = col rightIndex
-                                      LeftBy = [ col partitionId ]
-                                      RightBy = [ col rightId ]
-                                      Strategy = AsofStrategy.Backward
-                                      Tolerance = None
-                                      AllowEq = true
-                                      CheckSorted = false
-                                      Suffix = None
-                                      Coalesce = JoinKeyCoalescing.KeepBoth })
-                            LogicalPlan.Project(joined, keyColumns @ (renamed |> List.map (fun (n, r, counts) -> n, counted counts (col r))))
-                    let values = LogicalPlan.Project(framed, keyColumns @ [ name, value ])
-                    LogicalPlan.Join(
-                        plan,
-                        values,
-                        r.Partition @ (r.Orders |> List.map (fun o -> o.Expr)),
-                        keys |> List.map col,
-                        JoinKind.Left,
-                        None,
-                        JoinKeyCoalescing.KeepBoth,
-                        true, true))
-                shared
-
     let rec bindQuery (t: SqlTranslation) (env: SqlEnvironment) (q: SqlQuery) : SqlBound =
         if q.Recursive then fail t q.Span "WITH RECURSIVE is not supported" None
         let env =
@@ -631,8 +491,7 @@ module internal SqlQueries =
               WindowsRefused = Some "in VALUES"
               Subquery = subquery t env
               NextScope = t.NextScope
-              RangeWindow = (fun _ -> invalidOp "windows are refused here")
-              Staged = fun _ -> invalidOp "windows are refused here" }
+              WindowRefusal = t.WindowRefusal }
         let bound = rows |> List.map (List.map (SqlExpressions.bind binder))
         let types =
             List.init width (fun i ->
@@ -662,8 +521,7 @@ module internal SqlQueries =
                   WindowsRefused = Some "in the ORDER BY of a set operation"
                   Subquery = subquery t env
                   NextScope = t.NextScope
-                  RangeWindow = (fun _ -> invalidOp "windows are refused here")
-                  Staged = fun _ -> invalidOp "windows are refused here" }
+                  WindowRefusal = t.WindowRefusal }
             let orders =
                 orderBy
                 |> List.map (fun item ->
@@ -848,8 +706,7 @@ module internal SqlQueries =
               WindowsRefused = Some where
               Subquery = subquery t env
               NextScope = t.NextScope
-              RangeWindow = (fun _ -> invalidOp "windows are refused here")
-              Staged = fun _ -> invalidOp "windows are refused here" }
+              WindowRefusal = t.WindowRefusal }
         let v = SqlExpressions.bind binder e
         match SqlTypes.classify v.Type with
         | SqlTypeClass.Boolean -> twoValuedInUnderOr v.Expr
@@ -1092,18 +949,6 @@ module internal SqlQueries =
         |> List.tryFind (fun (_, ns) -> ns.Length > 1)
         |> Option.iter (fun (_, ns) -> fail t ns.[1].Span $"The name {ns.[1].Text} is given to two tables in this FROM" (Some "Give one of them another alias."))
         let scope = { Relations = relations; Outer = env.Outer }
-        // Window aggregates over RANGE frames, each computed into a column of the items' input (`rangeWindows`).
-        let ranges = ResizeArray<string * SqlRangeWindow>()
-        let rangeWindow (r: SqlRangeWindow) =
-            let name = t.Fresh "range"
-            ranges.Add((name, r))
-            col name
-        // Columns the items' windows read (frames' indexes), computed below the items.
-        let stagedColumns = ResizeArray<string * ScalarExpr>()
-        let staged (e: ScalarExpr) =
-            let name = t.Fresh "frame"
-            stagedColumns.Add((name, e))
-            col name
         let binderFor aggregates windows =
             { Text = t.Text
               Scope = scope
@@ -1111,8 +956,7 @@ module internal SqlQueries =
               WindowsRefused = windows
               Subquery = subquery t env
               NextScope = t.NextScope
-              RangeWindow = rangeWindow
-              Staged = staged }
+              WindowRefusal = t.WindowRefusal }
         let where =
             s.Where
             |> Option.map (fun w ->
@@ -1315,17 +1159,16 @@ module internal SqlQueries =
             // in (the shape a scalar subquery's aggregate takes, which the Decorrelation pass reads).
             let inlined =
                 match keylessInline with
-                | Some writeIn when having.IsNone && ranges.Count = 0 && stagedColumns.Count = 0 ->
+                // A window reads the row the aggregates give.
+                | Some writeIn when having.IsNone && not (items |> List.exists (snd >> ScalarExprOps.containsWindow)) ->
                     let items = items |> List.map (fun (n, e) -> n, writeIn e)
-                    if items |> List.forall (snd >> ScalarExprOps.containsAggregation) then Some(LogicalPlan.Project(input, items)) else None
+                    if items |> List.forall (snd >> ScalarExprOps.aggregatesRows) then Some(LogicalPlan.Project(input, items)) else None
                 | _ -> None
             match inlined with
             | Some plan -> plan
             | None ->
                 let source = match grouped with Some g -> g input | None -> input
                 let source = match having with Some h -> LogicalPlan.Filter(source, h) | None -> source
-                let source = rangeWindows t source (List.ofSeq ranges)
-                let source = if stagedColumns.Count = 0 then source else LogicalPlan.WithColumns(source, List.ofSeq stagedColumns)
                 LogicalPlan.Project(source, items)
         let distinct = if s.Distinct then LogicalPlan.Distinct(projected, None, DistinctKeep.Any, false) else projected
         let sorted =
@@ -1384,10 +1227,11 @@ module internal SqlQueries =
             swap plan
 
     /// Translates a query to an IR plan: parsed, bound, its columns named as the query names them (a name given twice
-    /// takes `_1`, `_2` suffixes), its subqueries replaced by joins.
-    let translate (catalog: ISqlCatalog) (supportsAssertions: bool) (text: string) : SqlPlan =
+    /// takes `_1`, `_2` suffixes), its subqueries replaced by joins. For an engine that does not run window
+    /// frames, a window that has no other form is refused.
+    let translate (catalog: ISqlCatalog) (supportsAssertions: bool) (runsWindowFrames: bool) (text: string) : SqlPlan =
         let query = SqlParser.parseQuery SqlDialect.Standard text
-        let t = SqlTranslation(text, catalog, supportsAssertions)
+        let t = SqlTranslation(text, catalog, supportsAssertions, runsWindowFrames)
         let bound = bindQuery t { Ctes = []; Outer = None } query
         let seen = Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         let names =

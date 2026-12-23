@@ -59,12 +59,22 @@ module GroupOrderRelaxationTests =
     let ``A rank that gives ties one rank reads no order, an ordinal rank does`` () =
         let summedRanks (method: RankMethod) =
             let rank = ScalarExpr.Function(ScalarFunction.Rank(method, None), [ col "v"; ScalarExpr.Literal(LiteralValue.Bool false) ], LogicalTypes.UInt32)
-            let ranked = LogicalPlan.WithColumns(LogicalPlan.Sort(scan, [ asc "k"; asc "v" ]), [ "r", ScalarExpr.Window(rank, [ col "k" ], []) ])
+            let ranked = LogicalPlan.WithColumns(LogicalPlan.Sort(scan, [ asc "k"; asc "v" ]), [ "r", ScalarExpr.Window(rank, [ col "k" ], [], WindowFrame.Partition) ])
             LogicalPlan.Project(ranked, [ "total", ScalarExpr.Aggregation(AggKind.Sum, Some(col "r"), false) ])
         for method in [ RankMethod.Average; RankMethod.Min; RankMethod.Max; RankMethod.Dense ] do
             Assert.False(hasSort (GroupOrderRelaxation.apply (summedRanks method)), $"{method}")
         Assert.True(hasSort (GroupOrderRelaxation.apply (summedRanks RankMethod.Ordinal)))
         Assert.True(hasSort (GroupOrderRelaxation.apply (summedRanks RankMethod.Random)))
+
+    /// Which rows a frame of rows holds depends on the order of those tied; frames of peers hold them all.
+    [<Fact>]
+    let ``A frame of rows reads the order beneath it, frames of peers do not`` () =
+        let running unit =
+            let window = ScalarExpr.Window(sum, [ col "k" ], [ asc "v" ], WindowFrame.Between(unit, None, Some 0L))
+            LogicalPlan.Project(LogicalPlan.WithColumns(LogicalPlan.Sort(scan, [ asc "k"; asc "v" ]), [ "r", window ]), [ "total", ScalarExpr.Aggregation(AggKind.Sum, Some(col "r"), false) ])
+        Assert.True(hasSort (GroupOrderRelaxation.apply (running FrameUnit.Rows)))
+        Assert.False(hasSort (GroupOrderRelaxation.apply (running FrameUnit.Groups)))
+        Assert.False(hasSort (GroupOrderRelaxation.apply (running FrameUnit.Range)))
 
     [<Fact>]
     let ``Order-dependent aggregates and slices keep the order beneath them`` () =

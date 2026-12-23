@@ -20,6 +20,7 @@
     <Compile Include="AggregationConformance.fs" />
     <Compile Include="OrderingAndJoinConformance.fs" />
     <Compile Include="FrameAndAssertionConformance.fs" />
+    <Compile Include="WindowConformance.fs" />
     <Compile Include="ReshapeConformance.fs" />
     <Compile Include="DecimalConformance.fs" />
     <Compile Include="FloatConformance.fs" />

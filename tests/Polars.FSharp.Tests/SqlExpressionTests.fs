@@ -28,7 +28,7 @@ module SqlExpressionTests =
     let private noSubqueries: SqlBinder -> SqlQuery -> SqlSubquery = fun _ _ -> failwith "no subqueries here"
 
     let private binderOf (scope: SqlScope) text aggregates =
-        { Text = text; Scope = scope; Aggregates = aggregates; WindowsRefused = None; Subquery = noSubqueries; NextScope = (fun () -> failwith "no subqueries here"); RangeWindow = (fun _ -> failwith "no RANGE windows here"); Staged = (fun _ -> failwith "no staged columns here") }
+        { Text = text; Scope = scope; Aggregates = aggregates; WindowsRefused = None; Subquery = noSubqueries; NextScope = (fun () -> failwith "no subqueries here"); WindowRefusal = fun _ -> None }
 
     let private plainScope = { Relations = [ sales ]; Outer = None }
 
@@ -238,34 +238,29 @@ module SqlExpressionTests =
 
     [<Fact>]
     let ``Window functions rank, aggregate over partitions and run`` () =
-        // A key ranks as its dense rank in its own direction, a null at its end of the order (0 first, Int64.MaxValue last).
-        let denseKey column descending nullRank =
-            ScalarExpr.Function(
-                ScalarFunction.FillNull,
-                [ ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Dense, None), [ c column; lit (LiteralValue.Bool descending) ], LogicalTypes.UInt32), LogicalTypes.Int64, false)
-                  lit (LiteralValue.Int64 nullRank) ],
-                LogicalTypes.Int64)
+        // A rank is by the window's order: each key in its direction, nulls at its end of the order.
         match (bound "rank() OVER (PARTITION BY item ORDER BY qty DESC)").Expr with
-        | ScalarExpr.Cast(ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Min, None), [ key; ScalarExpr.Literal(LiteralValue.Bool false) ], _), [ ScalarExpr.Column "item#1" ], []), _, _) ->
-            Assert.Equal(denseKey "qty#1" true Int64.MaxValue, key)
+        | ScalarExpr.Cast(ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Min, None), [], _), [ ScalarExpr.Column "item#1" ], orders, WindowFrame.Partition), _, _) ->
+            Assert.Equal<SortOrder list>([ { Expr = c "qty#1"; Descending = true; NullsLast = true } ], orders)
         | other -> failwithf "unexpected %A" other
-        // Several keys, in their own directions: one struct of their dense ranks.
         match (bound "dense_rank() OVER (ORDER BY qty DESC, name NULLS LAST)").Expr with
-        | ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Dense, None), [ ScalarExpr.Function(ScalarFunction.AsStruct, fields, _); _ ], _), _, _) ->
-            Assert.Equal<ScalarExpr list>([ ScalarExpr.Alias(denseKey "qty#1" true Int64.MaxValue, "k0"); ScalarExpr.Alias(denseKey "name#1" false Int64.MaxValue, "k1") ], fields)
+        | ScalarExpr.Cast(ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Dense, None), [], _), [], orders, WindowFrame.Partition), _, _) ->
+            Assert.Equal<SortOrder list>([ { Expr = c "qty#1"; Descending = true; NullsLast = true }; { Expr = c "name#1"; Descending = false; NullsLast = true } ], orders)
         | other -> failwithf "unexpected %A" other
         let partitioned, _ = grouped "avg(sum(qty)) OVER (PARTITION BY item)"
         match partitioned.Expr with
-        | ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Mean, Some(ScalarExpr.Cast(ScalarExpr.Column "agg0", _, _)), false), [ ScalarExpr.Column "key0" ], []) -> ()
+        | ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.Mean, Some(ScalarExpr.Cast(ScalarExpr.Column "agg0", _, _)), false), [ ScalarExpr.Column "key0" ], [], WindowFrame.Partition) -> ()
         | other -> failwithf "unexpected %A" other
-        match (bound "sum(qty) OVER (PARTITION BY item ORDER BY sold ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)").Expr with
-        | ScalarExpr.Window(ScalarExpr.Function(ScalarFunction.ForwardFill, [ ScalarExpr.Function(ScalarFunction.CumSum, _, _) ], _), [ _ ], [ { Descending = false; NullsLast = false } ]) -> ()
-        | other -> failwithf "unexpected %A" other
-        // The default frame with ORDER BY (RANGE) goes to the query binder, which computes it by peers.
-        let mutable range = None
-        let ranged = { binderOf plainScope "sum(qty) OVER (ORDER BY sold)" (SqlAggregates.Refused "here") with RangeWindow = (fun r -> range <- Some r; ScalarExpr.Column "range") }
-        Assert.Equal(ScalarExpr.Column "range", (SqlExpressions.bind ranged (SqlParser.parseExpression SqlDialect.Standard "sum(qty) OVER (ORDER BY sold)")).Expr)
-        Assert.Equal(1, range.Value.Orders.Length)
+        let frameOf text =
+            match (bound text).Expr with
+            | ScalarExpr.Window(ScalarExpr.Aggregation(AggKind.SumOrNull, _, _), _, [ { Descending = false; NullsLast = false } ], frame) -> frame
+            | other -> failwithf "unexpected %A" other
+        Assert.Equal(
+            WindowFrame.Between(FrameUnit.Rows, None, Some 0L),
+            frameOf "sum(qty) OVER (PARTITION BY item ORDER BY sold ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
+        // The default frame with ORDER BY: RANGE up to the row's last peer.
+        Assert.Equal(WindowFrame.Between(FrameUnit.Range, None, Some 0L), frameOf "sum(qty) OVER (ORDER BY sold)")
+        Assert.Equal(WindowFrame.Between(FrameUnit.Range, Some -7L, Some 0L), frameOf "sum(qty) OVER (ORDER BY sold RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW)")
         let inWhere = { binderOf plainScope "rank() OVER (ORDER BY qty)" (SqlAggregates.Refused "in WHERE") with WindowsRefused = Some "in WHERE" }
         let e = Assert.Throws<SqlException>(fun () -> SqlExpressions.bind inWhere (SqlParser.parseExpression SqlDialect.Standard "rank() OVER (ORDER BY qty)") |> ignore)
         Assert.StartsWith("Window functions are not allowed in WHERE", e.Message)
