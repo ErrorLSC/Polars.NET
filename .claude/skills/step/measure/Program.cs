@@ -106,6 +106,7 @@ else if (args[1] is "li")
     Case("+ sum of charge", G(q1f, keys, cnt, ("a", A(AggKind.Sum, C("l_quantity"))), ("b", A(AggKind.Sum, C("l_extendedprice"))), ("c", A(AggKind.Sum, disc)), ("d", A(AggKind.Sum, charge))), src, n);
     Case("count of all", P(scan, ("n", A(AggKind.Len, null))), src, n);
     Case("sum of a decimal", P(scan, ("n", A(AggKind.Sum, C("l_quantity")))), src, n);
+    Case("fn: round l_extendedprice to 0", P(scan, ("x", ScalarExpr.NewFunction(ScalarFunction.NewRound(RoundMode.HalfAwayFromZero), ListModule.OfArray([C("l_extendedprice"), L(LiteralValue.NewInt32(0))]), LogicalType.Unknown))), src, n);
 }
 else
 {
@@ -120,6 +121,15 @@ else
         foreach (string k in (string[])["s0", "s2"]) Case($"rows {most + 1} %: {k}", P(kept, (k, C(k))), src, n);
     }
     foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Case($"group by {k}: len, sum, mean, max", G(scan, [C(k)], a), src, n);
+    ScalarExpr std = A(AggKind.NewStd(1), C("d1")), stdOfInt = A(AggKind.NewStd(1), ScalarExpr.NewCast(C("n1"), LogicalTypes.Float64, false));
+    foreach (string k in (string[])["sel", "n0", "i0"]) Case($"std by {k}: d1", G(scan, [C(k)], ("x", std)), src, n);
+    Case("std by n0: d1, n1, mean", G(scan, [C("n0")], ("x", std), ("y", stdOfInt), ("m", A(AggKind.Mean, C("d1")))), src, n);
+    Case("std of all: d1", P(scan, ("x", std)), src, n);
+    ScalarExpr Call(ScalarFunction f, LogicalType type, params ScalarExpr[] of) => ScalarExpr.NewFunction(f, ListModule.OfArray(of), type);
+    foreach (string k in (string[])["s0", "s2"]) Case($"fn: upper {k}", P(scan, ("x", Call(ScalarFunction.ToUpper, LogicalTypes.String, C(k)))), src, n);
+    foreach (string k in (string[])["s0", "s2"]) Case($"fn: concat store, {k}", P(scan, ("x", Call(ScalarFunction.ConcatString, LogicalTypes.String, L(LiteralValue.NewString("")), L(LiteralValue.NewString("store")), C(k)))), src, n);
+    Case("fn: concat s0, s1", P(scan, ("x", Call(ScalarFunction.ConcatString, LogicalTypes.String, L(LiteralValue.NewString("")), C("s0"), C("s1")))), src, n);
+    Case("fn: round d1 to 2", P(scan, ("x", Call(ScalarFunction.NewRound(RoundMode.HalfAwayFromZero), LogicalTypes.Float64, C("d1"), L(LiteralValue.NewInt32(2))))), src, n);
     foreach (string k in (string[])["n0", "i0", "s0"]) Case($"in order by {k}: len, sum, mean, max", LogicalPlan.NewGroupBy(scan, ListModule.OfArray([C(k)]), ListModule.OfSeq(a.Select(x => Tuple.Create(x.Item1, x.Item2))), FSharpOption<ScalarExpr>.None, true), src, n);
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);
     // By several sets of keys at once.
@@ -154,6 +164,7 @@ else
     Window("sum of all", W(sum, []));
     foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Window($"sum over {k}", W(sum, [k]));
     Window("sum over n0, sel", W(sum, ["n0", "sel"]));
+    foreach (string k in (string[])["n0", "i0"]) Window($"std over {k}", W(std, [k]));
     Window("sum, mean, max over n0", W(sum, ["n0"]), W(A(AggKind.Mean, C("d1")), ["n0"]), W(A(AggKind.Max, C("d2")), ["n0"]));
     Window("sum, mean, max over i0", W(sum, ["i0"]), W(A(AggKind.Mean, C("d1")), ["i0"]), W(A(AggKind.Max, C("d2")), ["i0"]));
     foreach (string k in (string[])["n0", "i0"]) Window($"row number over {k}", W(number, [k]));
