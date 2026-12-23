@@ -13,10 +13,17 @@ picks=[x for k in("sel","n0","i0") for x in (
  (f"first and last by {k}: s2",t.lazy().group_by(k).agg(f=c("s2").first(),g=c("s2").last())),(f"last by {k}: not null d1",t.lazy().group_by(k).agg(c("d1").last(ignore_nulls=True))),
  (f"min and max by {k}: s2",t.lazy().group_by(k).agg(f=c("s2").min(),g=c("s2").max())))]+[(f"min and max of all: {s}",t.lazy().select(f=c(s).min(),g=c(s).max())) for s in("s2","s0")]+[
  ("first and last of all: i1, s2",t.lazy().select(f=c("i1").first(),g=c("s2").last()))]
-for n,q in [("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks:
+o=lambda k:dict(partition_by=k,order_by="i0")
+s1=c("i1").sum(); row=pl.int_range(pl.len(),dtype=pl.UInt32); w3=[s1,c("d1").mean(),c("d2").max()]
+windows=[("window: "+k,t.lazy().select(*q)) for k,q in [("sum of all",[s1.over(pl.lit(1))])]+[(f"sum over {k}",[s1.over(k)]) for k in("sel","n0","i0","s0")]+[("sum over n0, sel",[s1.over("n0","sel")])]+
+ [(f"sum, mean, max over {k}",[x.over(k) for x in w3]) for k in("n0","i0")]+[(f"row number over {k}",[row.over(k)]) for k in("n0","i0")]+[(f"running sum over {k} by i0",[c("i1").cum_sum().over(**o(k))]) for k in("n0","s0")]+
+ [("running sum by i0",[c("i1").cum_sum().over(**o(pl.lit(1)))]),("running sum over n0 by d1",[c("i1").cum_sum().over("n0",order_by="d1")]),("rank over n0 by i0",[c("i0").rank("min").over("n0")]),("lag over n0 by i0",[c("i1").shift(1).over(**o("n0"))]),
+  ("lag over n0 by i0: s2",[c("s2").shift(1).over(**o("n0"))]),("running max over n0 by i0",[c("d1").cum_max().over(**o("n0"))]),
+  ("sum, rank, lag over n0 by i0",[c("i1").cum_sum().over(**o("n0")),c("i0").rank("min").over("n0"),c("i1").shift(1).over(**o("n0")).alias("l")])]]
+for n,q in [("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
   if len(sys.argv)>2 and sys.argv[2] not in n: continue
   for e in("in-memory","streaming"):
     ts=[];s=time.time()
     while time.time()-s<1.5 or len(ts)<5:
         a=time.perf_counter(); q.collect(engine=e); ts.append(time.perf_counter()-a)
-    ts=sorted(ts[len(ts)//3:]); print(f"{n:20} {e:10} {ts[len(ts)//2]*1e3:8.2f} ms")
+    ts=sorted(ts[len(ts)//3:]); print(f"{n:36} {e:10} {ts[len(ts)//2]*1e3:8.2f} ms")

@@ -134,6 +134,26 @@ else
     Case("min and max of all: s2", P(scan, ("f", A(AggKind.Min, C("s2"))), ("g", A(AggKind.Max, C("s2")))), src, n);
     Case("min and max of all: s0", P(scan, ("f", A(AggKind.Min, C("s0"))), ("g", A(AggKind.Max, C("s0")))), src, n);
     Case("first and last of all: i1, s2", P(scan, ("f", A(AggKind.First, C("i1"))), ("g", A(AggKind.Last, C("s2")))), src, n);
+    // Windows: one column of them alone.
+    ScalarExpr W(ScalarExpr e, string[] by, string order = null, bool running = false) => ScalarExpr.NewWindow(e, ListModule.OfArray([.. by.Select(C)]), ListModule.OfArray<SortOrder>(order is null ? [] : [new SortOrder(C(order), false, true)]),
+        running ? WindowFrame.NewBetween(FrameUnit.Rows, FSharpOption<long>.None, FSharpOption<long>.Some(0)) : WindowFrame.Partition);
+    ScalarExpr Fn(ScalarFunction f, params ScalarExpr[] of) => ScalarExpr.NewFunction(f, ListModule.OfArray(of), LogicalType.Unknown);
+    ScalarExpr sum = A(AggKind.Sum, C("i1")), number = Fn(ScalarFunction.CumCount, L(LiteralValue.NewBool(true)), L(LiteralValue.NewBool(false))), rank = Fn(ScalarFunction.NewRank(RankMethod.Min, null));
+    void Window(string name, params ScalarExpr[] of) => Case($"window: {name}", P(scan, [.. of.Select((e, i) => ($"w{i}", e))]), src, n);
+    Window("sum of all", W(sum, []));
+    foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Window($"sum over {k}", W(sum, [k]));
+    Window("sum over n0, sel", W(sum, ["n0", "sel"]));
+    Window("sum, mean, max over n0", W(sum, ["n0"]), W(A(AggKind.Mean, C("d1")), ["n0"]), W(A(AggKind.Max, C("d2")), ["n0"]));
+    Window("sum, mean, max over i0", W(sum, ["i0"]), W(A(AggKind.Mean, C("d1")), ["i0"]), W(A(AggKind.Max, C("d2")), ["i0"]));
+    foreach (string k in (string[])["n0", "i0"]) Window($"row number over {k}", W(number, [k]));
+    foreach (string k in (string[])["n0", "s0"]) Window($"running sum over {k} by i0", W(sum, [k], "i0", true));
+    Window("running sum by i0", W(sum, [], "i0", true));
+    Window("running sum over n0 by d1", W(sum, ["n0"], "d1", true));
+    Window("rank over n0 by i0", W(rank, ["n0"], "i0"));
+    Window("lag over n0 by i0", W(Fn(ScalarFunction.Shift, C("i1"), L(LiteralValue.NewInt64(1))), ["n0"], "i0"));
+    Window("lag over n0 by i0: s2", W(Fn(ScalarFunction.Shift, C("s2"), L(LiteralValue.NewInt64(1))), ["n0"], "i0"));
+    Window("running max over n0 by i0", W(A(AggKind.Max, C("d1")), ["n0"], "i0", true));
+    Window("sum, rank, lag over n0 by i0", W(sum, ["n0"], "i0", true), W(rank, ["n0"], "i0"), W(Fn(ScalarFunction.Shift, C("i1"), L(LiteralValue.NewInt64(1))), ["n0"], "i0"));
     // Joins alone: t against its own distinct keys, in another order, with one column to take; summed, so that no result is written.
     MemoryBatchSource Keys(LogicalPlan rows, string[] keys)
     {

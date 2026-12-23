@@ -5,12 +5,14 @@ import duckdb, math, pathlib, sys
 from decimal import Decimal, InvalidOperation
 data, texts, rows = map(pathlib.Path, sys.argv[1:4])
 db = duckdb.connect(config={"memory_limit": sys.argv[4] if len(sys.argv) > 4 else "8GB"})
+db.execute("SET default_null_order = 'nulls_first_on_asc_last_on_desc'") # as the SQL front end orders them
 for f in data.glob("*.parquet"): db.execute(f"CREATE VIEW {f.stem} AS FROM '{f}'")
 def value(v):
     if v is None or v == "NULL": return None
     try: return Decimal(str(v))
     except InvalidOperation: return str(v)
 def same(a, b):
+    if isinstance(a, Decimal) and isinstance(b, Decimal) and (a.is_nan() or b.is_nan()): return a.is_nan() and b.is_nan()
     if isinstance(a, Decimal) and isinstance(b, Decimal): return a == b or math.isclose(a, b, rel_tol=1e-9) or a.as_tuple().exponent < 0 and abs(a - b) <= Decimal(1).scaleb(a.as_tuple().exponent) * Decimal("0.5000001")
     return a == b
 bad = 0
