@@ -19,6 +19,9 @@ for most in (98, 49, 9, 0):
         cases.append((f"rows {most + 1}% {what}", f"SELECT {columns} FROM t WHERE sel <= {most}"))
 for key in ("sel", "n0", "i0", "s0"):
     cases.append((f"group {key}", f"SELECT {key}, count(*), sum(i0), avg(d1), max(d2) FROM t GROUP BY {key}"))
+for name, sets in (("rollup n0, sel", "ROLLUP (n0, sel)"), ("rollup sel, n0", "ROLLUP (sel, n0)"), ("rollup s0, sel", "ROLLUP (s0, sel)"), ("cube sel, n0", "CUBE (sel, n0)"), ("sets n0 and sel", "GROUPING SETS ((n0), (sel))"), ("sets i0 and s0", "GROUPING SETS ((i0), (s0))")):
+    keys = ", ".join(k for k in ("sel", "n0", "i0", "s0") if k in sets)
+    cases.append((name, f"SELECT {keys}, count(*), sum(i0), avg(d1), max(d2) FROM t GROUP BY {sets}"))
 for name, sql in cases:
     times, start = [], time.time()
     while time.time() - start < 1.5 or len(times) < 5:

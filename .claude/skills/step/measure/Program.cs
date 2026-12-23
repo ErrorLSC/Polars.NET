@@ -122,6 +122,17 @@ else
     foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Case($"group by {k}: len, sum, mean, max", G(scan, [C(k)], a), src, n);
     foreach (string k in (string[])["n0", "i0", "s0"]) Case($"in order by {k}: len, sum, mean, max", LogicalPlan.NewGroupBy(scan, ListModule.OfArray([C(k)]), ListModule.OfSeq(a.Select(x => Tuple.Create(x.Item1, x.Item2))), FSharpOption<ScalarExpr>.None, true), src, n);
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);
+    // By several sets of keys at once.
+    foreach (var (name, keys, sets) in ((string, string[], int[][])[])
+    [
+        ("rollup n0, sel", ["n0", "sel"], [[0, 1], [0], []]), ("rollup sel, n0", ["sel", "n0"], [[0, 1], [0], []]), ("rollup s0, sel", ["s0", "sel"], [[0, 1], [0], []]),
+        ("cube sel, n0", ["sel", "n0"], [[0, 1], [0], [1], []]), ("sets n0 and sel", ["n0", "sel"], [[0], [1]]), ("sets i0 and s0", ["i0", "s0"], [[0], [1]]),
+    ])
+    {
+        foreach (bool inOrder in name is "rollup n0, sel" ? (bool[])[false, true] : [false])
+            Case($"{name}{(inOrder ? " in order" : "")}: len, sum, mean, max", LogicalPlan.NewGroupingSets(scan, new(ListModule.OfSeq(keys.Select(k => Tuple.Create(k, C(k)))), ListModule.OfSeq(a.Select(x => Tuple.Create(x.Item1, x.Item2))),
+                ListModule.OfSeq(sets.Select(s => Tuple.Create(ListModule.OfArray(s), MapModule.Empty<string, ScalarExpr>()))), ListModule.OfSeq([.. keys, .. a.Select(x => x.Item1)]), inOrder, FSharpOption<FSharpList<Tuple<string, ScalarExpr>>>.None)), src, n);
+    }
     // Values of one row of each group, and the extremes of strings.
     foreach (string k in (string[])["sel", "n0", "i0"])
     {

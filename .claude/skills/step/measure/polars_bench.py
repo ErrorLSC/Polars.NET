@@ -13,6 +13,10 @@ picks=[x for k in("sel","n0","i0") for x in (
  (f"first and last by {k}: s2",t.lazy().group_by(k).agg(f=c("s2").first(),g=c("s2").last())),(f"last by {k}: not null d1",t.lazy().group_by(k).agg(c("d1").last(ignore_nulls=True))),
  (f"min and max by {k}: s2",t.lazy().group_by(k).agg(f=c("s2").min(),g=c("s2").max())))]+[(f"min and max of all: {s}",t.lazy().select(f=c(s).min(),g=c(s).max())) for s in("s2","s0")]+[
  ("first and last of all: i1, s2",t.lazy().select(f=c("i1").first(),g=c("s2").last()))]
+# Polars has no grouping by several sets: the groupings one behind another.
+al=[pl.len(),c("i0").sum().alias("s"),c("d1").mean(),c("d2").max()]
+picks+=[(n+": len, sum, mean, max",pl.concat([t.lazy().group_by(s).agg(al) if s else t.lazy().select(al) for s in ss],how="diagonal")) for n,ss in(("rollup n0, sel",(["n0","sel"],["n0"],[])),("rollup sel, n0",(["sel","n0"],["sel"],[])),("rollup s0, sel",(["s0","sel"],["s0"],[])),
+ ("cube sel, n0",(["sel","n0"],["sel"],["n0"],[])),("sets n0 and sel",(["n0"],["sel"])),("sets i0 and s0",(["i0"],["s0"])))]
 o=lambda k:dict(partition_by=k,order_by="i0")
 s1=c("i1").sum(); row=pl.int_range(pl.len(),dtype=pl.UInt32); w3=[s1,c("d1").mean(),c("d2").max()]
 windows=[("window: "+k,t.lazy().select(*q)) for k,q in [("sum of all",[s1.over(pl.lit(1))])]+[(f"sum over {k}",[s1.over(k)]) for k in("sel","n0","i0","s0")]+[("sum over n0, sel",[s1.over("n0","sel")])]+
