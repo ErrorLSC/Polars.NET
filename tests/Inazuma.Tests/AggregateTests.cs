@@ -12,38 +12,40 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
 
+using static Inazuma.Tests.WindowTests;
+
 namespace Inazuma.Tests;
 
 // Aggregations and sorts: in the random plans, and alone.
 public sealed partial class PlanTests
 {
-    private static ScalarExpr Agg(AggKind kind, ScalarExpr? of, bool distinct = false) =>
+    internal static ScalarExpr Agg(AggKind kind, ScalarExpr? of, bool distinct = false) =>
         ScalarExpr.NewAggregation(kind, of is null ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(of), distinct);
 
-    private static LogicalPlan GroupBy(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, ScalarExpr? having = null, bool inOrder = true) => LogicalPlan.NewGroupBy(input,
+    internal static LogicalPlan GroupBy(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, ScalarExpr? having = null, bool inOrder = true) => LogicalPlan.NewGroupBy(input,
         ListModule.OfSeq(keys.Select(static k => ScalarExpr.NewAlias(k.Item2, k.Item1))), ListModule.OfSeq(results.Select(static r => Tuple.Create(r.Item1, r.Item2))),
         having is null ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(having), inOrder);
 
-    private static LogicalPlan Sort(LogicalPlan input, params (ScalarExpr Key, bool Descending, bool NullsLast)[] keys) =>
+    internal static LogicalPlan Sort(LogicalPlan input, params (ScalarExpr Key, bool Descending, bool NullsLast)[] keys) =>
         LogicalPlan.NewSort(input, ListModule.OfSeq(keys.Select(static k => new SortOrder(k.Key, k.Descending, k.NullsLast))));
 
     // ---------------------------------------------------------------------------------------------------------------
     // The model
 
-    private static bool IsFloating(LogicalType type) => type.Equals(LogicalTypes.Float32) || type.Equals(LogicalTypes.Float64);
+    internal static bool IsFloating(LogicalType type) => type.Equals(LogicalTypes.Float32) || type.Equals(LogicalTypes.Float64);
 
     /// <summary>Without negative zeros: which zero a key or an extreme is given as is open, and a quotient by it would tell.</summary>
-    private static ScalarExpr OneZero(ScalarExpr e, LogicalType type) =>
+    internal static ScalarExpr OneZero(ScalarExpr e, LogicalType type) =>
         type.Equals(LogicalTypes.Float32) ? Bin(BinaryOp.Add, e, Lit(LiteralValue.NewFloat32(0))) : type.Equals(LogicalTypes.Float64) ? Bin(BinaryOp.Add, e, Lit(LiteralValue.NewFloat64(0))) : e;
 
-    private sealed class Keys : IEqualityComparer<object?[]>
+    internal sealed class Keys : IEqualityComparer<object?[]>
     {
         public bool Equals(object?[]? x, object?[]? y) => x!.AsSpan().SequenceEqual(y);
 
         public int GetHashCode(object?[] key) => key.Aggregate(0, HashCode.Combine);
     }
 
-    private static LogicalPlan GroupingSets(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, (int[] Keys, (string, ScalarExpr)[] Values)[] levels, bool inOrder = true) =>
+    internal static LogicalPlan GroupingSets(LogicalPlan input, (string, ScalarExpr)[] keys, (string, ScalarExpr)[] results, (int[] Keys, (string, ScalarExpr)[] Values)[] levels, bool inOrder = true) =>
         LogicalPlan.NewGroupingSets(input, new(
             ListModule.OfSeq(keys.Select(static k => Tuple.Create(k.Item1, k.Item2))), ListModule.OfSeq(results.Select(static r => Tuple.Create(r.Item1, r.Item2))),
             ListModule.OfSeq(levels.Select(static l => Tuple.Create(ListModule.OfArray(l.Keys), new FSharpMap<string, ScalarExpr>(l.Values.Select(static v => Tuple.Create(v.Item1, v.Item2)))))),
@@ -51,7 +53,7 @@ public sealed partial class PlanTests
             inOrder, FSharpOption<FSharpList<Tuple<string, ScalarExpr>>>.None));
 
     /// <summary>Groups by several sets of keys, each a block of rows. (Compared as a bag where the groups come in any order; that the levels stay in theirs has a test of its own.)</summary>
-    private static (LogicalPlan, Model) Leveled(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    internal static (LogicalPlan, Model) Leveled(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         LogicalSchema schema = SchemaOf(model);
         (string Name, ScalarExpr Value)[] keys = [.. Enumerable.Range(0, random.Next(1, 5)).Select(i =>
@@ -72,7 +74,7 @@ public sealed partial class PlanTests
             [.. sets.Select((set, l) => (set, ((string, ScalarExpr)[])[("level", Int(l)), ("text", Lit(l % 3 == 1 ? LiteralValue.NewNull(LogicalTypes.String) : LiteralValue.NewString($"the text of level {l}")))]))], inOrder), result);
     }
 
-    private static (LogicalPlan, Model) Aggregated(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    internal static (LogicalPlan, Model) Aggregated(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         LogicalSchema schema = SchemaOf(model);
         (string Name, ScalarExpr Value)[] keys = [.. Enumerable.Range(0, random.Next(4)).Select(i =>
@@ -106,7 +108,7 @@ public sealed partial class PlanTests
         return (keys.Length == 0 ? Project(plan, projected) : GroupBy(plan, [.. keys], projected, having is null ? null : Over(having), result.InOrder), result);
     }
 
-    private static (ScalarExpr, Func<List<object?[]>, object?>) RandomAggregate(Random random, Model model, RandomExpressions expressions, int depth)
+    internal static (ScalarExpr, Func<List<object?[]>, object?>) RandomAggregate(Random random, Model model, RandomExpressions expressions, int depth)
     {
         LogicalSchema schema = SchemaOf(model);
         if (random.Next(8) == 0) return (Agg(AggKind.Len, null), static rows => (uint)rows.Count);
@@ -185,7 +187,7 @@ public sealed partial class PlanTests
     }
 
     /// <summary>A variance or its root, rounded: its last bits depend on how the rows were split. (Multiplied before, so that no value lies between two.)</summary>
-    private static (ScalarExpr, Func<List<object?[]>, object?>) Spread(Random random, ScalarExpr number, Func<List<object?[]>, List<object>> values)
+    internal static (ScalarExpr, Func<List<object?[]>, object?>) Spread(Random random, ScalarExpr number, Func<List<object?[]>, List<object>> values)
     {
         bool root = random.Next(2) == 0;
         byte ddof = (byte)random.Next(3);
@@ -204,7 +206,7 @@ public sealed partial class PlanTests
         });
     }
 
-    private static int Order(object a, object b, bool nanLargest = true)
+    internal static int Order(object a, object b, bool nanLargest = true)
     {
         bool x = IrEvaluator.IsNaN(a), y = IrEvaluator.IsNaN(b);
         if (x || y) return x == y ? 0 : x == nanLargest ? 1 : -1;
@@ -217,7 +219,7 @@ public sealed partial class PlanTests
         };
     }
 
-    private static (LogicalPlan, Model) Sorted(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    internal static (LogicalPlan, Model) Sorted(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         (ScalarExpr Key, bool Descending, bool NullsLast)[] keys = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => (expressions.Of(model.Columns, random.Next(depth)), random.Next(2) == 0, random.Next(2) == 0))];
         var rows = model.Rows.Select(r => (Row: r, Key: (object?[])[.. keys.Select(k => IrEvaluator.Eval(k.Key, model.At(r)))]));
@@ -236,10 +238,10 @@ public sealed partial class PlanTests
     // ---------------------------------------------------------------------------------------------------------------
     // Alone
 
-    private static readonly LogicalType Wide = Decimal(38, 0);
+    internal static readonly LogicalType Wide = Decimal(38, 0);
 
     /// <summary>One decimal column of 38 digits, and the row's group.</summary>
-    private static List<object?[]> OverDecimals((int Group, Int128? Value)[] rows, Func<LogicalPlan, LogicalPlan> plan, int block = 64, int threads = 1)
+    internal static List<object?[]> OverDecimals((int Group, Int128? Value)[] rows, Func<LogicalPlan, LogicalPlan> plan, int block = 64, int threads = 1)
     {
         Schema schema = new([new Field("g", Int32Type.Default, false), new Field("v", new Decimal128Type(38, 0), true)], null);
         using NativeStructBuilder builder = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
@@ -377,63 +379,6 @@ public sealed partial class PlanTests
         }
     }
 
-    /// <summary>What a grouping holds follows its groups: the rows may be any number.</summary>
-    [Theory]
-    [InlineData(1, false)]
-    [InlineData(4, false)]
-    [InlineData(4, true)]
-    public void MemoryFollowsTheGroups(int threads, bool inOrder)
-    {
-        Random random = new(18);
-        const int groups = 20_000, times = 100;
-        // Each key once in a batch: no table of a thread's own shrinks.
-        int[] keys = [.. Enumerable.Range(0, groups)];
-        random.Shuffle(keys);
-        Row[] rows = [.. keys.Select(static k => new Row(k, k, null, null, null, null, null, null, null, null, null, null))];
-        WithRows(random, rows, source =>
-        {
-            Counting many = new(source, times);
-            LogicalPlan plan = GroupBy(Scan(), [("k", Col("I"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("L")))], null, inOrder);
-            NativeMemoryLedger.ResetPeak();
-            long before = NativeMemoryLedger.Bytes;
-            List<object?[]> result = Tables.Run(plan, many, new(Threads: threads, BlockRows: 512, MorselRows: 4096, RowsApart: 1000, MostApart: 40_000));
-            Assert.Equal(groups, result.Count);
-            Assert.All(result, static r => Assert.Equal(((object?)(uint)times, (object?)((long)(int)r[0]! * times)), (r[1], r[2])));
-            // All the rows as they are take 24 MB, and as groups of tables several times that.
-            Assert.InRange(NativeMemoryLedger.Peak - before, 0, 20_000_000);
-            return 0;
-        });
-    }
-
-    /// <summary>The same of long strings kept of each group: what is set aside is measured by them too.</summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void MemoryFollowsTheStringsOfTheGroups(bool least)
-    {
-        Random random = new(20);
-        const int groups = 3000, times = 60, length = 2000;
-        int[] keys = [.. Enumerable.Range(0, groups)];
-        random.Shuffle(keys);
-        string text = new('x', length);
-        // Each key several times among a few: tables that shrink their rows, and copy a string of each group.
-        Row[] rows = [.. keys.Chunk(20).SelectMany(static some => Enumerable.Repeat(some, 6).SelectMany(static k => k)).Select(k => new Row(k, null, null, null, null, null, null, $"{k:D4}{text}", null, null, null, null))];
-        WithRows(random, rows, source =>
-        {
-            Counting many = new(source, times);
-            LogicalPlan plan = GroupBy(Scan(), [("k", Col("I"))], [("s", Agg(least ? AggKind.Min : AggKind.Last, Col("V")))], null, false);
-            NativeMemoryLedger.ResetPeak();
-            long before = NativeMemoryLedger.Bytes;
-            // By their number alone no groups would be condensed.
-            List<object?[]> result = Tables.Run(plan, many, new(Threads: 4, BlockRows: 512, MorselRows: 4096, RowsApart: 500, MostApart: 200_000));
-            Assert.Equal(groups, result.Count);
-            Assert.All(result, static r => Assert.StartsWith($"{r[0]:D4}", (string)r[1]!));
-            // 6 MB of strings, each of the times they come.
-            Assert.InRange(NativeMemoryLedger.Peak - before, 0, 300_000_000);
-            return 0;
-        });
-    }
-
     /// <summary>A few rows of which a join makes millions are grouped as they come, not kept.</summary>
     [Theory]
     [InlineData(1)]
@@ -505,7 +450,7 @@ public sealed partial class PlanTests
         }
     }
 
-    private static ScalarExpr CountCheck(ScalarExpr count, ScalarExpr value, QueryError few, QueryError many, long least = 0, long? most = 1, ScalarExpr? guard = null) => ScalarExpr.NewFunction(
+    internal static ScalarExpr CountCheck(ScalarExpr count, ScalarExpr value, QueryError few, QueryError many, long least = 0, long? most = 1, ScalarExpr? guard = null) => ScalarExpr.NewFunction(
         ScalarFunction.NewAssertCount(new(least, most is { } m ? FSharpOption<long>.Some(m) : FSharpOption<long>.None, few, many)),
         ListModule.OfArray([count, value, guard ?? Lit(LiteralValue.NewBool(true))]), LogicalType.Unknown);
 

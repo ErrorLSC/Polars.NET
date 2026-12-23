@@ -9,7 +9,8 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="options">How to work.</param>
 /// <param name="sink">Takes the rows kept; not its own.</param>
 /// <param name="stop">Set when no one wants the rows any more.</param>
-internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions options, IBlockSink sink, StopFlag stop) : IDisposable
+/// <param name="common">What the threads' steps have in common, not its own; null: there is one thread.</param>
+internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions options, IBlockSink sink, StopFlag stop, CommonStates? common = null) : IDisposable
 {
     private readonly Worker?[] _workers = new Worker?[stage.Pipelines.Length];
     private readonly bool[] _selects = [.. stage.Pipelines.Select((_, p) => stage.Route(p).Any(at => stage.Pipelines[at].Selects))];
@@ -19,6 +20,9 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     private long _kept;
 
     public Worker this[int pipeline] => _workers[pipeline] ??= new(stage.Pipelines[pipeline], this, options);
+
+    /// <summary>What the threads' steps have in common; null: there is one thread.</summary>
+    public CommonStates? Common => common;
 
     /// <summary>Takes the rows kept; not its own.</summary>
     public IBlockSink Sink { get; set; } = sink;
@@ -63,5 +67,31 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     public void Dispose()
     {
         foreach (Worker? worker in _workers) worker?.Dispose();
+    }
+}
+
+/// <summary>What the threads of one run keep together, by step.</summary>
+internal sealed class CommonStates : IDisposable
+{
+    private readonly Lock _starting = new();
+    private readonly Dictionary<Step, IDisposable> _states = [];
+
+    /// <summary>The one of <paramref name="step"/>, started by the first thread that asks.</summary>
+    public T Of<T>(Step step, Func<T> start) where T : class, IDisposable
+    {
+        lock (_starting)
+        {
+            if (_states.TryGetValue(step, out IDisposable? known)) return (T)known;
+            T state = start();
+            _states.Add(step, state);
+            return state;
+        }
+    }
+
+    /// <summary>Once no thread is at work.</summary>
+    public void Dispose()
+    {
+        foreach (IDisposable state in _states.Values) state.Dispose();
+        _states.Clear();
     }
 }

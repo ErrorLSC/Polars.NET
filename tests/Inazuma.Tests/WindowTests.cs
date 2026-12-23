@@ -10,31 +10,33 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
 
+using static Inazuma.Tests.PlanTests;
+
 namespace Inazuma.Tests;
 
 // Windows, ranks, shifts and cumulative functions: in the random plans, and alone.
-public sealed partial class PlanTests
+public sealed class WindowTests
 {
-    private static ScalarExpr Fn(ScalarFunction f, params ScalarExpr[] args) => ScalarExpr.NewFunction(f, ListModule.OfArray(args), LogicalType.Unknown);
+    internal static ScalarExpr Fn(ScalarFunction f, params ScalarExpr[] args) => ScalarExpr.NewFunction(f, ListModule.OfArray(args), LogicalType.Unknown);
 
-    private static ScalarExpr Over(ScalarExpr e, ScalarExpr[] partitionBy, (ScalarExpr Key, bool Descending, bool NullsLast)[]? orderBy = null, WindowFrame? frame = null) =>
+    internal static ScalarExpr Over(ScalarExpr e, ScalarExpr[] partitionBy, (ScalarExpr Key, bool Descending, bool NullsLast)[]? orderBy = null, WindowFrame? frame = null) =>
         ScalarExpr.NewWindow(e, ListModule.OfArray(partitionBy), ListModule.OfSeq((orderBy ?? []).Select(static o => new SortOrder(o.Key, o.Descending, o.NullsLast))), frame ?? WindowFrame.Partition);
 
-    private static WindowFrame Between(FrameUnit unit, long? start, long? finish) => WindowFrame.NewBetween(unit,
+    internal static WindowFrame Between(FrameUnit unit, long? start, long? finish) => WindowFrame.NewBetween(unit,
         start is { } s ? FSharpOption<long>.Some(s) : FSharpOption<long>.None, finish is { } f ? FSharpOption<long>.Some(f) : FSharpOption<long>.None);
 
-    private static ScalarExpr Flag(bool value) => Lit(LiteralValue.NewBool(value));
+    internal static ScalarExpr Flag(bool value) => Lit(LiteralValue.NewBool(value));
 
     // ---------------------------------------------------------------------------------------------------------------
     // The model: every row looks through its partition for itself
 
     /// <summary>Where a row is in its partition: its place, the first and the last one of its frame, those of the rows tied with it, and how many runs of tied rows end before those.</summary>
-    private readonly record struct Place(int At, int Low, int High, int First, int Last, int Runs);
+    internal readonly record struct Place(int At, int Low, int High, int First, int Last, int Runs);
 
     /// <summary>What a function gives a row of its partition's rows in order.</summary>
-    private delegate object? WindowValue(List<object?[]> rows, Place place);
+    internal delegate object? WindowValue(List<object?[]> rows, Place place);
 
-    private static (LogicalPlan, Model) WithWindows(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    internal static (LogicalPlan, Model) WithWindows(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         LogicalSchema schema = SchemaOf(model);
         List<(ScalarExpr Window, object?[] Values)> windows = [];
@@ -72,7 +74,7 @@ public sealed partial class PlanTests
     }
 
     /// <summary>The first rows of each partition, by a rank that a filter bounds, among other functions and other conditions.</summary>
-    private static (LogicalPlan, Model) Leading(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    internal static (LogicalPlan, Model) Leading(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         LogicalSchema schema = SchemaOf(model);
         // Mostly keys of few values, so that there are more rows than are asked for.
@@ -122,7 +124,7 @@ public sealed partial class PlanTests
         ScalarExpr OneZero(ScalarExpr key) => PlanTests.OneZero(key, IrOps.InferType(schema, key));
     }
 
-    private static object?[] Evaluated(Model model, ScalarExpr[] keys, (ScalarExpr Key, bool Descending, bool NullsLast)[] orders, WindowFrame frame, WindowValue value)
+    internal static object?[] Evaluated(Model model, ScalarExpr[] keys, (ScalarExpr Key, bool Descending, bool NullsLast)[] orders, WindowFrame frame, WindowValue value)
     {
         object?[] values = new object?[model.Rows.Count];
         foreach (var partition in model.Rows.Index().GroupBy(r => (object?[])[.. keys.Select(k => IrEvaluator.Eval(k, model.At(r.Item)))], new Keys()))
@@ -181,7 +183,7 @@ public sealed partial class PlanTests
     }
 
     /// <summary>A value as a number of the units a distance counts in.</summary>
-    private static Int128 Units(object value) => value switch
+    internal static Int128 Units(object value) => value switch
     {
         decimal m => (Int128)(m * Unscaled),
         DateOnly day => day.DayNumber,
@@ -190,13 +192,13 @@ public sealed partial class PlanTests
     };
 
     /// <summary>Of <see cref="Row.M"/>'s last place in a one.</summary>
-    private static readonly decimal Unscaled = (decimal)Math.Pow(10, ((Decimal128Type)((LogicalType.Arrow)Tables.Schema.Fields.Single(static f => f.Name == "M").DataType).arrowType).Scale);
+    internal static readonly decimal Unscaled = (decimal)Math.Pow(10, ((Decimal128Type)((LogicalType.Arrow)Tables.Schema.Fields.Single(static f => f.Name == "M").DataType).arrowType).Scale);
 
     /// <summary>
     /// A function of a window, its frame and its values; where it ranks a value of the row, that is what the rows are ordered by. <paramref name="distance"/>: a step between
     /// values of the order's key, 0 where it has no distances.
     /// </summary>
-    private static (ScalarExpr, WindowFrame, WindowValue, (ScalarExpr Key, bool Descending)?) RandomWindow(Random random, Model model, RandomExpressions expressions, int depth, long distance)
+    internal static (ScalarExpr, WindowFrame, WindowValue, (ScalarExpr Key, bool Descending)?) RandomWindow(Random random, Model model, RandomExpressions expressions, int depth, long distance)
     {
         LogicalSchema schema = SchemaOf(model);
         ScalarExpr any = expressions.Of(model.Columns, depth);

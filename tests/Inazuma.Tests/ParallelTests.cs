@@ -4,17 +4,19 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Data.Building;
 
+using static Inazuma.Tests.WindowTests;
+
 namespace Inazuma.Tests;
 
 // Several threads on one query: beside the random plans, what only a few rows or a failure would show.
 public sealed partial class PlanTests
 {
     /// <summary>Small morsels and small tables of each thread, so that a few rows bring them all into play.</summary>
-    private static readonly EngineOptions SideBySide = new(BlockRows: 64, BatchRows: 100, Threads: 4, MorselRows: 64, RowsApart: 5);
+    internal static readonly EngineOptions SideBySide = new(BlockRows: 64, BatchRows: 100, Threads: 4, MorselRows: 64, RowsApart: 5);
 
-    private static Row OfNumber(int i) => new(i, null, null, null, null, null, null, null, null, null, null, null);
+    internal static Row OfNumber(int i) => new(i, null, null, null, null, null, null, null, null, null, null, null);
 
-    private static readonly Row[] Thousands = [.. Enumerable.Range(0, 20_000).Select(OfNumber)];
+    internal static readonly Row[] Thousands = [.. Enumerable.Range(0, 20_000).Select(OfNumber)];
 
     [Fact]
     public void TheRowsOfAFilter_StayInOrder()

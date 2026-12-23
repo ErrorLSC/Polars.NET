@@ -27,6 +27,7 @@ internal sealed class StageRun : IDisposable
     private bool _more = true;
     private ExceptionDispatchInfo? _failedRead;
     private readonly StopFlag _stop = new();
+    private readonly CommonStates _common = new(); // of the threads' steps
     private long _most; // the rows one thread's gathering holds before it is looked at
     private long _held, _mostHeld; // what is set aside, in rows (IPartialGathering.Held), and how much there may be before it is condensed
     private long _morsels;
@@ -211,7 +212,7 @@ internal sealed class StageRun : IDisposable
 
     private Workers Lane()
     {
-        Workers lane = new(_stage, _gathered, _options, Apart(), _stop);
+        Workers lane = new(_stage, _gathered, _options, Apart(), _stop, _common);
         if (lane.Sink is IPartialGathering { Partitions: true })
         {
             lane.Appended = () =>
@@ -328,6 +329,7 @@ internal sealed class StageRun : IDisposable
         _lanes.Clear();
         foreach (IPartialGathering full in _full) full.Dispose();
         _full.Clear();
+        _common.Dispose();
         _workers?.Dispose();
         _gathering?.Dispose();
         _gathering = null;

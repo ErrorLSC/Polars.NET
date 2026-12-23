@@ -128,9 +128,13 @@ internal sealed class RowGatherer : IDisposable
     private readonly BlockAppender _rows;
     private readonly List<RecordBatch> _pieces = []; // before those in _rows
     private long _count;
+    private readonly long _pieceRows;
 
-    public RowGatherer(KeptColumn[] columns)
+    /// <param name="columns">The columns.</param>
+    /// <param name="pieceRows">The rows after which a piece ends that blocks were gathered in: for one who takes the pieces, and need not have them in one.</param>
+    public RowGatherer(KeptColumn[] columns, long pieceRows = long.MaxValue)
     {
+        _pieceRows = pieceRows;
         _rows = new(new Schema([.. columns.Select(static (c, i) => new Field($"{i}", c.Type, true))], null));
         // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.
         MostRows = (int.MaxValue - 63) / columns.Select(static c => WidthOf(c.Type)).Append(1).Max();
@@ -148,12 +152,19 @@ internal sealed class RowGatherer : IDisposable
     {
         Count(length);
         _rows.Append(columns, length, scratch, share);
+        Cut();
     }
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
     {
         Count(kept);
         _rows.Append(columns, length, keep, kept, scratch, share);
+        Cut();
+    }
+
+    private void Cut()
+    {
+        if (_rows.Rows >= _pieceRows) _pieces.Add(_rows.Take());
     }
 
     /// <summary>Appends the rows of <paramref name="piece"/>, which is the gatherer's from now on.</summary>
@@ -186,13 +197,26 @@ internal sealed class RowGatherer : IDisposable
         _count = 0;
         if (_pieces.Count == 0) return _rows.Take();
         if (_rows.Rows > 0) _pieces.Add(_rows.Take());
-        RecordBatch whole = _pieces.Count == 1 ? _pieces[0]
-            : Schema.FieldsList.Count == 0 ? new(Schema, [], _pieces.Sum(static p => p.Length))
-            : ArrowConcat.Concatenate(_pieces, threads);
+        RecordBatch whole = Together(_pieces, threads);
         if (_pieces.Count > 1) Clear();
         _pieces.Clear();
         return whole;
     }
+
+    /// <summary>The same as they were gathered: at least one piece, the caller's from now on.</summary>
+    public List<RecordBatch> TakePieces()
+    {
+        _count = 0;
+        if (_rows.Rows > 0 || _pieces.Count == 0) _pieces.Add(_rows.Take());
+        List<RecordBatch> pieces = [.. _pieces];
+        _pieces.Clear();
+        return pieces;
+    }
+
+    /// <summary>The rows of <paramref name="pieces"/> in one: itself where it is alone, else copied, and the pieces stay the caller's.</summary>
+    public static RecordBatch Together(List<RecordBatch> pieces, int threads) => pieces.Count == 1 ? pieces[0]
+        : pieces[0].ColumnCount == 0 ? new(pieces[0].Schema, [], pieces.Sum(static p => p.Length))
+        : ArrowConcat.Concatenate(pieces, threads);
 
     private void Clear()
     {

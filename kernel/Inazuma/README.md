@@ -60,7 +60,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
-  the rows by number, on its own thread. Rows that come in order are found to be so, and stay. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
+  the rows by number, on its own thread. Many rows of several columns are first laid out side by side (`Sazanami/Blocks`' `InterleavedRows`), straight from the
+  pieces the threads put together, of which only the keys become one batch: a value taken from a column costs a cache line, a whole row then little more. Rows that come in order are found to be so, and stay. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
   drops what is behind the last of them before it is kept; where the first key is a number, behind the last of those all threads saw.
 * **Windows** end a stage (`WindowSink`), which keeps its rows as they came and gives them with a column more for each function; what
   is around the functions is computed behind it. A window that reads another one's values comes a stage later; all others share one. Functions with the same partitions and order
@@ -68,7 +69,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   there; where none is, it is a grouping's aggregates read by the group of each row, or, of many groups, by sorted rows too: each thread looks at its first rows to tell.
   A distinct count is always a grouping's.
 * **A filter that bounds a rank** (`LeadingStep`): rows with as many of their partition before them never reach the windows. Only where every function of the
-  windows counts rows up to the row's own, nobody else reads them, and nothing between them and the filter looks at every row (a limit, a check that may fail).
+  windows counts rows up to the row's own, nobody else reads them, and nothing between them and the filter looks at every row (a limit, a check that may fail). The threads share the bounds of
+  the partitions (`LeadingBounds`): what one saw leaves out rows of the others. A thread that finds another one telling its rows goes on, and tells its own later.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
   first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.
 * **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name. A thread takes
@@ -113,7 +115,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   Else the block goes on whole, with the rows kept as a mask; rows that go to the result or to a sort are copied there
   straight from it (`ISelectingBlockSink`), once. A comparison of numbers is not worth a copy; a search in
   strings nearly always is, unless they come as a dictionary, whose entries are tested once.
-* **A pipeline is immutable; all that changes is a `Worker`'s**, so a query may run many times at once.
+* **A pipeline is immutable; all that changes is a `Worker`'s**, or the run's where threads know something together (`Worker.State`, `Worker.Shared`), so a query may run many times at once.
 * **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
   batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
@@ -132,7 +134,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * The failure of the rows that come first is the query's, whichever thread failed first.
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
 * **Strings come out shared** with the source (`Sazanami/Blocks`' README): a result then holds the source's batch until
-  it is disposed. Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
+  it is disposed. Long ones that a function makes lie in memory made to be shared too (`TextRoom`, one for each such step of a worker). Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
   that a few rows never hold a whole batch, wherever in it they lie.
 * **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
   in its share of the cache, or threads wait for memory.

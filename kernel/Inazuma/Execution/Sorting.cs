@@ -43,11 +43,14 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
     public IEnumerable<SortKey> Orders => keys.Select(static k => k.Order);
 
+    /// <summary>The rows of a piece where one thread gathers them all: they need not lie together.</summary>
+    private const int PieceRows = 65536;
+
     private int At(KeptColumn column) => Inputs.IndexOf(column.Register);
 
     private sealed class Gathering(SortSink sort) : IGathering, IOrderedSink
     {
-        private readonly RowGatherer _rows = new(sort._inputs);
+        private readonly RowGatherer _rows = new(sort._inputs, PieceRows);
 
         public Schema Schema => _rows.Schema;
 
@@ -62,7 +65,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
         public IRowBlocks Finish(int threads, StopFlag stop)
         {
-            IRowBlocks sorted = sort.Sorted(_rows.Take(threads), [.. sort.KeysAt], [.. sort.Orders], threads);
+            IRowBlocks sorted = sort.Sorted(_rows.TakePieces(), [.. sort.KeysAt], [.. sort.Orders], threads);
             Dispose();
             return sorted;
         }
@@ -70,16 +73,31 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         public void Dispose() => _rows.Dispose();
     }
 
-    /// <summary>The first rows of the batch, the result's from now on, by the columns <paramref name="keysAt"/>: this sort's, and more that tell tied rows apart.</summary>
-    public IRowBlocks Sorted(RecordBatch batch, int[] keysAt, SortKey[] orders, int threads)
+    /// <summary>The first rows of <paramref name="pieces"/>, one behind another, the result's from now on, by the columns <paramref name="keysAt"/>: this sort's, and more that tell tied rows apart.</summary>
+    public IRowBlocks Sorted(List<RecordBatch> pieces, int[] keysAt, SortKey[] orders, int threads)
     {
         NativeArray<int>? order = null;
         try
         {
-            int rows = (int)Math.Min(batch.Length, most);
-            order = new(Math.Max(1, rows));
-            bool asTheyCame = RowSort.Order([.. keysAt.Select(batch.Column)], orders, batch.Length, order.AsSpan(0, rows), threads);
+            int length = pieces.Sum(static p => p.Length), rows = (int)Math.Min(length, most);
             int[] at = [.. columns.Select((column, c) => read?.Contains(c) == false ? -1 : At(column))];
+            order = new(Math.Max(1, rows));
+            bool mayPay = InterleavedRows.MayPay([.. at.Where(static c => c >= 0).Distinct().Select(c => ValueTypes.IsBytes(_inputs[c].Type) && _inputs[c].Type is not FixedSizeBinaryType ? StorageType.Views : StorageTypes.Of(_inputs[c].Type))], length, rows);
+            bool asTheyCame;
+            if (mayPay && pieces.Count > 1)
+            {
+                // Then the keys alone are needed in one piece.
+                using RecordBatch keys = RowGatherer.Together([.. pieces.Select(p => Columns(p, keysAt))], threads);
+                asTheyCame = RowSort.Order([.. Enumerable.Range(0, keysAt.Length).Select(keys.Column)], orders, length, order.AsSpan(0, rows), threads);
+            }
+            else
+            {
+                pieces = Whole();
+                asTheyCame = RowSort.Order([.. keysAt.Select(pieces[0].Column)], orders, length, order.AsSpan(0, rows), threads);
+            }
+            if (!asTheyCame && mayPay && InterleavedRows.AreScattered(order.AsSpan(0, rows))) return new SortedRows(pieces, order, rows, at, threads);
+            pieces = Whole();
+            RecordBatch batch = pieces[0];
             if (asTheyCame && rows == batch.Length)
             {
                 order.Dispose();
@@ -95,41 +113,87 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
         catch
         {
             order?.Dispose();
-            batch.Dispose();
+            foreach (RecordBatch piece in pieces) piece.Dispose();
             throw;
         }
+
+        List<RecordBatch> Whole()
+        {
+            if (pieces.Count == 1) return pieces;
+            RecordBatch whole = RowGatherer.Together(pieces, threads);
+            foreach (RecordBatch piece in pieces) piece.Dispose();
+            return [whole];
+        }
+
+        // Not to be disposed: they stay the piece's.
+        static RecordBatch Columns(RecordBatch piece, int[] at) => new(new Schema([.. at.Select(c => piece.Schema.GetFieldByIndex(c))], null), at.Select(piece.Column), piece.Length);
     }
 }
 
-/// <summary>Rows of a batch in an order of their own: they stay where they are, and are taken by whoever reads them, on its thread.</summary>
+/// <summary>
+/// Rows in an order of their own, taken by whoever reads them, on its thread: from the batch they are in, or, where many values would lie far apart, from rows laid out for it
+/// (<see cref="InterleavedRows"/>).
+/// </summary>
 internal sealed unsafe class SortedRows : IRowBlocks
 {
-    private readonly KeptRows _rows;
+    private readonly KeptRows? _rows;
     private readonly NativeArray<int> _order;
     private readonly BlockScratch _lasting = new();
-    private readonly ColumnBlock[] _columns; // each whole
+    private readonly ColumnBlock[] _columns = []; // each whole
+    private readonly InterleavedRows? _together; // null: they stay in the batch
 
-    /// <param name="batch">The rows, this one's from now on.</param>
-    /// <param name="order">The numbers of those to give, its own from now on.</param>
+    private SortedRows(NativeArray<int> order, int rows) => (_order, Rows) = (order, rows);
+
+    /// <param name="batch">The rows, this one's from now on (unless this throws).</param>
+    /// <param name="order">The numbers of those to give, its own from now on (unless this throws).</param>
     /// <param name="rows">How many.</param>
     /// <param name="at">Where each column lies in the batch; -1: it is not read.</param>
-    public SortedRows(RecordBatch batch, NativeArray<int> order, int rows, int[] at)
+    public SortedRows(RecordBatch batch, NativeArray<int> order, int rows, int[] at) : this(order, rows)
     {
-        (_order, Rows) = (order, rows);
         _rows = new(batch, [.. Enumerable.Range(0, batch.ColumnCount)]);
-        _columns = [.. at.Select(c => c < 0 ? ColumnBlock.Nulls(batch.Length) : _rows.Block(c, 0, batch.Length, _lasting))];
+        _columns = Whole(_rows, at, _lasting);
     }
+
+    /// <summary>The same with the rows laid out by up to <paramref name="threads"/> threads, from pieces that lie one behind another.</summary>
+    public SortedRows(List<RecordBatch> pieces, NativeArray<int> order, int rows, int[] at, int threads) : this(order, rows)
+    {
+        using BlockScratch scratch = new();
+        List<KeptRows> kept = [];
+        try
+        {
+            foreach (RecordBatch piece in pieces) kept.Add(new(piece, [.. Enumerable.Range(0, piece.ColumnCount)]));
+            _together = new([.. kept.Select(k => new InterleavedRows.Piece(Whole(k, at, scratch), k.Rows))], threads);
+        }
+        finally
+        {
+            foreach (KeptRows piece in kept) piece.Dispose();
+        }
+    }
+
+    private static ColumnBlock[] Whole(KeptRows rows, int[] at, BlockScratch lasting) => [.. at.Select(c => c < 0 ? ColumnBlock.Nulls(rows.Rows) : rows.Block(c, 0, rows.Rows, lasting))];
 
     public int Rows { get; }
 
     public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
     {
-        fixed (int* rows = _order.AsSpan(start, length)) return BlockKernels.Take(_columns[column], rows, length, nullRows: false, scratch); // native memory
+        ColumnBlock block = default;
+        Blocks(new(in column), start, length, scratch, new(ref block));
+        return block;
+    }
+
+    public void Blocks(ReadOnlySpan<int> columns, int start, int length, BlockScratch scratch, Span<ColumnBlock> blocks)
+    {
+        fixed (int* rows = _order.AsSpan(start, length)) // native memory
+        {
+            if (_together is not null) _together.Take(columns, rows, length, scratch, blocks);
+            else for (int c = 0; c < columns.Length; c++) blocks[c] = BlockKernels.Take(_columns[columns[c]], rows, length, nullRows: false, scratch);
+        }
     }
 
     public void Dispose()
     {
-        _rows.Dispose();
+        _together?.Dispose();
+        _rows?.Dispose();
         _order.Dispose();
         _lasting.Dispose();
     }

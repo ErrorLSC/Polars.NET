@@ -29,9 +29,13 @@ internal sealed class SubstringStep(int target, int input, long start, long coun
 }
 
 /// <summary>Strings in upper case, or in <paramref name="lower"/> case.</summary>
-internal sealed class CaseStep(int target, int input, bool lower) : MappingStep(target, input)
+internal sealed class CaseStep(int target, int input, bool lower) : Step
 {
-    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) => TextBlocks.Cased(block, lower, scratch);
+    public override IEnumerable<int> Reads => [input];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = TextBlocks.Cased(worker.Registers[input], lower, worker.Scratch, worker.State(this, static () => new TextRoom()));
 }
 
 /// <summary>The strings of registers one behind another, null as an empty one.</summary>
@@ -45,7 +49,7 @@ internal sealed class ConcatStep(int target, int[] inputs) : Step
     {
         Span<ColumnBlock> pieces = worker.Scratch.Rent<ColumnBlock>(inputs.Length);
         for (int i = 0; i < inputs.Length; i++) pieces[i] = worker.Registers[inputs[i]];
-        worker.Registers[target] = TextBlocks.Concat(pieces, worker.Length, worker.Scratch);
+        worker.Registers[target] = TextBlocks.Concat(pieces, worker.Length, worker.Scratch, worker.State(this, static () => new TextRoom()));
     }
 }
 

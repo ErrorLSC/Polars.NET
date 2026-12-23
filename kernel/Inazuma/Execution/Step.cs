@@ -234,7 +234,7 @@ internal sealed class LeadingStep(KeptColumn[] partitionBy, (int Register, SortK
 
     public override void Run(Worker worker)
     {
-        LeadingRows rows = worker.State(this, () => new LeadingRows(_types, most));
+        LeadingRows rows = worker.State(this, () => new LeadingRows(_types, most, worker.Shared(this, () => new LeadingBounds(most))));
         if (!rows.Pays) return;
         Span<ulong> keep = worker.Scratch.RentMask(worker.Length);
         worker.LoadKept(keep);

@@ -9,12 +9,14 @@ using Kaminari.Sazanami.Buffers;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 
+using static Inazuma.Tests.WindowTests;
+
 namespace Inazuma.Tests;
 
 // Groupings by several sets of keys, beside the random plans (which reach them with few groups alone).
 public sealed partial class PlanTests
 {
-    private static (int[], (string, ScalarExpr)[]) Level(int number, params int[] keys) => (keys, [("level", Int(number))]);
+    internal static (int[], (string, ScalarExpr)[]) Level(int number, params int[] keys) => (keys, [("level", Int(number))]);
 
     /// <summary>So many groups that levels are made of others by several threads, from all kinds of states: each is the grouping by its keys alone.</summary>
     [Theory]

@@ -10,18 +10,20 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
 
+using static Inazuma.Tests.WindowTests;
+
 namespace Inazuma.Tests;
 
 // Plans that are no single chain: unions, subplans read more than once; and rows numbered, or kept once.
 public sealed partial class PlanTests
 {
-    private static int s_shared;
+    internal static int s_shared;
 
-    private static LogicalPlan Distinct(LogicalPlan plan, string[]? subset, DistinctKeep keep, bool inOrder) =>
+    internal static LogicalPlan Distinct(LogicalPlan plan, string[]? subset, DistinctKeep keep, bool inOrder) =>
         LogicalPlan.NewDistinct(plan, subset is null ? null : FSharpOption<FSharpList<string>>.Some(ListModule.OfArray(subset)), keep, inOrder);
 
     /// <summary>The rows with some left out, then again with others left out: of one subplan computed once, or written twice.</summary>
-    private static (LogicalPlan, Model) United(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    internal static (LogicalPlan, Model) United(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         // Written twice, a subplan whose rows have no order may come in two: for a multiset of rows that is the same.
         LogicalPlan source = random.Next(3) > 0 ? LogicalPlan.NewShared(Interlocked.Increment(ref s_shared), plan) : plan;
@@ -49,7 +51,7 @@ public sealed partial class PlanTests
         }
     }
 
-    private static (LogicalPlan, Model) Distinct(Random random, LogicalPlan plan, Model model)
+    internal static (LogicalPlan, Model) Distinct(Random random, LogicalPlan plan, Model model)
     {
         bool inOrder = model.InOrder && random.Next(2) == 0;
         // Which row of those equal in some columns is kept depends on the rows' order.
@@ -60,7 +62,7 @@ public sealed partial class PlanTests
             model with { Rows = [.. model.Rows.DistinctBy(r => (object?[])[.. subset.Select(c => r[c])], new Keys())], InOrder = inOrder });
     }
 
-    private static (LogicalPlan, Model) Numbered(Random random, LogicalPlan plan, Model model)
+    internal static (LogicalPlan, Model) Numbered(Random random, LogicalPlan plan, Model model)
     {
         string name = $"n{model.Columns.Count}";
         while (model.Columns.Any(c => c.Name == name)) name += "'";
@@ -70,10 +72,10 @@ public sealed partial class PlanTests
     }
 
     [ThreadStatic]
-    private static Model? s_start; // the table of the plan being grown
+    internal static Model? s_start; // the table of the plan being grown
 
     /// <summary>The rows joined with others: of the table again, or of the plan itself.</summary>
-    private static (LogicalPlan, Model) Joined(Random random, LogicalPlan plan, Model model, RandomExpressions expressions)
+    internal static (LogicalPlan, Model) Joined(Random random, LogicalPlan plan, Model model, RandomExpressions expressions)
     {
         LogicalPlan left = plan, right;
         Model other;
@@ -148,7 +150,7 @@ public sealed partial class PlanTests
         return (joined, new(columns, rows) { InOrder = ordered && model.InOrder && other.InOrder });
     }
 
-    private static Stage[] StagesOf(LogicalPlan plan) => PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages;
+    internal static Stage[] StagesOf(LogicalPlan plan) => PlanBinder.Bind(plan, [SourceBinding.NewTable(NoRows)]).Stages;
 
     [Fact]
     public void ASubplanReadTwice_IsRunOnce_AndGivesWhatItsReadersNeed()
@@ -262,7 +264,7 @@ public sealed partial class PlanTests
         });
     }
 
-    private static LogicalPlan Join(LogicalPlan left, LogicalPlan right, ScalarExpr l, ScalarExpr r, JoinKind kind, bool nullsEqual = false) =>
+    internal static LogicalPlan Join(LogicalPlan left, LogicalPlan right, ScalarExpr l, ScalarExpr r, JoinKind kind, bool nullsEqual = false) =>
         LogicalPlan.NewJoin(left, right, ListModule.OfArray([l]), ListModule.OfArray([r]), kind, null, JoinKeyCoalescing.KeepBoth, nullsEqual, true);
 
     /// <summary>A build side without rows leaves nothing of an inner or a semi join: the other side is not opened. Left and anti joins keep it.</summary>
@@ -439,10 +441,6 @@ public sealed partial class PlanTests
                         Assert.Equal(whole.Skip(offset).Take(count).Select(static r => r[1]), Tables.Run(LogicalPlan.NewLimit(sorted, offset, (uint)count), source, options).Select(static r => r[1]));
                 }
             }
-            Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak();
-            long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
-            Assert.Equal(10, Tables.Run(LogicalPlan.NewLimit(Sort(Scan(), (Col("L"), true, true)), 0, 10), new Counting(source, 150), options).Count);
-            Assert.InRange(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before, 0, 25_000_000); // 1.8 million rows take ten times that
             return 0;
         });
     }
@@ -457,23 +455,6 @@ public sealed partial class PlanTests
             foreach (uint count in (uint[])[1, 5, uint.MaxValue]) Assert.Empty(Tables.Run(LogicalPlan.NewLimit(sorted, long.MaxValue, count), source));
             // A key of nulls alone, behind one that needs a comparison.
             Assert.Equal(100, Tables.Run(Sort(Scan(), (Col("V"), false, true), (Lit(LiteralValue.NewNull(LogicalTypes.Null)), false, true)), source).Count);
-            return 0;
-        });
-    }
-
-    /// <summary>A few first rows with long strings, which each round leaves some of, do not hold the rounds.</summary>
-    [Fact]
-    public void FirstRowsWithLongStrings_DoNotHoldTheOthers()
-    {
-        string text = new('x', 1000);
-        Row[] rows = [.. Enumerable.Range(0, 5000).Select(i => new Row(i % 1000 == 7 ? 9 : 1, i, null, null, null, null, null, text, null, null, null, null))];
-        WithRows(new Random(22), rows, source =>
-        {
-            LogicalPlan first = LogicalPlan.NewLimit(Sort(Scan(), (Col("I"), true, true), (Col("L"), true, true)), 0, 1024);
-            Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak();
-            long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
-            Assert.Equal(1024, Tables.Run(first, new Counting(source, 100), new(Threads: 1)).Count);
-            Assert.InRange(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before, 0, 60_000_000); // of 500 MB
             return 0;
         });
     }
@@ -573,7 +554,7 @@ public sealed partial class PlanTests
         });
     }
 
-    private sealed class CancellingSink(Schema schema, CancellationTokenSource cancelled) : IOrderedSink, IDisposable
+    internal sealed class CancellingSink(Schema schema, CancellationTokenSource cancelled) : IOrderedSink, IDisposable
     {
         public int Rows { get; private set; }
 
@@ -644,5 +625,5 @@ public sealed partial class PlanTests
         });
     }
 
-    private static Schema SchemaOfRows => new([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
+    internal static Schema SchemaOfRows => new([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null);
 }

@@ -11,31 +11,33 @@ using Kaminari.Sazanami.Expressions;
 using Microsoft.FSharp.Collections;
 using Seseragi.Files.Tests;
 
+using static Inazuma.Tests.WindowTests;
+
 namespace Inazuma.Tests;
 
 /// <summary>Whole plans on the engine against the IR evaluated row by row (<see cref="IrEvaluator"/>).</summary>
 public sealed partial class PlanTests
 {
-    private static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);
+    internal static ScalarExpr Col(string name) => ScalarExpr.NewColumn(name);
 
-    private static ScalarExpr Lit(LiteralValue value) => ScalarExpr.NewLiteral(value);
+    internal static ScalarExpr Lit(LiteralValue value) => ScalarExpr.NewLiteral(value);
 
-    private static ScalarExpr Int(int value) => Lit(LiteralValue.NewInt32(value));
+    internal static ScalarExpr Int(int value) => Lit(LiteralValue.NewInt32(value));
 
-    private static ScalarExpr Bin(BinaryOp op, ScalarExpr l, ScalarExpr r) => ScalarExpr.NewBinary(op, l, r);
+    internal static ScalarExpr Bin(BinaryOp op, ScalarExpr l, ScalarExpr r) => ScalarExpr.NewBinary(op, l, r);
 
-    private static LogicalPlan Scan(LogicalSchema? schema = null) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), schema ?? Tables.Schema);
+    internal static LogicalPlan Scan(LogicalSchema? schema = null) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), schema ?? Tables.Schema);
 
-    private static LogicalPlan Project(LogicalPlan input, params (string, ScalarExpr)[] columns) =>
+    internal static LogicalPlan Project(LogicalPlan input, params (string, ScalarExpr)[] columns) =>
         LogicalPlan.NewProject(input, ListModule.OfSeq(columns.Select(static c => Tuple.Create(c.Item1, c.Item2))));
 
-    private static LogicalPlan WithColumns(LogicalPlan input, params (string, ScalarExpr)[] columns) =>
+    internal static LogicalPlan WithColumns(LogicalPlan input, params (string, ScalarExpr)[] columns) =>
         LogicalPlan.NewWithColumns(input, ListModule.OfSeq(columns.Select(static c => Tuple.Create(c.Item1, c.Item2))));
 
     /// <summary>A table of <see cref="Row"/>s without any.</summary>
-    private static readonly MemoryBatchSource NoRows = new("rows", new Schema([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null), []);
+    internal static readonly MemoryBatchSource NoRows = new("rows", new Schema([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null), []);
 
-    private static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run)
+    internal static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run)
     {
         List<RecordBatch> batches = Tables.Batches(random, rows);
         try
@@ -51,7 +53,7 @@ public sealed partial class PlanTests
     // ---------------------------------------------------------------------------------------------------------------
     // The model: a plan applied to rows of values
 
-    private sealed record Model(List<(string Name, LogicalType Type)> Columns, List<object?[]> Rows)
+    internal sealed record Model(List<(string Name, LogicalType Type)> Columns, List<object?[]> Rows)
     {
         /// <summary>Whether the rows have an order: not after groups that may come in any.</summary>
         public bool InOrder { get; init; } = true;
@@ -59,12 +61,12 @@ public sealed partial class PlanTests
         public Func<string, object?> At(object?[] row) => name => row[Columns.FindIndex(c => c.Name == name)];
     }
 
-    private static Model Start(Row[] rows) => new(
+    internal static Model Start(Row[] rows) => new(
         [.. Tables.Schema.Fields.Select(static f => (f.Name, f.DataType))],
         [.. rows.Select(static r => (object?[])[r.I, r.L, r.S, r.U, r.F, r.D, r.T, r.V, r.B, r.Day, r.At, r.M])]);
 
     /// <summary>A random operator on top of <paramref name="plan"/>, and what it makes of the model.</summary>
-    private static (LogicalPlan, Model) Grow(Random random, LogicalPlan plan, Model model)
+    internal static (LogicalPlan, Model) Grow(Random random, LogicalPlan plan, Model model)
     {
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
@@ -124,10 +126,10 @@ public sealed partial class PlanTests
         }
     }
 
-    private static LogicalSchema SchemaOf(Model model) => LogicalSchema.OfFields(model.Columns.Select(static c => Tuple.Create(c.Name, c.Type)));
+    internal static LogicalSchema SchemaOf(Model model) => LogicalSchema.OfFields(model.Columns.Select(static c => Tuple.Create(c.Name, c.Type)));
 
     /// <summary>The first value that differs, or null.</summary>
-    private static string? Difference(Model model, List<object?[]> actual)
+    internal static string? Difference(Model model, List<object?[]> actual)
     {
         List<object?[]> expected = model.Rows;
         if (expected.Count != actual.Count) return $"{actual.Count} rows, not {expected.Count}";
@@ -200,7 +202,7 @@ public sealed partial class PlanTests
     }
 
     /// <summary>A source whose batches come over again <paramref name="times"/> times, counting what is asked of it.</summary>
-    private sealed class Counting(IBatchSource source, int times) : IBatchSource
+    internal sealed class Counting(IBatchSource source, int times) : IBatchSource
     {
         public int Read, Closed, Asked;
 
@@ -430,7 +432,7 @@ public sealed partial class PlanTests
             Assert.Empty(WithRows(new Random(3), rows, source => Tables.Run(LogicalPlan.NewFilter(Scan(), predicate), source)));
     }
 
-    private static LogicalType Decimal(int precision, int scale) => LogicalType.NewArrow(new Decimal128Type(precision, scale));
+    internal static LogicalType Decimal(int precision, int scale) => LogicalType.NewArrow(new Decimal128Type(precision, scale));
 
     /// <summary>Decimals of one scale chosen or cast to more digits have the type of more digits; a cast to fewer looks at each value.</summary>
     [Fact]

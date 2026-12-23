@@ -145,7 +145,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
 
     public IRowBlocks Finish(int threads, StopFlag stop)
     {
-        IRowBlocks rows = _sort.Sorted(_rows.Take(threads), _keys, _orders, threads);
+        IRowBlocks rows = _sort.Sorted(_rows.TakePieces(), _keys, _orders, threads);
         Dispose();
         return rows;
     }

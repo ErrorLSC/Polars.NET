@@ -20,6 +20,7 @@ internal sealed unsafe class Worker : IDisposable
     private readonly FilterProgram.State?[] _predicates;
     private readonly JoinTable.Memory[] _joins;
     private readonly Dictionary<Step, IDisposable> _states = [];
+    private readonly int[] _read; // the columns of the input, but for row numbers
     private BlockScratch? _pairs; // the rows a join gives, one block of them after another
     private long _taken; // of the build side, by the join at the end
     private ulong* _selection; // the rows kept, or null: every row
@@ -29,6 +30,7 @@ internal sealed unsafe class Worker : IDisposable
         (_pipeline, _all, _options) = (pipeline, all, options);
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
+        _read = [.. pipeline.Columns.Index().Where(static c => c.Item.Ordinal != SourceColumn.RowNumber).Select(c => pipeline.Reads >= 0 ? c.Item.Ordinal : c.Index)];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
         _joins = new JoinTable.Memory[pipeline.Joins];
         _literals = [.. pipeline.Literals.Select(l => l.Load(_literalValues))];
@@ -63,6 +65,9 @@ internal sealed unsafe class Worker : IDisposable
         return state;
     }
 
+    /// <summary>What <paramref name="step"/> of all threads has in common, safe to use from each, until the run is over; null: there is no other thread.</summary>
+    public T? Shared<T>(Step step, Func<T> start) where T : class, IDisposable => _all.Common?.Of(step, start);
+
     /// <summary>Runs the <paramref name="length"/> rows from <paramref name="start"/> on, a block of them, and what comes after this pipeline.</summary>
     /// <param name="rows">A batch's rows or a stage's, which others may read at the same time.</param>
     /// <param name="start">The first row.</param>
@@ -80,11 +85,12 @@ internal sealed unsafe class Worker : IDisposable
             if (Kept == 0) return;
         }
         // A batch holds the columns asked for, a stage's rows all it computed.
-        foreach (var (c, column) in _pipeline.Columns.Index())
+        Span<ColumnBlock> blocks = Scratch.Rent<ColumnBlock>(_read.Length);
+        rows.Blocks(_read, start, length, Scratch, blocks);
+        int read = 0;
+        foreach (SourceColumn column in _pipeline.Columns)
         {
-            Registers[column.Register] = column.Ordinal == SourceColumn.RowNumber
-                ? Numbers(number + column.First, length)
-                : rows.Block(_pipeline.Reads >= 0 ? column.Ordinal : c, start, length, Scratch);
+            Registers[column.Register] = column.Ordinal == SourceColumn.RowNumber ? Numbers(number + column.First, length) : blocks[read++];
         }
         RunSteps();
     }
