@@ -69,7 +69,7 @@ public sealed partial class PlanTests
         RandomExpressions expressions = new(random);
         int depth = random.Next(1, 4);
         // Which rows a limit keeps, and how they are numbered, depends on their order.
-        switch (random.Next(model.InOrder ? 15 : 12))
+        switch (random.Next(model.InOrder ? 17 : 14))
         {
             case 0 or 1:
             {
@@ -108,7 +108,9 @@ public sealed partial class PlanTests
                 return Distinct(random, plan, model);
             case 9 or 10 or 11:
                 return Joined(random, plan, model, expressions);
-            case 12:
+            case 12 or 13:
+                return WithWindows(random, plan, model, expressions, depth);
+            case 14:
                 return Numbered(random, plan, model);
             default:
             {
@@ -291,16 +293,16 @@ public sealed partial class PlanTests
     public void Everything_NotSupported_IsNamed()
     {
         ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToUpper, ListModule.OfArray([Col("T")]), LogicalTypes.String);
-        ScalarExpr sum = ScalarExpr.NewAggregation(AggKind.Sum, Col("L"), false);
+        ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.Median, Col("L"), false);
         LogicalPlan plan = LogicalPlan.NewReverse(
             WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
-                ("sum", sum), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))));
+                ("middle", middle), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))));
         var refused = Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)]));
         Assert.Equal(5, refused.Parts.Count);
         Assert.Contains("to_upper", refused.Parts[0]);
         Assert.StartsWith("Filter: ", refused.Parts[0]);
         Assert.Contains("col(\"T\")", refused.Parts[0]);
-        Assert.StartsWith("WithColumns: ", refused.Parts[1]);
+        Assert.Equal("WithColumns: Median(col(\"L\"))", refused.Parts[1]);
         Assert.Contains("(over Int32, Int64)", refused.Parts[2]);
         Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
         Assert.Equal("Reverse: the operator", refused.Parts[4]);

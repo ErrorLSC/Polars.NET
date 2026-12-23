@@ -45,8 +45,8 @@ internal abstract class StageSink
 /// <summary>The rows of a stage as they come in, a block per input of its <see cref="StageSink"/>.</summary>
 internal interface IGathering : IBlockSink, IDisposable
 {
-    /// <summary>What became of them, worked out by up to <paramref name="threads"/> threads. The gathering is over then: its memory is the result's, unless this throws.</summary>
-    IRowBlocks Finish(int threads);
+    /// <summary>What became of them, worked out by up to <paramref name="threads"/> threads. The gathering is over then: its memory is the result's, unless this throws. Null once <paramref name="stop"/> is set: no one wants the rows, and it is only to be disposed.</summary>
+    IRowBlocks? Finish(int threads, StopFlag stop);
 }
 
 /// <summary>A gathering of some of a stage's rows, whichever they are, which takes in what another one gathered.</summary>

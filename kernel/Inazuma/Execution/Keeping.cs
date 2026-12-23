@@ -37,7 +37,7 @@ internal sealed class KeepSink(KeptColumn[] columns, IReadOnlySet<int>? read = n
 
         public void Append(RecordBatch piece) => _rows.Append(piece);
 
-        public IRowBlocks Finish(int threads)
+        public IRowBlocks Finish(int threads, StopFlag stop)
         {
             KeptRows rows = new(_rows.Take(threads), sink.Positions());
             Dispose();

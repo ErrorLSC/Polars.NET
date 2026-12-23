@@ -16,7 +16,7 @@ namespace Kaminari.Inazuma.Binding;
 /// say which register a name is; an aggregation or a sort ends a stage, and what is above it reads its columns in another.
 /// Everything the engine does not run is collected, then refused at once.
 /// </summary>
-internal sealed class PlanBinder
+internal sealed partial class PlanBinder
 {
     /// <summary>A pipeline as it is bound.</summary>
     private sealed class Draft(List<string> unsupported)
@@ -218,12 +218,19 @@ internal sealed class PlanBinder
             case LogicalPlan.Filter filter:
             {
                 if (Node(filter.input) is not { } input) return null;
+                if (ReadsOtherRows(filter.predicate))
+                {
+                    var (all, taken) = Windowed(input, [filter.predicate], "Filter");
+                    if (taken[0] is { } over && all.Expressions.BindPredicate(over, all.Scope, "Filter") is { } kept) all.Expressions.Steps.Add(new FilterStep(kept));
+                    return Without(all, input.Scope.Columns.Count);
+                }
                 if (LeftBySource(input, filter.predicate) is not { } left) return input;
                 if (input.Expressions.BindPredicate(left, input.Scope, "Filter") is { } predicate) input.Expressions.Steps.Add(new FilterStep(predicate));
                 return input;
             }
 
-            case LogicalPlan.Project project when project.projections.Any(static p => HasAggregate(p.Item2)):
+            // Aggregates beside a column with a value of each row are of all rows, for each of them.
+            case LogicalPlan.Project project when project.projections.Any(static p => HasAggregate(p.Item2)) && !project.projections.Any(static p => !HasAggregate(p.Item2) && ReadsRow(p.Item2)):
                 return Node(project.input) is { } rows ? Aggregation([], [.. project.projections.Select(static p => (p.Item1, p.Item2))], null, false, rows, "Project") : null;
 
             case LogicalPlan.GroupBy group:
@@ -258,22 +265,25 @@ internal sealed class PlanBinder
             }
 
             case LogicalPlan.Project project:
-                return Node(project.input) is { } projected
-                    ? projected with { Scope = new([.. project.projections.Select(p => (p.Item1, projected.Expressions.Bind(p.Item2, projected.Scope, "Project"), (string?)null))]) }
-                    : null;
+            {
+                if (Node(project.input) is not { } input) return null;
+                var (projected, values) = Windowed(input, [.. project.projections.Select(static p => p.Item2)], "Project");
+                return projected with { Scope = new([.. project.projections.Zip(values, (p, value) => (p.Item1, BindOrNone(projected, value, "Project"), (string?)null))]) };
+            }
 
             case LogicalPlan.WithColumns with:
             {
                 if (Node(with.input) is not { } input) return null;
-                List<(string Name, int Register, string? WhyNot)> columns = [.. input.Scope.Columns];
-                foreach (var (name, expression) in with.columns)
+                var (all, values) = Windowed(input, [.. with.columns.Select(static c => c.Item2)], "WithColumns");
+                List<(string Name, int Register, string? WhyNot)> columns = [.. Without(all, input.Scope.Columns.Count).Scope.Columns];
+                foreach (var ((name, _), value) in with.columns.Zip(values))
                 {
-                    var column = (name, input.Expressions.Bind(expression, input.Scope, "WithColumns"), (string?)null);
+                    var column = (name, BindOrNone(all, value, "WithColumns"), (string?)null);
                     int at = columns.FindIndex(c => c.Name == name);
                     if (at < 0) columns.Add(column);
                     else columns[at] = column;
                 }
-                return input with { Scope = new(columns) };
+                return all with { Scope = new(columns) };
             }
 
             case LogicalPlan.Rename rename:
@@ -320,6 +330,13 @@ internal sealed class PlanBinder
                 return null;
         }
     }
+
+    // An expression that is null was refused already.
+    private static int BindOrNone(Bound rows, ScalarExpr? e, string node) => e is null ? ExpressionBinder.None : rows.Expressions.Bind(e, rows.Scope, node);
+
+    /// <summary>Whether an expression has a value of its own for each row: it reads a column, or a function of the rows' order, outside of every aggregate.</summary>
+    private static bool ReadsRow(ScalarExpr e) => e is ScalarExpr.Column or ScalarExpr.Window || e is ScalarExpr.Function { func: { IsNUnique: false } f } && ScalarExprOps.isFrameFunction(f)
+        || e is not (ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true }) && ScalarExprOps.children(e).Any(ReadsRow);
 
     /// <summary>The pipeline that reads what <paramref name="sink"/> makes of the rows of <paramref name="draft"/>, with which their stage ends.</summary>
     private Draft Follow(Draft draft, StageSink sink)
@@ -643,8 +660,12 @@ internal sealed class PlanBinder
     }
 
     /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), <paramref name="inOrder"/> of first appearance or in any, as the keys, then <paramref name="results"/>: expressions over aggregates.</summary>
-    private Bound Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Bound input, string node)
+    private Bound? Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Bound input, string node)
     {
+        if (WindowedArguments(input, [.. keys.Select(static k => k.Value)], [.. results.Select(static r => r.Value)], node) is not var (with, keyValues, values)) return null;
+        input = with;
+        keys = [.. keys.Zip(keyValues, static (k, value) => (k.Name, value))];
+        results = [.. results.Zip(values, static (r, value) => (r.Name, value))];
         ExpressionBinder before = input.Expressions;
         int[] keyRegisters = [.. keys.Select(k => before.Bind(k.Value, input.Scope, node))];
         List<Aggregate> aggregates = [];
@@ -729,12 +750,14 @@ internal sealed class PlanBinder
     private Bound Sort(SortOrder[] orderings, Bound input)
     {
         if (orderings.Length == 0) return input;
+        var (rows, values) = Windowed(input, [.. orderings.Select(static o => o.Expr)], "Sort");
         List<(KeptColumn, SortKey)> keys = [];
-        foreach (SortOrder order in orderings)
+        foreach (var (order, value) in orderings.Zip(values))
         {
-            int key = input.Expressions.Bind(order.Expr, input.Scope, "Sort");
-            if (key != ExpressionBinder.None) keys.Add((ColumnOf(input, key), new(order.Descending, !order.NullsLast)));
+            int key = BindOrNone(rows, value, "Sort");
+            if (key != ExpressionBinder.None) keys.Add((ColumnOf(rows, key), new(order.Descending, !order.NullsLast)));
         }
+        input = Without(rows, input.Scope.Columns.Count);
         return Moved(input, Follow(input.Draft, new SortSink([.. Carried(input).Select(r => ColumnOf(input, r))], [.. keys])));
     }
 

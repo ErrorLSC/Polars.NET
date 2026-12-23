@@ -51,7 +51,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
 
         public void Append(RecordBatch piece) => _rows.Append(piece);
 
-        public IRowBlocks Finish(int threads)
+        public IRowBlocks Finish(int threads, StopFlag stop)
         {
             IRowBlocks sorted = sort.Sorted(_rows.Take(threads), [.. sort.KeysAt], [.. sort.Orders], threads);
             Dispose();

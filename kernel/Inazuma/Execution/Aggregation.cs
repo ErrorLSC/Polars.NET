@@ -169,10 +169,10 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
 
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true) => Append(columns, length, null, scratch);
 
-    /// <summary>Appends rows; with <paramref name="places"/> those they have in the order of all, else they come after one another.</summary>
+    /// <summary>Appends rows; with <paramref name="places"/> those they have in the order of all, else they come after one another. <paramref name="groupOf"/> takes the group of each, where someone asks.</summary>
     /// <remarks>Not inlined: the loops that are, here, would share their registers with all that the caller does.</remarks>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, Int128* places, BlockScratch scratch)
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, Int128* places, BlockScratch scratch, int* groupOf = null)
     {
         // The group of each row, or the one group of them all.
         int* groups = null;
@@ -190,10 +190,11 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             {
                 foreach (ref ColumnBlock key in keys) key.Length = 1;
                 _groups.Assign(keys, _keyTypes, new(ref only), scratch);
+                if (groupOf != null) new Span<int>(groupOf, length).Fill(only);
             }
             else
             {
-                groups = scratch.RentPointer<int>(length);
+                groups = groupOf != null ? groupOf : scratch.RentPointer<int>(length);
                 _groups.Assign(keys, _keyTypes, new(groups, length), scratch);
             }
             Grow(_groups.Count);
@@ -236,13 +237,24 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         from.Clear();
     }
 
+    /// <summary>How many groups there are.</summary>
+    public int Groups => _count;
+
+    /// <summary>Takes in the groups of <paramref name="other"/>, which stays as it is; <paramref name="groups"/> says which one here each of them is.</summary>
+    public void Merge(AggregateTable other, Span<int> groups) => Merge(other, 0, groups);
+
     // Takes in the groups of another table from `first` to before `end`.
     private void Merge(AggregateTable other, int first, int end)
     {
         if (first == end) return;
         // The group here of each group there.
         using NativeArray<int> map = new(end - first);
-        Span<int> groups = map.AsSpan(0, end - first);
+        Merge(other, first, map.AsSpan(0, end - first));
+    }
+
+    private void Merge(AggregateTable other, int first, Span<int> groups)
+    {
+        if (groups.IsEmpty) return;
         if (_groups is null) groups[0] = 0;
         else
         {
@@ -501,7 +513,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     // ---------------------------------------------------------------------------------------------------------------
     // The groups as rows
 
-    public IRowBlocks Finish(int threads)
+    public IRowBlocks Finish(int threads, StopFlag stop)
     {
         // Those of one thread, or of few rows, are in order already.
         if (_sink.InOrder && !_picked[0].Places.InOrder(_count))
@@ -1167,7 +1179,7 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
 
     public void Merge(IPartialGathering other) => throw new NotSupportedException();
 
-    public IRowBlocks Finish(int threads) => throw new NotSupportedException();
+    public IRowBlocks Finish(int threads, StopFlag stop) => throw new NotSupportedException();
 
     public void Dispose()
     {

@@ -6,11 +6,13 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
 ## What it runs
 
 * **Operators:** Scan, Filter, Project, WithColumns, Rename, Limit, Empty, Shared (computed once), GroupBy with its having,
-  a Project of aggregates (one row), Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
+  a Project of aggregates (one row), windows in projections, filters, sort and group keys and the arguments of aggregates over all rows, Sort, Union, WithRowIndex, Distinct (keeping the first or any of equal rows), Join
   of every kind on any number of keys.
 * **Aggregates:** Len, Count (also of distinct values), Sum and SumOrNull of numbers, booleans, decimals (exact, a total checked against 38
   digits) and durations, Mean of numbers, the four Min and Max of numbers, dates, times, strings and binaries, First and Last (also of the values
   that are not null) of every type; expressions over them.
+* **Windows:** every aggregate over a whole partition, and those without distinct values over a frame from one of its ends to the row or the rows tied with it;
+  ranks by the order or by a value, shifts, cumulative functions, the last value that is not null. A frame function stands for a window over all rows, and so does an aggregate in a filter, or in a projection beside other columns (where every column aggregates there is one row).
 * **Expressions:** columns, literals, arithmetic and numeric casts, decimal arithmetic and casts (exact, checked against
   38 digits), comparisons, three-valued logic, IN over values, prefix, suffix and substring tests, LIKE and regular
   expressions that are pieces with `.*` between them, null and NaN tests, conditionals, coalesce, the year of a date or
@@ -29,7 +31,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -59,6 +61,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
   the rows by number, on its own thread. Rows that come in order are found to be so, and stay. Under a limit of few rows (`TopGathering`) each thread keeps the first of its own alone, and
   drops what is behind the last of them before it is kept.
+* **Windows** end a stage (`WindowSink`), which keeps its rows as they came and gives them with a column more for each function; what
+  is around the functions is computed behind it. A window that reads another one's values comes a stage later; all others share one. Functions with the same partitions and order
+  share the sorted row numbers (`Sazanami/Windowing`). What takes a whole partition alike uses any order of the same partitions that is
+  there; where none is, it is a grouping's aggregates read by the group of each row, or, of many groups, by sorted rows too: each thread looks at its first rows to tell.
+  A distinct count is always a grouping's.
 * **Row numbers** are places: those of a row among the rows that enter a pipeline. Behind a filter the rows are kept
   first. A row that enters without a number of 32 bits fails the query, also in the block a limit ends in. **A distinct** keeps whole rows as they came, not its keys: the row that opens a group.
 * **Memory:** what a stage gathers is one batch, whose columns hold at most 2 GB each; more is refused by name. A thread takes

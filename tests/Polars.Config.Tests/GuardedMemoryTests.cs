@@ -122,7 +122,11 @@ public sealed unsafe class GuardedMemoryTests : IDisposable
             LogicalPlan sorted = LogicalPlan.NewSort(LogicalPlan.NewFilter(scan, Before(5500)), ListModule.OfArray([new SortOrder(name, true, false), new SortOrder(id, false, false)]));
             LogicalPlan grouped = LogicalPlan.NewSort(LogicalPlan.NewGroupBy(scan, ListModule.OfArray([name]), ListModule.OfArray([Tuple.Create("Id", ScalarExpr.NewAggregation(AggKind.Min, id, false))]), null, false),
                 ListModule.OfArray([new SortOrder(id, false, false)]));
-            foreach (LogicalPlan plan in (LogicalPlan[])[scan, LogicalPlan.NewFilter(scan, Before(70)), chosen, sorted, grouped])
+            // Its own name again, by the number of a row, and as that of its group.
+            LogicalPlan Windowed(AggKind kind, WindowFrame frame) => LogicalPlan.NewProject(scan, ListModule.OfArray([Tuple.Create("Id", id),
+                Tuple.Create("Name", ScalarExpr.NewWindow(ScalarExpr.NewAggregation(kind, name, false), ListModule.OfArray([name]), ListModule.OfArray<SortOrder>([]), frame))]));
+            LogicalPlan windowed = Windowed(AggKind.First, WindowFrame.NewBetween(FrameUnit.Rows, 0, null)), byGroup = Windowed(AggKind.Max, WindowFrame.Partition);
+            foreach (LogicalPlan plan in (LogicalPlan[])[scan, LogicalPlan.NewFilter(scan, Before(70)), chosen, sorted, grouped, windowed, byGroup])
             {
                 using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 64, BatchRows: 700, Threads: threads, MorselRows: 256)).Execute();
                 while (stream.ReadNextRecordBatch() is { } batch) results.Add((ReferenceEquals(plan, chosen) ? "chosen" : "", batch));

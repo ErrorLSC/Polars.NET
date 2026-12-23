@@ -291,7 +291,7 @@ internal sealed class StageRun : IDisposable
         }
         else if (!_full.IsEmpty) Combined(cancellationToken, [(IPartialGathering)_gathering!]);
         _gathering ??= _stage.Sink!.Start(); // there was no row
-        IRowBlocks rows = _gathering.Finish(_options.Workers);
+        IRowBlocks rows = _gathering.Finish(_options.Workers, _stop) ?? throw new OperationCanceledException(cancellationToken);
         _gathering = null;
         return rows;
     }

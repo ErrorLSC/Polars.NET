@@ -42,7 +42,7 @@ internal sealed class JoinSink(KeptColumn[] columns, KeptColumn[] keys, IArrowTy
 
         public void Append(RecordBatch piece) => _rows.Append(piece);
 
-        public IRowBlocks Finish(int threads)
+        public IRowBlocks Finish(int threads, StopFlag stop)
         {
             JoinRows rows = new(_rows.Take(threads), sink.Places(sink.Columns), sink.Places(sink.Keys), new(sink.Types, sink.NullsEqual), sink.Marks, threads);
             Dispose();

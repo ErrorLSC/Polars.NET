@@ -13,8 +13,8 @@ internal sealed partial class ExpressionBinder
     /// <summary>The digits by which a sum of as many rows as there can be has more than its values.</summary>
     private const int SumDigits = 19;
 
-    /// <summary>An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted).</summary>
-    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node)
+    /// <summary>An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).</summary>
+    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null)
     {
         int input = None;
         if (!e.kind.IsLen)
@@ -28,10 +28,11 @@ internal sealed partial class ExpressionBinder
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
         if (distinct && !(e.kind.IsCount && StorageTypes.TryOf(from) is not null) || !Aggregates(e.kind, from) || TypeOf(over) is not { } type)
         {
-            Refuse(over, node);
+            if (whole is null) Refuse(over, node);
+            else Note($"{node}: {ExactExpressions.Text(whole)}");
             return null;
         }
-        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, Shown(over)) { Distinct = distinct };
+        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct };
     }
 
     private static bool Aggregates(AggKind kind, IArrowType type)

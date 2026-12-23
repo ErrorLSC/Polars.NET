@@ -99,7 +99,7 @@ internal sealed class DistinctSink(KeptColumn[] columns, GroupKey[] keys, bool f
 
         private const int Step = 2048;
 
-        public IRowBlocks Finish(int threads)
+        public IRowBlocks Finish(int threads, StopFlag stop)
         {
             KeptRows rows = new(_rows.Take(threads), _sink.Positions());
             Dispose();
