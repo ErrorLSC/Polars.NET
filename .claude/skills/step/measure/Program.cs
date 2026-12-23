@@ -120,7 +120,20 @@ else
         foreach (string k in (string[])["s0", "s2"]) Case($"rows {most + 1} %: {k}", P(kept, (k, C(k))), src, n);
     }
     foreach (string k in (string[])["sel", "n0", "i0", "s0"]) Case($"group by {k}: len, sum, mean, max", G(scan, [C(k)], a), src, n);
+    foreach (string k in (string[])["n0", "i0", "s0"]) Case($"in order by {k}: len, sum, mean, max", LogicalPlan.NewGroupBy(scan, ListModule.OfArray([C(k)]), ListModule.OfSeq(a.Select(x => Tuple.Create(x.Item1, x.Item2))), FSharpOption<ScalarExpr>.None, true), src, n);
     Case("ungrouped: len, sum, mean, max", P(scan, a), src, n);
+    // Values of one row of each group, and the extremes of strings.
+    foreach (string k in (string[])["sel", "n0", "i0"])
+    {
+        Case($"first by {k}: i1, d1", G(scan, [C(k)], ("f", A(AggKind.First, C("i1"))), ("g", A(AggKind.First, C("d1")))), src, n);
+        Case($"last by {k}: i1, d1", G(scan, [C(k)], ("f", A(AggKind.Last, C("i1"))), ("g", A(AggKind.Last, C("d1")))), src, n);
+        Case($"first and last by {k}: s2", G(scan, [C(k)], ("f", A(AggKind.First, C("s2"))), ("g", A(AggKind.Last, C("s2")))), src, n);
+        Case($"last by {k}: not null d1", G(scan, [C(k)], ("f", A(AggKind.LastNonNull, C("d1")))), src, n);
+        Case($"min and max by {k}: s2", G(scan, [C(k)], ("f", A(AggKind.Min, C("s2"))), ("g", A(AggKind.Max, C("s2")))), src, n);
+    }
+    Case("min and max of all: s2", P(scan, ("f", A(AggKind.Min, C("s2"))), ("g", A(AggKind.Max, C("s2")))), src, n);
+    Case("min and max of all: s0", P(scan, ("f", A(AggKind.Min, C("s0"))), ("g", A(AggKind.Max, C("s0")))), src, n);
+    Case("first and last of all: i1, s2", P(scan, ("f", A(AggKind.First, C("i1"))), ("g", A(AggKind.Last, C("s2")))), src, n);
     // Joins alone: t against its own distinct keys, in another order, with one column to take; summed, so that no result is written.
     MemoryBatchSource Keys(LogicalPlan rows, string[] keys)
     {
