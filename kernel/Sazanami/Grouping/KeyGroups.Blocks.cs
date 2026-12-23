@@ -104,6 +104,9 @@ internal sealed partial class KeyGroups
     /// <summary>Column <paramref name="column"/> of the keys of <paramref name="count"/> groups from <paramref name="first"/> on (see <see cref="StoredKeys.Read"/>).</summary>
     public ColumnBlock Keys(int column, int first, int count, StorageType storage, BlockScratch scratch) => _stored[column].Read(first, count, storage, scratch);
 
+    /// <summary>The bytes of all keys that are strings or binaries.</summary>
+    public long TextBytes => _stored.Sum(static s => (long)s.Bytes);
+
     /// <summary>The bits of a hash that tell its partition: others than those that choose a slot.</summary>
     public const int PartitionBits = 10;
 

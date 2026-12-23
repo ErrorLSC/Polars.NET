@@ -30,6 +30,9 @@ internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
     /// <summary>The values it holds (at least what was asked for: the pool's block sizes round up).</summary>
     public int Capacity => _capacity;
 
+    /// <summary>Where the values are: valid as long as a span of them. Null while it holds none.</summary>
+    public T* Pointer => _ptr;
+
     /// <summary>The whole array (its capacity).</summary>
     public Span<T> Span => new(_ptr, _capacity);
 

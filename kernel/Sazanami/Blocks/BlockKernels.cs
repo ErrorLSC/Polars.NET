@@ -58,6 +58,19 @@ internal static unsafe partial class BlockKernels
         return flat;
     }
 
+    /// <summary>The bytes of the strings of a flat block of views that lie in its data buffers.</summary>
+    public static long LongBytes(in ColumnBlock block)
+    {
+        if (block.Storage != StorageType.Views) return 0;
+        long bytes = 0;
+        for (int row = 0; row < block.Length; row++)
+        {
+            int length = *(int*)((byte*)block.Values + 16L * row);
+            if (length > BytesTests.MaxInline && (block.Valid == null || (block.Valid[row >> 6] >> (row & 63) & 1) != 0)) bytes += length;
+        }
+        return bytes;
+    }
+
     /// <summary>Booleans as numbers, 0 and 1.</summary>
     public static ColumnBlock FromBits<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, INumber<T>
     {

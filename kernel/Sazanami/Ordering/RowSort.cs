@@ -74,6 +74,31 @@ internal static unsafe class RowSort
         }
     }
 
+    /// <summary>
+    /// The same of rows that have one number each already, of <paramref name="bits"/> bits at most: <paramref name="order"/> takes the
+    /// numbers of all of them. The numbers are lost.
+    /// </summary>
+    public static bool Order(Span<ulong> numbers, int bits, Span<int> order, int threads)
+    {
+        int rows = numbers.Length;
+        if (order.Length != rows) throw new ArgumentException($"{order.Length} places for {rows} rows.", nameof(order));
+        if (rows == 0) return true;
+        threads = rows < 2 * ChunkRows ? 1 : threads;
+        fixed (ulong* words = numbers)
+        fixed (int* target = order)
+        {
+            if (IsAscending(words, rows, strictly: false, threads))
+            {
+                for (int i = 0; i < rows; i++) target[i] = i;
+                return true;
+            }
+            int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
+            if (bits + rowBits <= 64) Sort<OneWord>(words, rows, bits, rowBits, target, rows, null, threads);
+            else Sort<WordAndRow>(words, rows, bits, rowBits, target, rows, null, threads);
+            return false;
+        }
+    }
+
     // Whether no word is below the one before it, nor equal to it where equal ones do not say all. Most rows out of order are found at once.
     private static bool IsAscending(ulong* words, int rows, bool strictly, int threads)
     {
