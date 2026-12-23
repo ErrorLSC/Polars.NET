@@ -6,7 +6,10 @@ internal interface IRowBlocks : IDisposable
     /// <summary>The rows.</summary>
     int Rows { get; }
 
-    /// <summary><paramref name="length"/> rows of column <paramref name="column"/> from <paramref name="start"/> on, valid until the scratch is reset.</summary>
+    /// <summary>The first row behind <paramref name="start"/> that no block has together with it, where rows lie in several pieces; else any number behind them all.</summary>
+    int EndOfPiece(int start) => int.MaxValue;
+
+    /// <summary><paramref name="length"/> rows of column <paramref name="column"/> from <paramref name="start"/> on, all of one piece (<see cref="EndOfPiece"/>), valid until the scratch is reset.</summary>
     ColumnBlock Block(int column, int start, int length, BlockScratch scratch);
 }
 
