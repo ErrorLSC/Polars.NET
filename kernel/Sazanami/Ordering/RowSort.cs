@@ -50,28 +50,106 @@ internal static unsafe class RowSort
         if (keys.Length != orders.Length) throw new ArgumentException("Every key needs its order.", nameof(orders));
         if (order.Length > rows) throw new ArgumentException($"{order.Length} places for {rows} rows.", nameof(order));
         if (order.IsEmpty) return true;
+        fixed (int* target = order) return Order(keys, 0, orders, rows, target, order.Length, null, threads);
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="keys"/> in partitions: those equal in the first <paramref name="partitionBy"/> keys come together, the
+    /// partitions in any order, each in that of the other keys, ties as they came. <paramref name="breaks"/> says of each place what
+    /// begins there (<see cref="NewPeer"/>, <see cref="NewPartition"/>, or 0: the row is tied with the one before). Returns whether the
+    /// rows came so.
+    /// </summary>
+    /// <exception cref="NotSupportedException">A key's values have no order here (dictionaries are to be looked up first).</exception>
+    public static bool Partition(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, Span<int> order, Span<byte> breaks, int threads)
+    {
+        if (keys.Length != orders.Length) throw new ArgumentException("Every key needs its order.", nameof(orders));
+        if ((uint)partitionBy > (uint)keys.Length) throw new ArgumentOutOfRangeException(nameof(partitionBy));
+        if (order.Length != rows || breaks.Length != rows) throw new ArgumentException($"{order.Length} places and {breaks.Length} breaks for {rows} rows.", nameof(order));
+        if (rows == 0) return true;
+        fixed (int* target = order)
+        fixed (byte* begins = breaks) return Order(keys, partitionBy, orders, rows, target, rows, begins, threads);
+    }
+
+    /// <summary>What <see cref="Partition"/> says of a place whose row is not tied with the one before, in the same partition.</summary>
+    public const byte NewPeer = 1;
+
+    /// <summary>And of one where a partition begins, and its first peers with it.</summary>
+    public const byte NewPartition = 3;
+
+    // `breaks` null: nobody asks for them, and `partitionBy` is 0.
+    private static bool Order(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, int* target, int wanted, byte* breaks, int threads)
+    {
         threads = rows < 2 * ChunkRows ? 1 : threads;
         // A column of nulls alone orders nothing.
+        partitionBy -= keys[..partitionBy].ToArray().Count(static k => k.Data.DataType is NullType);
         var some = keys.ToArray().Zip(orders.ToArray()).Where(static k => k.First.Data.DataType is not NullType).ToArray();
         keys = (IArrowArray[])[.. some.Select(static k => k.First)];
         orders = (SortKey[])[.. some.Select(static k => k.Second)];
         using NativeArray<ulong> words = new(rows);
-        fixed (int* target = order)
+        ulong* packed = words.Pointer;
+        int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
+        int bits = Pack(keys, partitionBy, orders, rows, packed, 0, threads, out int told, out int orderBits);
+        // Partitions may come in any order: numbered, they take few bits, and leave room for the keys behind them.
+        if (told < keys.Length && partitionBy > 0 && (told < partitionBy || bits - orderBits > rowBits) && Numbered(keys[..partitionBy], rows, packed, threads) is { } numbers)
         {
-            ulong* packed = (ulong*)Unsafe.AsPointer(ref words.At(0)); // native memory
-            int bits = Pack(keys, orders, rows, packed, threads, out int told);
-            bool whole = told == keys.Length;
-            if (IsAscending(packed, rows, strictly: !whole, threads))
-            {
-                for (int i = 0; i < order.Length; i++) target[i] = i;
-                return true;
-            }
-            Ties? ties = whole ? null : new(ArrowOrder.Columns([.. keys[told..].ToArray().Select(static k => new OrderColumn(k))]), [.. orders[told..]]);
-            int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
-            if (bits + rowBits <= 64) Sort<OneWord>(packed, rows, bits, rowBits, target, order.Length, ties, threads);
-            else Sort<WordAndRow>(packed, rows, bits, rowBits, target, order.Length, ties, threads);
-            return false;
+            keys = keys[partitionBy..];
+            orders = orders[partitionBy..];
+            partitionBy = 0;
+            bits = Pack(keys, 0, orders, rows, packed, numbers, threads, out told, out _);
+            orderBits = bits - numbers;
         }
+        bool whole = told == keys.Length;
+        Breaks begins = new(breaks, orderBits, Math.Max(0, partitionBy - told));
+        if (IsAscending(packed, rows, strictly: !whole, threads))
+        {
+            for (int i = 0; i < wanted; i++) target[i] = i;
+            if (!begins.Wanted) return true;
+            begins.First();
+            Each(rows, threads, (start, end) =>
+            {
+                for (int i = Math.Max(1, start); i < end; i++) begins.Write(i, packed[i - 1] ^ packed[i]);
+            });
+            return true;
+        }
+        Ties? ties = whole ? null : new(ArrowOrder.Columns([.. keys[told..].ToArray().Select(static k => new OrderColumn(k))]), [.. orders[told..]]);
+        if (bits + rowBits <= 64) Sort<OneWord>(packed, rows, bits, rowBits, target, wanted, ties, begins, threads);
+        else Sort<WordAndRow>(packed, rows, bits, rowBits, target, wanted, ties, begins, threads);
+        return false;
+    }
+
+    /// <summary>Where what begins at each place is written, if someone asks.</summary>
+    /// <param name="at">By place; null: no one does.</param>
+    /// <param name="orderBits">The lower bits of a word that say nothing of the partition.</param>
+    /// <param name="tied">How many of the keys that tied rows are compared by are still the partition's.</param>
+    private readonly struct Breaks(byte* at, int orderBits, int tied)
+    {
+        public bool Wanted => at != null;
+
+        public void First() => *at = NewPartition;
+
+        /// <summary>By the bits in which the word of a row differs from that of the one before.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Write(int place, ulong differ) => at[place] = differ == 0 ? (byte)0 : orderBits < 64 && differ >> orderBits != 0 ? NewPartition : NewPeer;
+
+        /// <summary>By the first key that two rows of one word differ in.</summary>
+        public void Write(int place, int key) => at[place] = key < 0 ? (byte)0 : key < tied ? NewPartition : NewPeer;
+    }
+
+    /// <summary>
+    /// The rows' partitions as numbers in the upper bits of their words, as many bits as are returned; null, and the words as they were,
+    /// where most rows seem to be one alone.
+    /// </summary>
+    private static int? Numbered(ReadOnlySpan<IArrowArray> keys, int rows, ulong* words, int threads)
+    {
+        using NativeArray<int> ids = new(rows);
+        if (Distinct([.. keys], rows, ids.Pointer, int.MaxValue, threads) is not { } rowOf) return null;
+        int bits = 32 - BitOperations.LeadingZeroCount((uint)(rowOf.Count - 1));
+        int* idOf = ids.Pointer;
+        Each(rows, threads, (start, end) =>
+        {
+            for (int i = start; i < end; i++) words[i] = bits == 0 ? 0 : (ulong)idOf[i] << (64 - bits);
+        });
+        return bits;
     }
 
     /// <summary>
@@ -93,8 +171,8 @@ internal static unsafe class RowSort
                 return true;
             }
             int rowBits = 32 - BitOperations.LeadingZeroCount((uint)(rows - 1));
-            if (bits + rowBits <= 64) Sort<OneWord>(words, rows, bits, rowBits, target, rows, null, threads);
-            else Sort<WordAndRow>(words, rows, bits, rowBits, target, rows, null, threads);
+            if (bits + rowBits <= 64) Sort<OneWord>(words, rows, bits, rowBits, target, rows, null, default, threads);
+            else Sort<WordAndRow>(words, rows, bits, rowBits, target, rows, null, default, threads);
             return false;
         }
     }
@@ -119,16 +197,21 @@ internal static unsafe class RowSort
     // ---------------------------------------------------------------------------------------------------------------
     // Keys as numbers
 
-    /// <summary>The keys of each row in one number of so many bits; <paramref name="told"/>: how many of the first keys are equal where those are.</summary>
-    private static int Pack(ReadOnlySpan<IArrowArray> keys, ReadOnlySpan<SortKey> orders, int rows, ulong* words, int threads, out int told)
+    /// <summary>
+    /// The keys of each row in one number of so many bits, behind the <paramref name="used"/> upper ones it has already;
+    /// <paramref name="told"/>: how many of the first keys are equal where those are; <paramref name="orderBits"/>: how many of the bits are
+    /// of keys behind the first <paramref name="partitionBy"/>.
+    /// </summary>
+    private static int Pack(ReadOnlySpan<IArrowArray> keys, int partitionBy, ReadOnlySpan<SortKey> orders, int rows, ulong* words, int used, int threads, out int told, out int orderBits)
     {
-        new Span<ulong>(words, rows).Clear();
+        if (used == 0) new Span<ulong>(words, rows).Clear();
         using NativeArray<ulong> images = new(rows);
         ulong* image = (ulong*)Unsafe.AsPointer(ref images.At(0));
         told = keys.Length;
-        int used = 0;
+        int ofPartition = -1;
         for (int k = 0; k < keys.Length; k++)
         {
+            if (k == partitionBy) ofPartition = used;
             IArrowArray key = keys[k];
             SortKey direction = orders[k];
             bool all = Images(key, rows, image, threads, out ulong least, out ulong greatest, out int idle);
@@ -171,6 +254,7 @@ internal static unsafe class RowSort
         {
             for (int i = start; i < end; i++) words[i] >>= unused;
         });
+        orderBits = ofPartition < 0 ? 0 : used - ofPartition;
         return used;
     }
 
@@ -296,39 +380,9 @@ internal static unsafe class RowSort
     /// </summary>
     private static bool Ranks(IArrowArray key, int rows, ulong* images, int threads)
     {
-        if (rows < FewRows) return false;
-        using NativeArray<int> ids = new(rows); // of each row the group, in its chunk and then among all
-        int* idOf = (int*)Unsafe.AsPointer(ref ids.At(0));
-        int probed = Math.Min(rows, ProbedRows);
-        using (KeyGroups first = new(1))
-        using (NativeArray<int> groups = new(probed), firsts = new(probed))
-        {
-            if (Group(first, 0, probed, groups, firsts) > probed / 2) return false;
-        }
-        using KeyGroups all = new(1);
-        List<int> rowOf = []; // one of each distinct string
-        bool many = false;
-        Each(rows, threads, (start, end) =>
-        {
-            if (Volatile.Read(ref many)) return;
-            using KeyGroups own = new(1);
-            using NativeArray<int> groups = new(end - start), firsts = new(end - start);
-            int count = Group(own, start, end, groups, firsts);
-            if (count > MostRanks)
-            {
-                Volatile.Write(ref many, true);
-                return;
-            }
-            lock (all)
-            {
-                all.Merge(own, groups.AsSpan(0, count));
-                // New ones are numbered on in their order.
-                for (int g = 0; g < count; g++) if (groups.At(g) == rowOf.Count) rowOf.Add(start + firsts.At(g));
-                if (all.Count > MostRanks) Volatile.Write(ref many, true);
-            }
-            for (int i = start; i < end; i++) idOf[i] = groups.At(idOf[i]);
-        });
-        if (many) return false;
+        using NativeArray<int> ids = new(rows); // of each row
+        int* idOf = ids.Pointer;
+        if (Distinct([key], rows, idOf, MostRanks, threads) is not { } rowOf) return false;
         int[] sorted = [.. Enumerable.Range(0, rowOf.Count)];
         System.Array.Sort(sorted, (x, y) => ArrowBytes.Of(key, rowOf[x]).SequenceCompareTo(ArrowBytes.Of(key, rowOf[y]))); // a null's place counts nowhere
         ulong[] ranks = new ulong[sorted.Length];
@@ -338,11 +392,57 @@ internal static unsafe class RowSort
             for (int i = start; i < end; i++) images[i] = ranks[idOf[i]];
         });
         return true;
+    }
+
+    /// <summary>
+    /// The rows' distinct keys, numbered (<paramref name="idOf"/>), and a row of each; null where there are more than
+    /// <paramref name="most"/>, or most of the first rows have one of their own: those tell most such columns.
+    /// </summary>
+    private static List<int>? Distinct(IArrowArray[] keys, int rows, int* idOf, int most, int threads)
+    {
+        if (rows < FewRows) return null;
+        int probed = Math.Min(rows, ProbedRows);
+        using (KeyGroups first = new(keys.Length))
+        using (NativeArray<int> groups = new(probed), firsts = new(probed))
+        {
+            if (Group(first, 0, probed, groups, firsts) > probed / 2) return null;
+        }
+        using KeyGroups all = new(keys.Length);
+        List<int> rowOf = [];
+        bool many = false;
+        Each(rows, threads, (start, end) =>
+        {
+            if (Volatile.Read(ref many)) return;
+            using KeyGroups own = new(keys.Length);
+            using NativeArray<int> groups = new(end - start), firsts = new(end - start);
+            int count = Group(own, start, end, groups, firsts);
+            if (count > most)
+            {
+                Volatile.Write(ref many, true);
+                return;
+            }
+            lock (all)
+            {
+                all.Merge(own, groups.AsSpan(0, count));
+                // New ones are numbered on in their order.
+                for (int g = 0; g < count; g++) if (groups.At(g) == rowOf.Count) rowOf.Add(start + firsts.At(g));
+                if (all.Count > most) Volatile.Write(ref many, true);
+            }
+            for (int i = start; i < end; i++) idOf[i] = groups.At(idOf[i]);
+        });
+        return many ? null : rowOf;
 
         int Group(KeyGroups table, int start, int end, NativeArray<int> groups, NativeArray<int> firsts)
         {
-            using IArrowArray own = Slice(key, start, end);
-            return table.Assign([own], new(idOf + start, end - start), groups.Span, firsts.Span);
+            IArrowArray[] own = [.. keys.Select(k => Slice(k, start, end))];
+            try
+            {
+                return table.Assign(own, new(idOf + start, end - start), groups.Span, firsts.Span);
+            }
+            finally
+            {
+                foreach (IArrowArray slice in own) slice.Dispose();
+            }
         }
     }
 
@@ -386,7 +486,7 @@ internal static unsafe class RowSort
         public int Row(int rowBits) => _row;
     }
 
-    private static void Sort<T>(ulong* words, int rows, int bits, int rowBits, int* order, int wanted, Ties? ties, int threads) where T : unmanaged, IEntry<T>
+    private static void Sort<T>(ulong* words, int rows, int bits, int rowBits, int* order, int wanted, Ties? ties, Breaks breaks, int threads) where T : unmanaged, IEntry<T>
     {
         using NativeArray<T> entries = new(rows), other = new(rows);
         T* from = (T*)Unsafe.AsPointer(ref entries.At(0)), to = (T*)Unsafe.AsPointer(ref other.At(0));
@@ -394,6 +494,7 @@ internal static unsafe class RowSort
         {
             for (int i = 0; i < rows; i++) from[i] = T.Of(words[i], i, rowBits);
             Write(Digits(from, to, rows, rowBits), 0, rows);
+            Begin(0);
             return;
         }
         ulong[] bounds = Bounds(words, rows);
@@ -439,6 +540,18 @@ internal static unsafe class RowSort
             int start = starts[p], length = starts[p + 1] - start;
             if (length > 0 && start < wanted) Write(Digits(from + start, to + start, length, rowBits), start, length);
         });
+        for (int p = 0; p < Parts; p++)
+        {
+            if (starts[p] < starts[p + 1]) Begin(starts[p]);
+        }
+
+        // What begins at the first place of a run, once the rows before it are known: those have other words.
+        void Begin(int place)
+        {
+            if (!breaks.Wanted) return;
+            if (place == 0) breaks.First();
+            else breaks.Write(place, words[order[place - 1]] ^ words[order[place]]);
+        }
 
         // The rows of a sorted run to their places, those of equal words compared where the words do not say all.
         void Write(T* sorted, int start, int length)
@@ -447,6 +560,8 @@ internal static unsafe class RowSort
             if (ties is null)
             {
                 for (int i = 0; i < most; i++) order[start + i] = sorted[i].Row(rowBits);
+                if (!breaks.Wanted) return;
+                for (int i = 1; i < most; i++) breaks.Write(start + i, sorted[i - 1].Word(rowBits) ^ sorted[i].Word(rowBits));
                 return;
             }
             for (int i = 0; i < most;)
@@ -454,6 +569,7 @@ internal static unsafe class RowSort
                 ulong word = sorted[i].Word(rowBits);
                 int end = i + 1;
                 while (end < length && sorted[end].Word(rowBits) == word) end++;
+                if (breaks.Wanted && i > 0) breaks.Write(start + i, sorted[i - 1].Word(rowBits) ^ word);
                 if (end == i + 1) order[start + i] = sorted[i].Row(rowBits);
                 else
                 {
@@ -461,6 +577,7 @@ internal static unsafe class RowSort
                     for (int t = 0; t < tied.Length; t++) tied[t] = sorted[i + t].Row(rowBits);
                     System.Array.Sort(tied, ties);
                     tied.AsSpan(0, Math.Min(tied.Length, most - i)).CopyTo(new(order + start + i, most - i));
+                    for (int t = 1; breaks.Wanted && t < tied.Length; t++) breaks.Write(start + i + t, ties.FirstToDiffer(tied[t - 1], tied[t]));
                 }
                 i = end;
             }
@@ -526,6 +643,16 @@ internal static unsafe class RowSort
                 if (sign != 0) return sign;
             }
             return x.CompareTo(y);
+        }
+
+        /// <summary>The first key in which two rows are not equal; -1: they are tied.</summary>
+        public int FirstToDiffer(int x, int y)
+        {
+            for (int k = 0; k < columns.Length; k++)
+            {
+                if (ArrowOrder.Compare(columns[k], x, columns[k], y, orders[k]) != 0) return k;
+            }
+            return -1;
         }
     }
 }

@@ -71,6 +71,7 @@ Each folder's README says what it holds, which type to use for what, and the rul
 | [Rows](Rows/README.md) | Sets of row numbers as sorted ranges |
 | [Bitmaps](Bitmaps/README.md) | Roaring bitmaps of row numbers (deletion vectors) |
 | [Grouping](Grouping/README.md) | Distinct keys of key columns numbered across batches, and probes against them |
+| [Windowing](Windowing/README.md) | Values of rows worked out over the rows of their partition: running and whole aggregates, ranks, shifts |
 | [Joining](Joining/README.md) | The hash table of an equality join: the rows of one side by their key |
 | [Ordering](Ordering/README.md) | The order of Arrow values: sort checks, order-preserving images, range boundaries, clustering keys, counting sorts |
 | [Curves](Curves/README.md) | Z-order and Hilbert keys over k dimensions |
