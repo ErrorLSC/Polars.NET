@@ -73,6 +73,22 @@ if (args[1] is "tpch")
                 var query = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)));
                 if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q + ".tsv"), Lines(query)); continue; }
                 long rows = Count(query);
+                if (Environment.GetEnvironmentVariable("AB") is { } ab)
+                {
+                    // One process, two ways in turn (a b b a), the medians of each: runs one after another drift with the machine. AB names the
+                    // way compared with the default: keytests (no join tells a source of its keys).
+                    var other = CompiledQuery.Create(plan, sources, ab switch { "keytests" => new(Threads: int.Parse(o), KeyTestRows: long.MaxValue), _ => throw new ArgumentException($"AB={ab}: keytests.") });
+                    CompiledQuery[] ways = [other, query];
+                    List<double>[] of = [[], []];
+                    foreach (CompiledQuery way in ways) { Run(way); Run(way); }
+                    for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < double.Parse(Environment.GetEnvironmentVariable("SECS") ?? "1") || of[0].Count < 6;)
+                    {
+                        foreach (int which in (int[])[0, 1, 1, 0]) { long t = Stopwatch.GetTimestamp(); Run(ways[which]); of[which].Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+                    }
+                    double a = of[0].Order().ElementAt(of[0].Count / 2), b = of[1].Order().ElementAt(of[1].Count / 2);
+                    line.Add($"T{o} {a,8:F1} ms -> {b,8:F1} ms  x{b / a:F3}"); if (line.Count == 1) line.Insert(0, $"{rows,6} rows");
+                    continue;
+                }
                 List<double> ts = [];
                 for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < double.Parse(Environment.GetEnvironmentVariable("SECS") ?? "1") || ts.Count < 5;) { long t = Stopwatch.GetTimestamp(); Run(query); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
                 double m = ts.Skip(ts.Count / 3).Order().ElementAt((ts.Count - ts.Count / 3) / 2);

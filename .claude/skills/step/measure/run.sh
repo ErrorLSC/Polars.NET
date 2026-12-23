@@ -6,9 +6,11 @@
 #   run.sh time <li|syn> [name]    times the cases (li: TPC-H Q1, Q6 and parts; syn: groups, sorts) whose name contains [name]
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
-#                                  FILES=1: from the files instead of memory
+#                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
+#                                  and with what joins tell the files' readers of their keys (the medians of both)
 #   run.sh prof <li|syn|tpch> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
+#   run.sh polars-sql [query ...]  the texts of $INAZUMA_BENCH/tpch-sql on Python Polars' SQL over the files of TPCH_DATA, both engines
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
 # Environment: AOT=1 times the Native AOT build; ISA=<set> (with aot and AOT=1) one built for that instruction set; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
 # keeps apart; CPUS pins (e.g. 3,11 with T=1); INAZUMA_BENCH the working directory; BENCH_PYTHON a Python with polars,
@@ -42,6 +44,7 @@ case "$command" in
             perf record -q -F 1000 -D 4500 -o "$work/perf.data" "${run[@]}" "$work/data" "$@"
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
+    polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
-    *) sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,17p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac
