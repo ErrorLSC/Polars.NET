@@ -378,18 +378,31 @@ else if (args[1] is "big")
     bool merge = Environment.GetEnvironmentVariable("MERGE") == "1";
     if (Environment.GetEnvironmentVariable("GROUP") is { } each)
     {
-        // GROUP=<rows a key>: the rows grouped by k instead (a count and a sum of each group), the groups counted and added up.
+        // GROUP=<rows a key>: the rows grouped by k instead (a count, a sum and the greatest value of each group), the groups counted and
+        // added up; GROUPED=1: the groups made as the rows come (EngineOptions.Group), else hashed; SORTED=1: the groups sorted by k and
+        // read as they are (counted and added up here) instead.
+        bool asRowsCome = Environment.GetEnvironmentVariable("GROUPED") == "1", sorted = Environment.GetEnvironmentVariable("SORTED") == "1";
         Made table = new("table", rows, int.Parse(each));
         SourceBinding[] one = [SourceBinding.NewTable(table)];
         LogicalPlan groups = G(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [C("k")], ("n", A(AggKind.Len, null)), ("s", A(AggKind.Sum, C("v"))), ("m", A(AggKind.Max, C("v"))));
-        LogicalPlan grouped = LogicalOptimizer.optimizeComplete(false, false, one, P(groups, ("groups", A(AggKind.Len, null)), ("n", A(AggKind.Sum, C("n"))), ("s", A(AggKind.Sum, C("s"))), ("m", A(AggKind.Sum, C("m")))));
+        LogicalPlan grouped = LogicalOptimizer.optimizeComplete(false, false, one,
+            sorted ? S(groups, "k") : P(groups, ("groups", A(AggKind.Len, null)), ("n", A(AggKind.Sum, C("n"))), ("s", A(AggKind.Sum, C("s"))), ("m", A(AggKind.Sum, C("m")))));
         foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "16").Split(','))
         {
-            CompiledQuery q = CompiledQuery.Create(grouped, one, new(Threads: int.Parse(o)));
+            CompiledQuery q = CompiledQuery.Create(grouped, one, new(Threads: int.Parse(o), Group: asRowsCome));
             Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
-            var w = Stopwatch.StartNew(); string said = "";
-            using (var s = q.Execute()) while (s.ReadNextRecordBatch() is { } b) using (b) said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array a => a.GetValue(0).ToString(), UInt32Array a => a.GetValue(0).ToString(), UInt64Array a => a.GetValue(0).ToString(), Decimal128Array a => a.GetString(0), var a => a.Data.DataType.Name }));
-            Console.WriteLine($"big: {rows} rows, {each} a key, grouped T{o,-3} {w.Elapsed.TotalSeconds,7:F2} s  peak {(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before) / 1048576.0,8:F1} MB  {said}");
+            var w = Stopwatch.StartNew(); string said = ""; long count = 0, sum = 0;
+            using (var s = q.Execute()) while (s.ReadNextRecordBatch() is { } b) using (b)
+            {
+                if (sorted)
+                {
+                    count += b.Length;
+                    foreach (long? v in (Int64Array)b.Column(0)) sum += v ?? 0;
+                    said = $"{count} {sum}";
+                }
+                else said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array a => a.GetValue(0).ToString(), UInt32Array a => a.GetValue(0).ToString(), UInt64Array a => a.GetValue(0).ToString(), Decimal128Array a => a.GetString(0), var a => a.Data.DataType.Name }));
+            }
+            Console.WriteLine($"big: {rows} rows, {each} a key, grouped {(asRowsCome ? "as the rows come" : "hashed")}{(sorted ? ", sorted" : "")} T{o,-3} {w.Elapsed.TotalSeconds,7:F2} s  peak {(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before) / 1048576.0,8:F1} MB  groupings as the rows come: {q.Grouped}  {said}");
         }
         return;
     }
