@@ -1,0 +1,314 @@
+namespace Polars.FSharp.Tests
+
+open Xunit
+open Kaminari.Samidare.IR
+open Kaminari.Samidare.IR.Passes
+
+/// The order a plan's rows are known to have (KnownOrder), rule by rule over hand-built plans, and what is counted
+/// from it. That rows do come in the order derived is checked by running plans, in the conformance tests.
+module KnownOrderTests =
+
+    let private ints (names: string list) = LogicalSchema.OfFields(names |> List.map (fun n -> n, LogicalTypes.Int32))
+    let private scan slot names = LogicalPlan.Scan(LogicalPlanSource.Slot slot, ints names)
+    let private key column = { Column = column; Descending = false; NullsLast = ValueNone }
+    let private sorted column = { Column = column; Descending = false; NullsLast = ValueSome false }
+    let private by column = { SortOrder.Expr = col column; Descending = false; NullsLast = false }
+
+    /// Slot 0 says it is in order of a, b, c (no nulls); every other source says nothing.
+    let private facts =
+        {
+            SourceOrder = (fun source -> if source = LogicalPlanSource.Slot 0 then [ key "a"; key "b"; key "c" ] else [])
+            StableSorts = true
+            UnorderedJoinsKeepLeft = false
+        }
+
+    let private t = scan 0 [ "a"; "b"; "c"; "v" ]
+    let private other = scan 1 [ "k"; "w" ]
+    let private order plan = KnownOrder.ofPlan facts plan
+    let private columns plan = order plan |> List.map (fun o -> o.Column)
+    let private plus name = ScalarExpr.Binary(BinaryOp.Add, col name, ScalarExpr.Literal(LiteralValue.Int32 1))
+    let private sum name = ScalarExpr.Aggregation(AggKind.Sum, Some(col name), false)
+    let private join how maintainOrder = LogicalPlan.Join(t, other, [ col "a" ], [ col "k" ], how, None, JoinKeyCoalescing.Default, false, maintainOrder)
+
+    [<Fact>]
+    let ``A scan is in its source's order, up to the first column it does not read`` () =
+        Assert.Equal<string list>([ "a"; "b"; "c" ], columns t)
+        Assert.Equal<string list>([ "a" ], columns (scan 0 [ "a"; "c"; "v" ]))
+        Assert.Equal<string list>([], columns (scan 0 [ "b"; "c" ]))
+        Assert.Equal<string list>([], columns other)
+
+    [<Fact>]
+    let ``Nodes that take rows away keep the order`` () =
+        let filter = LogicalPlan.Filter(t, ScalarExpr.Binary(BinaryOp.Gt, col "v", ScalarExpr.Literal(LiteralValue.Int32 1)))
+        for plan in
+            [ filter
+              LogicalPlan.Limit(t, 3L, 5u)
+              LogicalPlan.Limit(t, -3L, 3u)
+              LogicalPlan.SkipLast(t, 2u)
+              LogicalPlan.Shared(7, t)
+              LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.First, true)
+              LogicalPlan.Distinct(t, None, DistinctKeep.First, true)
+              LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.None, true) ] do
+            Assert.Equal<ColumnOrder list>(order t, order plan)
+
+    [<Fact>]
+    let ``A distinct that keeps no order, or another row than the first of equal ones, gives none`` () =
+        Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.Any, true)))
+        Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.First, false)))
+        Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.Last, true)))
+
+    [<Fact>]
+    let ``A projection carries the order under its names and ends it at the first key it drops`` () =
+        Assert.Equal<string list>([ "x"; "b" ], columns (LogicalPlan.Project(t, [ "b", col "b"; "x", col "a"; "c2", plus "c" ])))
+        // b is dropped: c, though carried, is no key any more.
+        Assert.Equal<string list>([ "a" ], columns (LogicalPlan.Project(t, [ "a", col "a"; "c", col "c" ])))
+        // Names swapped: the column called a holds b.
+        Assert.Equal<string list>([ "b"; "a"; "c" ], columns (LogicalPlan.Project(t, [ "a", col "b"; "b", col "a"; "c", col "c" ])))
+        Assert.Equal<string list>([ "z" ], columns (LogicalPlan.Project(t, [ "z", ScalarExpr.Alias(col "a", "inner") ])))
+        Assert.Empty(order (LogicalPlan.Project(t, [ "a", plus "a"; "b", col "b" ])))
+        // A name given twice: which of the two the column is, is not said.
+        Assert.Empty(order (LogicalPlan.Project(t, [ "a", col "a"; "a", col "v" ])))
+
+    [<Fact>]
+    let ``Added columns keep the order unless they overwrite a key`` () =
+        Assert.Equal<string list>([ "a"; "b"; "c" ], columns (LogicalPlan.WithColumns(t, [ "n", plus "v" ])))
+        Assert.Equal<string list>([ "a" ], columns (LogicalPlan.WithColumns(t, [ "b", plus "b" ])))
+        // The key overwritten lives on under the name of its copy.
+        Assert.Equal<string list>([ "a"; "b2"; "c" ], columns (LogicalPlan.WithColumns(t, [ "b", plus "b"; "b2", col "b" ])))
+        Assert.Equal<string list>([ "a"; "b"; "c" ], columns (LogicalPlan.WithColumns(t, [ "b", col "b" ])))
+        Assert.Empty(order (LogicalPlan.WithColumns(t, [ "a", col "a"; "a", col "v" ])))
+        Assert.Empty(order (LogicalPlan.WithColumns(t, [ "n", col "a"; "n", col "v" ])))
+
+    [<Fact>]
+    let ``Expressions that may move, drop or repeat rows end the order; windows and running values do not`` () =
+        let window inner = ScalarExpr.Window(inner, [ col "a" ], [ by "v" ], WindowFrame.Partition)
+        let rank = ScalarExpr.Function(ScalarFunction.Rank(RankMethod.Ordinal, None), [], LogicalTypes.Int64)
+        let call fn = ScalarExpr.Function(fn, [ col "v" ], LogicalTypes.Int32)
+        let keeps expr = Assert.Equal<string list>([ "a"; "b"; "c" ], columns (LogicalPlan.WithColumns(t, [ "n", expr ])))
+        let ends expr = Assert.Empty(order (LogicalPlan.WithColumns(t, [ "n", expr ])))
+        keeps (window (sum "v"))
+        keeps (window rank)
+        keeps (call ScalarFunction.CumSum)
+        keeps (call ScalarFunction.Shift)
+        keeps (window (call ScalarFunction.NUnique))
+        ends (sum "v")
+        ends (call ScalarFunction.Filter)
+        ends (call ScalarFunction.Unique)
+        ends (call ScalarFunction.ReverseRows)
+        ends (call ScalarFunction.ShuffleRows)
+        ends (call ScalarFunction.NUnique)
+        ends (ScalarExpr.SortBy(col "v", [ by "b" ]))
+        ends (ScalarExpr.Slice(col "v", 0L, 2u))
+        ends (plus "v" |> fun e -> ScalarExpr.Binary(BinaryOp.Add, e, call ScalarFunction.Unique))
+        // One row of aggregates.
+        Assert.Empty(order (LogicalPlan.Project(t, [ "a", ScalarExpr.Aggregation(AggKind.Min, Some(col "a"), false) ])))
+
+    [<Fact>]
+    let ``A rename carries the order, all names at once`` () =
+        Assert.Equal<string list>([ "b"; "a"; "c" ], columns (LogicalPlan.Rename(t, [ "a"; "b" ], [ "b"; "a" ])))
+        Assert.Equal<string list>([ "a"; "y"; "c" ], columns (LogicalPlan.Rename(t, [ "b" ], [ "y" ])))
+
+    [<Fact>]
+    let ``A row index is the last key`` () =
+        Assert.Equal<string list>([ "a"; "b"; "c"; "i" ], columns (LogicalPlan.WithRowIndex(t, "i", None)))
+        Assert.Equal<string list>([ "i" ], columns (LogicalPlan.WithRowIndex(other, "i", None)))
+
+    [<Fact>]
+    let ``A sort gives its keys, then the input's order among their ties`` () =
+        let descending = { by "v" with Descending = true; NullsLast = true }
+        Assert.Equal<ColumnOrder list>(
+            [ { Column = "v"; Descending = true; NullsLast = ValueSome true }; key "a"; key "b"; key "c" ],
+            order (LogicalPlan.Sort(t, [ descending ])))
+        // A key of the sort is not repeated behind it: b orders the rows equal on v, then a those equal on both.
+        Assert.Equal<ColumnOrder list>([ sorted "v"; sorted "b"; key "a"; key "c" ], order (LogicalPlan.Sort(t, [ by "v"; by "b" ])))
+        Assert.Equal<ColumnOrder list>([ sorted "w" ], order (LogicalPlan.Sort(other, [ by "w"; { by "w" with Descending = true } ])))
+
+    [<Fact>]
+    let ``A sort key that is an expression ends the order there`` () =
+        let computed = { by "v" with Expr = plus "v" }
+        Assert.Equal<ColumnOrder list>([ sorted "v" ], order (LogicalPlan.Sort(t, [ by "v"; computed; by "b" ])))
+        Assert.Empty(order (LogicalPlan.Sort(t, [ computed; by "a" ])))
+
+    [<Fact>]
+    let ``An unstable sort gives its keys alone`` () =
+        let unstable = { facts with StableSorts = false }
+        Assert.Equal<ColumnOrder list>([ sorted "v" ], KnownOrder.ofPlan unstable (LogicalPlan.Sort(t, [ by "v" ])))
+
+    [<Fact>]
+    let ``A join that maintains order is in its left input's, a full join and one that does not in none`` () =
+        for how in [ JoinKind.Inner; JoinKind.Left; JoinKind.Semi; JoinKind.Anti; JoinKind.Cross ] do
+            Assert.Equal<string list>([ "a"; "b"; "c" ], columns (join how true))
+            Assert.Empty(order (join how false))
+        Assert.Empty(order (join JoinKind.Full true))
+        // The right input's order is never the join's.
+        let flipped = LogicalPlan.Join(other, t, [ col "k" ], [ col "a" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+        Assert.Empty(order flipped)
+
+    [<Fact>]
+    let ``The hypothesis that joins keep their left order holds for all but full and cross joins`` () =
+        let hypothesis = { facts with UnorderedJoinsKeepLeft = true }
+        for how in [ JoinKind.Inner; JoinKind.Left; JoinKind.Semi; JoinKind.Anti ] do
+            Assert.Equal(3, (KnownOrder.ofPlan hypothesis (join how false)).Length)
+        Assert.Empty(KnownOrder.ofPlan hypothesis (join JoinKind.Cross false))
+        Assert.Empty(KnownOrder.ofPlan hypothesis (join JoinKind.Full false))
+
+    [<Fact>]
+    let ``Groups that maintain order are in order of the leading keys they group by`` () =
+        let group keys maintainOrder = LogicalPlan.GroupBy(t, keys, [ "s", sum "v" ], None, maintainOrder)
+        Assert.Equal<string list>([ "a"; "b" ], columns (group [ col "b"; col "a" ] true))
+        Assert.Equal<string list>([ "a" ], columns (group [ col "a"; col "c" ] true))
+        Assert.Equal<string list>([ "g" ], columns (group [ ScalarExpr.Alias(col "a", "g") ] true))
+        Assert.Empty(order (group [ col "b" ] true))
+        Assert.Empty(order (group [ ScalarExpr.Alias(plus "a", "a") ] true))
+        Assert.Empty(order (group [ col "a"; col "b" ] false))
+        // An aggregate under a key's name: the column is not the key.
+        Assert.Empty(order (LogicalPlan.GroupBy(t, [ ScalarExpr.Alias(col "a", "g") ], [ "g", sum "v" ], None, true)))
+
+    [<Fact>]
+    let ``Nodes without a rule give no order`` () =
+        for plan in
+            [ LogicalPlan.Union(t, t, true)
+              LogicalPlan.Reverse t
+              LogicalPlan.Explode(t, [ "v" ], false, false)
+              LogicalPlan.Unpivot(t, [ "a" ], Some [ "v" ], "variable", "value")
+              LogicalPlan.HorizontalConcat [ t; other ]
+              LogicalPlan.Empty(ints [ "a" ]) ] do
+            Assert.Empty(order plan)
+
+    [<Fact>]
+    let ``A sort is redundant when its keys lead its input's order, with direction and null place`` () =
+        let redundant orderings = KnownOrder.isRedundantSort facts (LogicalPlan.Sort(t, orderings))
+        Assert.True(redundant [ by "a" ])
+        Assert.True(redundant [ by "a"; by "b"; by "c" ])
+        // The source has no nulls: either place is in order.
+        Assert.True(redundant [ { by "a" with NullsLast = true } ])
+        Assert.False(redundant [ by "b" ])
+        Assert.False(redundant [ by "a"; by "c" ])
+        Assert.False(redundant [ { by "a" with Descending = true } ])
+        Assert.False(redundant [ by "a"; by "b"; by "c"; by "v" ])
+        Assert.False(redundant [ { by "a" with Expr = plus "a" } ])
+        // Sorted with nulls first is not sorted with nulls last.
+        let nullsFirst = LogicalPlan.Sort(other, [ by "k" ])
+        Assert.True(KnownOrder.isRedundantSort facts (LogicalPlan.Sort(nullsFirst, [ by "k" ])))
+        Assert.False(KnownOrder.isRedundantSort facts (LogicalPlan.Sort(nullsFirst, [ { by "k" with NullsLast = true } ])))
+        Assert.Equal(2, KnownOrder.knownPrefix (order t) [ by "a"; by "b"; by "v" ])
+        Assert.False(KnownOrder.isRedundantSort facts t)
+
+    let private counted name plan =
+        let counts = KnownOrder.count facts plan
+        counts.[System.Array.IndexOf(KnownOrder.counters, name)]
+
+    [<Fact>]
+    let ``Sorts and limits over them are counted by how much of their order is known`` () =
+        let full = LogicalPlan.Limit(LogicalPlan.Project(LogicalPlan.Sort(t, [ by "a"; by "b" ]), [ "a", col "a" ]), 0L, 5u)
+        Assert.Equal(1, counted "sorts" full)
+        Assert.Equal(1, counted "sorts of rows in order" full)
+        Assert.Equal(0, counted "sorts with leading keys in order" full)
+        Assert.Equal(1, counted "limits over a sort" full)
+        Assert.Equal(1, counted "limits over a sort of rows in order" full)
+        let partly = LogicalPlan.Limit(LogicalPlan.Sort(t, [ by "a"; by "v" ]), 0L, 5u)
+        Assert.Equal(0, counted "sorts of rows in order" partly)
+        Assert.Equal(1, counted "sorts with leading keys in order" partly)
+        Assert.Equal(1, counted "limits over a sort with leading keys in order" partly)
+        // A filter between them: the limit is not of the sort's first rows. One from the end is no early stop either.
+        let filtered = LogicalPlan.Limit(LogicalPlan.Filter(LogicalPlan.Sort(t, [ by "a" ]), col "v"), 0L, 5u)
+        Assert.Equal(0, counted "limits over a sort" filtered)
+        Assert.Equal(0, counted "limits over a sort" (LogicalPlan.Limit(LogicalPlan.Sort(t, [ by "a" ]), -5L, 5u)))
+        Assert.Equal(1, counted "scans in a known order" full)
+        Assert.Equal(1, counted "plans" full)
+
+    [<Fact>]
+    let ``Joins are counted by the sides that are in key order`` () =
+        let sortedOther = LogicalPlan.Sort(other, [ by "k" ])
+        let on left right leftKeys rightKeys =
+            LogicalPlan.Join(left, right, leftKeys |> List.map col, rightKeys |> List.map col, JoinKind.Inner, None, JoinKeyCoalescing.Default, false, false)
+        Assert.Equal(1, counted "joins with both inputs in key order" (on t sortedOther [ "a" ] [ "k" ]))
+        Assert.Equal(1, counted "joins with the left in key order alone" (on t other [ "a" ] [ "k" ]))
+        Assert.Equal(1, counted "joins with the right in key order alone" (on (scan 2 [ "x" ]) sortedOther [ "x" ] [ "k" ]))
+        // Keys in another order than written still lead the left's order; b alone does not.
+        Assert.Equal(1, counted "joins with the left in key order alone" (on t (scan 2 [ "x"; "y" ]) [ "b"; "a" ] [ "x"; "y" ]))
+        Assert.Equal(0, counted "joins with the left in key order alone" (on t other [ "b" ] [ "k" ]))
+        // Both sides led by their keys, but paired crosswise (a with y, b with x while the right is by x, y): no merge.
+        let right = LogicalPlan.Sort(scan 2 [ "x"; "y" ], [ by "x"; by "y" ])
+        Assert.Equal(1, counted "joins with both inputs in key order" (on t right [ "a"; "b" ] [ "x"; "y" ]))
+        let crosswise = on t right [ "a"; "b" ] [ "y"; "x" ]
+        Assert.Equal(0, counted "joins with both inputs in key order" crosswise)
+        Assert.Equal(1, counted "joins with both inputs in key orders that differ" crosswise)
+        Assert.Equal(0, counted "joins with the left in key order alone" crosswise)
+        // A key paired with two of the other side (a = x and a = y): counted, as no merge.
+        let twice = on t right [ "a"; "a" ] [ "x"; "y" ]
+        Assert.Equal(1, counted "joins on columns" twice)
+        Assert.Equal(1, counted "joins with both inputs in key orders that differ" twice)
+        Assert.Equal(1, counted "joins with the left in key order alone" (on t (scan 2 [ "x"; "y" ]) [ "a"; "a" ] [ "x"; "y" ]))
+        // Directions differ.
+        let descending = LogicalPlan.Sort(other, [ { by "k" with Descending = true } ])
+        Assert.Equal(0, counted "joins with both inputs in key order" (on t descending [ "a" ] [ "k" ]))
+        Assert.Equal(1, counted "joins with both inputs in key orders that differ" (on t descending [ "a" ] [ "k" ]))
+        Assert.Equal(0, counted "joins on columns" (LogicalPlan.Join(t, other, [ plus "a" ], [ col "k" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, false)))
+
+    [<Fact>]
+    let ``Groupings, distincts and windows are counted when their keys lead the order`` () =
+        let group keys = LogicalPlan.GroupBy(t, keys |> List.map col, [ "s", sum "v" ], None, false)
+        Assert.Equal(1, counted "groupings of rows in key order" (group [ "b"; "a" ]))
+        Assert.Equal(1, counted "groupings with a leading key in order" (group [ "a"; "v" ]))
+        Assert.Equal(0, counted "groupings with a leading key in order" (group [ "b" ]))
+        Assert.Equal(1, counted "groupings on columns" (group [ "b" ]))
+        Assert.Equal(1, counted "distincts of rows in key order" (LogicalPlan.Distinct(t, Some [ "a" ], DistinctKeep.First, false)))
+        Assert.Equal(0, counted "distincts of rows in key order" (LogicalPlan.Distinct(t, Some [ "b" ], DistinctKeep.First, false)))
+        // Without a subset the keys are all the columns.
+        let whole = LogicalPlan.Distinct(LogicalPlan.Project(t, [ "b", col "b"; "a", col "a" ]), None, DistinctKeep.Any, false)
+        Assert.Equal(1, counted "distincts on columns" whole)
+        Assert.Equal(1, counted "distincts of rows in key order" whole)
+        Assert.Equal(0, counted "distincts of rows in key order" (LogicalPlan.Distinct(t, None, DistinctKeep.Any, false)))
+        let window partitionBy orderBy =
+            LogicalPlan.WithColumns(t, [ "n", ScalarExpr.Window(sum "v", partitionBy |> List.map col, orderBy |> List.map by, WindowFrame.Partition) ])
+        Assert.Equal(1, counted "windows with partitions and rows in order" (window [ "a" ] [ "b" ]))
+        Assert.Equal(1, counted "windows with partitions and rows in order" (window [ "a"; "b" ] []))
+        Assert.Equal(1, counted "windows with partitions and rows in order" (window [] [ "a"; "b" ]))
+        Assert.Equal(1, counted "windows with partitions in order" (window [ "a" ] [ "v" ]))
+        Assert.Equal(0, counted "windows with partitions in order" (window [ "b" ] [ "c" ]))
+        Assert.Equal(0, counted "windows with partitions and rows in order" (window [ "b" ] [ "c" ]))
+        // Nothing to sort: all the rows as they come.
+        Assert.Equal(0, counted "windows with partitions and rows in order" (window [] []))
+        Assert.Equal(1, counted "windows" (window [] []))
+
+    [<Fact>]
+    let ``A shared subplan is counted once`` () =
+        let shared = LogicalPlan.Shared(1, LogicalPlan.Sort(t, [ by "a" ]))
+        let both = LogicalPlan.Union(shared, shared, true)
+        Assert.Equal(1, counted "sorts" both)
+        Assert.Equal(1, counted "scans" both)
+
+    [<Fact>]
+    let ``An observer is told a completed plan, which stays as it is`` () =
+        let plan = LogicalPlan.Sort(t, [ by "a" ])
+        let sources = [| SourceBinding.InMemory([| 1 |], typeof<int>) |]
+        Assert.Same(plan, OptimizerProbe.tellCompleted sources plan)
+        let seen = ResizeArray<LogicalPlan>()
+        // Another observer (a run that counts) keeps being told.
+        let before = OptimizerProbe.completed
+        OptimizerProbe.completed <-
+            System.Action<_, _>(fun told toldSources ->
+                if obj.ReferenceEquals(toldSources, sources) then lock seen (fun () -> seen.Add told)
+                if not (isNull before) then before.Invoke(told, toldSources))
+        try
+            Assert.Same(plan, OptimizerProbe.tellCompleted sources plan)
+        finally
+            OptimizerProbe.completed <- before
+        Assert.Same(plan, Assert.Single(seen))
+
+    [<Fact>]
+    let ``Facts as if sources said an order name the first declared list a table has all the columns of`` () =
+        let table names =
+            SourceBinding.Table
+                { new ILogicalTableSource with
+                    member _.Name = "t"
+                    member _.Schema = ints names }
+        let sources = [| table [ "a"; "b"; "v" ]; table [ "k" ]; SourceBinding.InMemory([| 1 |], typeof<int>) |]
+        let asIf = KnownOrder.factsAsIf sources [| [| "x" |]; [| "a"; "b" |]; [| "a" |] |] false
+        Assert.Equal<ColumnOrder list>([ key "a"; key "b" ], asIf.SourceOrder(LogicalPlanSource.Slot 0))
+        Assert.Empty(asIf.SourceOrder(LogicalPlanSource.Slot 1))
+        Assert.Empty(asIf.SourceOrder(LogicalPlanSource.Slot 2))
+        Assert.Empty(asIf.SourceOrder(LogicalPlanSource.Slot 9))
+        Assert.Empty(asIf.SourceOrder LogicalPlanSource.Empty)
+        Assert.Empty((KnownOrder.factsAsIf sources [||] false).SourceOrder(LogicalPlanSource.Slot 0))

@@ -109,6 +109,7 @@
     <Compile Include="IR/Passes/JoinKeyPredicateTransfer.fs" />
     <Compile Include="IR/Passes/ProjectionPruning.fs" />
     <Compile Include="IR/Passes/GroupOrderRelaxation.fs" />
+    <Compile Include="IR/Passes/KnownOrder.fs" />
     <Compile Include="IR/Passes/JoinReordering.fs" />
     <Compile Include="IR/Passes/CommonSubexpressions.fs" />
     <Compile Include="IR/Passes/CommonSubplanSharing.fs" />
@@ -129,6 +130,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Polars.Tpcds.Sweep" />
+    <InternalsVisibleTo Include="Polars.TestSupport" />
     <InternalsVisibleTo Include="Polars.CSharp.Tests" />
     <InternalsVisibleTo Include="Polars.CSharp.Linq.Tests" />
     <InternalsVisibleTo Include="Polars.FSharp.Tests" />

@@ -9,6 +9,17 @@ module internal OptimizerProbe =
     /// Told the name of each observed pass that changed the plan it was given.
     let mutable observer: System.Action<string> = null
 
+    /// Told the optimized plan of every query a frontend compiles, with its sources: for a tool that counts over the
+    /// plans of a test run. Called on the threads that compile, at once.
+    let mutable completed: System.Action<LogicalPlan, SourceBinding array> = null
+
+    /// `plan`, an optimized query's, after telling the observer of completed plans.
+    let tellCompleted (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+        match completed with
+        | null -> ()
+        | tell -> tell.Invoke(plan, sources)
+        plan
+
     /// `pass plan`, telling the observer when `changed plan result`.
     let watchedBy (name: string) (changed: LogicalPlan -> LogicalPlan -> bool) (pass: LogicalPlan -> LogicalPlan) (plan: LogicalPlan) : LogicalPlan =
         let result = pass plan

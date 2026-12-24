@@ -48,6 +48,7 @@
     <Compile Include="TpchLinqTests.fs" />
     <Compile Include="LogicalPlanOptimizerTests.fs" />
     <Compile Include="GroupOrderRelaxationTests.fs" />
+    <Compile Include="KnownOrderTests.fs" />
     <Compile Include="CommonSubplanSharingTests.fs" />
     <Compile Include="PredicatePushdownTests.fs" />
     <Compile Include="JoinReorderingTests.fs" />

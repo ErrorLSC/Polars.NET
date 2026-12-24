@@ -197,6 +197,7 @@ type QueryCompiler =
                                             Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
                                             Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
                                             compiled.Sources
+                                        |> OptimizerProbe.tellCompleted compiled.Sources
                             }
                         // Groups chosen in the engine: the plan's rows are those to group, as without the steps that chose them.
                         Stages =
@@ -423,6 +424,7 @@ type SqlFrontend =
                 Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
                 Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
                 sql.Sources
+            |> OptimizerProbe.tellCompleted sql.Sources
         struct (optimized, sql.Sources)
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over

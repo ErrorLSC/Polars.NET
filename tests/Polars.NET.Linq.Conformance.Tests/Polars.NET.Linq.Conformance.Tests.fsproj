@@ -19,6 +19,7 @@
     <Compile Include="MapConformance.fs" />
     <Compile Include="AggregationConformance.fs" />
     <Compile Include="OrderingAndJoinConformance.fs" />
+    <Compile Include="KnownOrderConformance.fs" />
     <Compile Include="FrameAndAssertionConformance.fs" />
     <Compile Include="WindowConformance.fs" />
     <Compile Include="ReshapeConformance.fs" />
