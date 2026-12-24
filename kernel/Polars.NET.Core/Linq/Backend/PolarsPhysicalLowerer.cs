@@ -802,7 +802,9 @@ internal static class PolarsPhysicalLowerer
             {
                 var lf = Lower(d.input);
                 var selector = d.subset.OrNull() is { IsEmpty: false } columns ? PolarsWrapper.SelectorCols([.. columns]) : null;
-                return PolarsWrapper.LazyUnique(lf, selector!, PolarsVocabulary.UniqueKeep(d.keep), maintainOrder: d.maintainOrder);
+                // In order, the row kept is at its own place: of any of equal rows, the first is (the engine's "any" says no place).
+                var keep = d.maintainOrder && d.keep.IsAny ? DistinctKeep.First : d.keep;
+                return PolarsWrapper.LazyUnique(lf, selector!, PolarsVocabulary.UniqueKeep(keep), maintainOrder: d.maintainOrder);
             }
 
             case LogicalPlan.Explode e:

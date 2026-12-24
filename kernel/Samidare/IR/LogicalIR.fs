@@ -1316,8 +1316,10 @@ and [<RequireQualifiedAccess>] LogicalPlan =
     | Sort of input: LogicalPlan * orderings: SortOrder list
     /// `count` rows after skipping `offset`.
     | Limit of input: LogicalPlan * offset: int64 * count: uint32
-    /// One row per distinct value of `subset` (all columns when None), the one `keep` names; in input order
-    /// with `maintainOrder`, otherwise in no order. Values are equal as GroupBy's keys are.
+    /// One row per distinct value of `subset` (all columns when None), the one `keep` names (None: only the rows
+    /// whose value no other row has). With `maintainOrder` the rows kept come in input order, each at its own place
+    /// (the last of equal rows where that one stood, and with Any the first); otherwise in no order. Values are equal as
+    /// GroupBy's keys are.
     | Distinct of input: LogicalPlan * subset: string list option * keep: DistinctKeep * maintainOrder: bool
     | Explode of input: LogicalPlan * columns: string list * emptyAsNull: bool * keepNulls: bool
     | Unpivot of

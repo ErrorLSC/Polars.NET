@@ -1007,6 +1007,7 @@ Before the passes run, correlated subqueries (`Any`, `All`, `Count`, aggregates 
 | Grouping sets cascade | Computes coarser `RollUp` / `Cube` levels from finer ones |
 | Join reordering | Picks a join order from estimated row counts, only where the query does not observe the join order |
 | Semi-join reduction | Filters a large join input by the keys of a highly selective one |
+| Redundant sorts | Takes out a sort of rows that an earlier sort left in its order, as in `OrderBy(a).ThenBy(b).Take(n).OrderBy(a)` |
 
 Reordering and semi-join reduction use source statistics. Passes never change a query's result: the rules they rely on are the [LINQ Semantics Contract](/articles/linq-semantics).
 

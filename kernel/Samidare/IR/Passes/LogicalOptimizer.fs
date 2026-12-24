@@ -76,3 +76,5 @@ module internal LogicalOptimizer =
         |> OptimizerProbe.watched "JoinReordering" (JoinReordering.apply sources unorderedJoins)
         |> OptimizerProbe.watched "SemiJoinReduction" (SemiJoinReduction.apply sources)
         |> CommonSubexpressions.apply
+        // Last: it reads the order each node keeps, which the passes above decide.
+        |> OptimizerProbe.watched "RedundantSorts" (KnownOrder.dropRedundantSorts (not allowUnstableSort))

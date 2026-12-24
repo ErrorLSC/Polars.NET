@@ -319,8 +319,14 @@ skipped.
   name; only single-column inputs are matched by position. A column of two number types takes one that holds the
   values of both (a count and `-1`, an `Int64`); of two other types, the left one's. When an object element's sides assign different
   members, the frontend completes each side with the other members at their type's default.
-- `Distinct` and `GroupBy` keep first-appearance order only with `maintainOrder`. `GroupOrderRelaxation`
-  clears that flag where nothing observes the order.
+- `GroupBy` keeps first-appearance order only with `maintainOrder`. `Distinct` with it gives the rows it keeps in
+  input order, each at its own place (the last of equal rows where that row stood; `Any` keeps the first then);
+  without it in no order. `GroupOrderRelaxation` clears the flag where nothing observes the order.
+- A known order: what the plan itself tells of its rows' order (a `Sort`'s keys, and what the nodes above keep of
+  them) is derived by `KnownOrder`. A `Sort` whose rows come in its order already is taken out of a complete plan:
+  being stable, it would give them as they are. With `AllowUnstableOrdering` only a `Sort`'s own keys are known of
+  its rows, and a `Sort` by keys leading them is taken out all the same: the rows as they are is one of the orders it
+  may give.
 - Joins:
   - `Inner` and `Left` keep left order, then right order among a row's matches.
   - `Semi` and `Anti` keep left order.

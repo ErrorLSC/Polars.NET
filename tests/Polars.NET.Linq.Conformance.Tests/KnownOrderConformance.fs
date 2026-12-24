@@ -1,15 +1,21 @@
 /// Contract: the rows of a plan come in the order KnownOrder derives for it (Passes/KnownOrder.fs), on every engine:
-/// a stable Sort of them by that order moves no row. An optimizer may then drop such a Sort, so the derivation is
-/// checked by running plans, generated ones and a few written out.
+/// a stable Sort of them by that order moves no row. The optimizer drops such a Sort (KnownOrder.dropRedundantSorts),
+/// so the derivation is checked by running plans, generated ones and a few written out, and the pass by running each
+/// plan with and without the Sorts it takes out: on a few rows, and on tables of several batches and morsels.
 module Polars.NET.Linq.Conformance.Tests.KnownOrderConformance
 
 open System
 open System.Collections.Generic
 open System.Globalization
+open System.Diagnostics
 open System.IO
+open System.Threading
 open Apache.Arrow.Types
 open Xunit
 open Kaminari.Inazuma
+open Polars.NET.Core.Enums
+open Polars.NET.Core.Wrappers
+open Polars.NET.Core.Linq.Backend
 open Kaminari.Samidare.IR
 open Kaminari.Samidare.IR.Passes
 
@@ -113,6 +119,9 @@ let private factsOf (declared: ColumnOrder list array) : OrderFacts =
 
 let private facts: OrderFacts = factsOf declared
 
+/// What dropRedundantSorts knows: no source says an order, the Sorts of the plan make them all.
+let private noSources: OrderFacts = factsOf [||]
+
 /// A slot's columns, as Tables.Scan gives them.
 let private fieldsOf (slot: int) : LogicalField list =
     match sources[slot] with
@@ -161,15 +170,15 @@ let private orderText (known: ColumnOrder list) =
 
 let rec private exists (test: LogicalPlan -> bool) (plan: LogicalPlan) : bool = test plan || LogicalPlanOps.getInputs plan |> List.exists (exists test)
 
-/// Whether a node of the plan gives its rows in no stated order, or any one of equal rows: two runs of the plan may
-/// then differ, in the order of their rows and (a Limit, a Distinct or a join above) in the rows themselves.
+/// Whether a node of the plan gives its rows in no stated order: two runs of the plan may then differ, in the order
+/// of their rows and (a Limit, a Distinct or a join above) in the rows themselves. (An ordered Distinct keeping any of
+/// equal rows keeps the first, by the IR: it is no such node.)
 let private hasUnorderedNode (plan: LogicalPlan) =
     plan
     |> exists (fun node ->
         match node with
         | LogicalPlan.Join(_, _, _, _, _, _, _, _, false)
         | LogicalPlan.GroupBy(_, _, _, _, false)
-        | LogicalPlan.Distinct(_, _, DistinctKeep.Any, _)
         | LogicalPlan.Distinct(_, _, _, false) -> true
         | _ -> false)
 
@@ -316,8 +325,8 @@ let ``A Sort over a declared order: its keys, then the source's among ties`` () 
     holds [ key "N" true (ValueSome true); key "K" false ValueNone; key "Id" false ValueNone ] (sort [ { Expr = col "N"; Descending = true; NullsLast = true } ])
     holds [ key "N" false (ValueSome true); key "K" false ValueNone; key "Id" false ValueNone ] (sort [ { Expr = col "N"; Descending = false; NullsLast = true } ])
     // A key the source has in another direction: the Sort's stands, the source's later keys follow.
-    holds [ key "K" true (ValueSome false); key "N" true (ValueSome true); key "Id" false ValueNone ] (sort [ { Expr = col "K"; Descending = true; NullsLast = false } ])
-    holds [ key "S" true (ValueSome true); key "K" true (ValueSome false); key "N" true (ValueSome true); key "Id" false ValueNone ]
+    holds [ key "K" true ValueNone; key "N" true (ValueSome true); key "Id" false ValueNone ] (sort [ { Expr = col "K"; Descending = true; NullsLast = false } ])
+    holds [ key "S" true (ValueSome true); key "K" true ValueNone; key "N" true (ValueSome true); key "Id" false ValueNone ]
         (sort [ { Expr = col "S"; Descending = true; NullsLast = true }; { Expr = col "K"; Descending = true; NullsLast = false }; { Expr = col "S"; Descending = false; NullsLast = false } ])
     // An expression ends the list, and with it what the input's order adds.
     holds [ key "S" false (ValueSome false) ] (sort [ asc (col "S"); asc (bin BinaryOp.Add (col "K") (i64 1L)); asc (col "Id") ])
@@ -356,27 +365,31 @@ let ``An ordered GroupBy on a floating key keeps the order of its input by that 
 
 type OD = { Id: int64; K: int64 }
 
-/// KnownOrder gives no order to a Distinct keeping the last row: the IR does not say whether the row stands where the
-/// value first appears or at its own place. What the engines do is written out, not asserted.
+/// An ordered Distinct gives the rows it keeps in input order, each at its own place, whichever of equal rows it
+/// keeps (with Any the first): its input's order is its own. Inazuma keeps no last row and not the rows without an
+/// equal one: what it refuses is written out.
 [<Fact>]
-let ``An ordered Distinct keeping the last row has no known order`` () =
+let ``An ordered Distinct keeps its input's order, whichever row it keeps`` () =
     let t = Tables()
     let rows: OD array = [| { Id = 1L; K = 1L }; { Id = 2L; K = 2L }; { Id = 3L; K = 1L }; { Id = 4L; K = 3L }; { Id = 5L; K = 2L } |]
-    let plan = LogicalPlan.Distinct(LogicalPlan.Sort(t.Scan rows, [ asc (col "Id") ]), Some [ "K" ], DistinctKeep.Last, true)
-    Assert.Empty(KnownOrder.ofPlan facts plan)
-    for engine in Engines.all do
-        try
-            let ids = (engine.Execute(plan, t.Sources)).Rows |> List.map (fun r -> Convert.ToInt64(List.head r))
-            let place =
-                match ids with
-                | [ 3L; 4L; 5L ] -> "each row at its own place (last occurrence): still in the input's order"
-                | [ 3L; 5L; 4L ] -> "each row where its value first appears: not in the input's order"
-                | _ -> "another order"
-            note ("Distinct keep Last, ordered, " + engine.Name + ": Ids " + (ids |> List.map string |> String.concat ", ") + " (" + place + ")")
-            Assert.Equal<int64 list>([ 3L; 4L; 5L ], List.sort ids)
-        with :? UnsupportedPlanException as e ->
-            // Inazuma keeps no last row.
-            note ("Distinct keep Last, ordered, " + engine.Name + ": refused (" + String.concat "; " e.Parts + ")")
+    let sorted = LogicalPlan.Sort(t.Scan rows, [ asc (col "Id") ])
+    for keep, name, expected in
+        [ DistinctKeep.First, "First", [ 1L; 2L; 4L ]
+          DistinctKeep.Any, "Any", [ 1L; 2L; 4L ]
+          // Each at its own place: K 1 at Id 3, K 3 at Id 4, K 2 at Id 5; not where the values first appear (3, 5, 4).
+          DistinctKeep.Last, "Last", [ 3L; 4L; 5L ]
+          DistinctKeep.None, "None", [ 4L ] ] do
+        let plan = LogicalPlan.Distinct(sorted, Some [ "K" ], keep, true)
+        // (The table is one of this test's own: no source order is said of it.)
+        Assert.Equal<ColumnOrder list>([ key "Id" false (ValueSome false) ], KnownOrder.ofPlan noSources plan)
+        for engine in Engines.all do
+            try
+                let ids = (engine.Execute(plan, t.Sources)).Rows |> List.map (fun r -> Convert.ToInt64(List.head r))
+                note ("ordered Distinct keeping " + name + ", " + engine.Name + ": Ids " + (ids |> List.map string |> String.concat ", "))
+                Assert.True((ids = expected), engine.Name + ", keeping " + name + ": Ids " + (ids |> List.map string |> String.concat ", "))
+            with :? UnsupportedPlanException as e ->
+                Assert.True((engine :? InazumaEngine) && (keep = DistinctKeep.Last || keep = DistinctKeep.None), engine.Name + " refuses an ordered Distinct keeping " + name)
+                note ("ordered Distinct keeping " + name + ", " + engine.Name + ": refused (" + String.concat "; " e.Parts + ")")
 
 [<Fact>]
 let ``A row index after a Sort is the last key`` () =
@@ -490,15 +503,55 @@ type private Generator(seed: int) =
         else
             scan slot
 
-    let sort (plan: LogicalPlan) : LogicalPlan =
-        let columns = columnsOf plan
-        LogicalPlan.Sort(
-            plan,
-            [ for _ in 1 .. 1 + random.Next 3 ->
-                  let name, kind = pickColumn columns
-                  // Now and then a key that is no column; a column drawn twice is a duplicate key.
-                  order (if kind = Int && chance 0.12 then bin BinaryOp.Add (col name) (i64 1L) else col name) ]
-        )
+    // The Sorts made with one key of an order their input has in the other direction: by reference, as the plan holds
+    // them.
+    let turned = HashSet<LogicalPlan>(HashIdentity.Reference)
+    // And those with the nulls of one key at the other end, with the key's place among the keys.
+    let nullsTurned = Dictionary<LogicalPlan, int>(HashIdentity.Reference)
+
+    let sortBy (redundantly: float) (plan: LogicalPlan) : LogicalPlan =
+        match KnownOrder.ofPlan noSources plan with
+        | known when not known.IsEmpty && chance redundantly ->
+            // By leading keys of the order the Sorts beneath give the rows already (the first, all, or some): a Sort the
+            // optimizer takes out.
+            let length =
+                match random.Next 3 with
+                | 0 -> 1
+                | 1 -> known.Length
+                | _ -> 1 + random.Next known.Length
+            let keys =
+                known
+                |> List.truncate length
+                |> List.map (fun o ->
+                    { Expr = col o.Column
+                      Descending = o.Descending
+                      NullsLast =
+                        (match o.NullsLast with
+                         | ValueSome last -> last
+                         | ValueNone -> chance 0.5) })
+            if chance 0.3 then
+                // One key in the other direction: the rows are not in this order, and the Sort must stay. Or its nulls at
+                // the other end: it stays too, unless the column is known to hold no null (a row index, with a Sort
+                // beneath this one that says a place for nulls all the same: once that one is taken out, this one may go).
+                let at = random.Next keys.Length
+                let nulls = known[at].NullsLast.IsSome && chance 0.5
+                let other (k: SortOrder) = if nulls then { k with NullsLast = not k.NullsLast } else { k with Descending = not k.Descending }
+                let node = LogicalPlan.Sort(plan, keys |> List.mapi (fun i k -> if i = at then other k else k))
+                if nulls then nullsTurned[node] <- at else turned.Add node |> ignore
+                node
+            else
+                LogicalPlan.Sort(plan, keys)
+        | _ ->
+            let columns = columnsOf plan
+            LogicalPlan.Sort(
+                plan,
+                [ for _ in 1 .. 1 + random.Next 3 ->
+                      let name, kind = pickColumn columns
+                      // Now and then a key that is no column; a column drawn twice is a duplicate key.
+                      order (if kind = Int && chance 0.12 then bin BinaryOp.Add (col name) (i64 1L) else col name) ]
+            )
+
+    let sort (plan: LogicalPlan) : LogicalPlan = sortBy 0.6 plan
 
     let projection (plan: LogicalPlan) : LogicalPlan =
         let columns = columnsOf plan
@@ -641,6 +694,8 @@ type private Generator(seed: int) =
         LogicalPlan.Union(plan, other, chance 0.7)
 
     let rec step (plan: LogicalPlan) : LogicalPlan =
+        // Over rows that Sorts beneath have put in an order, one node in six is a Sort by that order (or nearly).
+        if not (KnownOrder.ofPlan noSources plan).IsEmpty && chance 0.17 then sortBy 1.0 plan else
         match random.Next 100 with
         | n when n < 10 -> LogicalPlan.Filter(plan, predicate plan)
         // A negative offset counts from the end (Inazuma refuses it).
@@ -663,6 +718,13 @@ type private Generator(seed: int) =
         for _ in 1 .. 1 + random.Next 5 do
             plan <- step plan
         plan
+
+    /// The Sorts of the plan that must stay: each by keys its input is in but for one, which goes the other way.
+    member _.Turned: HashSet<LogicalPlan> = turned
+
+    /// The Sorts of the plan by keys its input is in but for the nulls of one (the key at this place), which are at the
+    /// other end: they stay, unless that key is known to hold no null.
+    member _.NullsTurned: Dictionary<LogicalPlan, int> = nullsTurned
 
 let private joinKindName (how: JoinKind) =
     match how with
@@ -699,6 +761,15 @@ let private kindName (plan: LogicalPlan) =
     | LogicalPlan.SkipLast _ -> "SkipLast"
     | _ -> "other"
 
+/// The Sorts of `plan` (its own nodes) that `after`, what dropRedundantSorts made of it, no longer holds.
+let rec private takenOut (stableSorts: bool) (plan: LogicalPlan) (after: LogicalPlan) : LogicalPlan list =
+    match plan, after with
+    // Kept: the same keys over what the pass makes of the input (it works from the leaves up).
+    | LogicalPlan.Sort(input, orders), LogicalPlan.Sort(inputAfter, ordersAfter) when orders = ordersAfter && KnownOrder.dropRedundantSorts stableSorts input = inputAfter ->
+        takenOut stableSorts input inputAfter
+    | LogicalPlan.Sort(input, _), _ -> plan :: takenOut stableSorts input after
+    | _ -> List.zip (LogicalPlanOps.getInputs plan) (LogicalPlanOps.getInputs after) |> List.collect (fun (a, b) -> takenOut stableSorts a b)
+
 /// Plan shapes left out of the generated run, each for a finding that has a test of its own below.
 let private leftOut (_: LogicalPlan) : string option = None
 
@@ -730,8 +801,15 @@ let ``The rows of generated plans are in their known order`` () =
     let errors = ResizeArray<string>()
     let mutable unordered = 0
     let mutable skipped = 0
+    // The pass: the plans it changed and the Sorts it took out (stable sorts, then sorts that need not be), the Sorts
+    // made to stay, and for each engine the plans whose rows were compared with and without the Sorts.
+    let mutable changed, takenStable, changedUnstable, takenUnstable, turnedSorts = 0, 0, 0, 0, 0
+    let mutable nullsTurnedSorts, nullsTurnedGone = 0, 0
+    let compared = Dictionary<string, int>()
+    let sortsOf = count (fun p -> p.IsSort)
     for index in 0 .. planCount - 1 do
-        let plan = Generator(firstSeed + index).Plan()
+        let generator = Generator(firstSeed + index)
+        let plan = generator.Plan()
         match leftOut plan with
         | Some _ -> skipped <- skipped + 1
         | None ->
@@ -765,6 +843,74 @@ let ``The rows of generated plans are in their known order`` () =
                     let smallest = smallestBreaking facts engine plan
                     let what = match check facts engine smallest with Breaks inner -> inner | _ -> what
                     breaks.Add(where + ": " + what + "\nthe smallest input that breaks:\n" + LogicalPlanOps.formatPlan smallest + "\nof the plan:\n" + LogicalPlanOps.formatPlan plan)
+            // The pass that takes out the Sorts of rows in their order: it knows the plan alone, no source's order.
+            if not (hasUnorderedNode plan) then
+                let where = "plan " + string index + " (seed " + string (firstSeed + index) + ")"
+                let wrong (what: string) (after: LogicalPlan) =
+                    breaks.Add(where + ": " + what + "\nthe plan:\n" + LogicalPlanOps.formatPlan plan + "\nwithout its redundant Sorts:\n" + LogicalPlanOps.formatPlan after)
+                let stable, unstable = KnownOrder.dropRedundantSorts true plan, KnownOrder.dropRedundantSorts false plan
+                let gone = takenOut true plan stable
+                let goneUnstable = takenOut false plan unstable
+                // As the rule says it, node by node of the plan as it is: a Sort all of whose keys lead its input's order.
+                let redundant = count (KnownOrder.isRedundantSort noSources) plan
+                turnedSorts <- turnedSorts + count (fun p -> generator.Turned.Contains p) plan
+                if KnownOrder.dropRedundantSorts true stable <> stable then wrong "the pass takes more out of its own result" stable
+                if KnownOrder.dropRedundantSorts false unstable <> unstable then wrong "the pass (sorts need not be stable) takes more out of its own result" unstable
+                if gone.Length <> sortsOf plan - sortsOf stable || gone.Length < redundant then
+                    wrong ("the pass takes out " + string (sortsOf plan - sortsOf stable) + " Sorts, and " + string redundant + " are of rows in their order") stable
+                // Each Sort taken out is by the order of what the pass made of its input. (That may say more than the
+                // input as it was: a Sort beneath gives a place to the nulls of a key known to hold none, which with that
+                // Sort gone is in order with either place again.)
+                for stableSorts, sorts in [ true, gone; false, goneUnstable ] do
+                    for sort in sorts do
+                        match sort with
+                        | LogicalPlan.Sort(input, orders) ->
+                            let over = LogicalPlan.Sort(KnownOrder.dropRedundantSorts stableSorts input, orders)
+                            if not (KnownOrder.isRedundantSort { noSources with StableSorts = stableSorts } over) then
+                                wrong ("the pass takes out a Sort of rows that are not known to be in its order:\n" + LogicalPlanOps.formatPlan over) stable
+                        | _ -> ()
+                if (stable = plan) <> (redundant = 0) then wrong "a plan comes back changed exactly when it holds a redundant Sort" stable
+                if gone |> List.exists (fun s -> generator.Turned.Contains s) then wrong "the pass takes out a Sort with a key the other way than its input's order" stable
+                nullsTurnedSorts <- nullsTurnedSorts + count (fun p -> generator.NullsTurned.ContainsKey p) plan
+                for sort in gone do
+                    match sort, generator.NullsTurned.TryGetValue sort with
+                    | LogicalPlan.Sort(input, _), (true, at) ->
+                        nullsTurnedGone <- nullsTurnedGone + 1
+                        // Gone with its nulls at the other end than its input's order had them when it was made: only
+                        // where, with the Sorts beneath it taken out, that key is known to hold no null.
+                        match KnownOrder.ofPlan noSources (KnownOrder.dropRedundantSorts true input) |> List.tryItem at with
+                        | Some { NullsLast = ValueNone } -> ()
+                        | _ -> wrong "the pass takes out a Sort with the nulls of a key at the other end than its input's order" stable
+                    | _ -> ()
+                if gone @ goneUnstable |> List.exists (fun s -> match s with LogicalPlan.Sort(_, orders) -> orders |> List.exists (fun o -> not o.Expr.IsColumn) | _ -> true) then
+                    wrong "the pass takes out a Sort by a key that is no column" stable
+                // Sorts that need not be stable say less: nothing goes that does not go with stable ones.
+                if goneUnstable |> List.exists (fun s -> not (gone |> List.exists (fun g -> obj.ReferenceEquals(g, s)))) then
+                    wrong "the pass takes out, of sorts that need not be stable, a Sort it keeps of stable ones" unstable
+                if stable <> plan then
+                    changed <- changed + 1
+                    takenStable <- takenStable + gone.Length
+                if unstable <> plan then
+                    changedUnstable <- changedUnstable + 1
+                    takenUnstable <- takenUnstable + goneUnstable.Length
+                // The engines' sorts are stable, so both results give the plan's rows, in order.
+                let results = [ if stable <> plan then "stable sorts", stable
+                                if unstable <> plan && unstable <> stable then "sorts that need not be stable", unstable ]
+                if not results.IsEmpty then
+                    for engine in Engines.all do
+                        try
+                            let expected = engine.Execute(plan, sources)
+                            for label, after in results do
+                                let actual = engine.Execute(after, sources)
+                                if actual.Columns <> expected.Columns || not (sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows)) then
+                                    wrong
+                                        (engine.Name + ": without its redundant Sorts (" + label + ") the plan gives other rows:\n" + rowsText (normalizeRows actual.Rows)
+                                         + "\nthan with them:\n" + rowsText (normalizeRows expected.Rows))
+                                        after
+                            add compared engine.Name
+                        with
+                        | :? UnsupportedPlanException -> ()
+                        | e -> errors.Add(where + ", " + engine.Name + ", without its redundant Sorts: " + e.GetType().Name + ": " + e.Message + "\n" + LogicalPlanOps.formatPlan plan)
     let get (counts: Dictionary<string, int>) (name: string) = match counts.TryGetValue name with | true, n -> n | _ -> 0
     let lines =
         [ "plans " + string planCount + ", left out " + string skipped + ", with a node in no stated order " + string unordered
@@ -779,6 +925,11 @@ let ``The rows of generated plans are in their known order`` () =
           for pair in nodes do
               let all, over, gives = pair.Value
               "  " + pair.Key + ": " + string all + ", " + string over + ", " + string gives
+          "redundant Sorts, of the " + string (planCount - skipped - unordered) + " plans without a node in no stated order: " + string changed + " plans changed, " + string takenStable
+          + " Sorts taken out (sorts that need not be stable: " + string changedUnstable + " plans, " + string takenUnstable + " Sorts); " + string turnedSorts + " Sorts made to stay by a key in the other direction, " + string nullsTurnedSorts + " by nulls at the other end ("
+          + string nullsTurnedGone + " of them gone, over a key that holds no null)"
+          for engine in Engines.all do
+              "  rows compared with and without them, " + engine.Name + ": " + string (get compared engine.Name) + " plans"
           "refusals:"
           for pair in reasons |> Seq.sortByDescending (fun p -> p.Value) do
               "  " + string pair.Value + " x " + pair.Key
@@ -793,17 +944,305 @@ let ``The rows of generated plans are in their known order`` () =
     // Pinned from a measured run, at about 80% of it: the generator must keep reaching orders, and the engines the plans.
     Assert.True(get ran "Polars" = planCount - skipped, "Polars runs every plan")
     if pinned && not hypothesis then
-        // Measured: Inazuma ran 627 plans (it refuses SkipLast, Reverse, a Distinct keeping the last row or none, and a
-        // Limit from the end); 434 plans have a known order (119 of one key, 120 of two, 195 of more), and Inazuma was
-        // asked to sort 371 of them.
-        Assert.True(get ran "Inazuma" >= 500, "Inazuma runs " + string (get ran "Inazuma") + " plans, of at least 500")
-        Assert.True(get sorted "Polars" >= 345, "Polars sorts " + string (get sorted "Polars") + " plans by a known order, of at least 345")
-        Assert.True(get sorted "Inazuma" >= 295, "Inazuma sorts " + string (get sorted "Inazuma") + " plans by a known order, of at least 295")
-        Assert.True(lengths[1] >= 95 && lengths[2] >= 95 && lengths[3] >= 155, "plans have known orders of one, two and more keys")
+        // Measured: Inazuma ran 632 plans (it refuses SkipLast, Reverse, a Distinct keeping the last row or none, and a
+        // Limit from the end); 484 plans have a known order (144 of one key, 132 of two, 208 of more), and Inazuma was
+        // asked to sort 409 of them.
+        Assert.True(get ran "Inazuma" >= 505, "Inazuma runs " + string (get ran "Inazuma") + " plans, of at least 505")
+        Assert.True(get sorted "Polars" >= 385, "Polars sorts " + string (get sorted "Polars") + " plans by a known order, of at least 385")
+        Assert.True(get sorted "Inazuma" >= 325, "Inazuma sorts " + string (get sorted "Inazuma") + " plans by a known order, of at least 325")
+        Assert.True(lengths[1] >= 115 && lengths[2] >= 105 && lengths[3] >= 165, "plans have known orders of one, two and more keys")
         // Every rule that gives an order gave one, often.
         for name, least in
-            [ "Scan", 700; "Filter", 150; "Limit", 230; "SkipLast", 25; "Sort", 380; "Project", 400; "WithColumns", 125; "Rename", 70; "WithRowIndex", 115
-              "GroupBy, ordered", 40; "Distinct First, ordered", 25; "Distinct None, ordered", 8
-              "Join Inner, ordered", 15; "Join Left, ordered", 15; "Join Semi, ordered", 8; "Join Anti, ordered", 10; "Join Cross, ordered", 14 ] do
+            [ "Scan", 700; "Filter", 150; "Limit", 220; "SkipLast", 25; "Sort", 440; "Project", 395; "WithColumns", 125; "Rename", 70; "WithRowIndex", 120
+              "GroupBy, ordered", 32; "Distinct First, ordered", 30; "Distinct Any, ordered", 18; "Distinct Last, ordered", 12; "Distinct None, ordered", 8
+              "Join Inner, ordered", 18; "Join Left, ordered", 16; "Join Semi, ordered", 10; "Join Anti, ordered", 10; "Join Cross, ordered", 13 ] do
             let _, _, gives = match nodes.TryGetValue name with | true, v -> v | _ -> 0, 0, 0
             Assert.True(gives >= least, name + ": " + string gives + " nodes with a known order, of at least " + string least)
+        // An ordered Distinct keeping the last row runs on Polars alone: 8 such plans were sorted by their order there.
+        Assert.True(get rootsSorted "Polars/Distinct Last, ordered" >= 5, "Polars sorts plans that end in an ordered Distinct keeping the last row")
+        // The pass, measured: 74 plans changed, 90 Sorts taken out (73 and 89 of sorts that need not be stable), 27 Sorts
+        // with a key in the other direction left in; the rows compared on Polars for all 74, on Inazuma for 65.
+        Assert.True(changed >= 59 && takenStable >= 72, "the pass changes " + string changed + " plans and takes out " + string takenStable + " Sorts, of at least 59 and 72")
+        Assert.True(changedUnstable >= 58 && takenUnstable >= 71, "of sorts that need not be stable, the pass changes " + string changedUnstable + " plans and takes out " + string takenUnstable + " Sorts")
+        Assert.True(turnedSorts >= 20, string turnedSorts + " Sorts with a key in the other direction, of at least 20")
+        // 22 Sorts with the nulls of a key at the other end, 18 of them left in (4 over a key that holds no null).
+        Assert.True(nullsTurnedSorts - nullsTurnedGone >= 13, string (nullsTurnedSorts - nullsTurnedGone) + " Sorts with nulls at the other end left in, of at least 13")
+        Assert.True(get compared "Polars" = changed, "Polars runs every plan the pass changed")
+        Assert.True(get compared "Inazuma" >= 52, "Inazuma runs " + string (get compared "Inazuma") + " of the plans the pass changed, of at least 52")
+
+// ---- The pass, on plans written out ----
+
+/// One Shared plan read twice: the pass takes the redundant Sort out of both occurrences, which stay equal.
+[<Fact>]
+let ``A Shared plan loses its redundant Sort in every occurrence`` () =
+    let once = LogicalPlan.Sort(scan 2, [ asc (col "K"); asc (col "N") ])
+    let shared = LogicalPlan.Shared(1, LogicalPlan.Sort(once, [ asc (col "K") ]))
+    let inputsOf (plan: LogicalPlan) = LogicalPlanOps.getInputs plan
+    for name, plan, sides in
+        [ "union", LogicalPlan.Union(shared, shared, true), inputsOf
+          "join",
+          LogicalPlan.Join(shared, project shared [ "RId", col "Id"; "RS", col "S" ], [ col "Id" ], [ col "RId" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true),
+          // The right side reads the Shared plan through a Project.
+          (fun join -> match inputsOf join with [ left; right ] -> left :: inputsOf right | other -> other) ] do
+        let after = KnownOrder.dropRedundantSorts true plan
+        Assert.Equal(4, count (fun p -> p.IsSort) plan)
+        Assert.Equal(2, count (fun p -> p.IsSort) after)
+        match sides after with
+        | [ LogicalPlan.Shared(1, first); LogicalPlan.Shared(1, second) ] ->
+            Assert.True((first = once), name + ": the Shared plan is the one Sort")
+            Assert.True((first = second), name + ": the occurrences are equal")
+        | _ -> Assert.Fail(name + ": the plan no longer reads the Shared plan twice:\n" + LogicalPlanOps.formatPlan after)
+        Assert.True((KnownOrder.dropRedundantSorts true after = after), name + ": nothing more to take out")
+        for engine in Engines.all do
+            let expected, actual = engine.Execute(plan, sources), engine.Execute(after, sources)
+            Assert.Equal<string list>(expected.Columns, actual.Columns)
+            Assert.True(sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows), engine.Name + ", " + name + ": other rows without the Sort:\n" + rowsText (normalizeRows actual.Rows))
+
+/// Sorts that need not be stable (SamidareConfig.AllowUnstableOrdering) give their own keys and no more: a Sort by
+/// what two Sorts beneath make together stays then, and goes when sorts are stable.
+[<Fact>]
+let ``A Sort by the order two Sorts make together is redundant of stable sorts alone`` () =
+    let byK, byN = asc (col "K"), { Expr = col "N"; Descending = true; NullsLast = true }
+    let two = LogicalPlan.Sort(LogicalPlan.Sort(scan 2, [ byN ]), [ byK ])
+    let both = LogicalPlan.Sort(two, [ byK; byN ])
+    Assert.True((KnownOrder.dropRedundantSorts true both = two), "of stable sorts the Sort by both keys goes")
+    Assert.True((KnownOrder.dropRedundantSorts false both = both), "of sorts that need not be stable it stays")
+    // By the keys of the Sort right beneath it, or the first of them: gone either way. One more key, and it stays.
+    let beneath = LogicalPlan.Sort(scan 2, [ byK; byN ])
+    for stableSorts in [ true; false ] do
+        Assert.True((KnownOrder.dropRedundantSorts stableSorts (LogicalPlan.Sort(beneath, [ byK; byN ])) = beneath))
+        Assert.True((KnownOrder.dropRedundantSorts stableSorts (LogicalPlan.Filter(LogicalPlan.Sort(beneath, [ byK ]), bool true)) = LogicalPlan.Filter(beneath, bool true)))
+        let more = LogicalPlan.Sort(beneath, [ byK; byN; asc (col "S") ])
+        Assert.True((KnownOrder.dropRedundantSorts stableSorts more = more))
+        let other = LogicalPlan.Sort(beneath, [ byK; { byN with NullsLast = false } ])
+        Assert.True((KnownOrder.dropRedundantSorts stableSorts other = other))
+    // The engines' sorts are stable: the rows are the same without the Sort.
+    for engine in Engines.all do
+        let expected, actual = engine.Execute(both, sources), engine.Execute(two, sources)
+        Assert.True(sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows), engine.Name + ": other rows without the Sort:\n" + rowsText (normalizeRows actual.Rows))
+
+// ---- Beyond one batch: tables of several batches, morsels and threads ----
+
+type Wide = { Id: int64; J: int64; K: int64; N: Nullable<int64>; V: int64 }
+type Few = { FK: int64; FW: int64 }
+type Many = { MId: int64; MV: int64 }
+
+/// 400 000 rows in Id order: K has 50 values and N 20 and nulls, in no order (so a Sort by them moves every row); J is
+/// the key to `many`, which has a match for the Ids below 250 000.
+let private wide () : Wide array =
+    [| for i in 0L .. 399_999L ->
+           let h = i * 48271L % 2147483647L
+           { Id = i; J = i * 2L; K = h % 50L; N = (if h % 7L = 3L then Nullable() else Nullable(h / 50L % 20L)); V = h / 1000L % 1013L } |]
+
+/// 40 rows, one for each K below 40.
+let private few () : Few array = [| for j in 0L .. 39L -> { FK = j * 7L % 40L; FW = j } |]
+
+/// 600 000 rows, more than `wide` has (an engine that builds the smaller side of a join builds the left one): each
+/// MId below 500 000 once, and the first 100 000 of them once more.
+let private many () : Many array = [| for j in 0L .. 599_999L -> { MId = j * 7919L % 500_000L; MV = j } |]
+
+let private fieldsOfType (rowType: Type) : LogicalField list =
+    (LogicalSchema.OfFields [ for p in rowType.GetProperties() -> p.Name, LogicalTypes.tryOfClrType p.PropertyType |> Option.defaultValue LogicalType.Unknown ]).Fields
+
+/// A column of integers as it came, a null as Int64.MinValue: the rows of a result are compared as arrays of these,
+/// no row is boxed.
+let private integers (column: Apache.Arrow.IArrowArray) : int64 array =
+    let values = Array.zeroCreate<int64> column.Length
+    match column with
+    | :? Apache.Arrow.Int64Array as a ->
+        for i in 0 .. values.Length - 1 do
+            let v = a.GetValue i
+            values[i] <- if v.HasValue then v.Value else Int64.MinValue
+    | :? Apache.Arrow.UInt32Array as a ->
+        for i in 0 .. values.Length - 1 do
+            let v = a.GetValue i
+            values[i] <- if v.HasValue then int64 v.Value else Int64.MinValue
+    | :? Apache.Arrow.UInt64Array as a ->
+        for i in 0 .. values.Length - 1 do
+            let v = a.GetValue i
+            values[i] <- if v.HasValue then int64 v.Value else Int64.MinValue
+    | other -> invalidOp ("A column of " + other.Data.DataType.Name + " is not read here.")
+    values
+
+/// The plan's columns on Polars, collected with one of its engines.
+let private onPolars (polars: PlEngine) (sources: SourceBinding array) (plan: LogicalPlan) : string list * int64 array list =
+    use df = new Polars.FSharp.DataFrame(PolarsWrapper.LazyCollect(PolarsPhysicalLowerer.LowerPlan(sources, plan), polars))
+    let names = df.ColumnNames |> List.ofSeq
+    let read (name: string) =
+        use series = df.Column name
+        use column = series.ToArrow()
+        let values = integers column
+        Assert.Equal(int64 values.Length, int64 df.Height)
+        values
+    names, names |> List.map read
+
+/// The plan's columns on Inazuma, over tables of several batches.
+let private onInazuma (options: EngineOptions) (tables: SourceBinding array) (plan: LogicalPlan) : string list * int64 array list =
+    let query = CompiledQuery.Create(plan, tables, options)
+    use stream = query.Execute()
+    let names = [ for f in query.Schema.FieldsList -> f.Name ]
+    let columns = [| for _ in names -> ResizeArray<int64>() |]
+    let rec read () =
+        match stream.ReadNextRecordBatch CancellationToken.None with
+        | null -> ()
+        | batch ->
+            use batch = batch
+            for c in 0 .. columns.Length - 1 do
+                columns[c].AddRange(integers (batch.Column c))
+            read ()
+    read ()
+    names, [ for c in columns -> c.ToArray() ]
+
+/// A Sort's order through each node that keeps it, where the rows span several batches of the source, several morsels
+/// (65 536 rows on Inazuma) and the threads that take them: the plan with a Sort by the order above the node, and the
+/// plan the pass makes of it, without that Sort, give the same rows in the same order: on Polars (in memory, where the
+/// table is one chunk, and streaming, where it goes by morsels) and on Inazuma with its threads, with one, with small
+/// morsels and tables of groups put aside after 7 groups (hundreds of morsels, and groups merged from many tables), and
+/// (a join) with either side built. All the runs of a shape are held against the first.
+[<Fact>]
+let ``Beyond one batch, a plan gives the same rows without its redundant Sort`` () =
+    let wideRows, fewRows, manyRows = wide (), few (), many ()
+    let inMemory = [| SourceBinding.InMemory(wideRows, typeof<Wide>); SourceBinding.InMemory(fewRows, typeof<Few>); SourceBinding.InMemory(manyRows, typeof<Many>) |]
+    // Batches that end inside a morsel: a thread takes fewer rows at the end of each.
+    let batches: Apache.Arrow.RecordBatch array array =
+        [| wideRows |> Array.chunkBySize 150_000 |> Array.map (fun rows -> InMemoryBatches.Of<Wide> rows)
+           [| InMemoryBatches.Of<Few> fewRows |]
+           manyRows |> Array.chunkBySize 250_000 |> Array.map (fun rows -> InMemoryBatches.Of<Many> rows) |]
+    try
+        let tables = batches |> Array.mapi (fun i b -> SourceBinding.Table(MemoryBatchSource("table" + string i, b[0].Schema, b)))
+        let scanOf (slot: int) (rowType: Type) = LogicalPlan.Scan(LogicalPlanSource.Slot slot, { Fields = fieldsOfType rowType })
+        let byK: SortOrder = { Expr = col "K"; Descending = false; NullsLast = false }
+        let byN: SortOrder = { Expr = col "N"; Descending = true; NullsLast = true }
+        let byId = asc (col "Id")
+        let sorted = LogicalPlan.Sort(scanOf 0 typeof<Wide>, [ byK; byN; byId ])
+        let all = [ byK; byN; byId ]
+        let joined (how: JoinKind) (right: LogicalPlan) (leftKey: string) (rightKey: string) =
+            LogicalPlan.Join(sorted, right, [ col leftKey ], [ col rightKey ], how, None, JoinKeyCoalescing.Default, false, true)
+        let fewRight, manyRight = scanOf 1 typeof<Few>, scanOf 2 typeof<Many>
+        let distinct (subset: string list) (keep: DistinctKeep) = LogicalPlan.Distinct(sorted, Some subset, keep, true)
+        // Each: the node over the sorted table, the keys of the Sort above it (the order as the node carries it), the
+        // columns compared, and whether it is a join.
+        let shapes: (string * LogicalPlan * SortOrder list * string list * bool) list =
+            [ "Filter", LogicalPlan.Filter(sorted, bin BinaryOp.Eq (bin BinaryOp.Modulo (col "V") (i64 3L)) (i64 0L)), all, [ "Id"; "K"; "N" ], false
+              "Project",
+              LogicalPlan.Project(sorted, [ "Id", col "Id"; "K2", ScalarExpr.Alias(col "K", "K2"); "N", col "N"; "e", bin BinaryOp.Add (col "V") (i64 1L) ]),
+              [ { byK with Expr = col "K2" }; byN; byId ],
+              [ "Id"; "K2"; "e" ],
+              false
+              "WithColumns, a window sum",
+              LogicalPlan.WithColumns(sorted, [ "w", ScalarExpr.Window(agg AggKind.Sum (col "V"), [ col "K" ], [], WindowFrame.Partition) ]),
+              all,
+              [ "Id"; "w" ],
+              false
+              "Join Inner, few rows on the right", joined JoinKind.Inner fewRight "K" "FK", all, [ "Id"; "K"; "FW" ], true
+              "Join Left, few rows on the right", joined JoinKind.Left fewRight "K" "FK", all, [ "Id"; "K"; "FW" ], true
+              "Join Semi, few rows on the right", joined JoinKind.Semi fewRight "K" "FK", all, [ "Id"; "K" ], true
+              "Join Anti, few rows on the right", joined JoinKind.Anti fewRight "K" "FK", all, [ "Id"; "K" ], true
+              "Join Inner, more rows on the right", joined JoinKind.Inner manyRight "J" "MId", all, [ "Id"; "K"; "MV" ], true
+              "Join Left, more rows on the right", joined JoinKind.Left manyRight "J" "MId", all, [ "Id"; "K"; "MV" ], true
+              "Join Semi, more rows on the right", joined JoinKind.Semi manyRight "J" "MId", all, [ "Id"; "K" ], true
+              "Join Anti, more rows on the right", joined JoinKind.Anti manyRight "J" "MId", all, [ "Id"; "K" ], true
+              "GroupBy on the leading keys",
+              LogicalPlan.GroupBy(sorted, [ col "K"; col "N" ], [ "first", agg AggKind.First (col "Id"); "sum", agg AggKind.Sum (col "V") ], None, true),
+              [ byK; byN ],
+              [ "K"; "N"; "first"; "sum" ],
+              false
+              // More groups than a thread's table holds before it is put aside (16 384): the groups are merged from many.
+              "GroupBy on the leading keys and another, many groups",
+              LogicalPlan.GroupBy(sorted, [ col "K"; col "N"; col "V" ], [ "first", agg AggKind.First (col "Id"); "sum", agg AggKind.Sum (col "J") ], None, true),
+              [ byK; byN ],
+              [ "K"; "N"; "V"; "first"; "sum" ],
+              false
+              "Distinct First on the leading keys and another, many rows kept", distinct [ "K"; "N"; "V" ] DistinctKeep.First, all, [ "Id"; "K"; "N" ], false
+              "GroupBy on the leading key", LogicalPlan.GroupBy(sorted, [ col "K" ], [ "first", agg AggKind.First (col "Id") ], None, true), [ byK ], [ "K"; "first" ], false
+              "Distinct First on the leading keys", distinct [ "K"; "N" ] DistinctKeep.First, all, [ "Id"; "K"; "N" ], false
+              "Distinct First on another column", distinct [ "V" ] DistinctKeep.First, all, [ "Id"; "K"; "N" ], false
+              "Distinct Any", distinct [ "K"; "V" ] DistinctKeep.Any, all, [ "Id"; "K"; "N" ], false
+              "Distinct Last", distinct [ "K"; "V" ] DistinctKeep.Last, all, [ "Id"; "K"; "N" ], false
+              "Distinct None", distinct [ "K"; "N"; "V" ] DistinctKeep.None, all, [ "Id"; "K"; "N" ], false
+              "Limit with an offset", LogicalPlan.Limit(sorted, 1000L, 250_000u), all, [ "Id"; "K"; "N" ], false
+              "WithRowIndex", LogicalPlan.WithRowIndex(sorted, "rn", None), all @ [ asc (col "rn") ], [ "Id"; "rn" ], false
+              "Filter, Join Inner, WithRowIndex",
+              LogicalPlan.WithRowIndex(
+                  LogicalPlan.Join(
+                      LogicalPlan.Filter(sorted, bin BinaryOp.Gt (col "V") (i64 200L)),
+                      fewRight,
+                      [ col "K" ],
+                      [ col "FK" ],
+                      JoinKind.Inner,
+                      None,
+                      JoinKeyCoalescing.Default,
+                      false,
+                      true
+                  ),
+                  "rn",
+                  None
+              ),
+              all @ [ asc (col "rn") ],
+              [ "Id"; "FW"; "rn" ],
+              false ]
+        let failures = ResizeArray<string>()
+        let watch = Stopwatch.StartNew()
+        let times = Dictionary<string, float>()
+        for name, node, outer, shown, isJoin in shapes do
+            let withSort = project (LogicalPlan.Sort(node, outer)) [ for c in shown -> c, col c ]
+            let without = KnownOrder.dropRedundantSorts true withSort
+            // The Sort above the node is gone, the one beneath it stays.
+            Assert.True((without = project node [ for c in shown -> c, col c ]), name + ": the pass leaves\n" + LogicalPlanOps.formatPlan without)
+            let runs: (string * (LogicalPlan -> string list * int64 array list)) list =
+                [ "Polars", onPolars PlEngine.Auto inMemory
+                  "Polars, streaming", onPolars PlEngine.Streaming inMemory
+                  "Inazuma", onInazuma EngineOptions.Default tables
+                  "Inazuma, one thread", onInazuma (EngineOptions(Threads = 1)) tables
+                  "Inazuma, small morsels", onInazuma (EngineOptions(BlockRows = 256, MorselRows = 1024, RowsApart = 7, MostApart = 100)) tables
+                  if isJoin then
+                      "Inazuma, the left side built", onInazuma (EngineOptions(Build = Nullable JoinSide.Left)) tables
+                      "Inazuma, the right side built", onInazuma (EngineOptions(Build = Nullable JoinSide.Right)) tables ]
+            let mutable first: (string * (string list * int64 array list)) option = None
+            let ran = ResizeArray<string>()
+            for run, execute in runs do
+                for label, plan in [ "with the Sort", withSort; "without it", without ] do
+                    let started = watch.Elapsed.TotalSeconds
+                    try
+                        let names, columns = execute plan
+                        let rows = match columns with c :: _ -> c.Length | [] -> 0
+                        match first with
+                        | None ->
+                            first <- Some(run + " " + label, (names, columns))
+                            ran.Add(run + " (" + string rows + " rows)")
+                        | Some(from, (expectedNames, expected)) ->
+                            if label = "with the Sort" then ran.Add run
+                            if names <> expectedNames then
+                                failures.Add(name + ", " + run + " " + label + ": columns [" + String.concat "; " names + "], and [" + String.concat "; " expectedNames + "] on " + from)
+                            elif expected.Head.Length <> rows then
+                                failures.Add(name + ", " + run + " " + label + ": " + string rows + " rows, and " + string expected.Head.Length + " on " + from)
+                            else
+                                // The first row that differs, with the rows around it.
+                                let at = seq { 0 .. rows - 1 } |> Seq.tryFind (fun i -> List.exists2 (fun (a: int64 array) (b: int64 array) -> a[i] <> b[i]) columns expected)
+                                match at with
+                                | None -> ()
+                                | Some at ->
+                                    let text (columns: int64 array list) =
+                                        [ for i in max 0 (at - 2) .. min (rows - 1) (at + 3) ->
+                                              "[" + (columns |> List.map (fun c -> if c[i] = Int64.MinValue then "null" else string c[i]) |> String.concat ", ") + "]" ]
+                                        |> String.concat " "
+                                    failures.Add(
+                                        name + ", " + run + " " + label + ": row " + string at + " of " + string rows + " differs. Rows " + string (max 0 (at - 2)) + " on of ["
+                                        + String.concat "; " names + "]: " + text columns + "\n  on " + from + ": " + text expected
+                                    )
+                    with :? UnsupportedPlanException as e ->
+                        if label = "with the Sort" then ran.Add(run + ": refused (" + String.concat "; " e.Parts + ")")
+                        // Only what Inazuma is known to refuse may go unchecked there: a shape refused is a shape not compared.
+                        if not (run.StartsWith "Inazuma" && (name = "Distinct Last" || name = "Distinct None")) then
+                            failures.Add(name + ", " + run + " " + label + ": refused (" + String.concat "; " e.Parts + ")")
+                    let key = if run.StartsWith "Polars" then "Polars" else "Inazuma"
+                    times[key] <- (match times.TryGetValue key with | true, t -> t | _ -> 0.0) + watch.Elapsed.TotalSeconds - started
+            note ("beyond one batch, " + name + ": " + String.concat "; " ran)
+        note ("beyond one batch: " + String.concat ", " [ for pair in times -> pair.Key + " " + pair.Value.ToString("F1", CultureInfo.InvariantCulture) + " s" ])
+        if failures.Count > 0 then
+            note ("beyond one batch, FAILURES:\n" + String.concat "\n" failures)
+            Assert.Fail(string failures.Count + " runs give other rows:\n" + String.concat "\n" failures)
+    finally
+        for table in batches do
+            for batch in table do
+                batch.Dispose()

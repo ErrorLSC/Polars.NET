@@ -47,15 +47,15 @@ module KnownOrderTests =
               LogicalPlan.SkipLast(t, 2u)
               LogicalPlan.Shared(7, t)
               LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.First, true)
-              LogicalPlan.Distinct(t, None, DistinctKeep.First, true)
+              LogicalPlan.Distinct(t, None, DistinctKeep.Any, true)
+              LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.Last, true)
               LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.None, true) ] do
             Assert.Equal<ColumnOrder list>(order t, order plan)
 
     [<Fact>]
-    let ``A distinct that keeps no order, or another row than the first of equal ones, gives none`` () =
-        Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.Any, true)))
-        Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.First, false)))
-        Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], DistinctKeep.Last, true)))
+    let ``A distinct that maintains no order gives none`` () =
+        for keep in [ DistinctKeep.First; DistinctKeep.Any; DistinctKeep.Last; DistinctKeep.None ] do
+            Assert.Empty(order (LogicalPlan.Distinct(t, Some [ "v" ], keep, false)))
 
     [<Fact>]
     let ``A projection carries the order under its names and ends it at the first key it drops`` () =
@@ -100,6 +100,10 @@ module KnownOrderTests =
         ends (ScalarExpr.SortBy(col "v", [ by "b" ]))
         ends (ScalarExpr.Slice(col "v", 0L, 2u))
         ends (plus "v" |> fun e -> ScalarExpr.Binary(BinaryOp.Add, e, call ScalarFunction.Unique))
+        // In a projection as in added columns: beside a key that is carried, too.
+        Assert.Empty(order (LogicalPlan.Project(t, [ "a", col "a"; "n", call ScalarFunction.Unique ])))
+        Assert.Empty(order (LogicalPlan.Project(t, [ "a", col "a"; "s", sum "v" ])))
+        Assert.Equal<string list>([ "a" ], columns (LogicalPlan.Project(t, [ "a", col "a"; "s", window (sum "v") ])))
         // One row of aggregates.
         Assert.Empty(order (LogicalPlan.Project(t, [ "a", ScalarExpr.Aggregation(AggKind.Min, Some(col "a"), false) ])))
 
@@ -107,6 +111,9 @@ module KnownOrderTests =
     let ``A rename carries the order, all names at once`` () =
         Assert.Equal<string list>([ "b"; "a"; "c" ], columns (LogicalPlan.Rename(t, [ "a"; "b" ], [ "b"; "a" ])))
         Assert.Equal<string list>([ "a"; "y"; "c" ], columns (LogicalPlan.Rename(t, [ "b" ], [ "y" ])))
+        // Another column takes a key's name: the name no longer tells the key.
+        Assert.Empty(order (LogicalPlan.Rename(t, [ "v" ], [ "a" ])))
+        Assert.Equal<string list>([ "a" ], columns (LogicalPlan.Rename(t, [ "v" ], [ "b" ])))
 
     [<Fact>]
     let ``A row index is the last key`` () =
@@ -120,8 +127,15 @@ module KnownOrderTests =
             [ { Column = "v"; Descending = true; NullsLast = ValueSome true }; key "a"; key "b"; key "c" ],
             order (LogicalPlan.Sort(t, [ descending ])))
         // A key of the sort is not repeated behind it: b orders the rows equal on v, then a those equal on both.
-        Assert.Equal<ColumnOrder list>([ sorted "v"; sorted "b"; key "a"; key "c" ], order (LogicalPlan.Sort(t, [ by "v"; by "b" ])))
+        Assert.Equal<ColumnOrder list>([ sorted "v"; key "b"; key "a"; key "c" ], order (LogicalPlan.Sort(t, [ by "v"; by "b" ])))
         Assert.Equal<ColumnOrder list>([ sorted "w" ], order (LogicalPlan.Sort(other, [ by "w"; { by "w" with Descending = true } ])))
+        // A key the input knows to hold no null (a row index) is in order with nulls at either end, sorted or not.
+        let indexed = LogicalPlan.WithRowIndex(other, "i", None)
+        Assert.Equal<ColumnOrder list>([ key "i" ], order (LogicalPlan.Sort(indexed, [ { by "i" with NullsLast = true } ])))
+        Assert.Equal<ColumnOrder list>(
+            [ { Column = "i"; Descending = true; NullsLast = ValueNone } ],
+            KnownOrder.ofPlan { facts with StableSorts = false } (LogicalPlan.Sort(indexed, [ { by "i" with Descending = true } ])))
+        Assert.True(KnownOrder.isRedundantSort facts (LogicalPlan.Sort(LogicalPlan.Sort(indexed, [ by "i" ]), [ { by "i" with NullsLast = true } ])))
 
     [<Fact>]
     let ``A sort key that is an expression ends the order there`` () =
@@ -193,6 +207,90 @@ module KnownOrderTests =
         Assert.False(KnownOrder.isRedundantSort facts (LogicalPlan.Sort(nullsFirst, [ { by "k" with NullsLast = true } ])))
         Assert.Equal(2, KnownOrder.knownPrefix (order t) [ by "a"; by "b"; by "v" ])
         Assert.False(KnownOrder.isRedundantSort facts t)
+
+    let rec private sorts (plan: LogicalPlan) : SortOrder list list =
+        (match plan with
+         | LogicalPlan.Sort(_, orderings) -> [ orderings ]
+         | _ -> [])
+        @ (LogicalPlanOps.getInputs plan |> List.collect sorts)
+
+    let private positive = ScalarExpr.Binary(BinaryOp.Gt, col "w", ScalarExpr.Literal(LiteralValue.Int32 0))
+
+    [<Fact>]
+    let ``A sort of rows in its order is taken out, whatever stands above it`` () =
+        let inner = LogicalPlan.Sort(other, [ by "k"; by "w" ])
+        let between = LogicalPlan.Limit(LogicalPlan.Filter(inner, positive), 1L, 5u)
+        Assert.Equal(between, KnownOrder.dropRedundantSorts true (LogicalPlan.Sort(between, [ by "k" ])))
+        Assert.Equal(between, KnownOrder.dropRedundantSorts true (LogicalPlan.Sort(between, [ by "k"; by "w" ])))
+        let above = LogicalPlan.Project(LogicalPlan.Sort(between, [ by "k" ]), [ "k", col "k" ])
+        Assert.Equal(LogicalPlan.Project(between, [ "k", col "k" ]), KnownOrder.dropRedundantSorts true above)
+        // Two of them, one above the other: both go, the sort that made the order stays.
+        let twice = LogicalPlan.Sort(LogicalPlan.Limit(LogicalPlan.Sort(between, [ by "k"; by "w" ]), 0L, 2u), [ by "k" ])
+        Assert.Equal(LogicalPlan.Limit(between, 0L, 2u), KnownOrder.dropRedundantSorts true twice)
+        Assert.Equal<SortOrder list list>([ [ by "k"; by "w" ] ], sorts (KnownOrder.dropRedundantSorts true twice))
+
+    [<Fact>]
+    let ``A sort that orders anything stays, and a plan without one to take out is the same object`` () =
+        let inner = LogicalPlan.Sort(other, [ by "k"; by "w" ])
+        for orderings in
+            [ [ by "w" ]
+              [ { by "k" with Descending = true } ]
+              [ { by "k" with NullsLast = true } ]
+              [ by "k"; { by "w" with Descending = true } ]
+              [ by "k"; by "w"; { by "k" with Expr = plus "k" } ]
+              [ { by "k" with Expr = plus "k" } ] ] do
+            let plan = LogicalPlan.Sort(LogicalPlan.Filter(inner, positive), orderings)
+            Assert.Same(plan, KnownOrder.dropRedundantSorts true plan)
+        // No source says an order here: a sort over a scan always sorts.
+        Assert.Equal(1, (sorts (KnownOrder.dropRedundantSorts true (LogicalPlan.Sort(t, [ by "a" ])))).Length)
+        let sortless = LogicalPlan.Filter(other, positive)
+        Assert.Same(sortless, KnownOrder.dropRedundantSorts true sortless)
+        // A node that keeps no order between the two sorts.
+        let union = LogicalPlan.Sort(LogicalPlan.Union(inner, inner, true), [ by "k" ])
+        Assert.Equal(union, KnownOrder.dropRedundantSorts true union)
+        let unordered = LogicalPlan.Sort(LogicalPlan.Distinct(inner, Some [ "w" ], DistinctKeep.First, false), [ by "k" ])
+        Assert.Equal(unordered, KnownOrder.dropRedundantSorts true unordered)
+
+    [<Fact>]
+    let ``Where sorts may be unstable, only a sort's own keys are known`` () =
+        // The lower sort's order survives the upper one among its ties only when that one is stable.
+        let lower = LogicalPlan.Sort(other, [ by "w" ])
+        let upper = LogicalPlan.Sort(lower, [ by "k" ])
+        let top = LogicalPlan.Sort(LogicalPlan.Limit(upper, 0L, 5u), [ by "k"; by "w" ])
+        Assert.Equal(LogicalPlan.Limit(upper, 0L, 5u), KnownOrder.dropRedundantSorts true top)
+        Assert.Equal(top, KnownOrder.dropRedundantSorts false top)
+        let keysAlone = LogicalPlan.Sort(LogicalPlan.Limit(upper, 0L, 5u), [ by "k" ])
+        Assert.Equal(LogicalPlan.Limit(upper, 0L, 5u), KnownOrder.dropRedundantSorts false keysAlone)
+
+    [<Fact>]
+    let ``The occurrences of a shared subplan stay equal`` () =
+        let body = LogicalPlan.Sort(LogicalPlan.Limit(LogicalPlan.Sort(other, [ by "k"; by "w" ]), 0L, 5u), [ by "k" ])
+        let shared = LogicalPlan.Shared(3, body)
+        match KnownOrder.dropRedundantSorts true (LogicalPlan.Union(shared, LogicalPlan.Filter(shared, positive), true)) with
+        | LogicalPlan.Union(LogicalPlan.Shared(3, left), LogicalPlan.Filter(LogicalPlan.Shared(3, right), _), true) ->
+            Assert.Equal(left, right)
+            Assert.Equal(LogicalPlan.Limit(LogicalPlan.Sort(other, [ by "k"; by "w" ]), 0L, 5u), left)
+        | result -> Assert.Fail(LogicalPlanOps.formatPlan result)
+
+    [<Fact>]
+    let ``The complete optimizer takes the sort out, last, and says so`` () =
+        let plan = LogicalPlan.Sort(LogicalPlan.Limit(LogicalPlan.Sort(other, [ by "k"; by "w" ]), 0L, 5u), [ by "k" ])
+        let sources = [| SourceBinding.InMemory([| 1 |], typeof<int>); SourceBinding.InMemory([| 1 |], typeof<int>) |]
+        let fired = ResizeArray<string>()
+        // Another observer (a tool that counts) keeps being told.
+        let before = OptimizerProbe.observer
+        OptimizerProbe.observer <-
+            System.Action<_>(fun name ->
+                lock fired (fun () -> fired.Add name)
+                if not (isNull before) then before.Invoke name)
+        try
+            Assert.Equal<SortOrder list list>([ [ by "k"; by "w" ] ], sorts (LogicalOptimizer.optimizeComplete false false sources plan))
+            Assert.Contains("RedundantSorts", lock fired (fun () -> List.ofSeq fired))
+            Assert.Equal<SortOrder list list>([ [ by "k"; by "w" ] ], sorts (LogicalOptimizer.optimizeComplete true false sources plan))
+        finally
+            OptimizerProbe.observer <- before
+        // What only the rest of the optimizer does stays as it was.
+        Assert.Equal(2, (sorts (LogicalOptimizer.optimize plan)).Length)
 
     let private counted name plan =
         let counts = KnownOrder.count facts plan

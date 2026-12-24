@@ -32,16 +32,18 @@ type internal OrderFacts =
 /// on, each compared as a Sort compares that column. A prefix of a known order is one; what is not known is left out,
 /// so an empty list says nothing. A key that is an expression ends the list: only columns are followed.
 /// - Scan: what the source says, up to the first column the scan does not read.
-/// - Filter, Limit, SkipLast, Shared, Distinct that maintains order and keeps the first of equal rows (or none): the input's.
+/// - Filter, Limit, SkipLast, Shared, Distinct that maintains order (the row it keeps is at its own place): the input's.
 /// - Project, WithColumns, Rename: the input's, under the names its columns are carried by, up to the first that is
 ///   not carried. None when an expression of the node may move, drop or repeat rows.
 /// - WithRowIndex: the input's, then the index.
-/// - Sort: its keys, then (it is stable) the input's order among the rows they tie.
+/// - Sort: its keys, then (it is stable) the input's order among the rows they tie. A key the input is known to hold
+///   no null in holds none after it.
 /// - Join that maintains order, all kinds but Full: the left's (a left row's matches stand together).
 /// - GroupBy that maintains order: the leading keys of the input's order that are grouping keys (groups come in the
 ///   order their keys first appear).
 /// - Everything else: none.
 /// To be derived on a plan after GroupOrderRelaxation, which decides what maintains order.
+/// `dropRedundantSorts` is the pass that uses it: a Sort of rows already in its order is taken out.
 module internal KnownOrder =
 
     let private none: ColumnOrder list = []
@@ -151,9 +153,7 @@ module internal KnownOrder =
         | LogicalPlan.SkipLast(input, _)
         | LogicalPlan.Shared(_, input) -> ofPlan input
 
-        // The first of equal rows, or the only one, is where its value first appears. Of another row kept (the last,
-        // any) the IR does not say whether it comes at its own place or there.
-        | LogicalPlan.Distinct(input, _, (DistinctKeep.First | DistinctKeep.None), true) -> ofPlan input
+        | LogicalPlan.Distinct(input, _, _, true) -> ofPlan input
 
         | LogicalPlan.Project(input, projections) when namesOnce projections && projections |> List.forall (snd >> isInPlace false) ->
             let carriedAs column =
@@ -185,15 +185,19 @@ module internal KnownOrder =
             else below @ [ { Column = name; Descending = false; NullsLast = ValueNone } ]
 
         | LogicalPlan.Sort(input, orderings) ->
+            let below = ofPlan input
+            // A column known to hold no null holds none after the sort: its order stands with either place of nulls.
+            let nullFree = below |> List.filter (fun o -> o.NullsLast.IsNone) |> List.map (fun o -> o.Column) |> HashSet
             let keys =
                 orderings
                 |> List.map (fun o ->
                     match o.Expr with
-                    | ScalarExpr.Column name -> Some { Column = name; Descending = o.Descending; NullsLast = ValueSome o.NullsLast }
+                    | ScalarExpr.Column name ->
+                        Some { Column = name; Descending = o.Descending; NullsLast = (if nullFree.Contains name then ValueNone else ValueSome o.NullsLast) }
                     | _ -> None)
             if keys |> List.forall Option.isSome then
                 let keys = keys |> List.map Option.get
-                distinctColumns (if facts.StableSorts then keys @ ofPlan input else keys)
+                distinctColumns (if facts.StableSorts then keys @ below else keys)
             else
                 keys |> List.takeWhile Option.isSome |> List.map Option.get |> distinctColumns
 
@@ -230,6 +234,27 @@ module internal KnownOrder =
         | LogicalPlan.Sort(input, orderings) -> knownPrefix (ofPlan facts input) orderings = orderings.Length
         | _ -> false
 
+    let rec private holdsSort (plan: LogicalPlan) : bool =
+        match plan with
+        | LogicalPlan.Sort _ -> true
+        | other -> LogicalPlanOps.getInputs other |> List.exists holdsSort
+
+    /// The plan without the Sorts whose rows come in their order already: such a Sort, being stable, gives its
+    /// input's rows as they are (and one that is not stable may). Only a Sort all of whose keys are known is taken out;
+    /// one of rows in order by its leading keys still sorts. With `stableSorts` false (the query allows unstable
+    /// sorts) a Sort's own keys are all that is known of its rows. No source says an order yet.
+    let dropRedundantSorts (stableSorts: bool) (plan: LogicalPlan) : LogicalPlan =
+        if not (holdsSort plan) then plan
+        else
+            let facts = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false }
+            // From the leaves up: the order beneath a Sort is derived on inputs that hold no redundant Sort any more; one
+            // taken out leaves the order it stood in. Equal subplans (a Shared one's occurrences) stay equal.
+            plan
+            |> LogicalPlanOps.rewrite (fun node ->
+                match node with
+                | LogicalPlan.Sort(input, _) when isRedundantSort facts node -> Some input
+                | _ -> None)
+
     /// What `count` counts, in the order of its result.
     let counters: string[] =
         [|
@@ -259,7 +284,9 @@ module internal KnownOrder =
         | ScalarExpr.Window(_, partitionBy, orderBy, _) -> (partitionBy, orderBy) :: inner
         | _ -> inner
 
-    /// Where a known order would spare work in `plan`: for each of `counters`, how many of its nodes. A Shared subplan
+    /// Where a known order would spare work in `plan`: for each of `counters`, how many of its nodes. On a plan the
+    /// optimizer completed that is what is left: the Sorts of rows in order by what the plan itself tells are out of it
+    /// (`dropRedundantSorts`), so those counted are in order by what the sources say. A Shared subplan
     /// is counted once. A count is of what the order allows, not of what an engine does with it.
     let count (facts: OrderFacts) (plan: LogicalPlan) : int[] =
         let counts = Array.zeroCreate<int> counters.Length
