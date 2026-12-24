@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Polars.Tpcds.Cases\Polars.Tpcds.Cases.csproj" />
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
   </ItemGroup>
 
 </Project>

@@ -19,6 +19,7 @@ using Polars.Tpcds;
 //   ... -- sql --out <dir> [--rounds 5] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-plans --out <dir> [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- sql-probe --out <dir> --queries Q1,Q2 [--data <dir>] [--texts <dir>]
+//   ... -- orders --out <dir> [--queries Q1,Q2] [--data <dir>] [--texts <dir>]
 //   ... -- linq-translate --out <dir> [--rounds 30] [--queries Q1,Q2] [--data <dir>]
 //   ... -- sql-translate --out <dir> [--rounds 50] [--queries Q1,Q2] [--data <dir>] [--texts <dir>] [--execute no]
 //
@@ -29,11 +30,13 @@ using Polars.Tpcds;
 // included), the LINQ version and DuckDB in rotating order, and writes sql-sweep.csv and sql-sweep.md. `sql-plans`
 // writes each query's optimized plan from the SQL frontend (Qn.sql.txt), the engine's plan of it (Qn.sql.polars.txt)
 // and the LINQ version's, as IR (Qn.linq.ir.txt) and the engine's (Qn.linq.txt). `sql-translate` times the SQL
-// frontend's translation (with the bytes it allocates) and the execution of its plan apart.
+// frontend's translation (with the bytes it allocates) and the execution of its plan apart. `orders` counts, in each
+// query's optimized plan from the SQL frontend and from LINQ, where a known row order would spare work (orders.tsv: a
+// line per query, frontend and set of facts that counts anything beyond the nodes themselves, then the totals); it runs nothing.
 
-if (args.Length == 0 || args[0] is not ("run" or "plans" or "sql" or "sql-plans" or "sql-probe" or "sql-translate" or "linq-translate"))
+if (args.Length == 0 || args[0] is not ("run" or "plans" or "sql" or "sql-plans" or "sql-probe" or "sql-translate" or "linq-translate" or "orders"))
 {
-    Console.Error.WriteLine("usage: run|plans|sql|sql-plans|sql-probe|sql-translate|linq-translate --out <dir> [--rounds n] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]");
+    Console.Error.WriteLine("usage: run|plans|sql|sql-plans|sql-probe|sql-translate|linq-translate|orders --out <dir> [--rounds n] [--queries Q1,Q2] [--data <dir>] [--texts <dir>]");
     return 2;
 }
 
@@ -151,6 +154,37 @@ if (args[0] == "sql-translate")
         times.Sort();
         Console.WriteLine($"{name,-4} {translation[name]}; execute median {times[times.Count / 2],6:F2} min {times[0],6:F2} ms");
     }
+    return 0;
+}
+
+if (args[0] == "orders")
+{
+    var catalog = SqlSweep.Catalog();
+    var textDir = options.TryGetValue("texts", out var orderTexts) ? orderTexts : SqlSweep.FindTexts();
+    var counters = Kaminari.Samidare.IR.Passes.KnownOrder.counters;
+    List<string> lines = [];
+    foreach (var frontend in (string[])["SQL", "LINQ"])
+    {
+        int[][] totals = [.. Polars.TestSupport.OrderCounts.Facts.Select(_ => new int[counters.Length])];
+        foreach (var query in selected)
+        {
+            var (plan, sources) = frontend == "SQL"
+                ? PolarsSql.Plan(catalog, File.ReadAllText(Path.Combine(textDir, $"q{int.Parse(query.Name[1..], CultureInfo.InvariantCulture):00}.sql")))
+                : ((Kaminari.Samidare.IR.IInternalQueryExplainable)query.CreateQuery()).CompileLogicalQuery() is var linq ? (linq.Plan, linq.Sources) : default;
+            var counts = Polars.TestSupport.OrderCounts.Count(plan, sources);
+            for (int f = 0; f < counts.Length; f++)
+            {
+                for (int i = 0; i < counters.Length; i++) totals[f][i] += counts[f][i];
+                // What an order would spare, by name: the counters that count nodes as such tell nothing of a query.
+                var spared = counters.Select((name, i) => (name, n: counts[f][i])).Where(c => c.n > 0 && c.name.Contains(" in ") && !c.name.StartsWith("scans", StringComparison.Ordinal));
+                if (spared.Any())
+                    lines.Add($"{query.Name} {frontend}\t{Polars.TestSupport.OrderCounts.Facts[f]}\t{string.Join("; ", spared.Select(c => $"{c.n} {c.name}"))}");
+            }
+        }
+        lines.AddRange(Polars.TestSupport.OrderCounts.Lines($"TPC-DS {frontend}", totals));
+    }
+    File.WriteAllLines(Path.Combine(output, "orders.tsv"), lines);
+    Console.WriteLine($"{selected.Count} queries counted: {Path.Combine(output, "orders.tsv")}");
     return 0;
 }
 

@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\kernel\Sazanami\Sazanami.csproj" />
+    <ProjectReference Include="..\..\kernel\Samidare\Samidare.fsproj" />
   </ItemGroup>
 
 </Project>
