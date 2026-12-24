@@ -14,6 +14,7 @@
 #                                  else hashed; MEM=<limit> the memory the run may take (1G: the hashed join of 100M rows is killed)
 #                                  GROUP=<rows a key>: ROWS rows grouped by their key instead (a count, a sum, the greatest of each), the groups
 #                                  counted and added up; GROUPED=1 as the rows come, else hashed; SORTED=1: the groups sorted by the key and read
+#                                  HELD=1: the table made first and held in memory, the fastest of three runs (Python Polars: `polars group`)
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without

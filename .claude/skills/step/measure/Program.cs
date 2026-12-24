@@ -382,7 +382,16 @@ else if (args[1] is "big")
         // added up; GROUPED=1: the groups made as the rows come (EngineOptions.Group), else hashed; SORTED=1: the groups sorted by k and
         // read as they are (counted and added up here) instead.
         bool asRowsCome = Environment.GetEnvironmentVariable("GROUPED") == "1", sorted = Environment.GetEnvironmentVariable("SORTED") == "1";
-        Made table = new("table", rows, int.Parse(each));
+        // HELD=1: the table made first and held in memory, saying its order, and each case run three times, the fastest told: what Python
+        // Polars is timed with (polars_bench.py group).
+        bool held = Environment.GetEnvironmentVariable("HELD") == "1";
+        IBatchSource table = new Made("table", rows, int.Parse(each));
+        if (held)
+        {
+            List<RecordBatch> all = [];
+            using (IBatchStream made = table.Open([0, 1])) while (made.ReadNextRecordBatch() is { } batch) all.Add(batch);
+            table = new MemoryBatchSource("table", all[0].Schema, all, [("k", new Kaminari.Sazanami.Ordering.SortKey())], DeclaredOrder.Trust);
+        }
         SourceBinding[] one = [SourceBinding.NewTable(table)];
         LogicalPlan groups = G(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [C("k")], ("n", A(AggKind.Len, null)), ("s", A(AggKind.Sum, C("v"))), ("m", A(AggKind.Max, C("v"))));
         LogicalPlan grouped = LogicalOptimizer.optimizeComplete(false, false, one,
@@ -390,8 +399,11 @@ else if (args[1] is "big")
         foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "16").Split(','))
         {
             CompiledQuery q = CompiledQuery.Create(grouped, one, new(Threads: int.Parse(o), Group: asRowsCome));
+            double best = double.MaxValue; long peak = 0; string said = "";
+            for (int run = 0; run < (held ? 3 : 1); run++)
+            {
             Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
-            var w = Stopwatch.StartNew(); string said = ""; long count = 0, sum = 0;
+            var w = Stopwatch.StartNew(); long count = 0, sum = 0;
             using (var s = q.Execute()) while (s.ReadNextRecordBatch() is { } b) using (b)
             {
                 if (sorted)
@@ -402,7 +414,9 @@ else if (args[1] is "big")
                 }
                 else said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array a => a.GetValue(0).ToString(), UInt32Array a => a.GetValue(0).ToString(), UInt64Array a => a.GetValue(0).ToString(), Decimal128Array a => a.GetString(0), var a => a.Data.DataType.Name }));
             }
-            Console.WriteLine($"big: {rows} rows, {each} a key, grouped {(asRowsCome ? "as the rows come" : "hashed")}{(sorted ? ", sorted" : "")} T{o,-3} {w.Elapsed.TotalSeconds,7:F2} s  peak {(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before) / 1048576.0,8:F1} MB  groupings as the rows come: {q.Grouped}  {said}");
+            (best, peak) = (Math.Min(best, w.Elapsed.TotalSeconds), Math.Max(peak, Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before));
+            }
+            Console.WriteLine($"big: {rows} rows, {each} a key{(held ? ", held" : "")}, grouped {(asRowsCome ? "as the rows come" : "hashed")}{(sorted ? ", sorted" : "")} T{o,-3} {best,7:F2} s  peak {peak / 1048576.0,8:F1} MB  groupings as the rows come: {q.Grouped}  {said}");
         }
         return;
     }

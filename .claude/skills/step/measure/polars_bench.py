@@ -1,6 +1,19 @@
 import polars as pl, time, sys, os
 D=sys.argv[1]+"/"
 print(pl.thread_pool_size())
+if len(sys.argv)>2 and sys.argv[2]=="group":
+ # ROWS rows of (k, v) in the order of k, GROUP rows a key, held in memory and flagged sorted: grouped by k (a count, a sum, the greatest of each),
+ # the groups counted and added up; what `GROUP=.. HELD=1 run.sh time big` times.
+ import resource
+ n,each=int(os.environ.get("ROWS","50000000")),int(os.environ.get("GROUP","1"))
+ f=pl.DataFrame({"k":pl.int_range(0,n,eager=True)//each,"v":pl.int_range(0,n,eager=True)}); base=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+ q=f.lazy().set_sorted("k").group_by("k").agg(pl.len().alias("n"),pl.col("v").sum().alias("s"),pl.col("v").max().alias("m")).select(pl.len(),pl.col("n").sum(),pl.col("s").sum(),pl.col("m").sum())
+ print("sorted-group-by nodes:",q.show_graph(engine="streaming",plan_stage="physical",raw_output=True).count("sorted-group-by"))
+ for e in("streaming","in-memory"):
+  ts=[]
+  for _ in range(3): a=time.perf_counter(); r=q.collect(engine=e); ts.append(time.perf_counter()-a)
+  print(f"group: {n} rows, {each} a key, held {e:10} {min(ts):7.2f} s  peak rss over the input {(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss-base)/1024:8.1f} MB  {r.row(0)}")
+ sys.exit()
 from decimal import Decimal as M
 from datetime import date
 li=pl.read_ipc(D+"li.arrow"); t=pl.read_ipc(D+"t.arrow")
