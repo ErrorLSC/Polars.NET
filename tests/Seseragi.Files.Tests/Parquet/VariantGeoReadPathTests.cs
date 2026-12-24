@@ -58,8 +58,8 @@ public sealed class VariantGeoReadPathTests
         }
     }
 
-    /// <summary>DuckDB's values shredded in its layout and written in row groups of 7 rows, with an id column.</summary>
-    private static (byte[] File, List<(byte[] Metadata, byte[] Value)?> Values) ManyRowGroups()
+    /// <summary>DuckDB's values shredded in its layout and written in row groups of 7 rows, with an id column (and one named k that holds the ids too).</summary>
+    private static (byte[] File, List<(byte[] Metadata, byte[] Value)?> Values) ManyRowGroups(bool key = false)
     {
         byte[] duck = File.ReadAllBytes(Fixture("duckdb_shredded.parquet"));
         using var stored = ParquetFile.Open(ShreddedVariantTests.WithoutVariants(duck));
@@ -69,15 +69,67 @@ public sealed class VariantGeoReadPathTests
         using StructArray together = VariantShredding.Unshred((StructArray)raw.Column(0));
         using StructArray shredded = VariantShredder.Shred(together, layout);
         Int64Array ids = new Int64Array.Builder().AppendRange(Enumerable.Range(0, shredded.Length).Select(static i => (long)i)).Build(PooledArrowAllocator.Instance);
-        var schema = new Apache.Arrow.Schema([new Field("id", Int64Type.Default, false),
+        Field[] before = key ? [new Field("id", Int64Type.Default, false), new Field("k", Int64Type.Default, false)] : [new Field("id", Int64Type.Default, false)];
+        var schema = new Apache.Arrow.Schema([.. before,
             new Field("v", layout, true, new Dictionary<string, string> { ["ARROW:extension:name"] = "arrow.parquet.variant" })], null);
         using var stream = new MemoryStream();
         using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { RowGroupRows = 7 }))
         {
-            writer.Write(new RecordBatch(schema, [ids, shredded], shredded.Length));
+            writer.Write(new RecordBatch(schema, key ? [ids, ids, shredded] : [ids, shredded], shredded.Length));
             writer.Complete();
         }
         return (stream.ToArray(), [.. ShreddedVariantTests.Rows(together)]);
+    }
+
+    /// <summary>Keeps every row: a test of rows that only has its column read.</summary>
+    private sealed class KeepsAll(string column) : Kaminari.Sazanami.Filters.IRowTest
+    {
+        public int Calls;
+
+        public IReadOnlyList<string> Columns => [column];
+
+        public IReadOnlyList<IArrowType> Types => [Int64Type.Default];
+
+        public bool Asks => true;
+
+        public void Keep(ReadOnlySpan<IArrowArray> columns, int length, Span<ulong> keep) => Interlocked.Increment(ref Calls);
+    }
+
+    /// <summary>
+    /// A value taken out of a variant under the name of a file's column that is not selected, while a test of rows beside a filter
+    /// reads that column: the batches hold the variant's value, not the column the test had read.
+    /// </summary>
+    [Fact]
+    public void AValueTakenOut_NamedAsAColumnATestOfRowsReads_IsTheVariants()
+    {
+        var (file, _) = ManyRowGroups(key: true);
+        ParquetReadOptions options = new()
+        {
+            Columns = ["id"], VariantFields = [new VariantField("k", "v", "$.n.k[1]", Int64Type.Default)], MaxDegreeOfParallelism = 1,
+            Filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.GtEq, Kaminari.Samidare.IR.ScalarExpr.NewColumn("id"),
+                Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(0))),
+            FilterRows = true,
+        };
+        List<long?> Taken(ParquetReadOptions read)
+        {
+            List<long?> values = [];
+            using var parquet = ParquetFile.Open(file);
+            using var reader = parquet.OpenReader(read);
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch)
+                {
+                    var taken = Assert.IsType<Int64Array>(batch.Column("k"));
+                    for (int i = 0; i < batch.Length; i++) values.Add(taken.GetValue(i));
+                }
+            }
+            return values;
+        }
+        List<long?> expected = Taken(options);
+        Assert.False(expected.SequenceEqual(Enumerable.Range(0, expected.Count).Select(static i => (long?)i)), "the values taken out are the ids"); // what the column k holds
+        KeepsAll test = new("k");
+        Assert.Equal(expected, Taken(options with { RowTests = [test] }));
+        Assert.True(test.Calls > 0, "the test was not asked");
     }
 
     [Fact]
