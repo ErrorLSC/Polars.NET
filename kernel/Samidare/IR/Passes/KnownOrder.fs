@@ -17,6 +17,11 @@ type internal OrderFacts =
         /// order one that maintains order would give (a Join merged of its inputs: the left's; a GroupBy of rows in the
         /// order of its keys, grouped as they come: that of its keys). Never true for the optimizer, which runs nothing.
         KeepsOrder: LogicalPlan -> bool
+        /// What whoever runs the plan says of a Sort: that it leaves it out, its rows coming in its order as they are.
+        /// The node then orders nothing itself: its rows' order is its input's, by whatever that one rests on (a
+        /// source's say, which the Sort's own keys would hide). Never true for the optimizer, which takes such a Sort
+        /// out of the plan.
+        LeftOut: LogicalPlan -> bool
     }
 
 /// The order a plan's rows are known to have: the counterpart, from the leaves up, of what GroupOrderRelaxation
@@ -169,9 +174,12 @@ module internal KnownOrder =
             for from, into in List.zip existing renamed do
                 names.[from] <- into
             let taken = HashSet<string>(names.Values)
+            // Two columns left with one name: which of them the name means is not said, and whoever reads it may take
+            // the other one. The order ends at such a name.
+            let twice = (SchemaInference.inferPlanSchema plan).ColumnNames |> Seq.countBy id |> Seq.filter (fun (_, count) -> count > 1) |> Seq.map fst |> HashSet
             let carriedAs column =
                 match names.TryGetValue column with
-                | true, name -> Some name
+                | true, name -> if twice.Contains name then None else Some name
                 // A column whose name another one takes is no longer read by it.
                 | _ -> if taken.Contains column then None else Some column
             carried carriedAs (ofPlan input)
@@ -180,6 +188,8 @@ module internal KnownOrder =
             let below = ofPlan input
             if below |> List.exists (fun o -> o.Column = name) then none
             else below @ [ { Column = name; Descending = false; NullsLast = ValueNone } ]
+
+        | LogicalPlan.Sort(input, _) when facts.LeftOut plan -> ofPlan input
 
         | LogicalPlan.Sort(input, orderings) ->
             let below = ofPlan input
@@ -275,7 +285,7 @@ module internal KnownOrder =
     let dropRedundantSortsLeaning (stableSorts: bool) (sourceOrder: LogicalPlanSource -> ColumnOrder list) (plan: LogicalPlan) : LogicalPlan * int list =
         if not (holdsSort plan) then plan, []
         else
-            let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false; KeepsOrder = fun _ -> false }
+            let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false; KeepsOrder = (fun _ -> false); LeftOut = fun _ -> false }
             let said = { alone with SourceOrder = sourceOrder }
             let leaned = SortedSet<int>()
             // From the leaves up: the order beneath a Sort is derived on inputs that hold no redundant Sort any more; one
@@ -317,6 +327,17 @@ module internal KnownOrder =
         not columns.IsEmpty
         && known.Length >= columns.Count
         && known |> List.take columns.Count |> List.forall (fun o -> columns.Contains o.Column)
+
+    /// The leading columns of a known order that a grouping by `keys` (columns of the rows) reads the rows by; empty
+    /// when the rows are not known to come group after group. They are when the order's leading columns are exactly
+    /// the keys, in any order of them, each once: rows equal in every key then stand together, whichever way each key
+    /// is sorted and wherever its nulls are.
+    let groupingOrder (keys: string list) (known: ColumnOrder list) : ColumnOrder list =
+        let columns = Set.ofList keys
+        if not (leadsWith columns known) then []
+        else
+            let leading = List.truncate columns.Count known
+            if (leading |> List.distinctBy (fun o -> o.Column)).Length = columns.Count then leading else []
 
     /// The columns a list of keys copies, when every key is one (a column, or a column under an alias).
     let columnsOf (exprs: ScalarExpr list) : string list option =
@@ -594,4 +615,5 @@ module internal KnownOrder =
             StableSorts = not Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
             UnorderedJoinsKeepLeft = unorderedJoinsKeepLeft
             KeepsOrder = fun _ -> false
+            LeftOut = fun _ -> false
         }

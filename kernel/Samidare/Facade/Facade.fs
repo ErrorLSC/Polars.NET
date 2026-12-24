@@ -384,6 +384,7 @@ type SampledStatistics =
 type internal RowOrders(sources: SourceBinding array) =
     // The nodes themselves: equal plans are not one node.
     let kept = System.Collections.Generic.HashSet<LogicalPlan>(HashIdentity.Reference)
+    let leftOut = System.Collections.Generic.HashSet<LogicalPlan>(HashIdentity.Reference)
 
     let facts =
         {
@@ -391,9 +392,10 @@ type internal RowOrders(sources: SourceBinding array) =
             StableSorts = not Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
             UnorderedJoinsKeepLeft = false
             KeepsOrder = kept.Contains
+            LeftOut = leftOut.Contains
         }
 
-    /// The facts without what the sources say: what the plan alone tells (and what `Keeps` was told).
+    /// The facts without what the sources say: what the plan alone tells (and what `Keeps` and `LeavesOut` were told).
     let alone = { facts with SourceOrder = fun _ -> [] }
 
     /// Tells that `node`, which states no order, gives its rows in the one it would state if it maintained order, as
@@ -401,6 +403,12 @@ type internal RowOrders(sources: SourceBinding array) =
     /// keys): what `Of` and `Merge` say of the nodes above it follows. The node itself is meant, not one equal to it,
     /// and only once it is certain to be run so: an order said of rows that do not come in it gives wrong rows.
     member _.Keeps(node: LogicalPlan) : unit = kept.Add node |> ignore
+
+    /// Tells that the caller leaves `sort` out, its rows coming in its order already (`Sorted`): the node itself, as
+    /// `Keeps` means it. From then on the order of its rows is its input's, and what leans on it leans on what that
+    /// one rests on: `Merge`, `Grouping` and `Sorted` give the source's slot for a node above it, where they gave
+    /// none while the Sort was taken to sort.
+    member _.LeavesOut(sort: LogicalPlan) : unit = leftOut.Add sort |> ignore
 
     /// The column of `input` a join key of it is in the order of (KnownOrder.keyColumn: the column, or it cast to a
     /// wider integer type); null for any other key.
@@ -458,6 +466,55 @@ type internal RowOrders(sources: SourceBinding array) =
                     | _ -> [||]
             | _ -> [||]
         | _ -> [||]
+
+    /// The columns the rows a GroupBy reads are known to come sorted by, where that puts the rows of each group
+    /// together: its keys, in the order of the rows (not the one they are written in), with the direction and the
+    /// nulls' end of each. Empty when the node is not one to group as its rows come: it is when it is a GroupBy whose
+    /// keys are all columns (under an alias or not) and exactly they lead the known order of its input
+    /// (KnownOrder.groupingOrder over `Of` the input, a column of the order read as the key it is known to equal).
+    ///
+    /// With them the slot of the source whose said order that leans on, to be read with it checked by whoever groups
+    /// so; -1 where the input's plan alone gives the order, and when the result is empty. An input whose order needs
+    /// what a source says, with no such source found, is not grouped so.
+    member this.Grouping(groupBy: LogicalPlan, [<Runtime.InteropServices.Out>] slot: byref<int>) : ColumnOrder[] =
+        slot <- -1
+        match groupBy with
+        | LogicalPlan.GroupBy(input, keys, _, _, _) when not keys.IsEmpty ->
+            match KnownOrder.columnsOf keys with
+            | Some names ->
+                let classes = KnownOrder.equalColumns input
+                let leading (known: ColumnOrder list) = KnownOrder.groupingOrder names (KnownOrder.inTermsOf names classes known)
+                let known, byPlan = leading (this.Of input), leading (KnownOrder.ofPlan alone input)
+                if known.IsEmpty then [||]
+                elif byPlan = known then Array.ofList known
+                else
+                    match this.Source input with
+                    | -1 -> [||]
+                    | leaned ->
+                        slot <- leaned
+                        Array.ofList known
+            | None -> [||]
+        | _ -> [||]
+
+    /// Whether the rows a Sort reads are known to come in its order already (KnownOrder.knownPrefix of `Of` its input,
+    /// over all its orderings): it then gives them as they come. With it the slot of the source whose said order
+    /// that leans on, to be read with it checked by whoever leaves the sort out; -1 where the input's plan alone gives
+    /// the order (with what `Keeps` was told). False where a source's say is needed and no such source is found, and
+    /// for a node that is no Sort.
+    member this.Sorted(sort: LogicalPlan, [<Runtime.InteropServices.Out>] slot: byref<int>) : bool =
+        slot <- -1
+        match sort with
+        | LogicalPlan.Sort(input, orderings) ->
+            let inOrder (known: ColumnOrder list) = KnownOrder.knownPrefix known orderings = orderings.Length
+            if not (inOrder (this.Of input)) then false
+            elif inOrder (KnownOrder.ofPlan alone input) then true
+            else
+                match this.Source input with
+                | -1 -> false
+                | leaned ->
+                    slot <- leaned
+                    true
+        | _ -> false
 
 /// How many rows the nodes of a query's plan give, estimated from what its sources say of themselves (part of Samidare's
 /// facade; see IrOps). For choices that change no result.
