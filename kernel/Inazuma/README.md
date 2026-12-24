@@ -142,13 +142,13 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
 * **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` of one file, `MemoryBatchSource` where its
-  caller says one). It is believed until a plan leans on it. The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
+  caller says one). The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
   `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run
-  opens those sources with `SourceRead.InOrder`: the source checks its order as it reads and fails the query, naming the row, before it
-  gives a row that a later one sorts before, so the rows a limit stops at are the first ones. A plan and its slots hold for the sources
-  the plan was made with: a slot whose source says no order is refused, one whose source says another order is not told apart.
-  `DeclaredOrder` says what a table makes of a declared order: `Check` it so, `Trust` it without a check (a wrong one then gives wrong
-  rows without a word), or `Ignore` it and say none, which is how a table with a wrong declaration is read. What order a node's rows are known to come in is the optimizer's to tell, here as there
+  opens those sources with `SourceRead.InOrder`. What a table makes of a declared order is its `DeclaredOrder`: `Trust` it without a
+  check (the default, as readers of such declarations do: a wrong one then gives wrong rows without a word), `Check` it, or `Ignore` it
+  and say none, which is how a table with a wrong declaration is read. A source that checks does so as it reads and fails the query,
+  naming the row, before it gives a row that a later one sorts before, so the rows a limit stops at are the first ones. A plan and its slots hold for the sources
+  the plan was made with: a slot whose source says no order is refused, one whose source says another order is not told apart. What order a node's rows are known to come in is the optimizer's to tell, here as there
   (`RowOrders`, Samidare's rules with what the sources say): whoever leans on one has its source read so.
 * **A join tells a source which rows it keeps.** Where the keys are many, or of several columns, or no numbers, a source of many rows is
   handed the join's own table to ask (`JoinKeyTest`, an `IRowTest` of `Sazanami/Filters`): a file's reader decodes the key columns

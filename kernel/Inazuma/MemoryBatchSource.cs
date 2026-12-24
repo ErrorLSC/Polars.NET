@@ -20,12 +20,14 @@ namespace Kaminari.Inazuma;
 /// <param name="batches">The rows.</param>
 /// <param name="order">
 /// The columns the rows come sorted by, if the caller says so (<see cref="ISourceOrdering"/>): the first key first, each compared as a
-/// sort compares it. It is believed until a plan leans on it: the read of such a plan checks all the rows first, once, and fails
-/// naming the first row out of order.
+/// sort compares it.
 /// </param>
-/// <param name="declaredOrder">What is made of <paramref name="order"/>: checked so, trusted without a check, or ignored.</param>
+/// <param name="declaredOrder">
+/// What is made of <paramref name="order"/>: trusted without a check, ignored, or checked: the read of a plan that leans on it then
+/// checks all the rows first, once, and fails naming the first row out of order.
+/// </param>
 internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyList<RecordBatch> batches, IReadOnlyList<(string Column, SortKey Order)>? order = null,
-    DeclaredOrder declaredOrder = DeclaredOrder.Check) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+    DeclaredOrder declaredOrder = DeclaredOrder.Trust) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly (int Column, string Name, SortKey Order)[] _order = Keys(schema, declaredOrder == DeclaredOrder.Ignore ? [] : order ?? []);
     private Lazy<string?>? _outOfOrder; // what is wrong with the order said, found by the first read that leans on it

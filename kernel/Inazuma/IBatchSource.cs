@@ -29,17 +29,16 @@ internal interface IBatchSource : ILogicalTableSource
 internal enum DeclaredOrder
 {
     /// <summary>
-    /// The table says the order (<see cref="ISourceOrdering"/>), and a read for a plan that leans on it checks it: rows that do not come so
-    /// fail the query, naming the row.
-    /// </summary>
-    Check,
-
-    /// <summary>
-    /// The table says the order and nothing checks it: a plan that leans on it reads at no cost of a check, and where the rows do not come as
-    /// declared its result is wrong without a word (rows not in the order asked for; later, matches a join by that order misses). Whoever
-    /// chooses this answers for the declaration.
+    /// The table says the order (<see cref="ISourceOrdering"/>) and nothing checks it, as readers of such declarations do: a plan that leans
+    /// on it reads at no cost of a check, and where the rows do not come as declared its result is wrong without a word (rows not in the
+    /// order asked for; later, matches that a join by that order misses). The default.
     /// </summary>
     Trust,
+
+    /// <summary>
+    /// The table says the order, and a read for a plan that leans on it checks it: rows that do not come so fail the query, naming the row.
+    /// </summary>
+    Check,
 
     /// <summary>The table says no order: its rows are sorted wherever a plan asks for one. The way to read a table whose declaration is wrong.</summary>
     Ignore,
@@ -56,9 +55,10 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
 
     /// <summary>
     /// Whether the query leans on the order the source says its rows come in (<see cref="ISourceOrdering"/>): a Sort was left out for it.
-    /// The source then checks that order as it reads, the rows it gives and those it reads to give them, and fails the read, naming the
-    /// row, before it gives a row that another one it gives later sorts before (so the first rows are the first, where a limit stops
-    /// the read). A source that says an order takes this in <see cref="IBatchSource.Open(SourceRead)"/>.
+    /// A source that checks what it says (<see cref="DeclaredOrder.Check"/>) then does so as it reads, the rows it gives and those it reads
+    /// to give them, and fails the read, naming the row, before it gives a row that another one it gives later sorts before (so the first
+    /// rows are the first, where a limit stops the read); one that is trusted reads as ever. A source that says an order takes this in
+    /// <see cref="IBatchSource.Open(SourceRead)"/>.
     /// </summary>
     public bool InOrder { get; init; }
 }

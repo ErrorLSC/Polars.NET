@@ -1446,9 +1446,10 @@ type internal ColumnOrder =
 
 /// A table source that says the order its rows come in. Apart from the statistics below: a statistic steers a choice,
 /// an order changes results (a Sort of rows said to be in its order is taken out of the plan), so it is never
-/// derived from an estimate. What a source says must be proven, or checked as the rows are read: a backend that leans
-/// on it (IBackendCapabilities.ChecksSourceOrder) tells the source so when it opens it, and the source then fails the
-/// read, naming the row, before it gives a row that another one it gives later sorts before.
+/// derived from an estimate. A backend that leans on it (IBackendCapabilities.ChecksSourceOrder) tells the source so
+/// when it opens it: a source that checks what it says then fails the read, naming the row, before it gives a row
+/// that another one it gives later sorts before. A source may be set to be trusted instead, by whoever answers for
+/// what it says: then a wrong order gives wrong rows.
 type internal ISourceOrdering =
     /// The columns the rows are sorted by, the first one first, rows equal on it by the second, and so on; empty when
     /// none is known. The same for every read of the source: of some of its columns or rows too.

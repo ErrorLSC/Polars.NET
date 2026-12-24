@@ -14,14 +14,14 @@ namespace Kaminari.Inazuma.Files;
 /// </summary>
 /// <param name="name">The table's name.</param>
 /// <param name="dataset">The files; the caller's.</param>
-/// <param name="declaredOrder">What is made of the order one file declares of its rows.</param>
-internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Check) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
+/// <param name="declaredOrder">What is made of the order one file declares of its rows: trusted, as readers of such declarations do, unless said otherwise.</param>
+internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Trust) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly ParquetDatasetStatistics _statistics = new(dataset);
     private readonly Schema _schema = SchemaOf(dataset);
 
     /// <summary>The table of the Parquet files at a path, a directory or a glob.</summary>
-    public static ParquetBatchSource Open(string pathOrGlob, ParquetDatasetOptions? options = null, DeclaredOrder declaredOrder = DeclaredOrder.Check) =>
+    public static ParquetBatchSource Open(string pathOrGlob, ParquetDatasetOptions? options = null, DeclaredOrder declaredOrder = DeclaredOrder.Trust) =>
         new(Path.GetFileNameWithoutExtension(pathOrGlob), ParquetDataset.Open(pathOrGlob, options), declaredOrder);
 
     public string Name => name;
@@ -36,8 +36,8 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
 
     /// <summary>
     /// The order one file's rows come in, where it declares one that its footer proves of the whole file and a read can check
-    /// (<see cref="ParquetDataset.CheckedOrder"/>): the keys that are columns of the table. A read the plan leans on it for checks them
-    /// (<see cref="DeclaredOrder.Check"/>), or the declaration is trusted, or it is ignored and no order said.
+    /// (<see cref="ParquetDataset.CheckedOrder"/>): the keys that are columns of the table. The declaration is trusted, or a read the plan leans on it
+    /// for checks them (<see cref="DeclaredOrder.Check"/>), or it is ignored and no order said.
     /// </summary>
     public FSharpList<Kaminari.Samidare.IR.ColumnOrder> RowOrder => field ??= ListModule.OfSeq((declaredOrder == DeclaredOrder.Ignore ? [] : dataset.CheckedOrder)
         .TakeWhile(key => _schema.GetFieldIndex(key.Path[0]) >= 0)
