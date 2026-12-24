@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Parquet;
@@ -56,9 +57,7 @@ internal sealed class ParquetFileFormat(ParquetWriteOptions options, bool takeBa
                 return;
             }
             // A batch of its own over the caller's memory (each buffer's reference counted): the writer disposes it.
-            IArrowArray[] columns = new IArrowArray[batch.ColumnCount];
-            for (int c = 0; c < columns.Length; c++) columns[c] = ArrowArrayFactory.BuildArray(batch.Column(c).Data.SliceShared(start, count));
-            writer.Write(new RecordBatch(batch.Schema, columns, count));
+            writer.Write(ArrowBatches.SliceShared(batch.Schema, [.. batch.Arrays], start, count));
         }
 
         /// <summary>Its pages not written yet and its column writers' scratch.</summary>
