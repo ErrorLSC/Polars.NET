@@ -410,3 +410,119 @@ module KnownOrderTests =
         Assert.Empty(asIf.SourceOrder(LogicalPlanSource.Slot 9))
         Assert.Empty(asIf.SourceOrder LogicalPlanSource.Empty)
         Assert.Empty((KnownOrder.factsAsIf sources [||] false).SourceOrder(LogicalPlanSource.Slot 0))
+
+    // -------------------------------------------------------------------------------------------------------------
+    // What sources say of their order
+
+    /// A table that says the order of its rows.
+    let private saying (names: string list) (order: ColumnOrder list) =
+        SourceBinding.Table
+            { new ILogicalTableSource with
+                member _.Name = "said"
+                member _.Schema = ints names
+              interface ISourceOrdering with
+                  member _.RowOrder = order }
+
+    let private leaning plan = KnownOrder.dropRedundantSortsLeaning true facts.SourceOrder plan
+
+    [<Fact>]
+    let ``A sort by what a source says is taken out, and the source comes with the plan`` () =
+        Assert.Equal((t, [ 0 ]), leaning (LogicalPlan.Sort(t, [ by "a"; by "b" ])))
+        // Through what keeps the order, on the left of a join that maintains it.
+        let joined maintain = LogicalPlan.Join(LogicalPlan.Filter(t, plus "v"), other, [ col "a" ], [ col "k" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, maintain)
+        Assert.Equal((joined true, [ 0 ]), leaning (LogicalPlan.Sort(joined true, [ by "a" ])))
+        Assert.Equal((LogicalPlan.Sort(joined false, [ by "a" ]), []), leaning (LogicalPlan.Sort(joined false, [ by "a" ])))
+        // The right side's order is no one's to lean on.
+        let right = LogicalPlan.Join(other, t, [ col "k" ], [ col "a" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+        Assert.Equal((LogicalPlan.Sort(right, [ by "a" ]), []), leaning (LogicalPlan.Sort(right, [ by "a" ])))
+        // Another order, or more than is said: the Sort stays and no source is leaned on.
+        for orderings in [ [ by "v" ]; [ by "b" ]; [ { by "a" with Descending = true } ]; [ by "a"; by "v" ] ] do
+            let plan = LogicalPlan.Sort(t, orderings)
+            let without, slots = leaning plan
+            Assert.Same(plan, without)
+            Assert.Empty slots
+
+    [<Fact>]
+    let ``A sort the plan alone shows to be redundant leans on no source`` () =
+        let inner = LogicalPlan.Sort(t, [ by "v" ])
+        Assert.Equal((LogicalPlan.Filter(inner, plus "v"), []), leaning (LogicalPlan.Sort(LogicalPlan.Filter(inner, plus "v"), [ by "v" ])))
+        // The rows a stable Sort ties stay in the source's order: that part is leaned on.
+        Assert.Equal((inner, [ 0 ]), leaning (LogicalPlan.Sort(inner, [ by "v"; by "a" ])))
+        // Both slots, each for a Sort of its own; a slot once.
+        let saidToo = { facts with SourceOrder = (fun source -> if source = LogicalPlanSource.Slot 1 then [ key "k" ] else facts.SourceOrder source) }
+        let both = LogicalPlan.Union(LogicalPlan.Project(LogicalPlan.Sort(t, [ by "a" ]), [ "k", col "a" ]), LogicalPlan.Project(LogicalPlan.Sort(other, [ by "k" ]), [ "k", col "k" ]), true)
+        let twice = LogicalPlan.Union(both, LogicalPlan.Project(LogicalPlan.Sort(t, [ by "a"; by "b" ]), [ "k", col "a" ]), true)
+        let without, slots = KnownOrder.dropRedundantSortsLeaning true saidToo.SourceOrder twice
+        Assert.Empty(sorts without)
+        Assert.Equal<int list>([ 0; 1 ], slots)
+        // Without what sources say, nothing of it.
+        Assert.Same(twice, KnownOrder.dropRedundantSorts true twice)
+
+    [<Fact>]
+    let ``What a source says of its order is read through its slot`` () =
+        let said = [ key "a"; { Column = "b"; Descending = true; NullsLast = ValueSome true } ]
+        let sources = [| saying [ "a"; "b"; "v" ] said; SourceBinding.InMemory([| 1 |], typeof<int>); saying [ "k" ] [] |]
+        Assert.Equal<ColumnOrder list>(said, KnownOrder.saidBy sources (LogicalPlanSource.Slot 0))
+        for source in [ LogicalPlanSource.Slot 1; LogicalPlanSource.Slot 2; LogicalPlanSource.Slot 3; LogicalPlanSource.Slot -1; LogicalPlanSource.Empty ] do
+            Assert.Empty(KnownOrder.saidBy sources source)
+        // The same rules for an engine to choose by, and the source to have checked.
+        let orders = Kaminari.Samidare.RowOrders sources
+        let table = scan 0 [ "a"; "b"; "v" ]
+        Assert.Equal<ColumnOrder list>(said, orders.Of(LogicalPlan.Filter(table, plus "v")))
+        Assert.Equal(0, orders.Source(LogicalPlan.Filter(table, plus "v")))
+        Assert.Equal<ColumnOrder list>([ sorted "v"; key "a"; { said.[1] with Column = "b" } ], orders.Of(LogicalPlan.Sort(table, [ by "v" ])))
+        Assert.Empty(orders.Of(scan 2 [ "k" ]))
+        Assert.Equal(-1, orders.Source(scan 2 [ "k" ]))
+        Assert.Equal(-1, orders.Source(scan 1 [ "k" ]))
+        Assert.Equal(-1, orders.Source(LogicalPlan.Union(table, table, true)))
+
+    [<Fact>]
+    let ``The complete optimizer leans on what sources say only where it is asked to`` () =
+        let sources = [| saying [ "a"; "b"; "v" ] [ key "a"; key "b" ] |]
+        let table = scan 0 [ "a"; "b"; "v" ]
+        let plan = LogicalPlan.Sort(LogicalPlan.Filter(table, ScalarExpr.Binary(BinaryOp.Gt, col "v", ScalarExpr.Literal(LiteralValue.Int32 0))), [ by "a"; by "b" ])
+        // A backend that checks no order, and a plan kept for other sources: the Sort stays.
+        Assert.Equal<SortOrder list list>([ [ by "a"; by "b" ] ], sorts (LogicalOptimizer.optimizeComplete false false sources plan))
+        let optimized, slots = LogicalOptimizer.optimizeCompleteInOrder false false sources plan
+        Assert.Empty(sorts optimized)
+        Assert.Equal<int list>([ 0 ], slots)
+        // Nothing to lean on: nothing comes with the plan.
+        let silent = [| saying [ "a"; "b"; "v" ] [] |]
+        let kept, none = LogicalOptimizer.optimizeCompleteInOrder false false silent plan
+        Assert.Equal<SortOrder list list>([ [ by "a"; by "b" ] ], sorts kept)
+        Assert.Empty none
+
+    /// A backend for the SQL front end that has sources check their order, or does not.
+    let private backend (checks: bool) =
+        { new IQueryBackend with
+            member _.CreatePushdownFailure(_, _, feature) = System.NotSupportedException feature :> exn
+          interface IBackendCapabilities with
+              member _.IsRegexPatternSupported _ = true
+              member _.IsDateTextSupported(_, _) = true
+              member _.SupportsAssertions = true
+              member _.RunsWindowFrames = true
+              member _.ChecksSourceOrder = checks
+              member _.SharesRepeatedSubplanItself _ = false
+              member _.IsEngineAssembly _ = false
+          interface ISourceBinder with
+              member _.TryBindExternalSource _ = None }
+
+    [<Fact>]
+    let ``A SQL query's plan comes with the sources it leans on, for a backend that has them checked`` () =
+        let catalog = Kaminari.Samidare.Sql.SqlCatalog()
+        match saying [ "a"; "b"; "v" ] [ key "a"; key "b" ] with
+        | SourceBinding.Table table -> catalog.Register("said", table)
+        | _ -> ()
+        let text = "select a, v from said where v > 0 order by a, b"
+        let struct (plan, sources, inOrder) = Kaminari.Samidare.SqlFrontend.Plan(catalog, backend true, text)
+        Assert.Empty(sorts plan)
+        Assert.Equal<int array>([| 0 |], inOrder)
+        Assert.Single sources |> ignore
+        let struct (sorting, _, none) = Kaminari.Samidare.SqlFrontend.Plan(catalog, backend false, text)
+        Assert.Single(sorts sorting) |> ignore
+        Assert.Empty none
+        // Another order than the one said is sorted for either.
+        let struct (other, _, slots) = Kaminari.Samidare.SqlFrontend.Plan(catalog, backend true, "select a, v from said order by v")
+        Assert.Single(sorts other) |> ignore
+        Assert.Empty slots
+

@@ -8,7 +8,10 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Ordering;
+using Kaminari.Samidare.IR.Passes;
 using Microsoft.FSharp.Collections;
+using Microsoft.FSharp.Core;
 using Seseragi.Files.Tests;
 
 using static Inazuma.Tests.WindowTests;
@@ -37,12 +40,12 @@ public sealed partial class PlanTests
     /// <summary>A table of <see cref="Row"/>s without any.</summary>
     internal static readonly MemoryBatchSource NoRows = new("rows", new Schema([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null), []);
 
-    internal static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run)
+    internal static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run, IReadOnlyList<(string Column, SortKey Order)>? order = null)
     {
         List<RecordBatch> batches = Tables.Batches(random, rows);
         try
         {
-            return run(new MemoryBatchSource("rows", batches[0].Schema, batches));
+            return run(new MemoryBatchSource("rows", batches[0].Schema, batches, order));
         }
         finally
         {
@@ -152,7 +155,7 @@ public sealed partial class PlanTests
     public void RandomPlans_GiveWhatTheModelGives()
     {
         List<string> wrong = [];
-        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0;
+        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0, takenOut = 0, inOrderReads = 0, refused = 0, believed = 0;
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         // INAZUMA_ROUNDS=from-to runs other rounds than the first thousand: a step's 20000 as shards side by side (the /step skill).
         int[] rounds = [.. (Environment.GetEnvironmentVariable("INAZUMA_ROUNDS") ?? "0-1000").Split('-').Select(int.Parse)];
@@ -160,13 +163,36 @@ public sealed partial class PlanTests
         {
             Random random = new(94000000 + round);
             Row[] rows = [.. Enumerable.Range(0, lengths[random.Next(lengths.Length)]).Select(_ => Tables.Random(random, random.Next(3) * 0.3))];
+            // In a third of the rounds the source says the order of its rows (by draws of their own: the plans of a round stay what they
+            // were), and in a quarter of those it lies. Sorts by what it says come into the plan, right over the scan and further up.
+            Random orders = new(77000000 + round);
+            string[] names = [.. Tables.Schema.Fields.Select(static f => f.Name)];
+            (string Column, SortKey Order)[] said = orders.Next(3) != 0 ? [] : [.. names.OrderBy(_ => orders.Next()).Take(orders.Next(1, 3)).Select(n => (n, new SortKey(orders.Next(2) == 0, orders.Next(2) == 0)))];
+            (ScalarExpr, bool, bool)[] saidKeys = [.. said.Select(static k => (Col(k.Column), k.Order.Descending, !k.Order.NullsFirst))];
+            Comparer<Row> bySaid = Comparer<Row>.Create((x, y) => Order([.. said.Select(k => Start([x]).Rows[0][System.Array.IndexOf(names, k.Column)])], [.. said.Select(k => Start([y]).Rows[0][System.Array.IndexOf(names, k.Column)])], saidKeys));
+            if (said.Length > 0 && orders.Next(4) != 0) rows = [.. rows.Order(bySaid)];
+            bool holds = rows.Zip(rows.Skip(1)).All(pair => bySaid.Compare(pair.First, pair.Second) <= 0);
             s_start = Start(rows);
             var (plan, model) = (Scan(), s_start);
-            for (int step = random.Next(1, 5); step > 0; step--) (plan, model) = Grow(random, plan, model);
+            (LogicalPlan, Model) SortedAsSaid(LogicalPlan plan, Model model)
+            {
+                // By the first keys said, as said, or with the last of them turned: that one sorts.
+                var keys = saidKeys[..orders.Next(1, said.Length + 1)];
+                if (orders.Next(5) == 0) keys[^1] = orders.Next(2) == 0 ? (keys[^1].Item1, !keys[^1].Item2, keys[^1].Item3) : (keys[^1].Item1, keys[^1].Item2, !keys[^1].Item3);
+                return said.Take(keys.Length).All(k => model.Columns.Exists(c => c.Name == k.Column)) ? SortedBy(plan, model, keys) : (plan, model);
+            }
+            if (said.Length > 0 && orders.Next(2) == 0) (plan, model) = SortedAsSaid(plan, model);
+            for (int step = random.Next(1, 5); step > 0; step--)
+            {
+                (plan, model) = Grow(random, plan, model);
+                if (said.Length > 0 && orders.Next(3) == 0) (plan, model) = SortedAsSaid(plan, model);
+            }
             EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
             options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 }, MostApart = random.Next(3) switch { 0 => 0, 1 => 100, _ => 1 << 21 }, Build = random.Next(3) switch { 0 => JoinSide.Left, 1 => JoinSide.Right, _ => null } };
-            string What() => $"round {round}, {options}\n{IrOps.Format(plan)}";
+            string What() => $"round {round}, {options}{(said.Length > 0 ? $", the source says {string.Join(", ", said)}{(holds ? "" : ", which is wrong")}" : "")}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
+            FSharpList<int> leaned = FSharpList<int>.Empty;
+            int opened = 0;
             try
             {
                 // The source applies what joins tell it of the rows they keep (as a file's reader does): all of it, some or none. In a third
@@ -174,23 +200,53 @@ public sealed partial class PlanTests
                 actual = WithRows(random, rows, source =>
                 {
                     Tested tested = new(source, new Random(round), filters: round % 3 == 1);
-                    List<object?[]> given = Tables.Run(plan, tested, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0 });
-                    (handed, leftOut, filtered) = (handed + tested.Handed.Count, leftOut + tested.LeftOut, filtered + tested.Filtered);
-                    if (tested.Filtered > 0) besideFilters += tested.Handed.Count;
-                    return given;
-                });
+                    // The optimizer's last pass, with what the source says: the Sorts it takes out by that, and the source then read with its order checked.
+                    SourceBinding[] sources = [SourceBinding.NewTable(tested)];
+                    (LogicalPlan without, leaned) = KnownOrder.dropRedundantSortsLeaning(true, FuncConvert.FromFunc<LogicalPlanSource, FSharpList<ColumnOrder>>(slot => KnownOrder.saidBy(sources, slot)), plan);
+                    try
+                    {
+                        List<object?[]> given = Tables.Run(without, tested, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0 }, [.. leaned]);
+                        (handed, leftOut, filtered) = (handed + tested.Handed.Count, leftOut + tested.LeftOut, filtered + tested.Filtered);
+                        if (tested.Filtered > 0) besideFilters += tested.Handed.Count;
+                        return given;
+                    }
+                    finally
+                    {
+                        opened = tested.Opened;
+                        Assert.Equal(leaned.IsEmpty ? 0 : tested.Opened, tested.OpenedInOrder);
+                    }
+                }, said);
+            }
+            // A plan that leans on an order the rows do not come in fails by the first read of them, naming the row.
+            catch (InvalidDataException e) when (!leaned.IsEmpty && !holds && e.Message.Contains("of 'rows' sorts before the row above it by '"))
+            {
+                refused++;
+                continue;
             }
             catch (Exception e)
             {
                 wrong.Add($"{e}\n{What()}");
                 continue;
             }
+            if (!leaned.IsEmpty)
+            {
+                takenOut++;
+                inOrderReads += opened;
+                if (!holds && opened > 0)
+                {
+                    wrong.Add($"the source was read for a plan that leans on its order, and nothing failed\n{What()}");
+                    continue;
+                }
+            }
+            else if (!holds) believed++;
             compared += actual.Count;
             if (Difference(model, actual) is { } difference) wrong.Add($"{difference}\n{What()}");
         }
         Assert.True(compared > 50_000, $"only {compared} rows were compared");
         Assert.True(handed > 20 && leftOut > 1000, $"sources were handed {handed} tests of rows and left {leftOut} rows out");
         Assert.True(filtered > 20 && besideFilters > 5, $"sources took {filtered} filters, and were handed {besideFilters} tests of rows in the runs with one");
+        Assert.True(takenOut > 60 && inOrderReads > 60 && refused > 15 && believed > 10,
+            $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
     }
 

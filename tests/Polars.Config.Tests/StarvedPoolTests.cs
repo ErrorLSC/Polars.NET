@@ -80,6 +80,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet footers, tails read", "parquet footers, sizes listed",
         "linq method over groups, a batch in parts",
         "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
+        "managed engine, a sorted file read with its order checked",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1087,6 +1088,36 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(8 * each, count);
                     // The reader asked the join's table, and gave the rows with a match alone.
                     Assert.Equal((1, 8 * each), (told.Tests, told.Rows));
+                };
+            }
+            case "managed engine, a sorted file read with its order checked":
+            {
+                // A Sort by the order the file says is left out, and the file read with that order checked: the key column, which
+                // the plan no longer reads, decoded beside the others for the check, row group by row group, on the reader's threads.
+                string folder = At("ordered");
+                Directory.CreateDirectory(folder);
+                Written(Path.Combine("ordered", "rows.parquet"), path =>
+                {
+                    using RecordBatch ids = SortedIds(160_000);
+                    ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 20_000, SortingColumns = [new ParquetSortingColumn("id")] });
+                });
+                return () =>
+                {
+                    using ParquetDataset dataset = ParquetDataset.Open(folder);
+                    Kaminari.Inazuma.Files.ParquetBatchSource files = new("rows", dataset);
+                    LogicalPlan sorted = LogicalPlan.NewSort(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema), ListModule.OfSeq([new SortOrder(ScalarExpr.NewColumn("id"), false, true)]));
+                    LogicalPlan names = LogicalPlan.NewProject(sorted, ListModule.OfSeq([Tuple.Create("name", ScalarExpr.NewColumn("name"))]));
+                    SourceBinding[] sources = [SourceBinding.NewTable(files)];
+                    var (plan, inOrder) = LogicalOptimizer.optimizeCompleteInOrder(false, false, sources, names);
+                    Assert.Equal([0], inOrder);
+                    Assert.DoesNotContain("Sort", IrOps.Format(plan));
+                    using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048), [.. inOrder]).Execute();
+                    long count = 0;
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch) count += batch.Length;
+                    }
+                    Assert.Equal(160_000, count);
                 };
             }
             case "ordered maps, stopped early":

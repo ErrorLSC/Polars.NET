@@ -36,7 +36,7 @@ internal static class SqlPlans
 
     private static string Plan(ISqlCatalog catalog, string text)
     {
-        var (plan, _) = SqlFrontend.Plan(catalog, Backend.Instance, text);
+        var (plan, _, _) = SqlFrontend.Plan(catalog, Backend.Instance, text);
         return IrOps.Format(plan);
     }
 
@@ -82,6 +82,7 @@ internal static class SqlPlans
         public static readonly Backend Instance = new();
         public bool SupportsAssertions => true;
         public bool RunsWindowFrames => true;
+        public bool ChecksSourceOrder => true;
         public bool IsRegexPatternSupported(string pattern) => true;
         public bool IsDateTextSupported(string format, string culture) => true;
         public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;

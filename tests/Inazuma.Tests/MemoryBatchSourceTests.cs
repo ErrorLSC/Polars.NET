@@ -2,6 +2,8 @@ using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Ordering;
+using Microsoft.FSharp.Collections;
 
 namespace Inazuma.Tests;
 
@@ -36,5 +38,100 @@ public class MemoryBatchSourceTests
         }
 
         static long? Days(DateOnly? day) => day is { } d ? d.DayNumber - new DateOnly(1970, 1, 1).DayNumber : null;
+    }
+
+    // An engine as the SQL front end sees it, which has sources check the order they say.
+    private sealed class Backend : IQueryBackend
+    {
+        public bool SupportsAssertions => true;
+        public bool RunsWindowFrames => true;
+        public bool ChecksSourceOrder => true;
+        public bool IsRegexPatternSupported(string pattern) => true;
+        public bool IsDateTextSupported(string format, string culture) => true;
+        public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;
+        public bool IsEngineAssembly(System.Reflection.Assembly assembly) => false;
+        public Microsoft.FSharp.Core.FSharpOption<ILogicalTableSource>? TryBindExternalSource(object value) => null;
+        public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);
+    }
+
+    /// <summary>A SQL query from its text to its rows: the plan comes without the Sort and with the table to read in order, and the engine has the table check it.</summary>
+    [Fact]
+    public void ASqlQueryOrderedAsItsTableSays_RunsWithoutItsSort_TheTableChecked()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0) with { I = i / 4 })];
+        Row[] broken = [.. rows];
+        (broken[1000], broken[2000]) = (broken[2000], broken[1000]);
+        List<RecordBatch> batches = Tables.Batches(new Random(3), rows), others = Tables.Batches(new Random(4), broken);
+        try
+        {
+            foreach (var (table, holds) in ((List<RecordBatch>, bool)[])[(batches, true), (others, false)])
+            {
+                Kaminari.Samidare.Sql.SqlCatalog catalog = new();
+                catalog.Register("t", new MemoryBatchSource("t", table[0].Schema, table, [("I", new SortKey())]));
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new Backend(), "select I, L from t where L is not null order by I nulls last");
+                Assert.DoesNotContain("Sort", IrOps.Format(plan));
+                Assert.Equal([0], inOrder);
+                List<object?[]> Rows()
+                {
+                    using IBatchStream stream = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 3), inOrder).Execute();
+                    return Tables.Rows(stream);
+                }
+                if (holds) Assert.Equal(rows.Where(static r => r.L is not null).Select(static r => (r.I, r.L)), Rows().Select(static r => ((int?)r[0], (long?)r[1])));
+                else Assert.Contains("Row 1001 of 't' sorts before the row above it by 'I': 250 after 500", Assert.Throws<InvalidDataException>(() => Rows()).Message);
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches.Concat(others)) batch.Dispose();
+        }
+    }
+
+    /// <summary>The order said of rows in memory is believed until a plan leans on it: then all rows are checked before the first is given.</summary>
+    [Fact]
+    public void AnOrderSaidOfTheRows_IsCheckedForThePlanThatLeansOnIt()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0) with { I = i / 4, T = $"t{i % 4}" })];
+        (rows[2501], rows[2502]) = (rows[2502], rows[2501]);
+        List<RecordBatch> batches = Tables.Batches(new Random(3), rows);
+        try
+        {
+            (string, SortKey)[] order = [("I", new SortKey()), ("T", new SortKey(Descending: false, NullsFirst: true))];
+            MemoryBatchSource source = new("rows", batches[0].Schema, batches, order);
+            Assert.Equal([("I", false, true), ("T", false, false)], source.RowOrder.Select(static o => (o.Column, o.Descending, o.NullsLast.Value)));
+            LogicalPlan sorted = LogicalPlan.NewSort(PlanTests.Scan(), ListModule.OfArray([new SortOrder(PlanTests.Col("I"), false, true), new SortOrder(PlanTests.Col("T"), false, false)]));
+            var (plan, leaned) = LogicalOptimizer.optimizeCompleteInOrder(false, false, [SourceBinding.NewTable(source)], sorted);
+            Assert.DoesNotContain("Sort", IrOps.Format(plan));
+            Assert.Equal([0], leaned);
+            // Not leaned on, the rows come as they are.
+            Assert.Equal(3000, Tables.Run(plan, source).Count);
+            foreach (int _ in (int[])[1, 2])
+            {
+                InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => Tables.Run(plan, source, inOrder: [.. leaned]));
+                Assert.Equal("Row 2502 of 'rows' sorts before the row above it by 'T' (the keys before it tie: 'I'): \"t1\" after \"t2\", while the table was said to come sorted by 'T' ascending, "
+                             + "nulls first, and the query leans on that (a sort was left out for it). Give the table with DeclaredOrder.Ignore to have its rows sorted instead.", wrong.Message);
+            }
+            // The first rows are no rows of the query while a later one is out of order.
+            LogicalPlan few = LogicalPlan.NewLimit(plan, 0, 5);
+            Assert.Throws<InvalidDataException>(() => Tables.Run(few, source, inOrder: [.. leaned]));
+
+            // Trusted, the order is leaned on and not checked: the rows as they are. Ignored, none is said, and the Sort stays.
+            MemoryBatchSource trusting = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Trust), ignoring = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Ignore);
+            Assert.Equal(2, trusting.RowOrder.Length);
+            Assert.Equal(3000, Tables.Run(plan, trusting, inOrder: [.. leaned]).Count);
+            Assert.Empty(ignoring.RowOrder);
+            var (sorting, none) = LogicalOptimizer.optimizeCompleteInOrder(false, false, [SourceBinding.NewTable(ignoring)], sorted);
+            Assert.Contains("Sort", IrOps.Format(sorting));
+            Assert.Empty(none);
+            List<object?[]> inOrder = Tables.Run(sorting, ignoring);
+            Assert.Equal(rows.OrderBy(static r => r.I).ThenBy(static r => r.T, StringComparer.Ordinal).Select(static r => (r.I, r.T)), inOrder.Select(static r => ((int?)r[0], (string?)r[6])));
+
+            Assert.Contains("'none', which is no column", Assert.Throws<ArgumentException>(() => new MemoryBatchSource("rows", batches[0].Schema, batches, [("none", new SortKey())])).Message);
+            Schema lists = new([new Field("l", new Apache.Arrow.Types.ListType(Apache.Arrow.Types.Int32Type.Default), true)], null);
+            Assert.Contains("values of type list have no order", Assert.Throws<ArgumentException>(() => new MemoryBatchSource("rows", lists, [], [("l", new SortKey())])).Message);
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
     }
 }

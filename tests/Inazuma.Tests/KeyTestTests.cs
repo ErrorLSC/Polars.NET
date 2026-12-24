@@ -18,8 +18,14 @@ namespace Inazuma.Tests;
 /// With <paramref name="filters"/> it applies the filters it is asked for itself as well, exactly, as a file's reader does (lowered over
 /// its columns): the plan's own, and the keys that joins ask for, beside which it is handed their tests.
 /// </summary>
-internal sealed class Tested(IBatchSource source, Random? random = null, bool filters = false) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+internal sealed class Tested(IBatchSource source, Random? random = null, bool filters = false) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
+    /// <summary>The order the source says: a read that leans on it is the source's to check (the rows left out here are of rows in order).</summary>
+    public FSharpList<ColumnOrder> RowOrder => (source as ISourceOrdering)?.RowOrder ?? FSharpList<ColumnOrder>.Empty;
+
+    /// <summary>How often it was opened, and how often for a plan that leans on its order.</summary>
+    public int Opened, OpenedInOrder;
+
     private readonly Lock _lock = new();
     private Schema? _columns; // the columns as the source gives them
 
@@ -63,6 +69,8 @@ internal sealed class Tested(IBatchSource source, Random? random = null, bool fi
 
     public IBatchStream Open(SourceRead read)
     {
+        Interlocked.Increment(ref Opened);
+        if (read.InOrder) Interlocked.Increment(ref OpenedInOrder);
         string[] names = [.. Schema.Fields.Select(static f => f.Name)];
         List<int> columns = [.. read.Columns];
         // The filter it took (every part of it was asked about, and is a program's): its columns read beside the others.

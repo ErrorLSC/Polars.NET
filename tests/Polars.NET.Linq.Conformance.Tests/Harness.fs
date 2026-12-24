@@ -50,10 +50,9 @@ type InMemoryBatches =
 
 /// The managed engine (Inazuma), over the tables as Arrow batches.
 type InazumaEngine() =
-    interface IIrEngine with
-        member _.Name = "Inazuma"
-
-        member _.Execute(plan, sources) =
+    /// The plan's rows, the tables saying the orders `said` of their rows (by slot; an empty one says none), and those of
+    /// the slots `inOrder` read with their order checked: as a plan runs that the optimizer took a Sort out of by them.
+    static member Run(plan: LogicalPlan, sources: SourceBinding array, said: (string * Kaminari.Sazanami.Ordering.SortKey) list array, inOrder: int list) : ResultTable =
             let batches =
                 [| for source in sources ->
                        match source with
@@ -61,8 +60,12 @@ type InazumaEngine() =
                            typeof<InMemoryBatches>.GetMethod("Of").MakeGenericMethod(rowType).Invoke(null, [| rows |]) :?> Apache.Arrow.RecordBatch
                        | SourceBinding.Table source -> invalidOp $"The table {source.Name} is not in memory." |]
             try
-                let tables = batches |> Array.map (fun b -> SourceBinding.Table(MemoryBatchSource("table", b.Schema, [| b |])))
-                let query = CompiledQuery.Create(plan, tables, null)
+                let tables =
+                    batches
+                    |> Array.mapi (fun slot b ->
+                        let order = if slot < said.Length then said[slot] |> List.map (fun (column, key) -> struct (column, key)) |> Array.ofList else [||]
+                        SourceBinding.Table(MemoryBatchSource("table", b.Schema, [| b |], order)))
+                let query = CompiledQuery.Create(plan, tables, null, inOrder)
                 use stream = query.Execute()
                 let rec rows () =
                     match stream.ReadNextRecordBatch CancellationToken.None with
@@ -76,6 +79,10 @@ type InazumaEngine() =
             finally
                 for b in batches do
                     b.Dispose()
+
+    interface IIrEngine with
+        member _.Name = "Inazuma"
+        member _.Execute(plan, sources) = InazumaEngine.Run(plan, sources, [||], [])
 
 module Engines =
     let all: IIrEngine list = [ PolarsEngine(); InazumaEngine() ]

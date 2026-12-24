@@ -222,17 +222,26 @@ public sealed partial class PlanTests
     internal static (LogicalPlan, Model) Sorted(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
     {
         (ScalarExpr Key, bool Descending, bool NullsLast)[] keys = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => (expressions.Of(model.Columns, random.Next(depth)), random.Next(2) == 0, random.Next(2) == 0))];
+        return SortedBy(plan, model, keys);
+    }
+
+    /// <summary>The plan sorted by <paramref name="keys"/>, and the model's rows so (rows that tie as they came).</summary>
+    internal static (LogicalPlan, Model) SortedBy(LogicalPlan plan, Model model, (ScalarExpr Key, bool Descending, bool NullsLast)[] keys)
+    {
         var rows = model.Rows.Select(r => (Row: r, Key: (object?[])[.. keys.Select(k => IrEvaluator.Eval(k.Key, model.At(r)))]));
-        return (Sort(plan, keys), model with { Rows = [.. rows.Order(Comparer<(object?[] Row, object?[] Key)>.Create((x, y) =>
+        return (Sort(plan, keys), model with { Rows = [.. rows.Order(Comparer<(object?[] Row, object?[] Key)>.Create((x, y) => Order(x.Key, y.Key, keys))).Select(static r => r.Row)] });
+    }
+
+    /// <summary>How two rows' key values are ordered by a sort.</summary>
+    internal static int Order(object?[] x, object?[] y, (ScalarExpr Key, bool Descending, bool NullsLast)[] keys)
+    {
+        for (int k = 0; k < keys.Length; k++)
         {
-            for (int k = 0; k < keys.Length; k++)
-            {
-                object? a = x.Key[k], b = y.Key[k];
-                int sign = a is null || b is null ? a is null && b is null ? 0 : a is null != keys[k].NullsLast ? -1 : 1 : keys[k].Descending ? -Order(a, b) : Order(a, b);
-                if (sign != 0) return sign;
-            }
-            return 0;
-        })).Select(static r => r.Row)] });
+            object? a = x[k], b = y[k];
+            int sign = a is null || b is null ? a is null && b is null ? 0 : a is null != keys[k].NullsLast ? -1 : 1 : keys[k].Descending ? -Order(a, b) : Order(a, b);
+            if (sign != 0) return sign;
+        }
+        return 0;
     }
 
     // ---------------------------------------------------------------------------------------------------------------

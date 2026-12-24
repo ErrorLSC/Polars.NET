@@ -58,8 +58,8 @@ internal static class EngineQueries
             text.Append(query).Append('\n');
             try
             {
-                var (plan, sources) = SqlFrontend.Plan(catalog, SqlPlans.Backend.Instance, query);
-                Write(CompiledQuery.Create(plan, sources), text);
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, SqlPlans.Backend.Instance, query);
+                Write(CompiledQuery.Create(plan, sources, inOrder: inOrder), text);
             }
             catch (UnsupportedPlanException e)
             {

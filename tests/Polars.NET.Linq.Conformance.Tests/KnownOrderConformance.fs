@@ -119,6 +119,12 @@ let private factsOf (declared: ColumnOrder list array) : OrderFacts =
 
 let private facts: OrderFacts = factsOf declared
 
+/// The same as the tables say it to the engine (ISourceOrdering), which checks it where a plan leans on it: a key
+/// without nulls with either place for them.
+let private said: (string * Kaminari.Sazanami.Ordering.SortKey) list array =
+    declared
+    |> Array.map (List.map (fun o -> o.Column, Kaminari.Sazanami.Ordering.SortKey(o.Descending, (match o.NullsLast with ValueSome last -> not last | ValueNone -> false))))
+
 /// What dropRedundantSorts knows: no source says an order, the Sorts of the plan make them all.
 let private noSources: OrderFacts = factsOf [||]
 
@@ -804,6 +810,7 @@ let ``The rows of generated plans are in their known order`` () =
     // The pass: the plans it changed and the Sorts it took out (stable sorts, then sorts that need not be), the Sorts
     // made to stay, and for each engine the plans whose rows were compared with and without the Sorts.
     let mutable changed, takenStable, changedUnstable, takenUnstable, turnedSorts = 0, 0, 0, 0, 0
+    let mutable leaned, leanedCompared = 0, 0
     let mutable nullsTurnedSorts, nullsTurnedGone = 0, 0
     let compared = Dictionary<string, int>()
     let sortsOf = count (fun p -> p.IsSort)
@@ -911,6 +918,25 @@ let ``The rows of generated plans are in their known order`` () =
                         with
                         | :? UnsupportedPlanException -> ()
                         | e -> errors.Add(where + ", " + engine.Name + ", without its redundant Sorts: " + e.GetType().Name + ": " + e.Message + "\n" + LogicalPlanOps.formatPlan plan)
+                // The same pass with what the tables say of their rows: the Sorts it takes out by that, on the engine that
+                // has a table check its order as it reads, against the plan with its Sorts.
+                let leaning, slots = KnownOrder.dropRedundantSortsLeaning true facts.SourceOrder plan
+                if slots.IsEmpty <> (leaning = stable) then wrong "the pass names sources exactly when what they say takes a Sort more out" leaning
+                if slots |> List.exists (fun slot -> declared[slot].IsEmpty) then wrong "the pass leans on a source that says no order" leaning
+                if not slots.IsEmpty then
+                    leaned <- leaned + 1
+                    try
+                        let expected = (InazumaEngine() :> IIrEngine).Execute(plan, sources)
+                        let actual = InazumaEngine.Run(leaning, sources, said, slots)
+                        if actual.Columns <> expected.Columns || not (sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows)) then
+                            wrong
+                                ("Inazuma: without the Sorts that what its sources say makes redundant the plan gives other rows:\n" + rowsText (normalizeRows actual.Rows)
+                                 + "\nthan with them:\n" + rowsText (normalizeRows expected.Rows))
+                                leaning
+                        leanedCompared <- leanedCompared + 1
+                    with
+                    | :? UnsupportedPlanException -> ()
+                    | e -> errors.Add(where + ", Inazuma, without the Sorts its sources' orders make redundant: " + e.GetType().Name + ": " + e.Message + "\n" + LogicalPlanOps.formatPlan plan)
     let get (counts: Dictionary<string, int>) (name: string) = match counts.TryGetValue name with | true, n -> n | _ -> 0
     let lines =
         [ "plans " + string planCount + ", left out " + string skipped + ", with a node in no stated order " + string unordered
@@ -930,6 +956,7 @@ let ``The rows of generated plans are in their known order`` () =
           + string nullsTurnedGone + " of them gone, over a key that holds no null)"
           for engine in Engines.all do
               "  rows compared with and without them, " + engine.Name + ": " + string (get compared engine.Name) + " plans"
+          "  Sorts redundant by what the sources say: " + string leaned + " plans lean on a source, " + string leanedCompared + " compared on Inazuma with the sources read in order"
           "refusals:"
           for pair in reasons |> Seq.sortByDescending (fun p -> p.Value) do
               "  " + string pair.Value + " x " + pair.Key
@@ -968,6 +995,8 @@ let ``The rows of generated plans are in their known order`` () =
         // 22 Sorts with the nulls of a key at the other end, 18 of them left in (4 over a key that holds no null).
         Assert.True(nullsTurnedSorts - nullsTurnedGone >= 13, string (nullsTurnedSorts - nullsTurnedGone) + " Sorts with nulls at the other end left in, of at least 13")
         Assert.True(get compared "Polars" = changed, "Polars runs every plan the pass changed")
+        // By what the tables say: 13 plans lean on one, 10 of them run on Inazuma with the table read in order.
+        Assert.True(leaned >= 10 && leanedCompared >= 8, string leaned + " plans lean on what a source says, " + string leanedCompared + " compared on Inazuma, of at least 10 and 8")
         Assert.True(get compared "Inazuma" >= 52, "Inazuma runs " + string (get compared "Inazuma") + " of the plans the pass changed, of at least 52")
 
 // ---- The pass, on plans written out ----
