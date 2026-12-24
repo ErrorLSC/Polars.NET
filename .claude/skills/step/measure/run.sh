@@ -4,6 +4,7 @@
 #   run.sh build                   builds the harness against the working tree
 #   run.sh aot                     builds it with Native AOT too (beside the other; time with AOT=1)
 #   run.sh time <li|syn> [name]    times the cases (li: TPC-H Q1, Q6 and parts; syn: groups, sorts) whose name contains [name]
+#   run.sh time ord [name]         a table whose file says the order of its rows: plans with their Sort and without it, the order checked
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
@@ -46,5 +47,5 @@ case "$command" in
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
-    *) sed -n '2,17p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

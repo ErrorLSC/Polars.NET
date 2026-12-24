@@ -64,20 +64,20 @@ if (args[1] is "tpch")
         try
         {
             long c = Stopwatch.GetTimestamp();
-            var (plan, sources) = SqlFrontend.Plan(catalog, Backend.Instance, File.ReadAllText(f));
+            var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, Backend.Instance, File.ReadAllText(f));
             double planned = Stopwatch.GetElapsedTime(c).TotalMilliseconds;
             if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
             List<string> line = [];
             foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
             {
-                var query = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)));
+                var query = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)), inOrder);
                 if (outTo is not null) { Directory.CreateDirectory(outTo); File.WriteAllLines(Path.Combine(outTo, q + ".tsv"), Lines(query)); continue; }
                 long rows = Count(query);
                 if (Environment.GetEnvironmentVariable("AB") is { } ab)
                 {
                     // One process, two ways in turn (a b b a), the medians of each: runs one after another drift with the machine. AB names the
                     // way compared with the default: keytests (no join tells a source of its keys).
-                    var other = CompiledQuery.Create(plan, sources, ab switch { "keytests" => new(Threads: int.Parse(o), KeyTestRows: long.MaxValue), _ => throw new ArgumentException($"AB={ab}: keytests.") });
+                    var other = CompiledQuery.Create(plan, sources, ab switch { "keytests" => new(Threads: int.Parse(o), KeyTestRows: long.MaxValue), _ => throw new ArgumentException($"AB={ab}: keytests.") }, inOrder);
                     CompiledQuery[] ways = [other, query];
                     List<double>[] of = [[], []];
                     foreach (CompiledQuery way in ways) { Run(way); Run(way); }
@@ -100,6 +100,51 @@ if (args[1] is "tpch")
         catch (UnsupportedPlanException e) { Console.WriteLine($"{q}  refused: {string.Join("; ", e.Parts.Select(static p => p.Length > 110 ? p[..110] : p).Distinct().Take(4)).ReplaceLineEndings(" ")}"); }
     }
     if (ran > 0) Console.WriteLine($"{ran} queries, sum {sum:F0} ms, geometric mean {Math.Exp(logs / ran):F1} ms (the last number of threads)");
+}
+else if (args[1] is "ord")
+{
+    // A table whose file says the order of its rows: lineitem as TPCH_DATA has it (by l_orderkey), written again with that order declared,
+    // the writer checking it. Each plan with its Sort (the optimizer not told of the order) and without (the source read with the order checked),
+    // from the file and from memory; then what the check alone costs a read, the key among the columns read or not.
+    string sorted = Path.Combine(data, "lineitem-sorted.parquet");
+    List<RecordBatch> bs;
+    using (ParquetFile file = ParquetFile.Open(Path.Combine(Environment.GetEnvironmentVariable("TPCH_DATA"), "lineitem.parquet")))
+    using (ParquetReader reader = file.OpenReader()) bs = [.. reader.ReadBatches()];
+    if (!File.Exists(sorted)) ParquetWriter.Write(sorted, bs[0].Schema, bs, new ParquetWriteOptions { SortingColumns = [new ParquetSortingColumn("l_orderkey"), new ParquetSortingColumn("l_linenumber")], VerifySortingColumns = true });
+    long n = bs.Sum(static b => (long)b.Length);
+    var files = Kaminari.Inazuma.Files.ParquetBatchSource.Open(sorted);
+    MemoryBatchSource silent = new("lineitem", bs[0].Schema, bs), saying = new("lineitem", bs[0].Schema, bs, [("l_orderkey", new Kaminari.Sazanami.Ordering.SortKey())]);
+    Console.WriteLine($"the file says: {string.Join(", ", files.RowOrder.Select(static o => o.Column))}");
+    var scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema);
+    string[] four = ["l_orderkey", "l_partkey", "l_extendedprice", "l_shipdate"], others = ["l_partkey", "l_extendedprice"];
+    LogicalPlan Of(LogicalPlan p, string[] columns) => P(p, [.. columns.Select(c => (c, C(c)))]);
+    void Timed(string name, IBatchSource source, LogicalPlan plan, bool leaning, int[] check = null)
+    {
+        if (args.Length > 2 && !name.Contains(args[2])) return;
+        SourceBinding[] sources = [SourceBinding.NewTable(source)];
+        var (optimized, leaned) = leaning ? LogicalOptimizer.optimizeCompleteInOrder(false, false, sources, plan) : Tuple.Create(LogicalOptimizer.optimizeComplete(false, false, sources, plan), FSharpList<int>.Empty);
+        if (args.Contains("plan")) Console.WriteLine($"{IrOps.Format(optimized)}\n  read in order: {string.Join(",", leaned)}");
+        foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+        {
+            var q = CompiledQuery.Create(optimized, sources, new(Threads: int.Parse(o)), check ?? [.. leaned]);
+            var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 1.2) Run(q);
+            List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); Run(q); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+            ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-58} T{o,-3} {m,8:F2} ms {m * 1e6 / n,7:F2} ns/row");
+        }
+    }
+    foreach (var (where, quiet, said) in ((string, IBatchSource, IBatchSource)[])[("file", files, files), ("memory", silent, saying)])
+    {
+        foreach (var (what, plan) in ((string, LogicalPlan)[])[("4 columns", Of(S(scan, "l_orderkey"), four)), ("2 other columns", Of(S(scan, "l_orderkey"), others)), ("first 10 of 4 columns", LogicalPlan.NewLimit(Of(S(scan, "l_orderkey"), four), 0, 10))])
+        {
+            Timed($"ord {where}: sort by l_orderkey, {what}", quiet, plan, false);
+            Timed($"ord {where}: in order of l_orderkey, {what}", said, plan, true);
+        }
+    }
+    foreach (var (what, columns) in ((string, string[])[])[("4 columns", four), ("2 other columns", others)])
+    {
+        Timed($"ord file: rows, {what}", files, Of(scan, columns), false);
+        Timed($"ord file: rows, {what}, order checked", files, Of(scan, columns), false, [0]);
+    }
 }
 else if (args[1] is "li")
 {
@@ -305,6 +350,7 @@ sealed class Backend : IQueryBackend
     public static readonly Backend Instance = new();
     public bool SupportsAssertions => true;
     public bool RunsWindowFrames => true;
+    public bool ChecksSourceOrder => true;
     public bool IsRegexPatternSupported(string pattern) => true;
     public bool IsDateTextSupported(string format, string culture) => true;
     public bool SharesRepeatedSubplanItself(LogicalPlan subplan) => false;

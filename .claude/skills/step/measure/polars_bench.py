@@ -41,10 +41,19 @@ sorts+=[(f"std by {k}: d1",T.group_by(k).agg(c("d1").std())) for k in("sel","n0"
  ("fn: concat s0 - s1",T.select(pl.concat_str("s0","s1",separator="-",ignore_nulls=True))),("fn: concat s2 - s0 - s1",T.select(pl.concat_str("s2","s0","s1",separator="-",ignore_nulls=True))),
  ("fn: concat store, half of s2",T.select(cat(pl.lit("store"),pl.when(c("sel")<50).then(c("s2"))))),
  ("fn: round d1 to 2",T.select(c("d1").round(2,mode="half_away_from_zero"))),("fn: round l_extendedprice to 0",li.lazy().select(c("l_extendedprice").round(0,mode="half_away_from_zero")))]
+# A table in the order its file declares (run.sh time ord writes it): Polars is not told of the order, and sorts.
+if os.path.exists(D+"lineitem-sorted.parquet"):
+ LF=pl.scan_parquet(D+"lineitem-sorted.parquet"); LM=pl.read_parquet(D+"lineitem-sorted.parquet").lazy()
+ four=["l_orderkey","l_partkey","l_extendedprice","l_shipdate"]; two=["l_partkey","l_extendedprice"]
+ for w,x in(("file",LF),("memory",LM)):
+  sorts+=[(f"ord {w}: sort by l_orderkey, 4 columns",x.sort("l_orderkey",maintain_order=True).select(four)),(f"ord {w}: sort by l_orderkey, 2 other columns",x.sort("l_orderkey",maintain_order=True).select(two)),
+   (f"ord {w}: sort by l_orderkey, first 10 of 4 columns",x.sort("l_orderkey",maintain_order=True).select(four).head(10)),
+   (f"ord {w}: sorted l_orderkey, 4 columns",x.set_sorted("l_orderkey").sort("l_orderkey",maintain_order=True).select(four))]
+ sorts+=[("ord file: rows, 4 columns",LF.select(four)),("ord file: rows, 2 other columns",LF.select(two))]
 for n,q in sorts+[("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
   if len(sys.argv)>2 and sys.argv[2] not in n: continue
   for e in("in-memory","streaming"):
     ts=[];s=time.time()
     while time.time()-s<1.5 or len(ts)<5:
         a=time.perf_counter(); q.collect(engine=e); ts.append(time.perf_counter()-a)
-    ts=sorted(ts[len(ts)//3:]); print(f"{n:36} {e:10} {ts[len(ts)//2]*1e3:8.2f} ms")
+    ts=sorted(ts[len(ts)//3:]); print(f"{n:52} {e:10} {ts[len(ts)//2]*1e3:8.2f} ms")
