@@ -1,8 +1,9 @@
 # Kaminari.Sazanami.Joining
 
-The hash table of an equality join: the rows of one side by their key, built once by several threads, then searched by
-any number. Look here before writing a probe of your own; to number the distinct keys themselves (a grouping, a
-partitioned write) use `Grouping/KeyGroups`.
+The two ways to find the rows of an equality join. The hash table: the rows of one side by their key, built once by
+several threads, then searched by any number. The merge: for two sides that come in the order of the keys, the pairs of
+rows that join, read off both sides in one pass with nothing built. Look here before writing a probe or a merge of your
+own; to number the distinct keys themselves (a grouping, a partitioned write) use `Grouping/KeyGroups`.
 
 | You need | Use |
 |---|---|
@@ -13,6 +14,9 @@ partitioned write) use `Grouping/KeyGroups`.
 | The rows of the table that some row found, from a byte per key found | `JoinTable.Marked` |
 | Whether no key has two rows, the rows that have a key at all, the distinct keys | `IsUnique`, `Rows`, `Distinct` |
 | The rows found taken from a column | `Blocks/BlockKernels.Take` |
+| The pairs of rows (left, right) of two sides sorted by the keys, a buffer at a time | `MergePairs.Next`, with a `MergeKeys` per batch and one `MergeState` per join |
+| The left rows that are left once the right side has ended | `MergePairs.Rest` |
+| How far a run of equal keys goes on in the next batch | `MergeKeys.EqualPrefix` |
 
 ## How it works
 
@@ -29,3 +33,22 @@ partitioned write) use `Grouping/KeyGroups`.
 * **Searching** goes 256 rows at a time, loading in one loop and choosing in the next: a loop that does both waits for
   each load in turn. A small Bloom filter in front is asked while less than 70 % of a thread's last rows were found.
 * **Rows are given by number**, never values: whoever joins takes the columns it needs.
+
+## How the merge works
+
+* **One left batch and one right window at a time**, both read forwards only, a row at a time. A left row that sorts
+  before the right row has no match; a right row that sorts before the left row is passed; at a tie the right rows of
+  that key (a run) are paired with every left row of it. Pairs come in the order of the left rows, each row's matches in
+  the order of the right rows. Inner, left, semi and anti joins are one loop: they differ in what is written.
+* **Nothing leans on the order.** No search, no skipping by steps: rows that are not in the order they are said to have
+  give wrong pairs, never a read outside a batch, and every call moves a row on or stops with a reason. Keep it so:
+  whether the order is checked is the source's setting, not the merge's.
+* **Keys are compared by `Ordering/ArrowOrder`** (the columns made once per batch), and tie as they sort. One ascending
+  key of 32 or 64 bit whole numbers without nulls is compared as plain numbers, up to the next run of several rows.
+* **With nulls not equal** a left row with a null at any key has no match, whatever it ties with, and only the left row
+  moves on: a null of a later key lies inside its group, not at an end of the side.
+* **A run at the end of a window** that more rows may follow is reported, not paired (`RunAtEnd`): the caller copies it
+  together with what follows of it and gives that window as the whole run (`RunDone` at the first left row of another
+  key). Semi and anti joins need no run: one right row of the key decides.
+* **A call stops where the buffers are full**, inside a run if need be; the state holds the left row, the right row, the
+  run's end and how much of it the left row has. A new batch or window is told to the state (`NextLeft`, `NextRight`).

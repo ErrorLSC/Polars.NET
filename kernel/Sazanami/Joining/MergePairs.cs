@@ -1,0 +1,494 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Ordering;
+
+namespace Kaminari.Sazanami.Joining;
+
+/// <summary>What a merge join gives for the rows of its left side.</summary>
+internal enum MergeKind
+{
+    /// <summary>Each left row with each right row of its key.</summary>
+    Inner,
+
+    /// <summary>The same, and a left row without a match once, with -1 as its right row.</summary>
+    Left,
+
+    /// <summary>The left rows that have a match, once each.</summary>
+    Semi,
+
+    /// <summary>The left rows that have none.</summary>
+    Anti,
+}
+
+/// <summary>Why a call of <see cref="MergePairs.Next"/> stopped. The first that holds, in the loop's order: no reason hides rows.</summary>
+internal enum MergeStop
+{
+    /// <summary>The left batch is done (the state's left row is its length): the next left batch, against the same right rows.</summary>
+    LeftEnd,
+
+    /// <summary>The right window is done and no run is open: the next right rows, against the same left row.</summary>
+    RightEnd,
+
+    /// <summary>The pair buffers are full: the same call again, once they are taken.</summary>
+    Full,
+
+    /// <summary>
+    /// The left row's key is that of the right rows from the state's right row to the end of the window, and more right
+    /// rows may follow: nothing of it was paired. The caller copies those rows and the equal ones that follow them into
+    /// one window and calls again with that as the whole run.
+    /// </summary>
+    RunAtEnd,
+
+    /// <summary>The left row is not of the run that is the window (or the window is empty): on with the rows behind the run.</summary>
+    RunDone,
+}
+
+/// <summary>
+/// Where a merge join stands in its left batch and its right window: what <see cref="MergePairs.Next"/> reads and writes,
+/// so that a call goes on where the last one stopped, inside a run if need be. The caller owns one per join and tells it
+/// of every new batch and window.
+/// </summary>
+internal struct MergeState
+{
+    /// <summary>The left row that is next.</summary>
+    public int Left;
+
+    /// <summary>The right row that is next; the first row of the run when one is known.</summary>
+    public int Right;
+
+    /// <summary>Where the run that starts at <see cref="Right"/> ends in the window; 0 while it is not known.</summary>
+    public int RunEnd;
+
+    /// <summary>How many rows of the run the left row was paired with already (a call stopped inside the run).</summary>
+    public int Paired;
+
+    /// <summary>A new left batch: its row 0 is next. The right rows stay as they are, a run with them.</summary>
+    public void NextLeft()
+    {
+        Left = 0;
+        Paired = 0;
+    }
+
+    /// <summary>
+    /// A new right window, read from row <paramref name="start"/> (the rows of a batch behind those that went into a
+    /// run): no run is known in it.
+    /// </summary>
+    public void NextRight(int start = 0)
+    {
+        Right = start;
+        RunEnd = 0;
+        Paired = 0;
+    }
+}
+
+/// <summary>
+/// The key columns of one batch of a merge join's side, as <see cref="MergePairs"/> compares them: made once per batch
+/// (the only managed objects of a batch). The arrays must outlive it.
+/// </summary>
+internal sealed class MergeKeys
+{
+    private readonly ArrowOrder.Column[] _columns;
+    private readonly IArrowArray _first;
+
+    /// <param name="keys">The batch's key columns, in the order of the keys.</param>
+    /// <param name="plain">
+    /// Whether one key of 32 or 64 bit whole numbers (dates, times, small decimals) without nulls may be read as plain
+    /// numbers. Tests say no, to have the general comparison on the same rows.
+    /// </param>
+    /// <exception cref="NotSupportedException">A key's values have no order (<see cref="ArrowOrder.CanOrder"/>).</exception>
+    public MergeKeys(ReadOnlySpan<IArrowArray> keys, bool plain = true)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(keys.Length, 1, nameof(keys));
+        var columns = new OrderColumn[keys.Length];
+        for (int k = 0; k < keys.Length; k++)
+        {
+            IArrowType type = keys[k].Data.DataType;
+            if (!ArrowOrder.CanOrder(type))
+                throw new NotSupportedException($"Values of type {type.Name} have no order here: key {k} cannot be merged. Join on it by hashing.");
+            if (keys[k].Length != keys[0].Length) throw new ArgumentException($"Key {k} has {keys[k].Length} rows, key 0 has {keys[0].Length}.", nameof(keys));
+            MayBeNull |= keys[k].NullCount != 0;
+            columns[k] = new OrderColumn(keys[k]);
+        }
+        _columns = ArrowOrder.Columns(columns);
+        _first = keys[0];
+        Length = _first.Length;
+        if (plain && keys.Length == 1 && !MayBeNull)
+        {
+            Width = _first switch
+            {
+                Int32Array or Date32Array or Time32Array or Decimal32Array => 4,
+                Int64Array or Date64Array or Time64Array or TimestampArray or DurationArray or Decimal64Array => 8,
+                _ => 0,
+            };
+        }
+    }
+
+    /// <summary>The rows of the batch.</summary>
+    public int Length { get; }
+
+    /// <summary>The number of keys.</summary>
+    public int Count => _columns.Length;
+
+    /// <summary>Whether some row may be null at some key.</summary>
+    public bool MayBeNull { get; }
+
+    /// <summary>The bytes of the one key's numbers when they are read plainly (4 or 8), else 0.</summary>
+    internal int Width { get; }
+
+    /// <summary>The Arrow type of key <paramref name="k"/>.</summary>
+    internal IArrowType Type(int k) => _columns[k].FieldType;
+
+    /// <summary>The one key's values (see <see cref="Width"/>).</summary>
+    internal ReadOnlySpan<T> Numbers<T>() where T : unmanaged =>
+        Length == 0 ? [] : MemoryMarshal.Cast<byte, T>(_first.Data.Buffers[1].Span).Slice(_first.Data.Offset, Length);
+
+    /// <summary>Whether row <paramref name="row"/> is null at some key.</summary>
+    internal bool IsNull(int row)
+    {
+        foreach (ArrowOrder.Column column in _columns)
+        {
+            if (column.IsNull(row)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>How row <paramref name="a"/> compares with row <paramref name="b"/> of <paramref name="other"/> in <paramref name="order"/>.</summary>
+    internal int Compare(int a, MergeKeys other, int b, SortKey[] order)
+    {
+        for (int k = 0; k < _columns.Length; k++)
+        {
+            int sign = ArrowOrder.Compare(_columns[k], a, other._columns[k], b, order[k]);
+            if (sign != 0) return sign;
+        }
+        return 0;
+    }
+
+    /// <summary>Whether row <paramref name="a"/> ties with row <paramref name="b"/> of <paramref name="other"/> at every key (a null with a null).</summary>
+    internal bool Ties(int a, MergeKeys other, int b)
+    {
+        for (int k = 0; k < _columns.Length; k++)
+        {
+            if (ArrowOrder.Compare(_columns[k], a, other._columns[k], b, default) != 0) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// How many leading rows of this batch have the key of row <paramref name="row"/> of <paramref name="run"/> (keys of
+    /// the same types): how far a run that reached the end of its batch goes on in the next one. The whole batch: the
+    /// run may go on in the one after it, also when the batch is empty.
+    /// </summary>
+    public int EqualPrefix(MergeKeys run, int row)
+    {
+        MergePairs.SameTypes(this, run);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)row, (uint)run.Length, nameof(row));
+        if (Width != 0 && Width == run.Width)
+            return Width == 4 ? Prefix(Numbers<int>(), run.Numbers<int>()[row]) : Prefix(Numbers<long>(), run.Numbers<long>()[row]);
+        int n = 0;
+        while (n < Length && Ties(n, run, row)) n++;
+        return n;
+
+        static int Prefix<T>(ReadOnlySpan<T> values, T value) where T : unmanaged, IEquatable<T>
+        {
+            int n = values.IndexOfAnyExcept(value);
+            return n < 0 ? values.Length : n;
+        }
+    }
+}
+
+/// <summary>
+/// The merge of an equality join whose two sides come in the order of the join keys: for a left batch and a window of
+/// right rows, the pairs of row numbers (left row, right row) that join, a buffer at a time, in the order of the left
+/// rows, each left row's matches in the order of the right rows. Whoever joins takes the columns by those numbers.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Both sides are read forwards only, a row at a time: a left row that sorts before the right row has no match, a right
+/// row that sorts before the left row is passed, and at a tie the right rows of that key (a run) are paired with every
+/// left row of it. Nothing is searched and nothing leans on the order: rows that are not in the order they are said to
+/// have give wrong pairs, never a read outside a batch, and every call either moves a row on or stops with a reason
+/// its caller answers with new rows.
+/// </para>
+/// <para>
+/// A run that reaches the end of a window that more rows may follow is not paired (<see cref="MergeStop.RunAtEnd"/>):
+/// the caller copies it and what follows of it (<see cref="MergeKeys.EqualPrefix"/>) into a window of its own and gives
+/// that as the whole run. Semi and anti joins need no runs: one right row of the key decides.
+/// </para>
+/// <para>
+/// Keys tie as they sort (<see cref="ArrowOrder"/>: NaN with NaN, -0.0 with 0.0). With nulls not equal, a left row
+/// with a null at any key has no match, whatever it ties with: a null of a later key lies inside its group.
+/// </para>
+/// </remarks>
+internal sealed class MergePairs
+{
+    private readonly SortKey[] _order;
+    private readonly MergeKind _kind;
+    private readonly bool _nullsEqual;
+    private readonly bool _ascending; // one key, ascending: plain numbers may be compared as such
+
+    /// <param name="order">Each key's direction and place of nulls, as both sides are sorted.</param>
+    /// <param name="kind">What the join gives.</param>
+    /// <param name="nullsEqual">Whether a null matches a null; else a row with a null key matches nothing.</param>
+    public MergePairs(ReadOnlySpan<SortKey> order, MergeKind kind, bool nullsEqual)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(order.Length, 1, nameof(order));
+        _order = [.. order];
+        _kind = kind;
+        _nullsEqual = nullsEqual;
+        _ascending = order.Length == 1 && !order[0].Descending;
+    }
+
+    /// <summary>What the join gives.</summary>
+    public MergeKind Kind => _kind;
+
+    /// <summary>Whether the pairs have right rows (inner and left joins); else only left rows are given.</summary>
+    public bool HasRights => _kind is MergeKind.Inner or MergeKind.Left;
+
+    /// <summary>
+    /// Merges on from where <paramref name="state"/> stands until a batch, the window or the buffers end.
+    /// </summary>
+    /// <param name="left">The left batch's keys.</param>
+    /// <param name="right">The right window's keys: a batch, or one run copied together.</param>
+    /// <param name="wholeRun">
+    /// Whether the window is exactly one run: left rows of its key are paired with all of it, and the first left row of
+    /// another key stops the call (<see cref="MergeStop.RunDone"/>, the row not passed). The state's right row is not read.
+    /// </param>
+    /// <param name="moreRight">
+    /// Whether right rows may follow the window (a batch): a run at its end is then reported, not paired. False once
+    /// the right side is known to have ended. Not read for a whole run, nor by semi and anti joins.
+    /// </param>
+    /// <param name="state">Where the merge stands; updated.</param>
+    /// <param name="lefts">The left row of each pair: never decreasing.</param>
+    /// <param name="rights">
+    /// The right row of each pair, in the window, or -1 for a left row without a match (left joins). At least as long as
+    /// <paramref name="lefts"/> for inner and left joins; not written for semi and anti joins.
+    /// </param>
+    /// <param name="count">The pairs written.</param>
+    /// <returns>Why the call stopped.</returns>
+    public MergeStop Next(MergeKeys left, MergeKeys right, bool wholeRun, bool moreRight, ref MergeState state, Span<int> lefts, Span<int> rights, out int count)
+    {
+        SameTypes(left, right);
+        if (left.Count != _order.Length) throw new ArgumentException($"The batch has {left.Count} keys, the order {_order.Length}.", nameof(left));
+        bool pairs = HasRights, unmatched = _kind is MergeKind.Left or MergeKind.Anti;
+        int room = Room(lefts, rights);
+        int leftRows = left.Length, rightRows = right.Length;
+        int l = state.Left, r = wholeRun ? 0 : state.Right, end = wholeRun ? rightRows : state.RunEnd, paired = state.Paired, n = 0;
+        // A state of other batches must not read outside these.
+        if ((uint)l > (uint)leftRows || (uint)r > (uint)rightRows || (uint)end > (uint)rightRows || (end != 0 && end <= r) || (uint)paired > (uint)(rightRows - r))
+            throw new ArgumentException("The state is not of this left batch and right window (NextLeft, NextRight).", nameof(state));
+        bool nullRule = !_nullsEqual && left.MayBeNull;
+        bool plain = !wholeRun && _ascending && left.Width != 0 && left.Width == right.Width;
+        MergeStop stop;
+        while (true)
+        {
+            // Plain numbers go on by themselves up to the next run of several rows; the step below takes that.
+            if (plain && end == 0 && paired == 0)
+            {
+                if (left.Width == 4) Plain(left.Numbers<int>(), right.Numbers<int>(), _kind, moreRight, ref l, ref r, lefts, rights, ref n);
+                else Plain(left.Numbers<long>(), right.Numbers<long>(), _kind, moreRight, ref l, ref r, lefts, rights, ref n);
+            }
+            if (l == leftRows)
+            {
+                stop = MergeStop.LeftEnd;
+                break;
+            }
+            if (r == rightRows)
+            {
+                stop = wholeRun ? MergeStop.RunDone : MergeStop.RightEnd;
+                break;
+            }
+            int sign = left.Compare(l, right, r, _order);
+            if (sign == 0 ? nullRule && left.IsNull(l) : sign < 0 && !wholeRun)
+            {
+                // No match for the left row.
+                if (unmatched)
+                {
+                    if (n == room)
+                    {
+                        stop = MergeStop.Full;
+                        break;
+                    }
+                    lefts[n] = l;
+                    if (pairs) rights[n] = -1;
+                    n++;
+                }
+                l++;
+                paired = 0;
+                continue;
+            }
+            if (sign != 0)
+            {
+                if (wholeRun)
+                {
+                    stop = MergeStop.RunDone;
+                    break;
+                }
+                // The right row, or the run it starts (rows found equal to it one by one), is passed.
+                r = end != 0 ? end : r + 1;
+                end = 0;
+                continue;
+            }
+            if (!pairs)
+            {
+                // One right row of the key decides; it stays for the next left row.
+                if (_kind == MergeKind.Semi)
+                {
+                    if (n == room)
+                    {
+                        stop = MergeStop.Full;
+                        break;
+                    }
+                    lefts[n++] = l;
+                }
+                l++;
+                continue;
+            }
+            if (end == 0)
+            {
+                int e = r + 1;
+                while (e < rightRows && right.Ties(r, right, e)) e++;
+                if (e == rightRows && moreRight)
+                {
+                    stop = MergeStop.RunAtEnd;
+                    break;
+                }
+                end = e;
+            }
+            int from = r + paired, take = Math.Min(end - from, room - n);
+            lefts.Slice(n, take).Fill(l);
+            Span<int> into = rights.Slice(n, take);
+            for (int i = 0; i < into.Length; i++) into[i] = from + i;
+            n += take;
+            paired += take;
+            if (r + paired < end)
+            {
+                stop = MergeStop.Full;
+                break;
+            }
+            l++;
+            paired = 0;
+        }
+        state.Left = l;
+        state.Paired = paired;
+        if (!wholeRun)
+        {
+            state.Right = r;
+            state.RunEnd = end;
+        }
+        count = n;
+        return stop;
+    }
+
+    /// <summary>
+    /// The left rows from the state's on once the right side has ended (after <see cref="MergeStop.RightEnd"/> of its
+    /// last window, or <see cref="MergeStop.RunDone"/> of a run nothing follows): none has a match. Left joins give
+    /// each with -1, anti joins give each; inner and semi joins give nothing, and their caller may as well stop.
+    /// </summary>
+    /// <param name="leftRows">The rows of the left batch.</param>
+    /// <param name="state">Where the merge stands; its left row is updated.</param>
+    /// <param name="lefts">The left rows.</param>
+    /// <param name="rights">-1 for each (left joins); not written otherwise.</param>
+    /// <param name="count">The rows written.</param>
+    /// <returns><see cref="MergeStop.LeftEnd"/> or <see cref="MergeStop.Full"/>.</returns>
+    public MergeStop Rest(int leftRows, ref MergeState state, Span<int> lefts, Span<int> rights, out int count)
+    {
+        int room = Room(lefts, rights);
+        if ((uint)state.Left > (uint)leftRows) throw new ArgumentException("The state is not of this left batch (NextLeft).", nameof(state));
+        count = 0;
+        if (_kind is MergeKind.Inner or MergeKind.Semi)
+        {
+            state.Left = leftRows;
+            return MergeStop.LeftEnd;
+        }
+        int n = Math.Min(leftRows - state.Left, room);
+        for (int i = 0; i < n; i++) lefts[i] = state.Left + i;
+        if (_kind == MergeKind.Left) rights[..n].Fill(-1);
+        state.Left += n;
+        count = n;
+        return state.Left == leftRows ? MergeStop.LeftEnd : MergeStop.Full;
+    }
+
+    /// <summary>The pairs the buffers hold: at least one, or a call could stop without having moved.</summary>
+    private int Room(Span<int> lefts, Span<int> rights)
+    {
+        if (lefts.Length == 0) throw new ArgumentException("The pairs need room.", nameof(lefts));
+        if (HasRights && rights.Length < lefts.Length) throw new ArgumentException("Each left row needs a place for its right row.", nameof(rights));
+        return lefts.Length;
+    }
+
+    /// <summary>Two sides' keys are compared value by value: they must be of the same types.</summary>
+    internal static void SameTypes(MergeKeys left, MergeKeys right)
+    {
+        if (left.Count != right.Count) throw new ArgumentException($"The sides have {left.Count} and {right.Count} keys.", nameof(right));
+        for (int k = 0; k < left.Count; k++)
+        {
+            if (left.Type(k).TypeId != right.Type(k).TypeId)
+                throw new ArgumentException($"Key {k} is {left.Type(k).Name} on one side and {right.Type(k).Name} on the other.", nameof(right));
+        }
+    }
+
+    /// <summary>
+    /// The merge over one ascending key of plain numbers without nulls, as long as a tie is with one right row that no
+    /// equal row follows: it stops in front of a run of several rows, or of one at the window's end that may go on, and at
+    /// the end of a side or of the buffers. A loop of branches on purpose: measured faster than one without.
+    /// </summary>
+    private static void Plain<T>(ReadOnlySpan<T> leftKeys, ReadOnlySpan<T> rightKeys, MergeKind kind, bool moreRight, ref int left, ref int right,
+        Span<int> lefts, Span<int> rights, ref int count)
+        where T : unmanaged, IComparisonOperators<T, T, bool>
+    {
+        int l = left, r = right, n = count;
+        if (kind is MergeKind.Inner or MergeKind.Left)
+        {
+            bool unmatched = kind == MergeKind.Left;
+            rights = rights[..lefts.Length];
+            while (l < leftKeys.Length && r < rightKeys.Length && n < lefts.Length)
+            {
+                T a = leftKeys[l], b = rightKeys[r];
+                if (a < b)
+                {
+                    if (unmatched)
+                    {
+                        lefts[n] = l;
+                        rights[n] = -1;
+                        n++;
+                    }
+                    l++;
+                }
+                else if (a > b) r++;
+                else
+                {
+                    int next = r + 1;
+                    if (next == rightKeys.Length ? moreRight : rightKeys[next] == b) break;
+                    // The one right row is that of every left row of the key: they follow each other, and need no other look.
+                    do
+                    {
+                        lefts[n] = l;
+                        rights[n] = r;
+                        n++;
+                        l++;
+                    }
+                    while (l < leftKeys.Length && n < lefts.Length && leftKeys[l] == b);
+                }
+            }
+        }
+        else
+        {
+            bool matched = kind == MergeKind.Semi;
+            while (l < leftKeys.Length && r < rightKeys.Length && n < lefts.Length)
+            {
+                T a = leftKeys[l], b = rightKeys[r];
+                if (a > b) r++;
+                else
+                {
+                    if (a == b == matched) lefts[n++] = l;
+                    l++;
+                }
+            }
+        }
+        left = l;
+        right = r;
+        count = n;
+    }
+}

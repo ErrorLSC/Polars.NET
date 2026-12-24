@@ -1,0 +1,534 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Joining;
+using Kaminari.Sazanami.Ordering;
+
+namespace Sazanami.Tests;
+
+/// <summary>
+/// <see cref="MergePairs"/> against a nested-loop join of model values, pair by pair in order: random sorted tables of
+/// few distinct keys cut into random batches (of one row and of none too), merged the way an engine does it (one left
+/// batch and one right window at a time, runs at a window's end copied together with what follows them, pair buffers
+/// of 1 to 7 places so that calls stop inside runs), for the four kinds, one and two keys, both directions and null
+/// placements, nulls equal or not, plain numbers read plainly or through the general comparison. Then what the model
+/// rounds reach rarely: long runs, empty sides, null keys only, and rows that are not in the order they are said to have.
+/// </summary>
+public class MergePairsTests
+{
+    private static readonly MergeKind[] AllKinds = [MergeKind.Inner, MergeKind.Left, MergeKind.Semi, MergeKind.Anti];
+
+    /// <summary>One side of a join: its key values by key and row, the rows cut into batches, and the arrays of all rows.</summary>
+    private sealed class Side(string[] kinds, object?[][] keys, int[] cuts) : IDisposable
+    {
+        private readonly IArrowArray[] _whole = [.. kinds.Select((kind, k) => Build(kind, keys[k]))];
+
+        public object?[][] Keys => keys;
+
+        public int Rows => keys[0].Length;
+
+        public int Batches => cuts.Length - 1;
+
+        /// <summary>The first row of batch <paramref name="b"/> (the rows, for the batch behind the last).</summary>
+        public int Start(int b) => cuts[b];
+
+        /// <summary>Batch <paramref name="b"/>: slices of the whole arrays, so that batches start at an offset.</summary>
+        public MergeKeys Batch(int b, bool plain) =>
+            new([.. _whole.Select(w => ArrowArrayFactory.BuildArray(w.Data.Slice(cuts[b], cuts[b + 1] - cuts[b])))], plain);
+
+        /// <summary>Rows <paramref name="from"/> .. <paramref name="to"/> copied into arrays of their own, as a run is.</summary>
+        public IArrowArray[] Copy(int from, int to) => [.. kinds.Select((kind, k) => Build(kind, keys[k].AsSpan(from, to - from)))];
+
+        public void Dispose()
+        {
+            foreach (IArrowArray array in _whole) array.Dispose();
+        }
+    }
+
+    private static IArrowArray Build(string kind, ReadOnlySpan<object?> values)
+    {
+        switch (kind)
+        {
+            case "int64":
+            {
+                var builder = new Int64Array.Builder();
+                foreach (object? v in values) _ = v is long x ? builder.Append(x) : builder.AppendNull();
+                return builder.Build(PooledArrowAllocator.Instance);
+            }
+            case "int32":
+            {
+                var builder = new Int32Array.Builder();
+                foreach (object? v in values) _ = v is int x ? builder.Append(x) : builder.AppendNull();
+                return builder.Build(PooledArrowAllocator.Instance);
+            }
+            case "date32":
+            {
+                var builder = new Date32Array.Builder();
+                foreach (object? v in values) _ = v is int x ? builder.Append(DateOnly.FromDayNumber(719162 + x)) : builder.AppendNull();
+                return builder.Build(PooledArrowAllocator.Instance);
+            }
+            case "timestamp":
+            {
+                var builder = new TimestampArray.Builder(new TimestampType(TimeUnit.Microsecond, "UTC"));
+                foreach (object? v in values) _ = v is long x ? builder.Append(DateTimeOffset.UnixEpoch.AddSeconds(x)) : builder.AppendNull();
+                return builder.Build(PooledArrowAllocator.Instance);
+            }
+            case "double":
+            {
+                var builder = new DoubleArray.Builder();
+                foreach (object? v in values) _ = v is double x ? builder.Append(x) : builder.AppendNull();
+                return builder.Build(PooledArrowAllocator.Instance);
+            }
+            default:
+            {
+                var builder = new StringViewArray.Builder();
+                foreach (object? v in values) _ = v is string x ? builder.Append(x) : builder.AppendNull();
+                return builder.Build(PooledArrowAllocator.Instance);
+            }
+        }
+    }
+
+    /// <summary>Whether a key of this kind without nulls is read as plain numbers.</summary>
+    private static bool IsPlain(string kind) => kind is "int64" or "int32" or "date32" or "timestamp";
+
+    private static readonly string[] Texts = ["", "a", "ab", "b", "a text longer than twelve bytes", "a text longer than twelve bytez"];
+
+    private static readonly double[] Doubles = [double.NaN, -0.0, 0.0, -1.5, 1.0, double.PositiveInfinity, double.NegativeInfinity];
+
+    private static readonly long[] Longs = [long.MinValue, -1, 0, 1, 2, 3, long.MaxValue];
+
+    private static readonly int[] Ints = [int.MinValue, -1, 0, 1, 2, 3, int.MaxValue];
+
+    /// <summary>A value of a kind: of a handful with <paramref name="few"/> (long runs), else of some sixty (mostly one row a key).</summary>
+    private static object Value(Random random, string kind, bool few) => kind switch
+    {
+        "int64" => few ? Longs[random.Next(Longs.Length)] : (long)random.Next(-30, 30),
+        "timestamp" => (long)random.Next(few ? 5 : 60) - 2,
+        "int32" => few ? Ints[random.Next(Ints.Length)] : random.Next(-30, 30),
+        "date32" => random.Next(few ? 5 : 60) - 2,
+        "double" => few ? Doubles[random.Next(Doubles.Length)] : random.Next(-30, 30) / 2.0,
+        _ => few ? Texts[random.Next(Texts.Length)] : $"k{random.Next(60):00}",
+    };
+
+    /// <summary>The model order of two values: NaN above every number and equal to itself, -0.0 equal to 0.0, texts by their (ASCII) bytes.</summary>
+    private static int Model(object? a, object? b, SortKey key)
+    {
+        if (a is null || b is null) return a is null && b is null ? 0 : (a is null) == key.NullsFirst ? -1 : 1;
+        int sign = (a, b) switch
+        {
+            (long x, long y) => x.CompareTo(y),
+            (int x, int y) => x.CompareTo(y),
+            (string x, string y) => Math.Sign(string.CompareOrdinal(x, y)),
+            (double x, double y) => x == y ? 0 : double.IsNaN(x) ? (double.IsNaN(y) ? 0 : 1) : double.IsNaN(y) ? -1 : x < y ? -1 : 1,
+            _ => throw new InvalidOperationException("Values of two kinds."),
+        };
+        return key.Descending ? -sign : sign;
+    }
+
+    /// <summary>Random rows, sorted by the model order unless they are to lie, cut at random.</summary>
+    private static Side Table(Random random, string[] kinds, SortKey[] order, int rows, bool few, double nulls, bool sorted)
+    {
+        object?[][] keys = [.. kinds.Select(kind => Enumerable.Range(0, rows).Select(_ => random.NextDouble() < nulls ? null : Value(random, kind, few)).ToArray())];
+        if (sorted)
+        {
+            int[] rank = [.. Enumerable.Range(0, rows).Order(Comparer<int>.Create((a, b) =>
+            {
+                for (int k = 0; k < kinds.Length; k++)
+                {
+                    if (Model(keys[k][a], keys[k][b], order[k]) is var sign and not 0) return sign;
+                }
+                return a.CompareTo(b);
+            }))];
+            keys = [.. keys.Select(column => rank.Select(i => column[i]).ToArray())];
+        }
+        // Cuts drawn with repeats: batches of no row, and many of one.
+        int batches = rows == 0 ? random.Next(3) : random.Next(1, Math.Min(rows, 9) + 2);
+        int[] cuts = batches == 0 ? [0] : [0, .. Enumerable.Range(0, batches - 1).Select(_ => random.Next(rows + 1)).Order(), rows];
+        return new Side(kinds, keys, cuts);
+    }
+
+    /// <summary>The join by a loop in a loop: (left row, right row), -1 for no right row; left rows alone for semi and anti joins.</summary>
+    private static List<(int Left, int Right)> Reference(Side left, Side right, MergeKind kind, bool nullsEqual)
+    {
+        List<(int, int)> pairs = [];
+        for (int l = 0; l < left.Rows; l++)
+        {
+            int matches = 0;
+            for (int r = 0; r < right.Rows; r++)
+            {
+                bool equal = true;
+                for (int k = 0; k < left.Keys.Length && equal; k++)
+                {
+                    object? a = left.Keys[k][l], b = right.Keys[k][r];
+                    equal = a is null || b is null ? nullsEqual && a is null && b is null : Model(a, b, default) == 0;
+                }
+                if (!equal) continue;
+                matches++;
+                if (kind is MergeKind.Inner or MergeKind.Left) pairs.Add((l, r));
+            }
+            if (matches == 0 ? kind is MergeKind.Left or MergeKind.Anti : kind == MergeKind.Semi) pairs.Add((l, -1));
+        }
+        return pairs;
+    }
+
+    /// <summary>
+    /// The merge driven as an engine drives it; every call must give pairs, move on, or stop for a reason answered
+    /// here with new rows, within a number of calls that the rows and pairs bound.
+    /// </summary>
+    /// <param name="plain">Whether plain numbers are read plainly: yes, no, or drawn per batch (null).</param>
+    private static List<(int Left, int Right)> Drive(Random random, Side left, Side right, SortKey[] order, MergeKind kind, bool nullsEqual, bool? plain, string where)
+    {
+        var merge = new MergePairs(order, kind, nullsEqual);
+        List<(int Left, int Right)> pairs = [];
+        int capacity = random.Next(1, 8);
+        int[] lefts = new int[capacity], rights = new int[capacity];
+        MergeState state = default;
+        bool Plain() => plain ?? random.Next(2) == 0;
+
+        int leftBatch = 0, rightBatch = 0, windowStart = 0, afterBatch = 0, afterStart = 0, calls = 0;
+        bool wholeRun = false, ended = right.Batches == 0, moreRight = false;
+        if (left.Batches == 0) return pairs;
+        MergeKeys leftKeys = left.Batch(0, Plain());
+        MergeKeys? window = null;
+        IArrowArray[] run = [];
+        if (!ended) Window(0, 0);
+        try
+        {
+            while (leftBatch < left.Batches)
+            {
+                Assert.True(++calls <= 3 * (left.Rows + right.Rows + pairs.Count) + 2 * (left.Batches + right.Batches) + 8, $"{where}: the merge does not end");
+                lefts.AsSpan().Fill(int.MinValue);
+                rights.AsSpan().Fill(int.MinValue);
+                MergeState before = state;
+                MergeStop stop = ended
+                    ? merge.Rest(leftKeys.Length, ref state, lefts, rights, out int count)
+                    : merge.Next(leftKeys, window!, wholeRun, moreRight, ref state, lefts, rights, out count);
+                Assert.InRange(count, 0, capacity);
+                for (int i = 0; i < count; i++)
+                {
+                    Assert.InRange(lefts[i], 0, leftKeys.Length - 1);
+                    int rightRow = -1;
+                    if (merge.HasRights)
+                    {
+                        Assert.InRange(rights[i], -1, ended ? -1 : window!.Length - 1);
+                        if (rights[i] >= 0) rightRow = windowStart + rights[i];
+                    }
+                    else Assert.Equal(int.MinValue, rights[i]);
+                    int leftRow = left.Start(leftBatch) + lefts[i];
+                    Assert.True(pairs.Count == 0 || pairs[^1].Left <= leftRow, $"{where}: left rows go back");
+                    pairs.Add((leftRow, rightRow));
+                }
+                Assert.True(pairs.Count <= left.Rows * (right.Rows + 1), $"{where}: more pairs than rows can give");
+                bool moved = (state.Left, state.Right, state.RunEnd, state.Paired) != (before.Left, before.Right, before.RunEnd, before.Paired);
+                Assert.True(count > 0 || moved || stop != MergeStop.Full, $"{where}: a call that neither gives nor moves");
+                switch (stop)
+                {
+                    case MergeStop.LeftEnd:
+                        Assert.Equal(leftKeys.Length, state.Left);
+                        Assert.Equal(0, state.Paired);
+                        if (++leftBatch < left.Batches) leftKeys = left.Batch(leftBatch, Plain());
+                        state.NextLeft();
+                        break;
+                    case MergeStop.RightEnd:
+                        Assert.False(wholeRun || ended, $"{where}: RightEnd of a run");
+                        Assert.Equal(window!.Length, state.Right);
+                        Assert.Equal(0, state.RunEnd);
+                        if (rightBatch + 1 < right.Batches) Window(rightBatch + 1, 0);
+                        else ended = true;
+                        break;
+                    case MergeStop.Full:
+                        Assert.Equal(capacity, count);
+                        break;
+                    case MergeStop.RunAtEnd:
+                        Assert.True(merge.HasRights && !wholeRun && moreRight, $"{where}: a run reported where none is asked for");
+                        Assert.InRange(state.Right, 0, window!.Length - 1);
+                        Assert.Equal((0, 0), (state.RunEnd, state.Paired));
+                        if (rightBatch + 1 == right.Batches && random.Next(2) == 0)
+                        {
+                            // The side turns out to have ended: the same window again, the run paired in place.
+                            moreRight = false;
+                            break;
+                        }
+                        int runStart = windowStart + state.Right, runEnd = right.Start(rightBatch + 1);
+                        afterBatch = rightBatch + 1;
+                        afterStart = 0;
+                        for (; afterBatch < right.Batches; afterBatch++)
+                        {
+                            MergeKeys next = right.Batch(afterBatch, Plain());
+                            int equal = next.EqualPrefix(window, state.Right);
+                            Assert.InRange(equal, 0, next.Length);
+                            runEnd += equal;
+                            if (equal == next.Length) continue; // an empty batch too: the run may go on behind it
+                            afterStart = equal;
+                            break;
+                        }
+                        run = right.Copy(runStart, runEnd);
+                        window = new MergeKeys(run, Plain());
+                        windowStart = runStart;
+                        wholeRun = true;
+                        state.NextRight();
+                        break;
+                    default:
+                        Assert.Equal(MergeStop.RunDone, stop);
+                        Assert.True(wholeRun, $"{where}: RunDone of a batch");
+                        Assert.Equal(0, state.Paired);
+                        Release();
+                        wholeRun = false;
+                        if (afterBatch < right.Batches) Window(afterBatch, afterStart);
+                        else ended = true;
+                        break;
+                }
+            }
+        }
+        finally
+        {
+            Release();
+        }
+        return pairs;
+
+        void Window(int batch, int start)
+        {
+            rightBatch = batch;
+            window = right.Batch(batch, Plain());
+            windowStart = right.Start(batch);
+            // The last batch is not always known to be the last.
+            moreRight = batch + 1 < right.Batches || random.Next(3) == 0;
+            state.NextRight(start);
+        }
+
+        void Release()
+        {
+            foreach (IArrowArray array in run) array.Dispose();
+            run = [];
+        }
+    }
+
+    private static string Text(List<(int Left, int Right)> pairs) => string.Join(" ", pairs.Select(p => $"{p.Left}:{p.Right}"));
+
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("int32")]
+    [InlineData("date32")]
+    [InlineData("timestamp")]
+    [InlineData("string")]
+    [InlineData("double")]
+    [InlineData("int64,int64")]
+    [InlineData("int32,string")]
+    [InlineData("string,double")]
+    [InlineData("double,int64")]
+    public void SortedSidesInRandomBatches_GiveTheNestedLoopJoin_InOrder(string keyKinds)
+    {
+        string[] kinds = keyKinds.Split(',');
+        int plainRounds = 0;
+        for (int seed = 0; seed < 400; seed++)
+        {
+            var random = new Random(seed * 7919 + keyKinds.Length);
+            SortKey[] order = [.. kinds.Select(_ => new SortKey(random.Next(2) == 0, random.Next(2) == 0))];
+            bool few = random.Next(4) != 0, nullsEqual = random.Next(2) == 0;
+            double nulls = random.Next(3) == 0 ? 0 : random.Next(2) == 0 ? 0.1 : 0.4;
+            using Side left = Table(random, kinds, order, random.Next(41), few, nulls, sorted: true);
+            using Side right = Table(random, kinds, order, random.Next(41), few, nulls, sorted: true);
+            if (kinds.Length == 1 && IsPlain(kinds[0]) && nulls == 0 && !order[0].Descending && left.Rows > 0 && right.Rows > 0) plainRounds++;
+            foreach (MergeKind kind in AllKinds)
+            {
+                string expected = Text(Reference(left, right, kind, nullsEqual));
+                foreach (bool? plain in (bool?[])[true, false, null])
+                {
+                    string where = $"{keyKinds} seed {seed} {kind} plain {plain}";
+                    Assert.True(expected == Text(Drive(random, left, right, order, kind, nullsEqual, plain, where)), where);
+                }
+            }
+        }
+        // Not vacuous: plain keys were read plainly in a good part of the rounds.
+        if (kinds.Length == 1 && IsPlain(kinds[0])) Assert.InRange(plainRounds, 20, 400);
+    }
+
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("int32")]
+    [InlineData("date32")]
+    [InlineData("timestamp")]
+    public void PlainNumbers_AreReadPlainly_AndGiveThePairsOfTheGeneralLoop(string kind)
+    {
+        // Larger sides: mostly one row a key, some runs, buffers that hold many pairs.
+        var random = new Random(kind.Length);
+        SortKey[] order = [new SortKey()];
+        object?[] Sorted(int rows, int range) => [.. Enumerable.Range(0, rows).Select(_ => random.Next(range)).Order().Select(v => kind is "int64" or "timestamp" ? (object)(long)v : v)];
+        using var left = new Side([kind], [Sorted(3000, 2500)], [0, 1, 700, 700, 1900, 3000]);
+        using var right = new Side([kind], [Sorted(2000, 2500)], [0, 900, 901, 2000]);
+        MergeKeys leftKeys = left.Batch(1, plain: true), general = left.Batch(1, plain: false);
+        Assert.Equal(kind is "int64" or "timestamp" ? 8 : 4, leftKeys.Width);
+        Assert.Equal(0, general.Width);
+        foreach (MergeKind join in AllKinds)
+        {
+            string expected = Text(Reference(left, right, join, nullsEqual: false));
+            Assert.True(expected == Text(Drive(random, left, right, order, join, false, plain: true, $"{kind} {join}")), $"{kind} {join} plain");
+            Assert.True(expected == Text(Drive(random, left, right, order, join, false, plain: false, $"{kind} {join}")), $"{kind} {join} general");
+        }
+
+        // One call over buffers with room for all: the same pairs from both loops, the plain one having stopped nowhere.
+        using var few = new Side([kind], [Sorted(200, 400)], [0, 200]);
+        object?[] distinct = [.. Sorted(300, 400).Distinct()];
+        using var many = new Side([kind], [distinct], [0, distinct.Length]);
+        foreach (MergeKind join in AllKinds)
+        {
+            var merge = new MergePairs(order, join, nullsEqual: false);
+            int[] lefts = new int[512], rights = new int[512], leftsGeneral = new int[512], rightsGeneral = new int[512];
+            MergeState state = default, stateGeneral = default;
+            MergeStop stop = merge.Next(few.Batch(0, true), many.Batch(0, true), false, false, ref state, lefts, rights, out int count);
+            MergeStop stopGeneral = merge.Next(few.Batch(0, false), many.Batch(0, false), false, false, ref stateGeneral, leftsGeneral, rightsGeneral, out int countGeneral);
+            Assert.Equal((stopGeneral, countGeneral, stateGeneral.Left, stateGeneral.Right), (stop, count, state.Left, state.Right));
+            Assert.Equal(leftsGeneral.AsSpan(0, count), lefts.AsSpan(0, count));
+            if (merge.HasRights) Assert.Equal(rightsGeneral.AsSpan(0, count), rights.AsSpan(0, count));
+        }
+    }
+
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("int32")]
+    [InlineData("string")]
+    [InlineData("double")]
+    [InlineData("int64,string")]
+    public void RowsNotInTheirOrder_GiveSomePairs_AndTheMergeEnds(string keyKinds)
+    {
+        string[] kinds = keyKinds.Split(',');
+        for (int seed = 0; seed < 300; seed++)
+        {
+            var random = new Random(seed * 104729 + keyKinds.Length);
+            SortKey[] order = [.. kinds.Select(_ => new SortKey(random.Next(2) == 0, random.Next(2) == 0))];
+            bool few = random.Next(2) == 0, nullsEqual = random.Next(2) == 0;
+            double nulls = random.Next(2) == 0 ? 0 : 0.2;
+            // One side or both lie.
+            int liar = random.Next(3);
+            using Side left = Table(random, kinds, order, random.Next(1, 61), few, nulls, sorted: liar == 1);
+            using Side right = Table(random, kinds, order, random.Next(1, 61), few, nulls, sorted: liar == 0);
+            foreach (MergeKind kind in AllKinds)
+            {
+                foreach (bool? plain in (bool?[])[true, false, null])
+                {
+                    // The driver checks every row number, that left rows never go back, and the number of calls.
+                    List<(int Left, int Right)> pairs = Drive(random, left, right, order, kind, nullsEqual, plain, $"{keyKinds} seed {seed} {kind} plain {plain}");
+                    if (kind is MergeKind.Semi or MergeKind.Anti) Assert.True(pairs.Count <= left.Rows);
+                    if (kind == MergeKind.Left) Assert.True(pairs.Select(p => p.Left).Distinct().Count() == left.Rows, "a left join gives every left row");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void EmptySides_GiveNothing_OrTheLeftRowsAlone()
+    {
+        var random = new Random(5);
+        SortKey[] order = [new SortKey()];
+        object?[] three = [1L, 1L, 2L];
+        int[][] noRows = [[0], [0, 0], [0, 0, 0]];
+        foreach (int[] cuts in noRows)
+        {
+            using var empty = new Side(["int64"], [[]], cuts);
+            using var rows = new Side(["int64"], [three], [0, 2, 3]);
+            foreach (bool plain in (bool[])[true, false])
+            {
+                Assert.Equal("", Text(Drive(random, empty, rows, order, MergeKind.Left, false, plain, "no left rows")));
+                Assert.Equal("", Text(Drive(random, empty, empty, order, MergeKind.Anti, false, plain, "no rows")));
+                Assert.Equal("", Text(Drive(random, rows, empty, order, MergeKind.Inner, false, plain, "inner, no right rows")));
+                Assert.Equal("", Text(Drive(random, rows, empty, order, MergeKind.Semi, false, plain, "semi, no right rows")));
+                Assert.Equal("0:-1 1:-1 2:-1", Text(Drive(random, rows, empty, order, MergeKind.Left, false, plain, "left, no right rows")));
+                Assert.Equal("0:-1 1:-1 2:-1", Text(Drive(random, rows, empty, order, MergeKind.Anti, false, plain, "anti, no right rows")));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("string")]
+    public void ARunOverSeveralBatchesOfBothSides_IsPairedWhole(string kind)
+    {
+        var random = new Random(11);
+        object Key(int v) => kind == "int64" ? (long)v : $"key {v} of more than twelve bytes";
+        // Left: 3 rows of key 1, 50 of key 7, 2 of key 9; right: 2 of key 0, 40 of key 7 (over six batches, one of them empty), 3 of key 8.
+        object?[] leftKeys = [.. Enumerable.Repeat(Key(1), 3), .. Enumerable.Repeat(Key(7), 50), .. Enumerable.Repeat(Key(9), 2)];
+        object?[] rightKeys = [.. Enumerable.Repeat(Key(0), 2), .. Enumerable.Repeat(Key(7), 40), .. Enumerable.Repeat(Key(8), 3)];
+        using var left = new Side([kind], [leftKeys], [0, 7, 14, 21, 28, 35, 42, 49, 55]);
+        using var right = new Side([kind], [rightKeys], [0, 6, 12, 12, 18, 24, 30, 36, 42, 45]);
+        foreach (MergeKind join in AllKinds)
+        {
+            List<(int Left, int Right)> expected = Reference(left, right, join, nullsEqual: false);
+            if (join == MergeKind.Inner) Assert.Equal(2000, expected.Count);
+            foreach (bool? plain in (bool?[])[true, false, null])
+            {
+                for (int round = 0; round < 8; round++)
+                    Assert.True(Text(expected) == Text(Drive(random, left, right, [new SortKey()], join, false, plain, $"{kind} {join}")), $"{kind} {join} plain {plain}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void KeysThatAreAllNull_MatchEachOtherOnlyWhereNullsAreEqual(bool nullsFirst, bool twoKeys)
+    {
+        var random = new Random(3);
+        string[] kinds = twoKeys ? ["int64", "string"] : ["int64"];
+        SortKey[] order = [.. kinds.Select(_ => new SortKey(NullsFirst: nullsFirst))];
+        using var left = new Side(kinds, [.. kinds.Select(_ => new object?[5])], [0, 2, 5]);
+        using var right = new Side(kinds, [.. kinds.Select(_ => new object?[4])], [0, 1, 1, 4]);
+        for (int round = 0; round < 8; round++)
+        {
+            Assert.Equal(20, Drive(random, left, right, order, MergeKind.Inner, nullsEqual: true, null, "inner, nulls equal").Count);
+            Assert.Equal("0:-1 1:-1 2:-1 3:-1 4:-1", Text(Drive(random, left, right, order, MergeKind.Semi, nullsEqual: true, null, "semi, nulls equal")));
+            Assert.Equal("", Text(Drive(random, left, right, order, MergeKind.Anti, nullsEqual: true, null, "anti, nulls equal")));
+            Assert.Equal("", Text(Drive(random, left, right, order, MergeKind.Inner, nullsEqual: false, null, "inner")));
+            Assert.Equal("", Text(Drive(random, left, right, order, MergeKind.Semi, nullsEqual: false, null, "semi")));
+            Assert.Equal("0:-1 1:-1 2:-1 3:-1 4:-1", Text(Drive(random, left, right, order, MergeKind.Left, nullsEqual: false, null, "left")));
+            Assert.Equal("0:-1 1:-1 2:-1 3:-1 4:-1", Text(Drive(random, left, right, order, MergeKind.Anti, nullsEqual: false, null, "anti")));
+        }
+    }
+
+    [Fact]
+    public void ANullInALaterKey_HasNoMatch_AndTheRowsAroundItHaveTheirs()
+    {
+        // Nulls first in the second key: the null row lies between the groups of key 1 and key 2, not at an end.
+        SortKey[] order = [new SortKey(), new SortKey(NullsFirst: true)];
+        object?[][] keys = [[1L, 1L, 2L, 2L, 2L, 3L], ["a", "b", null, "a", "a", "a"]];
+        using var left = new Side(["int64", "string"], keys, [0, 3, 6]);
+        using var right = new Side(["int64", "string"], keys, [0, 4, 6]);
+        var random = new Random(1);
+        for (int round = 0; round < 8; round++)
+        {
+            Assert.Equal("0:0 1:1 2:-1 3:3 3:4 4:3 4:4 5:5", Text(Drive(random, left, right, order, MergeKind.Left, nullsEqual: false, null, "left")));
+            Assert.Equal("0:0 1:1 2:2 3:3 3:4 4:3 4:4 5:5", Text(Drive(random, left, right, order, MergeKind.Inner, nullsEqual: true, null, "inner, nulls equal")));
+            Assert.Equal("2:-1", Text(Drive(random, left, right, order, MergeKind.Anti, nullsEqual: false, null, "anti")));
+        }
+    }
+
+    [Fact]
+    public void WhatCannotBeMerged_IsRefusedByName()
+    {
+        using var nothing = new NullArray(3);
+        var refused = Assert.Throws<NotSupportedException>(() => new MergeKeys([nothing]));
+        Assert.Contains("null", refused.Message);
+        Assert.Contains("key 0", refused.Message);
+
+        using IArrowArray longs = Build("int64", [1L, 2L, 3L]), ints = Build("int32", [1, 2]);
+        MergeKeys left = new([longs]), other = new([ints]);
+        var merge = new MergePairs([new SortKey()], MergeKind.Inner, nullsEqual: false);
+        MergeState state = default;
+        int[] lefts = new int[4], rights = new int[4];
+        Assert.Throws<ArgumentException>(() => merge.Next(left, other, false, false, ref state, lefts, rights, out _));
+        Assert.Throws<ArgumentException>(() => other.EqualPrefix(left, 0));
+        Assert.Throws<ArgumentException>(() => merge.Next(left, left, false, false, ref state, [], rights, out _));
+        Assert.Throws<ArgumentException>(() => merge.Next(left, left, false, false, ref state, lefts, new int[3], out _));
+        Assert.Throws<ArgumentException>(() => new MergeKeys([longs, ints]));
+        // A state of a longer batch reads nothing of this one.
+        state.Right = 4;
+        Assert.Throws<ArgumentException>(() => merge.Next(left, left, false, false, ref state, lefts, rights, out _));
+        state = new MergeState { RunEnd = 9 };
+        Assert.Throws<ArgumentException>(() => merge.Next(left, left, false, false, ref state, lefts, rights, out _));
+        // Semi joins write no right rows and need no place for them.
+        state = default;
+        Assert.Equal(MergeStop.LeftEnd, new MergePairs([new SortKey()], MergeKind.Semi, false).Next(left, left, false, true, ref state, lefts, [], out int count));
+        Assert.Equal(3, count);
+    }
+}
