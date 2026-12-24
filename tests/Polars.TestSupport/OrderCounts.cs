@@ -4,7 +4,8 @@ using Kaminari.Samidare.IR.Passes;
 namespace Polars.TestSupport;
 
 /// <summary>
-/// Counts where a known row order would spare work (<c>KnownOrder.count</c>) in every plan the optimizer completes
+/// Counts where a known row order would still spare work (<c>KnownOrder.count</c>; the optimizer has taken out the
+/// sorts of rows that the plan itself tells are in order) in every plan the optimizer completes
 /// while the tests of a process run, when <see cref="Variable"/> names a file: as the process ends, a line per set of
 /// facts is written to a file of the process's own beside it (the name, then the test assembly and the process id:
 /// test processes run side by side). A plan is counted once however often it is compiled. Changes no plan, and fails

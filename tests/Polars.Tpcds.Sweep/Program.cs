@@ -31,7 +31,7 @@ using Polars.Tpcds;
 // writes each query's optimized plan from the SQL frontend (Qn.sql.txt), the engine's plan of it (Qn.sql.polars.txt)
 // and the LINQ version's, as IR (Qn.linq.ir.txt) and the engine's (Qn.linq.txt). `sql-translate` times the SQL
 // frontend's translation (with the bytes it allocates) and the execution of its plan apart. `orders` counts, in each
-// query's optimized plan from the SQL frontend and from LINQ, where a known row order would spare work (orders.tsv: a
+// query's optimized plan from the SQL frontend and from LINQ, where a known row order would still spare work (orders.tsv: a
 // line per query, frontend and set of facts that counts anything beyond the nodes themselves, then the totals); it runs nothing.
 
 if (args.Length == 0 || args[0] is not ("run" or "plans" or "sql" or "sql-plans" or "sql-probe" or "sql-translate" or "linq-translate" or "orders"))

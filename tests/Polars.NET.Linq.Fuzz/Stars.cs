@@ -324,7 +324,7 @@ public static class Stars
 
     /// <summary>The optimizer passes whose changes a run counts.</summary>
     internal static readonly string[] Watched =
-        ["CommonSubplanSharing", "StructFieldFolding", "MissingSideGuards", "OuterJoinSimplification", "AntiJoinRecognition", "EagerAggregation", "UnionAggregateFlattening", "GroupingSetsCascade", "JoinReordering", "SemiJoinReduction"];
+        ["CommonSubplanSharing", "StructFieldFolding", "MissingSideGuards", "OuterJoinSimplification", "AntiJoinRecognition", "EagerAggregation", "UnionAggregateFlattening", "GroupingSetsCascade", "JoinReordering", "SemiJoinReduction", "RedundantSorts"];
 
     public static void Run(long seed, int count, bool showRefused, bool each = false)
     {
