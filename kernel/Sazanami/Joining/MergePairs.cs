@@ -180,13 +180,22 @@ internal sealed class MergeKeys
     /// the same types): how far a run that reached the end of its batch goes on in the next one. The whole batch: the
     /// run may go on in the one after it, also when the batch is empty.
     /// </summary>
-    public int EqualPrefix(MergeKeys run, int row)
+    public int EqualPrefix(MergeKeys run, int row) => RunEnd(0, run, row);
+
+    /// <summary>
+    /// The first row from <paramref name="from"/> on that does not have the key of row <paramref name="row"/> of
+    /// <paramref name="run"/> (keys of the same types; this batch itself may be the run's); <see cref="Length"/> when
+    /// every one has it. Rows tie as a grouping takes them for one group: a null with a null, key by key, NaN with NaN,
+    /// -0.0 with 0.0. Where the rows come group after group, that is where the group of that row ends.
+    /// </summary>
+    public int RunEnd(int from, MergeKeys run, int row)
     {
         MergePairs.SameTypes(this, run);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)from, (uint)Length, nameof(from));
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)row, (uint)run.Length, nameof(row));
         if (Width != 0 && Width == run.Width)
-            return Width == 4 ? Prefix(Numbers<int>(), run.Numbers<int>()[row]) : Prefix(Numbers<long>(), run.Numbers<long>()[row]);
-        int n = 0;
+            return from + (Width == 4 ? Prefix(Numbers<int>()[from..], run.Numbers<int>()[row]) : Prefix(Numbers<long>()[from..], run.Numbers<long>()[row]));
+        int n = from;
         while (n < Length && Ties(n, run, row)) n++;
         return n;
 
