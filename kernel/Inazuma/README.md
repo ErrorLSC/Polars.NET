@@ -66,10 +66,18 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   reader are ahead by), and of the right side the rows of one key, which are copied together where they go on over the end of a batch:
   a key with a million right rows holds a million rows.
   * **Which joins:** inner, left, semi and anti joins whose keys are columns both sides are known to be sorted by, in the same order of
-    the same pairs, the same direction and nulls place (Samidare's `RowOrders.Merge`), compared as they are: a key that must be cast
-    first, a side that holds a subplan others read too, a full or a cross join are hashed. That is a choice, never a refusal.
+    the same pairs, the same direction and nulls place (Samidare's `RowOrders.Merge`). A key is the column as it is, or an integer
+    column cast to a wider integer type, by the engine (keys of two types) or by the plan (as SQL writes them): the cast keeps every
+    value, so the key is in the column's order. Any other cast (to fewer values, to a decimal as an unsigned 64-bit key beside a
+    signed one needs, of decimals to another scale, of floats) may make a null among the rows or is not known to keep the order: such
+    a join, one with a side that holds a subplan others read too, a full or a cross join are hashed. That is a choice, never a refusal.
   * **The rows come as the plan's order says** whether it asks for it or not: left rows in their order, the matches of each in the right
-    side's.
+    side's. The binder tells Samidare so (`RowOrders.Keeps`, once the join is certain to be merged), and the joins above follow: a
+    merge over a merge needs no order stated between them.
+  * **A key equal to the one the rows come by is as good:** the key columns of an inner join that matches no null with a null are equal
+    in every row (Samidare's `KnownOrder.equalColumns`), so a join above may be written by the second table's column as by the first
+    one's (`a.k = b.k`, then `b.k = c.k`). Not by the right key of a left join, which is null in rows without a match. The order itself
+    is still known by the column it came by: a projection between the joins that drops that column drops the order.
   * **The order is leaned on as the source says it is to be** (`DeclaredOrder`): the slots of the sources a merge leans on are read in
     order as those a Sort was left out for (`CompiledQuery.LeansOn`), and where such a source has its order checked the merge checks the
     keys it reads as well, between a file's row groups too. A trusted source is never checked: rows out of order then miss matches,

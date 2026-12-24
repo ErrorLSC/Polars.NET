@@ -630,22 +630,25 @@ internal sealed partial class PlanBinder
 
         // The join as a merge of its inputs, where their rows come in the order of its keys and merging is asked for; null: it is hashed.
         // Each side then is stages of its own, read as the merge needs its rows: a subplan others read too cannot be among them.
+        // Whether it is merged depends on the join and what is beneath it alone: what is told of it (RowOrders.Keeps) holds wherever the node stands.
         Bound? Merging(List<int> ofLeft, List<int> ofRight)
         {
             if (!_merge || HoldsShared(join.left) || HoldsShared(join.right)) return null;
             MergeKey[] keys = _orders.Merge(join, out int leftSlot, out int rightSlot);
             if (keys.Length == 0) return null;
-            string?[] leftNames = [.. join.leftOn.Select(Copied)], rightNames = [.. join.rightOn.Select(Copied)];
+            string?[] leftNames = [.. join.leftOn.Select(k => _orders.KeyColumn(join.left, k))], rightNames = [.. join.rightOn.Select(k => _orders.KeyColumn(join.right, k))];
             List<int> leftKeys = [], rightKeys = [];
             foreach (MergeKey key in keys)
             {
-                int at = Enumerable.Range(0, leftNames.Length).First(i => leftNames[i] == key.Left && rightNames[i] == key.Right);
+                int at = Enumerable.Range(0, leftNames.Length).FirstOrDefault(i => leftNames[i] == key.Left && rightNames[i] == key.Right, -1);
+                if (at < 0) return null;
                 var (l, r) = (ofLeft[at], ofRight[at]);
                 IArrowType a = left.Expressions.TypeOf(l), b = right.Expressions.TypeOf(r);
-                // The columns the orders speak of, as they are: a key cast to be compared is another register, in an order of its own.
                 // (A name two columns of a side have says nothing of which one is in order.)
                 if (left.Scope.Columns.Count(c => c.Name == key.Left) != 1 || right.Scope.Columns.Count(c => c.Name == key.Right) != 1) return null;
-                if (l != left.Scope.Find(key.Left) || r != right.Scope.Find(key.Right) || a is NullType || b is NullType || !ValueTypes.Same(ResultType(a), ResultType(b)) || !ArrowOrder.CanOrder(a)) return null;
+                // The columns the orders speak of, as they are or cast to a type that keeps every value: then the key compared is in
+                // the column's order, with a null where it has one. A cast that may change a value makes nulls, in no order.
+                if (!InOrderOf(left, key.Left, l) || !InOrderOf(right, key.Right, r) || !ValueTypes.Same(ResultType(a), ResultType(b)) || !ArrowOrder.CanOrder(a)) return null;
                 leftKeys.Add(l);
                 rightKeys.Add(r);
             }
@@ -662,14 +665,17 @@ internal sealed partial class PlanBinder
             if (leftSlot >= 0) _inOrder.Add(leftSlot);
             if (rightSlot >= 0) _inOrder.Add(rightSlot);
             _merged++;
+            // Its rows come in the left side's order, whether the plan asks for it or not: what a join above it may merge by.
+            _orders.Keeps(join);
             return rows;
 
-            static string? Copied(ScalarExpr key) => key switch
+            // Whether a key's register holds the values of the column it reads (RowOrders.KeyColumn), each as it is.
+            static bool InOrderOf(Bound side, string column, int key)
             {
-                ScalarExpr.Column c => c.name,
-                ScalarExpr.Alias { expr: ScalarExpr.Column c } => c.name,
-                _ => null,
-            };
+                int register = side.Scope.Find(column);
+                if (register == ExpressionBinder.None || side.Expressions.TypeOf(register) is NullType) return false;
+                return key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
+            }
 
             bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
 
