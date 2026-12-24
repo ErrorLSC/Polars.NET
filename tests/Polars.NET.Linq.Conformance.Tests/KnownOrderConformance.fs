@@ -1027,19 +1027,19 @@ type Wide = { Id: int64; J: int64; K: int64; N: Nullable<int64>; V: int64 }
 type Few = { FK: int64; FW: int64 }
 type Many = { MId: int64; MV: int64 }
 
-/// 400 000 rows in Id order: K has 50 values and N 20 and nulls, in no order (so a Sort by them moves every row); J is
-/// the key to `many`, which has a match for the Ids below 250 000.
+/// 100 000 rows in Id order (more than a morsel): K has 50 values and N 20 and nulls, in no order (so a Sort by them moves every row); J is
+/// the key to `many`, which has a match for the Ids below 62 500.
 let private wide () : Wide array =
-    [| for i in 0L .. 399_999L ->
+    [| for i in 0L .. 99_999L ->
            let h = i * 48271L % 2147483647L
            { Id = i; J = i * 2L; K = h % 50L; N = (if h % 7L = 3L then Nullable() else Nullable(h / 50L % 20L)); V = h / 1000L % 1013L } |]
 
 /// 40 rows, one for each K below 40.
 let private few () : Few array = [| for j in 0L .. 39L -> { FK = j * 7L % 40L; FW = j } |]
 
-/// 600 000 rows, more than `wide` has (an engine that builds the smaller side of a join builds the left one): each
-/// MId below 500 000 once, and the first 100 000 of them once more.
-let private many () : Many array = [| for j in 0L .. 599_999L -> { MId = j * 7919L % 500_000L; MV = j } |]
+/// 150 000 rows, more than `wide` has (an engine that builds the smaller side of a join builds the left one): each
+/// MId below 125 000 once, and the first 25 000 of them once more.
+let private many () : Many array = [| for j in 0L .. 149_999L -> { MId = j * 7919L % 125_000L; MV = j } |]
 
 let private fieldsOfType (rowType: Type) : LogicalField list =
     (LogicalSchema.OfFields [ for p in rowType.GetProperties() -> p.Name, LogicalTypes.tryOfClrType p.PropertyType |> Option.defaultValue LogicalType.Unknown ]).Fields
@@ -1105,9 +1105,9 @@ let ``Beyond one batch, a plan gives the same rows without its redundant Sort`` 
     let inMemory = [| SourceBinding.InMemory(wideRows, typeof<Wide>); SourceBinding.InMemory(fewRows, typeof<Few>); SourceBinding.InMemory(manyRows, typeof<Many>) |]
     // Batches that end inside a morsel: a thread takes fewer rows at the end of each.
     let batches: Apache.Arrow.RecordBatch array array =
-        [| wideRows |> Array.chunkBySize 150_000 |> Array.map (fun rows -> InMemoryBatches.Of<Wide> rows)
+        [| wideRows |> Array.chunkBySize 40_000 |> Array.map (fun rows -> InMemoryBatches.Of<Wide> rows)
            [| InMemoryBatches.Of<Few> fewRows |]
-           manyRows |> Array.chunkBySize 250_000 |> Array.map (fun rows -> InMemoryBatches.Of<Many> rows) |]
+           manyRows |> Array.chunkBySize 60_000 |> Array.map (fun rows -> InMemoryBatches.Of<Many> rows) |]
     try
         let tables = batches |> Array.mapi (fun i b -> SourceBinding.Table(MemoryBatchSource("table" + string i, b[0].Schema, b)))
         let scanOf (slot: int) (rowType: Type) = LogicalPlan.Scan(LogicalPlanSource.Slot slot, { Fields = fieldsOfType rowType })
@@ -1147,7 +1147,7 @@ let ``Beyond one batch, a plan gives the same rows without its redundant Sort`` 
               [ byK; byN ],
               [ "K"; "N"; "first"; "sum" ],
               false
-              // More groups than a thread's table holds before it is put aside (16 384): the groups are merged from many.
+              // More groups than a thread's table holds before it is put aside (16 384) where one thread has them all, and in the run that puts tables aside early: the groups are merged from many.
               "GroupBy on the leading keys and another, many groups",
               LogicalPlan.GroupBy(sorted, [ col "K"; col "N"; col "V" ], [ "first", agg AggKind.First (col "Id"); "sum", agg AggKind.Sum (col "J") ], None, true),
               [ byK; byN ],
@@ -1160,7 +1160,7 @@ let ``Beyond one batch, a plan gives the same rows without its redundant Sort`` 
               "Distinct Any", distinct [ "K"; "V" ] DistinctKeep.Any, all, [ "Id"; "K"; "N" ], false
               "Distinct Last", distinct [ "K"; "V" ] DistinctKeep.Last, all, [ "Id"; "K"; "N" ], false
               "Distinct None", distinct [ "K"; "N"; "V" ] DistinctKeep.None, all, [ "Id"; "K"; "N" ], false
-              "Limit with an offset", LogicalPlan.Limit(sorted, 1000L, 250_000u), all, [ "Id"; "K"; "N" ], false
+              "Limit with an offset", LogicalPlan.Limit(sorted, 1000L, 60_000u), all, [ "Id"; "K"; "N" ], false
               "WithRowIndex", LogicalPlan.WithRowIndex(sorted, "rn", None), all @ [ asc (col "rn") ], [ "Id"; "rn" ], false
               "Filter, Join Inner, WithRowIndex",
               LogicalPlan.WithRowIndex(
@@ -1196,6 +1196,8 @@ let ``Beyond one batch, a plan gives the same rows without its redundant Sort`` 
                   "Inazuma, one thread", onInazuma (EngineOptions(Threads = 1)) tables
                   "Inazuma, small morsels", onInazuma (EngineOptions(BlockRows = 256, MorselRows = 1024, RowsApart = 7, MostApart = 100)) tables
                   if isJoin then
+                      // The tables are below the rows at which a source is handed a join's tests of its own accord.
+                      "Inazuma, the joins' tests handed to the source", onInazuma (EngineOptions(KeyTestRows = 50_000L)) tables
                       "Inazuma, the left side built", onInazuma (EngineOptions(Build = Nullable JoinSide.Left)) tables
                       "Inazuma, the right side built", onInazuma (EngineOptions(Build = Nullable JoinSide.Right)) tables ]
             let mutable first: (string * (string list * int64 array list)) option = None
