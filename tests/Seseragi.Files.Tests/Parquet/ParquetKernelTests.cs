@@ -726,6 +726,12 @@ public class ParquetKernelTests
                     Rejects(block => block.Copy(2, before + 1, 64, apply: false));
                     Rejects(block => block.Copy(4, 1L << 31, 8, apply: false));
                     Rejects(block => block.Copy(4, uint.MaxValue, 8, apply: false));
+                    Rejects(block => block.Copy(2, before + 1, 17, apply: false)); // over 16 bytes: not the fast path's
+                    Rejects(block => block.Copy(4, before + 1, 8, apply: false));
+                    Rejects(block => block.Copy(4, 0x800000 + before, 8, apply: false)); // what marks a copy as not the fast path's, as an offset
+                    Rejects(block => block.Copy(4, 0x800000 + 8, 64, apply: false));
+                    Rejects(block => { block.Literal(3); block.Copy(1, before + 4, 8, apply: false); }); // right after a short literal
+                    Rejects(block => { block.Literal(7); block.Copy(2, 0, 4, apply: false); });
                     // One byte more than declared, wherever the overrun falls.
                     Rejects(block => block.Copy(2, 1, 64), shortBy: 1);
                     Rejects(block => block.Literal(60), shortBy: 1);
@@ -747,6 +753,166 @@ public class ParquetKernelTests
                         using var destination = new GuardedMemory.Block(block.Plain.Count - shortBy);
                         Assert.Throws<InvalidDataException>(() => SnappyBlock.Decompress(source.GetSpan(), destination.GetSpan()));
                     }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A copy over 16 bytes whose 2-byte offset reaches before the start, by every amount the table's mark for such
+    /// copies could hide (the offset less the mark must not pass for one inside the bytes written).
+    /// </summary>
+    [Fact]
+    public void SnappyBlock_RejectsFarOffsetsOfLongCopies()
+    {
+        var random = new Random(17);
+        foreach (int before in (int[])[0x1100, 0x8100])
+        {
+            foreach (int offset in (int[])[before + 1, 0x8008, 0x9000, 0xFFFF])
+            {
+                if (offset <= before) continue;
+                foreach (int n in (int[])[16, 17, 64])
+                {
+                    var block = new SnappyStream(random);
+                    block.Literal(before);
+                    block.Copy(2, offset, n, apply: false);
+                    block.Fill(300, copies: false);
+                    byte[] encoded = block.Encode(block.Plain.Count);
+                    Assert.Throws<InvalidDataException>(() => SnappyBlock.Decompress(encoded, new byte[block.Plain.Count]));
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Bytes that repeat: every offset from 1 to 17 (16 and 17 repeat nothing within a block) with every length, alone and right after a literal of 1 to 8 bytes
+    /// (up to 7 run straight into the copy), in the fast loop and in the checked tail.
+    /// </summary>
+    [Fact]
+    public void SnappyBlock_RepeatsEveryPeriod_AfterEveryShortLiteral()
+    {
+        var random = new Random(19);
+        foreach (int offset in Enumerable.Range(1, 17))
+        {
+            foreach (int n in Enumerable.Range(1, 64))
+            {
+                foreach (int literal in Enumerable.Range(0, 9))
+                {
+                    foreach (int after in (int[])[0, 90, 600])
+                    {
+                        var block = new SnappyStream(random);
+                        block.Literal(Math.Max(offset, 20));
+                        if (literal > 0) block.Literal(literal);
+                        block.Copy(n is >= 4 and <= 11 && random.Next(2) == 0 ? 1 : random.Next(4) == 0 ? 4 : 2, offset, n);
+                        block.Fill(after, copies: random.Next(2) == 0);
+                        AssertSnappyDecodes(block);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The step that writes furthest in the fast loop (a literal of 1 to 7 bytes run straight into a copy of four
+    /// blocks, or of a repeated word) with every number of bytes after it around the margin: just inside the fast
+    /// loop, just outside it.
+    /// </summary>
+    [Fact]
+    public void SnappyBlock_ShortLiteralThenCopy_AtEveryDistanceFromTheMargin()
+    {
+        var random = new Random(29);
+        foreach (var (kind, offset, n) in ((int, int, int)[])[(4, 20, 1), (2, 20, 17), (2, 20, 64), (2, 20, 8), (1, 20, 11), (2, 3, 64), (2, 9, 57), (2, 8, 64), (2, 1, 1)])
+        {
+            foreach (int literal in (int[])[1, 6, 7, 8])
+            {
+                for (int after = 56; after <= 100; after++)
+                {
+                    var block = new SnappyStream(random);
+                    block.Literal(20);
+                    block.Literal(literal);
+                    block.Copy(kind, offset, n);
+                    block.Literal(after);
+                    AssertSnappyDecodes(block);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies from far back are decoded, not only refused: 2-byte offsets with their top bit set (up to 16 bytes, and
+    /// over 16, which the table marks) and 4-byte offsets past 64 KiB, in the fast loop and in the checked tail.
+    /// </summary>
+    [Fact]
+    public void SnappyBlock_DecodesFarCopies()
+    {
+        var random = new Random(31);
+        foreach (int before in (int[])[0x9000, 0xFFFF, 70_000])
+        {
+            foreach (int after in (int[])[0, 300])
+            {
+                foreach (int n in (int[])[1, 8, 16, 17, 64])
+                {
+                    foreach (var (kind, offset) in ((int, int)[])[(2, 0x8000), (2, 0x8008), (2, 0xFFFF), (4, 0x8008), (4, 0x10001), (4, before)])
+                    {
+                        if (offset > before) continue;
+                        var block = new SnappyStream(random);
+                        block.Literal(before);
+                        block.Copy(kind, offset, n);
+                        block.Literal(3);
+                        block.Copy(kind, offset, n); // right after a short literal
+                        block.Fill(after, copies: false);
+                        AssertSnappyDecodes(block);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Streams of random operations (literals of every class of length, copies of every kind, near and far, short
+    /// periods) decode to what the naive decoder gives, whole and by prefixes; damaged, they are refused or decoded
+    /// without touching memory outside the buffers (guard pages on Linux).
+    /// </summary>
+    [Fact]
+    public void SnappyBlock_DecodesRandomOperations_AndSurvivesTheirDamage()
+    {
+        var random = new Random(23);
+        for (int round = 0; round < 4000; round++)
+        {
+            var block = new SnappyStream(random);
+            int size = random.Next(4) == 0 ? random.Next(200) : random.Next(200, 3000);
+            while (block.Plain.Count < size)
+            {
+                if (block.Plain.Count == 0 || random.Next(5) < 2)
+                {
+                    int length = random.Next(8) switch { < 4 => random.Next(1, 8), 4 or 5 => random.Next(8, 17), 6 => random.Next(17, 61), _ => random.Next(61, 400) };
+                    block.Literal(length, random.Next(6) == 0 ? random.Next(length <= 256 ? 1 : 2, 5) : -1);
+                }
+                else
+                {
+                    int written = block.Plain.Count;
+                    int offset = random.Next(3) switch { 0 => random.Next(1, Math.Min(written, 17) + 1), 1 => random.Next(1, Math.Min(written, 200) + 1), _ => random.Next(1, written + 1) };
+                    int kind = random.Next(8) == 0 ? 4 : offset < 2048 && random.Next(2) == 0 ? 1 : 2;
+                    block.Copy(kind, offset, kind == 1 ? random.Next(4, 12) : random.Next(3) == 0 ? random.Next(17, 65) : random.Next(1, 17));
+                }
+            }
+            AssertSnappyDecodes(block);
+            if (round % 40 == 0) AssertSnappyPrefixes(block);
+
+            byte[] encoded = block.Encode(block.Plain.Count);
+            for (int k = 0; k < 4; k++)
+            {
+                byte[] damaged = [.. encoded];
+                for (int flips = random.Next(1, 4); flips > 0; flips--) damaged[random.Next(damaged.Length)] ^= (byte)(1 << random.Next(8));
+                int cut = random.Next(4) == 0 ? random.Next(damaged.Length + 1) : damaged.Length;
+                using GuardedMemory.Block? source = OperatingSystem.IsLinux() ? GuardedMemory.Block.Copy(damaged.AsSpan(0, cut)) : null;
+                using GuardedMemory.Block? destination = OperatingSystem.IsLinux() ? new GuardedMemory.Block(block.Plain.Count) : null;
+                try
+                {
+                    SnappyBlock.Decompress(source is null ? damaged.AsSpan(0, cut) : source.GetSpan(), destination is null ? new byte[block.Plain.Count] : destination.GetSpan());
+                }
+                catch (InvalidDataException)
+                {
                 }
             }
         }
