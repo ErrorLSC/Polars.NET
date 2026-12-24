@@ -27,7 +27,29 @@ string Show(CompiledQuery q)
     while (s.ReadNextRecordBatch() is { } b) using (b) for (int i = 0; i < b.Length && n < 6; i++, n++) t.AppendJoin(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { StringViewArray a => a.GetString(i), Decimal128Array a => a.GetString(i), DoubleArray a => a.GetValue(i)?.ToString("G10"), UInt32Array a => a.GetValue(i).ToString(), Int32Array a => a.GetValue(i).ToString(), Int64Array a => a.GetValue(i).ToString(), var a => a.Data.DataType.Name })).Append("\n      ");
     return t.ToString();
 }
-void Run(CompiledQuery q) { using var s = q.Execute(); while (s.ReadNextRecordBatch() is { } b) b.Dispose(); }
+// CONSUME: what is done with a result's batches. Unset: each is dropped as it comes; keep: all are held to the end (as a frame collected is);
+// sum: the first 8-byte column of each is added up, then it is dropped (someone reads what was read).
+string consume = Environment.GetEnvironmentVariable("CONSUME") ?? "";
+Dictionary<int, int> sizes = []; int offsets = 0; bool printed = false;
+void Run(CompiledQuery q)
+{
+    using var s = q.Execute();
+    List<RecordBatch> kept = [];
+    long sum = 0;
+    while (s.ReadNextRecordBatch() is { } b)
+    {
+        if (consume == "keep") { kept.Add(b); continue; }
+        if (consume == "sizes") { sizes[b.Length] = sizes.GetValueOrDefault(b.Length) + 1; offsets += b.ColumnCount > 0 && b.Column(0).Data.Offset != 0 ? 1 : 0; }
+        if (consume == "sum")
+            for (int c = 0; c < b.ColumnCount; c++)
+                if (b.Column(c) is Int64Array a) { foreach (long v in a.Values) sum += v; break; }
+        b.Dispose();
+    }
+    foreach (RecordBatch b in kept) b.Dispose();
+    if (consume == "sizes" && !printed) { printed = true; Console.WriteLine($"  batches (rows x count): {string.Join(", ", sizes.OrderByDescending(static p => p.Value).Take(6).Select(static p => $"{p.Key} x {p.Value}"))}; with an offset: {offsets}"); }
+    sizes.Clear(); offsets = 0;
+    GC.KeepAlive(sum);
+}
 void Case(string name, LogicalPlan p, MemoryBatchSource src, long rows, bool show = false) => CaseOf(name, p, [src], rows, show);
 void CaseOf(string name, LogicalPlan p, MemoryBatchSource[] sources, long rows, bool show = false)
 {
@@ -221,6 +243,21 @@ else if (args[1] is "ord")
     // the writer checking it. Each plan with its Sort (the optimizer not told of the order) and without (the source read with the order checked, or trusted),
     // from the file and from memory; then what the check alone costs a read, the key among the columns read or not.
     string sorted = Path.Combine(data, "lineitem-sorted.parquet");
+    // ROW_GROUPS=<rows>: the same table written again in row groups of that many rows, and read; FILE=<path>: another file read (the cases of rows alone).
+    if (Environment.GetEnvironmentVariable("ROW_GROUPS") is { } groups)
+    {
+        string again = Path.Combine(data, $"lineitem-groups-{groups}.parquet");
+        if (!File.Exists(again))
+        {
+            using ParquetFile whole = ParquetFile.Open(sorted);
+            using ParquetReader all = whole.OpenReader();
+            List<RecordBatch> rows = [.. all.ReadBatches()];
+            ParquetWriter.Write(again, rows[0].Schema, rows, new ParquetWriteOptions { RowGroupRows = int.Parse(groups) });
+            rows.ForEach(static b => b.Dispose());
+        }
+        sorted = again;
+    }
+    if (Environment.GetEnvironmentVariable("FILE") is { } other) sorted = other;
     List<RecordBatch> bs;
     using (ParquetFile file = ParquetFile.Open(Path.Combine(Environment.GetEnvironmentVariable("TPCH_DATA"), "lineitem.parquet")))
     using (ParquetReader reader = file.OpenReader()) bs = [.. reader.ReadBatches()];
