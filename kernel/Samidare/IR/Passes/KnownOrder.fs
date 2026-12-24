@@ -13,6 +13,10 @@ type internal OrderFacts =
         StableSorts: bool
         /// A hypothesis, for counting only: a join that states no order keeps its left input's all the same.
         UnorderedJoinsKeepLeft: bool
+        /// What whoever runs the plan says of a node that states no order: that, as it runs it, the node's rows come in the
+        /// order one that maintains order would give (a Join merged of its inputs: the left's; a GroupBy of rows in the
+        /// order of its keys, grouped as they come: that of its keys). Never true for the optimizer, which runs nothing.
+        KeepsOrder: LogicalPlan -> bool
     }
 
 /// The order a plan's rows are known to have: the counterpart, from the leaves up, of what GroupOrderRelaxation
@@ -28,8 +32,9 @@ type internal OrderFacts =
 /// - WithRowIndex: the input's, then the index.
 /// - Sort: its keys, then (it is stable) the input's order among the rows they tie. A key the input is known to hold
 ///   no null in holds none after it.
-/// - Join that maintains order, all kinds but Full: the left's (a left row's matches stand together).
-/// - GroupBy that maintains order: the leading keys of the input's order that are grouping keys (groups come in the
+/// - Join that maintains order, all kinds but Full: the left's (a left row's matches stand together). So one of the
+///   kinds a merge does (Inner, Left, Semi, Anti) that is said to keep it (OrderFacts.KeepsOrder).
+/// - GroupBy that maintains order, or is said to keep it: the leading keys of the input's order that are grouping keys (groups come in the
 ///   order their keys first appear).
 /// - Everything else: none.
 /// To be derived on a plan after GroupOrderRelaxation, which decides what maintains order.
@@ -194,11 +199,11 @@ module internal KnownOrder =
                 keys |> List.takeWhile Option.isSome |> List.map Option.get |> distinctColumns
 
         | LogicalPlan.Join(left, _, _, _, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti | JoinKind.Cross as how), _, _, _, maintainOrder) when
-            maintainOrder || (facts.UnorderedJoinsKeepLeft && how <> JoinKind.Cross)
+            maintainOrder || (how <> JoinKind.Cross && (facts.UnorderedJoinsKeepLeft || facts.KeepsOrder plan))
             ->
             ofPlan left
 
-        | LogicalPlan.GroupBy(input, keys, aggs, _, true) ->
+        | LogicalPlan.GroupBy(input, keys, aggs, _, maintainOrder) when maintainOrder || facts.KeepsOrder plan ->
             let aggregated = aggs |> List.map fst |> HashSet
             let carriedAs column =
                 keys
@@ -270,7 +275,7 @@ module internal KnownOrder =
     let dropRedundantSortsLeaning (stableSorts: bool) (sourceOrder: LogicalPlanSource -> ColumnOrder list) (plan: LogicalPlan) : LogicalPlan * int list =
         if not (holdsSort plan) then plan, []
         else
-            let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false }
+            let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false; KeepsOrder = fun _ -> false }
             let said = { alone with SourceOrder = sourceOrder }
             let leaned = SortedSet<int>()
             // From the leaves up: the order beneath a Sort is derived on inputs that hold no redundant Sort any more; one
@@ -317,6 +322,121 @@ module internal KnownOrder =
     let columnsOf (exprs: ScalarExpr list) : string list option =
         let names = exprs |> List.map copiedColumn
         if names |> List.forall Option.isSome then Some(names |> List.map Option.get) else None
+
+    /// The column a join key reads, where the key is in the order of that column's values, null where it is null: the
+    /// column itself, or it under an alias, or cast to an integer type that holds every value of its own (an integer
+    /// column beside a wider one, as a SQL comparison writes it). `schema` is the key's input's. None for any other key.
+    let rec keyColumn (schema: LogicalSchema) (key: ScalarExpr) : string option =
+        match key with
+        | ScalarExpr.Column name -> Some name
+        | ScalarExpr.Alias(inner, _) -> keyColumn schema inner
+        | ScalarExpr.Cast(inner, LogicalType.Arrow(:? Apache.Arrow.Types.IntegerType as target), _) ->
+            match SchemaInference.inferScalarType schema inner with
+            | LogicalType.Arrow(:? Apache.Arrow.Types.IntegerType as source) when FilterShapes.castKeepsValues source target -> keyColumn schema inner
+            | _ -> None
+        | _ -> None
+
+    /// `keyColumn` of every key, when each has one.
+    let keyColumns (schema: LogicalSchema) (keys: ScalarExpr list) : string list option =
+        let names = keys |> List.map (keyColumn schema)
+        if names |> List.forall Option.isSome then Some(names |> List.map Option.get) else None
+
+    /// Classes put together where they share a column.
+    let private united (classes: Set<string> list) : Set<string> list =
+        let add (merged: Set<string> list) (next: Set<string>) =
+            let touching, apart = merged |> List.partition (fun c -> not (Set.intersect c next).IsEmpty)
+            Set.unionMany (next :: touching) :: apart
+        classes |> List.fold add []
+
+    /// Classes under the names a node gives their columns (`carriedAs`: every output column that holds an input
+    /// column); what is left of a class with fewer than two columns says nothing.
+    let private carriedClasses (carriedAs: string -> string list) (classes: Set<string> list) : Set<string> list =
+        classes |> List.map (fun c -> c |> Seq.collect carriedAs |> Set.ofSeq) |> List.filter (fun c -> c.Count > 1) |> united
+
+    /// The output columns of `plan` known to hold equal values in every row, none of them null, as classes of two
+    /// columns or more: the pairs of key columns (`keyColumn`: equal as numbers where their types differ) of the
+    /// Inner joins beneath that match no null with a null, carried by the nodes that carry an order as it is and
+    /// by Sort and any Distinct; a Left, Semi or Anti join carries its left input's, an Inner one both inputs'.
+    /// Whatever else a node is, nothing is said. A row order by one column of a class is one by any other
+    /// (`inTermsOf`): that is what it is for, whichever way the joins are run.
+    let rec equalColumns (plan: LogicalPlan) : Set<string> list =
+        match plan with
+        | LogicalPlan.Filter(input, _)
+        | LogicalPlan.Limit(input, _, _)
+        | LogicalPlan.SkipLast(input, _)
+        | LogicalPlan.Shared(_, input)
+        | LogicalPlan.Sort(input, _)
+        | LogicalPlan.Distinct(input, _, _, _) -> equalColumns input
+
+        | LogicalPlan.Project(input, projections) when namesOnce projections && projections |> List.forall (snd >> isInPlace false) ->
+            let carriedAs column = projections |> List.choose (fun (name, expr) -> if copiedColumn expr = Some column then Some name else None)
+            carriedClasses carriedAs (equalColumns input)
+
+        | LogicalPlan.WithColumns(input, columns) when namesOnce columns && columns |> List.forall (snd >> isInPlace false) ->
+            let written = columns |> List.map fst |> HashSet
+            let carriedAs column =
+                (if written.Contains column then [] else [ column ])
+                @ (columns |> List.choose (fun (name, expr) -> if copiedColumn expr = Some column then Some name else None))
+            carriedClasses carriedAs (equalColumns input)
+
+        | LogicalPlan.Rename(input, existing, renamed) ->
+            let names = Dictionary<string, string>()
+            for from, into in List.zip existing renamed do
+                names.[from] <- into
+            let taken = HashSet<string>(names.Values)
+            let carriedAs column =
+                match names.TryGetValue column with
+                | true, name -> [ name ]
+                | _ -> if taken.Contains column then [] else [ column ]
+            // Two columns left with one name: which of them a name means is not said.
+            let once = (SchemaInference.inferPlanSchema plan).ColumnNames |> Seq.countBy id |> Seq.forall (fun (_, count) -> count = 1)
+            if once then carriedClasses carriedAs (equalColumns input) else []
+
+        | LogicalPlan.Join(left, _, _, _, (JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) -> equalColumns left
+
+        | LogicalPlan.Join(left, right, leftOn, rightOn, JoinKind.Inner, suffix, coalesce, nullsEqual, _) ->
+            let leftSchema, rightSchema = SchemaInference.inferPlanSchema left, SchemaInference.inferPlanSchema right
+            let leftNames = HashSet<string>(leftSchema.ColumnNames)
+            let merged = SchemaInference.coalescedRightKeys JoinKind.Inner coalesce leftOn rightOn
+            // The right side's columns under the names the join gives them (SchemaInference): none for a key that is one with the left's.
+            let ofRight column =
+                if merged.Contains column then []
+                elif leftNames.Contains column then [ column + defaultArg suffix Kaminari.Samidare.LinqConstants.DefaultRightSuffix ]
+                else [ column ]
+            let pairs =
+                if nullsEqual || leftOn.Length <> rightOn.Length then []
+                else
+                    List.zip leftOn rightOn
+                    |> List.choose (fun (l, r) ->
+                        match keyColumn leftSchema l, keyColumn rightSchema r |> Option.map ofRight with
+                        | Some leftKey, Some [ rightKey ] -> Some(Set.ofList [ leftKey; rightKey ])
+                        | _ -> None)
+                    |> List.filter (fun pair -> pair.Count > 1)
+            let names = (SchemaInference.inferPlanSchema plan).ColumnNames |> Seq.countBy id |> Seq.forall (fun (_, count) -> count = 1)
+            if names then united (equalColumns left @ carriedClasses ofRight (equalColumns right) @ pairs) else []
+
+        | _ -> []
+
+    /// A known order with its columns named as `keys` name them, where a column that is no key is known to equal one
+    /// (`classes`: `equalColumns` of the plan the order is of): rows in the order of a column are in the order of every
+    /// column equal to it, and one that equals a column before it orders nothing more.
+    let inTermsOf (keys: string list) (classes: Set<string> list) (known: ColumnOrder list) : ColumnOrder list =
+        if classes.IsEmpty then known
+        else
+            let wanted = HashSet<string>(keys)
+            let named = HashSet<string>()
+            known
+            |> List.map (fun order ->
+                let other =
+                    if wanted.Contains order.Column then None
+                    else
+                        classes
+                        |> List.tryFind (fun c -> c.Contains order.Column)
+                        |> Option.bind (fun c -> keys |> List.tryFind (fun k -> c.Contains k && not (named.Contains k)))
+                let name = defaultArg other order.Column
+                named.Add name |> ignore
+                { order with Column = name })
+            |> distinctColumns
 
     /// The keys a merge of a join's inputs reads them by, in the order it reads them; empty when the inputs' orders do
     /// not pair. `leftKeys` and `rightKeys` are the join's key columns, pair by pair as written; `leftKnown` and
@@ -473,4 +593,5 @@ module internal KnownOrder =
             SourceOrder = sourceOrder
             StableSorts = not Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
             UnorderedJoinsKeepLeft = unorderedJoinsKeepLeft
+            KeepsOrder = fun _ -> false
         }

@@ -382,15 +382,30 @@ type SampledStatistics =
 /// see IrOps). An engine that leans on an order has the source it comes from check it as it reads.
 [<Sealed>]
 type internal RowOrders(sources: SourceBinding array) =
+    // The nodes themselves: equal plans are not one node.
+    let kept = System.Collections.Generic.HashSet<LogicalPlan>(HashIdentity.Reference)
+
     let facts =
         {
             SourceOrder = KnownOrder.saidBy sources
             StableSorts = not Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
             UnorderedJoinsKeepLeft = false
+            KeepsOrder = kept.Contains
         }
 
-    /// The facts without what the sources say: what the plan alone tells.
+    /// The facts without what the sources say: what the plan alone tells (and what `Keeps` was told).
     let alone = { facts with SourceOrder = fun _ -> [] }
+
+    /// Tells that `node`, which states no order, gives its rows in the one it would state if it maintained order, as
+    /// the caller runs it (a Join it merges of its inputs; a GroupBy it groups as the rows come, in the order of its
+    /// keys): what `Of` and `Merge` say of the nodes above it follows. The node itself is meant, not one equal to it,
+    /// and only once it is certain to be run so: an order said of rows that do not come in it gives wrong rows.
+    member _.Keeps(node: LogicalPlan) : unit = kept.Add node |> ignore
+
+    /// The column of `input` a join key of it is in the order of (KnownOrder.keyColumn: the column, or it cast to a
+    /// wider integer type); null for any other key.
+    member _.KeyColumn(input: LogicalPlan, key: ScalarExpr) : string =
+        KnownOrder.keyColumn (SchemaInference.inferPlanSchema input) key |> Option.toObj
 
     /// The columns the rows of `plan` are sorted by, the first one first; empty when no order is known.
     member _.Of(plan: LogicalPlan) : ColumnOrder list = KnownOrder.ofPlan facts plan
@@ -403,8 +418,10 @@ type internal RowOrders(sources: SourceBinding array) =
         | _ -> -1
 
     /// The keys a merge of the inputs of `join` reads them by, in the order it reads them; empty when the node is not
-    /// one to merge. It is when it is a Join of kind Inner, Left, Semi or Anti whose keys are all columns, with both
-    /// inputs known to come in the same order of the same pairs of keys (KnownOrder.mergeKeys, over `Of` each input).
+    /// one to merge. It is when it is a Join of kind Inner, Left, Semi or Anti whose keys are all columns (or columns
+    /// cast to wider integers: KnownOrder.keyColumn, which the keys are named by), with both inputs known to come in the
+    /// same order of the same pairs of keys (KnownOrder.mergeKeys, over `Of` each input, a column of an order read as
+    /// the key it is known to equal: KnownOrder.equalColumns).
     ///
     /// With them, for each input, the slot of the source whose said order the pairing leans on, to be read with it
     /// checked by whoever merges; -1 where the input's plan alone gives the order (a Sort of its own), and for both
@@ -415,21 +432,25 @@ type internal RowOrders(sources: SourceBinding array) =
         rightSlot <- -1
         match join with
         | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) when not leftOn.IsEmpty ->
-            match KnownOrder.columnsOf leftOn, KnownOrder.columnsOf rightOn with
+            match KnownOrder.keyColumns (SchemaInference.inferPlanSchema left) leftOn, KnownOrder.keyColumns (SchemaInference.inferPlanSchema right) rightOn with
             | Some leftKeys, Some rightKeys ->
-                let leftKnown, rightKnown = this.Of left, this.Of right
+                // Each side's order, and what its plan alone gives of it, in the names of the join's keys.
+                let named (side: LogicalPlan) (sideKeys: string list) =
+                    let classes = KnownOrder.equalColumns side
+                    KnownOrder.inTermsOf sideKeys classes (this.Of side), KnownOrder.inTermsOf sideKeys classes (KnownOrder.ofPlan alone side)
+                let (leftKnown, leftAlone), (rightKnown, rightAlone) = named left leftKeys, named right rightKeys
                 let keys = KnownOrder.mergeKeys leftKeys rightKeys leftKnown rightKnown
                 // The source a side's order is leaned on: none (-1) when the side's plan gives the keys' order with no
                 // source saying one; ValueNone when it takes a source's say and none is found.
-                let leanedOn (side: LogicalPlan) (known: ColumnOrder list) : int voption =
-                    if List.truncate keys.Length (KnownOrder.ofPlan alone side) = List.truncate keys.Length known then ValueSome -1
+                let leanedOn (side: LogicalPlan) (known: ColumnOrder list) (byPlan: ColumnOrder list) : int voption =
+                    if List.truncate keys.Length byPlan = List.truncate keys.Length known then ValueSome -1
                     else
                         match this.Source side with
                         | -1 -> ValueNone
                         | slot -> ValueSome slot
                 if keys.IsEmpty then [||]
                 else
-                    match leanedOn left leftKnown, leanedOn right rightKnown with
+                    match leanedOn left leftKnown leftAlone, leanedOn right rightKnown rightAlone with
                     | ValueSome leftLeaned, ValueSome rightLeaned ->
                         leftSlot <- leftLeaned
                         rightSlot <- rightLeaned
