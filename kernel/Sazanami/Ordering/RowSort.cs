@@ -274,7 +274,7 @@ internal static unsafe class RowSort
     }
 
     /// <summary>Some rows of a key, which holds the key's memory until it is disposed.</summary>
-    private static IArrowArray Slice(IArrowArray key, int start, int end) => ArrowArrayFactory.BuildArray(key.Data.SliceShared(start, end - start));
+    private static IArrowArray Slice(IArrowArray key, int start, int end) => ArrowBatches.SliceShared(key, start, end - start);
 
     private static void Each(int rows, int threads, Action<int, int> body) =>
         WorkGroup.For(0, (int)(((long)rows + ChunkRows - 1) / ChunkRows), threads, c => body(c * ChunkRows, (int)Math.Min(rows, (c + 1L) * ChunkRows)));

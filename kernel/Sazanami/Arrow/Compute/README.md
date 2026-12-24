@@ -27,6 +27,7 @@ between Arrow types or a size estimate of your own.
 | The fields of a schema picked by name, in that order | `ArrowProjection.Select` |
 | A field below a struct column, down a path of names (a filter's argument) | `ArrowProjection.Below` |
 | A batch's first rows, without copying | `ArrowBatches.Head` |
+| Some rows of arrays as a batch of its own that shares their memory; whether such a slice keeps that memory alive | `ArrowBatches.SliceShared` / `ArrowBatches.HoldsItsMemory` |
 
 ## Results and ownership
 
