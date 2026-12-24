@@ -537,6 +537,16 @@ public sealed class ParquetSortingVerifyTests
         Assert.Equal("", Order(null, whole, whole));
         Assert.Equal("", Order(new ParquetDatasetOptions { Schema = AB }, whole));
         Assert.Equal("", Order(new ParquetDatasetOptions { CaseInsensitiveNames = true }, whole));
+        // Given columns with the footer at hand all the same (a file listed with its metadata).
+        var listed = new MemoryFileStore();
+        listed.Add("d/0.parquet", whole);
+        using (var parquet = ParquetFile.Open(whole))
+        {
+            using var own = ParquetDataset.Open([new ParquetDatasetFile("d/0.parquet", Metadata: parquet.Metadata)], new ParquetDatasetOptions { Store = listed });
+            Assert.Equal("a ASC NULLS LAST, b DESC NULLS FIRST", string.Join(", ", own.CheckedOrder));
+            using var given = ParquetDataset.Open([new ParquetDatasetFile("d/0.parquet", Metadata: parquet.Metadata)], new ParquetDatasetOptions { Store = listed, Schema = AB });
+            Assert.Equal("", string.Join(", ", given.CheckedOrder));
+        }
         // A key the check does not read ends the order (INT96 values have none), also where it is so in a later row group alone.
         var schema = new Apache.Arrow.Schema(
             [new Field("a", Int64Type.Default, true), new Field("t", new TimestampType(TimeUnit.Microsecond, "UTC"), true), new Field("c", Int64Type.Default, true)], null);

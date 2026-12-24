@@ -64,7 +64,7 @@ type InazumaEngine() =
                     batches
                     |> Array.mapi (fun slot b ->
                         let order = if slot < said.Length then said[slot] |> List.map (fun (column, key) -> struct (column, key)) |> Array.ofList else [||]
-                        SourceBinding.Table(MemoryBatchSource("table", b.Schema, [| b |], order)))
+                        SourceBinding.Table(MemoryBatchSource("table", b.Schema, [| b |], order, DeclaredOrder.Check)))
                 let query = CompiledQuery.Create(plan, tables, null, inOrder)
                 use stream = query.Execute()
                 let rec rows () =

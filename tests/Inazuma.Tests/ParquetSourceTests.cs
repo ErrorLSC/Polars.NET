@@ -51,7 +51,7 @@ public sealed class ParquetSourceTests : IDisposable
             using ParquetWriter writer = ParquetWriter.Create(Path.Combine(folder, $"{f:000}.parquet"), batches[0].Schema, options);
             foreach (RecordBatch batch in some) writer.Write(batch);
         }
-        return ParquetBatchSource.Open(folder);
+        return ParquetBatchSource.Open(folder, declaredOrder: DeclaredOrder.Check); // what these tests are of; not the default
     }
 
     private static List<object?[]> Run(LogicalPlan plan, IBatchSource[] sources, int threads, EngineOptions? options = null)
@@ -470,8 +470,9 @@ public sealed class ParquetSourceTests : IDisposable
             Assert.Empty(nothing);
             Assert.Contains("Sort", IrOps.Format(sorting));
             Assert.Equal(Lines(Run(sorted, [memory], threads)), Lines(RunInOrder(sorting, nothing, ignoring, threads)));
-            // Trusted, it is leaned on and nothing checks it: the rows as the file has them, which is not what the query asked for.
-            ParquetBatchSource trusting = ParquetBatchSource.Open(folder, declaredOrder: DeclaredOrder.Trust);
+            // Trusted, as a table is unless said otherwise, it is leaned on and nothing checks it: the rows as the file has them, which is
+            // not what the query asked for.
+            ParquetBatchSource trusting = ParquetBatchSource.Open(folder);
             Assert.Equal("I asc nulls last", Said(trusting));
             var (unsorted, trusted) = Optimized(sorted, trusting);
             Assert.Equal([0], trusted);

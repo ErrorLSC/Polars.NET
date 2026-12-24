@@ -67,7 +67,7 @@ public class MemoryBatchSourceTests
             foreach (var (table, holds) in ((List<RecordBatch>, bool)[])[(batches, true), (others, false)])
             {
                 Kaminari.Samidare.Sql.SqlCatalog catalog = new();
-                catalog.Register("t", new MemoryBatchSource("t", table[0].Schema, table, [("I", new SortKey())]));
+                catalog.Register("t", new MemoryBatchSource("t", table[0].Schema, table, [("I", new SortKey())], DeclaredOrder.Check));
                 var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new Backend(), "select I, L from t where L is not null order by I nulls last");
                 Assert.DoesNotContain("Sort", IrOps.Format(plan));
                 Assert.Equal([0], inOrder);
@@ -96,7 +96,7 @@ public class MemoryBatchSourceTests
         try
         {
             (string, SortKey)[] order = [("I", new SortKey()), ("T", new SortKey(Descending: false, NullsFirst: true))];
-            MemoryBatchSource source = new("rows", batches[0].Schema, batches, order);
+            MemoryBatchSource source = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Check);
             Assert.Equal([("I", false, true), ("T", false, false)], source.RowOrder.Select(static o => (o.Column, o.Descending, o.NullsLast.Value)));
             LogicalPlan sorted = LogicalPlan.NewSort(PlanTests.Scan(), ListModule.OfArray([new SortOrder(PlanTests.Col("I"), false, true), new SortOrder(PlanTests.Col("T"), false, false)]));
             var (plan, leaned) = LogicalOptimizer.optimizeCompleteInOrder(false, false, [SourceBinding.NewTable(source)], sorted);
@@ -114,8 +114,8 @@ public class MemoryBatchSourceTests
             LogicalPlan few = LogicalPlan.NewLimit(plan, 0, 5);
             Assert.Throws<InvalidDataException>(() => Tables.Run(few, source, inOrder: [.. leaned]));
 
-            // Trusted, the order is leaned on and not checked: the rows as they are. Ignored, none is said, and the Sort stays.
-            MemoryBatchSource trusting = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Trust), ignoring = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Ignore);
+            // Trusted (unless said otherwise it is), the order is leaned on and not checked: the rows as they are. Ignored, none is said, and the Sort stays.
+            MemoryBatchSource trusting = new("rows", batches[0].Schema, batches, order), ignoring = new("rows", batches[0].Schema, batches, order, DeclaredOrder.Ignore);
             Assert.Equal(2, trusting.RowOrder.Length);
             Assert.Equal(3000, Tables.Run(plan, trusting, inOrder: [.. leaned]).Count);
             Assert.Empty(ignoring.RowOrder);

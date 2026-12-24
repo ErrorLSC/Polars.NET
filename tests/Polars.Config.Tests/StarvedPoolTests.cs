@@ -1104,7 +1104,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () =>
                 {
                     using ParquetDataset dataset = ParquetDataset.Open(folder);
-                    Kaminari.Inazuma.Files.ParquetBatchSource files = new("rows", dataset);
+                    Kaminari.Inazuma.Files.ParquetBatchSource files = new("rows", dataset, DeclaredOrder.Check);
                     LogicalPlan sorted = LogicalPlan.NewSort(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema), ListModule.OfSeq([new SortOrder(ScalarExpr.NewColumn("id"), false, true)]));
                     LogicalPlan names = LogicalPlan.NewProject(sorted, ListModule.OfSeq([Tuple.Create("name", ScalarExpr.NewColumn("name"))]));
                     SourceBinding[] sources = [SourceBinding.NewTable(files)];

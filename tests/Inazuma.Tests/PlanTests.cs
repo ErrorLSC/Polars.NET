@@ -40,12 +40,12 @@ public sealed partial class PlanTests
     /// <summary>A table of <see cref="Row"/>s without any.</summary>
     internal static readonly MemoryBatchSource NoRows = new("rows", new Schema([.. Tables.Schema.Fields.Select(static f => new Field(f.Name, ((LogicalType.Arrow)f.DataType).arrowType, true))], null), []);
 
-    internal static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run, IReadOnlyList<(string Column, SortKey Order)>? order = null)
+    internal static T WithRows<T>(Random random, Row[] rows, Func<IBatchSource, T> run, IReadOnlyList<(string Column, SortKey Order)>? order = null, DeclaredOrder declaredOrder = DeclaredOrder.Check)
     {
         List<RecordBatch> batches = Tables.Batches(random, rows);
         try
         {
-            return run(new MemoryBatchSource("rows", batches[0].Schema, batches, order));
+            return run(new MemoryBatchSource("rows", batches[0].Schema, batches, order, declaredOrder));
         }
         finally
         {
@@ -155,7 +155,7 @@ public sealed partial class PlanTests
     public void RandomPlans_GiveWhatTheModelGives()
     {
         List<string> wrong = [];
-        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0, takenOut = 0, inOrderReads = 0, refused = 0, believed = 0;
+        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0, takenOut = 0, inOrderReads = 0, refused = 0, believed = 0, trustedWrongly = 0;
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         // INAZUMA_ROUNDS=from-to runs other rounds than the first thousand: a step's 20000 as shards side by side (the /step skill).
         int[] rounds = [.. (Environment.GetEnvironmentVariable("INAZUMA_ROUNDS") ?? "0-1000").Split('-').Select(int.Parse)];
@@ -171,6 +171,8 @@ public sealed partial class PlanTests
             (ScalarExpr, bool, bool)[] saidKeys = [.. said.Select(static k => (Col(k.Column), k.Order.Descending, !k.Order.NullsFirst))];
             Comparer<Row> bySaid = Comparer<Row>.Create((x, y) => Order([.. said.Select(k => Start([x]).Rows[0][System.Array.IndexOf(names, k.Column)])], [.. said.Select(k => Start([y]).Rows[0][System.Array.IndexOf(names, k.Column)])], saidKeys));
             if (said.Length > 0 && orders.Next(4) != 0) rows = [.. rows.Order(bySaid)];
+            // A source checks what it says, or (a third of those that say something) is trusted: then nothing fails, whatever the rows.
+            DeclaredOrder way = said.Length > 0 && orders.Next(3) == 0 ? DeclaredOrder.Trust : DeclaredOrder.Check;
             bool holds = rows.Zip(rows.Skip(1)).All(pair => bySaid.Compare(pair.First, pair.Second) <= 0);
             s_start = Start(rows);
             var (plan, model) = (Scan(), s_start);
@@ -189,7 +191,7 @@ public sealed partial class PlanTests
             }
             EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
             options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 }, MostApart = random.Next(3) switch { 0 => 0, 1 => 100, _ => 1 << 21 }, Build = random.Next(3) switch { 0 => JoinSide.Left, 1 => JoinSide.Right, _ => null } };
-            string What() => $"round {round}, {options}{(said.Length > 0 ? $", the source says {string.Join(", ", said)}{(holds ? "" : ", which is wrong")}" : "")}\n{IrOps.Format(plan)}";
+            string What() => $"round {round}, {options}{(said.Length > 0 ? $", the source says {string.Join(", ", said)}{(holds ? "" : ", which is wrong")}{(way == DeclaredOrder.Trust ? ", trusted" : "")}" : "")}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
             FSharpList<int> leaned = FSharpList<int>.Empty;
             int opened = 0;
@@ -215,10 +217,10 @@ public sealed partial class PlanTests
                         opened = tested.Opened;
                         Assert.Equal(leaned.IsEmpty ? 0 : tested.Opened, tested.OpenedInOrder);
                     }
-                }, said);
+                }, said, way);
             }
             // A plan that leans on an order the rows do not come in fails by the first read of them, naming the row.
-            catch (InvalidDataException e) when (!leaned.IsEmpty && !holds && e.Message.Contains("of 'rows' sorts before the row above it by '"))
+            catch (InvalidDataException e) when (!leaned.IsEmpty && !holds && way == DeclaredOrder.Check && e.Message.Contains("of 'rows' sorts before the row above it by '"))
             {
                 refused++;
                 continue;
@@ -232,6 +234,12 @@ public sealed partial class PlanTests
             {
                 takenOut++;
                 inOrderReads += opened;
+                if (!holds && way == DeclaredOrder.Trust)
+                {
+                    // Rows of a plan that sorted nothing: not the model's, and no one's to tell.
+                    trustedWrongly++;
+                    continue;
+                }
                 if (!holds && opened > 0)
                 {
                     wrong.Add($"the source was read for a plan that leans on its order, and nothing failed\n{What()}");
@@ -245,8 +253,8 @@ public sealed partial class PlanTests
         Assert.True(compared > 50_000, $"only {compared} rows were compared");
         Assert.True(handed > 20 && leftOut > 1000, $"sources were handed {handed} tests of rows and left {leftOut} rows out");
         Assert.True(filtered > 20 && besideFilters > 5, $"sources took {filtered} filters, and were handed {besideFilters} tests of rows in the runs with one");
-        Assert.True(takenOut > 60 && inOrderReads > 60 && refused > 15 && believed > 10,
-            $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter");
+        Assert.True(takenOut > 50 && inOrderReads > 50 && refused > 10 && believed > 10 && trustedWrongly > 3,
+            $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter, {trustedWrongly} were trusted");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
     }
 
