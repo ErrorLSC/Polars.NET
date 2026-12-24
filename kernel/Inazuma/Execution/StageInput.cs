@@ -158,14 +158,13 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
     {
         ScalarExpr? asked = pipeline.Filter;
         List<IRowTest> tests = [];
-        bool listed = false; // keys are asked for one by one
         // Down the way of its rows, as far as one left out here is not missed: which of the registers there are columns of the source.
         Dictionary<int, SourceColumn> known = pipeline.Columns.ToDictionary(static c => c.Register);
         if (!pipeline.Columns.Any(static c => c.Ordinal == SourceColumn.RowNumber)) Walk();
-        // A source decodes a test's columns for every row before anything else. Beside a filter of the plan or a list of keys, which leave
-        // few rows, that is more to decode, not less; and a source of few rows is read in fewer pieces with a test than without one.
+        // A source of few rows is read in fewer pieces with a test than without one. Beside a filter of the plan, or keys asked for one by
+        // one, the tests are handed in too: a source reads their columns after those of its filter, for the rows that keeps.
         // (The rows are asked for only where there is a test: a source may have to read for them.)
-        if (tests.Count > 0 && (pipeline.Filter is not null || listed || pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < keyTestRows)) tests.Clear();
+        if (tests.Count > 0 && pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < keyTestRows) tests.Clear();
         return (asked, tests);
 
         void Walk()
@@ -211,18 +210,20 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
                 values = to - from + 1;
                 inRange = from >= least && to <= greatest;
             }
+            // Every number between the least key and the greatest is one, and the source has no other: no row that has a key is left out by
+            // it (those without one are, by the join alone), and there is nothing to say, nor a test to hand in.
+            bool whole = table.Distinct == greatest - least + 1;
+            if (inRange && whole) return true;
             // Beside a filter of the plan the key column would be decoded for every row, not for those the filter leaves: only worth it for
             // whole parts of the file left out.
             if (pipeline.Filter is { } own && !ScalarExprOps.collectColumns(own).Contains(column.Name) && 4 * (greatest - least) > values) return false;
             if (2 * (Int128)table.Distinct < values && table.FewKeys(MostKeys) is { } few && few.Select(k => Literal(k, column.Type)?.value).ToArray() is var list && !list.Contains(null))
             {
-                bool taken = Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
-                listed |= taken;
-                return taken;
+                return Ask(ScalarExpr.NewInList(key, InListSource.NewLiterals(ListModule.OfArray(list!)), false, false));
             }
+            // Within the range, with gaps in it: the range says nothing.
+            if (inRange) return false;
             // Every number between the least key and the greatest is one: the range says all there is to say.
-            bool whole = table.Distinct == greatest - least + 1;
-            if (inRange) return whole;
             if (Literal(least, column.Type) is not { } first || Literal(greatest, column.Type) is not { } last) return false;
             return Ask(ScalarExpr.NewBinary(BinaryOp.And, ScalarExpr.NewBinary(BinaryOp.GtEq, key, first), ScalarExpr.NewBinary(BinaryOp.LtEq, key, last))) && whole;
         }

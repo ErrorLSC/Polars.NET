@@ -119,14 +119,17 @@ public sealed class ParquetSourceTests : IDisposable
         Row[] rows = [.. Enumerable.Range(0, 30_000).Select(i => Tables.Random(random, 0.05) with { I = i, L = random.Next(20) == 0 ? null : random.Next(6000), T = $"key {random.Next(6000)}" })];
         Row[] few = [.. Enumerable.Range(0, 400).Select(i => Tables.Random(random, 0.05) with { I = i, L = i == 9 ? null : random.Next(6000), T = i == 11 ? null : $"key {random.Next(6000)}" })];
         Row[] many = [.. Enumerable.Range(0, 9000).Select(i => Tables.Random(random, 0) with { I = i, L = 1000 + i % 4500 * 2 })]; // more keys than are asked for one by one, with gaps
-        List<RecordBatch> batches = Batches(rows), fewBatches = Batches(few), manyBatches = Batches(many);
+        Row[] quarter = [.. Enumerable.Range(0, 1500).Select(i => Tables.Random(random, 0) with { I = i, L = random.Next(6000) })]; // keys asked for one by one, of a quarter of the rows
+        List<RecordBatch> batches = Batches(rows), fewBatches = Batches(few), manyBatches = Batches(many), quarterBatches = Batches(quarter);
         try
         {
-            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches), large = new("many", manyBatches[0].Schema, manyBatches);
+            MemoryBatchSource memory = new("rows", batches[0].Schema, batches), small = new("few", fewBatches[0].Schema, fewBatches), large = new("many", manyBatches[0].Schema, manyBatches), listed = new("quarter", quarterBatches[0].Schema, quarterBatches);
             ParquetBatchSource files = Write($"joined-{pageIndex}", batches, 3, new ParquetWriteOptions { RowGroupRows = 4000, DataPageRows = 700, PageIndex = pageIndex });
             EngineOptions told = new(BlockRows: 256, MorselRows: 1024, Build: JoinSide.Right, KeyTestRows: 0), untold = told with { KeyTestRows = long.MaxValue };
-            LogicalPlan Join(JoinKind kind, bool nullsEqual, int right, params string[] keys) => LogicalPlan.NewJoin(Scan(), Scan(right), ListModule.OfSeq(keys.Select(Col)), ListModule.OfSeq(keys.Select(Col)), kind,
+            LogicalPlan Join(JoinKind kind, bool nullsEqual, int right, params string[] keys) => JoinOf(Scan(), kind, nullsEqual, right, keys);
+            LogicalPlan JoinOf(LogicalPlan left, JoinKind kind, bool nullsEqual, int right, params string[] keys) => LogicalPlan.NewJoin(left, Scan(right), ListModule.OfSeq(keys.Select(Col)), ListModule.OfSeq(keys.Select(Col)), kind,
                 Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, nullsEqual, false);
+            LogicalPlan late = LogicalPlan.NewFilter(Scan(), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(9000))));
             (string Name, LogicalPlan Plan, int Tests)[] cases =
             [
                 ("two keys", Join(JoinKind.Inner, false, 1, "L", "S"), 1),
@@ -135,6 +138,10 @@ public sealed class ParquetSourceTests : IDisposable
                 ("a key and nulls equal", Join(JoinKind.Semi, true, 1, "L"), 1),
                 ("many keys with gaps", Join(JoinKind.Semi, false, 2, "L"), 1),
                 ("few keys: asked for one by one", Join(JoinKind.Inner, false, 1, "L"), 0),
+                // Beside a filter of the plan, and beside keys asked for one by one: the files read the test's columns after those, for the rows they keep.
+                ("a filter of the plan and a string key", JoinOf(late, JoinKind.Semi, false, 1, "T"), 1),
+                ("a filter of the plan and two keys", JoinOf(late, JoinKind.Inner, false, 1, "L", "S"), 1),
+                ("keys asked for one by one and a string key", JoinOf(Join(JoinKind.Semi, false, 3, "L"), JoinKind.Semi, false, 1, "T"), 1),
                 ("a left join", Join(JoinKind.Left, false, 1, "L", "S"), 0),
                 ("an anti join", Join(JoinKind.Anti, false, 1, "T"), 0),
             ];
@@ -142,7 +149,7 @@ public sealed class ParquetSourceTests : IDisposable
             {
                 foreach (int threads in (int[])[1, 4])
                 {
-                    IBatchSource[] others = [small, large];
+                    IBatchSource[] others = [small, large, listed];
                     List<object?[]> expected = Run(plan, [memory, .. others], threads, untold);
                     Counted counted = new(files), whole = new(files);
                     List<object?[]> actual = Run(plan, [counted, .. others], threads, told), without = Run(plan, [whole, .. others], threads, untold);
@@ -165,7 +172,7 @@ public sealed class ParquetSourceTests : IDisposable
         }
         finally
         {
-            foreach (RecordBatch batch in batches.Concat(fewBatches).Concat(manyBatches)) batch.Dispose();
+            foreach (RecordBatch batch in batches.Concat(fewBatches).Concat(manyBatches).Concat(quarterBatches)) batch.Dispose();
         }
     }
 

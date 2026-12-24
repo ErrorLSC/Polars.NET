@@ -152,7 +152,7 @@ public sealed partial class PlanTests
     public void RandomPlans_GiveWhatTheModelGives()
     {
         List<string> wrong = [];
-        long compared = 0, handed = 0, leftOut = 0;
+        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0;
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         // INAZUMA_ROUNDS=from-to runs other rounds than the first thousand: a step's 20000 as shards side by side (the /step skill).
         int[] rounds = [.. (Environment.GetEnvironmentVariable("INAZUMA_ROUNDS") ?? "0-1000").Split('-').Select(int.Parse)];
@@ -169,12 +169,14 @@ public sealed partial class PlanTests
             List<object?[]> actual;
             try
             {
-                // The source applies what joins tell it of the rows they keep (as a file's reader does): all of it, some or none.
+                // The source applies what joins tell it of the rows they keep (as a file's reader does): all of it, some or none. In a third
+                // of the rounds it takes filters too, the plan's and the keys joins ask for, beside which it is handed the joins' tests.
                 actual = WithRows(random, rows, source =>
                 {
-                    Tested tested = new(source, new Random(round));
+                    Tested tested = new(source, new Random(round), filters: round % 3 == 1);
                     List<object?[]> given = Tables.Run(plan, tested, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0 });
-                    (handed, leftOut) = (handed + tested.Handed.Count, leftOut + tested.LeftOut);
+                    (handed, leftOut, filtered) = (handed + tested.Handed.Count, leftOut + tested.LeftOut, filtered + tested.Filtered);
+                    if (tested.Filtered > 0) besideFilters += tested.Handed.Count;
                     return given;
                 });
             }
@@ -188,6 +190,7 @@ public sealed partial class PlanTests
         }
         Assert.True(compared > 50_000, $"only {compared} rows were compared");
         Assert.True(handed > 20 && leftOut > 1000, $"sources were handed {handed} tests of rows and left {leftOut} rows out");
+        Assert.True(filtered > 20 && besideFilters > 5, $"sources took {filtered} filters, and were handed {besideFilters} tests of rows in the runs with one");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
     }
 

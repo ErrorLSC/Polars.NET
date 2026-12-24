@@ -143,9 +143,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
 * **A join tells a source which rows it keeps.** Where the keys are many, or of several columns, or no numbers, a source of many rows is
   handed the join's own table to ask (`JoinKeyTest`, an `IRowTest` of `Sazanami/Filters`): a file's reader decodes the key columns
-  first and the others for the rows with a match. The join still looks for every row it gets: the test is no promise, and stops asking
-  once most rows pass. A source is told only of joins that leave out the rows without a match, before any limit and where rows are not
-  numbered; and of none beside a filter of the plan or a list of keys, which leave few rows to decode the key columns for. The table is
+  first, or after those of its filter for the rows that keeps, and the others for the rows with a match. The join still looks for
+  every row it gets: the test is no promise, and stops asking once most rows pass. A source is told only of joins that leave out the
+  rows without a match, before any limit and where rows are not numbered; beside a filter of the plan and beside the keys of another
+  join as well; but not of a join whose keys are every value it has (a range without a gap, around all of its own; nulls aside). The table is
   held by whoever asks it: a source may ask on threads of its own, after the stage that read it is done.
 
 ## Rules

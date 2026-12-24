@@ -22,8 +22,9 @@ namespace Kaminari.Inazuma;
 /// <param name="Build">The side of a join that is built, where either may be (the left one is at least read first where only its order is in the way); null: the one estimated to have fewer rows.</param>
 /// <param name="KeyTestRows">
 /// The rows a source has at least to be handed the tests of the joins on the way of its rows (<c>IRowTest</c>: it then decodes the key
-/// columns first, and the others for the rows a join has a match for). A source of fewer rows is read in fewer pieces with a test than
-/// without one, and has little to leave out: tables of up to 300K rows took longer on 16 threads, those from 800K on less.
+/// columns first, or after those of its filter, and the others for the rows a join has a match for). A source of fewer rows is read in
+/// fewer pieces with a test than without one, and has little to leave out: tables of up to 300K rows took longer on 16 threads, those
+/// from 800K on less.
 /// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
     int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000)

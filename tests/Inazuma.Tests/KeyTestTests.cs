@@ -15,10 +15,31 @@ namespace Inazuma.Tests;
 /// <summary>
 /// A source that applies the tests of rows it is handed (<see cref="SourceRead.Tests"/>) as a file's reader does: it reads their columns
 /// beside those asked for, asks each test, and leaves out what they allow: all of it, some of it or none, by <paramref name="random"/>.
+/// With <paramref name="filters"/> it applies the filters it is asked for itself as well, exactly, as a file's reader does (lowered over
+/// its columns): the plan's own, and the keys that joins ask for, beside which it is handed their tests.
 /// </summary>
-internal sealed class Tested(IBatchSource source, Random? random = null) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+internal sealed class Tested(IBatchSource source, Random? random = null, bool filters = false) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
 {
     private readonly Lock _lock = new();
+    private Schema? _columns; // the columns as the source gives them
+
+    /// <summary>The filters it applied itself, over all runs.</summary>
+    public int Filtered;
+
+    // A filter as a program over the source's columns, where all of it is one and it reads a column.
+    private FilterProgram? Lowered(ScalarExpr filter)
+    {
+        lock (_lock)
+        {
+            if (_columns is null)
+            {
+                using IBatchStream all = source.Open([.. Enumerable.Range(0, Schema.Fields.Count())]);
+                _columns = all.Schema;
+            }
+        }
+        LoweredFilter lowered = FilterLowering.lower(_columns, filter);
+        return lowered.Exact && OptionModule.IsSome(lowered.Program) && lowered.Program.Value.Columns.Count > 0 ? lowered.Program.Value : null;
+    }
 
     /// <summary>The tests it was handed, over all runs.</summary>
     public List<IRowTest> Handed { get; } = [];
@@ -36,7 +57,7 @@ internal sealed class Tested(IBatchSource source, Random? random = null) : IBatc
 
     public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => (source as IColumnStatisticsSource)?.TryGetColumnRange(column);
 
-    public bool Filters(ScalarExpr filter) => source.Filters(filter);
+    public bool Filters(ScalarExpr filter) => filters ? Lowered(filter) is not null : source.Filters(filter);
 
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 
@@ -44,6 +65,13 @@ internal sealed class Tested(IBatchSource source, Random? random = null) : IBatc
     {
         string[] names = [.. Schema.Fields.Select(static f => f.Name)];
         List<int> columns = [.. read.Columns];
+        // The filter it took (every part of it was asked about, and is a program's): its columns read beside the others.
+        FilterProgram? program = filters && read.Filter is { } filter ? Lowered(filter) ?? throw new InvalidOperationException("a filter the source did not take") : null;
+        foreach (FilterColumn column in program?.Columns ?? [])
+        {
+            if (!columns.Contains(System.Array.IndexOf(names, column.Path[0]))) columns.Add(System.Array.IndexOf(names, column.Path[0]));
+        }
+        if (program is not null) Interlocked.Increment(ref Filtered);
         int[][] at = [.. read.Tests.Select(t => t.Columns.Select(name =>
         {
             int ordinal = System.Array.IndexOf(names, name);
@@ -57,11 +85,15 @@ internal sealed class Tested(IBatchSource source, Random? random = null) : IBatc
             Handed.AddRange(read.Tests);
             seed = random?.Next() ?? 0;
         }
-        return new Stream(this, source.Open(read with { Columns = columns, Tests = [] }), read, at, random is null ? null : new Random(seed));
+        return new Stream(this, source.Open(read with { Columns = columns, Tests = [], Filter = program is null ? read.Filter : null }), read, at, random is null ? null : new Random(seed), program is null ? null : [.. columns.Select(c => names[c])]);
     }
 
-    private sealed class Stream(Tested owner, IBatchStream inner, SourceRead read, int[][] at, Random? random) : IBatchStream
+    /// <param name="filtered">The names of the columns read, where the filter of <paramref name="read"/> is applied here.</param>
+    private sealed class Stream(Tested owner, IBatchStream inner, SourceRead read, int[][] at, Random? random, string[]? filtered) : IBatchStream
     {
+        // The filter as a program over the columns as a batch has them (the batches of one source differ in how they lay strings out).
+        private readonly Dictionary<string, FilterProgram> _programs = [];
+
         public Schema Schema { get; } = new([.. inner.Schema.FieldsList.Take(read.Columns.Count)], null);
 
         public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
@@ -74,7 +106,17 @@ internal sealed class Tested(IBatchSource source, Random? random = null) : IBatc
                 {
                     int length = batch.Length;
                     var keep = new ulong[Math.Max(1, Masks.Words(length))];
-                    Masks.Fill(keep, length, true);
+                    if (filtered is null) Masks.Fill(keep, length, true);
+                    else
+                    {
+                        // The rows of the filter, exactly: the tests are asked of those, and what they allow to be left out is of those.
+                        Field[] fields = [.. filtered.Select((name, c) => new Field(name, ValueTypes.ValueType(batch.Column(c).Data.DataType), true))];
+                        string layout = string.Join(",", fields.Select(static f => f.DataType.Name));
+                        if (!_programs.TryGetValue(layout, out FilterProgram? program)) _programs[layout] = program = FilterLowering.lower(new Schema(fields, null), read.Filter!).Program.Value;
+                        IArrowArray[] of = [.. program.Columns.Select(c => ArrowProjection.Below(batch.Column(System.Array.IndexOf(filtered, c.Path[0])), c.Path.AsSpan(1)))];
+                        program.Evaluate(of, length, keep);
+                    }
+                    ulong[] passed = [.. keep];
                     for (int t = 0; t < at.Length; t++)
                     {
                         IRowTest test = read.Tests[t];
@@ -88,9 +130,10 @@ internal sealed class Tested(IBatchSource source, Random? random = null) : IBatc
                     {
                         if (mode == 3 || random!.Next(2) == 0) keep[i >> 6] |= 1UL << (i & 63);
                     }
+                    Masks.And(keep, passed);
                     int kept = Masks.Count(keep);
                     Interlocked.Add(ref owner.Read, length);
-                    Interlocked.Add(ref owner.LeftOut, length - kept);
+                    Interlocked.Add(ref owner.LeftOut, Masks.Count(passed) - kept);
                     if (kept == 0 && length > 0) continue;
                     List<IArrowArray> given = [];
                     for (int c = 0; c < read.Columns.Count; c++) given.Add(ArrowFilter.Filter(batch.Column(c), keep));
@@ -289,9 +332,12 @@ public sealed class KeyTestTests
         }
     }
 
-    /// <summary>A source of few rows is told nothing, nor is one asked for the keys one by one or by a filter of the plan.</summary>
+    /// <summary>
+    /// A source of few rows is handed no test, nor one of keys it is told exactly (one by one, or as a range without gaps); beside such
+    /// keys, and beside a filter of the plan, it is handed those of the other joins.
+    /// </summary>
     [Fact]
-    public void ASourceIsHandedNoTest_WhereItHasFewRows_OrIsAskedForKeysOrByAFilter()
+    public void ASourceIsHandedNoTest_WhereItHasFewRows_OrItsKeysAreToldExactly()
     {
         List<RecordBatch> made = [];
         try
@@ -313,22 +359,22 @@ public sealed class KeyTestTests
             Assert.Empty(listed.Handed);
             Assert.Contains("IN", listed.Asked.Single());
 
-            // And of a second join on the way nothing is said then, though its keys are no numbers: the list leaves few rows to ask about.
+            // A second join on the way, whose keys are no numbers, is told of beside the list: its test is asked of the rows the list leaves.
             Filtering second = new(big);
             LogicalPlan two = Join(Join(Scan(0), Scan(1), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]);
             Run(two, [second, small], Options());
-            Assert.Empty(second.Handed);
+            Assert.Equal(["T"], Assert.Single(second.Handed).Columns);
             Assert.Contains("IN", second.Asked.Single());
             // (Without a list both joins are told of.)
             Filtering unlisted = new(big);
             Run(Join(Join(Scan(0), Scan(2), JoinKind.Inner, ["L"]), Scan(1), JoinKind.Semi, ["T"]), [unlisted, small, Table("gaps2", Enumerable.Range(0, 6000).Select(static i => Of(i, 2000 + i * 2L)), made)], Options());
             Assert.Equal(2, unlisted.Handed.Count);
 
-            // Beside a filter of the plan that the source applies, a test's columns would be read for every row.
+            // Beside a filter of the plan that the source applies, as well: a test's columns are read for the rows that keeps.
             Filtering filtered = new(big);
             LogicalPlan beside = Join(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)))), Scan(1), JoinKind.Inner, ["T"], ["T"]);
             Run(beside, [filtered, small], Options());
-            Assert.Empty(filtered.Handed);
+            Assert.Equal(["T"], Assert.Single(filtered.Handed).Columns);
 
             // Every number of a range is a key: the range says all there is to say.
             MemoryBatchSource all = Table("all", Enumerable.Range(5000, 6000).Select(static i => Of(i, i)), made);
@@ -336,6 +382,32 @@ public sealed class KeyTestTests
             Assert.Equal(6000, Run(plan, [ranged, all], Options()).Count);
             Assert.Empty(ranged.Handed);
             Assert.Contains(">=", ranged.Asked.Single());
+
+            // Every value the source has is a key (each row of a table that others point to): nothing is asked for and no test handed in,
+            // beside a filter of the plan as without one.
+            MemoryBatchSource every = Table("every", Enumerable.Range(0, 20_000).Select(static i => Of(i, i)), made);
+            foreach (LogicalPlan rows in (LogicalPlan[])[Scan(0), LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0))))])
+            {
+                Filtering pointing = new(big);
+                Assert.Equal(20_000, Run(Join(rows, Scan(1), JoinKind.Inner, ["L"]), [pointing, every], Options()).Count);
+                Assert.Empty(pointing.Handed);
+                Assert.DoesNotContain(pointing.Asked, static asked => asked.Contains("<=") || asked.Contains("IN")); // the plan's own filter at most
+            }
+
+            // Keys with gaps around all the source has, too many to ask for one by one: their range would leave out no row and is not
+            // asked for; the test is handed in alone.
+            MemoryBatchSource around = Table("around", Enumerable.Range(0, 10_500).Select(static i => Of(i, i * 2L)), made);
+            Filtering within = new(big);
+            Assert.Equal(10_000, Run(plan, [within, around], Options()).Count);
+            Assert.Single(within.Handed);
+            Assert.Empty(within.Asked);
+
+            // A few keys spread wide, beside a filter of the plan on another column: asked for one by one they would have the key read for
+            // every row, so the test is handed in instead, to be asked of the rows the filter keeps.
+            Filtering wide = new(big);
+            Run(Join(LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("I"), ScalarExpr.NewLiteral(LiteralValue.NewInt32(0)))), Scan(1), JoinKind.Inner, ["L"]), [wide, small], Options());
+            Assert.Equal(["L"], Assert.Single(wide.Handed).Columns);
+            Assert.DoesNotContain(wide.Asked, static asked => asked.Contains("IN"));
 
             // Many keys with gaps: their range is asked for, and the test beside it.
             MemoryBatchSource gaps = Table("gaps", Enumerable.Range(0, 6000).Select(static i => Of(i, 2000 + i * 2L)), made);

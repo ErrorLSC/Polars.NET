@@ -79,7 +79,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
         "parquet footers, tails read", "parquet footers, sizes listed",
         "linq method over groups, a batch in parts",
-        "managed engine, files joined by their keys",
+        "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1039,16 +1039,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 };
             case "managed engine, a filter" or "managed engine, a filter left early" or "managed engine, groups sorted" or "managed engine, rows joined" or "managed engine, rows windowed" or "managed engine, groups leveled":
                 return () => Engine(call);
-            case "managed engine, files joined by their keys":
+            case "managed engine, files joined by their keys" or "managed engine, files joined by their keys beside a filter":
             {
+                // Beside a filter of the plan on another column, the reader decodes the keys after the filter, for the rows it keeps,
+                // and asks the table then: columns decoded and batches asked a second time, each forked and joined. The keys are
+                // strings there: nothing of them can be asked as a filter, which would have the reader read them first.
+                bool filtered = call.EndsWith("filter", StringComparison.Ordinal);
                 // A join tells the files' reader which rows it keeps: the reader asks the join's table as it decodes, the batches of a
                 // row group side by side (work forked and joined), and the last to let go of the table frees it.
                 string folder = At("joined");
                 Directory.CreateDirectory(folder);
                 Written(Path.Combine("joined", "rows.parquet"), path =>
                 {
+                    // A column more than the keys and the filter's: what a test spares the reader (the same arrays, which the first batch owns).
                     using RecordBatch ids = SortedIds(20_000);
-                    ParquetWriter.Write(path, ids.Schema, [.. Enumerable.Range(0, 8).Select(_ => ids)], new ParquetWriteOptions { RowGroupRows = 80_000 });
+                    RecordBatch more = new(new Schema([.. ids.Schema.FieldsList, new Apache.Arrow.Field("more", ids.Column(0).Data.DataType, false)], null), [ids.Column(0), ids.Column(1), ids.Column(0)], ids.Length);
+                    ParquetWriter.Write(path, more.Schema, [.. Enumerable.Range(0, 8).Select(_ => more)], new ParquetWriteOptions { RowGroupRows = 80_000 });
                 });
                 return () =>
                 {
@@ -1058,11 +1064,16 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     // match for one row in four.
                     var keys = new Int64Array.Builder();
                     for (int i = 1; i < 20_000; i += 4) keys.Append(i);
-                    Int64Array key = keys.Build();
-                    using RecordBatch few = new(new Schema([new Apache.Arrow.Field("id", key.Data.DataType, false)], null), [key], key.Length);
+                    var names = new StringArray.Builder();
+                    for (int i = 1; i < 100; i += 4) names.Append($"name {i}");
+                    string on = filtered ? "name" : "id";
+                    IArrowArray key = filtered ? names.Build() : keys.Build();
+                    using RecordBatch few = new(new Schema([new Apache.Arrow.Field(on, key.Data.DataType, false)], null), [key], key.Length);
                     MemoryBatchSource built = new("keys", few.Schema, [few]);
-                    LogicalPlan plan = LogicalPlan.NewJoin(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema), LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), built.Schema),
-                        ListModule.OfSeq([ScalarExpr.NewColumn("id")]), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), JoinKind.Semi, null, JoinKeyCoalescing.Default, false, false);
+                    LogicalPlan rows = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema);
+                    if (filtered) rows = LogicalPlan.NewFilter(rows, ScalarExpr.NewBinary(BinaryOp.GtEq, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1000))));
+                    LogicalPlan plan = LogicalPlan.NewJoin(rows, LogicalPlan.NewScan(LogicalPlanSource.NewSlot(1), built.Schema),
+                        ListModule.OfSeq([ScalarExpr.NewColumn(on)]), ListModule.OfSeq([ScalarExpr.NewColumn(on)]), JoinKind.Semi, null, JoinKeyCoalescing.Default, false, false);
                     Told told = new(files);
                     using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(told), SourceBinding.NewTable(built)],
                         new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Build: Kaminari.Inazuma.JoinSide.Right, KeyTestRows: 0)).Execute();
@@ -1071,9 +1082,11 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     {
                         using (batch) count += batch.Length;
                     }
-                    Assert.Equal(8 * 5000, count);
+                    // A row in four has a match; the filter leaves out the first thousand of each twenty thousand.
+                    int each = filtered ? 4750 : 5000;
+                    Assert.Equal(8 * each, count);
                     // The reader asked the join's table, and gave the rows with a match alone.
-                    Assert.Equal((1, 8 * 5000), (told.Tests, told.Rows));
+                    Assert.Equal((1, 8 * each), (told.Tests, told.Rows));
                 };
             }
             case "ordered maps, stopped early":
