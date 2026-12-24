@@ -191,6 +191,8 @@ public sealed partial class PlanTests
             }
             EngineOptions options = new(random.Next(3) switch { 0 => 64, 1 => 128, _ => 4096 }, random.Next(3) * 0.5, random.Next(4) switch { 0 => 0, 1 => 0.5, 2 => 1, _ => null }, random.Next(2) == 0 ? 1 : 65536);
             options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 }, MostApart = random.Next(3) switch { 0 => 0, 1 => 100, _ => 1 << 21 }, Build = random.Next(3) switch { 0 => JoinSide.Left, 1 => JoinSide.Right, _ => null } };
+            // Rows that are the source's as they come are handed on by pieces from one row on, in half the rounds (no draw: the plans stay what they were).
+            if (round % 2 == 0) options = options with { PassRows = 1 };
             string What() => $"round {round}, {options}{(said.Length > 0 ? $", the source says {string.Join(", ", said)}{(holds ? "" : ", which is wrong")}{(way == DeclaredOrder.Trust ? ", trusted" : "")}" : "")}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
             FSharpList<int> leaned = FSharpList<int>.Empty;

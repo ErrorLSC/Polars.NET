@@ -65,7 +65,7 @@ internal static class Tables
                 _ => null,
             };
             if (other is not null) columns[text] = other;
-            batches.Add(new RecordBatch(whole.Schema, columns.Select(c => ArrowArrayFactory.BuildArray(c.Data.SliceShared(before, count))), count));
+            batches.Add(ArrowBatches.SliceShared(whole.Schema, columns, before, count));
             other?.Dispose();
             start += count;
         }
