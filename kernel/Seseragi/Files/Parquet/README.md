@@ -77,18 +77,23 @@ A read is planned when its enumeration starts, then decoded row group by row gro
 * **Row filters** (`Filter` in Samidare's IR, with `FilterRows`): late materialization. The filter is lowered into a
   Sazanami `FilterProgram` over the columns as read; its columns are decoded first (string columns as dictionaries
   where their chunks are), the program evaluated batch by batch, then the other selected columns are read for the
-  rows kept only: masked (their readers append only the rows kept, the filter's own columns reused) when nearly every
-  page holds a kept row, else by row ranges, passing over the pages without one. Row groups keeping no row deliver
+  rows kept only: masked (their readers append only the rows kept) when nearly every page holds a kept row, else by
+  row ranges, passing over the pages without one. A selected column the filter read is not read again: the others
+  are then read in the filter's batches, either way, and lie beside it. Row groups keeping no row deliver
   nothing; `MaxRows` then counts the rows delivered. `FiltersExactly` tells whether every conjunct was evaluated (the
   rest are left to the caller); without `FilterRows` the filter only prunes.
 * **Tests of rows** (`RowTests`, internal: Sazanami's `IRowTest`) are asked beside the filter, of the rows it keeps: whoever
-  reads the file knows rows that no one needs (a join, of its keys). Their columns are read first, as the filter's are,
-  and the batches of a row group are asked side by side where its columns are decoded so (a test's search is work too). A
+  reads the file knows rows that no one needs (a join, of its keys). Without a filter their columns are read first, as a
+  filter's are; beside one, those it does not read are read after it, for the rows it keeps, the tests asked of those rows,
+  and the other columns read for what is left. The batches of a row group are asked side by side where its columns are
+  decoded so (a test's search is work too). A test saves what is read after it: where every selected column is read for
+  the filter or for a test, none that reads a column of its own is asked; nor beside a filter that keeps few of a row group's rows, where its columns
+  decode side by side (reading the tests' columns apart is a pass more, which few rows do not win back). A
   test is asked only where the file has its columns as flat columns of the types it names, and in a dataset only where
   those are the files' own columns as the dataset gives them (not a value of the path, a number made by the reader, nor a
   column converted); elsewhere every row is delivered. A test that no longer asks is not asked: a file opened after
   that reads no column for it, and a filter of nothing but such tests reads its row groups as no filter does. Without offset indexes the rows tests keep are read
-  masked: they lie anywhere, so ranges would pass over no page and read the tested columns twice.
+  masked: they lie anywhere, so ranges would pass over no page.
 * **Layouts.** Strings and binaries in Arrow's view layout by default (`ViewTypes`), or as `Utf8` / `Binary`;
   `BinaryAsString`; INT96 timestamps in microseconds as Spark reads them, or in nanoseconds (`Int96Unit`, checked);
   values beyond their Arrow type are errors, never truncated. `VariantFields` takes values out of VARIANT columns at a

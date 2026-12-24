@@ -152,10 +152,13 @@ public sealed record ParquetReadOptions
     public string? Int96Timezone { get; init; }
 
     /// <summary>
-    /// With <see cref="FilterRows"/>: tests that leave out rows no one needs, beside the filter. Their columns are read first, as the
-    /// filter's are, and a test is asked where the file has its columns as flat columns of the types it names (a dataset: where they are
-    /// the files' own columns, read as they are); elsewhere its rows are all delivered. <see cref="ParquetReader.FiltersExactly"/> speaks
-    /// of the filter alone.
+    /// With <see cref="FilterRows"/>: tests that leave out rows no one needs, beside the filter. Without a filter their columns are read
+    /// first, as a filter's are; beside one, those of their columns that it does not read are read after it, for the rows it keeps, and the
+    /// tests asked of those rows. A test is asked where the file has its columns as flat columns of the types it names (a dataset: where
+    /// they are the files' own columns, read as they are); elsewhere its rows are all delivered. Nor is it asked where nothing is read
+    /// after it (every selected column is the filter's or a test's), nor, where a row group's columns decode side by side, beside a
+    /// filter that keeps few of its rows (<see cref="ParquetReader.LateTestsFrom"/>): the rows are then the filter's.
+    /// <see cref="ParquetReader.FiltersExactly"/> speaks of the filter alone.
     /// </summary>
     internal IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> RowTests { get; init; } = [];
 
@@ -210,7 +213,10 @@ public sealed record ParquetReadOptions
     }
 }
 
-/// <summary>How the columns a filter does not read are read for the rows it keeps (<see cref="ParquetReadOptions.FilterRows"/>).</summary>
+/// <summary>
+/// How the columns a filter does not read are read for the rows it keeps (<see cref="ParquetReadOptions.FilterRows"/>): the selected
+/// ones, and before them those of the tests of rows beside it.
+/// </summary>
 internal enum LateMaterialization
 {
     /// <summary>
@@ -222,7 +228,11 @@ internal enum LateMaterialization
     /// <summary>Decoded for the rows the filter read and filtered batch by batch (batches keep the filter's boundaries).</summary>
     Dense,
 
-    /// <summary>Decoded for the rows kept only, skipping the others (full batches); also whenever a selected column is nested.</summary>
+    /// <summary>
+    /// Decoded for the rows kept only, passing over the others (short gaps between many runs are read with them and left out): in the
+    /// filter's batches where a selected column is decoded already, for the filter or a test (it is not read again), else every selected
+    /// column in full batches; also whenever a selected column is nested.
+    /// </summary>
     Sparse,
 
     /// <summary>

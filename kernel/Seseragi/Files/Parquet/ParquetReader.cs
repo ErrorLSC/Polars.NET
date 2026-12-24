@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -14,6 +15,7 @@ using Kaminari.Seseragi.Files.Parquet.Reading;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 using Microsoft.FSharp.Core;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Pruning;
@@ -141,6 +143,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 }
             }
         }
+        // A test saves what is read after it, and else only does here the search that whoever handed it in does for the rows he gets.
+        // Where every selected column is read for the filter or for a test, nothing is read after the tests of columns of their own:
+        // none of those is asked. The tests of the filter's columns alone are asked with it then, where a column is left to read after.
+        if (tests.Length > 0 && _columns.All(c => c.IsFlat && (Filtered(c.Field.Name) || tests.Any(t => t.Columns.Contains(c.Field.Name)))))
+            tests = _columns.All(c => Filtered(c.Field.Name)) ? [] : [.. tests.Where(t => t.Columns.All(Filtered))];
         if (program is not null || tests.Length > 0 && rowGroups.Length > 0) _late = new LateFilter(program, tests, all, _columns);
         _candidates = rowGroups;
         long total = file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));
@@ -150,7 +157,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         _oldParquetMr = IsOldParquetMr(file.Thrift.CreatedBy);
         // Per row group in flight: its fetched chunks (a few), and per leaf a decompression scratch and a read window.
         int inFlight = options.MaxDegreeOfParallelism > 1 ? Math.Min(options.MaxDegreeOfParallelism, _candidates.Length) + 1 : 1;
-        Buffers = shared?.Buffers ?? new NativeBufferPool((2 * (_leaves.Length + (_late?.Predicates.Leaves.Length ?? 0)) + 4) * inFlight);
+        Buffers = shared?.Buffers ?? new NativeBufferPool((2 * (_leaves.Length + (_late?.Predicates.Leaves.Length ?? 0) + (_late?.Tested.Leaves.Length ?? 0)) + 4) * inFlight);
+
+        // Whether the filter reads the column, whole.
+        bool Filtered(string name) => program is not null && program.Columns.Any(p => p.Path.Length == 1 && p.Path[0] == name);
 
         // A program reading no column is true, false or null on every row.
         static bool Constant(FilterProgram program)
@@ -182,13 +192,21 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>
     /// Without offset indexes (the pages are not known): from how many runs of kept rows per row read the other
     /// columns are read masked (where reading densely and filtering beat ranges, measured; masked beats dense).
-    /// Contiguous selections (a range of a sorted column) are one run however many rows they keep. Rows selected
-    /// (<see cref="ParquetReadOptions.Rows"/>, a dataset file's) are read as runs and masks (<see cref="Scattered"/>)
-    /// from as many runs per row selected: measured on a deletion vector's rows (4M rows, every K-th deleted), masks
-    /// beat steps from K = 30 on 16 threads (by 15 %, 2.7 times at K = 10) and from K = 10 on one (1.3 times; 1.15 times
-    /// slower at K = 1000).
+    /// Contiguous selections (a range of a sorted column) are one run however many rows they keep. Measured with the
+    /// filter's columns reused either way (TPC-H and TPC-DS over files of row groups of 122,880 rows, 1 and 16 threads),
+    /// against a fortieth: at a twentieth up to 1.8 times slower; at an eightieth up to 1.25 times faster and none
+    /// slower, the same on row groups of a million rows; at a hundred-and-sixtieth a few more faster, and a filter that
+    /// keeps nearly every row (its runs long) 1.25 times slower on 16 threads.
     /// </summary>
-    internal const double MaskedRunsFrom = 1.0 / 40;
+    internal const double MaskedRunsFrom = 1.0 / 80;
+
+    /// <summary>
+    /// Rows selected (<see cref="ParquetReadOptions.Rows"/>, a dataset file's), and those a filter kept of the columns read
+    /// by ranges after it, are read as runs and masks (<see cref="Scattered"/>) from as many runs per row selected: measured
+    /// on a deletion vector's rows (4M rows, every K-th deleted), masks beat steps from K = 30 on 16 threads (by 15 %,
+    /// 2.7 times at K = 10) and from K = 10 on one (1.3 times; 1.15 times slower at K = 1000).
+    /// </summary>
+    internal const double ScatteredRunsFrom = 1.0 / 40;
 
     /// <summary>
     /// Rows read as runs and masks (<see cref="Scattered"/>): the gaps between runs shorter than this are read with
@@ -197,7 +215,17 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     internal const int ReadGapRows = 32;
 
-    private int _denseUnits, _sparseUnits, _maskedUnits, _scatteredUnits;
+    /// <summary>
+    /// Beside a filter, where a row group's columns decode side by side: the share of the rows read that the filter keeps from which
+    /// the tests of other columns are asked. Their columns are read in a pass of their own between the filter's and the others', by
+    /// as few threads as they are: it is won back by the rows the tests spare the columns after them, which are at most the filter's.
+    /// Measured on 16 threads, row groups of a million rows: filters keeping 3-7 % with tests 4-12 % slower than without (TPC-H Q19,
+    /// TPC-DS Q76, Q17, Q29), from 20 % on up to 30 % faster (TPC-DS Q7, Q27, Q64); the same at a sixteenth. One thread does all the
+    /// work itself, and less of it with the tests at any share.
+    /// </summary>
+    internal const double LateTestsFrom = 1.0 / 8;
+
+    private int _denseUnits, _sparseUnits, _maskedUnits, _scatteredUnits, _testedUnits;
     private long _rowsKept;
 
     /// <summary>Row groups whose other columns were read densely, sparsely, or masked, after their filter (tests).</summary>
@@ -211,6 +239,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>Row groups whose rows were read as runs and masks (<see cref="Scattered"/>), each time they were (tests).</summary>
     internal int ScatteredUnits => Volatile.Read(ref _scatteredUnits);
+
+    /// <summary>Row groups whose tests of rows had columns read for them after the filter, for the rows it kept (tests).</summary>
+    internal int TestedUnits => Volatile.Read(ref _testedUnits);
 
     /// <summary>Rows the filter and the tests of rows kept, over the row groups read through them (tests).</summary>
     internal long RowsKept => Interlocked.Read(ref _rowsKept);
@@ -260,8 +291,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// A filter for <see cref="ParquetReadOptions.FilterRows"/>: its program (none: tests of rows alone), the tests of rows
-    /// beside it, the columns they read (top-level columns, a program's pruned to the struct fields it tests), where each
-    /// argument of the program and of the tests lies in them, and how the selected columns relate to them.
+    /// beside it, the columns they read (top-level columns, a program's pruned to the struct fields it tests; beside a
+    /// program, the tests' other columns apart, read after it), where each argument of the program and of the tests lies
+    /// in them, and how the selected columns relate to them.
     /// </summary>
     private sealed class LateFilter
     {
@@ -270,13 +302,20 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             Program = program;
             Tests = tests;
             IReadOnlyList<FilterColumn> programColumns = program?.Columns ?? [];
+            // Beside a program, the tests' columns that it does not read are read after it, for the rows it keeps (a test's columns are
+            // flat: one the program reads, it reads whole).
+            bool Early(IRowTest test) => program is null || test.Columns.All(n => programColumns.Any(c => c.Path[0] == n));
+            Late = [.. Enumerable.Range(0, tests.Length).Where(t => !Early(tests[t]))];
+            First = [.. Enumerable.Range(0, tests.Length).Except(Late)];
+            Tested = new ColumnSet([.. all.Where(a => Late.Any(t => tests[t].Columns.Contains(a.Field.Name)) && !programColumns.Any(c => c.Path[0] == a.Field.Name))]);
+            if (Late.Length > 0) Plain = new LateFilter(program, [.. First.Select(t => tests[t])], all, projected);
             // The columns read: whole when the program reads a top-level column, else pruned to its fields; file order.
             List<ColumnMapping> read = [];
             foreach (ColumnMapping column in all)
             {
                 string name = column.Field.Name;
                 string[][] below = [.. programColumns.Where(c => c.Path[0] == name).Select(c => c.Path[1..])];
-                if (tests.Any(t => t.Columns.Contains(name))) below = [.. below, []];
+                if (program is null && tests.Any(t => t.Columns.Contains(name))) below = [.. below, []];
                 if (below.Length == 0) continue;
                 if (below.Any(b => b.Length == 0)) read.Add(column);
                 else
@@ -287,13 +326,16 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             }
             Predicates = new ColumnSet([.. read]);
             Arguments = [.. programColumns.Select(c => (read.FindIndex(r => r.Field.Name == c.Path[0]), c.Path[1..]))];
-            TestArguments = [.. tests.Select(t => t.Columns.Select(n => read.FindIndex(r => r.Field.Name == n)).ToArray())];
-            // A selected flat column the program reads whole is not decoded twice.
+            TestArguments = [.. tests.Select(t => t.Columns.Select(n => read.FindIndex(r => r.Field.Name == n) is >= 0 and var first
+                ? first : ~System.Array.FindIndex(Tested.Columns, r => r.Field.Name == n)).ToArray())];
+            // A selected flat column the program reads whole, or a test, is not decoded twice.
             Reuse = [.. projected.Select(p => p.IsFlat ? read.FindIndex(r => r.IsFlat && r.Field.Name == p.Field.Name) : -1)];
-            Remaining = new ColumnSet([.. projected.Where((_, c) => Reuse[c] < 0)]);
+            ReuseTested = [.. projected.Select(p => p.IsFlat ? System.Array.FindIndex(Tested.Columns, r => r.Field.Name == p.Field.Name) : -1)];
+            Remaining = new ColumnSet([.. projected.Where((_, c) => Reuse[c] < 0 && ReuseTested[c] < 0)]);
             RemainingIndex = new int[projected.Length];
-            for (int c = 0, r = 0; c < projected.Length; c++) RemainingIndex[c] = Reuse[c] < 0 ? r++ : -1;
+            for (int c = 0, r = 0; c < projected.Length; c++) RemainingIndex[c] = Reuse[c] < 0 && ReuseTested[c] < 0 ? r++ : -1;
             Nested = projected.Any(p => !p.IsFlat);
+            Reuses = Reuse.Any(static r => r >= 0) || ReuseTested.Any(static r => r >= 0);
             // A flat string or binary column the program only tests (no struct field below it, no expression): its
             // dictionary-encoded chunks are decoded as dictionaries, the program testing each entry once.
             DictionaryLeaves = new bool[Predicates.Leaves.Length];
@@ -320,11 +362,44 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         /// <summary>Whether a row may be left out at all: by the program, or by a test that still asks.</summary>
         public bool Asks => Program is not null || Tests.Any(static t => t.Asks);
 
-        /// <summary>Per test: its columns in <see cref="Predicates"/>.</summary>
+        /// <summary>Per test: its columns in <see cref="Predicates"/>, or, complemented (~), in <see cref="Tested"/>.</summary>
         public int[][] TestArguments { get; }
 
-        /// <summary>The columns the program and the tests read.</summary>
+        /// <summary>The tests asked with the program, of the columns read first (all of them where there is no program).</summary>
+        public int[] First { get; }
+
+        /// <summary>The tests asked after the program, of the rows it keeps: those that read a column the program does not.</summary>
+        public int[] Late { get; }
+
+        /// <summary>Whether a test asked after the program still asks.</summary>
+        public bool LateAsks
+        {
+            get
+            {
+                foreach (int t in Late)
+                {
+                    if (Tests[t].Asks) return true;
+                }
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// This filter without its <see cref="Late"/> tests (none: null): how a row group is read once they no longer ask, and how one
+        /// goes on after the program where they are not asked of it. Its <see cref="Predicates"/>, <see cref="Arguments"/> and
+        /// <see cref="Reuse"/> are this one's: what was decoded for the one is read by the other (a column read here as values and
+        /// there as a dictionary is delivered as either is).
+        /// </summary>
+        public LateFilter? Plain { get; }
+
+        /// <summary>The columns read first: the program's, or without one the tests'.</summary>
         public ColumnSet Predicates { get; }
+
+        /// <summary>The columns of the <see cref="Late"/> tests that the program does not read, read after it for the rows it keeps.</summary>
+        public ColumnSet Tested { get; }
+
+        /// <summary>Per selected column: its column in <see cref="Tested"/> when it is decoded there already, else -1.</summary>
+        public int[] ReuseTested { get; }
 
         /// <summary>Per argument of the program: its column in <see cref="Predicates"/> and the struct fields below it.</summary>
         public (int Column, string[] Fields)[] Arguments { get; }
@@ -332,7 +407,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         /// <summary>Per selected column: its column in <see cref="Predicates"/> when it is decoded there already, else -1.</summary>
         public int[] Reuse { get; }
 
-        /// <summary>The selected columns not in <see cref="Predicates"/>, and per selected column its index there (or -1).</summary>
+        /// <summary>Whether a selected column is decoded in <see cref="Predicates"/> or <see cref="Tested"/> already.</summary>
+        public bool Reuses { get; }
+
+        /// <summary>The selected columns in neither <see cref="Predicates"/> nor <see cref="Tested"/>, and per selected column its index there (or -1).</summary>
         public ColumnSet Remaining { get; }
 
         /// <inheritdoc cref="Remaining"/>
@@ -518,7 +596,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
         // The offset indexes of the chunks read where rows are skipped: pages wholly skipped are then not read at all.
         // With rows filtered here every unit may be read by ranges: the rows kept are known only when it is decoded.
-        ReadNode[] indexed = _late is null ? _leaves : [.. _leaves, .. _late.Predicates.Leaves];
+        ReadNode[] indexed = _late is null ? _leaves : [.. _leaves, .. _late.Predicates.Leaves, .. _late.Tested.Leaves];
         (int, int)[] chunks = [.. units.Where(u => u.Selected is not null || _late is not null).SelectMany(u => indexed.Select(l => (u.Group, l.Leaf!.LeafIndex)))];
         if (chunks.Length > 0) await _file.PageIndexes.LoadAsync(chunks, [], useAsync, cancellationToken).ConfigureAwait(false);
         return [.. units];
@@ -729,7 +807,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     {
         using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group) : null;
         // Tests that no longer ask leave a filter without a program nothing to do: the row group is read as one without a filter is.
-        if (_late is { Asks: true } late) return await DecodeFilteredAsync(late, unit, check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
+        // Asked once for the row group: how its columns are read goes by it.
+        if (_late is { Asks: true } late)
+            return await DecodeFilteredAsync(late.LateAsks ? late : late.Plain ?? late, unit, check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
         return await DecodeRowsAsync(unit, unit.Rows, check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
     }
 
@@ -743,7 +823,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (Scattered(rows) is { } scattered)
         {
             using Decoded masked = await DecodeSetAsync(_read, unit.Group, scattered.Read, useAsync, parallel, cancellationToken, scattered.Keeping,
-                scattered: scattered, nestedRows: rows).ConfigureAwait(false);
+                plan: scattered.Plan, nestedRows: rows).ConfigureAwait(false);
             return Assemble(masked, unit.FirstRow, check, scattered.Keeping);
         }
         using Decoded decoded = await DecodeSetAsync(_read, unit.Group, rows, useAsync, parallel, cancellationToken).ConfigureAwait(false);
@@ -756,13 +836,14 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Fetches (when the source needs it) and decodes the columns of a set over a row group's <paramref name="ranges"/>
-    /// (null: all rows), appending only the rows <paramref name="keeping"/> keeps where a column can; with
-    /// <paramref name="scattered"/>, the ranges are its runs read by its plan, and the nested columns are read over
-    /// <paramref name="nestedRows"/> when given (then they hold only its rows: <paramref name="keeping"/> is its masks).
+    /// (null: all rows), appending only the rows <paramref name="keeping"/> keeps where a column can; with a
+    /// <paramref name="plan"/>, the ranges are the rows it reads, and the nested columns are read over
+    /// <paramref name="nestedRows"/> or by <paramref name="nestedPlan"/> when given (then they hold only those rows:
+    /// <paramref name="keeping"/> is their masks over the rows the plan reads; both plans end the same batches).
     /// </summary>
     private async Task<Decoded> DecodeSetAsync(ColumnSet set, int g, IReadOnlyList<(long Start, long Count)>? ranges, bool useAsync, bool parallel,
-        CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, ScatteredRows? scattered = null,
-        IReadOnlyList<(long Start, long Count)>? nestedRows = null)
+        CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, Step[]? plan = null,
+        IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedPlan = null)
     {
         using RowGroupChunks? chunks = _fetch && set.Leaves.Length > 0 ? await Fetch(set, g, ranges, useAsync, cancellationToken).ConfigureAwait(false) : null;
         // A fetch that waited resumes on the thread pool: decode back on the scheduler, within the threads the options
@@ -770,11 +851,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (chunks is not null && useAsync && TaskScheduler.Current != _schedulers.ConcurrentScheduler)
         {
             return await Task.Factory.StartNew(() => DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries,
-                scattered: scattered, nestedRows: nestedRows), cancellationToken,
+                steps: plan, nestedRows: nestedRows, nestedSteps: nestedPlan), cancellationToken,
                 TaskCreationOptions.DenyChildAttach, _schedulers.ConcurrentScheduler).Unwrap().ConfigureAwait(false);
         }
         return await DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries, blocking: !useAsync,
-            scattered: scattered, nestedRows: nestedRows).ConfigureAwait(false);
+            steps: plan, nestedRows: nestedRows, nestedSteps: nestedPlan).ConfigureAwait(false);
     }
 
     /// <summary>The rows a filter kept, batch by batch: a mask over each batch's rows, and how many it keeps.</summary>
@@ -789,14 +870,14 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private sealed record ScatteredRows(Step[] Plan, RowRanges Read, Keeping Keeping);
 
     /// <summary>
-    /// <paramref name="rows"/> as runs and masks when they make many runs for their number (<see cref="MaskedRunsFrom"/>:
+    /// <paramref name="rows"/> as runs and masks when they make many runs for their number (<see cref="ScatteredRunsFrom"/>:
     /// a deletion vector's rows): then the flat leaves that can append only the rows a mask keeps (LeafReader.Keep)
     /// decode no step per run, the other flat columns are filtered after, and the nested ones read by steps. Null when
     /// the runs are few (read and skipped by steps).
     /// </summary>
     private ScatteredRows? Scattered(RowRanges? rows)
     {
-        if (rows is null || rows.Count < 2 || rows.Count < rows.RowCount * MaskedRunsFrom) return null;
+        if (rows is null || rows.Count < 2 || rows.Count < rows.RowCount * ScatteredRunsFrom) return null;
         int batchSize = _options.BatchSize;
         List<Step> steps = [];
         List<ulong[]> masks = [];
@@ -968,8 +1049,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// A row group read through the filter (<see cref="ParquetReadOptions.FilterRows"/>): the columns it reads first,
-    /// the filter evaluated batch by batch, then the selected columns for the rows it keeps, densely (the same batches,
-    /// filtered) or sparsely (only those rows, read by ranges).
+    /// the filter evaluated batch by batch; then, where tests of rows read other columns than the program, those columns
+    /// for the rows it keeps, and the tests asked of them; then the selected columns for the rows kept, densely (the same
+    /// batches, filtered), masked, or sparsely (only those rows, read by ranges).
     /// </summary>
     private async Task<RecordBatch[]> DecodeFilteredAsync(LateFilter late, ReadUnit unit, RowGroupOrderCheck? check, bool useAsync, bool parallel,
         CancellationToken cancellationToken)
@@ -979,14 +1061,16 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         ScatteredRows? scattered = Scattered(unit.Rows);
         RowRanges? ranges = scattered?.Read ?? unit.Rows;
         using Decoded predicates = await DecodeSetAsync(late.Predicates, unit.Group, ranges, useAsync, parallel, cancellationToken,
-            dictionaries: late.DictionaryLeaves, scattered: scattered).ConfigureAwait(false);
-        var masks = new ulong[predicates.Batches][];
-        var kept = new int[predicates.Batches];
-        long read = 0, total = 0;
+            dictionaries: late.DictionaryLeaves, plan: scattered?.Plan).ConfigureAwait(false);
+        int count = predicates.Batches;
+        var masks = new ulong[count][];
+        var kept = new int[count];
+        long read = 0;
         var arguments = new IArrowArray[late.Arguments.Length];
-        for (int b = 0; b < predicates.Batches; b++)
+        for (int b = 0; b < count; b++)
         {
             int length = predicates.Lengths[b];
+            read += length;
             // A field of a null struct is null in the arrays read here (a leaf's slot is null wherever a level above it is,
             // required or not), as the IR reads a field of a null struct: the field's own array is the argument.
             for (int a = 0; a < arguments.Length; a++)
@@ -998,77 +1082,101 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 Masks.Fill(masks[b], length, true);
                 kept[b] = length;
             }
-        }
-        if (late.Tests.Any(static t => t.Asks))
-        {
-            // The tests, each asked of the rows the program and those before it kept. Their columns of every batch lie behind one
-            // another; the batches are asked side by side where the row group's columns are decoded so: a test's search of a row group
-            // of many rows is work for more than one thread, as it is for whoever handed it in.
-            IArrowArray[][] tested = [.. late.TestArguments.Select(at => new IArrowArray[at.Length * predicates.Batches])];
-            for (int t = 0; t < tested.Length; t++)
-            {
-                int[] at = late.TestArguments[t];
-                for (int b = 0; b < predicates.Batches; b++)
-                {
-                    for (int a = 0; a < at.Length; a++) tested[t][b * at.Length + a] = predicates.Columns[at[a]][b]!;
-                }
-            }
-            if (parallel && kept.Count(static k => k > 0) > 1)
-            {
-                await SideBySideAsync(predicates.Batches, null, b =>
-                {
-                    Ask(b);
-                    return [];
-                }, blocking: !useAsync, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                for (int b = 0; b < predicates.Batches; b++) Ask(b);
-            }
-
-            void Ask(int b)
-            {
-                for (int t = 0; t < late.Tests.Length && kept[b] > 0; t++)
-                {
-                    if (!late.Tests[t].Asks) continue;
-                    int keys = late.TestArguments[t].Length;
-                    late.Tests[t].Keep(tested[t].AsSpan(b * keys, keys), predicates.Lengths[b], masks[b]);
-                    kept[b] = Masks.Count(masks[b]);
-                }
-            }
-        }
-        for (int b = 0; b < predicates.Batches; b++)
-        {
-            if (scattered is not null)
+            if (scattered is not null && kept[b] > 0)
             {
                 Masks.And(masks[b], scattered.Keeping.Masks[b]);
                 kept[b] = Masks.Count(masks[b]);
             }
-            read += predicates.Lengths[b];
-            total += kept[b];
         }
+        // The tests of the columns read first, each asked of the rows the program and those before it kept.
+        if (late.First.Any(t => late.Tests[t].Asks))
+        {
+            await AskAsync(b =>
+            {
+                foreach (int t in late.First)
+                {
+                    if (kept[b] == 0) break;
+                    if (!late.Tests[t].Asks) continue;
+                    int[] at = late.TestArguments[t];
+                    var columns = new IArrowArray[at.Length];
+                    for (int k = 0; k < at.Length; k++) columns[k] = predicates.Columns[at[k]][b]!;
+                    late.Tests[t].Keep(columns, predicates.Lengths[b], masks[b]);
+                    kept[b] = Masks.Count(masks[b]);
+                }
+            }).ConfigureAwait(false);
+        }
+        long first = 0;
+        foreach (int k in kept) first += k;
+        if (first == 0) return [];
+        // Where the filter keeps few of the rows it read, the tests are not asked (LateTestsFrom).
+        if (parallel && _work.Max > 1 && late.Plain is { } plain && first < read * LateTestsFrom) late = plain;
+
+        // The tests of other columns: those columns read for the rows kept so far, and each test asked of them as they lie there, the
+        // rows kept alone (a column that holds others, or one read first, is filtered for it); what a test leaves out there is then
+        // left out of the row group's rows.
+        using Later? tested = late.Tested.Columns.Length == 0 ? null
+            : await ReadLaterAsync(late.Tested, Way(late.Tested, _options.LateMaterialization, false), [.. masks.Select(static m => (ulong[])m.Clone())], [.. kept]).ConfigureAwait(false);
+        ulong[][]? among = null; // per batch: of the rows kept before these tests, those they keep
+        if (tested is not null)
+        {
+            Interlocked.Increment(ref _testedUnits);
+            among = new ulong[count][];
+            await AskAsync(b =>
+            {
+                int before = tested.Kept[b];
+                among[b] = new ulong[Masks.Words(before)];
+                Masks.Fill(among[b], before, true);
+                List<IArrowArray> filtered = [];
+                try
+                {
+                    foreach (int t in late.Late)
+                    {
+                        if (kept[b] == 0) break;
+                        if (!late.Tests[t].Asks) continue;
+                        int[] at = late.TestArguments[t];
+                        var columns = new IArrowArray[at.Length];
+                        for (int k = 0; k < at.Length; k++)
+                        {
+                            if (at[k] < 0 ? tested.HoldsKept(~at[k], b) : before == predicates.Lengths[b]) columns[k] = at[k] < 0 ? tested.Peek(~at[k], b) : predicates.Columns[at[k]][b]!;
+                            else
+                            {
+                                filtered.Add(at[k] < 0 ? tested.Filter(~at[k], b) : ArrowFilter.Filter(predicates.Columns[at[k]][b]!, tested.Masks[b]));
+                                columns[k] = filtered[^1];
+                            }
+                        }
+                        late.Tests[t].Keep(columns, before, among[b]);
+                        kept[b] = Masks.Count(among[b]);
+                    }
+                }
+                finally
+                {
+                    foreach (IArrowArray array in filtered) array.Dispose();
+                }
+                // Laid back over the rows kept before: a row those tests left out is left out of the batch's.
+                if (kept[b] < before)
+                    MaskExpand.Bits(MemoryMarshal.AsBytes(among[b].AsSpan()), 0, masks[b], SlotMask.FromBits(MemoryMarshal.AsBytes(tested.Masks[b].AsSpan()), 0, predicates.Lengths[b]));
+            }).ConfigureAwait(false);
+        }
+        long total = 0;
+        foreach (int k in kept) total += k;
         Interlocked.Add(ref _rowsKept, total);
         if (total == 0) return [];
 
-        LateMaterialization mode = late.Nested ? LateMaterialization.Sparse : _options.LateMaterialization switch
-        {
-            LateMaterialization.Auto => ReadMasked(late, unit.Group, predicates.Rows, masks, read) ? LateMaterialization.Masked : LateMaterialization.Sparse,
-            var chosen => chosen,
-        };
+        LateMaterialization mode = late.Nested ? LateMaterialization.Sparse
+            : Way(late.Remaining, _options.LateMaterialization, late.Tests.Any(static t => t.Asks));
         if (mode == LateMaterialization.Sparse)
         {
             Interlocked.Increment(ref _sparseUnits);
-            return await DecodeRowsAsync(unit, Selected(predicates.Rows, masks), check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
+            // Where no selected column is read already: the selected columns over the rows kept, in batches of their own (full ones).
+            if (!late.Reuses)
+                return await DecodeRowsAsync(unit, Selected(predicates.Rows, masks), check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
         }
-
-        bool masked = mode == LateMaterialization.Masked;
-        Interlocked.Increment(ref masked ? ref _maskedUnits : ref _denseUnits);
-        using Decoded others = await DecodeSetAsync(late.Remaining, unit.Group, ranges, useAsync, parallel, cancellationToken,
-            masked ? new Keeping(masks, kept) : null, scattered: scattered).ConfigureAwait(false);
+        else Interlocked.Increment(ref mode == LateMaterialization.Masked ? ref _maskedUnits : ref _denseUnits);
+        using Later others = await ReadLaterAsync(late.Remaining, mode, masks, kept).ConfigureAwait(false);
         List<RecordBatch> batches = [];
         try
         {
-            for (int b = 0; b < predicates.Batches; b++)
+            for (int b = 0; b < count; b++)
             {
                 if (kept[b] == 0) continue;
                 bool all = kept[b] == predicates.Lengths[b];
@@ -1087,13 +1195,23 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     }
                     for (int c = 0; c < _columns.Length; c++)
                     {
-                        // The selected columns the filter read come from its batches, the others from theirs (those
-                        // decoded masked hold the rows kept already).
-                        IArrowArray? source = late.Reuse[c] >= 0 ? predicates.Columns[late.Reuse[c]][b] : others.Columns[late.RemainingIndex[c]][b];
-                        IArrowArray column = all || late.Reuse[c] < 0 && others.Filtered[late.RemainingIndex[c]]
-                            ? late.Reuse[c] >= 0 ? predicates.Take(late.Reuse[c], b) : others.Take(late.RemainingIndex[c], b)
-                            : ArrowFilter.Filter(source!, masks[b]);
-                        columns.Add(late.Reuse[c] >= 0 ? Undictionary(column, _columns[c].Field.DataType) : column);
+                        // The selected columns read for the filter or a test come from their batches, the others from theirs.
+                        if (late.Reuse[c] >= 0)
+                        {
+                            IArrowArray column = all ? predicates.Take(late.Reuse[c], b) : ArrowFilter.Filter(predicates.Columns[late.Reuse[c]][b]!, masks[b]);
+                            columns.Add(Undictionary(column, _columns[c].Field.DataType));
+                        }
+                        else if (late.ReuseTested[c] >= 0)
+                        {
+                            // The rows kept before the tests, of which those they kept.
+                            IArrowArray column = tested!.Take(late.ReuseTested[c], b);
+                            if (kept[b] == tested.Kept[b]) columns.Add(column);
+                            else
+                            {
+                                using (column) columns.Add(ArrowFilter.Filter(column, among![b]));
+                            }
+                        }
+                        else columns.Add(others.Take(late.RemainingIndex[c], b));
                     }
                     // The rows kept, as delivered (whichever way the others were read).
                     check?.Check(columns, _options.RowIndexColumn is null ? 0 : 1, kept[b], predicates.Rows[b], all ? null : masks[b]);
@@ -1109,12 +1227,14 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     throw;
                 }
                 batches.Add(new RecordBatch(Schema, columns, kept[b]));
-                // Filtered copies (and the memory they share) are independent of the batch they came from.
-                if (!all)
+                // Filtered copies (and the memory they share) are independent of the batch they came from; what was taken is not there.
+                for (int c = 0; c < predicates.Columns.Length; c++)
                 {
-                    for (int c = 0; c < predicates.Columns.Length; c++) DisposeAt(predicates, c, b);
-                    for (int c = 0; c < others.Columns.Length; c++) DisposeAt(others, c, b);
+                    predicates.Columns[c][b]?.Dispose();
+                    predicates.Columns[c][b] = null;
                 }
+                tested?.Free(b);
+                others.Free(b);
             }
             return [.. batches];
         }
@@ -1124,11 +1244,90 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             throw;
         }
 
-        static void DisposeAt(Decoded decoded, int c, int b)
+        // Runs an asking of every batch, the batches side by side where the row group's columns are decoded so: a test's search of
+        // a row group of many rows is work for more than one thread, as it is for whoever handed it in.
+        async Task AskAsync(Action<int> ask)
         {
-            decoded.Columns[c][b]?.Dispose();
-            decoded.Columns[c][b] = null;
+            if (parallel && kept.Count(static k => k > 0) > 1)
+            {
+                await SideBySideAsync(count, null, b =>
+                {
+                    ask(b);
+                    return [];
+                }, blocking: !useAsync, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                for (int b = 0; b < count; b++) ask(b);
+            }
         }
+
+        // How a set of columns is read for the rows the masks keep now: as asked, or as chosen for them.
+        LateMaterialization Way(ColumnSet set, LateMaterialization asked, bool tests) => asked != LateMaterialization.Auto ? asked
+            : ReadMasked(set, tests, unit.Group, predicates.Rows, masks, read) ? LateMaterialization.Masked : LateMaterialization.Sparse;
+
+        // The columns of a set for the rows the masks keep of the filter's batches: all rows read (densely), all read and those
+        // kept appended where a column can (masked), or the rows kept read by their runs (sparsely).
+        async Task<Later> ReadLaterAsync(ColumnSet set, LateMaterialization mode, ulong[][] masks, int[] kept)
+        {
+            if (mode != LateMaterialization.Sparse)
+            {
+                return new(await DecodeSetAsync(set, unit.Group, ranges, useAsync, parallel, cancellationToken,
+                    mode == LateMaterialization.Masked ? new Keeping(masks, kept) : null, plan: scattered?.Plan).ConfigureAwait(false), null, masks, kept, predicates.Lengths);
+            }
+            long rows = 0;
+            foreach (int k in kept) rows += k;
+            long enough = Math.Max(2, (long)Math.Ceiling(rows * ScatteredRunsFrom));
+            KeptRows sparse = Kept(predicates.Rows, masks, kept, gaps: Runs(predicates.Rows, masks, enough) >= enough);
+            if (sparse.Keeping is not null) Interlocked.Increment(ref _scatteredUnits);
+            // Nested columns hold what their own steps read: beside masks, the rows kept alone, by a plan of the same batches.
+            return new(await DecodeSetAsync(set, unit.Group, sparse.Read, useAsync, parallel, cancellationToken, sparse.Keeping, plan: sparse.Plan,
+                nestedPlan: sparse.Keeping is not null && set.Columns.Any(static c => !c.IsFlat) ? Kept(predicates.Rows, masks, kept, gaps: false).Plan : null).ConfigureAwait(false),
+                sparse, masks, kept, predicates.Lengths);
+        }
+    }
+
+    /// <summary>
+    /// Columns decoded after a filter for the rows it kept (<paramref name="masks"/> over the filter's batches of
+    /// <paramref name="lengths"/> rows, <paramref name="kept"/> of each), in its batches or in those of
+    /// <paramref name="sparse"/>: an array holds the rows kept alone, or the rows read, of which a mask keeps them.
+    /// </summary>
+    private sealed class Later(Decoded decoded, KeptRows? sparse, ulong[][] masks, int[] kept, int[] lengths) : IDisposable
+    {
+        /// <summary>The masks the columns were read for, over the filter's batches, and the rows each keeps.</summary>
+        public ulong[][] Masks { get; } = masks;
+
+        /// <inheritdoc cref="Masks"/>
+        public int[] Kept { get; } = kept;
+
+        private int At(int b) => sparse?.Batch[b] ?? b;
+
+        // The mask of the rows kept over those the batch's arrays hold; null where they hold no others.
+        private ulong[]? Mask(int b) => sparse is null ? Kept[b] == lengths[b] ? null : Masks[b] : decoded.Lengths[At(b)] == Kept[b] ? null : sparse.Keeping!.Masks[At(b)];
+
+        /// <summary>Whether column <paramref name="c"/> holds in batch <paramref name="b"/> the rows kept alone.</summary>
+        public bool HoldsKept(int c, int b) => decoded.Filtered[c] || Mask(b) is null;
+
+        /// <summary>The array as it was decoded (its owner stays this).</summary>
+        public IArrowArray Peek(int c, int b) => decoded.Columns[c][At(b)]!;
+
+        /// <summary>The rows kept of an array that holds others too, as a new array.</summary>
+        public IArrowArray Filter(int c, int b) => ArrowFilter.Filter(decoded.Columns[c][At(b)]!, Mask(b)!);
+
+        /// <summary>The rows kept of column <paramref name="c"/> in batch <paramref name="b"/> (the caller disposes the array).</summary>
+        public IArrowArray Take(int c, int b) => HoldsKept(c, b) ? decoded.Take(c, At(b)) : Filter(c, b);
+
+        /// <summary>Frees what is left of batch <paramref name="b"/>.</summary>
+        public void Free(int b)
+        {
+            foreach (IArrowArray?[] column in decoded.Columns)
+            {
+                column[At(b)]?.Dispose();
+                column[At(b)] = null;
+            }
+        }
+
+        public void Dispose() => decoded.Dispose();
     }
 
     /// <summary>Whether a chunk has dictionary-encoded pages (its other pages, if any, are read value by value).</summary>
@@ -1173,6 +1372,90 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
+    /// The rows a filter kept as a plan for the columns read after it, in the filter's batches: a batch ends where one of the
+    /// filter's does (<see cref="Batch"/>: per batch of the filter its batch here, none (-1) where it kept no row), so the arrays
+    /// decoded by it lie beside the filter's. <see cref="Read"/> are the rows the plan reads; <see cref="Keeping"/> the rows kept
+    /// among them, batch by batch, where it reads others too (null: the rows kept alone).
+    /// </summary>
+    private sealed record KeptRows(Step[] Plan, RowRanges Read, Keeping? Keeping, int[] Batch);
+
+    /// <summary>
+    /// The plan of the rows the masks keep of the filter's batches (<paramref name="rows"/>, as <see cref="Decoded.Rows"/>;
+    /// <paramref name="kept"/> rows of each): the runs of kept rows read, the rows between them skipped, or, with
+    /// <paramref name="gaps"/> (many runs for their rows, as <see cref="Scattered"/> reads them), the short gaps within a batch
+    /// (<see cref="ReadGapRows"/>) read with them and masked.
+    /// </summary>
+    private static KeptRows Kept((long Start, int Count)[][] rows, ulong[][] masks, int[] kept, bool gaps)
+    {
+        List<Step> steps = [];
+        List<ulong[]> read = [];
+        List<int> counts = [];
+        List<(long Start, long Count)> ranges = [];
+        var batch = new int[rows.Length];
+        long passed = 0, runStart = -1; // the row after the last one read or skipped; the first row of the range being read
+        for (int b = 0; b < rows.Length; b++)
+        {
+            batch[b] = -1;
+            if (kept[b] == 0) continue;
+            batch[b] = counts.Count;
+            // The rows read into the batch, those of the read step gathered, the batch's first read step.
+            int inBatch = 0, pending = 0, first = -1, at = 0;
+            ulong[]? mask = gaps ? new ulong[Masks.Words(kept[b])] : null; // grown as gaps are read
+            foreach (var (start, count) in rows[b])
+            {
+                for (int i = 0; i < count;)
+                {
+                    int from = Masks.NextSet(masks[b], at + i, at + count);
+                    if (from >= at + count) break;
+                    int end = Masks.NextClear(masks[b], from, at + count);
+                    long row = start + from - at, gap = row - passed;
+                    // A gap read stays within the batch's row numbers (an int) with the rows it may still take.
+                    if (gaps && gap > 0 && gap < ReadGapRows && inBatch > 0 && (long)inBatch + gap + kept[b] <= int.MaxValue)
+                    {
+                        inBatch += (int)gap;
+                        pending += (int)gap;
+                    }
+                    else if (gap > 0)
+                    {
+                        EndStep();
+                        if (runStart >= 0) ranges.Add((runStart, passed - runStart));
+                        runStart = -1;
+                        for (long skip = gap; skip > 0; skip -= int.MaxValue) steps.Add(new(false, (int)Math.Min(skip, int.MaxValue), false, 0));
+                    }
+                    if (runStart < 0) runStart = row;
+                    if (mask is not null)
+                    {
+                        int words = Masks.Words(inBatch + end - from);
+                        if (words > mask.Length) System.Array.Resize(ref mask, Math.Max(words, 2 * mask.Length));
+                        Masks.SetRange(mask, inBatch, end - from);
+                    }
+                    inBatch += end - from;
+                    pending += end - from;
+                    passed = row + end - from;
+                    i = end - at;
+                }
+                at += count;
+            }
+            // The batch ends with its last kept row, read by the step gathered; its first read step reserves its rows.
+            EndStep();
+            steps[^1] = steps[^1] with { Export = true };
+            steps[first] = steps[first] with { Reserve = inBatch };
+            if (mask is not null) read.Add(mask.Length == Masks.Words(inBatch) ? mask : mask[..Masks.Words(inBatch)]);
+            counts.Add(kept[b]);
+
+            void EndStep()
+            {
+                if (pending == 0) return;
+                if (first < 0) first = steps.Count;
+                steps.Add(new(true, pending, false, 0));
+                pending = 0;
+            }
+        }
+        if (runStart >= 0) ranges.Add((runStart, passed - runStart));
+        return new([.. steps], RowRanges.Of(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges)), gaps ? new Keeping([.. read], [.. counts]) : null, batch);
+    }
+
+    /// <summary>
     /// The rows the filter kept, numbered in the row group: each batch's mask over its rows (<paramref name="rows"/>,
     /// the runs of rows of each batch, as <see cref="Decoded.Rows"/>).
     /// </summary>
@@ -1199,21 +1482,21 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Whether the other columns of a row group are read masked rather than by ranges (<see cref="LateMaterialization.Auto"/>):
+    /// Whether columns of a row group read after the filter are read masked rather than by ranges (<see cref="LateMaterialization.Auto"/>):
     /// by the bytes of their pages holding a kept row (<see cref="MaskedPagesFrom"/>) when every one has an offset
-    /// index, else by the runs of kept rows (<see cref="MaskedRunsFrom"/>), or masked at once where a test of rows asks.
-    /// No other column: masked (the filter's columns are reused).
+    /// index, else by the runs of kept rows (<see cref="MaskedRunsFrom"/>), or masked at once where a test of rows chose
+    /// the rows (<paramref name="tests"/>). No column: masked (the filter's columns are reused).
     /// </summary>
-    private bool ReadMasked(LateFilter late, int g, (long Start, int Count)[][] rows, ulong[][] masks, long read)
+    private bool ReadMasked(ColumnSet set, bool tests, int g, (long Start, int Count)[][] rows, ulong[][] masks, long read)
     {
         long keptBytes = 0, readBytes = 0;
-        foreach (ReadNode leaf in late.Remaining.Leaves)
+        foreach (ReadNode leaf in set.Leaves)
         {
             if (_file.PageIndexes.Get(g, leaf.Leaf!.LeafIndex, withColumns: false) is not { } index)
             {
                 // What a test of rows leaves (the keys a join has a match for) lies all over the row group, in runs of any length: no
-                // page is without such a row, and ranges would read every page, those of the tested columns a second time.
-                if (late.Tests.Any(static t => t.Asks)) return true;
+                // page is without such a row, and ranges would read every page.
+                if (tests) return true;
                 long enough = (long)Math.Ceiling(read * MaskedRunsFrom);
                 return Runs(rows, masks, enough) >= enough;
             }
@@ -1412,7 +1695,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private async Task<Decoded> DecodeColumnsAsync(ColumnSet set, int g, RowGroupChunks? chunks, IReadOnlyList<(long Start, long Count)>? ranges,
         bool parallel, CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, bool blocking = false,
-        ScatteredRows? scattered = null, IReadOnlyList<(long Start, long Count)>? nestedRows = null)
+        Step[]? steps = null, IReadOnlyList<(long Start, long Count)>? nestedRows = null, Step[]? nestedSteps = null)
     {
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows;
@@ -1424,9 +1707,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             long most = group.Columns.Max(c => c.MetaData?.NumValues ?? 0);
             if (rows > most) throw new ParquetFormatException($"Row group {g} has {rows} rows, more than any of its column chunks holds values ({most}).");
         }
-        IEnumerable<Step> plan = scattered?.Plan ?? Plan(rows, ranges);
+        IEnumerable<Step> plan = steps ?? Plan(rows, ranges);
         // Nested columns over rows of their own (a scattered selection's, the others reading its runs): the same batches.
-        IEnumerable<Step>? nestedPlan = nestedRows is not null && set.Columns.Any(static c => !c.IsFlat) ? Plan(rows, nestedRows) : null;
+        IEnumerable<Step>? nestedPlan = !set.Columns.Any(static c => !c.IsFlat) ? null : nestedSteps ?? (nestedRows is not null ? Plan(rows, nestedRows) : null);
         (long Start, long Length)[] at = ChunkRanges(set, g);
         // A hold on the file's mapping for the decode of this row group (the reader may outlive a disposed file), taken
         // only when a chunk of it is read from the mapping: making and dropping a mapping is not free (measured on
