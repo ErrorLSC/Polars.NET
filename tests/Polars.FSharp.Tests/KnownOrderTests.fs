@@ -20,6 +20,7 @@ module KnownOrderTests =
             SourceOrder = (fun source -> if source = LogicalPlanSource.Slot 0 then [ key "a"; key "b"; key "c" ] else [])
             StableSorts = true
             UnorderedJoinsKeepLeft = false
+            KeepsOrder = fun _ -> false
         }
 
     let private t = scan 0 [ "a"; "b"; "c"; "v" ]
@@ -738,3 +739,143 @@ module KnownOrderTests =
         let reversed = LogicalPlan.Sort(abc, [ { by "v" with Descending = true } ])
         let down = LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ { by "k" with Descending = true } ])
         Assert.Equal(([ { Left = "v"; Right = "k"; Descending = true; NullsLast = ValueSome false } ], -1, -1), merged (joined JoinKind.Inner reversed down [ col "v" ] [ col "k" ]))
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Nodes said to keep an order they do not state, columns equal in every row, and keys behind a cast
+
+    let private keepBoth how nullsEqual left right (leftOn: string list) (rightOn: string list) =
+        LogicalPlan.Join(left, right, leftOn |> List.map col, rightOn |> List.map col, how, None, JoinKeyCoalescing.KeepBoth, nullsEqual, false)
+
+    let private classes plan = KnownOrder.equalColumns plan |> List.map Set.toList |> List.sort
+
+    [<Fact>]
+    let ``A node said to keep its order has the one it would state`` () =
+        let loose = joined JoinKind.Inner abc xy [ col "a" ] [ col "x" ]
+        let equal = joined JoinKind.Inner abc xy [ col "a" ] [ col "x" ]
+        let said = { facts with KeepsOrder = fun node -> obj.ReferenceEquals(node, loose) }
+        Assert.Empty(KnownOrder.ofPlan facts loose)
+        Assert.Equal<string list>([ "a"; "b"; "c" ], KnownOrder.ofPlan said loose |> List.map (fun o -> o.Column))
+        Assert.Equal<string list>([ "a"; "b"; "c" ], KnownOrder.ofPlan said (LogicalPlan.Filter(loose, plus "v")) |> List.map (fun o -> o.Column))
+        // The node itself, not one equal to it.
+        Assert.Empty(KnownOrder.ofPlan said equal)
+        // No kind is said to keep what no kind that maintains order keeps.
+        let all = { facts with KeepsOrder = fun _ -> true }
+        for how in [ JoinKind.Full; JoinKind.Cross ] do
+            Assert.Empty(KnownOrder.ofPlan all (LogicalPlan.Join(abc, xy, [ col "a" ], [ col "x" ], how, None, JoinKeyCoalescing.Default, false, false)))
+        // Groups: the keys the input's order leads with.
+        let groups = LogicalPlan.GroupBy(abc, [ col "a"; col "b" ], [ "n", sum "v" ], None, false)
+        Assert.Empty(KnownOrder.ofPlan facts groups)
+        Assert.Equal<string list>([ "a"; "b" ], KnownOrder.ofPlan all groups |> List.map (fun o -> o.Column))
+
+    [<Fact>]
+    let ``RowOrders is told of the joins merged, and the joins above them follow`` () =
+        let orders = Kaminari.Samidare.RowOrders said
+        let lower = joined JoinKind.Left abc (scan 2 [ "k"; "w" ]) [ col "v" ] [ col "k" ]
+        let upper = joined JoinKind.Inner (LogicalPlan.Filter(lower, plus "v")) xy [ col "a" ] [ col "x" ]
+        let none, _, _ = orders.Merge upper
+        Assert.Empty none
+        orders.Keeps lower
+        let keys, leftSlot, rightSlot = orders.Merge upper
+        Assert.Equal(([ pair "a" "x" ], 0, 1), (List.ofArray keys, leftSlot, rightSlot))
+        // What the plan alone gives is told with it: a kept join over a sort of its own leans on no source.
+        let sortedLower = joined JoinKind.Inner (LogicalPlan.Sort(scan 3 [ "k"; "w" ], [ by "k" ])) (scan 2 [ "k"; "w" ]) [ col "w" ] [ col "k" ]
+        let above = joined JoinKind.Semi sortedLower xy [ col "k" ] [ col "x" ]
+        orders.Keeps sortedLower
+        let keys, leftSlot, rightSlot = orders.Merge above
+        Assert.Equal(([ { pair "k" "x" with NullsLast = ValueSome false } ], -1, 1), (List.ofArray keys, leftSlot, rightSlot))
+
+    [<Fact>]
+    let ``The keys of an inner join are equal in every row, and so are what carries them`` () =
+        let inner = keepBoth JoinKind.Inner false abc xy [ "a" ] [ "x" ]
+        Assert.Equal<string list list>([ [ "a"; "x" ] ], classes inner)
+        Assert.Equal<string list list>([ [ "a"; "x" ]; [ "b"; "y" ] ], classes (keepBoth JoinKind.Inner false abc xy [ "a"; "b" ] [ "x"; "y" ]))
+        // Not where a null matches a null, nor for rows without a match, nor for a key that is merged into the left's.
+        Assert.Empty(classes (keepBoth JoinKind.Inner true abc xy [ "a" ] [ "x" ]))
+        for how in [ JoinKind.Left; JoinKind.Full; JoinKind.Semi; JoinKind.Anti ] do
+            Assert.Empty(classes (keepBoth how false abc xy [ "a" ] [ "x" ]))
+        Assert.Empty(classes (joined JoinKind.Inner abc xy [ col "a" ] [ col "x" ]))
+        // A right column under the name the join gives it.
+        let suffixed = LogicalPlan.Join(abc, scan 0 [ "a"; "v" ], [ col "a" ], [ col "a" ], JoinKind.Inner, Some "_r", JoinKeyCoalescing.KeepBoth, false, false)
+        Assert.Equal<string list list>([ [ "a"; "a_r" ] ], classes suffixed)
+        // Carried as an order is, and by a sort; a column written over leaves its class.
+        Assert.Equal<string list list>([ [ "a"; "x" ] ], classes (LogicalPlan.Sort(LogicalPlan.Filter(inner, plus "v"), [ by "v" ])))
+        Assert.Equal<string list list>([ [ "p"; "q" ] ], classes (LogicalPlan.Project(inner, [ "p", col "a"; "q", col "x"; "v", col "v" ])))
+        Assert.Empty(classes (LogicalPlan.Project(inner, [ "p", col "a"; "v", col "v" ])))
+        Assert.Equal<string list list>([ [ "a"; "k" ] ], classes (LogicalPlan.Rename(inner, [ "x" ], [ "k" ])))
+        Assert.Empty(classes (LogicalPlan.WithColumns(inner, [ "x", plus "x" ])))
+        Assert.Equal<string list list>([ [ "a"; "x"; "z" ] ], classes (LogicalPlan.WithColumns(inner, [ "z", col "x" ])))
+        Assert.Empty(classes (LogicalPlan.GroupBy(inner, [ col "a"; col "x" ], [ "n", sum "v" ], None, true)))
+        // Through joins above: the left's by any that keeps left rows, both sides' and one class of two by an inner one.
+        let third = scan 4 [ "x"; "y" ] |> fun t -> LogicalPlan.Rename(t, [ "x"; "y" ], [ "m"; "n" ])
+        Assert.Equal<string list list>([ [ "a"; "x" ] ], classes (keepBoth JoinKind.Left false inner third [ "v" ] [ "m" ]))
+        Assert.Equal<string list list>([ [ "a"; "m"; "x" ] ], classes (keepBoth JoinKind.Inner false inner third [ "x" ] [ "m" ]))
+        Assert.Equal<string list list>([ [ "a"; "x" ] ], classes (keepBoth JoinKind.Inner false third inner [ "n" ] [ "v" ]) |> List.filter (fun c -> c <> [ "n"; "v" ]))
+
+    [<Fact>]
+    let ``An order is read by the key a column of it equals`` () =
+        let classes = [ Set.ofList [ "a"; "x" ] ]
+        Assert.Equal<ColumnOrder list>([ key "x"; key "b" ], KnownOrder.inTermsOf [ "x" ] classes [ key "a"; key "b" ])
+        // A column that is a key stays; one equal to a column before it orders nothing more.
+        Assert.Equal<ColumnOrder list>([ key "a"; key "b" ], KnownOrder.inTermsOf [ "a" ] classes [ key "a"; key "b" ])
+        Assert.Equal<ColumnOrder list>([ key "x"; key "b" ], KnownOrder.inTermsOf [ "x"; "b" ] classes [ key "a"; key "x"; key "b" ])
+        Assert.Equal<ColumnOrder list>([ key "a"; key "x" ], KnownOrder.inTermsOf [ "a"; "x" ] classes [ key "a"; key "x" ])
+        // Direction and the place of nulls are the order's.
+        Assert.Equal<ColumnOrder list>([ { down "x" with NullsLast = ValueSome true } ], KnownOrder.inTermsOf [ "x" ] classes [ { down "a" with NullsLast = ValueSome true } ])
+        Assert.Equal<ColumnOrder list>([ key "a" ], KnownOrder.inTermsOf [ "y" ] classes [ key "a" ])
+
+    [<Fact>]
+    let ``A join above an inner join merges by either of its keys`` () =
+        let orders = Kaminari.Samidare.RowOrders said
+        let lower = keepBoth JoinKind.Inner false abc (LogicalPlan.Rename(scan 4 [ "x"; "y" ], [ "x"; "y" ], [ "m"; "n" ])) [ "a" ] [ "m" ]
+        let byRight = joined JoinKind.Inner lower xy [ col "m" ] [ col "x" ]
+        let none, _, _ = orders.Merge byRight
+        Assert.Empty none
+        orders.Keeps lower
+        let keys, leftSlot, rightSlot = orders.Merge byRight
+        Assert.Equal(([ pair "m" "x" ], 0, 1), (List.ofArray keys, leftSlot, rightSlot))
+        // As the right side: its order is still the first table's.
+        let keys, leftSlot, rightSlot = orders.Merge(joined JoinKind.Semi xy lower [ col "x" ] [ col "m" ])
+        Assert.Equal(([ pair "x" "m" ], 1, 0), (List.ofArray keys, leftSlot, rightSlot))
+        // A left join's right key holds nulls among the left's keys in order.
+        let left = keepBoth JoinKind.Left false abc (LogicalPlan.Rename(scan 4 [ "x"; "y" ], [ "x"; "y" ], [ "m"; "n" ])) [ "a" ] [ "m" ]
+        orders.Keeps left
+        let unpaired, _, _ = orders.Merge(joined JoinKind.Inner left xy [ col "m" ] [ col "x" ])
+        Assert.Empty unpaired
+
+    [<Fact>]
+    let ``A key is in the order of the column it casts to a wider integer`` () =
+        let typed = LogicalSchema.OfFields [ "s", LogicalTypes.Int16; "i", LogicalTypes.Int32; "u", LogicalTypes.UInt32; "l", LogicalTypes.Int64; "w", LogicalTypes.UInt64; "f", LogicalTypes.Float32; "t", LogicalTypes.String ]
+        let cast name target = ScalarExpr.Cast(col name, target, false)
+        let column key = KnownOrder.keyColumn typed key
+        Assert.Equal(Some "i", column (col "i"))
+        Assert.Equal(Some "i", column (ScalarExpr.Alias(col "i", "k")))
+        Assert.Equal(Some "i", column (cast "i" LogicalTypes.Int64))
+        Assert.Equal(Some "s", column (ScalarExpr.Alias(ScalarExpr.Cast(cast "s" LogicalTypes.Int32, LogicalTypes.Int64, true), "k")))
+        Assert.Equal(Some "u", column (cast "u" LogicalTypes.Int64))
+        Assert.Equal(Some "l", column (cast "l" LogicalTypes.Int64))
+        // A cast that may change a value, or to no integer, is in no order known.
+        Assert.Equal(None, column (cast "l" LogicalTypes.Int32))
+        Assert.Equal(None, column (cast "u" LogicalTypes.Int32))
+        Assert.Equal(None, column (cast "i" LogicalTypes.UInt64))
+        Assert.Equal(None, column (cast "w" LogicalTypes.Int64))
+        Assert.Equal(None, column (cast "f" LogicalTypes.Float64))
+        Assert.Equal(None, column (cast "i" LogicalTypes.Float64))
+        Assert.Equal(None, column (cast "t" LogicalTypes.Int64))
+        Assert.Equal(None, column (cast "missing" LogicalTypes.Int64))
+        Assert.Equal(None, column (plus "i"))
+        Assert.Equal(Some [ "i"; "s" ], KnownOrder.keyColumns typed [ cast "i" LogicalTypes.Int64; col "s" ])
+        // Keys written as such casts are equal in the rows of an inner join, as the columns are; one cast to fewer values says nothing.
+        let ints = LogicalPlan.Scan(LogicalPlanSource.Slot 0, LogicalSchema.OfFields [ "i", LogicalTypes.Int32; "v", LogicalTypes.Int32 ])
+        let longs = LogicalPlan.Scan(LogicalPlanSource.Slot 1, LogicalSchema.OfFields [ "l", LogicalTypes.Int64 ])
+        let on (leftKey: ScalarExpr) (rightKey: ScalarExpr) = LogicalPlan.Join(ints, longs, [ leftKey ], [ rightKey ], JoinKind.Inner, None, JoinKeyCoalescing.KeepBoth, false, false)
+        Assert.Equal<string list list>([ [ "i"; "l" ] ], KnownOrder.equalColumns (on (cast "i" LogicalTypes.Int64) (col "l")) |> List.map Set.toList)
+        Assert.Empty(KnownOrder.equalColumns (on (col "i") (cast "l" LogicalTypes.Int32)))
+        Assert.Equal(None, KnownOrder.keyColumns typed [ col "i"; plus "s" ])
+        // A join whose keys are written so is one to merge, named by the columns.
+        let orders = Kaminari.Samidare.RowOrders said
+        let keys, leftSlot, rightSlot = orders.Merge(joined JoinKind.Inner abc xy [ cast "a" LogicalTypes.Int64 ] [ ScalarExpr.Alias(cast "x" LogicalTypes.Int64, "k") ])
+        Assert.Equal(([ pair "a" "x" ], 0, 1), (List.ofArray keys, leftSlot, rightSlot))
+        Assert.Equal("a", orders.KeyColumn(abc, cast "a" LogicalTypes.Int64))
+        Assert.Null(orders.KeyColumn(abc, plus "a"))
+        let narrowed, _, _ = orders.Merge(joined JoinKind.Inner abc xy [ cast "a" LogicalTypes.Int16 ] [ cast "x" LogicalTypes.Int16 ])
+        Assert.Empty narrowed

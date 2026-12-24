@@ -115,7 +115,8 @@ let private factsOf (declared: ColumnOrder list array) : OrderFacts =
             | LogicalPlanSource.Slot slot when slot >= 0 && slot < declared.Length -> declared[slot]
             | _ -> [])
       StableSorts = true
-      UnorderedJoinsKeepLeft = false }
+      UnorderedJoinsKeepLeft = false
+      KeepsOrder = fun _ -> false }
 
 let private facts: OrderFacts = factsOf declared
 

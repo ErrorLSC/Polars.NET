@@ -128,4 +128,73 @@ public partial class MergeJoinTests
         }
         if (to - from >= 300) Assert.True(pairs > 30_000, $"only {pairs} rows were compared");
     }
+
+    private static readonly string[] s_integers = ["S", "I", "U", "L"];
+
+    /// <summary>
+    /// Three random tables, each in the order of an integer column of its own type, joined one after another by those columns: the
+    /// first join merged, whether it is to keep the order or not, and the second one by the first table's key or by the second
+    /// table's, which equals it in the rows of an inner join. As many joins merge as the rule says, and the rows are the hashed joins'.
+    /// </summary>
+    [Fact]
+    public void MergedChainsOfJoins_GiveWhatHashedOnesGive()
+    {
+        var (from, to) = Environment.GetEnvironmentVariable("INAZUMA_MERGE_ROUNDS")?.Split('-') is [var a, var b] ? (int.Parse(a), int.Parse(b)) : (0, 150);
+        long rows = 0, byRight = 0;
+        int chains = 0;
+        for (int round = from; round < to; round++)
+        {
+            Random random = new(54000000 + round);
+            string[] keys = [.. Enumerable.Range(0, 3).Select(_ => s_integers[random.Next(s_integers.Length)])];
+            SortKey how = new(random.Next(3) == 0, random.Next(2) == 0);
+            int[] sizes = [0, 1, 30, 64, 90, 64, 90, 120];
+            List<RecordBatch> all = [];
+            MemoryBatchSource[] sources = [.. keys.Select(key =>
+            {
+                var (source, batches) = Table(random, sizes[random.Next(sizes.Length)], random.Next(3) * 0.2, [(key, how)], DeclaredOrder.Check);
+                all.AddRange(batches);
+                return source;
+            })];
+            try
+            {
+                JoinKind Kind() => random.Next(4) switch { 0 => JoinKind.Left, 1 => JoinKind.Semi, 2 => JoinKind.Anti, _ => JoinKind.Inner };
+                JoinKind lower = Kind(), upper = Kind();
+                bool lowerOrdered = random.Next(2) == 0, upperOrdered = random.Next(2) == 0, lowerNullsEqual = random.Next(4) == 0;
+                // The second table's key, where the first join gives it; as a cast written in the plan, at times.
+                bool right = (lower.IsInner || lower.IsLeft) && random.Next(2) == 0, written = random.Next(3) == 0;
+                LogicalPlan first = JoinOn(Scan(0), Scan(1), [Col(keys[0])], [Col(keys[1])], lower, lowerNullsEqual, lowerOrdered);
+                if (random.Next(3) == 0) first = LogicalPlan.NewFilter(first, ScalarExpr.NewBinary(BinaryOp.NotEq, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(1))));
+                ScalarExpr leftKey = Col(right ? keys[1] + "_r" : keys[0]), rightKey = Col(keys[2]);
+                if (written) (leftKey, rightKey) = (ScalarExpr.NewCast(leftKey, LogicalTypes.Int64, false), ScalarExpr.NewCast(rightKey, LogicalTypes.Int64, false));
+                LogicalPlan plan = JoinOn(first, Scan(2), [leftKey], [rightKey], upper, random.Next(4) == 0, upperOrdered, "_c");
+                plan = random.Next(3) == 0
+                    ? LogicalPlan.NewProject(plan, ListModule.OfArray([Tuple.Create("n", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false))]))
+                    // A column of each table the joins give.
+                    : LogicalPlan.NewProject(plan, ListModule.OfSeq(((string[])["T", "L", "S", .. lower.IsInner || lower.IsLeft ? (string[])["V_r"] : [], .. upper.IsInner || upper.IsLeft ? (string[])["V_c"] : []]).Select(static c => Tuple.Create(c, Col(c)))));
+                // The first join's rows come by the first table's key, and by the second one's where every row has it equal to that one.
+                int expected = !right || lower.IsInner && !lowerNullsEqual ? 2 : 1;
+                int block = 64 << random.Next(3);
+                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192);
+                List<string> hashed = Rows(plan, sources, options with { Merge = false }, 0), merged = Rows(plan, sources, options with { Merge = true }, expected, expected == 2 ? [0, 1, 2] : [0, 1]);
+                if (!(lowerOrdered && upperOrdered))
+                {
+                    hashed.Sort(StringComparer.Ordinal);
+                    merged.Sort(StringComparer.Ordinal);
+                }
+                Assert.True(hashed.SequenceEqual(merged), $"round {round}: {lower} on {keys[0]} = {keys[1]}, then {upper} by {(right ? "the right key" : "the left key")} = {keys[2]}, {hashed.Count} rows hashed, {merged.Count} merged; first difference at row {hashed.Zip(merged).TakeWhile(static p => p.First == p.Second).Count()}");
+                rows += merged.Count;
+                chains += expected - 1;
+                byRight += right && expected == 2 ? merged.Count : 0;
+            }
+            catch (Exception e) when (e is not Xunit.Sdk.XunitException)
+            {
+                throw new InvalidOperationException($"round {round}: {e.Message}", e);
+            }
+            finally
+            {
+                foreach (RecordBatch batch in all) batch.Dispose();
+            }
+        }
+        if (to - from >= 150) Assert.True(rows > 10_000 && chains > 80 && byRight > 1000, $"only {rows} rows were compared, {chains} chains merged, {byRight} rows of chains by the right key");
+    }
 }

@@ -269,9 +269,10 @@ public partial class MergeJoinTests
     // Which joins are merged
 
     /// <summary>
-    /// What decides whether a join is merged: its kind, its keys (columns as they are, of one type on both sides, paired as both orders
-    /// have them, each once, each under a name no other column of its side has: a name two columns have does not say which of them is
-    /// in order), the orders' directions and places of nulls, whether a table says its order at all, and whether a side is a subplan read
+    /// What decides whether a join is merged: its kind, its keys (columns as they are, or integers cast to a wider integer type, as the
+    /// engine casts keys of two types and as SQL writes them: of one type on both sides then, paired as both orders have them, each
+    /// once, each under a name no other column of its side has: a name two columns have does not say which of them is in order; a
+    /// cast that may change a value, or to no integer, is in no order known), the orders' directions and places of nulls, whether a table says its order at all, and whether a side is a subplan read
     /// twice. A join that is not merged is hashed: its rows are the same either way.
     /// </summary>
     [Theory]
@@ -280,7 +281,10 @@ public partial class MergeJoinTests
     [InlineData("cross", 0)]
     [InlineData("a key computed", 0)]
     [InlineData("a key computed under the ordered name", 0)]
-    [InlineData("keys of two types", 0)]
+    [InlineData("a key cast to a narrower type", 0)]
+    [InlineData("a key of floats cast to doubles", 0)]
+    [InlineData("keys of decimals cast to another scale", 0)]
+    [InlineData("an integer beside a decimal", 0)]
     [InlineData("a key the order does not start with", 0)]
     [InlineData("keys paired crosswise", 0)]
     [InlineData("a key paired with two", 0)]
@@ -292,6 +296,12 @@ public partial class MergeJoinTests
     [InlineData("a key's name on two columns of the right", 0)]
     // Merged.
     [InlineData("one key", 1)]
+    [InlineData("keys of two types", 1)]
+    [InlineData("a short beside an int", 1)]
+    [InlineData("an unsigned beside a long", 1)]
+    [InlineData("an unsigned beside an int", 1)]
+    [InlineData("a key cast as SQL writes it", 1)]
+    [InlineData("a key cast twice, under an alias", 1)]
     [InlineData("two keys", 1)]
     [InlineData("the first key of two", 1)]
     [InlineData("a pair written twice", 1)]
@@ -311,6 +321,7 @@ public partial class MergeJoinTests
         LogicalPlan shared = LogicalPlan.NewShared(7, Scan(0));
         // The rows come by V, which is renamed to T: the side has two columns T, the one in order behind the one that is not.
         MemoryBatchSource By(string column, int seed) => made.Random(seed, 200, 0.2, [(column, new SortKey())]);
+        static ScalarExpr Cast(string column, LogicalType type) => ScalarExpr.NewCast(Col(column), type, false);
         LogicalPlan TwoNamedT(int slot) => LogicalPlan.NewRename(Scan(slot), ListModule.OfArray(["V"]), ListModule.OfArray(["T"]));
         (LogicalPlan Plan, IBatchSource[] Sources, int[] LeansOn, bool Ordered) made_ = what switch
         {
@@ -318,7 +329,17 @@ public partial class MergeJoinTests
             "cross" => (LogicalPlan.NewJoin(Scan(0), Scan(1), ListModule.Empty<ScalarExpr>(), ListModule.Empty<ScalarExpr>(), JoinKind.Cross, Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true), [ByI(1), ByI(2)], [], false),
             "a key computed" => (JoinOn(Scan(0), Scan(1), [twice], [Col("I")], JoinKind.Inner), [ByI(1), ByI(2)], [], true),
             "a key computed under the ordered name" => (Join(LogicalPlan.NewWithColumns(Scan(0), ListModule.OfArray([Tuple.Create("I", ScalarExpr.NewUnary(UnaryOp.Negate, Col("I")))])), Scan(1), ["I"], JoinKind.Inner), [ByI(1), ByI(2)], [], true),
-            "keys of two types" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, rightKeys: ["L"]), [ByI(1), made.Random(2, 200, 0.2, [("L", new SortKey())])], [], true),
+            "a key cast to a narrower type" => (JoinOn(Scan(0), Scan(1), [Col("I")], [Cast("L", LogicalTypes.Int32)], JoinKind.Inner), [By("I", 1), By("L", 2)], [], true),
+            "a key of floats cast to doubles" => (JoinOn(Scan(0), Scan(1), [Cast("F", LogicalTypes.Float64)], [Col("D")], JoinKind.Inner), [By("F", 1), By("D", 2)], [], true),
+            "keys of decimals cast to another scale" => (JoinOn(Scan(0), Scan(1), [Cast("M", LogicalType.NewArrow(new Apache.Arrow.Types.Decimal128Type(38, 6)))], [Cast("M", LogicalType.NewArrow(new Apache.Arrow.Types.Decimal128Type(38, 6)))], JoinKind.Inner), [By("M", 1), By("M", 2)], [], true),
+            // The engine's own cast of the integer to the decimal may make a null of a value: no order to merge by.
+            "an integer beside a decimal" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, rightKeys: ["M"]), [By("I", 1), By("M", 2)], [], true),
+            "keys of two types" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, rightKeys: ["L"]), [By("I", 1), By("L", 2)], [0, 1], true),
+            "a short beside an int" => (Join(Scan(0), Scan(1), ["S"], JoinKind.Left, rightKeys: ["I"]), [By("S", 1), By("I", 2)], [0, 1], true),
+            "an unsigned beside a long" => (Join(Scan(0), Scan(1), ["U"], JoinKind.Inner, rightKeys: ["L"]), [By("U", 1), By("L", 2)], [0, 1], true),
+            "an unsigned beside an int" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, rightKeys: ["U"]), [By("I", 1), By("U", 2)], [0, 1], true),
+            "a key cast as SQL writes it" => (JoinOn(Scan(0), Scan(1), [Cast("I", LogicalTypes.Int64)], [Col("L")], JoinKind.Inner), [By("I", 1), By("L", 2)], [0, 1], true),
+            "a key cast twice, under an alias" => (JoinOn(Scan(0), Scan(1), [ScalarExpr.NewAlias(ScalarExpr.NewCast(Cast("S", LogicalTypes.Int32), LogicalTypes.Int64, true), "k")], [Col("L")], JoinKind.Semi), [By("S", 1), By("L", 2)], [0, 1], true),
             "a key the order does not start with" => (Join(Scan(0), Scan(1), ["V"], JoinKind.Inner), [ByTexts(1), ByTexts(2)], [], true),
             "keys paired crosswise" => (Join(Scan(0), Scan(1), ["T", "V"], JoinKind.Inner, rightKeys: ["V", "T"]), [ByTexts(1), ByTexts(2)], [], true),
             "a key paired with two" => (Join(Scan(0), Scan(1), ["T", "T"], JoinKind.Inner, rightKeys: ["T", "V"]), [ByTexts(1), ByTexts(2)], [], true),

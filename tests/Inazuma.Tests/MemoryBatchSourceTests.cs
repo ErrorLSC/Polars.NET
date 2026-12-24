@@ -127,26 +127,28 @@ public class MemoryBatchSourceTests
     /// <summary>
     /// A chain of three tables in the order of one key, joined in SQL. A record of what the optimizer and the rule make of it today, not
     /// a rule of its own: the joins stay as written (the reordering of joins, which knows nothing of the tables' orders, moves none
-    /// here; where it does, a join left with a side out of the key's order is hashed), and the second join merges where its key is the
-    /// first table's column, which the first join's rows are known to come by; written by the second table's column, equal to it in
-    /// every row, it is hashed: nothing says that the rows come by that one too. The rows are the same however many joins merge.
+    /// here; where it does, a join left with a side out of the key's order is hashed), and the second join merges whichever table's
+    /// column its key is written by: the first join's rows come by the first table's, and the second table's equals it in every row.
+    /// So with a key of another integer type, cast as SQL writes it. The rows are the same however many joins merge.
     /// </summary>
     [Fact]
     public void ASqlChainOfThreeTablesInOneOrder_MergesWhatTheOptimizerLeavesInOrder()
     {
         Row[] many = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0) with { I = i / 4, L = i })];
         Row[] one = [.. Enumerable.Range(0, 600).Select(static i => Tables.Random(new Random(i), 0) with { I = i, V = $"v{i}" })];
-        Row[] few = [.. Enumerable.Range(0, 100).Select(static i => Tables.Random(new Random(i), 0) with { I = 3 * i, T = $"t{i}" })];
+        Row[] few = [.. Enumerable.Range(0, 100).Select(static i => Tables.Random(new Random(i), 0) with { I = 3 * i, L = 3 * i, T = $"t{i}" })];
         List<RecordBatch> a = Tables.Batches(new Random(3), many), b = Tables.Batches(new Random(4), one), c = Tables.Batches(new Random(5), few);
         try
         {
             Kaminari.Samidare.Sql.SqlCatalog catalog = new();
             foreach (var (name, table) in ((string, List<RecordBatch>)[])[("a", a), ("b", b), ("c", c)])
                 catalog.Register(name, new MemoryBatchSource(name, table[0].Schema, table, [("I", new SortKey())], DeclaredOrder.Check));
+            // The third table again, saying the order of its column of another type, which holds the same numbers.
+            catalog.Register("d", new MemoryBatchSource("d", c[0].Schema, c, [("L", new SortKey())], DeclaredOrder.Check));
             List<(long?, string, string)> expected = [.. many.Where(static r => r.I < 300 && r.I % 3 == 0).Select(static r => (r.L, $"v{r.I}", $"t{r.I / 3}")).Order()];
-            foreach (var (third, merged) in ((string, int)[])[("b.I = c.I", 1), ("a.I = c.I", 2)])
+            foreach (var (third, on, merged) in ((string, string, int)[])[("c", "b.I = c.I", 2), ("c", "a.I = c.I", 2), ("d", "b.I = d.L", 2), ("d", "d.L = a.I", 2)])
             {
-                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new Backend(), $"select a.L, b.V, c.T from a join b on a.I = b.I join c on {third}");
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new Backend(), $"select a.L, b.V, {third}.T from a join b on a.I = b.I join {third} on {on}");
                 foreach (bool merge in (bool[])[false, true])
                 {
                     CompiledQuery query = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 3, Merge: merge), inOrder);

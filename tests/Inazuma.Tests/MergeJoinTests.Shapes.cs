@@ -146,6 +146,14 @@ public partial class MergeJoinTests
     [InlineData("a left column of rows with a match", 1)]
     [InlineData("right columns alone", 1)]
     [InlineData("a merged join merged with a third table", 2)]
+    [InlineData("a merged join that keeps no order, merged with a third table", 2)]
+    [InlineData("merged by the lower join's right key", 2)]
+    [InlineData("merged by a left join's right key", 1)]
+    [InlineData("merged by the right key of a join where nulls are equal", 1)]
+    [InlineData("a filter and the right key renamed between two merges", 2)]
+    [InlineData("the left key projected away between two merges", 1)]
+    [InlineData("three merges, each by the key the one before added", 3)]
+    [InlineData("a merged join as the right side of a merge", 2)]
     [InlineData("a side that probes a join keeping rows", 1)]
     [InlineData("a side that probes a join adding columns", 1)]
     [InlineData("a side of groups in order", 1)]
@@ -154,6 +162,8 @@ public partial class MergeJoinTests
     [InlineData("the second input of a union", 1)]
     [InlineData("the first input of a union", 1)]
     [InlineData("the build side of a hashed join", 1)]
+    [InlineData("a hashed join that keeps no order beneath a join by its left key", 0)]
+    [InlineData("merged by the right key of a join on a key cast", 2)]
     [InlineData("a limit on each side", 1)]
     [InlineData("rows numbered", 1)]
     public void AMergedJoinAmongOtherNodes_GivesTheHashedOnesRows(string what, int merged)
@@ -163,6 +173,8 @@ public partial class MergeJoinTests
         Random random = new(4);
         MemoryBatchSource unordered = made.Of([.. Enumerable.Range(0, 150).Select(_ => Tables.Random(random, 0.2))], 11);
         LogicalPlan joined = Join(Scan(0), Scan(1), ["I"], JoinKind.Inner);
+        // A join that states no order of its rows: merged, they come in the left side's all the same, and a join above may merge by it.
+        LogicalPlan Loose(JoinKind kind) => Join(Scan(0), Scan(1), ["I"], kind, ordered: false);
         LogicalPlan Slim(LogicalPlan plan, params string[] columns) => LogicalPlan.NewProject(plan, ListModule.OfSeq(columns.Select(static c => Tuple.Create(c, Col(c)))));
         foreach (int threads in (int[])[1, 5])
         {
@@ -173,6 +185,22 @@ public partial class MergeJoinTests
                 "a left column of rows with a match" => (Slim(Join(Scan(0), Scan(1), ["I"], JoinKind.Semi), "T"), [ordered0, ordered1], [0, 1], true),
                 "right columns alone" => (Slim(Join(Scan(0), Scan(1), ["I"], JoinKind.Left), "V_r", "L_r"), [ordered0, ordered1], [0, 1], true),
                 "a merged join merged with a third table" => (Join(joined, Scan(2), ["I"], JoinKind.Left, suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1, 2], true),
+                "a merged join that keeps no order, merged with a third table" => (Join(Loose(JoinKind.Inner), Scan(2), ["I"], JoinKind.Left, suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1, 2], false),
+                "merged by the lower join's right key" => (Join(Loose(JoinKind.Inner), Scan(2), ["I_r"], JoinKind.Inner, rightKeys: ["I"], suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1, 2], false),
+                // Rows without a match have a null there, among the left's keys in order.
+                "merged by a left join's right key" => (Join(Loose(JoinKind.Left), Scan(2), ["I_r"], JoinKind.Inner, rightKeys: ["I"], suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1], false),
+                "merged by the right key of a join where nulls are equal" => (Join(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, nullsEqual: true, ordered: false), Scan(2), ["I_r"], JoinKind.Inner, rightKeys: ["I"], suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1], false),
+                "a filter and the right key renamed between two merges" => (Join(LogicalPlan.NewRename(LogicalPlan.NewFilter(Loose(JoinKind.Inner), ScalarExpr.NewBinary(BinaryOp.NotEq, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(1)))), ListModule.OfArray(["I_r"]), ListModule.OfArray(["K"])),
+                    Scan(2), ["K"], JoinKind.Left, rightKeys: ["I"], suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1, 2], false),
+                // The order is known by the left key: without it nothing says how the rows come.
+                "the left key projected away between two merges" => (Join(Slim(Loose(JoinKind.Inner), "I_r", "L", "V_r"), Scan(2), ["I_r"], JoinKind.Inner, rightKeys: ["I"], suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1], false),
+                "three merges, each by the key the one before added" => (Join(Join(Loose(JoinKind.Inner), Slim(Scan(2), "I", "T"), ["I_r"], JoinKind.Inner, ordered: false, rightKeys: ["I"], suffix: "_c"), Slim(Scan(0), "I", "V"), ["I_c"], JoinKind.Semi, rightKeys: ["I"], suffix: "_d"),
+                    [ordered0, ordered1, ordered2], [0, 1, 2], false),
+                "a merged join as the right side of a merge" => (Join(Scan(2), Slim(Loose(JoinKind.Inner), "I", "I_r", "V_r"), ["I"], JoinKind.Inner, rightKeys: ["I_r"], suffix: "_c"), [ordered0, ordered1, ordered2], [0, 1, 2], false),
+                // A hashed join that states no order gives none: the join above is not merged by its left side's.
+                "a hashed join that keeps no order beneath a join by its left key" => (Join(Join(Scan(0), Slim(Scan(2), "S", "U"), ["S"], JoinKind.Inner, ordered: false, suffix: "_c"), Scan(1), ["I"], JoinKind.Left), [ordered0, ordered1, unordered], [], false),
+                "merged by the right key of a join on a key cast" => (Join(JoinOn(Scan(0), Scan(1), [ScalarExpr.NewCast(Col("I"), LogicalTypes.Int64, false)], [Col("L")], JoinKind.Inner, ordered: false), Scan(2), ["L_r"], JoinKind.Inner, rightKeys: ["L"], suffix: "_c"),
+                    [ordered0, made.Random(5, 120, 0.2, [("L", new SortKey())]), made.Random(6, 100, 0.2, [("L", new SortKey())])], [0, 1, 2], false),
                 "a side that probes a join keeping rows" => (Join(Join(Scan(0), Scan(2), ["S"], JoinKind.Semi), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1, unordered], [0, 1], true),
                 "a side that probes a join adding columns" => (Join(Join(Scan(0), Slim(Scan(2), "S", "U"), ["S"], JoinKind.Inner, suffix: "_c"), Scan(1), ["I"], JoinKind.Left), [ordered0, ordered1, unordered], [0, 1], true),
                 "a side of groups in order" => (Join(PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", Len), ("most", PlanTests.Agg(AggKind.Max, Col("L")))]), Scan(1), ["I"], JoinKind.Inner), [ordered0, ordered1], [0, 1], true),
