@@ -10,7 +10,11 @@ namespace Kaminari.Inazuma.Execution;
 /// caller disposes the batches it is given. A read that failed or was cancelled ends the run: the rows it was at are
 /// lost, so every later read fails as it did.
 /// </summary>
-internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options) : IBatchStream
+/// <param name="stages">The stages, each after those it reads.</param>
+/// <param name="schema">The columns of the last one's rows.</param>
+/// <param name="options">How to work.</param>
+/// <param name="feeds">Whether the rows are an input of a join that merges them (<see cref="MergedRows"/>).</param>
+internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options, bool feeds = false) : IBatchStream
 {
     private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows);
     private int _stage;
@@ -35,7 +39,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
         {
             while (!_finished && !_result.IsReady)
             {
-                _run ??= new(stages[_stage], _gathered, _result, options);
+                _run ??= new(stages[_stage], _gathered, _result, options, feeds && _stage == stages.Length - 1);
                 if (await _run.StepAsync(async, cancellationToken).ConfigureAwait(false)) continue;
                 // The stage is at its end: what no later one reads goes, what it gathered is there for those that do.
                 if (_stage == stages.Length - 1) _finished = true;

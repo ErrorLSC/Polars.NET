@@ -60,8 +60,8 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             var (_, column, key) = _order[broken.Key];
             string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", _order[..broken.Key].Select(static k => $"'{k.Name}'"))})";
             return $"Row {broken.Row} of '{name}' sorts before the row above it by '{column}'{tied}: {broken.Value} after {broken.Previous}, while the table was said to come sorted by "
-                   + $"'{column}' {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, and the query leans on that (a sort was left out for it). "
-                   + "Give the table with DeclaredOrder.Ignore to have its rows sorted instead.";
+                   + $"'{column}' {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, and the query leans on that (a sort was left out for it, or a join merges its sides by it). "
+                   + "Give the table with DeclaredOrder.Ignore to have the query run without it.";
         }
         return null;
     }
@@ -107,9 +107,11 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
 
     public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
 
+    public bool ChecksOrder => _order.Length > 0 && declaredOrder == DeclaredOrder.Check;
+
     public IBatchStream Open(SourceRead read)
     {
-        if (read.InOrder && _order.Length > 0 && declaredOrder == DeclaredOrder.Check)
+        if (read.InOrder && ChecksOrder)
         {
             LazyInitializer.EnsureInitialized(ref _outOfOrder, () => new(OutOfOrder));
             if (_outOfOrder.Value is { } wrong) throw new InvalidDataException(wrong);

@@ -42,14 +42,15 @@ internal sealed class StageRun : IDisposable
     /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
     /// <param name="result">Takes the rows of a stage that gathers none.</param>
     /// <param name="options">How to work.</param>
-    public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options)
+    /// <param name="feeds">Whether its rows are an input of a join that merges them: whoever reads them has work of its own: it runs the piece it waits for where no thread has begun it, and no later one.</param>
+    public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options, bool feeds = false)
     {
         stage = stage with { Sink = stage.Sink?.ForRun() };
         _passes = stage.Passes;
-        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options.Workers, options.KeyTestRows, _passes ? result.Schema : null));
+        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes ? result.Schema : null));
         // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
-            || stage.Pipelines.All(static p => p.Source is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows;
+            || stage.Pipelines.All(static p => p.Source is null && p.Merge is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows;
         if (alone || stage.Sink is { Merges: false }) _gathering = stage.Sink?.Start();
         _ordered = stage.Sink is null ? result : _gathering as IOrderedSink;
         if (alone) (_gathering as IPartialGathering)?.Begin(0);
@@ -60,7 +61,7 @@ internal sealed class StageRun : IDisposable
             _workers = new(stage, gathered, options, (IBlockSink?)_gathering ?? _ordered!, _stop);
             if (_gathering is IPartialGathering { Partitions: true }) _workers.Appended = Look;
         }
-        else _ahead = new(2 * options.Workers, options.Workers, help: true, opened: stage.Sink is not null, dropped: static pieces => pieces?.ForEach(static p => p.Dispose()));
+        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null, dropped: static pieces => pieces?.ForEach(static p => p.Dispose()));
     }
 
     /// <summary>Works on through the rows; false when there are none left, or no more are needed.</summary>

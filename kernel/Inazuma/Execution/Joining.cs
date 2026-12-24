@@ -177,10 +177,13 @@ internal sealed unsafe class JoinRows : IRowBlocks
 
     public int Rows => _rows.Rows;
 
-    private ColumnBlock Unheld(ColumnBlock block)
+    private ColumnBlock Unheld(ColumnBlock block) => Unheld(block, _lasting);
+
+    /// <summary>The same block with its long strings held by no one: who takes them copies them. Its table of buffers lies in <paramref name="lasting"/>.</summary>
+    public static ColumnBlock Unheld(ColumnBlock block, BlockScratch lasting)
     {
         if (block.BufferCount == 0) return block;
-        var buffers = new Span<BytesBuffer>(_lasting.RentPointer<BytesBuffer>(block.BufferCount), block.BufferCount);
+        var buffers = new Span<BytesBuffer>(lasting.RentPointer<BytesBuffer>(block.BufferCount), block.BufferCount);
         for (int b = 0; b < buffers.Length; b++) buffers[b] = new(block.Buffers[b].Pointer, block.Buffers[b].Length);
         fixed (BytesBuffer* unheld = buffers) block.Buffers = unheld; // scratch: native memory, whose address holds
         return block;

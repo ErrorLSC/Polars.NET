@@ -1,6 +1,6 @@
 namespace Kaminari.Inazuma;
 
-/// <summary>How the engine works through the rows: never what it gives.</summary>
+/// <summary>How the engine works through the rows: never what it gives, but for <paramref name="Merge"/> where a table's declared order is wrong.</summary>
 /// <param name="BlockRows">
 /// The rows of a block (a multiple of 64). What a thread computes must stay in its share of the cache: with a thread per
 /// processor TPC-H's Q1 took three times as long with 8K rows as with 2K. One thread alone is up to a tenth faster from 4K on.
@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma;
 /// The rows a result batch is gathered up to. A piece one thread made whole is a batch as it is from half as many on, and so is a
 /// piece of the source handed on (<see cref="PassRows"/>); what was gathered before such a piece is a batch of its own, however short.
 /// </param>
-/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted.</param>
+/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted, and each side of a join that merges its inputs works with as many of its own.</param>
 /// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
 /// <param name="RowsApart">The groups in a thread's table before it is put aside, to be merged with the others by partitions, and another one begun.</param>
 /// <param name="MostApart">The groups in tables put aside before those are merged, not only at the end.</param>
@@ -34,8 +34,13 @@ namespace Kaminari.Inazuma;
 /// result is columns of the source and nothing else: the result's batches are then the source's, cut at <see cref="MorselRows"/>.
 /// Fewer rows are copied and put together, so that a source of small batches does not give a result of as many.
 /// </param>
+/// <param name="Merge">
+/// Whether a join of two inputs whose rows come in the order of its keys is done by merging them (<c>MergedRows</c>): neither side is
+/// held, but one thread alone pairs the rows. True: wherever a join can be; false or null: never (no rule chooses yet). It changes
+/// the rows only where a source's declared order is wrong and trusted; where such a source has its order checked (<see cref="DeclaredOrder.Check"/>), the query fails instead.
+/// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null)
 {
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;

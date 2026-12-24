@@ -60,6 +60,8 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
 
     public IBatchStream Open(IReadOnlyList<int> columns) => Open(new SourceRead(columns));
 
+    public bool ChecksOrder => declaredOrder == DeclaredOrder.Check && !RowOrder.IsEmpty;
+
     public IBatchStream Open(SourceRead read)
     {
         string[] names = [.. read.Columns.Select(c => _schema.FieldsList[c].Name)];
@@ -74,7 +76,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             // Only the keys said: what the file declares behind them no plan leans on.
             VerifySortingColumns = read.InOrder && declaredOrder == DeclaredOrder.Check,
             SortingKeysVerified = RowOrder.Length,
-            SortingBreakAdvice = $"a sort was left out of the query for it. Open the table '{name}' with DeclaredOrder.Ignore to have its rows sorted instead.",
+            SortingBreakAdvice = $"a sort was left out of the query for it, or a join merges its sides by it. Open the table '{name}' with DeclaredOrder.Ignore to have the query run without it.",
         });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.
         int[] places = [.. names.Select(n => reader.Schema.GetFieldIndex(n))];

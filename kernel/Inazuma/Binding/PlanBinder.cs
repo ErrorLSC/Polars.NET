@@ -5,6 +5,7 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Joining;
 using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -33,8 +34,14 @@ internal sealed partial class PlanBinder
         /// <summary>What the source filters its rows by itself.</summary>
         public ScalarExpr? Filter { get; set; }
 
-        /// <summary>Whether the plan leans on the order the source says its rows come in.</summary>
-        public bool InOrder { get; init; }
+        /// <summary>The slot of that source.</summary>
+        public int Slot { get; init; } = -1;
+
+        /// <summary>Whether the plan leans on the order the source says its rows come in: known once every join is bound.</summary>
+        public bool InOrder { get; set; }
+
+        /// <summary>The join whose rows it reads, where that merges two inputs; they enter the stage here.</summary>
+        public MergeDraft? Merge { get; init; }
 
         /// <summary>The last pipeline of the stage whose rows it reads, if it reads one's.</summary>
         public Draft? Reads { get; init; }
@@ -94,18 +101,36 @@ internal sealed partial class PlanBinder
 
     private readonly RowEstimates _estimates;
     private readonly JoinSide? _build;
-    private readonly IReadOnlyCollection<int> _inOrder; // the slots of the sources whose said order the plan leans on
+    private readonly HashSet<int> _inOrder; // the slots of the sources whose said order the plan leans on: the caller's, and those of the joins that merge
+    private readonly List<Draft> _scans = [];
+    private readonly RowOrders _orders;
+    private readonly bool _merge;
+    private int _merged;
 
-    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder) =>
-        (_sources, _estimates, _build, _inOrder) = (sources, new([.. sources]), build, inOrder);
+    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder, bool merge) =>
+        (_sources, _estimates, _orders, _build, _inOrder, _merge) = (sources, new([.. sources]), new([.. sources]), build, [.. inOrder], merge);
+
+    /// <summary>
+    /// A join bound as a merge of its inputs: the ends of the two sides, what each gives the pipeline that reads the join (its columns,
+    /// the left one's first), the registers of the keys in the order merged by, and for each side whose rows are checked to come so the table that says it.
+    /// </summary>
+    private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight);
+
+    /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs.</summary>
+    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, out int[], out int)"/>
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null) =>
+        Bind(plan, sources, build, inOrder, merge: false, out _, out _);
 
     /// <param name="plan">The plan.</param>
     /// <param name="sources">The sources its scans read, by slot.</param>
     /// <param name="build">The side every join builds, to try both; null: the one estimated smaller.</param>
     /// <param name="inOrder">The slots of the sources whose said order the plan leans on (the optimizer left a Sort out for it): they are read with it checked.</param>
+    /// <param name="merge">Whether joins of inputs in the order of their keys merge them (<see cref="EngineOptions.Merge"/>).</param>
+    /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins lean on.</param>
+    /// <param name="merged">How many joins merge.</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, out int[] leaned, out int merged)
     {
         inOrder ??= [];
         foreach (int slot in inOrder)
@@ -117,7 +142,7 @@ internal sealed partial class PlanBinder
             if (table is not ISourceOrdering { RowOrder.IsEmpty: false })
                 throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
         }
-        PlanBinder binder = new(sources, build, inOrder);
+        PlanBinder binder = new(sources, build, inOrder, merge);
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -125,6 +150,8 @@ internal sealed partial class PlanBinder
             if (why is not null) binder._unsupported.Add($"Result: {why}");
         }
         if (binder._unsupported.Count > 0 || result is null) throw new UnsupportedPlanException(binder._unsupported);
+        foreach (Draft scan in binder._scans) scan.InOrder = binder._inOrder.Contains(scan.Slot);
+        (leaned, merged) = ([.. binder._inOrder.Order()], binder._merged);
         Stage[] stages = binder.Stages(result.Draft, [.. result.Scope.Columns.Select(static c => c.Register)]);
         return (stages, new Schema([.. result.Scope.Columns.Select(c => new Field(c.Name, ResultType(result.Expressions.TypeOf(c.Register)), true))], null));
     }
@@ -176,6 +203,7 @@ internal sealed partial class PlanBinder
             }
             foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
             Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe);
+            if (draft.Merge is { } merge) pipeline = pipeline with { Merge = Merged(merge, pipeline) };
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
             foreach (Draft input in draft.Inputs) next.Add(input, draft);
             pipelines.Add(draft, pipeline);
@@ -201,6 +229,21 @@ internal sealed partial class PlanBinder
         }
 
         Draft End(Draft draft) => next.TryGetValue(draft, out Draft? taker) ? End(taker) : draft;
+
+        // The two sides of a merged join, each as stages of its own that give the columns read of it and its keys, each register once.
+        MergeJoin Merged(MergeDraft merge, Pipeline reader)
+        {
+            int ofLeft = merge.LeftGiven.Length;
+            int[] taken = [.. reader.Columns.Select(static c => c.Ordinal)];
+            // (The numbers of the join's rows, where the reader numbers them, are no column of a side.)
+            int[] left = [.. taken.Where(o => o != SourceColumn.RowNumber && o < ofLeft).Select(o => merge.LeftGiven[o]).Concat(merge.LeftKeys).Distinct()];
+            int[] right = [.. taken.Where(o => o >= ofLeft).Select(o => merge.RightGiven[o - ofLeft]).Concat(merge.RightKeys).Distinct()];
+            return new(Stages(merge.Left, left), SchemaOf(merge.Left, left), Stages(merge.Right, right), SchemaOf(merge.Right, right),
+                [.. merge.LeftKeys.Select(k => left.IndexOf(k))], [.. merge.RightKeys.Select(k => right.IndexOf(k))], merge.Names, merge.Order, merge.Kind, merge.NullsEqual,
+                [.. taken.Select(o => o == SourceColumn.RowNumber ? (false, -1) : o < ofLeft ? (false, left.IndexOf(merge.LeftGiven[o])) : (true, right.IndexOf(merge.RightGiven[o - ofLeft])))], merge.ChecksLeft, merge.ChecksRight);
+
+            static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ResultType(side.Expressions.TypeOf(r)), true))], null);
+        }
 
         void Visit(Draft draft)
         {
@@ -489,6 +532,7 @@ internal sealed partial class PlanBinder
             return null;
         }
         if (Keys() is not var (ofLeft, ofRight)) return null; // noted
+        if (Merging(ofLeft, ofRight) is { } merging) return merging;
         if (ReadsLeftFirst(join))
         {
             // The left side, kept with a table of its keys, lets those right rows through that match; then it is the one to probe the few.
@@ -537,45 +581,101 @@ internal sealed partial class PlanBinder
         Bound carried = Moved(probe, joined), added = Moved(build, joined);
         var (ofLeftSide, ofRightSide) = buildsLeft ? (added, carried) : (carried, added);
 
-        string[] merged = IrOps.CoalescedRightKeys(kind, join.coalesce, join.leftOn, join.rightOn);
-        List<(string Name, int Register, string? WhyNot)> columns = [.. ofLeftSide.Scope.Columns];
-        HashSet<string> leftNames = [.. columns.Select(static c => c.Name)], names = [.. leftNames];
-        if (kind.IsFull && merged.Length > 0)
-        {
-            // Rows without a left one have the right one's key, in the type that holds both (the schema's).
-            foreach (var (l, r) in join.leftOn.Zip(join.rightOn, static (l, r) => (((ScalarExpr.Column)l).name, ((ScalarExpr.Column)r).name)).DistinctBy(static k => k.Item1))
-            {
-                int at = columns.FindIndex(c => c.Name == l);
-                Bound both = new(joined, new([("left", columns[at].Register, null), ("right", ofRightSide.Scope.Find(r), null)]));
-                ScalarExpr leftKey = ScalarExpr.NewColumn("left"), rightKey = ScalarExpr.NewColumn("right");
-                IArrowType a = joined.Expressions.TypeOf(columns[at].Register), b = joined.Expressions.TypeOf(both.Scope.Find("right"));
-                if (a is not NullType && b is not NullType && !ValueTypes.Same(a, b) && Common(a, b) is not null)
-                {
-                    IArrowType wide = ((LogicalType.Arrow)IrOps.InferSchema(join).Fields.First(f => f.Name == l).DataType).arrowType;
-                    if (wide is IntegerType && !(Keeps(a, wide) && Keeps(b, wide)))
-                    {
-                        _unsupported.Add($"Join: one key column of {a.Name} and {b.Name}");
-                        return null;
-                    }
-                    (leftKey, rightKey) = (To(leftKey, a), To(rightKey, b));
+        return Named(joined, ofLeftSide, ofRightSide);
 
-                    ScalarExpr To(ScalarExpr key, IArrowType has) => ValueTypes.Same(has, wide) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wide), true);
-                }
-                columns[at] = (l, joined.Expressions.Bind(ScalarExpr.NewCoalesce(ListModule.OfArray([leftKey, rightKey])), both.Scope, "Join"), null);
-            }
-        }
-        foreach (var column in ofRightSide.Scope.Columns)
+        // The columns of a join whose rows a pipeline has: the left side's, then the right one's under names of their own, without the keys
+        // that are one with the left one's.
+        Bound? Named(Draft into, Bound leftRows, Bound rightRows, bool quiet = false)
         {
-            if (merged.Contains(column.Name)) continue;
-            string name = leftNames.Contains(column.Name) ? column.Name + (join.suffix?.Value ?? IrOps.DefaultRightSuffix) : column.Name;
-            if (!names.Add(name))
+            string[] merged = IrOps.CoalescedRightKeys(kind, join.coalesce, join.leftOn, join.rightOn);
+            List<(string Name, int Register, string? WhyNot)> columns = [.. leftRows.Scope.Columns];
+            HashSet<string> leftNames = [.. columns.Select(static c => c.Name)], names = [.. leftNames];
+            if (kind.IsFull && merged.Length > 0)
             {
-                _unsupported.Add($"Join: two columns named '{name}'");
-                return null;
+                // Rows without a left one have the right one's key, in the type that holds both (the schema's).
+                foreach (var (l, r) in join.leftOn.Zip(join.rightOn, static (l, r) => (((ScalarExpr.Column)l).name, ((ScalarExpr.Column)r).name)).DistinctBy(static k => k.Item1))
+                {
+                    int at = columns.FindIndex(c => c.Name == l);
+                    Bound both = new(into, new([("left", columns[at].Register, null), ("right", rightRows.Scope.Find(r), null)]));
+                    ScalarExpr leftKey = ScalarExpr.NewColumn("left"), rightKey = ScalarExpr.NewColumn("right");
+                    IArrowType a = into.Expressions.TypeOf(columns[at].Register), b = into.Expressions.TypeOf(both.Scope.Find("right"));
+                    if (a is not NullType && b is not NullType && !ValueTypes.Same(a, b) && Common(a, b) is not null)
+                    {
+                        IArrowType wide = ((LogicalType.Arrow)IrOps.InferSchema(join).Fields.First(f => f.Name == l).DataType).arrowType;
+                        if (wide is IntegerType && !(Keeps(a, wide) && Keeps(b, wide)))
+                        {
+                            _unsupported.Add($"Join: one key column of {a.Name} and {b.Name}");
+                            return null;
+                        }
+                        (leftKey, rightKey) = (To(leftKey, a), To(rightKey, b));
+
+                        ScalarExpr To(ScalarExpr key, IArrowType has) => ValueTypes.Same(has, wide) ? key : ScalarExpr.NewCast(key, LogicalType.NewArrow(wide), true);
+                    }
+                    columns[at] = (l, into.Expressions.Bind(ScalarExpr.NewCoalesce(ListModule.OfArray([leftKey, rightKey])), both.Scope, "Join"), null);
+                }
             }
-            columns.Add(column with { Name = name });
+            foreach (var column in rightRows.Scope.Columns)
+            {
+                if (merged.Contains(column.Name)) continue;
+                string name = leftNames.Contains(column.Name) ? column.Name + (join.suffix?.Value ?? IrOps.DefaultRightSuffix) : column.Name;
+                if (!names.Add(name))
+                {
+                    if (!quiet) _unsupported.Add($"Join: two columns named '{name}'");
+                    return null;
+                }
+                columns.Add(column with { Name = name });
+            }
+            return new(into, new(columns));
         }
-        return new(joined, new(columns));
+
+        // The join as a merge of its inputs, where their rows come in the order of its keys and merging is asked for; null: it is hashed.
+        // Each side then is stages of its own, read as the merge needs its rows: a subplan others read too cannot be among them.
+        Bound? Merging(List<int> ofLeft, List<int> ofRight)
+        {
+            if (!_merge || HoldsShared(join.left) || HoldsShared(join.right)) return null;
+            MergeKey[] keys = _orders.Merge(join, out int leftSlot, out int rightSlot);
+            if (keys.Length == 0) return null;
+            string?[] leftNames = [.. join.leftOn.Select(Copied)], rightNames = [.. join.rightOn.Select(Copied)];
+            List<int> leftKeys = [], rightKeys = [];
+            foreach (MergeKey key in keys)
+            {
+                int at = Enumerable.Range(0, leftNames.Length).First(i => leftNames[i] == key.Left && rightNames[i] == key.Right);
+                var (l, r) = (ofLeft[at], ofRight[at]);
+                IArrowType a = left.Expressions.TypeOf(l), b = right.Expressions.TypeOf(r);
+                // The columns the orders speak of, as they are: a key cast to be compared is another register, in an order of its own.
+                // (A name two columns of a side have says nothing of which one is in order.)
+                if (left.Scope.Columns.Count(c => c.Name == key.Left) != 1 || right.Scope.Columns.Count(c => c.Name == key.Right) != 1) return null;
+                if (l != left.Scope.Find(key.Left) || r != right.Scope.Find(key.Right) || a is NullType || b is NullType || !ValueTypes.Same(ResultType(a), ResultType(b)) || !ArrowOrder.CanOrder(a)) return null;
+                leftKeys.Add(l);
+                rightKeys.Add(r);
+            }
+            MergeKind how = kind.IsInner ? MergeKind.Inner : kind.IsLeft ? MergeKind.Left : kind.IsSemi ? MergeKind.Semi : MergeKind.Anti;
+            bool leftAlone = kind.IsSemi || kind.IsAnti;
+            SortKey[] order = [.. keys.Select(static k => new SortKey(k.Descending, k.NullsLast.IsSome && !k.NullsLast.Value))];
+            Draft reader = new(_unsupported)
+            {
+                Merge = new(left.Draft, right.Draft, Carried(left), leftAlone ? [] : Carried(right), [.. leftKeys], [.. rightKeys], [.. keys.Select(static k => (k.Left, k.Right))], order, how, join.nullsEqual, Checks(leftSlot), Checks(rightSlot)),
+            };
+            Bound leftRows = Moved(left, reader);
+            // Columns that cannot be named are refused whichever way the join is done: said once, by the other way.
+            if ((leftAlone ? leftRows : Named(reader, leftRows, Moved(right, reader), quiet: true)) is not { } rows) return null;
+            if (leftSlot >= 0) _inOrder.Add(leftSlot);
+            if (rightSlot >= 0) _inOrder.Add(rightSlot);
+            _merged++;
+            return rows;
+
+            static string? Copied(ScalarExpr key) => key switch
+            {
+                ScalarExpr.Column c => c.name,
+                ScalarExpr.Alias { expr: ScalarExpr.Column c } => c.name,
+                _ => null,
+            };
+
+            bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
+
+            // The source a side's order leans on, where it has that checked: the merge then checks the rows it reads, too.
+            string? Checks(int slot) => slot >= 0 && _sources[slot] is SourceBinding.Table { source: IBatchSource { ChecksOrder: true } source } ? source.Name : null;
+        }
 
         // The rows of a side with a table of their keys.
         JoinSink SinkOf(Bound side, List<int> keys, bool marks)
@@ -876,7 +976,8 @@ internal sealed partial class PlanBinder
             _unsupported.Add($"Scan: {(_sources[index] is SourceBinding.Table { source: var other } ? $"the source '{other.Name}'" : "an in-memory collection")} (it gives no Arrow batches)");
             return null;
         }
-        Draft draft = new(_unsupported) { Source = source, InOrder = _inOrder.Contains(index) };
+        Draft draft = new(_unsupported) { Source = source, Slot = index };
+        _scans.Add(draft);
         Dictionary<string, int> ordinals = source.Schema.Fields.Select(static (f, i) => (f.Name, i)).ToDictionary();
         return new(draft, new([.. schema.Fields.Select(f => !ordinals.ContainsKey(f.Name)
             ? (f.Name, ExpressionBinder.None, $"Scan: the source '{source.Name}' has no column '{f.Name}'")

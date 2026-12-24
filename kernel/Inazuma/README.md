@@ -32,7 +32,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -58,6 +58,24 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   them are done (`BuildRows`).
 * **A build side without rows** spares the other one, where the join drops what it does not match.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
+* **A join whose two sides come in the order of its keys can be merged** instead (`EngineOptions.Merge`; off unless asked for: no rule
+  chooses yet). Neither side is held then: each is stages of its own, run as a stream while the merge needs its rows (`MergedRows`), so
+  what a side is made of (filters, sorts, joins, another merge) runs as ever, and a bare scan hands on the source's batches. One thread
+  pairs the rows (`Sazanami/Joining`'s `MergePairs`); the pairs enter the stage of whoever reads the join, whose threads take the columns
+  they read by them, the left rows as they lie where each has one match. Memory is a few batches of each side (what its threads and its
+  reader are ahead by), and of the right side the rows of one key, which are copied together where they go on over the end of a batch:
+  a key with a million right rows holds a million rows.
+  * **Which joins:** inner, left, semi and anti joins whose keys are columns both sides are known to be sorted by, in the same order of
+    the same pairs, the same direction and nulls place (Samidare's `RowOrders.Merge`), compared as they are: a key that must be cast
+    first, a side that holds a subplan others read too, a full or a cross join are hashed. That is a choice, never a refusal.
+  * **The rows come as the plan's order says** whether it asks for it or not: left rows in their order, the matches of each in the right
+    side's.
+  * **The order is leaned on as the source says it is to be** (`DeclaredOrder`): the slots of the sources a merge leans on are read in
+    order as those a Sort was left out for (`CompiledQuery.LeansOn`), and where such a source has its order checked the merge checks the
+    keys it reads as well, between a file's row groups too. A trusted source is never checked: rows out of order then miss matches,
+    without a word; the merge still ends, for it only ever moves forward. An order that is the plan's own (a Sort beneath) leans on no source.
+  * **A side that ends early ends the other** where no row of that one can come out (an inner or semi join; the right side of the others):
+    what its remaining rows would have failed with is not met, as beneath a limit.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
   the rows by number, on its own thread. Many rows of several columns are first laid out side by side (`Sazanami/Blocks`' `InterleavedRows`), straight from the

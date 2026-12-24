@@ -58,16 +58,16 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
 internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, int Pipeline, long Number);
 
 /// <summary>
-/// The rows a stage reads, cut into runs: for each pipeline where rows enter, in turn, the batches of its source or what a
-/// stage before gathered. A source is opened when its first rows are asked for. One thread's at a time.
+/// The rows a stage reads, cut into runs: for each pipeline where rows enter, in turn, the batches of its source, what a
+/// stage before gathered, or the rows of a join that merges two inputs. A source is opened when its first rows are asked for. One thread's at a time.
 /// </summary>
 /// <param name="stage">The stage.</param>
 /// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
-/// <param name="threads">The threads of the query, for its sources.</param>
-/// <param name="keyTestRows">The rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>).</param>
+/// <param name="options">How the query works: its threads, for the sources; the rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>); and all of it for the inputs of a join that merges them.</param>
 /// <param name="passed">The result's columns where the stage's rows are a source's as they come (<see cref="Stage.Passes"/>); null: they are not.</param>
-internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int threads, long keyTestRows, Schema? passed = null) : IDisposable
+internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOptions options, Schema? passed = null) : IDisposable
 {
+    private MergedRows? _merged; // where the rows read are a merged join's
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
     private SharedRows? _rows;
@@ -95,6 +95,11 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
             {
                 if (_rows is not null && _next < _rows.Count) break;
                 CloseRows();
+                if (_merged is not null && await _merged.NextAsync(async, cancellationToken).ConfigureAwait(false) is { } pairs)
+                {
+                    _rows = pairs;
+                    continue;
+                }
                 if (_source is not null && await _source.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
                 {
                     _rows = Open(stage.Pipelines[_at], batch, passed);
@@ -143,9 +148,10 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
         }
         else
         {
+            if (pipeline.Merge is { } merge) _merged = new(merge, options);
             if (pipeline.Source is null) return;
             var (asked, tests) = Asked(pipeline);
-            _source = pipeline.Source.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], asked, threads) { Tests = tests, InOrder = pipeline.InOrder });
+            _source = pipeline.Source.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], asked, options.Workers) { Tests = tests, InOrder = pipeline.InOrder });
         }
     }
 
@@ -172,7 +178,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
         // A source of few rows is read in fewer pieces with a test than without one. Beside a filter of the plan, or keys asked for one by
         // one, the tests are handed in too: a source reads their columns after those of its filter, for the rows that keeps.
         // (The rows are asked for only where there is a test: a source may have to read for them.)
-        if (tests.Count > 0 && pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < keyTestRows) tests.Clear();
+        if (tests.Count > 0 && pipeline.Source is ISourceStatistics { EstimatedRows: { } rows } && OptionModule.IsSome(rows) && rows.Value < options.KeyTestRows) tests.Clear();
         return (asked, tests);
 
         void Walk()
@@ -337,6 +343,8 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
         CloseRows();
         _source?.Dispose();
         _source = null;
+        _merged?.Dispose();
+        _merged = null;
     }
 
     /// <summary>Lets go of the source, and of the rows but for the runs still held.</summary>

@@ -14,7 +14,16 @@ internal sealed class CompiledQuery
     private readonly Stage[] _stages;
     private readonly EngineOptions _options;
 
-    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options) => (_stages, Schema, _options) = (stages, schema, options);
+    private CompiledQuery(Stage[] stages, Schema schema, EngineOptions options, int[] leansOn, int merged) => (_stages, Schema, _options, LeansOn, Merged) = (stages, schema, options, leansOn, merged);
+
+    /// <summary>
+    /// The slots of the sources each run reads in the order they say, ascending: those given with the plan, and those whose order a join
+    /// that merges its inputs leans on.
+    /// </summary>
+    public IReadOnlyList<int> LeansOn { get; }
+
+    /// <summary>How many joins merge their inputs (<see cref="EngineOptions.Merge"/>).</summary>
+    public int Merged { get; }
 
     /// <summary>The result's columns (strings as views).</summary>
     public Schema Schema { get; }
@@ -35,8 +44,8 @@ internal sealed class CompiledQuery
         if (options.BlockRows <= 0 || options.BlockRows % 64 != 0) throw new ArgumentException("A block has a multiple of 64 rows.", nameof(options));
         if (options.MorselRows <= 0 || options.MorselRows % options.BlockRows != 0) throw new ArgumentException("A morsel has whole blocks.", nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.Threads, nameof(options));
-        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder);
-        return new(stages, schema, options);
+        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge == true, out int[] leaned, out int merged);
+        return new(stages, schema, options, leaned, merged);
     }
 
     /// <summary>Runs the query: its rows as a stream of batches, which the caller disposes, as the stream.</summary>

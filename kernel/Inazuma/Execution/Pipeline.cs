@@ -42,7 +42,7 @@ internal sealed record SourceColumn(int Ordinal, string Name, IArrowType Type, i
 /// </summary>
 /// <param name="Source">The source its rows come from, if one.</param>
 /// <param name="Reads">The stage whose rows it reads, or -1.</param>
-/// <param name="Enters">Whether rows enter the stage here: from the source, the stage read, or (with neither) none at all. Else other pipelines give them.</param>
+/// <param name="Enters">Whether rows enter the stage here: from the source, the stage read, the join merged (<see cref="Merge"/>), or (with none of them) none at all. Else other pipelines give them.</param>
 /// <param name="Next">The pipeline of the stage that takes its rows, by number; -1: they are at the stage's end.</param>
 /// <param name="Columns">The columns read.</param>
 /// <param name="Steps">What is done to each block of rows, in order.</param>
@@ -63,6 +63,9 @@ internal sealed record Pipeline(
 
     /// <summary>Whether the plan leans on the order the source says its rows come in: the source is opened to check it (<see cref="SourceRead.InOrder"/>).</summary>
     public bool InOrder { get; init; }
+
+    /// <summary>The join its rows come from, where two inputs in the order of its keys are merged; else null.</summary>
+    public MergeJoin? Merge { get; init; }
 
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);

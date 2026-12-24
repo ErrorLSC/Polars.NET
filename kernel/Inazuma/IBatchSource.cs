@@ -23,6 +23,12 @@ internal interface IBatchSource : ILogicalTableSource
     /// else then looks at it. Asked for each part of a filter, and again as a query runs, for what it learned of the keys it looks for.
     /// </summary>
     bool Filters(ScalarExpr filter) => false;
+
+    /// <summary>
+    /// Whether the order it says is to be checked by whoever leans on it (<see cref="DeclaredOrder.Check"/>): a join that merges its rows by
+    /// that order then checks them too, as it reads them. A source that is trusted is never checked.
+    /// </summary>
+    bool ChecksOrder => false;
 }
 
 /// <summary>What a table makes of the order its rows are declared to come in (a file's footer, or its caller, says so).</summary>
@@ -31,7 +37,7 @@ internal enum DeclaredOrder
     /// <summary>
     /// The table says the order (<see cref="ISourceOrdering"/>) and nothing checks it, as readers of such declarations do: a plan that leans
     /// on it reads at no cost of a check, and where the rows do not come as declared its result is wrong without a word (rows not in the
-    /// order asked for; later, matches that a join by that order misses). The default.
+    /// order asked for; matches that a join merging by that order misses). The default.
     /// </summary>
     Trust,
 
@@ -54,7 +60,7 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     public IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> Tests { get; init; } = [];
 
     /// <summary>
-    /// Whether the query leans on the order the source says its rows come in (<see cref="ISourceOrdering"/>): a Sort was left out for it.
+    /// Whether the query leans on the order the source says its rows come in (<see cref="ISourceOrdering"/>): a Sort was left out for it, or a join merges its sides by it.
     /// A source that checks what it says (<see cref="DeclaredOrder.Check"/>) then does so as it reads, the rows it gives and those it reads
     /// to give them, and fails the read, naming the row, before it gives a row that another one it gives later sorts before (so the first
     /// rows are the first, where a limit stops the read); one that is trusted reads as ever. A source that says an order takes this in
