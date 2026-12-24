@@ -33,6 +33,9 @@ internal sealed partial class PlanBinder
         /// <summary>What the source filters its rows by itself.</summary>
         public ScalarExpr? Filter { get; set; }
 
+        /// <summary>Whether the plan leans on the order the source says its rows come in.</summary>
+        public bool InOrder { get; init; }
+
         /// <summary>The last pipeline of the stage whose rows it reads, if it reads one's.</summary>
         public Draft? Reads { get; init; }
 
@@ -75,7 +78,7 @@ internal sealed partial class PlanBinder
         /// <param name="reads">The stage it reads, by number, or -1.</param>
         /// <param name="probe">The join it ends in.</param>
         public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter }, Expressions.StorageOf, Sink is not null);
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder }, Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -91,13 +94,30 @@ internal sealed partial class PlanBinder
 
     private readonly RowEstimates _estimates;
     private readonly JoinSide? _build;
+    private readonly IReadOnlyCollection<int> _inOrder; // the slots of the sources whose said order the plan leans on
 
-    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build) => (_sources, _estimates, _build) = (sources, new([.. sources]), build);
+    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder) =>
+        (_sources, _estimates, _build, _inOrder) = (sources, new([.. sources]), build, inOrder);
 
+    /// <param name="plan">The plan.</param>
+    /// <param name="sources">The sources its scans read, by slot.</param>
+    /// <param name="build">The side every join builds, to try both; null: the one estimated smaller.</param>
+    /// <param name="inOrder">The slots of the sources whose said order the plan leans on (the optimizer left a Sort out for it): they are read with it checked.</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null)
+    /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null)
     {
-        PlanBinder binder = new(sources, build);
+        inOrder ??= [];
+        foreach (int slot in inOrder)
+        {
+            // A plan and the slots it leans on come from one optimization, and hold for its sources. One that says no order is told here;
+            // one that says another order is not.
+            if ((uint)slot >= (uint)sources.Count || sources[slot] is not SourceBinding.Table { source: var table })
+                throw new ArgumentException($"The plan leans on the row order of the source in slot {slot}, which is no table of the query.", nameof(inOrder));
+            if (table is not ISourceOrdering { RowOrder.IsEmpty: false })
+                throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
+        }
+        PlanBinder binder = new(sources, build, inOrder);
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -856,7 +876,7 @@ internal sealed partial class PlanBinder
             _unsupported.Add($"Scan: {(_sources[index] is SourceBinding.Table { source: var other } ? $"the source '{other.Name}'" : "an in-memory collection")} (it gives no Arrow batches)");
             return null;
         }
-        Draft draft = new(_unsupported) { Source = source };
+        Draft draft = new(_unsupported) { Source = source, InOrder = _inOrder.Contains(index) };
         Dictionary<string, int> ordinals = source.Schema.Fields.Select(static (f, i) => (f.Name, i)).ToDictionary();
         return new(draft, new([.. schema.Fields.Select(f => !ordinals.ContainsKey(f.Name)
             ? (f.Name, ExpressionBinder.None, $"Scan: the source '{source.Name}' has no column '{f.Name}'")

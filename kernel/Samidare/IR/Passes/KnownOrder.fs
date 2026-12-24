@@ -3,16 +3,6 @@ namespace Kaminari.Samidare.IR.Passes
 open System.Collections.Generic
 open Kaminari.Samidare.IR
 
-/// One key of a known order: an output column the rows are sorted by.
-type internal ColumnOrder =
-    {
-        Column: string
-        Descending: bool
-        /// Where the column's nulls are, as a SortOrder's NullsLast; ValueNone when the column holds no null, which is in
-        /// order with either place.
-        NullsLast: bool voption
-    }
-
 /// What an order is derived from besides the plan.
 type internal OrderFacts =
     {
@@ -43,7 +33,9 @@ type internal OrderFacts =
 ///   order their keys first appear).
 /// - Everything else: none.
 /// To be derived on a plan after GroupOrderRelaxation, which decides what maintains order.
-/// `dropRedundantSorts` is the pass that uses it: a Sort of rows already in its order is taken out.
+/// `dropRedundantSorts` is the pass that uses it: a Sort of rows already in its order is taken out. What a source says
+/// of its rows (ISourceOrdering) is believed only by whoever has the source check it: `dropRedundantSortsLeaning` gives
+/// the sources leaned on with the plan.
 module internal KnownOrder =
 
     let private none: ColumnOrder list = []
@@ -239,21 +231,68 @@ module internal KnownOrder =
         | LogicalPlan.Sort _ -> true
         | other -> LogicalPlanOps.getInputs other |> List.exists holdsSort
 
+    /// What the sources of a query say of their rows' order (ISourceOrdering), by the slot a Scan reads.
+    let saidBy (sources: SourceBinding array) (source: LogicalPlanSource) : ColumnOrder list =
+        match source with
+        | LogicalPlanSource.Slot slot when slot >= 0 && slot < sources.Length ->
+            match sources.[slot] with
+            | SourceBinding.Table(:? ISourceOrdering as ordering) -> ordering.RowOrder
+            | _ -> none
+        | _ -> none
+
+    /// The slot of the Scan a plan's known order comes from, where a source's does: the one at the end of the inputs
+    /// `ofPlan` takes an order from.
+    let rec orderSource (plan: LogicalPlan) : int voption =
+        match plan with
+        | LogicalPlan.Scan(LogicalPlanSource.Slot slot, _) -> ValueSome slot
+        | LogicalPlan.Filter(input, _)
+        | LogicalPlan.Limit(input, _, _)
+        | LogicalPlan.SkipLast(input, _)
+        | LogicalPlan.Shared(_, input)
+        | LogicalPlan.Distinct(input, _, _, _)
+        | LogicalPlan.Project(input, _)
+        | LogicalPlan.WithColumns(input, _)
+        | LogicalPlan.Rename(input, _, _)
+        | LogicalPlan.WithRowIndex(input, _, _)
+        | LogicalPlan.Sort(input, _)
+        | LogicalPlan.GroupBy(input, _, _, _, _) -> orderSource input
+        | LogicalPlan.Join(left, _, _, _, _, _, _, _, _) -> orderSource left
+        | _ -> ValueNone
+
     /// The plan without the Sorts whose rows come in their order already: such a Sort, being stable, gives its
     /// input's rows as they are (and one that is not stable may). Only a Sort all of whose keys are known is taken out;
     /// one of rows in order by its leading keys still sorts. With `stableSorts` false (the query allows unstable
-    /// sorts) a Sort's own keys are all that is known of its rows. No source says an order yet.
-    let dropRedundantSorts (stableSorts: bool) (plan: LogicalPlan) : LogicalPlan =
-        if not (holdsSort plan) then plan
+    /// sorts) a Sort's own keys are all that is known of its rows.
+    ///
+    /// With it, the slots of the sources whose said order (`sourceOrder`) a Sort taken out leaned on, ascending: the
+    /// plan gives the rows of the one it was only where those sources are read in that order, so whoever runs it has
+    /// them check it. A Sort the plan alone shows to be redundant leans on none.
+    let dropRedundantSortsLeaning (stableSorts: bool) (sourceOrder: LogicalPlanSource -> ColumnOrder list) (plan: LogicalPlan) : LogicalPlan * int list =
+        if not (holdsSort plan) then plan, []
         else
-            let facts = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false }
+            let alone = { SourceOrder = (fun _ -> none); StableSorts = stableSorts; UnorderedJoinsKeepLeft = false }
+            let said = { alone with SourceOrder = sourceOrder }
+            let leaned = SortedSet<int>()
             // From the leaves up: the order beneath a Sort is derived on inputs that hold no redundant Sort any more; one
             // taken out leaves the order it stood in. Equal subplans (a Shared one's occurrences) stay equal.
-            plan
-            |> LogicalPlanOps.rewrite (fun node ->
-                match node with
-                | LogicalPlan.Sort(input, _) when isRedundantSort facts node -> Some input
-                | _ -> None)
+            let without =
+                plan
+                |> LogicalPlanOps.rewrite (fun node ->
+                    match node with
+                    | LogicalPlan.Sort(input, _) when isRedundantSort alone node -> Some input
+                    | LogicalPlan.Sort(input, _) when isRedundantSort said node ->
+                        // Without the source to tell of, the Sort stays.
+                        match orderSource input with
+                        | ValueSome slot ->
+                            leaned.Add slot |> ignore
+                            Some input
+                        | ValueNone -> None
+                    | _ -> None)
+            without, List.ofSeq leaned
+
+    /// `dropRedundantSortsLeaning` by what the plan alone tells: no source's order is leaned on.
+    let dropRedundantSorts (stableSorts: bool) (plan: LogicalPlan) : LogicalPlan =
+        fst (dropRedundantSortsLeaning stableSorts (fun _ -> none) plan)
 
     /// What `count` counts, in the order of its result.
     let counters: string[] =
@@ -392,12 +431,13 @@ module internal KnownOrder =
         counts
 
     /// Facts for counting: every source in the order of the first of `declared` whose columns it all has (ascending,
-    /// without nulls), as if it said so; `declared` empty for the sources as they are, which say none.
+    /// without nulls), as if it said so; with `declared` empty, the sources as they are, with what they say themselves.
     let factsAsIf (sources: SourceBinding array) (declared: string[][]) (unorderedJoinsKeepLeft: bool) : OrderFacts =
         let sourceOrder (source: LogicalPlanSource) =
             match source with
             | LogicalPlanSource.Slot slot when slot >= 0 && slot < sources.Length ->
                 match sources.[slot] with
+                | SourceBinding.Table _ when declared.Length = 0 -> saidBy sources source
                 | SourceBinding.Table table ->
                     let names = table.Schema.Fields |> List.map (fun f -> f.Name) |> HashSet
                     declared

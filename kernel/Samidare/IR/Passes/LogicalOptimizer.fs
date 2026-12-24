@@ -62,8 +62,9 @@ module internal LogicalOptimizer =
     /// Optimizes the plan of a complete query, reading statistics of its sources. A plan that will be grafted into
     /// another is left to `optimize`: join order is chosen once the whole query is known. With `allowUnstableSort`
     /// ties of the plan's sorts are unspecified, which frees the order beneath them. `columnStatistics` says that the
-    /// sources may have column statistics.
-    let optimizeComplete (allowUnstableSort: bool) (columnStatistics: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+    /// sources may have column statistics. With `sourceOrders`, what the sources say of their rows' order is leaned on
+    /// too: the slots of those a Sort was taken out by come with the plan, for the backend to have them check it.
+    let private complete (allowUnstableSort: bool) (columnStatistics: bool) (sourceOrders: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan * int list =
         let relaxed, unorderedJoins =
             plan
             |> optimize
@@ -71,10 +72,28 @@ module internal LogicalOptimizer =
             |> OptimizerProbe.watched "UnionAggregateFlattening" UnionAggregateFlattening.apply
             |> OptimizerProbe.watched "GroupingSetsCascade" GroupingSetsCascade.apply
             |> GroupOrderRelaxation.applyCollectingUnorderedJoins allowUnstableSort columnStatistics
+        let mutable leaned = []
+        let sourceOrder = if sourceOrders then KnownOrder.saidBy sources else (fun _ -> [])
+        let withoutRedundantSorts (plan: LogicalPlan) =
+            let without, slots = KnownOrder.dropRedundantSortsLeaning (not allowUnstableSort) sourceOrder plan
+            leaned <- slots
+            without
         // Repeats the passes' substitutions made (chained projections collapsed into one).
-        relaxed
-        |> OptimizerProbe.watched "JoinReordering" (JoinReordering.apply sources unorderedJoins)
-        |> OptimizerProbe.watched "SemiJoinReduction" (SemiJoinReduction.apply sources)
-        |> CommonSubexpressions.apply
-        // Last: it reads the order each node keeps, which the passes above decide.
-        |> OptimizerProbe.watched "RedundantSorts" (KnownOrder.dropRedundantSorts (not allowUnstableSort))
+        let optimized =
+            relaxed
+            |> OptimizerProbe.watched "JoinReordering" (JoinReordering.apply sources unorderedJoins)
+            |> OptimizerProbe.watched "SemiJoinReduction" (SemiJoinReduction.apply sources)
+            |> CommonSubexpressions.apply
+            // Last: it reads the order each node keeps, which the passes above decide.
+            |> OptimizerProbe.watched "RedundantSorts" withoutRedundantSorts
+        optimized, leaned
+
+    /// `complete` by what the plan alone tells of its rows' order: for a backend that cannot have a source check the
+    /// order it says, and for plans kept to be run over other sources of the same columns (the LINQ plan cache).
+    let optimizeComplete (allowUnstableSort: bool) (columnStatistics: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan =
+        fst (complete allowUnstableSort columnStatistics false sources plan)
+
+    /// `complete` leaning on the order the sources say their rows come in: the plan, and the slots of the sources to be
+    /// read with that order checked.
+    let optimizeCompleteInOrder (allowUnstableSort: bool) (columnStatistics: bool) (sources: SourceBinding array) (plan: LogicalPlan) : LogicalPlan * int list =
+        complete allowUnstableSort columnStatistics true sources plan

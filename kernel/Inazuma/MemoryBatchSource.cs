@@ -3,6 +3,7 @@ using Apache.Arrow;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Ordering;
 using Kaminari.Sazanami.Statistics;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -14,8 +15,53 @@ namespace Kaminari.Inazuma;
 /// their row count, and when it asks for a column the range of whole numbers or dates and what a sample of the rows says of the values, each
 /// looked at once (so the batches must not change).
 /// </summary>
-internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyList<RecordBatch> batches) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+/// <param name="name">The table's name.</param>
+/// <param name="schema">The columns.</param>
+/// <param name="batches">The rows.</param>
+/// <param name="order">
+/// The columns the rows come sorted by, if the caller says so (<see cref="ISourceOrdering"/>): the first key first, each compared as a
+/// sort compares it. It is believed until a plan leans on it: the read of such a plan checks all the rows first, once, and fails
+/// naming the first row out of order.
+/// </param>
+/// <param name="declaredOrder">What is made of <paramref name="order"/>: checked so, trusted without a check, or ignored.</param>
+internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyList<RecordBatch> batches, IReadOnlyList<(string Column, SortKey Order)>? order = null,
+    DeclaredOrder declaredOrder = DeclaredOrder.Check) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
+    private readonly (int Column, string Name, SortKey Order)[] _order = Keys(schema, declaredOrder == DeclaredOrder.Ignore ? [] : order ?? []);
+    private Lazy<string?>? _outOfOrder; // what is wrong with the order said, found by the first read that leans on it
+
+    private static (int, string, SortKey)[] Keys(Schema schema, IReadOnlyList<(string Column, SortKey Order)> order)
+    {
+        foreach (var (column, _) in order)
+        {
+            if (schema.GetFieldIndex(column) is var at && (at < 0 || schema.FieldsList[at].Name != column))
+                throw new ArgumentException($"The rows are said to come sorted by '{column}', which is no column of the table.", nameof(order));
+            if (!ArrowOrder.CanOrder(schema.FieldsList[at].DataType))
+                throw new ArgumentException($"The rows are said to come sorted by '{column}', but values of type {schema.FieldsList[at].DataType.Name} have no order.", nameof(order));
+        }
+        return [.. order.Select(key => (schema.GetFieldIndex(key.Column), key.Column, key.Order))];
+    }
+
+    public FSharpList<ColumnOrder> RowOrder => field ??= ListModule.OfSeq(_order.Select(static key => new ColumnOrder(key.Name, key.Order.Descending, FSharpValueOption<bool>.Some(!key.Order.NullsFirst))));
+
+    // The first row that sorts before the one above it, as the read's error says it; null where the rows come as said.
+    private string? OutOfOrder()
+    {
+        using OrderCheck check = new([.. _order.Select(static key => key.Order)]);
+        var keys = new OrderColumn[_order.Length];
+        foreach (RecordBatch batch in batches)
+        {
+            for (int k = 0; k < keys.Length; k++) keys[k] = new(batch.Column(_order[k].Column));
+            if (check.Check(keys, 0, batch.Length, out OrderBreak broken)) continue;
+            var (_, column, key) = _order[broken.Key];
+            string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", _order[..broken.Key].Select(static k => $"'{k.Name}'"))})";
+            return $"Row {broken.Row} of '{name}' sorts before the row above it by '{column}'{tied}: {broken.Value} after {broken.Previous}, while the table was said to come sorted by "
+                   + $"'{column}' {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, and the query leans on that (a sort was left out for it). "
+                   + "Give the table with DeclaredOrder.Ignore to have its rows sorted instead.";
+        }
+        return null;
+    }
+
     private readonly ConcurrentDictionary<string, Lazy<(Int128 Min, Int128 Max)?>> _ranges = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<FSharpOption<ColumnStatistics>?>> _statistics = new(StringComparer.Ordinal);
 
@@ -56,6 +102,16 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
     public string Name => name;
 
     public LogicalSchema Schema { get; } = new(ListModule.OfSeq(schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
+
+    public IBatchStream Open(SourceRead read)
+    {
+        if (read.InOrder && _order.Length > 0 && declaredOrder == DeclaredOrder.Check)
+        {
+            LazyInitializer.EnsureInitialized(ref _outOfOrder, () => new(OutOfOrder));
+            if (_outOfOrder.Value is { } wrong) throw new InvalidDataException(wrong);
+        }
+        return Open(read.Columns);
+    }
 
     public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(new Schema([.. columns.Select(c => schema.FieldsList[c])], null), columns, batches);
 

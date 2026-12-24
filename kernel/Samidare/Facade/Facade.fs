@@ -377,6 +377,28 @@ type SampledStatistics =
             Origin = if sample.IsWhole then StatisticsOrigin.Exact else StatisticsOrigin.Sampled
         }
 
+/// The order the rows of a query's plan are known to come in, by the plan and by what its sources say of their rows
+/// (ISourceOrdering): the optimizer's own rules (KnownOrder), for an engine to choose by (part of Samidare's facade;
+/// see IrOps). An engine that leans on an order has the source it comes from check it as it reads.
+[<Sealed>]
+type internal RowOrders(sources: SourceBinding array) =
+    let facts =
+        {
+            SourceOrder = KnownOrder.saidBy sources
+            StableSorts = not Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
+            UnorderedJoinsKeepLeft = false
+        }
+
+    /// The columns the rows of `plan` are sorted by, the first one first; empty when no order is known.
+    member _.Of(plan: LogicalPlan) : ColumnOrder list = KnownOrder.ofPlan facts plan
+
+    /// The slot of the source whose said order that of `plan` may come from, to be read with it checked by whoever
+    /// leans on `Of plan`; -1 where no source's does.
+    member _.Source(plan: LogicalPlan) : int =
+        match KnownOrder.orderSource plan with
+        | ValueSome slot when not (KnownOrder.saidBy sources (LogicalPlanSource.Slot slot)).IsEmpty -> slot
+        | _ -> -1
+
 /// How many rows the nodes of a query's plan give, estimated from what its sources say of themselves (part of Samidare's
 /// facade; see IrOps). For choices that change no result.
 [<Sealed>]
@@ -402,8 +424,10 @@ type RowEstimates(sources: SourceBinding array) =
 [<AbstractClass; Sealed>]
 type SqlFrontend =
     /// The optimized IR plan of a SQL query over the catalog's tables for `backend`, and the sources its Scan slots
-    /// read: the SQL frontend's plan optimized as a LINQ query's is.
-    static member Plan(catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string) : struct (LogicalPlan * SourceBinding array) =
+    /// read: the SQL frontend's plan optimized as a LINQ query's is. With them, the slots of the sources whose said
+    /// order (ISourceOrdering) the plan leans on, for a backend that has sources check it (ChecksSourceOrder; none for
+    /// another): it gives the query's rows only where those sources are read with their order checked.
+    static member Plan(catalog: Kaminari.Samidare.Sql.ISqlCatalog, backend: IQueryBackend, text: string) : struct (LogicalPlan * SourceBinding array * int array) =
         // Each pass infers schemas of the nodes it meets: once per node for the whole translation, as a LINQ compile does.
         use _schemas = PlanSchemaCache.Enter()
         let sql = Kaminari.Samidare.Sql.SqlQueries.translate catalog backend.SupportsAssertions backend.RunsWindowFrames text
@@ -411,7 +435,7 @@ type SqlFrontend =
         // first (a shared plan is a barrier to pushdown), constant ones drop the branches of unions they empty, and the
         // shared plan is filtered by what its references read. What decorrelation wrote twice, to join it by row
         // number, is shared then, its filters in place. The rest of the optimization comes after.
-        let optimized =
+        let prepared =
             EnumResolution.resolvePlan sql.Plan
             |> RaisingGuards.ofPlan
             |> CommonSubexpressions.apply
@@ -420,12 +444,12 @@ type SqlFrontend =
             |> ConstantFilterFolding.apply
             |> CommonSubplanSharing.applyToNumbered backend sql.Sources
             |> SharedConsumerFilters.apply
-            |> LogicalOptimizer.optimizeComplete
-                Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
-                Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
-                sql.Sources
-            |> OptimizerProbe.tellCompleted sql.Sources
-        struct (optimized, sql.Sources)
+        let unstable = Kaminari.Samidare.Config.SamidareConfig.AllowUnstableOrdering
+        let statistics = Kaminari.Samidare.Config.SamidareConfig.CollectColumnStatistics
+        let optimized, inOrder =
+            if backend.ChecksSourceOrder then LogicalOptimizer.optimizeCompleteInOrder unstable statistics sql.Sources prepared
+            else LogicalOptimizer.optimizeComplete unstable statistics sql.Sources prepared, []
+        struct (OptimizerProbe.tellCompleted sql.Sources optimized, sql.Sources, Array.ofList inOrder)
 
     /// A Spark SQL expression as Delta stores it (a CHECK constraint, a generated column, a column default) bound over
     /// the table's columns with Spark 4's ANSI semantics. TIMESTAMP values are read on the wall clock of

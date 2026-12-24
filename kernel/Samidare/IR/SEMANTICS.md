@@ -327,6 +327,12 @@ skipped.
   being stable, it would give them as they are. With `AllowUnstableOrdering` only a `Sort`'s own keys are known of
   its rows, and a `Sort` by keys leading them is taken out all the same: the rows as they are is one of the orders it
   may give.
+- An order a source says (`ISourceOrdering`): the rows of a `Scan` come as the source gives them, and a source may say
+  what they are sorted by. It is no statistic: a `Sort` is taken out by it, so it is leaned on only for a backend that
+  has the source check it as it reads (`IBackendCapabilities.ChecksSourceOrder`). The plan then comes with the slots of
+  the sources leaned on, and gives the query's rows only where those are read with their order checked: a source whose
+  rows do not come as it says fails the query, naming the row. Plans kept for other sources of the same columns (the
+  LINQ plan cache) lean on none.
 - Joins:
   - `Inner` and `Left` keep left order, then right order among a row's matches.
   - `Semi` and `Anti` keep left order.

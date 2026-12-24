@@ -20,14 +20,22 @@ internal sealed class CompiledQuery
     public Schema Schema { get; }
 
     /// <summary>Compiles <paramref name="plan"/>, whose scans read <paramref name="sources"/> by slot (tables that are <see cref="IBatchSource"/>s).</summary>
+    /// <param name="plan">The plan.</param>
+    /// <param name="sources">The sources, by slot.</param>
+    /// <param name="options">How the engine works through the rows; null: <see cref="EngineOptions.Default"/>.</param>
+    /// <param name="inOrder">
+    /// The slots of the sources whose said order (<see cref="ISourceOrdering"/>) the plan leans on, as the optimizer gives them with it
+    /// (<c>SqlFrontend.Plan</c>, for these very sources): each run reads them with that order checked (<see cref="SourceRead.InOrder"/>), and fails where it does not hold.
+    /// </param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
-    public static CompiledQuery Create(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, EngineOptions? options = null)
+    /// <exception cref="ArgumentException">A source of <paramref name="inOrder"/> is none of the plan's tables, or says no order.</exception>
+    public static CompiledQuery Create(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, EngineOptions? options = null, IReadOnlyCollection<int>? inOrder = null)
     {
         options ??= EngineOptions.Default;
         if (options.BlockRows <= 0 || options.BlockRows % 64 != 0) throw new ArgumentException("A block has a multiple of 64 rows.", nameof(options));
         if (options.MorselRows <= 0 || options.MorselRows % options.BlockRows != 0) throw new ArgumentException("A morsel has whole blocks.", nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.Threads, nameof(options));
-        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build);
+        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder);
         return new(stages, schema, options);
     }
 

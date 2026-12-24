@@ -20,7 +20,7 @@ the JIT as under Native AOT. In development: not packed, without a public API, u
   numbers rounded to places, booleans as numbers, checked casts and checked counts under a guard, absolute values.
 * **Types:** every fixed-width Arrow type of up to 128 bits, strings, binaries and dictionaries of them.
 * **Files:** `kernel/Inazuma.Files` has Parquet files as a table (`ParquetBatchSource` over `Seseragi.Files`' datasets), with what their
-  footers say of rows and values for the optimizer.
+  footers say of rows and values for the optimizer, and of one file the order of its rows that the footer proves and a read can check.
 * **Everything else is refused before the first row is read**, by an `UnsupportedPlanException` that names every part of
   the plan the engine does not run. What it runs gives what the IR's semantics say (`kernel/Samidare/IR/SEMANTICS.md`).
 
@@ -141,6 +141,15 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may
   filter its rows itself (`Filters` says which parts of a filter it applies to the row): the engine then has no step for them. As it is
   opened it is also told the keys that joins on the way of its rows look for, a few of them or their range.
+* **A source may say the order of its rows** (Samidare's `ISourceOrdering`: `ParquetBatchSource` of one file, `MemoryBatchSource` where its
+  caller says one). It is believed until a plan leans on it. The optimizer takes a Sort out by it (`SqlFrontend.Plan`, for a backend that
+  `ChecksSourceOrder`) and gives, with the plan, the slots of the sources it leaned on; `CompiledQuery.Create` takes them, and every run
+  opens those sources with `SourceRead.InOrder`: the source checks its order as it reads and fails the query, naming the row, before it
+  gives a row that a later one sorts before, so the rows a limit stops at are the first ones. A plan and its slots hold for the sources
+  the plan was made with: a slot whose source says no order is refused, one whose source says another order is not told apart.
+  `DeclaredOrder` says what a table makes of a declared order: `Check` it so, `Trust` it without a check (a wrong one then gives wrong
+  rows without a word), or `Ignore` it and say none, which is how a table with a wrong declaration is read. What order a node's rows are known to come in is the optimizer's to tell, here as there
+  (`RowOrders`, Samidare's rules with what the sources say): whoever leans on one has its source read so.
 * **A join tells a source which rows it keeps.** Where the keys are many, or of several columns, or no numbers, a source of many rows is
   handed the join's own table to ask (`JoinKeyTest`, an `IRowTest` of `Sazanami/Filters`): a file's reader decodes the key columns
   first, or after those of its filter for the rows that keeps, and the others for the rows with a match. The join still looks for

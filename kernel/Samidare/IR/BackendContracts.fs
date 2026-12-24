@@ -19,6 +19,10 @@ type IBackendCapabilities =
     /// Whether the backend computes this repeated subplan once by itself, and better than beneath a shared
     /// computation the plan declares. Common subplan sharing leaves such a subplan, with everything inside it, alone.
     abstract SharesRepeatedSubplanItself: subplan: LogicalPlan -> bool
+    /// Whether the backend, where a plan leans on the order a source says its rows come in (ISourceOrdering), has the
+    /// source check that order as it reads. Only for such a backend is a Sort taken out by what a source says: the
+    /// plan then comes with the slots of the sources to check.
+    abstract ChecksSourceOrder: bool
     /// Whether the assembly is part of the backend's own library, whose methods are never user-defined functions.
     abstract IsEngineAssembly: assembly: System.Reflection.Assembly -> bool
 

@@ -12,7 +12,10 @@ internal interface IBatchSource : ILogicalTableSource
     /// </summary>
     IBatchStream Open(IReadOnlyList<int> columns);
 
-    /// <summary>The same, of the rows a filter keeps: a source that applies none gives all.</summary>
+    /// <summary>
+    /// The same, of the rows a filter keeps: a source that applies none gives all. A source that says the order of its rows
+    /// (<see cref="ISourceOrdering"/>) checks it here where the read asks (<see cref="SourceRead.InOrder"/>).
+    /// </summary>
     IBatchStream Open(SourceRead read) => Open(read.Columns);
 
     /// <summary>
@@ -20,6 +23,26 @@ internal interface IBatchSource : ILogicalTableSource
     /// else then looks at it. Asked for each part of a filter, and again as a query runs, for what it learned of the keys it looks for.
     /// </summary>
     bool Filters(ScalarExpr filter) => false;
+}
+
+/// <summary>What a table makes of the order its rows are declared to come in (a file's footer, or its caller, says so).</summary>
+internal enum DeclaredOrder
+{
+    /// <summary>
+    /// The table says the order (<see cref="ISourceOrdering"/>), and a read for a plan that leans on it checks it: rows that do not come so
+    /// fail the query, naming the row.
+    /// </summary>
+    Check,
+
+    /// <summary>
+    /// The table says the order and nothing checks it: a plan that leans on it reads at no cost of a check, and where the rows do not come as
+    /// declared its result is wrong without a word (rows not in the order asked for; later, matches a join by that order misses). Whoever
+    /// chooses this answers for the declaration.
+    /// </summary>
+    Trust,
+
+    /// <summary>The table says no order: its rows are sorted wherever a plan asks for one. The way to read a table whose declaration is wrong.</summary>
+    Ignore,
 }
 
 /// <summary>What a run reads of a source.</summary>
@@ -30,4 +53,12 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
 {
     /// <summary>Tests of the rows needed that a source may apply too, each over columns of its own by name.</summary>
     public IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> Tests { get; init; } = [];
+
+    /// <summary>
+    /// Whether the query leans on the order the source says its rows come in (<see cref="ISourceOrdering"/>): a Sort was left out for it.
+    /// The source then checks that order as it reads, the rows it gives and those it reads to give them, and fails the read, naming the
+    /// row, before it gives a row that another one it gives later sorts before (so the first rows are the first, where a limit stops
+    /// the read). A source that says an order takes this in <see cref="IBatchSource.Open(SourceRead)"/>.
+    /// </summary>
+    public bool InOrder { get; init; }
 }

@@ -61,6 +61,9 @@ internal sealed record Pipeline(
     /// <summary>The rows it asks its source for, which applies this itself (over the source's columns); null: all.</summary>
     public ScalarExpr? Filter { get; init; }
 
+    /// <summary>Whether the plan leans on the order the source says its rows come in: the source is opened to check it (<see cref="SourceRead.InOrder"/>).</summary>
+    public bool InOrder { get; init; }
+
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 

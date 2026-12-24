@@ -14,14 +14,15 @@ namespace Kaminari.Inazuma.Files;
 /// </summary>
 /// <param name="name">The table's name.</param>
 /// <param name="dataset">The files; the caller's.</param>
-internal sealed class ParquetBatchSource(string name, ParquetDataset dataset) : IBatchSource, ISourceStatistics, IColumnStatisticsSource
+/// <param name="declaredOrder">What is made of the order one file declares of its rows.</param>
+internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, DeclaredOrder declaredOrder = DeclaredOrder.Check) : IBatchSource, ISourceStatistics, IColumnStatisticsSource, ISourceOrdering
 {
     private readonly ParquetDatasetStatistics _statistics = new(dataset);
     private readonly Schema _schema = SchemaOf(dataset);
 
     /// <summary>The table of the Parquet files at a path, a directory or a glob.</summary>
-    public static ParquetBatchSource Open(string pathOrGlob, ParquetDatasetOptions? options = null) =>
-        new(Path.GetFileNameWithoutExtension(pathOrGlob), ParquetDataset.Open(pathOrGlob, options));
+    public static ParquetBatchSource Open(string pathOrGlob, ParquetDatasetOptions? options = null, DeclaredOrder declaredOrder = DeclaredOrder.Check) =>
+        new(Path.GetFileNameWithoutExtension(pathOrGlob), ParquetDataset.Open(pathOrGlob, options), declaredOrder);
 
     public string Name => name;
 
@@ -32,6 +33,15 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset) : 
     public FSharpOption<ColumnStatistics>? TryGetColumnStatistics(string column) => _statistics.TryGetColumnStatistics(column);
 
     public FSharpOption<Tuple<LiteralValue, LiteralValue>>? TryGetColumnRange(string column) => _statistics.TryGetColumnRange(column);
+
+    /// <summary>
+    /// The order one file's rows come in, where it declares one that its footer proves of the whole file and a read can check
+    /// (<see cref="ParquetDataset.CheckedOrder"/>): the keys that are columns of the table. A read the plan leans on it for checks them
+    /// (<see cref="DeclaredOrder.Check"/>), or the declaration is trusted, or it is ignored and no order said.
+    /// </summary>
+    public FSharpList<Kaminari.Samidare.IR.ColumnOrder> RowOrder => field ??= ListModule.OfSeq((declaredOrder == DeclaredOrder.Ignore ? [] : dataset.CheckedOrder)
+        .TakeWhile(key => _schema.GetFieldIndex(key.Path[0]) >= 0)
+        .Select(static key => new Kaminari.Samidare.IR.ColumnOrder(key.Path[0], key.Descending, FSharpValueOption<bool>.Some(!key.NullsFirst))));
 
     // Partition columns come with the others.
     private static Schema SchemaOf(ParquetDataset dataset)
@@ -60,6 +70,11 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset) : 
             FilterRows = read.Filter is not null || read.Tests.Count > 0,
             RowTests = read.Tests,
             MaxDegreeOfParallelism = read.Threads,
+            // A row group's rows are checked whole before the first of them is given; the footer's statistics order the row groups.
+            // Only the keys said: what the file declares behind them no plan leans on.
+            VerifySortingColumns = read.InOrder && declaredOrder == DeclaredOrder.Check,
+            SortingKeysVerified = RowOrder.Length,
+            SortingBreakAdvice = $"a sort was left out of the query for it. Open the table '{name}' with DeclaredOrder.Ignore to have its rows sorted instead.",
         });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.
         int[] places = [.. names.Select(n => reader.Schema.GetFieldIndex(n))];

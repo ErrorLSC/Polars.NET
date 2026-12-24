@@ -137,7 +137,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
         {
             if (pipeline.Source is null) return;
             var (asked, tests) = Asked(pipeline);
-            _source = pipeline.Source.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], asked, threads) { Tests = tests });
+            _source = pipeline.Source.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], asked, threads) { Tests = tests, InOrder = pipeline.InOrder });
         }
     }
 

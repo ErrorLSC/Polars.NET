@@ -1433,6 +1433,27 @@ type CompiledLogicalQuery =
         RowsMayBeMissing: bool
     }
 
+/// One key of a row order: a column the rows are sorted by, compared as a Sort compares it (numbers by value, NaN above
+/// every number; text and binaries by their bytes; false before true).
+type internal ColumnOrder =
+    {
+        Column: string
+        Descending: bool
+        /// Where the column's nulls are, as a SortOrder's NullsLast; ValueNone when the column holds no null, which is in
+        /// order with either place.
+        NullsLast: bool voption
+    }
+
+/// A table source that says the order its rows come in. Apart from the statistics below: a statistic steers a choice,
+/// an order changes results (a Sort of rows said to be in its order is taken out of the plan), so it is never
+/// derived from an estimate. What a source says must be proven, or checked as the rows are read: a backend that leans
+/// on it (IBackendCapabilities.ChecksSourceOrder) tells the source so when it opens it, and the source then fails the
+/// read, naming the row, before it gives a row that another one it gives later sorts before.
+type internal ISourceOrdering =
+    /// The columns the rows are sorted by, the first one first, rows equal on it by the second, and so on; empty when
+    /// none is known. The same for every read of the source: of some of its columns or rows too.
+    abstract member RowOrder: ColumnOrder list
+
 /// Statistics a table source may offer the optimizer. They steer plan choices only, never results.
 type ISourceStatistics =
     /// The source's row count, or None when it is not known cheaply.
