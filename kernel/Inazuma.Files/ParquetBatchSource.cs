@@ -76,7 +76,7 @@ internal sealed class ParquetBatchSource(string name, ParquetDataset dataset, De
             // Only the keys said: what the file declares behind them no plan leans on.
             VerifySortingColumns = read.InOrder && declaredOrder == DeclaredOrder.Check,
             SortingKeysVerified = RowOrder.Length,
-            SortingBreakAdvice = $"a sort was left out of the query for it, or a join merges its sides by it. Open the table '{name}' with DeclaredOrder.Ignore to have the query run without it.",
+            SortingBreakAdvice = $"a sort was left out of the query for it, a join merges its sides by it, or groups are made as its rows come. Open the table '{name}' with DeclaredOrder.Ignore to have the query run without it.",
         });
         // The reader gives them in the files' order, and with them the file's path and the rows' numbers where it has those.
         int[] places = [.. names.Select(n => reader.Schema.GetFieldIndex(n))];

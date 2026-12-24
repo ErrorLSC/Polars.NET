@@ -60,7 +60,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             var (_, column, key) = _order[broken.Key];
             string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", _order[..broken.Key].Select(static k => $"'{k.Name}'"))})";
             return $"Row {broken.Row} of '{name}' sorts before the row above it by '{column}'{tied}: {broken.Value} after {broken.Previous}, while the table was said to come sorted by "
-                   + $"'{column}' {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, and the query leans on that (a sort was left out for it, or a join merges its sides by it). "
+                   + $"'{column}' {(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}, and the query leans on that (a sort was left out for it, a join merges its sides by it, or groups are made as its rows come). "
                    + "Give the table with DeclaredOrder.Ignore to have the query run without it.";
         }
         return null;

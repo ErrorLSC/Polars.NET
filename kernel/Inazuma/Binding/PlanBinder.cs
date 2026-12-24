@@ -43,6 +43,9 @@ internal sealed partial class PlanBinder
         /// <summary>The join whose rows it reads, where that merges two inputs; they enter the stage here.</summary>
         public MergeDraft? Merge { get; init; }
 
+        /// <summary>The grouping whose groups it reads, where that is done as its rows come; they enter the stage here.</summary>
+        public GroupDraft? Grouped { get; init; }
+
         /// <summary>The last pipeline of the stage whose rows it reads, if it reads one's.</summary>
         public Draft? Reads { get; init; }
 
@@ -101,14 +104,23 @@ internal sealed partial class PlanBinder
 
     private readonly RowEstimates _estimates;
     private readonly JoinSide? _build;
-    private readonly HashSet<int> _inOrder; // the slots of the sources whose said order the plan leans on: the caller's, and those of the joins that merge
+    private readonly HashSet<int> _inOrder; // the slots of the sources whose said order the plan leans on: the caller's, and those of the joins that merge, the groupings done as the rows come and the sorts left out
     private readonly List<Draft> _scans = [];
     private readonly RowOrders _orders;
-    private readonly bool _merge;
-    private int _merged;
+    private readonly bool _merge, _group;
+    private int _merged, _grouped;
+    private readonly Dictionary<LogicalPlan, int> _sharedInputs = new(ReferenceEqualityComparer.Instance); // the nodes that are the input of a Shared subplan, with its id
+    private readonly HashSet<LogicalPlan> _leftOut = new(ReferenceEqualityComparer.Instance); // the sorts of rows that come in their order as it is
 
-    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder, bool merge) =>
-        (_sources, _estimates, _orders, _build, _inOrder, _merge) = (sources, new([.. sources]), new([.. sources]), build, [.. inOrder], merge);
+    private PlanBinder(IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int> inOrder, bool merge, bool group) =>
+        (_sources, _estimates, _orders, _build, _inOrder, _merge, _group) = (sources, new([.. sources]), new([.. sources]), build, [.. inOrder], merge, group);
+
+    /// <summary>
+    /// A grouping bound to be done as its rows come: the end of the pipelines that give them, what its groups are made of, and the
+    /// registers of its keys there in the order the rows are known to come sorted by them, with the names of those columns, how each is
+    /// sorted, and the table that says so where the rows are checked to come so.
+    /// </summary>
+    private sealed record GroupDraft(Draft Input, AggregateSink Sink, int[] Keys, string[] Names, SortKey[] Order, string? Checks);
 
     /// <summary>
     /// A join bound as a merge of its inputs: the ends of the two sides, what each gives the pipeline that reads the join (its columns,
@@ -116,21 +128,23 @@ internal sealed partial class PlanBinder
     /// </summary>
     private sealed record MergeDraft(Draft Left, Draft Right, int[] LeftGiven, int[] RightGiven, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual, string? ChecksLeft, string? ChecksRight);
 
-    /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs.</summary>
-    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, out int[], out int)"/>
+    /// <summary>The stages of <paramref name="plan"/> and its columns, no join merging its inputs, no grouping done as its rows come and no sort left out.</summary>
+    /// <inheritdoc cref="Bind(LogicalPlan, IReadOnlyList{SourceBinding}, JoinSide?, IReadOnlyCollection{int}?, bool, bool, out int[], out int, out int)"/>
     public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build = null, IReadOnlyCollection<int>? inOrder = null) =>
-        Bind(plan, sources, build, inOrder, merge: false, out _, out _);
+        Bind(plan, sources, build, inOrder, merge: false, group: false, out _, out _, out _);
 
     /// <param name="plan">The plan.</param>
     /// <param name="sources">The sources its scans read, by slot.</param>
     /// <param name="build">The side every join builds, to try both; null: the one estimated smaller.</param>
     /// <param name="inOrder">The slots of the sources whose said order the plan leans on (the optimizer left a Sort out for it): they are read with it checked.</param>
     /// <param name="merge">Whether joins of inputs in the order of their keys merge them (<see cref="EngineOptions.Merge"/>).</param>
-    /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins lean on.</param>
+    /// <param name="group">Whether groupings of rows that come group after group are done as the rows come (<see cref="EngineOptions.Group"/>).</param>
+    /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins, the groupings done as their rows come and the sorts left out lean on.</param>
     /// <param name="merged">How many joins merge.</param>
+    /// <param name="grouped">How many groupings are done as their rows come.</param>
     /// <exception cref="UnsupportedPlanException">Parts of the plan the engine does not run, all of them named.</exception>
     /// <exception cref="ArgumentException">A source to be read in the order it says is none of the plan's, or says no order.</exception>
-    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, out int[] leaned, out int merged)
+    public static (Stage[] Stages, Schema Schema) Bind(LogicalPlan plan, IReadOnlyList<SourceBinding> sources, JoinSide? build, IReadOnlyCollection<int>? inOrder, bool merge, bool group, out int[] leaned, out int merged, out int grouped)
     {
         inOrder ??= [];
         foreach (int slot in inOrder)
@@ -142,7 +156,7 @@ internal sealed partial class PlanBinder
             if (table is not ISourceOrdering { RowOrder.IsEmpty: false })
                 throw new ArgumentException($"The plan leans on the order the rows of '{table.Name}' come in, but that source says none: the plan was made for another source.", nameof(inOrder));
         }
-        PlanBinder binder = new(sources, build, inOrder, merge);
+        PlanBinder binder = new(sources, build, inOrder, merge, group);
         binder.CountShared(plan);
         Bound? result = binder.Node(plan);
         foreach (var (name, _, why) in result?.Scope.Columns ?? [])
@@ -151,7 +165,7 @@ internal sealed partial class PlanBinder
         }
         if (binder._unsupported.Count > 0 || result is null) throw new UnsupportedPlanException(binder._unsupported);
         foreach (Draft scan in binder._scans) scan.InOrder = binder._inOrder.Contains(scan.Slot);
-        (leaned, merged) = ([.. binder._inOrder.Order()], binder._merged);
+        (leaned, merged, grouped) = ([.. binder._inOrder.Order()], binder._merged, binder._grouped);
         Stage[] stages = binder.Stages(result.Draft, [.. result.Scope.Columns.Select(static c => c.Register)]);
         return (stages, new Schema([.. result.Scope.Columns.Select(c => new Field(c.Name, ResultType(result.Expressions.TypeOf(c.Register)), true))], null));
     }
@@ -162,6 +176,7 @@ internal sealed partial class PlanBinder
         {
             int uses = _uses.GetValueOrDefault(shared.id);
             _uses[shared.id] = uses + 1;
+            _sharedInputs[shared.input] = shared.id;
             if (uses > 0) return; // its input has been looked at
         }
         foreach (LogicalPlan input in LogicalPlanOps.getInputs(plan)) CountShared(input);
@@ -203,7 +218,8 @@ internal sealed partial class PlanBinder
             }
             foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
             Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe);
-            if (draft.Merge is { } merge) pipeline = pipeline with { Merge = Merged(merge, pipeline) };
+            if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
+            if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
             foreach (Draft input in draft.Inputs) next.Add(input, draft);
             pipelines.Add(draft, pipeline);
@@ -241,9 +257,19 @@ internal sealed partial class PlanBinder
             return new(Stages(merge.Left, left), SchemaOf(merge.Left, left), Stages(merge.Right, right), SchemaOf(merge.Right, right),
                 [.. merge.LeftKeys.Select(k => left.IndexOf(k))], [.. merge.RightKeys.Select(k => right.IndexOf(k))], merge.Names, merge.Order, merge.Kind, merge.NullsEqual,
                 [.. taken.Select(o => o == SourceColumn.RowNumber ? (false, -1) : o < ofLeft ? (false, left.IndexOf(merge.LeftGiven[o])) : (true, right.IndexOf(merge.RightGiven[o - ofLeft])))], merge.ChecksLeft, merge.ChecksRight);
-
-            static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ResultType(side.Expressions.TypeOf(r)), true))], null);
         }
+
+        // The input of a grouping done as its rows come, as stages of its own that give what the groups are made of: the keys, and the
+        // values of the aggregates the reader reads.
+        GroupedInput Grouped(GroupDraft group, Pipeline reader)
+        {
+            int[] taken = [.. reader.Columns.Select(static c => c.Ordinal)];
+            AggregateSink sink = (AggregateSink)group.Sink.Pruned(taken.Where(static o => o != SourceColumn.RowNumber).ToHashSet());
+            int[] inputs = sink.Inputs;
+            return new(Stages(group.Input, inputs), SchemaOf(group.Input, inputs), sink, taken, [.. group.Keys.Select(k => inputs.IndexOf(k))], group.Names, group.Order, group.Checks);
+        }
+
+        static Schema SchemaOf(Draft side, int[] registers) => new([.. registers.Select((r, i) => new Field($"c{i}", ResultType(side.Expressions.TypeOf(r)), true))], null);
 
         void Visit(Draft draft)
         {
@@ -309,16 +335,30 @@ internal sealed partial class PlanBinder
 
             case LogicalPlan.GroupBy group:
             {
+                // The groups several nodes read are kept whole: nothing is gained by making them as the rows come. (By the node, wherever
+                // it stands: what the orders are told of it holds for every place it is read at.)
+                bool asRowsCome = _group && !(_sharedInputs.TryGetValue(plan, out int id) && _uses[id] > 1);
                 if (Node(group.input) is not { } input) return null;
                 (string, ScalarExpr)[] keys = [.. group.keys.Zip(IrOps.InferSchema(plan).Fields, static (key, field) => (field.Name, key))];
-                return Aggregation(keys, [.. group.aggs.Select(static a => (a.Item1, a.Item2))], group.having?.Value, group.maintainOrder, input, "GroupBy");
+                return Aggregation(keys, [.. group.aggs.Select(static a => (a.Item1, a.Item2))], group.having?.Value, group.maintainOrder, input, "GroupBy", asRowsCome: asRowsCome ? group : null);
             }
 
             case LogicalPlan.GroupingSets sets:
                 return Node(sets.input) is { } grouped ? GroupingSets(sets.spec, grouped, IrOps.InferSchema(plan)) : null;
 
             case LogicalPlan.Sort sort:
-                return Node(sort.input) is { } unsorted ? Sort([.. sort.orderings], unsorted) : null;
+            {
+                if (Node(sort.input) is not { } unsorted) return null;
+                // Rows that come in its order as joins are merged and groups made leave nothing to sort: it would hold them all again.
+                if ((_merge || _group) && _orders.Sorted(sort, out int leaned))
+                {
+                    if (leaned >= 0) _inOrder.Add(leaned);
+                    _leftOut.Add(sort);
+                    _orders.LeavesOut(sort);
+                    return unsorted;
+                }
+                return Sort([.. sort.orderings], unsorted);
+            }
 
             case LogicalPlan.Distinct distinct:
                 return Node(distinct.input) is { } repeated ? Distinct(repeated, distinct.subset is null ? null : [.. distinct.subset.Value], distinct.keep, distinct.maintainOrder) : null;
@@ -384,9 +424,10 @@ internal sealed partial class PlanBinder
                 if (IsSorted(limit.input) && input.Draft.Reads is { Sink: SortSink sort } sorted) sorted.Sink = sort.Leading(limit.offset > long.MaxValue - limit.count ? long.MaxValue : limit.offset + limit.count);
                 return Limited(input, limit.offset, limit.count);
 
-                static bool IsSorted(LogicalPlan plan) => plan switch
+                // (A sort left out is none: the stage read then is not its own.)
+                bool IsSorted(LogicalPlan plan) => plan switch
                 {
-                    LogicalPlan.Sort s => !s.orderings.IsEmpty || IsSorted(s.input), // one by nothing is not there
+                    LogicalPlan.Sort s => !_leftOut.Contains(s) && (!s.orderings.IsEmpty || IsSorted(s.input)), // one by nothing is not there
                     LogicalPlan.Project p => IsSorted(p.input),
                     LogicalPlan.WithColumns w => IsSorted(w.input),
                     LogicalPlan.Rename r => IsSorted(r.input),
@@ -677,10 +718,6 @@ internal sealed partial class PlanBinder
                 return key == register || side.Expressions.TypeOf(register) is IntegerType && side.Expressions.TypeOf(key) is IntegerType && Keeps(side.Expressions.TypeOf(register), side.Expressions.TypeOf(key));
             }
 
-            bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
-
-            // The source a side's order leans on, where it has that checked: the merge then checks the rows it reads, too.
-            string? Checks(int slot) => slot >= 0 && _sources[slot] is SourceBinding.Table { source: IBatchSource { ChecksOrder: true } source } ? source.Name : null;
         }
 
         // The rows of a side with a table of their keys.
@@ -749,6 +786,12 @@ internal sealed partial class PlanBinder
         };
     }
 
+    /// <summary>Whether a subplan that several nodes read is among the nodes of <paramref name="plan"/>: its stage is not one to run for one reader alone.</summary>
+    private bool HoldsShared(LogicalPlan plan) => plan is LogicalPlan.Shared shared && _uses[shared.id] > 1 || LogicalPlanOps.getInputs(plan).Any(HoldsShared);
+
+    /// <summary>The source an order leans on, where it has that checked: whoever reads rows by that order then checks them too.</summary>
+    private string? Checks(int slot) => slot >= 0 && _sources[slot] is SourceBinding.Table { source: IBatchSource { ChecksOrder: true } source } ? source.Name : null;
+
     /// <summary>
     /// Which side is built: the one with fewer rows, where both may be. The left side's rows must stay in order where the
     /// plan says so, and only those of the side that probes do, or those of a build side read again (a semi or anti join's).
@@ -802,9 +845,12 @@ internal sealed partial class PlanBinder
 
     /// <summary>The groups of the rows by <paramref name="keys"/> (none: one group), <paramref name="inOrder"/> of first appearance or in any, as the keys, then <paramref name="results"/>: expressions over aggregates; with <paramref name="sets"/> of each level, and behind them the columns that are the levels' own.</summary>
     private Bound? Aggregation((string Name, ScalarExpr Value)[] keys, (string Name, ScalarExpr Value)[] results, ScalarExpr? having, bool inOrder, Bound input, string node,
-        (GroupingLevel[] Levels, (string Name, IArrowType Type)[] Own)? sets = null)
+        (GroupingLevel[] Levels, (string Name, IArrowType Type)[] Own)? sets = null, LogicalPlan.GroupBy? asRowsCome = null)
     {
         if (WindowedArguments(input, [.. keys.Select(static k => k.Value)], [.. results.Select(static r => r.Value)], node) is not var (with, keyValues, values)) return null;
+        // (Rows that go through a stage of windows first are held there. No plan gets here so today: with keys only a key is windowed,
+        // and one that is, is no column of an order.)
+        if (with.Draft != input.Draft) asRowsCome = null;
         input = with;
         keys = [.. keys.Zip(keyValues, static (k, value) => (k.Name, value))];
         results = [.. results.Zip(values, static (r, value) => (r.Name, value))];
@@ -815,7 +861,9 @@ internal sealed partial class PlanBinder
         ScalarExpr? kept = having is null ? null : OverAggregates(having, input, aggregates, node);
         if (sets is not null && keyRegisters.Contains(ExpressionBinder.None)) return null; // noted
         GroupKey[] groups = [.. keyRegisters.Where(static r => r != ExpressionBinder.None).Select(r => new GroupKey(r, before.TypeOf(r), before.StorageOf(r)))];
-        Draft after = Follow(input.Draft, sets is null ? new AggregateSink(groups, [.. aggregates], inOrder) : new GroupingSetsSink(groups, [.. aggregates], inOrder, sets.Value.Levels));
+        Draft after = sets is not null ? Follow(input.Draft, new GroupingSetsSink(groups, [.. aggregates], inOrder, sets.Value.Levels))
+            : asRowsCome is not null && AsRowsCome(asRowsCome) is { } grouped ? new Draft(_unsupported) { Grouped = grouped }
+            : Follow(input.Draft, new AggregateSink(groups, [.. aggregates], inOrder));
 
         List<(string, int, string?)> columns = [.. keys.Zip(keyRegisters, (key, register) =>
             (key.Name, register == ExpressionBinder.None ? register : after.Read(after.Expressions.Column(before, register)), (string?)null))];
@@ -824,6 +872,32 @@ internal sealed partial class PlanBinder
         if (kept is not null && after.Expressions.BindPredicate(kept, computed, node) is { } predicate) after.Expressions.Steps.Add(new FilterStep(predicate));
         columns.AddRange(results.Zip(over, (result, e) => (result.Name, e is null ? ExpressionBinder.None : after.Expressions.Bind(e, computed, node), (string?)null)));
         return new(after, new([.. columns, .. own]));
+
+        // The grouping done as its rows come, where they are known to come group after group and it is asked for; null: all the groups
+        // are made first. The input then is stages of its own: a subplan others read too cannot be among them.
+        GroupDraft? AsRowsCome(LogicalPlan.GroupBy group)
+        {
+            if (keyRegisters.Length == 0 || keyRegisters.Contains(ExpressionBinder.None) || HoldsShared(group.input)) return null;
+            ColumnOrder[] order = _orders.Grouping(group, out int slot);
+            if (order.Length == 0) return null;
+            List<int> ordered = [];
+            foreach (ColumnOrder column in order)
+            {
+                // The columns the order speaks of, as they are, each a key. (A name two columns have says nothing of which one is in order.)
+                int register = input.Scope.Find(column.Column);
+                if (input.Scope.Columns.Count(c => c.Name == column.Column) != 1 || register == ExpressionBinder.None || !keyRegisters.Contains(register)) return null;
+                if (before.TypeOf(register) is NullType || !ArrowOrder.CanOrder(before.TypeOf(register))) return null;
+                ordered.Add(register);
+            }
+            if (!keyRegisters.All(ordered.Contains)) return null;
+            if (slot >= 0) _inOrder.Add(slot);
+            _grouped++;
+            // Its groups come in the order of the rows, whether the plan asks for it or not: what a join above may merge by, a sort be left out for.
+            _orders.Keeps(group);
+            // (In the order they are met, which is the one asked for where one is.)
+            return new(input.Draft, new AggregateSink(groups, [.. aggregates], inOrder: false), [.. ordered], [.. order.Select(static o => o.Column)],
+                [.. order.Select(static o => new SortKey(o.Descending, o.NullsLast.IsSome && !o.NullsLast.Value))], Checks(slot));
+        }
     }
 
     /// <summary>The groups of the rows by each level's keys, one level behind another, as the columns of <paramref name="schema"/>.</summary>

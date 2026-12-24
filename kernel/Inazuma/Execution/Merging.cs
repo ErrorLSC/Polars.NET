@@ -26,7 +26,10 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="ChecksLeft">The table whose said order the left side's leans on, where it has that checked (<see cref="IBatchSource.ChecksOrder"/>): the keys are then checked as they are read. Null: they are trusted.</param>
 /// <param name="ChecksRight">The same of the right side.</param>
 internal sealed record MergeJoin(Stage[] Left, Schema LeftSchema, Stage[] Right, Schema RightSchema, int[] LeftKeys, int[] RightKeys, (string Left, string Right)[] Names, SortKey[] Order, MergeKind Kind, bool NullsEqual,
-    (bool Right, int Column)[] Columns, string? ChecksLeft, string? ChecksRight);
+    (bool Right, int Column)[] Columns, string? ChecksLeft, string? ChecksRight) : StageEntry
+{
+    public override IStageEntry Start(EngineOptions options) => new MergedRows(this, options);
+}
 
 /// <summary>
 /// One run of a <see cref="MergeJoin"/>: the rows of the join, a run of pairs at a time (left row, right row), each of one batch
@@ -34,7 +37,7 @@ internal sealed record MergeJoin(Stage[] Left, Schema LeftSchema, Stage[] Right,
 /// pairs takes the columns it needs by them, on its own thread. Of the right side the rows of one key are held where they go on
 /// over the end of a batch, copied together; nothing else of either side but the batches at hand.
 /// </summary>
-internal sealed class MergedRows(MergeJoin join, EngineOptions options) : IDisposable
+internal sealed class MergedRows(MergeJoin join, EngineOptions options) : IStageEntry
 {
     private readonly IBatchStream _left = new ResultStream(join.Left, join.LeftSchema, options, feeds: true), _right = new ResultStream(join.Right, join.RightSchema, options, feeds: true);
     private readonly MergePairs _pairs = new(join.Order, join.Kind, join.NullsEqual);

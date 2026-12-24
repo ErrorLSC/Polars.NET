@@ -13,7 +13,7 @@ namespace Kaminari.Inazuma.Execution;
 /// <param name="stages">The stages, each after those it reads.</param>
 /// <param name="schema">The columns of the last one's rows.</param>
 /// <param name="options">How to work.</param>
-/// <param name="feeds">Whether the rows are an input of a join that merges them (<see cref="MergedRows"/>).</param>
+/// <param name="feeds">Whether the rows are an input of a stage's entry (<see cref="StageEntry"/>: a join that merges them, a grouping done as they come).</param>
 internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options, bool feeds = false) : IBatchStream
 {
     private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows);

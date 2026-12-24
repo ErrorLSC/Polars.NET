@@ -49,6 +49,23 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
     }
 }
 
+/// <summary>
+/// Where the rows a pipeline reads are made of other stages' rows as they are asked for, those stages run for it alone (the inputs of
+/// a join merged, of a grouping done as the rows come). Immutable; <see cref="Start"/> begins a run.
+/// </summary>
+internal abstract record StageEntry
+{
+    /// <summary>One run of it, with <paramref name="options"/> for the stages it runs.</summary>
+    public abstract IStageEntry Start(EngineOptions options);
+}
+
+/// <summary>One run of a <see cref="StageEntry"/>. One thread's at a time.</summary>
+internal interface IStageEntry : IDisposable
+{
+    /// <summary>The next rows, to read by blocks, held for the caller (<see cref="SharedRows.Release"/>); null at the end, and ever after.</summary>
+    ValueTask<SharedRows?> NextAsync(bool async, CancellationToken cancellationToken);
+}
+
 /// <summary>A run of rows one thread works through, entering at a pipeline. It is held for that thread, which releases <see cref="Rows"/>.</summary>
 /// <param name="Rows">The rows it is of.</param>
 /// <param name="Start">Its first row.</param>
@@ -59,15 +76,15 @@ internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, i
 
 /// <summary>
 /// The rows a stage reads, cut into runs: for each pipeline where rows enter, in turn, the batches of its source, what a
-/// stage before gathered, or the rows of a join that merges two inputs. A source is opened when its first rows are asked for. One thread's at a time.
+/// stage before gathered, or the rows of an entry (<see cref="StageEntry"/>). A source is opened when its first rows are asked for. One thread's at a time.
 /// </summary>
 /// <param name="stage">The stage.</param>
 /// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
-/// <param name="options">How the query works: its threads, for the sources; the rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>); and all of it for the inputs of a join that merges them.</param>
+/// <param name="options">How the query works: its threads, for the sources; the rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>); and all of it for the stages an entry runs.</param>
 /// <param name="passed">The result's columns where the stage's rows are a source's as they come (<see cref="Stage.Passes"/>); null: they are not.</param>
 internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOptions options, Schema? passed = null) : IDisposable
 {
-    private MergedRows? _merged; // where the rows read are a merged join's
+    private IStageEntry? _entry; // where the rows read are an entry's: a merged join's, a grouping's
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
     private SharedRows? _rows;
@@ -95,7 +112,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             {
                 if (_rows is not null && _next < _rows.Count) break;
                 CloseRows();
-                if (_merged is not null && await _merged.NextAsync(async, cancellationToken).ConfigureAwait(false) is { } pairs)
+                if (_entry is not null && await _entry.NextAsync(async, cancellationToken).ConfigureAwait(false) is { } pairs)
                 {
                     _rows = pairs;
                     continue;
@@ -148,7 +165,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         }
         else
         {
-            if (pipeline.Merge is { } merge) _merged = new(merge, options);
+            _entry = pipeline.Entry?.Start(options);
             if (pipeline.Source is null) return;
             var (asked, tests) = Asked(pipeline);
             _source = pipeline.Source.Open(new SourceRead([.. Read(pipeline).Select(static c => c.Ordinal)], asked, options.Workers) { Tests = tests, InOrder = pipeline.InOrder });
@@ -343,8 +360,8 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         CloseRows();
         _source?.Dispose();
         _source = null;
-        _merged?.Dispose();
-        _merged = null;
+        _entry?.Dispose();
+        _entry = null;
     }
 
     /// <summary>Lets go of the source, and of the rows but for the runs still held.</summary>

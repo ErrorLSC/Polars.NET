@@ -26,7 +26,7 @@ internal interface IBatchSource : ILogicalTableSource
 
     /// <summary>
     /// Whether the order it says is to be checked by whoever leans on it (<see cref="DeclaredOrder.Check"/>): a join that merges its rows by
-    /// that order then checks them too, as it reads them. A source that is trusted is never checked.
+    /// that order, or a grouping done as its rows come, then checks them too, as it reads them. A source that is trusted is never checked.
     /// </summary>
     bool ChecksOrder => false;
 }
@@ -37,7 +37,7 @@ internal enum DeclaredOrder
     /// <summary>
     /// The table says the order (<see cref="ISourceOrdering"/>) and nothing checks it, as readers of such declarations do: a plan that leans
     /// on it reads at no cost of a check, and where the rows do not come as declared its result is wrong without a word (rows not in the
-    /// order asked for; matches that a join merging by that order misses). The default.
+    /// order asked for; matches that a join merging by that order misses; a group given more than once by a grouping done as the rows come). The default.
     /// </summary>
     Trust,
 
@@ -60,7 +60,7 @@ internal sealed record SourceRead(IReadOnlyList<int> Columns, ScalarExpr? Filter
     public IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> Tests { get; init; } = [];
 
     /// <summary>
-    /// Whether the query leans on the order the source says its rows come in (<see cref="ISourceOrdering"/>): a Sort was left out for it, or a join merges its sides by it.
+    /// Whether the query leans on the order the source says its rows come in (<see cref="ISourceOrdering"/>): a Sort was left out for it, a join merges its sides by it, or groups are made as its rows come.
     /// A source that checks what it says (<see cref="DeclaredOrder.Check"/>) then does so as it reads, the rows it gives and those it reads
     /// to give them, and fails the read, naming the row, before it gives a row that another one it gives later sorts before (so the first
     /// rows are the first, where a limit stops the read); one that is trusted reads as ever. A source that says an order takes this in

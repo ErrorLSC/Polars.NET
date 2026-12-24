@@ -32,7 +32,7 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 | Folder | What it holds |
 |---|---|
 | `Binding` | The plan into stages: `PlanBinder` (operators, names into registers), `ExpressionBinder` (expressions into programs), `Scope` |
-| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
+| `Execution` | The `Stage`s, each some pipelines of steps and what gathers their rows (`Aggregation`, `GroupingSets`, `Sorting`, `Top`, `Distinct`, `Joining`, `Keeping`, `Windows`), the join that merges two streams of rows (`Merging`) and the grouping of a stream of rows as they come (`Grouping`), which are entries of a stage (`StageEntry`), the `StageInput` it reads, the `Workers` that run it on one thread (a `Worker` per pipeline), the `StageRun` that puts the threads to work, the `ResultStream` that runs the stages and gives batches |
 
 * **Stages.** An aggregation, a sort or a distinct must see all its rows: it ends a stage. What it gathered (`IRowBlocks`)
   is read by later stages by blocks, as a batch is, and freed when the last of them has. The stages run one after
@@ -84,6 +84,25 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     without a word; the merge still ends, for it only ever moves forward. An order that is the plan's own (a Sort beneath) leans on no source.
   * **A side that ends early ends the other** where no row of that one can come out (an inner or semi join; the right side of the others):
     what its remaining rows would have failed with is not met, as beneath a limit.
+* **A grouping whose rows come group after group can be done as they come** instead (`EngineOptions.Group`; off unless asked for: no
+  rule chooses yet). Neither the rows nor all the groups are held then: the input is stages of its own, run as a stream (`GroupedRows`,
+  an entry of the reader's stage as a merged join is), and one thread puts the rows into a table of groups that is handed on to the
+  reader where a group ends, once it holds enough (`EngineOptions.GroupRows`), and another one begun.
+  * **When:** the keys are all columns, and exactly they lead the order the rows are known to come in, in any order of them and
+    whichever way each is sorted (Samidare's `RowOrders.Grouping`; a column of the order may be one its key is known to equal). The
+    rows of a group then stand together, and a group is never in two tables: every aggregate is of all its rows.
+  * **What stays as it is, all groups made first:** a grouping without keys, by a computed key or by levels of keys
+    (`GroupingSets`), a `Distinct`, one whose input holds a subplan others read too, the groups of such a subplan itself (kept whole
+    anyway), and rows that go through a stage of windows first.
+  * **The groups come in the order of the rows,** whether the plan asks for an order or not. The binder tells Samidare so
+    (`RowOrders.Keeps`), and what is above follows: a join merges by the keys, and a sort of the groups by their keys is left out
+    (`RowOrders.Sorted`: with `Group` or `Merge` asked for, a sort of rows that come in its order is no stage; it would hold them all
+    again). It only helps where the reader does not hold the groups itself (a sort by something else, a join's built side, a result
+    kept).
+  * **What differs from the same grouping hashed:** groups are given as they are done, so a query that fails later (a row of the
+    input, a sum too large) may have given rows before; a sum of floating values is added up in another order, and may differ in its
+    last bits; and the order is leaned on as a merge leans on it: checked where the source says so (the grouping checks the keys it
+    reads too), else trusted, and a trusted source whose rows do not come in the order it says gives a group more than once.
 * **What a few joined rows hold:** long strings of the built side are copied until an eighth of its rows were taken.
 * **Sorts** keep their rows as they came and find out the order (`Sazanami/Ordering`'s `RowSort`); whoever reads the result takes
   the rows by number, on its own thread. Many rows of several columns are first laid out side by side (`Sazanami/Blocks`' `InterleavedRows`), straight from the
