@@ -78,15 +78,14 @@ internal static class SortingChecks
 
     /// <summary>
     /// How many of the first <paramref name="keys"/> keys that every row group holding rows declares alike (as the
-    /// file's proven order is of them: <see cref="Pruning.SortOrders.Proven"/>) a check reads in each of those row
-    /// groups, from the first on, and are columns of <paramref name="all"/> themselves (no struct fields): the order a
+    /// file's proven order is of them: <see cref="Pruning.SortOrders.Proven"/>) a check reads in every row group
+    /// (one without rows that declares nothing ends them: nothing is said then), from the first on, and are columns of <paramref name="all"/> themselves (no struct fields): the order a
     /// read with the check proves of the file's columns.
     /// </summary>
     public static int CheckedColumns(FileMetaData meta, ColumnMapping[] all, int keys)
     {
         foreach (RowGroup group in meta.RowGroups)
         {
-            if (group.NumRows <= 0) continue;
             if (group.SortingColumns is not { } sorting) return 0;
             keys = Math.Min(keys, sorting.Length);
             for (int k = 0; k < keys; k++)
