@@ -21,6 +21,7 @@ module KnownOrderTests =
             StableSorts = true
             UnorderedJoinsKeepLeft = false
             KeepsOrder = fun _ -> false
+            LeftOut = fun _ -> false
         }
 
     let private t = scan 0 [ "a"; "b"; "c"; "v" ]
@@ -879,3 +880,111 @@ module KnownOrderTests =
         Assert.Null(orders.KeyColumn(abc, plus "a"))
         let narrowed, _, _ = orders.Merge(joined JoinKind.Inner abc xy [ cast "a" LogicalTypes.Int16 ] [ cast "x" LogicalTypes.Int16 ])
         Assert.Empty narrowed
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Groupings of rows that come group after group, and sorts of rows that come in their order
+
+    let private groupedBy (keys: ScalarExpr list) input = LogicalPlan.GroupBy(input, keys, [ "n", sum "v" ], None, false)
+
+    /// What RowOrders.Grouping gives for a plan over `said`: the columns, and the slot leaned on.
+    let private grouping (plan: LogicalPlan) =
+        let order, slot = (Kaminari.Samidare.RowOrders said).Grouping plan
+        List.ofArray order, slot
+
+    let private ungrouped: ColumnOrder list * int = [], -1
+
+    [<Fact>]
+    let ``A grouping by the columns that lead its rows' order is one to do as they come`` () =
+        Assert.Equal(([ key "a" ], 0), grouping (groupedBy [ col "a" ] abc))
+        // In the order of the rows, not the one the keys are written in; under an alias, and written twice.
+        Assert.Equal(([ key "a"; key "b" ], 0), grouping (groupedBy [ col "b"; col "a" ] abc))
+        Assert.Equal(([ key "a" ], 0), grouping (groupedBy [ ScalarExpr.Alias(col "a", "k"); col "a" ] abc))
+        Assert.Equal(([ key "a"; key "b"; key "c" ], 0), grouping (groupedBy [ col "c"; col "a"; col "b" ] (LogicalPlan.Filter(abc, plus "v"))))
+        // With the end its nulls are said to be at.
+        Assert.Equal(([ nullsAt true "x" ], 4), grouping (LogicalPlan.GroupBy(scan 4 [ "x"; "y" ], [ col "x" ], [], None, true)))
+        // All the keys, and nothing between them: rows equal in a and c do not stand together in an order by a, b, c.
+        Assert.Equal(ungrouped, grouping (groupedBy [ col "b" ] abc))
+        Assert.Equal(ungrouped, grouping (groupedBy [ col "a"; col "c" ] abc))
+        Assert.Equal(ungrouped, grouping (groupedBy [ col "a"; col "v" ] abc))
+        Assert.Equal(ungrouped, grouping (groupedBy [ plus "a" ] abc))
+        Assert.Equal(ungrouped, grouping (groupedBy [ col "k" ] (scan 2 [ "k"; "w" ])))
+        Assert.Equal(ungrouped, grouping (LogicalPlan.GroupBy(abc, [], [ "n", sum "v" ], None, false)))
+        Assert.Equal(ungrouped, grouping abc)
+
+    [<Fact>]
+    let ``A grouping of rows a sort of the plan puts in order leans on no source`` () =
+        Assert.Equal(([ { key "k" with NullsLast = ValueSome false } ], -1), grouping (groupedBy [ col "k" ] (LogicalPlan.Sort(scan 2 [ "k"; "w"; "v" ], [ by "k" ]))))
+        // By a column an inner join makes equal to the one the rows are in order of.
+        let orders = Kaminari.Samidare.RowOrders said
+        let lower = keepBoth JoinKind.Inner false abc xy [ "a" ] [ "x" ]
+        orders.Keeps lower
+        let order, slot = orders.Grouping(groupedBy [ col "x" ] lower)
+        Assert.Equal(([ key "x" ], 0), (List.ofArray order, slot))
+        // Told of a grouping done so, what is above it follows: its groups come in the order of its keys.
+        let groups = groupedBy [ col "a"; col "b" ] abc
+        let above = joined JoinKind.Inner groups xy [ col "a"; col "b" ] [ col "x"; col "y" ]
+        let before, _, _ = orders.Merge above
+        Assert.Empty before
+        orders.Keeps groups
+        let keys, leftSlot, rightSlot = orders.Merge above
+        Assert.Equal(([ pair "a" "x"; pair "b" "y" ], 0, 1), (List.ofArray keys, leftSlot, rightSlot))
+
+    [<Fact>]
+    let ``A sort of rows known to come in its order is told, with the source that says so`` () =
+        let orders = Kaminari.Samidare.RowOrders said
+        let sorted (plan: LogicalPlan) =
+            let inOrder, slot = orders.Sorted plan
+            inOrder, slot
+        Assert.Equal((true, 0), sorted (LogicalPlan.Sort(abc, [ by "a"; by "b" ])))
+        Assert.Equal((false, -1), sorted (LogicalPlan.Sort(abc, [ by "b" ])))
+        Assert.Equal((false, -1), sorted (LogicalPlan.Sort(abc, [ { by "a" with Descending = true } ])))
+        Assert.Equal((false, -1), sorted (LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ by "k" ])))
+        // By what the plan alone tells: a sort of its own beneath.
+        Assert.Equal((true, -1), sorted (LogicalPlan.Sort(LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ by "k" ]), [ by "k" ])))
+        // Groups in no order the plan states, until the grouping is said to be done as its rows come.
+        let groups = groupedBy [ col "a" ] abc
+        Assert.Equal((false, -1), sorted (LogicalPlan.Sort(groups, [ by "a" ])))
+        orders.Keeps groups
+        Assert.Equal((true, 0), sorted (LogicalPlan.Sort(groups, [ by "a" ])))
+        Assert.Equal((false, -1), sorted (LogicalPlan.Sort(groups, [ by "n" ])))
+        Assert.Equal((false, -1), sorted groups)
+
+    [<Fact>]
+    let ``A sort left out orders nothing: what is above it leans on what its input's order rests on`` () =
+        let orders = Kaminari.Samidare.RowOrders said
+        // (Slot 4 says x with nulls last: the sort asks for what the source says.)
+        let rows = scan 4 [ "x"; "y"; "v" ]
+        let last = { by "x" with NullsLast = true }
+        let sort = LogicalPlan.Sort(rows, [ last ])
+        let groups = groupedBy [ col "x" ] sort
+        let join = joined JoinKind.Inner sort xy [ col "x" ] [ col "x" ]
+        let grouping () = let order, slot = orders.Grouping groups in List.ofArray order |> List.map (fun o -> o.Column), slot
+        let merge () = let keys, leftSlot, rightSlot = orders.Merge join in keys.Length, leftSlot, rightSlot
+        let sorted () = let inOrder, slot = orders.Sorted(LogicalPlan.Sort(sort, [ last ])) in inOrder, slot
+        // While the sort sorts, the plan alone gives the order.
+        Assert.Equal(([ "x" ], -1), grouping ())
+        Assert.Equal((1, -1, 1), merge ())
+        Assert.Equal((true, -1), sorted ())
+        // Left out, the rows come as the source gives them: it is the one to check.
+        orders.LeavesOut sort
+        Assert.Equal(([ "x" ], 4), grouping ())
+        Assert.Equal((1, 4, 1), merge ())
+        Assert.Equal((true, 4), sorted ())
+        // The node itself: an equal one still sorts.
+        let order, slot = orders.Grouping(groupedBy [ col "x" ] (LogicalPlan.Sort(rows, [ last ])))
+        Assert.Equal(([ "x" ], -1), (List.ofArray order |> List.map (fun o -> o.Column), slot))
+        // A sort of rows in no order, left out by mistake, would leave none: nothing is made up for it.
+        let unsorted = LogicalPlan.Sort(scan 2 [ "k"; "w"; "v" ], [ by "k" ])
+        orders.LeavesOut unsorted
+        Assert.Empty(orders.Of unsorted)
+
+    [<Fact>]
+    let ``A rename that leaves two columns with one name says no order`` () =
+        // b is the column that was a, the rows' order, and the one that was there before: a name does not say which.
+        let twice = LogicalPlan.Rename(scan 0 [ "b"; "a"; "v" ], [ "a" ], [ "b" ])
+        Assert.Empty(order twice)
+        Assert.Empty(order (LogicalPlan.Project(twice, [ "k", col "b"; "v", col "v" ])))
+        Assert.False(KnownOrder.isRedundantSort facts (LogicalPlan.Sort(twice, [ by "b" ])))
+        // One that swaps two names leaves each once.
+        Assert.Equal<string list>([ "b"; "a" ], columns (LogicalPlan.Rename(scan 0 [ "a"; "b"; "v" ], [ "a"; "b" ], [ "b"; "a" ])))
+        Assert.Equal<string list>([ "k"; "b"; "c" ], columns (LogicalPlan.Rename(t, [ "a" ], [ "k" ])))

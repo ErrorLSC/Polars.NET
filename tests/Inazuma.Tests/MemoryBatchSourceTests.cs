@@ -186,7 +186,7 @@ public class MemoryBatchSourceTests
             {
                 InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => Tables.Run(plan, source, inOrder: [.. leaned]));
                 Assert.Equal("Row 2502 of 'rows' sorts before the row above it by 'T' (the keys before it tie: 'I'): \"t1\" after \"t2\", while the table was said to come sorted by 'T' ascending, "
-                             + "nulls first, and the query leans on that (a sort was left out for it, or a join merges its sides by it). Give the table with DeclaredOrder.Ignore to have the query run without it.", wrong.Message);
+                             + "nulls first, and the query leans on that (a sort was left out for it, a join merges its sides by it, or groups are made as its rows come). Give the table with DeclaredOrder.Ignore to have the query run without it.", wrong.Message);
             }
             // The first rows are no rows of the query while a later one is out of order.
             LogicalPlan few = LogicalPlan.NewLimit(plan, 0, 5);

@@ -458,7 +458,7 @@ public sealed class ParquetSourceTests : IDisposable
                 ParquetFormatException refused = Assert.Throws<ParquetFormatException>(() => RunInOrder(optimized, inOrder, files, threads));
                 Assert.Contains("000.parquet: Row 201 of row group 1 sorts before the row read before it by 'I': 700 after 701", refused.Message);
                 // What to do about it is said to whoever asked the query, who set no option of the reader's.
-                Assert.EndsWith($"The file's declared order is wrong: a sort was left out of the query for it, or a join merges its sides by it. Open the table 'lying{threads}' with DeclaredOrder.Ignore to have the query run without it.", refused.Message);
+                Assert.EndsWith($"The file's declared order is wrong: a sort was left out of the query for it, a join merges its sides by it, or groups are made as its rows come. Open the table 'lying{threads}' with DeclaredOrder.Ignore to have the query run without it.", refused.Message);
                 Assert.DoesNotContain("VerifySortingColumns", refused.Message);
             }
             // Ignored, the declaration says nothing: the Sort stays, and the rows come sorted.

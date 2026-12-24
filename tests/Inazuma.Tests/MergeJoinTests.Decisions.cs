@@ -57,8 +57,8 @@ public partial class MergeJoinTests
         }
     }
 
-    /// <summary>A table that says an order, and that whoever leans on it is to check it, and checks nothing itself: the join's own check is the only one.</summary>
-    private sealed class Saying(IBatchSource rows, FSharpList<ColumnOrder> order, bool checks) : IBatchSource, ISourceOrdering
+    /// <summary>A table that says an order, and that whoever leans on it is to check it, and checks nothing itself: the check of whoever leans on it (a merged join, a grouping done as its rows come) is the only one.</summary>
+    internal sealed class Saying(IBatchSource rows, FSharpList<ColumnOrder> order, bool checks) : IBatchSource, ISourceOrdering
     {
         public string Name => rows.Name;
         public LogicalSchema Schema => rows.Schema;
@@ -114,7 +114,7 @@ public partial class MergeJoinTests
                 InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => Rows(Join(Scan(0), Scan(1), ["I"], kind), sources, s_small with { Threads = threads, Merge = true }, 1, [0, 1]));
                 Assert.Equal(
                     (leftInOrder ? "Row 76 of 'right' sorts before the row above it by 'I': 38 after 112" : "Row 101 of 'left' sorts before the row above it by 'I': 50 after 150")
-                    + ", while the table was said to come sorted by 'I' ascending, nulls last, and the query leans on that (a sort was left out for it, or a join merges its sides by it). "
+                    + ", while the table was said to come sorted by 'I' ascending, nulls last, and the query leans on that (a sort was left out for it, a join merges its sides by it, or groups are made as its rows come). "
                     + "Give the table with DeclaredOrder.Ignore to have the query run without it.",
                     wrong.Message);
             }

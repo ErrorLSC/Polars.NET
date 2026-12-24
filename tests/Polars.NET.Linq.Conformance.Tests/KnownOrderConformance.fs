@@ -116,7 +116,8 @@ let private factsOf (declared: ColumnOrder list array) : OrderFacts =
             | _ -> [])
       StableSorts = true
       UnorderedJoinsKeepLeft = false
-      KeepsOrder = fun _ -> false }
+      KeepsOrder = (fun _ -> false)
+      LeftOut = fun _ -> false }
 
 let private facts: OrderFacts = factsOf declared
 

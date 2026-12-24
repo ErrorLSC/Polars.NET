@@ -503,6 +503,45 @@ public class MergePairsTests
         }
     }
 
+    /// <summary>
+    /// Where the rows of a key end, from any row on, in the batch of the row itself or in the next one: rows tie as a grouping takes
+    /// them for one group (a null with a null, NaN with NaN, -0.0 with 0.0, strings by their bytes, every key of several), read as
+    /// plain numbers or compared.
+    /// </summary>
+    [Fact]
+    public void RunEnd_IsWhereTheKeyOfARowEnds()
+    {
+        foreach (bool plain in (bool[])[true, false])
+        {
+            using IArrowArray longs = Build("int64", [1L, 1L, 2L, 2L, 2L, 3L]), next = Build("int64", [3L, 3L, 4L]);
+            MergeKeys keys = new([longs], plain), following = new([next], plain);
+            Assert.Equal(plain ? 8 : 0, keys.Width);
+            Assert.Equal([2, 2, 5, 5, 5, 6], Enumerable.Range(0, 6).Select(row => keys.RunEnd(row, keys, row)));
+            // From a row on, by the key of the one before it: there, where that key has ended.
+            Assert.Equal((2, 3, 5, 5), (keys.RunEnd(2, keys, 1), keys.RunEnd(3, keys, 1), keys.RunEnd(5, keys, 4), keys.RunEnd(5, keys, 5 - 1)));
+            Assert.Equal((6, 6), (keys.RunEnd(5, keys, 5), keys.RunEnd(6, keys, 5)));
+            // Over the end of a batch: the next one's rows by the last row's key.
+            Assert.Equal((2, 2, 0, 3), (following.RunEnd(0, keys, 5), following.RunEnd(1, keys, 5), following.RunEnd(0, keys, 4), following.RunEnd(2, following, 2)));
+            Assert.Equal(following.RunEnd(0, keys, 5), following.EqualPrefix(keys, 5));
+            Assert.Throws<ArgumentOutOfRangeException>(() => keys.RunEnd(7, keys, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => keys.RunEnd(0, keys, 6));
+        }
+
+        using IArrowArray doubles = Build("double", [-0.0, 0.0, double.NaN, double.NaN, null, null, 1.0]);
+        MergeKeys floating = new([doubles]);
+        Assert.Equal((2, 4, 6, 7), (floating.RunEnd(0, floating, 0), floating.RunEnd(2, floating, 2), floating.RunEnd(4, floating, 4), floating.RunEnd(6, floating, 6)));
+
+        using IArrowArray texts = Build("string", ["a", "a", "a text longer than twelve bytes", "a text longer than twelve bytes", "a text longer than twelve bytez", null]);
+        MergeKeys strings = new([texts]);
+        Assert.Equal((2, 4, 5, 6), (strings.RunEnd(0, strings, 0), strings.RunEnd(2, strings, 2), strings.RunEnd(4, strings, 4), strings.RunEnd(5, strings, 5)));
+
+        // Several keys: a row is of the run when every key ties, a null with a null.
+        using IArrowArray first = Build("int32", [1, 1, 1, null, null, 2]), second = Build("string", ["x", "x", null, null, null, null]);
+        MergeKeys both = new([first, second]);
+        Assert.Equal((2, 3, 5, 6), (both.RunEnd(0, both, 0), both.RunEnd(2, both, 2), both.RunEnd(3, both, 3), both.RunEnd(5, both, 5)));
+        Assert.Equal(2, both.RunEnd(2, both, 0));
+    }
+
     [Fact]
     public void WhatCannotBeMerged_IsRefusedByName()
     {
