@@ -11,7 +11,7 @@ codec, a decompression loop or a checksum of a compressed format of your own.
 | LZ4 blocks (Parquet's `LZ4_RAW`), both ways | `Lz4Block` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`) |
 | The LZ4 frame format (Arrow IPC's `LZ4_FRAME`), both ways | `Lz4Frame` (`Decompress`, `Compress`, `MaxCompressedLength`) |
 | Zstandard frames, both ways | `ZstdBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `DeclaredLength`) |
-| Raw Snappy (Parquet pages, Avro blocks), decompression | `SnappyBlock` (`Decompress`, `DecompressPrefix`, `UncompressedLength`) |
+| Raw Snappy (Parquet pages, ORC chunks, Avro blocks), decompression | `SnappyBlock` (`Decompress`, `DecompressPrefix`, `UncompressedLength`) |
 | LZO1X (ORC's and Hadoop's LZO), decompression | `LzoBlock` (`Decompress`) |
 | Raw DEFLATE, no zlib or gzip framing (ORC's ZLIB chunks), both ways | `DeflateBlock` (`Decompress`, `Compress`, `MaxCompressedLength`) |
 | Gzip members (Parquet's `GZIP` pages), both ways | `GzipBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `Level`) |
@@ -40,7 +40,12 @@ codec, a decompression loop or a checksum of a compressed format of your own.
   `NativeByteBuffer` to fit, for frames that declare no size (streaming writers); `DeclaredLength` is the size the first
   frame declares, -1 when none. `DecompressPrefix` refuses a frame whose window is larger than the destination and
   than a streaming compressor's at its default level. `DefaultLevel` is Zstandard's own.
-* **`SnappyBlock.Decompress`** requires a destination exactly the length the data declares (`UncompressedLength`).
+* **`SnappyBlock.Decompress`** requires a destination exactly the length the data declares (`UncompressedLength`). The
+  decoder is our own (Snappier only compresses). Its fast loop is shaped by where the next tag is found, the one
+  chain every tag waits on: read the class's summary before changing it, time a change with
+  `.claude/skills/step/measure/run.sh time snappy` (pages of several writers and made-up shapes; on the JIT beside
+  the decoder of another commit, then alone under Native AOT), and keep the tests that bracket `FastMargin`
+  (`SnappyAfter`, the short literal run into a copy) around what a step of the loop reads and writes.
 * **`DeflateBlock`** decompresses one complete DEFLATE stream through the BCL's inflater and compresses one through its
   deflater, at a zlib-style level as `GzipBlock.Level` maps it.
 * **`GzipBlock`** runs over the BCL's `GZipStream`: `Decompress` reads every member of concatenated data (empty data
