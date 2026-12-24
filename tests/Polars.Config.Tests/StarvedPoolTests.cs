@@ -80,7 +80,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet footers, tails read", "parquet footers, sizes listed",
         "linq method over groups, a batch in parts",
         "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
-        "managed engine, a sorted file read with its order checked",
+        "managed engine, a sorted file read with its order checked", "managed engine, sorted files merged by their keys",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1120,6 +1120,41 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(160_000, count);
                 };
             }
+            case "managed engine, sorted files merged by their keys":
+            {
+                // A join of two files sorted by its key, merged: each side is a query of its own, read by the thread that pairs the
+                // rows as it needs them, the order of its keys checked row group by row group; a filter the files are not handed
+                // gives each side a step, so that its stage forks work too, as the stage behind the join does.
+                foreach (var (side, rows) in ((string, int)[])[("mergedLeft", 160_000), ("mergedRight", 80_000)])
+                {
+                    Directory.CreateDirectory(At(side));
+                    Written(Path.Combine(side, "rows.parquet"), path =>
+                    {
+                        using RecordBatch ids = SortedIds(rows);
+                        ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 20_000, SortingColumns = [new ParquetSortingColumn("id")] });
+                    });
+                }
+                return () =>
+                {
+                    using ParquetDataset left = ParquetDataset.Open(At("mergedLeft")), right = ParquetDataset.Open(At("mergedRight"));
+                    Unfiltered[] files = [new(new("left", left, DeclaredOrder.Check)), new(new("right", right, DeclaredOrder.Check))];
+                    // True of every row; the files' reader is not handed it.
+                    ScalarExpr kept = ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))), ScalarExpr.NewColumn("id"));
+                    LogicalPlan Side(int slot) => LogicalPlan.NewFilter(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), files[slot].Schema), kept);
+                    LogicalPlan plan = LogicalPlan.NewJoin(Side(0), Side(1), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), JoinKind.Inner, Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, false);
+                    CompiledQuery query = CompiledQuery.Create(plan, [.. files.Select(SourceBinding.NewTable)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Merge: true));
+                    Assert.Equal(1, query.Merged);
+                    Assert.Equal([0, 1], query.LeansOn);
+                    using IBatchStream stream = query.Execute();
+                    long count = 0;
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch) count += batch.Length;
+                    }
+                    // Every row of the smaller file has its one match.
+                    Assert.Equal(80_000, count);
+                };
+            }
             case "ordered maps, stopped early":
                 // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)
                 // are run all the same: each map owns its item.
@@ -1319,6 +1354,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     }
 
     private void Written(string name, Action<string> write) => write(At(name));
+
+    /// <summary>Sorted files as they are, their order said and checked as they have it, that take no filter: a plan's filter stays a step of the engine's.</summary>
+    private sealed class Unfiltered(Kaminari.Inazuma.Files.ParquetBatchSource source) : IBatchSource, ISourceOrdering
+    {
+        public string Name => source.Name;
+
+        public LogicalSchema Schema => source.Schema;
+
+        public FSharpList<ColumnOrder> RowOrder => source.RowOrder;
+
+        public bool ChecksOrder => source.ChecksOrder;
+
+        public IBatchStream Open(IReadOnlyList<int> columns) => source.Open(columns);
+
+        public IBatchStream Open(SourceRead read) => source.Open(read);
+    }
 
     /// <summary>A source as it is, saying how many tests of rows it was handed and how many rows it gave.</summary>
     private sealed class Told(Kaminari.Inazuma.Files.ParquetBatchSource source) : IBatchSource, ISourceStatistics, IColumnStatisticsSource

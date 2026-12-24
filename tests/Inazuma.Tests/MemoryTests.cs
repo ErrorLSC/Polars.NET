@@ -115,4 +115,192 @@ public sealed class MemoryTests
             return 0;
         });
     }
+
+    private static readonly EngineOptions s_joining = new(BlockRows: 512, MorselRows: 4096, BatchRows: 4096);
+
+    /// <summary>
+    /// The most a merged join of two <see cref="GeneratedRows"/> may hold, twice over: of each side the batch at hand and one read ahead;
+    /// the pairs of two morsels a thread (two numbers a pair); where the sides have a step, the rows of a morsel a thread on each side,
+    /// copied; and the right rows of one key, which are put together, as they grow and whole. Nothing in it follows the rows of a table.
+    /// </summary>
+    private static long MergedAtMost(int threads, bool filtered, int run)
+    {
+        const long rowBytes = 2 * sizeof(long), pairBytes = 2 * sizeof(int);
+        long sides = 2 * 2 * GeneratedRows.BatchRows * rowBytes, pairs = 2 * threads * s_joining.MorselRows * pairBytes;
+        long steps = filtered ? 2 * threads * s_joining.MorselRows * rowBytes : 0;
+        return 2 * (sides + pairs + steps + 2 * run * rowBytes);
+    }
+
+    /// <summary>
+    /// A join of two tables that come in the order of its key, merged, holds neither: 40 million rows joined with 20 million, a gigabyte
+    /// made and read in all, with no more held at any time than a few batches and morsels (<see cref="MergedAtMost"/>), fifty times less
+    /// at the least (what is held follows no table's rows, so the other cases make do with fewer); on one thread or four, with the keys checked as they are read, and with sides that have a step of their own. Where
+    /// 50,000 right rows have one key, those are held too, copied, and nothing more: told by what the same join holds without them.
+    /// </summary>
+    [Theory]
+    [InlineData(40, 4, false, 0, false)]
+    [InlineData(8, 1, false, 0, false)]
+    [InlineData(8, 4, false, 0, true)]
+    [InlineData(8, 4, true, 0, false)]
+    [InlineData(12, 4, false, 50_000, false)]
+    public void AMergedJoin_HoldsNeitherSide(int millions, int threads, bool filtered, int run, bool checks)
+    {
+        const long rowBytes = 2 * sizeof(long);
+        long leftRows = millions * 1_000_000L;
+        long held = Held(run, out long made), bound = MergedAtMost(threads, filtered, run);
+        Assert.InRange(held, 1, bound);
+        Assert.True(made >= 50 * bound, $"{made} bytes were read, against {bound} to be held at most");
+        if (run == 0) return;
+        // The rows of one key are held, copied: they are in the most held, and they are what it has more than the same join without them.
+        Assert.True(held >= run * rowBytes, $"{held} bytes were held, with {run} rows of one key of {rowBytes} bytes each");
+        long more = held - Held(0, out _);
+        Assert.InRange(more, run * rowBytes / 2, 4 * run * rowBytes);
+
+        // The most held while the join of two tables made anew is read, with so many right rows of one key; and the bytes the tables made.
+        long Held(int ofOneKey, out long read)
+        {
+            GeneratedRows left = new("left", leftRows, perKey: 2, checks: checks), right = new("right", leftRows / 2, perKey: 1, ofOneKey, checks);
+            CompiledQuery query = CompiledQuery.Create(Summed(left, right, filtered), [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], s_joining with { Threads = threads, Merge = true });
+            Assert.Equal(1, query.Merged);
+            Assert.Equal([0, 1], query.LeansOn);
+            NativeMemoryLedger.ResetPeak();
+            long before = NativeMemoryLedger.Bytes;
+            List<object?[]> rows;
+            using (IBatchStream stream = query.Execute()) rows = Tables.Rows(stream);
+            long most = NativeMemoryLedger.Peak - before;
+            Assert.Equal(Expected(left, right), (rows.Single()[0], rows.Single()[1], rows.Single()[2]));
+            // Each left row with the one right row of its key: all of them, their numbers, and each right row's number twice.
+            if (ofOneKey == 0) Assert.Equal(((uint)leftRows, leftRows * (leftRows - 1) / 2, leftRows / 2 * (leftRows / 2 - 1)), (rows.Single()[0], rows.Single()[1], rows.Single()[2]));
+            read = left.Made + right.Made;
+            return most;
+        }
+    }
+
+    /// <summary>
+    /// The same join of the same tables, hashed, holds the side it builds its table of: 16 bytes a row of the 20 million for their columns
+    /// alone, which is two hundred times what the merged join may hold.
+    /// </summary>
+    [Fact]
+    public void TheSameJoinHashed_HoldsTheSideItBuilds()
+    {
+        const long leftRows = 40_000_000;
+        GeneratedRows left = new("left", leftRows, perKey: 2), right = new("right", leftRows / 2, perKey: 1);
+        CompiledQuery query = CompiledQuery.Create(Summed(left, right, false), [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], s_joining with { Threads = 4, Merge = false, Build = Kaminari.Inazuma.JoinSide.Right });
+        Assert.Equal(0, query.Merged);
+        Assert.Empty(query.LeansOn);
+        NativeMemoryLedger.ResetPeak();
+        long before = NativeMemoryLedger.Bytes;
+        List<object?[]> rows;
+        using (IBatchStream stream = query.Execute()) rows = Tables.Rows(stream);
+        long held = NativeMemoryLedger.Peak - before;
+        Assert.Equal(Expected(left, right), (rows.Single()[0], rows.Single()[1], rows.Single()[2]));
+        Assert.True(held >= 2 * sizeof(long) * right.Rows, $"the hashed join held {held} bytes");
+        Assert.True(held >= 200 * MergedAtMost(4, false, 0), $"the hashed join held {held} bytes, the merged one may hold {MergedAtMost(4, false, 0)}");
+    }
+
+    /// <summary>The rows of the join of the two tables by their keys, counted, and the values of each side summed.</summary>
+    private static LogicalPlan Summed(GeneratedRows left, GeneratedRows right, bool filtered)
+    {
+        // A filter that keeps every row and that the table does not apply: the side has a step, and its rows are no longer the table's as they come.
+        LogicalPlan Side(int slot, GeneratedRows rows) => LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), rows.Schema) is var scan && filtered ? LogicalPlan.NewFilter(scan, ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col("v"))) : scan;
+        return Project(MergeJoinTests.Join(Side(0, left), Side(1, right), ["k"], JoinKind.Inner, ordered: false), ("n", Agg(AggKind.Len, null)), ("left", Agg(AggKind.Sum, Col("v"))), ("right", Agg(AggKind.Sum, Col("v_r"))));
+    }
+
+    /// <summary>What <see cref="Summed"/> gives of the two tables, counted from what they say of their rows.</summary>
+    private static (object?, object?, object?) Expected(GeneratedRows left, GeneratedRows right)
+    {
+        long pairs = 0, ofLeft = 0, ofRight = 0;
+        for (long r = 0; r < right.Rows; r++)
+        {
+            long key = right.Key(r);
+            // The left rows of a key are those numbered from PerKey times the key on.
+            for (long l = key * left.PerKey; l < Math.Min((key + 1) * left.PerKey, left.Rows); l++)
+            {
+                pairs++;
+                ofLeft += l;
+                ofRight += r;
+            }
+        }
+        return ((uint)pairs, ofLeft, ofRight);
+    }
+}
+
+/// <summary>
+/// A table made as it is read, in batches of 8192 rows of native memory that the reader frees: a key <c>k</c>, ascending, and the
+/// row's number <c>v</c>, both 64-bit. It says the order of its keys, and checks nothing itself. <see cref="Made"/> counts the bytes of the batches it gave.
+/// </summary>
+/// <param name="name">Its name.</param>
+/// <param name="rows">How many rows it has.</param>
+/// <param name="perKey">How many rows have each key, from 0 on.</param>
+/// <param name="run">The rows in the middle that have one key more, all the same; the keys go on after them.</param>
+/// <param name="checks">Whether who leans on the order is to check it (<see cref="IBatchSource.ChecksOrder"/>); else it is trusted.</param>
+internal sealed class GeneratedRows(string name, long rows, int perKey, int run = 0, bool checks = false) : IBatchSource, Kaminari.Samidare.IR.ISourceOrdering, ISourceStatistics
+{
+    public const int BatchRows = 8192;
+    private static readonly Schema s_schema = new([new Field("k", Int64Type.Default, true), new Field("v", Int64Type.Default, true)], null);
+    private readonly long _runStart = (rows - run) / 2 / perKey * perKey;
+    private long _made;
+
+    public long Rows => rows;
+
+    public int PerKey => perKey;
+
+    /// <summary>The bytes of all the batches given, by every read.</summary>
+    public long Made => Interlocked.Read(ref _made);
+
+    /// <summary>The key of a row.</summary>
+    public long Key(long row) => row < _runStart ? row / perKey : row < _runStart + run ? _runStart / perKey : (row - run) / perKey + (run > 0 ? 1 : 0);
+
+    public string Name => name;
+
+    public LogicalSchema Schema { get; } = new(ListModule.OfSeq(s_schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
+
+    public FSharpList<ColumnOrder> RowOrder => ListModule.OfArray([new ColumnOrder("k", false, FSharpValueOption<bool>.Some(true))]);
+
+    public FSharpOption<long> EstimatedRows => FSharpOption<long>.Some(rows);
+
+    public bool ChecksOrder => checks;
+
+    public IBatchStream Open(IReadOnlyList<int> columns) => new Stream(this, columns);
+
+    public IBatchStream Open(SourceRead read) => new Stream(this, read.Columns);
+
+    private sealed class Stream(GeneratedRows table, IReadOnlyList<int> columns) : IBatchStream
+    {
+        private long _next;
+
+        public Schema Schema { get; } = new([.. columns.Select(static c => s_schema.FieldsList[c])], null);
+
+        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_next >= table.Rows) return null;
+            int count = (int)Math.Min(BatchRows, table.Rows - _next);
+            var arrays = new IArrowArray[columns.Count];
+            for (int c = 0; c < arrays.Length; c++)
+            {
+                using NativeFixedWidthBuilder<long> builder = new(Int64Type.Default);
+                builder.Reserve(count);
+                Span<long> values = builder.AppendSlots(count);
+                if (columns[c] == 0)
+                {
+                    for (int i = 0; i < count; i++) values[i] = table.Key(_next + i);
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++) values[i] = _next + i;
+                }
+                arrays[c] = builder.ExportArray();
+            }
+            _next += count;
+            Interlocked.Add(ref table._made, (long)count * sizeof(long) * arrays.Length);
+            return new(Schema, arrays, count);
+        }
+
+        public void Dispose()
+        {
+        }
+    }
 }

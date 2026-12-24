@@ -86,6 +86,82 @@ public class MemoryBatchSourceTests
         }
     }
 
+    /// <summary>
+    /// A SQL join of two tables that say they come in the order of its key, from its text to its rows: the plan as the front end makes
+    /// it is merged, leaning on both tables, and gives each row its match; a table out of its order fails the query by its name.
+    /// </summary>
+    [Fact]
+    public void ASqlJoinOfTablesInTheOrderOfItsKey_IsMerged_TheTablesChecked()
+    {
+        Row[] many = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0) with { I = i / 4, L = i })];
+        Row[] one = [.. Enumerable.Range(0, 600).Select(static i => Tables.Random(new Random(i), 0) with { I = i, V = $"v{i}" })];
+        Row[] broken = [.. one];
+        (broken[100], broken[400]) = (broken[400], broken[100]);
+        List<RecordBatch> a = Tables.Batches(new Random(3), many), b = Tables.Batches(new Random(4), one), wrong = Tables.Batches(new Random(5), broken);
+        try
+        {
+            foreach (var (right, holds) in ((List<RecordBatch>, bool)[])[(b, true), (wrong, false)])
+            {
+                Kaminari.Samidare.Sql.SqlCatalog catalog = new();
+                catalog.Register("a", new MemoryBatchSource("a", a[0].Schema, a, [("I", new SortKey())], DeclaredOrder.Check));
+                catalog.Register("b", new MemoryBatchSource("b", right[0].Schema, right, [("I", new SortKey())], DeclaredOrder.Check));
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new Backend(), "select a.L, b.V from a join b on a.I = b.I");
+                CompiledQuery query = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 3, Merge: true), inOrder);
+                Assert.True(query.Merged == 1, IrOps.Format(plan));
+                Assert.Equal([0, 1], query.LeansOn);
+                List<object?[]> Rows()
+                {
+                    using IBatchStream stream = query.Execute();
+                    return Tables.Rows(stream);
+                }
+                if (holds) Assert.Equal(many.Where(static r => r.I < 600).Select(static r => (r.L, $"v{r.I}")).Order(), Rows().Select(static r => ((long?)r[0], (string)r[1]!)).Order());
+                else Assert.Contains("of 'b' sorts before the row above it by 'I': 101 after 400", Assert.Throws<InvalidDataException>(() => Rows()).Message);
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in a.Concat(b).Concat(wrong)) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A chain of three tables in the order of one key, joined in SQL. A record of what the optimizer and the rule make of it today, not
+    /// a rule of its own: the joins stay as written (the reordering of joins, which knows nothing of the tables' orders, moves none
+    /// here; where it does, a join left with a side out of the key's order is hashed), and the second join merges where its key is the
+    /// first table's column, which the first join's rows are known to come by; written by the second table's column, equal to it in
+    /// every row, it is hashed: nothing says that the rows come by that one too. The rows are the same however many joins merge.
+    /// </summary>
+    [Fact]
+    public void ASqlChainOfThreeTablesInOneOrder_MergesWhatTheOptimizerLeavesInOrder()
+    {
+        Row[] many = [.. Enumerable.Range(0, 3000).Select(static i => Tables.Random(new Random(i), 0) with { I = i / 4, L = i })];
+        Row[] one = [.. Enumerable.Range(0, 600).Select(static i => Tables.Random(new Random(i), 0) with { I = i, V = $"v{i}" })];
+        Row[] few = [.. Enumerable.Range(0, 100).Select(static i => Tables.Random(new Random(i), 0) with { I = 3 * i, T = $"t{i}" })];
+        List<RecordBatch> a = Tables.Batches(new Random(3), many), b = Tables.Batches(new Random(4), one), c = Tables.Batches(new Random(5), few);
+        try
+        {
+            Kaminari.Samidare.Sql.SqlCatalog catalog = new();
+            foreach (var (name, table) in ((string, List<RecordBatch>)[])[("a", a), ("b", b), ("c", c)])
+                catalog.Register(name, new MemoryBatchSource(name, table[0].Schema, table, [("I", new SortKey())], DeclaredOrder.Check));
+            List<(long?, string, string)> expected = [.. many.Where(static r => r.I < 300 && r.I % 3 == 0).Select(static r => (r.L, $"v{r.I}", $"t{r.I / 3}")).Order()];
+            foreach (var (third, merged) in ((string, int)[])[("b.I = c.I", 1), ("a.I = c.I", 2)])
+            {
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new Backend(), $"select a.L, b.V, c.T from a join b on a.I = b.I join c on {third}");
+                foreach (bool merge in (bool[])[false, true])
+                {
+                    CompiledQuery query = CompiledQuery.Create(plan, sources, new EngineOptions(Threads: 3, Merge: merge), inOrder);
+                    Assert.True(query.Merged == (merge ? merged : 0), $"{query.Merged} joins merged of\n{IrOps.Format(plan)}");
+                    using IBatchStream stream = query.Execute();
+                    Assert.Equal(expected, Tables.Rows(stream).Select(static r => ((long?)r[0], (string)r[1]!, (string)r[2]!)).Order());
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in a.Concat(b).Concat(c)) batch.Dispose();
+        }
+    }
+
     /// <summary>The order said of rows in memory is believed until a plan leans on it: then all rows are checked before the first is given.</summary>
     [Fact]
     public void AnOrderSaidOfTheRows_IsCheckedForThePlanThatLeansOnIt()
@@ -108,7 +184,7 @@ public class MemoryBatchSourceTests
             {
                 InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => Tables.Run(plan, source, inOrder: [.. leaned]));
                 Assert.Equal("Row 2502 of 'rows' sorts before the row above it by 'T' (the keys before it tie: 'I'): \"t1\" after \"t2\", while the table was said to come sorted by 'T' ascending, "
-                             + "nulls first, and the query leans on that (a sort was left out for it). Give the table with DeclaredOrder.Ignore to have its rows sorted instead.", wrong.Message);
+                             + "nulls first, and the query leans on that (a sort was left out for it, or a join merges its sides by it). Give the table with DeclaredOrder.Ignore to have the query run without it.", wrong.Message);
             }
             // The first rows are no rows of the query while a later one is out of order.
             LogicalPlan few = LogicalPlan.NewLimit(plan, 0, 5);
