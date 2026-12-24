@@ -21,10 +21,11 @@ internal static class SortingChecks
     /// The keys checked per row group of <paramref name="groups"/> (those declaring none, or none checkable, left out),
     /// and the key columns <paramref name="selected"/> lacks, to read after the selected ones: top-level columns of
     /// <paramref name="all"/> in file order, pruned to the key fields (a column selected without a key field below it
-    /// is read a second time, so pruned).
+    /// is read a second time, so pruned). Of a declaration at most <paramref name="most"/> keys are checked
+    /// (<see cref="ParquetReadOptions.SortingKeysVerified"/>).
     /// </summary>
     public static (Dictionary<int, RowGroupOrder> Orders, ColumnMapping[] Hidden) Plan(FileMetaData meta, ColumnMapping[] all, ColumnMapping[] selected,
-        IReadOnlyList<int> groups)
+        IReadOnlyList<int> groups, int most = int.MaxValue)
     {
         Dictionary<int, (SortingColumn Key, string Name)[]> declared = [];
         SortedDictionary<int, List<string[]>> needed = []; // per top-level column of all: the paths below it of keys the selection lacks
@@ -35,11 +36,9 @@ internal static class SortingChecks
             List<(SortingColumn, string)> keys = [];
             foreach (SortingColumn s in sorting)
             {
-                // A key named twice, missing, without an order, or of a chunk not readable (encrypted with a key not
-                // given, stored elsewhere) ends the keys checked.
-                if (keys.Exists(k => k.Item1.ColumnIndex == s.ColumnIndex) || (uint)s.ColumnIndex >= (uint)group.Columns.Length
-                    || group.Columns[s.ColumnIndex] is not { MetaData: not null, FilePath: null }
-                    || Locate(all, s.ColumnIndex) is not (int top, string[] path, ReadNode leaf) || !Orderable(leaf)) break;
+                if (keys.Count >= most) break;
+                // A key named twice, or one that cannot be checked, ends the keys checked.
+                if (keys.Exists(k => k.Item1.ColumnIndex == s.ColumnIndex) || Checkable(group, all, s) is not (int top, string[] path)) break;
                 keys.Add((s, string.Join('.', [all[top].Field.Name, .. path])));
                 if (Find(selected, s.ColumnIndex) is null)
                 {
@@ -66,6 +65,36 @@ internal static class SortingChecks
             ReadNode pruned = ArrowMapping.Prune(column.Read, paths, column.Field.Name);
             return column with { Field = pruned.Field, Read = pruned };
         }
+    }
+
+    /// <summary>
+    /// Where the key <paramref name="s"/> of <paramref name="group"/>'s declaration lies, when a check can read it: its
+    /// top-level column of <paramref name="all"/> and the struct fields below. Null for one that is missing, without
+    /// an order, or of a chunk not readable (encrypted with a key not given, stored elsewhere).
+    /// </summary>
+    private static (int Top, string[] Path)? Checkable(RowGroup group, ColumnMapping[] all, SortingColumn s) =>
+        (uint)s.ColumnIndex < (uint)group.Columns.Length && group.Columns[s.ColumnIndex] is { MetaData: not null, FilePath: null }
+        && Locate(all, s.ColumnIndex) is (int top, string[] path, ReadNode leaf) && Orderable(leaf) ? (top, path) : null;
+
+    /// <summary>
+    /// How many of the first <paramref name="keys"/> keys that every row group holding rows declares alike (as the
+    /// file's proven order is of them: <see cref="Pruning.SortOrders.Proven"/>) a check reads in each of those row
+    /// groups, from the first on, and are columns of <paramref name="all"/> themselves (no struct fields): the order a
+    /// read with the check proves of the file's columns.
+    /// </summary>
+    public static int CheckedColumns(FileMetaData meta, ColumnMapping[] all, int keys)
+    {
+        foreach (RowGroup group in meta.RowGroups)
+        {
+            if (group.NumRows <= 0) continue;
+            if (group.SortingColumns is not { } sorting) return 0;
+            keys = Math.Min(keys, sorting.Length);
+            for (int k = 0; k < keys; k++)
+            {
+                if (Checkable(group, all, sorting[k]) is not (_, { Length: 0 })) keys = k;
+            }
+        }
+        return keys;
     }
 
     /// <summary>
@@ -127,7 +156,8 @@ internal static class SortingChecks
 /// </summary>
 /// <param name="order">The keys checked.</param>
 /// <param name="group">The row group's number in the file, for messages.</param>
-internal sealed class RowGroupOrderCheck(RowGroupOrder order, int group) : IDisposable
+/// <param name="advice">What the reader is told to do about a row out of order; null: to read without the check.</param>
+internal sealed class RowGroupOrderCheck(RowGroupOrder order, int group, string? advice = null) : IDisposable
 {
     private readonly OrderCheck _check = new(order.Order);
     private readonly OrderColumn[] _keys = new OrderColumn[order.Keys.Length];
@@ -150,8 +180,8 @@ internal sealed class RowGroupOrderCheck(RowGroupOrder order, int group) : IDisp
         string tied = broken.Key == 0 ? "" : $" (the keys before it tie: {string.Join(", ", order.Names[..broken.Key].Select(n => $"'{n}'"))})";
         throw new ParquetFormatException($"Row {row} of row group {group} sorts before the row read before it by '{name}'{tied}: {broken.Value} after "
                                          + $"{broken.Previous}, while the row group declares its rows sorted by '{name}' {direction} (sorting_columns). "
-                                         + "The file's declared order is wrong: read it without ParquetReadOptions.VerifySortingColumns to take the rows as "
-                                         + "they are, and do not rely on the declaration.");
+                                         + "The file's declared order is wrong: " + (advice ?? "read it without ParquetReadOptions.VerifySortingColumns to take "
+                                         + "the rows as they are, and do not rely on the declaration."));
     }
 
     /// <summary>The number in the row group of row <paramref name="index"/> of a batch.</summary>

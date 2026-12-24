@@ -178,6 +178,33 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     internal ParquetMetadata? Footer(int index) =>
         Files[index].Metadata ?? (index == 0 ? _first : null) ?? (Footers.Get(index) is { } kept ? ParquetMetadata.ParseFooter(kept.Span, Interner) : null);
 
+    /// <summary>
+    /// The order all the dataset's rows come in, as a read that checks declared orders
+    /// (<see cref="ParquetReadOptions.VerifySortingColumns"/>) proves it: of a dataset of one file whose columns are that
+    /// file's own (none given, none matched by field id or without case), the leading keys of the file's proven order
+    /// (<see cref="ParquetMetadata.FileOrder"/>: the row groups follow each other by their statistics) that are columns
+    /// themselves and that the check reads in every row group (it fails the read where a row group's rows do not
+    /// follow them), up to the first that a partition column of its name stands in for (the dataset's column is then no
+    /// column of the file). Empty for every other dataset: files have no order among themselves.
+    /// </summary>
+    internal IReadOnlyList<ParquetSortingColumn> CheckedOrder => field ??= Checked();
+
+    private ParquetSortingColumn[] Checked()
+    {
+        if (Files.Count != 1 || Options.Schema is not null || Projection is not null || Footer(0) is not { Thrift: { } meta } footer) return [];
+        IReadOnlyList<ParquetSortingColumn> proven = footer.FileOrder;
+        if (proven.Count == 0) return [];
+        try
+        {
+            ColumnMapping[] all = (meta.Shape ?? SchemaShape.Of(meta)).Mapping(DefaultRead).Columns;
+            return [.. proven.Take(Reading.SortingChecks.CheckedColumns(meta, all, proven.Count)).TakeWhile(key => Partitions?.IndexOf(key.Path[0]) is not >= 0)];
+        }
+        catch (ParquetFormatException)
+        {
+            return []; // a schema no read gets past
+        }
+    }
+
     /// <summary>The footers kept between reads.</summary>
     internal KeptFooters Footers { get; }
 

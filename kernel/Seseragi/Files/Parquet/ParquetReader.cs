@@ -117,7 +117,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         // The columns read: the selection's, then the key columns of declared orders it lacks (per reader, not in the
         // selection a dataset shares: declarations differ from file to file).
         ColumnMapping[] hidden = [];
-        if (options.VerifySortingColumns) (_orders, hidden) = SortingChecks.Plan(file.Thrift, all, selection.Projected.Columns, rowGroups);
+        if (options.VerifySortingColumns) (_orders, hidden) = SortingChecks.Plan(file.Thrift, all, selection.Projected.Columns, rowGroups, options.SortingKeysVerified ?? int.MaxValue);
         _hidden = hidden.Length;
         _read = hidden.Length == 0 ? selection.Projected : new ColumnSet([.. selection.Projected.Columns, .. hidden]);
         _columns = _read.Columns;
@@ -805,7 +805,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>Reads and decodes a whole row group (the unit parallel reading schedules), its columns side by side when asked.</summary>
     private async Task<RecordBatch[]> DecodeRowGroupAsync(ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
     {
-        using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group) : null;
+        using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group, _options.SortingBreakAdvice) : null;
         // Tests that no longer ask leave a filter without a program nothing to do: the row group is read as one without a filter is.
         // Asked once for the row group: how its columns are read goes by it.
         if (_late is { Asks: true } late)

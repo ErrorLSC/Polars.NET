@@ -162,6 +162,18 @@ public sealed record ParquetReadOptions
     /// </summary>
     internal IReadOnlyList<Kaminari.Sazanami.Filters.IRowTest> RowTests { get; init; } = [];
 
+    /// <summary>
+    /// With <see cref="VerifySortingColumns"/>, how many of each declaration's keys are checked at most, from the first on; null: all that
+    /// can be. For a reader that leans on a prefix of the declared order: keys behind it are not its concern.
+    /// </summary>
+    internal int? SortingKeysVerified { get; init; }
+
+    /// <summary>
+    /// With <see cref="VerifySortingColumns"/>, what a row out of order tells its reader to do, in place of the advice to read without the
+    /// check: for a reader that asked for the check on behalf of someone who cannot set this option.
+    /// </summary>
+    internal string? SortingBreakAdvice { get; init; }
+
     /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
     internal long RowIndexOffset { get; init; }
 

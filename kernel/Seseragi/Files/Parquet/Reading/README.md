@@ -81,7 +81,13 @@ needs (Sazanami `VariantGet`).
 With `ParquetReadOptions.VerifySortingColumns`, each row group's `sorting_columns` are checked row by row as its
 batches are read, up to the first key whose values cannot be checked (repeated, INT96, an interval, a chunk not
 readable). Key columns the selection lacks are read as hidden columns and dropped from the batches. A row out of order
-is a `ParquetFormatException` naming the row, the key and the order declared.
+is a `ParquetFormatException` naming the row, the key and the order declared. A row group's rows are checked whole
+before the first of them is given.
+
+What such a read proves of a whole dataset's rows is `ParquetDataset.CheckedOrder` (internal, for an engine that
+leaves a sort out by it): of one file whose columns are its own, the keys of the footer's proven order
+(`ParquetMetadata.FileOrder`) that are columns themselves and that the check reads in every row group. Several files
+have no order among themselves.
 
 ## The files
 

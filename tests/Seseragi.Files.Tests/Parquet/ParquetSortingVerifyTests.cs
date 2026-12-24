@@ -514,6 +514,48 @@ public sealed class ParquetSortingVerifyTests
         Assert.StartsWith("d/c.parquet: Row 2 of row group 0 sorts before the row read before it by 'b': \"b\" after \"c\"", error.Message);
     }
 
+    /// <summary>The order a dataset's rows all come in, as a checked read proves it: one file's proven order, as far as its keys are columns the check reads.</summary>
+    [Fact]
+    public void ADatasetOfOneFile_HasTheOrderACheckedReadProvesOfItsColumns()
+    {
+        static string Order(ParquetDatasetOptions? options, params byte[][] files)
+        {
+            var store = new MemoryFileStore();
+            foreach (var (i, file) in files.Index()) store.Add($"d/{i}.parquet", file);
+            using var dataset = ParquetDataset.Open("d/*.parquet", (options ?? new ParquetDatasetOptions()) with { Store = store });
+            return string.Join(", ", dataset.CheckedOrder);
+        }
+
+        ParquetSortingColumn[] keys = [Asc("a"), Desc("b", nullsFirst: true)];
+        byte[] whole = AbFile(keys, ([1, 2], ["y", "x"]), ([3, 4], ["b", "a"]));
+        Assert.Equal("a ASC NULLS LAST, b DESC NULLS FIRST", Order(null, whole));
+        // As the footer proves it: a boundary that ties leaves the first key; row groups out of order, or no declaration, nothing.
+        Assert.Equal("a ASC NULLS LAST", Order(null, AbFile(keys, ([1, 2], ["y", "x"]), ([2, 4], ["b", "a"]))));
+        Assert.Equal("", Order(null, AbFile(keys, ([3, 4], ["y", "x"]), ([1, 2], ["b", "a"]))));
+        Assert.Equal("", Order(null, AbFile([], ([1, 2], ["y", "x"]))));
+        // Files have no order among themselves; columns given from outside, or matched without case, are not the file's own.
+        Assert.Equal("", Order(null, whole, whole));
+        Assert.Equal("", Order(new ParquetDatasetOptions { Schema = AB }, whole));
+        Assert.Equal("", Order(new ParquetDatasetOptions { CaseInsensitiveNames = true }, whole));
+        // A key the check does not read ends the order (INT96 values have none), also where it is so in a later row group alone.
+        var schema = new Apache.Arrow.Schema(
+            [new Field("a", Int64Type.Default, true), new Field("t", new TimestampType(TimeUnit.Microsecond, "UTC"), true), new Field("c", Int64Type.Default, true)], null);
+        IArrowArray[] Group(long a)
+        {
+            var t = new TimestampArray.Builder(new TimestampType(TimeUnit.Microsecond, "UTC"));
+            foreach (int day in (int[])[1, 2]) t.Append(new DateTimeOffset(2020, 1, day, 0, 0, 0, TimeSpan.Zero));
+            return [Longs(a, a), t.Build(PooledArrowAllocator.Instance), Longs(1, 2)];
+        }
+        byte[] stamped = Write(schema, [], [Group(1), Group(2)], new ParquetWriteOptions { Int96Timestamps = true });
+        SortingColumn a = new(0, false, false), stamp = new(1, false, false), c = new(2, false, false);
+        Assert.Equal("a ASC NULLS LAST, c ASC NULLS LAST", Order(null, Declare(stamped, _ => [a, c])));
+        Assert.Equal("a ASC NULLS LAST", Order(null, Declare(stamped, _ => [a, stamp, c])));
+        Assert.Equal("", Order(null, Declare(stamped, _ => [stamp, a])));
+        // A struct's field is no column of the dataset.
+        Assert.Equal("", Order(null, StructFile([1, 2, 9], [true, true, true])));
+        using (var parquet = ParquetFile.Open(StructFile([1, 2, 9], [true, true, true]))) Assert.Equal("s.x ASC NULLS LAST", string.Join(", ", parquet.Metadata.FileOrder));
+    }
+
     private static long Count(ParquetDataset dataset, ParquetReadOptions options)
     {
         using var reader = dataset.OpenReader(options with { VerifySortingColumns = true });
