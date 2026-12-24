@@ -9,6 +9,10 @@
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
 #                                  and with what joins tell the files' readers of their keys (the medians of both)
+#   run.sh time snappy [pages]    the Snappy decoder alone over the pages three writers stored (ours, DuckDB, Polars; made on the
+#                                  first run, ours from the file of `time ord`: run that first), beside Snappier's and, on the JIT
+#                                  only, any class Snappy* dropped into $INAZUMA_BENCH/src; DEC: the decoders named so; PASSES: so
+#                                  many passes (under perf stat)
 #   run.sh prof <li|syn|tpch> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh polars-sql [query ...]  the texts of $INAZUMA_BENCH/tpch-sql on Python Polars' SQL over the files of TPCH_DATA, both engines
@@ -38,6 +42,14 @@ case "$command" in
         limited timeout 10m dotnet publish "$work/src-$aot/bench.csproj" -c Release -r linux-x64 -o "$work/$aot" -p:Repo="$repo" -p:Aot=true ${ISA:+-p:IlcInstructionSet="$ISA"} -v q -nologo || { rm -f "$work/$aot/Inazuma.Tests"; exit 1; } ;;
     time)
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
+        if [ "${1:-}" = snappy ] && [ ! -d "$work/data/snappy" ]; then
+            mkdir -p "$work/data/snappy.new"
+            [ -f "$work/data/lineitem-polars.parquet" ] || limited timeout 3m "$python" -I -c 'import polars, sys; polars.read_parquet(sys.argv[1]).write_parquet(sys.argv[2], compression="snappy", row_group_size=122880)' "$TPCH_DATA/lineitem.parquet" "$work/data/lineitem-polars.parquet"
+            ours=(); if [ -f "$work/data/lineitem-sorted.parquet" ]; then ours=("ours=$work/data/lineitem-sorted.parquet"); else echo "no pages of our own writer: run 'time ord' once, delete $work/data/snappy and run this again" >&2; fi
+            limited timeout 3m "$python" -I "$here/snappy_pages.py" "$work/data/snappy.new" 8 l_orderkey,l_partkey,l_suppkey,l_quantity,l_extendedprice,l_shipdate,l_comment \
+                "${ours[@]}" "duckdb=$TPCH_DATA/lineitem.parquet" "polars=$work/data/lineitem-polars.parquet"
+            mv "$work/data/snappy.new" "$work/data/snappy"
+        fi
         limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
@@ -47,5 +59,5 @@ case "$command" in
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
-    *) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,22p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

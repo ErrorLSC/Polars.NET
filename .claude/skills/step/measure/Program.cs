@@ -42,6 +42,120 @@ void CaseOf(string name, LogicalPlan p, MemoryBatchSource[] sources, long rows, 
     ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-40} T{o,-3} {m,8:F2} ms {m * 1e6 / rows,7:F2} ns/row"); show = false;
     }
 }
+if (args[1] is "snappy")
+{
+    // The Snappy decoder alone, over the pages three writers stored (run.sh makes them with snappy_pages.py): ours, Snappier's
+    // (the library that compresses for us) and any class Snappy* with a Decompress(source, destination) dropped beside this
+    // file (the decoder of another commit under another name: both in one process, in turn). DEC: only the decoders
+    // whose name contains it; PASSES: that many passes instead of a time (for perf stat: counts a pass).
+    var decoders = new List<(string Name, SnappyDecoder Decode)> { ("ours", Kaminari.Sazanami.Compression.SnappyBlock.Decompress), ("snappier", Snappier.Snappy.Decompress) };
+    foreach (Type t in typeof(Backend).Assembly.GetTypes().Where(static t => t.Name.StartsWith("Snappy")).OrderBy(static t => t.Name))
+        if (t.GetMethod("Decompress", [typeof(ReadOnlySpan<byte>), typeof(Span<byte>)]) is { IsStatic: true } m) decoders.Add((t.Name[6..].ToLowerInvariant(), m.CreateDelegate<SnappyDecoder>()));
+    if (Environment.GetEnvironmentVariable("DEC") is { } only) decoders.RemoveAll(d => !d.Name.Contains(only));
+    int passes = int.Parse(Environment.GetEnvironmentVariable("PASSES") ?? "0");
+    Console.WriteLine($"{"pages",-24} {"MB",6} {"ratio",5} {"tags",9} {"lit",4} {">16",4} {"c1",4} {"c2",4} {"off<8",5} {"<16",4}   " + string.Join("  ", decoders.Select(static d => $"{d.Name,8} GB/s ns/tag")));
+    // Shapes no lineitem column has, made here and compressed by Snappier in pages of 1 MB: runs, short periods, text of several kinds.
+    static byte[] Made(string shape)
+    {
+        var random = new Random(7);
+        MemoryStream plain = new();
+        using (BinaryWriter w = new(plain, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            string[] words = ["the", "quick", "request", "failed", "status", "user", "id", "timeout", "retrying", "connection", "order", "shipped", "pending", "accepted", "warehouse", "delivery", "a", "of", "to", "in"];
+            while (plain.Length < 8 << 20)
+            {
+                switch (shape)
+                {
+                    case "zeros": w.Write(0L); break;
+                    case "runs-int64": { long v = random.NextInt64(1L << 40); for (int n = random.Next(1, 40); n > 0; n--) w.Write(v); break; }
+                    case "runs-bytes": { byte v = (byte)random.Next(8); for (int n = random.Next(1, 200); n > 0; n--) w.Write(v); break; }
+                    case "small-int32": w.Write(random.Next(1000)); break;
+                    case "utf16": foreach (char c in words[random.Next(words.Length)]) w.Write((short)c); w.Write((short)' '); break;
+                    case "periods": { int period = random.Next(1, 16); byte[] unit = new byte[period]; random.NextBytes(unit); for (int n = random.Next(1, 12); n > 0; n--) w.Write(unit); break; }
+                    case "words": w.Write(System.Text.Encoding.UTF8.GetBytes(words[random.Next(words.Length)] + " ")); break;
+                    case "json": w.Write(System.Text.Encoding.UTF8.GetBytes($$"""{"id":{{random.Next(1_000_000)}},"user":"u{{random.Next(5000)}}","status":"{{words[random.Next(words.Length)]}}","at":"2026-12-{{random.Next(1, 29):D2}}T{{random.Next(24):D2}}:{{random.Next(60):D2}}:00Z","note":"{{words[random.Next(words.Length)]}} {{words[random.Next(words.Length)]}}"}""" + "\n")); break;
+                    case "hex": { Span<byte> id = stackalloc byte[16]; random.NextBytes(id); w.Write(System.Text.Encoding.UTF8.GetBytes(Convert.ToHexString(id) + (random.Next(4) == 0 ? " repeated-suffix-of-some-length\n" : "\n"))); break; }
+                    default: throw new ArgumentException(shape);
+                }
+            }
+        }
+        byte[] all = plain.GetBuffer(), page = new byte[Snappier.Snappy.GetMaxCompressedLength(1 << 20)];
+        MemoryStream file = new();
+        for (int at = 0; at < 8 << 20; at += 1 << 20) { int n = Snappier.Snappy.Compress(all.AsSpan(at, 1 << 20), page); file.Write(BitConverter.GetBytes(n)); file.Write(page, 0, n); }
+        return file.ToArray();
+    }
+    string[] made = ["zeros", "runs-int64", "runs-bytes", "small-int32", "utf16", "periods", "words", "json", "hex"];
+    foreach (string path in (string[])[.. Directory.GetFiles(Path.Combine(data, "snappy"), "*.snappy").Order(), .. made.Select(static m => "made." + m)])
+    {
+        string name = path.StartsWith("made.") ? path : Path.GetFileNameWithoutExtension(path);
+        if (args.Length > 2 && !name.Contains(args[2])) continue;
+        byte[] file = path.StartsWith("made.") ? Made(path[5..]) : File.ReadAllBytes(path);
+        List<(int Start, int Length)> pages = [];
+        for (int p = 0; p < file.Length;) { int n = BitConverter.ToInt32(file, p); pages.Add((p + 4, n)); p += 4 + n; }
+        long stored = pages.Sum(static p => (long)p.Length), plain = 0; int largest = 0;
+        long[] k = new long[7]; // tags, literals, literals over 16 bytes, copies of a 1-byte offset, of a 2-byte one, offsets under 8, under 16
+        foreach (var (start, length) in pages)
+        {
+            ReadOnlySpan<byte> s = file.AsSpan(start, length);
+            int whole = Kaminari.Sazanami.Compression.SnappyBlock.UncompressedLength(s); plain += whole; largest = Math.Max(largest, whole);
+            int i = 0; while (s[i++] >= 0x80) { }
+            while (i < s.Length)
+            {
+                int tag = s[i++]; k[0]++;
+                if ((tag & 3) == 0)
+                {
+                    int n = (tag >> 2) + 1;
+                    if (n > 60) { int bytes = n - 60; n = 0; for (int b = 0; b < bytes; b++) n |= s[i + b] << (8 * b); n++; i += bytes; }
+                    k[1]++; if (n > 16) k[2]++; i += n;
+                }
+                else
+                {
+                    int offset = (tag & 3) switch { 1 => tag >> 5 << 8 | s[i], 2 => BitConverter.ToUInt16(s[i..]), _ => BitConverter.ToInt32(s[i..]) };
+                    if ((tag & 3) != 3) k[2 + (tag & 3)]++; // a copy of a 4-byte offset has no column: the shares of c1 and c2 then leave a rest
+                    i += (tag & 3) == 3 ? 4 : tag & 3;
+                    if (offset < 8) k[5]++; else if (offset < 16) k[6]++;
+                }
+            }
+        }
+        // Read and written as a page is: from a buffer of its own bytes alone, into one of its length.
+        byte[] expected = new byte[largest], output = new byte[largest];
+        foreach (var d in decoders)
+        {
+            foreach (var (start, length) in pages)
+            {
+                int whole = Snappier.Snappy.Decompress(file.AsSpan(start, length), expected);
+                output.AsSpan().Fill(0xCC);
+                if (d.Decode(file.AsSpan(start, length), output.AsSpan(0, whole)) != whole || !output.AsSpan(0, whole).SequenceEqual(expected.AsSpan(0, whole))) throw new InvalidDataException($"{d.Name} decodes a page of {name} wrongly");
+            }
+        }
+        double Pass(SnappyDecoder decode)
+        {
+            long t = Stopwatch.GetTimestamp();
+            foreach (var (start, length) in pages) decode(file.AsSpan(start, length), output.AsSpan(0, Kaminari.Sazanami.Compression.SnappyBlock.UncompressedLength(file.AsSpan(start, 5))));
+            return Stopwatch.GetElapsedTime(t).TotalMilliseconds;
+        }
+        List<double>[] times = [.. decoders.Select(static _ => new List<double>())];
+        if (passes > 0) for (int d = 0; d < decoders.Count; d++) for (int i = 0; i < passes; i++) times[d].Add(Pass(decoders[d].Decode));
+        else
+        {
+            foreach (var d in decoders) { var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 0.4) Pass(d.Decode); }
+            // In turn, a slice of the time each, forward then backward: what drifts (frequency, heat) falls on all alike.
+            const int Slices = 8;
+            for (int slice = 0; slice < Slices; slice++)
+            {
+                for (int j = 0; j < decoders.Count; j++)
+                {
+                    int d = slice % 2 == 0 ? j : decoders.Count - 1 - j;
+                    var w = Stopwatch.StartNew(); do times[d].Add(Pass(decoders[d].Decode)); while (w.Elapsed.TotalSeconds < seconds / Slices);
+                }
+            }
+        }
+        string Share(long count, long of) => $"{100.0 * count / Math.Max(of, 1),3:F0}%";
+        Console.WriteLine($"{name,-24} {plain / 1e6,6:F1} {(double)stored / plain,5:F2} {k[0],9} {Share(k[1], k[0])} {Share(k[2], k[0])} {Share(k[3], k[0])} {Share(k[4], k[0])} {Share(k[5], k[0]),5} {Share(k[6], k[0])}   "
+            + string.Join("  ", times.Select(ts => { ts.Sort(); double m = ts[ts.Count / 2]; return $"{plain / 1e6 / m,8:F2}      {m * 1e6 / k[0],6:F2}"; })));
+    }
+    return;
+}
 if (args[1] is "tpch")
 {
     // Every query's text of a folder over a folder of Parquet tables held in memory. TPCH_OUT: the rows of each into a file, to be compared.
@@ -145,6 +259,8 @@ else if (args[1] is "ord")
     foreach (var (what, columns) in ((string, string[])[])[("4 columns", four), ("2 other columns", others)])
     {
         Timed($"ord file: rows, {what}", files, Of(scan, columns), false);
+        // The same read without its rows kept: what a read costs before the result is written (the memory it moves, at many threads).
+        Timed($"ord file: maxima, {what}", files, G(Of(scan, columns), [], [.. columns.Select(c => (c, A(AggKind.Max, C(c))))]), false);
         Timed($"ord file: rows, {what}, order checked", files, Of(scan, columns), false, [0]);
     }
 }
@@ -345,6 +461,8 @@ IEnumerable<string> Lines(CompiledQuery q)
             for (int i = 0; i < b.Length; i++)
                 yield return string.Join('\t', Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c).IsNull(i) ? "NULL" : b.Column(c) switch { StringViewArray a => a.GetString(i), Decimal128Array a => a.GetString(i), DoubleArray a => a.GetValue(i)!.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture), UInt32Array a => $"{a.GetValue(i)}", Int32Array a => $"{a.GetValue(i)}", Int64Array a => $"{a.GetValue(i)}", Date32Array a => a.GetDateOnly(i)!.Value.ToString("yyyy-MM-dd"), var a => a.Data.DataType.Name }));
 }
+
+delegate int SnappyDecoder(ReadOnlySpan<byte> source, Span<byte> destination);
 
 // The engine as the SQL front end sees it: it finds no repeated subplans itself.
 sealed class Backend : IQueryBackend
