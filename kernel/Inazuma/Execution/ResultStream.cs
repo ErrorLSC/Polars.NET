@@ -12,7 +12,7 @@ namespace Kaminari.Inazuma.Execution;
 /// </summary>
 internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions options) : IBatchStream
 {
-    private readonly ResultRows _result = new(schema, options.BatchRows);
+    private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows);
     private int _stage;
     private StageRun? _run; // of the stage at hand
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
@@ -92,10 +92,12 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     }
 
     /// <summary>
-    /// The rows of the result on their way into batches of at least <paramref name="batchRows"/>: a piece of about that
-    /// many is a batch as it is, smaller ones are put together.
+    /// The rows of the result on their way into batches: what comes by blocks, and by small pieces, is put together up to
+    /// <paramref name="batchRows"/>; a piece of half as many is a batch as it is, and so is a piece of the source's own memory
+    /// from <paramref name="passRows"/> on (a copy of it would cost what it did not). What was put together before such a piece is
+    /// a batch of its own then, however short: copying a large piece to fill it up would cost more than a short batch does.
     /// </summary>
-    private sealed class ResultRows(Schema schema, int batchRows) : IOrderedSink, IDisposable
+    private sealed class ResultRows(Schema schema, int batchRows, int passRows) : IOrderedSink, IDisposable
     {
         private readonly BlockAppender _rows = new(schema);
         private readonly Queue<RecordBatch> _whole = []; // before those in _rows
@@ -117,14 +119,30 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
             Cut();
         }
 
-        public void Append(RecordBatch piece)
+        public void Append(RecordBatch piece) => Append(piece, batchRows / 2);
+
+        public void AppendPassed(RecordBatch piece) => Append(piece, Math.Min(passRows, batchRows / 2));
+
+        private void Append(RecordBatch piece, int whole)
         {
-            if (_rows.Rows == 0 && piece.Length >= batchRows / 2 && piece.Length > 0)
+            using (RecordBatch? copied = piece.Length >= whole && piece.Length > 0 ? null : piece)
             {
-                _whole.Enqueue(piece);
-                return;
+                if (copied is not null) _rows.Append(copied);
+                else
+                {
+                    try
+                    {
+                        if (_rows.Rows > 0) _whole.Enqueue(_rows.Take());
+                        _whole.Enqueue(piece);
+                    }
+                    catch
+                    {
+                        piece.Dispose();
+                        throw;
+                    }
+                    return;
+                }
             }
-            using (piece) _rows.Append(piece);
             Cut();
         }
 

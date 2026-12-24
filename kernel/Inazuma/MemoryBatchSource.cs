@@ -11,7 +11,9 @@ using Microsoft.FSharp.Core;
 namespace Kaminari.Inazuma;
 
 /// <summary>
-/// Record batches in memory as a table. They stay the caller's: what a run reads shares their memory. The optimizer learns
+/// Record batches in memory as a table. They stay the caller's: what a run reads shares their memory, and so may its result: a
+/// batch of a result that is columns of the table as they are holds the whole buffers of the table's batch it was cut from, however
+/// few its rows, until it is disposed. The optimizer learns
 /// their row count, and when it asks for a column the range of whole numbers or dates and what a sample of the rows says of the values, each
 /// looked at once (so the batches must not change).
 /// </summary>
@@ -130,7 +132,7 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             if (_next >= batches.Count) return null;
             RecordBatch batch = batches[_next++];
             // Shared slices hold the memory: the reader disposes them, the batch keeps its own.
-            return new(schema, columns.Select(c => ArrowArrayFactory.BuildArray(batch.Column(c).Data.SliceShared(0, batch.Length))), batch.Length);
+            return ArrowBatches.SliceShared(schema, [.. columns.Select(batch.Column)], 0, batch.Length);
         }
 
         public void Dispose()

@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
@@ -14,6 +15,12 @@ namespace Kaminari.Inazuma.Execution;
 /// <summary>Rows that several threads read at once: whoever is the last to let go of them frees them.</summary>
 internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owner = null)
 {
+    /// <summary>
+    /// The arrays of the result's columns, where the rows are a source's batch whose pieces may be the result as they are
+    /// (<see cref="Stage.Passes"/>): of the result's types, and with memory a shared slice keeps alive. Null: the rows are copied.
+    /// </summary>
+    public IArrowArray[]? Passed { get; init; }
+
     private int _holders = 1; // whoever made it
 
     public IRowBlocks Blocks => blocks;
@@ -58,7 +65,8 @@ internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, i
 /// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
 /// <param name="threads">The threads of the query, for its sources.</param>
 /// <param name="keyTestRows">The rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>).</param>
-internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int threads, long keyTestRows) : IDisposable
+/// <param name="passed">The result's columns where the stage's rows are a source's as they come (<see cref="Stage.Passes"/>); null: they are not.</param>
+internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int threads, long keyTestRows, Schema? passed = null) : IDisposable
 {
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
@@ -89,7 +97,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
                 CloseRows();
                 if (_source is not null && await _source.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
                 {
-                    _rows = Open(stage.Pipelines[_at], batch);
+                    _rows = Open(stage.Pipelines[_at], batch, passed);
                     continue;
                 }
             }
@@ -273,7 +281,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
     private static IEnumerable<SourceColumn> Read(Pipeline pipeline) => pipeline.Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);
 
     /// <exception cref="InvalidDataException">The batch's columns are not those the source declared.</exception>
-    private static SharedRows Open(Pipeline pipeline, RecordBatch batch)
+    private static SharedRows Open(Pipeline pipeline, RecordBatch batch, Schema? passed)
     {
         ArrowBlocks blocks = new();
         try
@@ -292,13 +300,29 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, int thread
                     throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
             }
             blocks.Open(arrays, views: true);
-            return new(blocks, batch.Length, batch);
+            return new(blocks, batch.Length, batch) { Passed = passed is null ? null : PassedArrays(pipeline, columns, arrays, batch.Length, passed) };
         }
         catch
         {
             blocks.Dispose();
             batch.Dispose();
             throw;
+        }
+
+        // The arrays of the result's columns, where pieces of them can be the result: each as the worker reads it (by its place among the
+        // columns asked for), of the very type the result says (a null array, a decimal of fewer digits or another layout of strings is
+        // read as that type, but is not of it), of the batch's rows, and with buffers that a slice holds.
+        static IArrowArray[]? PassedArrays(Pipeline pipeline, SourceColumn[] columns, IArrowArray[] arrays, int rows, Schema result)
+        {
+            var passed = new IArrowArray[pipeline.Output.Length];
+            for (int o = 0; o < passed.Length; o++)
+            {
+                int register = pipeline.Output[o];
+                IArrowArray array = arrays[System.Array.FindIndex(columns, c => c.Register == register)];
+                if (array.Length != rows || !ArrowTypes.SameType(array.Data.DataType, result.FieldsList[o].DataType) || !ArrowBatches.HoldsItsMemory(array.Data)) return null;
+                passed[o] = array;
+            }
+            return passed;
         }
     }
 

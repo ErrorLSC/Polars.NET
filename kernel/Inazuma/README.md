@@ -119,6 +119,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
   batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
+  * Rows that are a source's as they come (a result of the source's columns alone, nothing computed, left out or numbered by the
+    engine: `Stage.Passes`) are given to no thread: the reader of the result hands pieces of the source's batches on, cut at the
+    morsels, which share the source's memory (`ArrowBatches.SliceShared`). A batch of another type than the result's, or whose
+    memory a slice cannot hold alive (`ArrowBatches.HoldsItsMemory`), is copied by the threads as ever, in its place among the others.
   * Aggregates are gathered by each thread in a table of its own, no larger than its cache (`EngineOptions.RowsApart`). A
     full one is put in order of partitions, by the hash of the keys, and set aside, and another one begun; at the end the
     threads merge them a range of partitions each, and lay the results side by side. Few groups in all are merged two and two.
@@ -134,7 +138,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * The failure of the rows that come first is the query's, whichever thread failed first.
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
 * **Strings come out shared** with the source (`Sazanami/Blocks`' README): a result then holds the source's batch until
-  it is disposed. Long ones that a function makes lie in memory made to be shared too (`TextRoom`, one for each such step of a worker). Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
+  it is disposed. **Whole columns do too** where the rows are the source's as they come: a batch of the result then holds the whole
+  buffers of the source's batch it was cut from, however few its rows (a file's reader gives batches of its own; of a table in memory
+  it is the caller's batch). A piece of fewer rows than `EngineOptions.PassRows` is copied and put together with its neighbours. Long ones that a function makes lie in memory made to be shared too (`TextRoom`, one for each such step of a worker). Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
   that a few rows never hold a whole batch, wherever in it they lie.
 * **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
   in its share of the cache, or threads wait for memory.

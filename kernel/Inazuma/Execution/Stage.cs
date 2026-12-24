@@ -11,6 +11,15 @@ namespace Kaminari.Inazuma.Execution;
 /// </summary>
 internal sealed record Stage(Pipeline[] Pipelines, StageSink? Sink)
 {
+    /// <summary>
+    /// Whether its rows are a source's as they come, in columns of the source alone: nothing is computed, left out or numbered by the
+    /// engine, and they are the result. (Rows the source leaves out itself are none of the engine's.) A batch of the source may then
+    /// be handed on by pieces that share its memory (<see cref="SharedRows.Passed"/> says of each whether it can).
+    /// </summary>
+    public bool Passes => Sink is null
+        && Pipelines is [{ Source: not null, Reads: < 0, Enters: true, Next: < 0, Probe: null, Part: BuildRows.All, Steps.Length: 0, Limits.Length: 0 } only]
+        && only.Output.All(register => only.Columns.Any(c => c.Register == register && c.Ordinal != SourceColumn.RowNumber));
+
     /// <summary>The stages whose rows it reads, or whose tables it probes: each as often as it does.</summary>
     public IEnumerable<int> Reads => Pipelines.Where(static p => p.Reads >= 0).Select(static p => p.Reads).Concat(Pipelines.SelectMany(static p => p.Tables));
 
@@ -104,6 +113,9 @@ internal interface IOrderedSink : ISelectingBlockSink
     /// <summary>The most rows it takes in all.</summary>
     long MostRows => long.MaxValue;
 
-    /// <summary>Appends the rows of <paramref name="piece"/>, which is the sink's from now on.</summary>
+    /// <summary>Appends the rows of <paramref name="piece"/>, which is the sink's from now on, also when this fails.</summary>
     void Append(RecordBatch piece);
+
+    /// <summary>The same of a piece that is the source's own memory, which cost nothing to make: worth handing on whole from fewer rows on.</summary>
+    void AppendPassed(RecordBatch piece) => Append(piece);
 }

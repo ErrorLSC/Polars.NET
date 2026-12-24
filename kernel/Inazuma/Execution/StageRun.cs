@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Concurrency;
 
@@ -10,7 +11,8 @@ namespace Kaminari.Inazuma.Execution;
 /// One run of a <see cref="Stage"/>, driven step by step by one consumer. With one thread the rows go block by block
 /// into what takes them. With more, runs of rows are worked through side by side, ahead of the consumer, which is one of
 /// the threads: each fills a batch of its own, handed on in order (<see cref="IOrderedSink"/>), or gathers apart, all
-/// of it merged at the end (<see cref="IPartialGathering"/>).
+/// of it merged at the end (<see cref="IPartialGathering"/>). Where the rows are a source's as they come (<see cref="Stage.Passes"/>)
+/// no thread works on them: the consumer hands pieces of the source's batches on, which share their memory.
 /// </summary>
 internal sealed class StageRun : IDisposable
 {
@@ -33,6 +35,8 @@ internal sealed class StageRun : IDisposable
     private long _morsels;
     private long _made; // rows in pieces of theirs, by all threads
     private readonly SharedRows?[] _gathered;
+    private readonly bool _passes; // the rows are a source's as they come
+    private Morsel? _passed; // rows to hand on as they are, once those the threads are at work on, which come before, are
 
     /// <param name="stage">The stage.</param>
     /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
@@ -41,7 +45,8 @@ internal sealed class StageRun : IDisposable
     public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options)
     {
         stage = stage with { Sink = stage.Sink?.ForRun() };
-        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options.Workers, options.KeyTestRows));
+        _passes = stage.Passes;
+        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options.Workers, options.KeyTestRows, _passes ? result.Schema : null));
         // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
             || stage.Pipelines.All(static p => p.Source is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows;
@@ -84,10 +89,15 @@ internal sealed class StageRun : IDisposable
 
     private async ValueTask<bool> StepAloneAsync(Workers workers, bool async, CancellationToken cancellationToken)
     {
-        if (await _input.NextAsync(_options.BlockRows, Spread, workers, idle: true, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
+        // Rows to hand on are asked for a morsel at a time: a piece of the few rows of a block would only be copied again.
+        if (await _input.NextAsync(_passes ? _options.MorselRows : _options.BlockRows, Spread, workers, idle: true, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
         try
         {
-            workers.Run(block, 0, block.Length);
+            if (block.Rows.Passed is { } columns) Pass(block, columns);
+            else
+            {
+                for (int done = 0; done < block.Length && !_stop.IsSet; done += _options.BlockRows) workers.Run(block, done, Math.Min(_options.BlockRows, block.Length - done));
+            }
         }
         finally
         {
@@ -117,9 +127,12 @@ internal sealed class StageRun : IDisposable
         }
     }
 
+    // The rows of a morsel as a batch over the source's memory: no thread is given what costs less than giving it.
+    private void Pass(in Morsel morsel, IArrowArray[] columns) => _ordered!.AppendPassed(ArrowBatches.SliceShared(_ordered.Schema, columns, morsel.Start, morsel.Length));
+
     private async ValueTask<bool> StepAheadAsync(bool async, CancellationToken cancellationToken)
     {
-        while (_more && _ahead!.HasRoom)
+        while (_more && _ahead!.HasRoom && _passed is null)
         {
             Morsel? next = null;
             try
@@ -130,7 +143,11 @@ internal sealed class StageRun : IDisposable
             {
                 _failedRead = ExceptionDispatchInfo.Capture(e); // the rows before it come first, or their failure
             }
-            if (next is { } morsel)
+            if (next is { Rows.Passed: not null })
+            {
+                _passed = next; // behind what the threads are at work on: no more is read until it is handed on
+            }
+            else if (next is { } morsel)
             {
                 long number = _morsels++;
                 _ahead.Fork(() => Run(morsel, number));
@@ -140,6 +157,19 @@ internal sealed class StageRun : IDisposable
         }
         if (_ahead!.Count == 0)
         {
+            if (_passed is { } whole)
+            {
+                _passed = null;
+                try
+                {
+                    Pass(whole, whole.Rows.Passed!);
+                }
+                finally
+                {
+                    whole.Rows.Release();
+                }
+                return true;
+            }
             _failedRead?.Throw();
             return false;
         }
@@ -325,6 +355,8 @@ internal sealed class StageRun : IDisposable
     {
         _stop.Set();
         _ahead?.Dispose(); // no thread is at work after it
+        _passed?.Rows.Release();
+        _passed = null;
         foreach (Workers lane in _lanes) Free(lane);
         _lanes.Clear();
         foreach (IPartialGathering full in _full) full.Dispose();

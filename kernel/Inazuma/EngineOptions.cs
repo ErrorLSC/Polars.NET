@@ -14,7 +14,10 @@ namespace Kaminari.Inazuma;
 /// The same share when another filter comes next; null: by what the filters to come cost against copying the columns
 /// read later (a comparison of numbers is cheaper than any copy, a search in strings dearer than most).
 /// </param>
-/// <param name="BatchRows">The rows a result batch has at least, or half as many when one thread made it whole (the last one aside).</param>
+/// <param name="BatchRows">
+/// The rows a result batch is gathered up to. A piece one thread made whole is a batch as it is from half as many on, and so is a
+/// piece of the source handed on (<see cref="PassRows"/>); what was gathered before such a piece is a batch of its own, however short.
+/// </param>
 /// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted.</param>
 /// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
 /// <param name="RowsApart">The groups in a thread's table before it is put aside, to be merged with the others by partitions, and another one begun.</param>
@@ -26,8 +29,13 @@ namespace Kaminari.Inazuma;
 /// fewer pieces with a test than without one, and has little to leave out: tables of up to 300K rows took longer on 16 threads, those
 /// from 800K on less.
 /// </param>
+/// <param name="PassRows">
+/// The rows a piece of a source's batch has at least to be handed on to the result as it is, sharing the source's memory, where the
+/// result is columns of the source and nothing else: the result's batches are then the source's, cut at <see cref="MorselRows"/>.
+/// Fewer rows are copied and put together, so that a source of small batches does not give a result of as many.
+/// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192)
 {
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
