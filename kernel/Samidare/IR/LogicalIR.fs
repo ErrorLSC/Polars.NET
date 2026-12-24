@@ -1433,6 +1433,21 @@ type CompiledLogicalQuery =
         RowsMayBeMissing: bool
     }
 
+/// One key of a merge join: a pair of the join's key columns, one of each input, that both inputs are sorted by at
+/// the same place of their orders (KnownOrder.mergeKeys). Declared before ColumnOrder, whose fields of the same names
+/// the code that names no type means.
+type internal MergeKey =
+    {
+        /// The key column of the left input.
+        Left: string
+        /// The key column of the right input.
+        Right: string
+        Descending: bool
+        /// Where the nulls of both columns are, as a SortOrder's NullsLast: what the input that holds nulls says;
+        /// ValueNone when neither column holds a null.
+        NullsLast: bool voption
+    }
+
 /// One key of a row order: a column the rows are sorted by, compared as a Sort compares it (numbers by value, NaN above
 /// every number; text and binaries by their bytes; false before true).
 type internal ColumnOrder =

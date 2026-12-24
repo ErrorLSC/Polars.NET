@@ -344,6 +344,42 @@ module KnownOrderTests =
         Assert.Equal(1, counted "joins with both inputs in key orders that differ" (on t descending [ "a" ] [ "k" ]))
         Assert.Equal(0, counted "joins on columns" (LogicalPlan.Join(t, other, [ plus "a" ], [ col "k" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, false)))
 
+    /// The counters of joins, as `count` gives them: on columns, both inputs in key order, in key orders that differ,
+    /// the left alone, the right alone.
+    let private joinCounts plan =
+        let counts = KnownOrder.count facts plan
+        let first = System.Array.IndexOf(KnownOrder.counters, "joins on columns")
+        List.ofArray counts.[first .. first + 4]
+
+    [<Fact>]
+    let ``The counters of joins are those of the rule as it stood inside the count`` () =
+        // Recorded from `count` while it held the pairing rule itself, before `mergeKeys` took it over.
+        let on how left right leftKeys rightKeys =
+            LogicalPlan.Join(left, right, leftKeys |> List.map col, rightKeys |> List.map col, how, None, JoinKeyCoalescing.Default, false, true)
+        let sortedOther = LogicalPlan.Sort(other, [ by "k" ])
+        let right = LogicalPlan.Sort(scan 2 [ "x"; "y" ], [ by "x"; by "y" ])
+        let nullsLast = LogicalPlan.Sort(scan 2 [ "x"; "y" ], [ { by "x" with NullsLast = true } ])
+        let descending = LogicalPlan.Sort(other, [ { by "k" with Descending = true } ])
+        for expected, plan in
+            [ [ 1; 1; 0; 0; 0 ], on JoinKind.Inner t sortedOther [ "a" ] [ "k" ]
+              [ 1; 1; 0; 0; 0 ], on JoinKind.Full t sortedOther [ "a" ] [ "k" ]
+              [ 0; 0; 0; 0; 0 ], on JoinKind.Cross t sortedOther [ "a" ] [ "k" ]
+              [ 1; 1; 0; 0; 0 ], on JoinKind.Inner t right [ "b"; "a" ] [ "y"; "x" ]
+              [ 1; 0; 1; 0; 0 ], on JoinKind.Inner t right [ "a"; "b" ] [ "y"; "x" ]
+              [ 1; 0; 1; 0; 0 ], on JoinKind.Left t right [ "a"; "a" ] [ "x"; "y" ]
+              [ 1; 1; 0; 0; 0 ], on JoinKind.Semi t sortedOther [ "a"; "a" ] [ "k"; "k" ]
+              [ 1; 0; 1; 0; 0 ], on JoinKind.Anti t descending [ "a" ] [ "k" ]
+              // The left holds no null: in order with the right's nulls at either end. Two places that differ are not.
+              [ 1; 1; 0; 0; 0 ], on JoinKind.Inner t nullsLast [ "a" ] [ "x" ]
+              [ 1; 0; 1; 0; 0 ], on JoinKind.Inner sortedOther nullsLast [ "k" ] [ "x" ]
+              [ 1; 0; 0; 1; 0 ], on JoinKind.Inner t other [ "a" ] [ "k" ]
+              [ 1; 0; 0; 0; 1 ], on JoinKind.Inner t sortedOther [ "b" ] [ "k" ]
+              [ 0; 0; 0; 0; 0 ], LogicalPlan.Join(t, sortedOther, [ plus "a" ], [ col "k" ], JoinKind.Inner, None, JoinKeyCoalescing.Default, false, true)
+              // A join that keeps its left's order, joined again on it.
+              [ 2; 2; 0; 0; 0 ], on JoinKind.Inner (on JoinKind.Inner t sortedOther [ "a" ] [ "k" ]) right [ "a" ] [ "x" ]
+              [ 2; 1; 1; 0; 0 ], on JoinKind.Inner (on JoinKind.Inner t sortedOther [ "a" ] [ "k" ]) right [ "a"; "b" ] [ "y"; "x" ] ] do
+            Assert.Equal<int list>(expected, joinCounts plan)
+
     [<Fact>]
     let ``Groupings, distincts and windows are counted when their keys lead the order`` () =
         let group keys = LogicalPlan.GroupBy(t, keys |> List.map col, [ "s", sum "v" ], None, false)
@@ -526,3 +562,179 @@ module KnownOrderTests =
         Assert.Single(sorts other) |> ignore
         Assert.Empty slots
 
+    // -------------------------------------------------------------------------------------------------------------
+    // The keys a merge join reads its inputs by
+
+    let private pair left right = { Left = left; Right = right; Descending = false; NullsLast = ValueNone }
+    let private nullsAt (last: bool) column = { Column = column; Descending = false; NullsLast = ValueSome last }
+    let private down column = { Column = column; Descending = true; NullsLast = ValueNone }
+
+    [<Fact>]
+    let ``Merge keys come in the order of the inputs, not in the one they are written in`` () =
+        let known = [ key "a"; key "b"; key "c" ], [ key "x"; key "y" ]
+        for leftKeys, rightKeys in [ [ "a"; "b" ], [ "x"; "y" ]; [ "b"; "a" ], [ "y"; "x" ] ] do
+            Assert.Equal<MergeKey list>([ pair "a" "x"; pair "b" "y" ], KnownOrder.mergeKeys leftKeys rightKeys (fst known) (snd known))
+        // More of an order than the keys take is no matter; a leading key alone pairs alone.
+        Assert.Equal<MergeKey list>([ pair "a" "x" ], KnownOrder.mergeKeys [ "a" ] [ "x" ] (fst known) (snd known))
+        // The same pairs at other places of the two orders: a with y, b with x while the right is by x, then y.
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "y"; "x" ] (fst known) (snd known))
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; key "b" ] [ key "y"; key "x" ])
+        Assert.Equal<MergeKey list>([ pair "b" "y"; pair "a" "x" ], KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "b"; key "a" ] [ key "y"; key "x" ])
+
+    [<Fact>]
+    let ``Orders that do not lead with the keys give no merge keys`` () =
+        // The order's second column as the only key.
+        Assert.Empty(KnownOrder.mergeKeys [ "b" ] [ "x" ] [ key "a"; key "b" ] [ key "x" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a" ] [ "y" ] [ key "a" ] [ key "x"; key "y" ])
+        // Fewer known columns than keys, on either side; a column that is no key among the leading ones.
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a" ] [ key "x"; key "y" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; key "b" ] [ key "x" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "c" ] [ "x"; "y" ] [ key "a"; key "b"; key "c" ] [ key "x"; key "y" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a" ] [ "x" ] [] [ key "x" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a" ] [ "x" ] [ key "a" ] [])
+        Assert.Empty(KnownOrder.mergeKeys [] [] [ key "a" ] [ key "x" ])
+
+    [<Fact>]
+    let ``Merge keys have one direction on both sides`` () =
+        Assert.Empty(KnownOrder.mergeKeys [ "a" ] [ "x" ] [ key "a" ] [ down "x" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a" ] [ "x" ] [ down "a" ] [ key "x" ])
+        Assert.Equal<MergeKey list>([ { pair "a" "x" with Descending = true } ], KnownOrder.mergeKeys [ "a" ] [ "x" ] [ down "a" ] [ down "x" ])
+        // Key by key: the second pair's directions differ.
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; key "b" ] [ key "x"; down "y" ])
+        Assert.Equal<MergeKey list>(
+            [ pair "a" "x"; { pair "b" "y" with Descending = true } ],
+            KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; down "b" ] [ key "x"; down "y" ])
+
+    [<Fact>]
+    let ``Merge keys have their nulls at one end, the one said by the side that holds nulls`` () =
+        let keys left right = KnownOrder.mergeKeys [ "a" ] [ "x" ] [ left "a" ] [ right "x" ]
+        Assert.Empty(keys (nullsAt false) (nullsAt true))
+        Assert.Empty(keys (nullsAt true) (nullsAt false))
+        for last in [ false; true ] do
+            let said = [ { pair "a" "x" with NullsLast = ValueSome last } ]
+            Assert.Equal<MergeKey list>(said, keys (nullsAt last) (nullsAt last))
+            // A side without nulls is in order with either end.
+            Assert.Equal<MergeKey list>(said, keys key (nullsAt last))
+            Assert.Equal<MergeKey list>(said, keys (nullsAt last) key)
+        Assert.Equal<MergeKey list>([ pair "a" "x" ], keys key key)
+        // Key by key: each takes the end said for it.
+        Assert.Equal<MergeKey list>(
+            [ { pair "a" "x" with NullsLast = ValueSome true }; { pair "b" "y" with NullsLast = ValueSome false } ],
+            KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; nullsAt false "b" ] [ nullsAt true "x"; key "y" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; nullsAt false "b" ] [ key "x"; nullsAt true "y" ])
+
+    [<Fact>]
+    let ``A pair written twice is one merge key, a column paired with two is none`` () =
+        Assert.Equal<MergeKey list>([ pair "a" "x" ], KnownOrder.mergeKeys [ "a"; "a" ] [ "x"; "x" ] [ key "a"; key "b" ] [ key "x"; key "y" ])
+        Assert.Equal<MergeKey list>(
+            [ pair "a" "x"; pair "b" "y" ],
+            KnownOrder.mergeKeys [ "b"; "a"; "b" ] [ "y"; "x"; "y" ] [ key "a"; key "b" ] [ key "x"; key "y" ])
+        // a = x and a = y; a = x and b = x.
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "a" ] [ "x"; "y" ] [ key "a"; key "b" ] [ key "x"; key "y" ])
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "x" ] [ key "a"; key "b" ] [ key "x"; key "y" ])
+        // An order that names a column twice orders the rows by one pair, not by the two.
+        Assert.Empty(KnownOrder.mergeKeys [ "a"; "b" ] [ "x"; "y" ] [ key "a"; key "a" ] [ key "x"; key "x" ])
+
+    /// Slot 0 says a, b, c and slot 1 x, y (no nulls); slot 2 says nothing; slot 3 says w, slot 4 x with nulls last.
+    let private said =
+        [| saying [ "a"; "b"; "c"; "v" ] [ key "a"; key "b"; key "c" ]
+           saying [ "x"; "y"; "w" ] [ key "x"; key "y" ]
+           saying [ "k"; "w" ] []
+           saying [ "k"; "w" ] [ key "w" ]
+           saying [ "x"; "y" ] [ nullsAt true "x" ] |]
+
+    let private abc = scan 0 [ "a"; "b"; "c"; "v" ]
+    let private xy = scan 1 [ "x"; "y"; "w" ]
+
+    /// What RowOrders.Merge gives for a plan over `said`: the keys, the left's slot, the right's.
+    let private merged (plan: LogicalPlan) =
+        let keys, leftSlot, rightSlot = (Kaminari.Samidare.RowOrders said).Merge plan
+        List.ofArray keys, leftSlot, rightSlot
+
+    let private joined how left right (leftOn: ScalarExpr list) (rightOn: ScalarExpr list) =
+        LogicalPlan.Join(left, right, leftOn, rightOn, how, None, JoinKeyCoalescing.Default, false, false)
+
+    let private unmerged: MergeKey list * int * int = [], -1, -1
+
+    [<Fact>]
+    let ``A join of two sources in the order of its keys is one to merge, leaning on both`` () =
+        for how in [ JoinKind.Inner; JoinKind.Left; JoinKind.Semi; JoinKind.Anti ] do
+            Assert.Equal(([ pair "a" "x" ], 0, 1), merged (joined how abc xy [ col "a" ] [ col "x" ]))
+        Assert.Equal(([ pair "a" "x"; pair "b" "y" ], 0, 1), merged (joined JoinKind.Inner abc xy [ col "b"; col "a" ] [ col "y"; col "x" ]))
+        Assert.Equal(([ pair "x" "a"; pair "y" "b" ], 1, 0), merged (joined JoinKind.Inner xy abc [ col "x"; col "y" ] [ col "a"; col "b" ]))
+        // The same source on both sides.
+        Assert.Equal(([ pair "a" "a" ], 0, 0), merged (joined JoinKind.Inner abc abc [ col "a" ] [ col "a" ]))
+        Assert.Equal(([ pair "a" "x" ], 0, 1), merged (joined JoinKind.Inner abc xy [ col "a"; col "a" ] [ col "x"; col "x" ]))
+        // The nulls place the right's source says.
+        Assert.Equal(([ { pair "a" "x" with NullsLast = ValueSome true } ], 0, 4), merged (joined JoinKind.Inner abc (scan 4 [ "x"; "y" ]) [ col "a" ] [ col "x" ]))
+
+    [<Fact>]
+    let ``Joins of other kinds, on other keys or in other orders are not ones to merge`` () =
+        Assert.Equal(unmerged, merged (joined JoinKind.Full abc xy [ col "a" ] [ col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Cross abc xy [ col "a" ] [ col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Cross abc xy [] []))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [] []))
+        // A computed key, on either side, and one under the name of an ordered column.
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [ plus "a" ] [ col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [ col "a" ] [ plus "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [ ScalarExpr.Alias(plus "a", "a") ] [ col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner (LogicalPlan.WithColumns(abc, [ "a", plus "a" ])) xy [ col "a" ] [ col "x" ]))
+        // The order's second column as the only key; pairs at other places; a column paired with two.
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [ col "b" ] [ col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [ col "a"; col "b" ] [ col "y"; col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc xy [ col "a"; col "a" ] [ col "x"; col "y" ]))
+        // A source that says nothing, on either side; a side in no order (a union).
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc (scan 2 [ "k"; "w" ]) [ col "a" ] [ col "k" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner (scan 2 [ "k"; "w" ]) xy [ col "k" ] [ col "x" ]))
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner (LogicalPlan.Union(abc, abc, true)) xy [ col "a" ] [ col "x" ]))
+        // Directions and nulls places that differ.
+        let descending = LogicalPlan.Sort(xy, [ { by "x" with Descending = true } ])
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner abc descending [ col "a" ] [ col "x" ]))
+        let nullsFirst = LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ by "k" ])
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner nullsFirst (scan 4 [ "x"; "y" ]) [ col "k" ] [ col "x" ]))
+        // No join.
+        Assert.Equal(unmerged, merged abc)
+        Assert.Equal(unmerged, merged (LogicalPlan.Filter(joined JoinKind.Inner abc xy [ col "a" ] [ col "x" ], plus "v")))
+
+    [<Fact>]
+    let ``Keys under an alias and orders carried under other names are merged by`` () =
+        Assert.Equal(([ pair "a" "x" ], 0, 1), merged (joined JoinKind.Inner abc xy [ ScalarExpr.Alias(col "a", "q") ] [ ScalarExpr.Alias(col "x", "q") ]))
+        let carried =
+            LogicalPlan.Filter(
+                LogicalPlan.Project(LogicalPlan.Rename(abc, [ "a" ], [ "a2" ]), [ "v", col "v"; "p", col "a2"; "q", ScalarExpr.Alias(col "b", "inner") ]),
+                plus "v")
+        Assert.Equal(([ pair "p" "x" ], 0, 1), merged (joined JoinKind.Inner carried xy [ col "p" ] [ col "x" ]))
+        Assert.Equal(([ pair "x" "p"; pair "y" "q" ], 1, 0), merged (joined JoinKind.Inner xy carried [ col "y"; col "x" ] [ col "q"; col "p" ]))
+        // The left of a join that keeps its order, and what stands above it.
+        let kept = LogicalPlan.Limit(LogicalPlan.Join(abc, scan 2 [ "k"; "w" ], [ col "v" ], [ col "k" ], JoinKind.Left, None, JoinKeyCoalescing.Default, false, true), 0L, 9u)
+        Assert.Equal(([ pair "a" "x" ], 0, 1), merged (joined JoinKind.Inner kept xy [ col "a" ] [ col "x" ]))
+        // The name the key had is another column's now.
+        Assert.Equal(unmerged, merged (joined JoinKind.Inner (LogicalPlan.Rename(abc, [ "a"; "v" ], [ "v"; "a" ])) xy [ col "a" ] [ col "x" ]))
+
+    [<Fact>]
+    let ``A side in order by a sort of its own leans on no source`` () =
+        // Slot 3 says another order (w): the sort's key is known without it, with the place the sort gives nulls.
+        let sortedK = LogicalPlan.Sort(scan 3 [ "k"; "w" ], [ by "k" ])
+        Assert.Equal(([ { pair "a" "k" with NullsLast = ValueSome false } ], 0, -1), merged (joined JoinKind.Inner abc sortedK [ col "a" ] [ col "k" ]))
+        Assert.Equal(([ { pair "k" "a" with NullsLast = ValueSome false } ], -1, 0), merged (joined JoinKind.Inner sortedK abc [ col "k" ] [ col "a" ]))
+        // Both sides sorted in the plan, over sources that say nothing or another order.
+        let sortedSilent = LogicalPlan.Filter(LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ { by "k" with NullsLast = true } ]), plus "w")
+        let nullsLast = LogicalPlan.Sort(scan 3 [ "k"; "w" ], [ { by "k" with NullsLast = true } ])
+        Assert.Equal(([ { pair "k" "k" with NullsLast = ValueSome true } ], -1, -1), merged (joined JoinKind.Semi sortedSilent nullsLast [ col "k" ] [ col "k" ]))
+        // The sort's own key first, then, among its ties, the source's: the second pair is by what slots 3 and 1 say.
+        let both = joined JoinKind.Inner sortedK (LogicalPlan.Sort(xy, [ by "y" ])) [ col "k"; col "w" ] [ col "y"; col "x" ]
+        Assert.Equal(([ { pair "k" "y" with NullsLast = ValueSome false }; pair "w" "x" ], 3, 1), merged both)
+
+    [<Fact>]
+    let ``A sorted side whose order takes what its source says leans on it`` () =
+        // Sorted by v, then, among its ties, in the source's order (a): the second pair is by what slot 0 says.
+        let sortedBoth = LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ by "k"; by "w" ])
+        let twoKeys = joined JoinKind.Inner (LogicalPlan.Sort(abc, [ by "v" ])) sortedBoth [ col "v"; col "a" ] [ col "k"; col "w" ]
+        Assert.Equal(([ { pair "v" "k" with NullsLast = ValueSome false }; { pair "a" "w" with NullsLast = ValueSome false } ], 0, -1), merged twoKeys)
+        // That the key holds no null is the source's say too: a sort by the key the source is in order of leans on it.
+        let resorted = LogicalPlan.Sort(abc, [ { by "a" with NullsLast = true } ])
+        Assert.Equal(([ pair "a" "x" ], 0, 1), merged (joined JoinKind.Inner resorted xy [ col "a" ] [ col "x" ]))
+        // Sorted against what the source says: the sort's own order, the source not leaned on.
+        let reversed = LogicalPlan.Sort(abc, [ { by "v" with Descending = true } ])
+        let down = LogicalPlan.Sort(scan 2 [ "k"; "w" ], [ { by "k" with Descending = true } ])
+        Assert.Equal(([ { Left = "v"; Right = "k"; Descending = true; NullsLast = ValueSome false } ], -1, -1), merged (joined JoinKind.Inner reversed down [ col "v" ] [ col "k" ]))

@@ -389,6 +389,9 @@ type internal RowOrders(sources: SourceBinding array) =
             UnorderedJoinsKeepLeft = false
         }
 
+    /// The facts without what the sources say: what the plan alone tells.
+    let alone = { facts with SourceOrder = fun _ -> [] }
+
     /// The columns the rows of `plan` are sorted by, the first one first; empty when no order is known.
     member _.Of(plan: LogicalPlan) : ColumnOrder list = KnownOrder.ofPlan facts plan
 
@@ -398,6 +401,42 @@ type internal RowOrders(sources: SourceBinding array) =
         match KnownOrder.orderSource plan with
         | ValueSome slot when not (KnownOrder.saidBy sources (LogicalPlanSource.Slot slot)).IsEmpty -> slot
         | _ -> -1
+
+    /// The keys a merge of the inputs of `join` reads them by, in the order it reads them; empty when the node is not
+    /// one to merge. It is when it is a Join of kind Inner, Left, Semi or Anti whose keys are all columns, with both
+    /// inputs known to come in the same order of the same pairs of keys (KnownOrder.mergeKeys, over `Of` each input).
+    ///
+    /// With them, for each input, the slot of the source whose said order the pairing leans on, to be read with it
+    /// checked by whoever merges; -1 where the input's plan alone gives the order (a Sort of its own), and for both
+    /// when the result is empty. An input whose order needs what a source says, with no such source found, is not
+    /// merged.
+    member this.Merge(join: LogicalPlan, [<Runtime.InteropServices.Out>] leftSlot: byref<int>, [<Runtime.InteropServices.Out>] rightSlot: byref<int>) : MergeKey[] =
+        leftSlot <- -1
+        rightSlot <- -1
+        match join with
+        | LogicalPlan.Join(left, right, leftOn, rightOn, (JoinKind.Inner | JoinKind.Left | JoinKind.Semi | JoinKind.Anti), _, _, _, _) when not leftOn.IsEmpty ->
+            match KnownOrder.columnsOf leftOn, KnownOrder.columnsOf rightOn with
+            | Some leftKeys, Some rightKeys ->
+                let leftKnown, rightKnown = this.Of left, this.Of right
+                let keys = KnownOrder.mergeKeys leftKeys rightKeys leftKnown rightKnown
+                // The source a side's order is leaned on: none (-1) when the side's plan gives the keys' order with no
+                // source saying one; ValueNone when it takes a source's say and none is found.
+                let leanedOn (side: LogicalPlan) (known: ColumnOrder list) : int voption =
+                    if List.truncate keys.Length (KnownOrder.ofPlan alone side) = List.truncate keys.Length known then ValueSome -1
+                    else
+                        match this.Source side with
+                        | -1 -> ValueNone
+                        | slot -> ValueSome slot
+                if keys.IsEmpty then [||]
+                else
+                    match leanedOn left leftKnown, leanedOn right rightKnown with
+                    | ValueSome leftLeaned, ValueSome rightLeaned ->
+                        leftSlot <- leftLeaned
+                        rightSlot <- rightLeaned
+                        Array.ofList keys
+                    | _ -> [||]
+            | _ -> [||]
+        | _ -> [||]
 
 /// How many rows the nodes of a query's plan give, estimated from what its sources say of themselves (part of Samidare's
 /// facade; see IrOps). For choices that change no result.

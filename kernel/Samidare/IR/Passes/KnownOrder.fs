@@ -313,9 +313,42 @@ module internal KnownOrder =
         && known.Length >= columns.Count
         && known |> List.take columns.Count |> List.forall (fun o -> columns.Contains o.Column)
 
-    let private columnsOf (exprs: ScalarExpr list) : string list option =
+    /// The columns a list of keys copies, when every key is one (a column, or a column under an alias).
+    let columnsOf (exprs: ScalarExpr list) : string list option =
         let names = exprs |> List.map copiedColumn
         if names |> List.forall Option.isSome then Some(names |> List.map Option.get) else None
+
+    /// The keys a merge of a join's inputs reads them by, in the order it reads them; empty when the inputs' orders do
+    /// not pair. `leftKeys` and `rightKeys` are the join's key columns, pair by pair as written; `leftKnown` and
+    /// `rightKnown` the orders its inputs are known to have.
+    ///
+    /// They pair when both inputs are in the same order of the same pairs of keys: with n pairs that differ (a pair
+    /// written twice is one), the first n columns of each order are its side's key columns, no column is paired with
+    /// two of the other side, and place by place the two orders name one pair, in the same direction, with nulls at
+    /// the same end. A column that holds no null (ValueNone) is in order with either end: the key takes the end the
+    /// other side says. The merge order is the known orders', not the one the keys are written in.
+    let mergeKeys (leftKeys: string list) (rightKeys: string list) (leftKnown: ColumnOrder list) (rightKnown: ColumnOrder list) : MergeKey list =
+        let pairs = List.zip leftKeys rightKeys |> List.distinct
+        let paired =
+            leadsWith (Set.ofList leftKeys) leftKnown
+            && leadsWith (Set.ofList rightKeys) rightKnown
+            && (Set.ofList leftKeys).Count = pairs.Length
+            && (Set.ofList rightKeys).Count = pairs.Length
+        if not paired then []
+        else
+            let places = List.zip (List.truncate pairs.Length leftKnown) (List.truncate pairs.Length rightKnown)
+            let together =
+                places
+                |> List.forall (fun (l, r) ->
+                    pairs |> List.contains (l.Column, r.Column)
+                    && l.Descending = r.Descending
+                    && (l.NullsLast.IsNone || r.NullsLast.IsNone || l.NullsLast = r.NullsLast))
+                // Every pair at a place of its own: an order that names a column twice orders the rows by fewer pairs.
+                && (places |> List.distinctBy (fun (l, _) -> l.Column)).Length = pairs.Length
+            if not together then []
+            else
+                [ for l, r in places ->
+                    { Left = l.Column; Right = r.Column; Descending = l.Descending; NullsLast = (if l.NullsLast.IsSome then l.NullsLast else r.NullsLast) } ]
 
     let rec private windowsOf (expr: ScalarExpr) : (ScalarExpr list * SortOrder list) list =
         let inner = ScalarExprOps.children expr |> List.collect windowsOf
@@ -367,22 +400,12 @@ module internal KnownOrder =
                     match columnsOf leftOn, columnsOf rightOn with
                     | Some leftKeys, Some rightKeys ->
                         add "joins on columns"
-                        let pairs = List.zip leftKeys rightKeys |> List.distinct
                         let leftKnown, rightKnown = order left, order right
                         let leftLeads = leadsWith (Set.ofList leftKeys) leftKnown
                         let rightLeads = leadsWith (Set.ofList rightKeys) rightKnown
                         // Both sides in the same order of the same pairs of keys: what a merge reads. (A column paired
                         // with two of the other side is left out.)
-                        let together =
-                            leftLeads
-                            && rightLeads
-                            && (Set.ofList leftKeys).Count = pairs.Length
-                            && (Set.ofList rightKeys).Count = pairs.Length
-                            && List.zip (List.truncate pairs.Length leftKnown) (List.truncate pairs.Length rightKnown)
-                               |> List.forall (fun (l, r) ->
-                                   pairs |> List.contains (l.Column, r.Column)
-                                   && l.Descending = r.Descending
-                                   && (l.NullsLast.IsNone || r.NullsLast.IsNone || l.NullsLast = r.NullsLast))
+                        let together = not (mergeKeys leftKeys rightKeys leftKnown rightKnown).IsEmpty
                         if together then add "joins with both inputs in key order"
                         elif leftLeads && rightLeads then add "joins with both inputs in key orders that differ"
                         elif leftLeads then add "joins with the left in key order alone"
