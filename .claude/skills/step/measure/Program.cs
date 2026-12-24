@@ -301,6 +301,95 @@ else if (args[1] is "ord")
         Timed($"ord file: rows, {what}, order checked", files, Of(scan, columns), false, [0]);
     }
 }
+else if (args[1] is "mj")
+{
+    // A join of two tables whose files say the order of their rows by the join's key: lineitem and orders as TPCH_DATA has them (both by
+    // the order key), each written again with that order declared. One optimized plan, hashed and merged (EngineOptions.Merge alone
+    // differs), from the files and from memory, the tables trusted; then the merged join with the order checked. A count and a sum of
+    // each side: no result is written. The peak is what the ledger saw of one run.
+    string tpch = Environment.GetEnvironmentVariable("TPCH_DATA");
+    // (lineitem as `time ord` writes it, so that either may come first.)
+    string Sorted(string table, params string[] keys)
+    {
+        string to = Path.Combine(data, $"{table}-sorted.parquet");
+        if (File.Exists(to)) return to;
+        using ParquetFile file = ParquetFile.Open(Path.Combine(tpch, $"{table}.parquet"));
+        using ParquetReader reader = file.OpenReader();
+        List<RecordBatch> rows = [.. reader.ReadBatches()];
+        ParquetWriter.Write(to, rows[0].Schema, rows, new ParquetWriteOptions { SortingColumns = [.. keys.Select(static k => new ParquetSortingColumn(k))], VerifySortingColumns = true });
+        rows.ForEach(static b => b.Dispose());
+        return to;
+    }
+    List<RecordBatch> Rows(IBatchSource source, params string[] columns)
+    {
+        var scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema);
+        using var s = CompiledQuery.Create(P(scan, [.. columns.Select(c => (c, C(c)))]), [SourceBinding.NewTable(source)], new(Threads: 8)).Execute();
+        List<RecordBatch> all = [];
+        while (s.ReadNextRecordBatch() is { } b) all.Add(b);
+        return all;
+    }
+    string lineitem = Sorted("lineitem", "l_orderkey", "l_linenumber"), orders = Sorted("orders", "o_orderkey");
+    IBatchSource Files(string path, DeclaredOrder declared) => Kaminari.Inazuma.Files.ParquetBatchSource.Open(path, declaredOrder: declared);
+    IBatchSource lf = Files(lineitem, DeclaredOrder.Trust), of = Files(orders, DeclaredOrder.Trust);
+    Kaminari.Sazanami.Ordering.SortKey asFile = new(false, !((Kaminari.Samidare.IR.ISourceOrdering)lf).RowOrder.Head.NullsLast.Value);
+    List<RecordBatch> lrows = Rows(lf, "l_orderkey", "l_partkey"), orows = Rows(of, "o_orderkey", "o_custkey");
+    IBatchSource Memory(string name, List<RecordBatch> rows, string key, DeclaredOrder declared) => new MemoryBatchSource(name, rows[0].Schema, rows, [(key, asFile)], declared);
+    long n = lrows.Sum(static b => (long)b.Length);
+    void Time(string name, string o, CompiledQuery q)
+    {
+        if (args.Length > 2 && !name.Contains(args[2])) return;
+        string Read()
+        {
+            using var s = q.Execute(); string said = "";
+            while (s.ReadNextRecordBatch() is { } b) using (b) said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array a => a.GetValue(0).ToString(), UInt32Array a => a.GetValue(0).ToString(), UInt64Array a => a.GetValue(0).ToString(), Decimal128Array a => a.GetString(0), var a => a.Data.DataType.Name }));
+            return said;
+        }
+        string said = Read();
+        var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 1.2) Read();
+        List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); Read(); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+        ts.Sort(); double m = ts[ts.Count / 2];
+        Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes; Read(); long peak = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before;
+        Console.WriteLine($"{name,-44} T{o,-3} {m,8:F2} ms {m * 1e6 / n,7:F2} ns/row  peak {peak / 1048576.0,7:F1} MB  joins merged: {q.Merged}  {said}");
+    }
+    foreach (var (where, left, right, checkedLeft, checkedRight) in ((string, IBatchSource, IBatchSource, IBatchSource, IBatchSource)[])[
+        ("file", lf, of, Files(lineitem, DeclaredOrder.Check), Files(orders, DeclaredOrder.Check)),
+        ("memory", Memory("lineitem", lrows, "l_orderkey", DeclaredOrder.Trust), Memory("orders", orows, "o_orderkey", DeclaredOrder.Trust), Memory("lineitem", lrows, "l_orderkey", DeclaredOrder.Check), Memory("orders", orows, "o_orderkey", DeclaredOrder.Check))])
+    {
+        SourceBinding[] sources = [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], checking = [SourceBinding.NewTable(checkedLeft), SourceBinding.NewTable(checkedRight)];
+        LogicalPlan Scan(int slot, IBatchSource s, params string[] columns) => P(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), s.Schema), [.. columns.Select(c => (c, C(c)))]);
+        LogicalPlan join = LogicalPlan.NewJoin(Scan(0, left, "l_orderkey", "l_partkey"), Scan(1, right, "o_orderkey", "o_custkey"), ListModule.OfArray([C("l_orderkey")]), ListModule.OfArray([C("o_orderkey")]), JoinKind.Inner, null, JoinKeyCoalescing.Default, false, false);
+        LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, sources, P(join, ("n", A(AggKind.Len, null)), ("a", A(AggKind.Sum, C("l_partkey"))), ("b", A(AggKind.Sum, C("o_custkey")))));
+        if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
+        foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+        {
+            EngineOptions options = new(Threads: int.Parse(o));
+            Time($"mj {where}: hashed", o, CompiledQuery.Create(plan, sources, options));
+            Thread.Sleep(300);
+            Time($"mj {where}: merged", o, CompiledQuery.Create(plan, sources, options with { Merge = true }));
+            Time($"mj {where}: merged, order checked", o, CompiledQuery.Create(plan, checking, options with { Merge = true }));
+        }
+    }
+}
+else if (args[1] is "big")
+{
+    // Tables made as they are read, far larger than memory may hold: ROWS left rows (two a key) joined with half as many right ones (a
+    // row a key), a count and a sum of each side; MERGE=1 merged, else hashed. Once, not timed again: run under a small MEM (run.sh).
+    long rows = long.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "100000000");
+    bool merge = Environment.GetEnvironmentVariable("MERGE") == "1";
+    Made left = new("left", rows, 2), right = new("right", rows / 2, 1);
+    SourceBinding[] sources = [SourceBinding.NewTable(left), SourceBinding.NewTable(right)];
+    LogicalPlan Scan(int slot, string v) => P(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), left.Schema), ("k", C("k")), (v, C("v")));
+    LogicalPlan join = LogicalPlan.NewJoin(Scan(0, "a"), P(Scan(1, "b"), ("rk", C("k")), ("b", C("b"))), ListModule.OfArray([C("k")]), ListModule.OfArray([C("rk")]), JoinKind.Inner, null, JoinKeyCoalescing.Default, false, false);
+    LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, sources, P(join, ("n", A(AggKind.Len, null)), ("a", A(AggKind.Sum, C("a"))), ("b", A(AggKind.Sum, C("b")))));
+    foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "16").Split(','))
+    {
+        CompiledQuery q = CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o), Merge: merge));
+        Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
+        var w = Stopwatch.StartNew(); string said = "";
+        using (var s = q.Execute()) while (s.ReadNextRecordBatch() is { } b) using (b) said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array a => a.GetValue(0).ToString(), UInt32Array a => a.GetValue(0).ToString(), UInt64Array a => a.GetValue(0).ToString(), Decimal128Array a => a.GetString(0), var a => a.Data.DataType.Name }));
+        Console.WriteLine($"big: {rows} x {rows / 2} rows {(merge ? "merged" : "hashed")} T{o,-3} {w.Elapsed.TotalSeconds,7:F2} s  peak {(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before) / 1048576.0,8:F1} MB  joins merged: {q.Merged}  {said}");
+    }
+}
 else if (args[1] is "li")
 {
     var bs = Load("li.arrow"); long n = bs.Sum(static b => (long)b.Length); MemoryBatchSource src = new("li", bs[0].Schema, bs);
@@ -515,3 +604,47 @@ sealed class Backend : IQueryBackend
     public FSharpOption<ILogicalTableSource> TryBindExternalSource(object value) => null;
     public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);
 }
+
+/// <summary>A table of (k, v) made as it is read, in the order of k: <paramref name="each"/> rows of every key from 0 on, v the row's number.</summary>
+sealed class Made(string name, long rows, int each) : IBatchSource, ISourceStatistics, ISourceOrdering
+{
+    private static readonly Schema s_schema = new([new Field("k", Apache.Arrow.Types.Int64Type.Default, true), new Field("v", Apache.Arrow.Types.Int64Type.Default, true)], null);
+
+    public string Name => name;
+
+    public LogicalSchema Schema { get; } = new(ListModule.OfSeq(s_schema.FieldsList.Select(static f => new LogicalField(f.Name, LogicalType.NewArrow(f.DataType), f.IsNullable))));
+
+    public FSharpOption<long> EstimatedRows => FSharpOption<long>.Some(rows);
+
+    public FSharpList<ColumnOrder> RowOrder => ListModule.OfArray([new ColumnOrder("k", false, FSharpValueOption<bool>.Some(true))]);
+
+    public IBatchStream Open(IReadOnlyList<int> columns) => new Batches(new Schema([.. columns.Select(static c => s_schema.FieldsList[c])], null), [.. columns], rows, each);
+
+    private sealed class Batches(Schema schema, int[] columns, long rows, int each) : IBatchStream
+    {
+        private long _next;
+
+        public Schema Schema => schema;
+
+        public ValueTask<RecordBatch> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+        public RecordBatch ReadNextRecordBatch(CancellationToken cancellationToken = default)
+        {
+            if (_next >= rows) return null;
+            int length = (int)Math.Min(65536, rows - _next);
+            var arrays = new IArrowArray[columns.Length];
+            for (int c = 0; c < arrays.Length; c++)
+            {
+                Int64Array.Builder values = new();
+                values.Reserve(length);
+                for (long row = _next; row < _next + length; row++) values.Append(columns[c] == 0 ? row / each : row);
+                arrays[c] = values.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+            }
+            _next += length;
+            return new(schema, arrays, length);
+        }
+
+        public void Dispose() { }
+    }
+}
+

@@ -8,6 +8,10 @@
 #                                  CONSUME=keep|sum|sizes: the result's batches held to the end, a column of each added up, or their
 #                                  sizes printed (unset: dropped as they come); ROW_GROUPS=<rows>: the table written again in row
 #                                  groups of that size and read; FILE=<path>: another Parquet file read (the cases of rows alone)
+#   run.sh time mj [name]          lineitem joined with orders by the order key, both files saying that order: hashed and merged
+#                                  (one plan; EngineOptions.Merge alone differs), from the files and from memory, with the ledger's peak
+#   run.sh time big                 tables made as they are read, ROWS left rows joined with half as many right ones, once: MERGE=1 merged,
+#                                  else hashed; MEM=<limit> the memory the run may take (1G: the hashed join of 100M rows is killed)
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
@@ -31,7 +35,7 @@ python=${BENCH_PYTHON:-$HOME/.cache/seseragi/polars22-venv/bin/python}
 export TPCH_DATA=${TPCH_DATA:-$repo/Polars.Benchmarks/Data/tpch-sf1}
 mkdir -p "$work/data" "$work/src"
 aot=aot${ISA:+-$ISA}
-limited() { systemd-run --user --scope -q -p MemoryMax=12G "$@"; }
+limited() { systemd-run --user --scope -q -p MemoryMax="${MEM:-12G}" -p MemorySwapMax=0 "$@"; }
 pin=(); [ -n "${CPUS:-}" ] && pin=(taskset -c "$CPUS")
 command=${1:-}; shift || true
 case "$command" in
@@ -62,5 +66,5 @@ case "$command" in
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
-    *) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 2 ;;
+    *) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d'; exit 2 ;;
 esac

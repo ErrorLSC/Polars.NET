@@ -50,6 +50,16 @@ if os.path.exists(D+"lineitem-sorted.parquet"):
    (f"ord {w}: sort by l_orderkey, first 10 of 4 columns",x.sort("l_orderkey",maintain_order=True).select(four).head(10)),
    (f"ord {w}: sorted l_orderkey, 4 columns",x.set_sorted("l_orderkey").sort("l_orderkey",maintain_order=True).select(four))]
  sorts+=[("ord file: rows, 4 columns",LF.select(four)),("ord file: rows, 2 other columns",LF.select(two))]
+# lineitem joined with orders by the order key, both in that order (run.sh time mj writes the files). Polars merges frames whose key is
+# flagged sorted, on the streaming engine; what it does of files is its own (the plan's nodes are printed once).
+if os.path.exists(D+"orders-sorted.parquet") and os.path.exists(D+"lineitem-sorted.parquet"):
+ mj=lambda l,o:l.join(o,left_on="l_orderkey",right_on="o_orderkey").select(pl.len(),c("l_partkey").sum(),c("o_custkey").sum())
+ lf,of=(pl.scan_parquet(D+f+"-sorted.parquet").select(k) for f,k in(("lineitem",["l_orderkey","l_partkey"]),("orders",["o_orderkey","o_custkey"])))
+ lm,om=lf.collect(),of.collect(); plain=lambda f,k:f.select(c(k)+0,pl.exclude(k)).lazy()
+ joins=[("mj file",mj(lf,of)),("mj memory: flagged sorted",mj(lm.lazy().set_sorted("l_orderkey"),om.lazy().set_sorted("o_orderkey"))),("mj memory: not flagged",mj(plain(lm,"l_orderkey"),plain(om,"o_orderkey")))]
+ if len(sys.argv)>2 and sys.argv[2].startswith("mj"):
+  for n,q in joins: print(f"{n:52} merge-join nodes: {q.show_graph(engine='streaming',plan_stage='physical',raw_output=True).count('merge-join')}")
+ sorts+=joins
 for n,q in sorts+[("Q1",q1),("Q6",q6)]+[(f"rows {m+1}% {w}",t.lazy().filter(c("sel")<=m).select(cs)) for m in (98,49,9,0) for w,cs in (("12 columns",pl.all()),("9 numbers",pl.exclude("s0","s1","s2")),("s0",c("s0")),("s2",c("s2")))]+[("group "+k,g(k)) for k in("sel","n0","i0","s0")]+picks+windows:
   if len(sys.argv)>2 and sys.argv[2] not in n: continue
   for e in("in-memory","streaming"):
