@@ -104,7 +104,7 @@ if (args[1] is "tpch")
 else if (args[1] is "ord")
 {
     // A table whose file says the order of its rows: lineitem as TPCH_DATA has it (by l_orderkey), written again with that order declared,
-    // the writer checking it. Each plan with its Sort (the optimizer not told of the order) and without (the source read with the order checked),
+    // the writer checking it. Each plan with its Sort (the optimizer not told of the order) and without (the source read with the order checked, or trusted),
     // from the file and from memory; then what the check alone costs a read, the key among the columns read or not.
     string sorted = Path.Combine(data, "lineitem-sorted.parquet");
     List<RecordBatch> bs;
@@ -112,8 +112,9 @@ else if (args[1] is "ord")
     using (ParquetReader reader = file.OpenReader()) bs = [.. reader.ReadBatches()];
     if (!File.Exists(sorted)) ParquetWriter.Write(sorted, bs[0].Schema, bs, new ParquetWriteOptions { SortingColumns = [new ParquetSortingColumn("l_orderkey"), new ParquetSortingColumn("l_linenumber")], VerifySortingColumns = true });
     long n = bs.Sum(static b => (long)b.Length);
-    var files = Kaminari.Inazuma.Files.ParquetBatchSource.Open(sorted);
-    MemoryBatchSource silent = new("lineitem", bs[0].Schema, bs), saying = new("lineitem", bs[0].Schema, bs, [("l_orderkey", new Kaminari.Sazanami.Ordering.SortKey())]);
+    var files = Kaminari.Inazuma.Files.ParquetBatchSource.Open(sorted, declaredOrder: DeclaredOrder.Check);
+    var trusting = Kaminari.Inazuma.Files.ParquetBatchSource.Open(sorted); // as a table is unless said otherwise
+    MemoryBatchSource silent = new("lineitem", bs[0].Schema, bs), saying = new("lineitem", bs[0].Schema, bs, [("l_orderkey", new Kaminari.Sazanami.Ordering.SortKey())], DeclaredOrder.Check);
     Console.WriteLine($"the file says: {string.Join(", ", files.RowOrder.Select(static o => o.Column))}");
     var scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), files.Schema);
     string[] four = ["l_orderkey", "l_partkey", "l_extendedprice", "l_shipdate"], others = ["l_partkey", "l_extendedprice"];
@@ -138,6 +139,7 @@ else if (args[1] is "ord")
         {
             Timed($"ord {where}: sort by l_orderkey, {what}", quiet, plan, false);
             Timed($"ord {where}: in order of l_orderkey, {what}", said, plan, true);
+            if (where == "file") Timed($"ord file: trusted order of l_orderkey, {what}", trusting, plan, true);
         }
     }
     foreach (var (what, columns) in ((string, string[])[])[("4 columns", four), ("2 other columns", others)])
