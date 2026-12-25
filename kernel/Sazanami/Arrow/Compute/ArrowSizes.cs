@@ -29,6 +29,41 @@ internal static class ArrowSizes
         return bytes;
     }
 
+    /// <summary>
+    /// The logical bytes of a batch's rows, about: as <see cref="LogicalBytes(RecordBatch)"/>, but the long values of a column of
+    /// views are those of some rows spread over it (<see cref="SampledViews"/>, where it has more), times the rows between them (a
+    /// null row's view counts nothing, whatever it holds). For whoever counts what is held ahead, batch after batch, on a thread that
+    /// has other work.
+    /// </summary>
+    public static long AboutBytes(RecordBatch batch)
+    {
+        long bytes = 0;
+        for (int c = 0; c < batch.ColumnCount; c++)
+        {
+            ArrayData data = batch.Column(c).Data;
+            if (data.DataType is not (StringViewType or BinaryViewType) || data.Length <= SampledViews)
+            {
+                bytes += LogicalBytes(data, 0, data.Length);
+                continue;
+            }
+            ReadOnlySpan<int> words = Cast<int>(data.Buffers[1]).Slice(data.Offset * 4, data.Length * 4);
+            // One row of each stretch, at a place that differs from stretch to stretch: rows at even distances would all be the short ones of values that alternate.
+            int step = data.Length / SampledViews;
+            ReadOnlySpan<byte> valid = data.NullCount != 0 && data.Buffers[0] is { IsEmpty: false } bitmap ? bitmap.Span : default;
+            long lengths = 0;
+            for (int k = 0; k < SampledViews; k++)
+            {
+                int row = k * step + (int)((uint)k * 2654435761u % (uint)step), size = words[4 * row];
+                if (size > 12 && (valid.IsEmpty || Bits.Get(valid, data.Offset + row))) lengths += size;
+            }
+            bytes += 16L * data.Length + (long)((double)lengths / SampledViews * data.Length);
+        }
+        return bytes;
+    }
+
+    /// <summary>The rows of a column of views <see cref="AboutBytes"/> looks at for the lengths of long values.</summary>
+    internal const int SampledViews = 256;
+
     /// <summary>The logical bytes of rows <paramref name="offset"/> .. +<paramref name="length"/> of a batch.</summary>
     public static long LogicalBytes(RecordBatch batch, int offset, int length)
     {

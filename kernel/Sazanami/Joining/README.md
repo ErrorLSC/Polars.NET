@@ -17,6 +17,7 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 | The pairs of rows (left, right) of two sides sorted by the keys, a buffer at a time | `MergePairs.Next`, with a `MergeKeys` per batch and one `MergeState` per join |
 | The left rows that are left once the right side has ended | `MergePairs.Rest` |
 | How far a run of equal keys goes on in the next batch | `MergeKeys.EqualPrefix` |
+| The first row of a batch that does not sort before a row of the other side, by halving (where a batch may be entered: the one search of the merge) | `MergeKeys.Reach` |
 | Where the rows of a key end, from any row on (rows that come group after group, grouped as they come): the first rows compared one by one, a run that goes on by its neighbouring pairs, many at a time | `MergeKeys.RunEnd` |
 | Which rows of a batch start a run of equal keys, a bit a row (the groups of rows that come group after group) | `MergeKeys.RunStarts`; `MergeKeys.TiesAtOnce` says whether every key is compared many rows at a time |
 
@@ -42,11 +43,16 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
   before the right row has no match; a right row that sorts before the left row is passed; at a tie the right rows of
   that key (a run) are paired with every left row of it. Pairs come in the order of the left rows, each row's matches in
   the order of the right rows. Inner, left, semi and anti joins are one loop: they differ in what is written.
-* **Nothing leans on the order.** No search, no skipping by steps: rows that are not in the order they are said to have
+* **The loop leans on no order.** No search, no skipping by steps: rows that are not in the order they are said to have
   give wrong pairs, never a read outside a batch, and every call moves a row on or stops with a reason. Keep it so:
-  whether the order is checked is the source's setting, not the merge's.
+  whether the order is checked is the source's setting, not the merge's. The one search is apart, and the caller's to use:
+  `MergeKeys.Reach` halves the rows of a batch for the first that does not sort before a row; among rows out of order it
+  gives some row of the batch, in as many steps.
+* **The keys of a batch are read by many threads at once** (compared, their runs' ends found): nothing of them is written
+  after they are made.
 * **Keys are compared by `Ordering/ArrowOrder`** (the columns made once per batch), and tie as they sort. One ascending
-  key of 32 or 64 bit whole numbers without nulls is compared as plain numbers, up to the next run of several rows.
+  key of 32 or 64 bit whole numbers without nulls is compared as plain numbers, runs of several right rows too: up to a
+  run that may go on behind the window, or that has more rows than the buffers have room for.
 * **With nulls not equal** a left row with a null at any key has no match, whatever it ties with, and only the left row
   moves on: a null of a later key lies inside its group, not at an end of the side.
 * **A run at the end of a window** that more rows may follow is reported, not paired (`RunAtEnd`): the caller copies it

@@ -173,6 +173,25 @@ internal sealed class MergeKeys
         return 0;
     }
 
+    /// <summary>
+    /// The first row from <paramref name="from"/> on that does not sort before row <paramref name="row"/> of <paramref name="other"/>
+    /// in <paramref name="order"/>; <see cref="Length"/> when every one does. Found by halving the rows, so it leans on their
+    /// order, unlike all else here: where they are not in it, it is some row from <paramref name="from"/> to <see cref="Length"/>,
+    /// never one outside, and found in as many steps.
+    /// </summary>
+    internal int Reach(int from, MergeKeys other, int row, SortKey[] order)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)from, (uint)Length, nameof(from));
+        int low = from, high = Length;
+        while (low < high)
+        {
+            int middle = (int)(((uint)low + (uint)high) >> 1);
+            if (Compare(middle, other, row, order) < 0) low = middle + 1;
+            else high = middle;
+        }
+        return low;
+    }
+
     /// <summary>Whether row <paramref name="a"/> ties with row <paramref name="b"/> of <paramref name="other"/> at every key (a null with a null).</summary>
     internal bool Ties(int a, MergeKeys other, int b)
     {
@@ -416,14 +435,17 @@ internal sealed class MergePairs
             throw new ArgumentException("The state is not of this left batch and right window (NextLeft, NextRight).", nameof(state));
         bool nullRule = !_nullsEqual && left.MayBeNull;
         bool plain = !wholeRun && _ascending && left.Width != 0 && left.Width == right.Width;
+        // (Taken once a call: a batch's values are found through its array each time they are asked for.)
+        ReadOnlySpan<int> left4 = plain && left.Width == 4 ? left.Numbers<int>() : default, right4 = plain && left.Width == 4 ? right.Numbers<int>() : default;
+        ReadOnlySpan<long> left8 = plain && left.Width == 8 ? left.Numbers<long>() : default, right8 = plain && left.Width == 8 ? right.Numbers<long>() : default;
         MergeStop stop;
         while (true)
         {
-            // Plain numbers go on by themselves up to the next run of several rows; the step below takes that.
+            // Plain numbers go on by themselves, up to a run that may go on behind the window or has no room in the buffers; the step below takes that.
             if (plain && end == 0 && paired == 0)
             {
-                if (left.Width == 4) Plain(left.Numbers<int>(), right.Numbers<int>(), _kind, moreRight, ref l, ref r, lefts, rights, ref n);
-                else Plain(left.Numbers<long>(), right.Numbers<long>(), _kind, moreRight, ref l, ref r, lefts, rights, ref n);
+                if (left.Width == 4) Plain(left4, right4, _kind, moreRight, ref l, ref r, lefts, rights, ref n);
+                else Plain(left8, right8, _kind, moreRight, ref l, ref r, lefts, rights, ref n);
             }
             if (l == leftRows)
             {
@@ -566,9 +588,9 @@ internal sealed class MergePairs
     }
 
     /// <summary>
-    /// The merge over one ascending key of plain numbers without nulls, as long as a tie is with one right row that no
-    /// equal row follows: it stops in front of a run of several rows, or of one at the window's end that may go on, and at
-    /// the end of a side or of the buffers. A loop of branches on purpose: measured faster than one without.
+    /// The merge over one ascending key of plain numbers without nulls, as long as each left row's pairs have room: it
+    /// stops in front of a run at the window's end that may go on, of one whose rows are more than the buffers have room
+    /// for, and at the end of a side or of the buffers. A loop of branches on purpose: measured faster than one without.
     /// </summary>
     private static void Plain<T>(ReadOnlySpan<T> leftKeys, ReadOnlySpan<T> rightKeys, MergeKind kind, bool moreRight, ref int left, ref int right,
         Span<int> lefts, Span<int> rights, ref int count)
@@ -596,7 +618,30 @@ internal sealed class MergePairs
                 else
                 {
                     int next = r + 1;
-                    if (next == rightKeys.Length ? moreRight : rightKeys[next] == b) break;
+                    if (next < rightKeys.Length && rightKeys[next] == b)
+                    {
+                        // Several right rows of the key: each left row of it with all of them, as long as they have room. The right row
+                        // stays the first of them, for the left rows of the key in the batch that follows.
+                        int end = next + 1;
+                        while (end < rightKeys.Length && rightKeys[end] == b) end++;
+                        int run = end - r;
+                        if (end == rightKeys.Length && moreRight || run > lefts.Length - n) break;
+                        do
+                        {
+                            for (int i = 0; i < run; i++)
+                            {
+                                lefts[n + i] = l;
+                                rights[n + i] = r + i;
+                            }
+                            n += run;
+                            l++;
+                        }
+                        while (l < leftKeys.Length && run <= lefts.Length - n && leftKeys[l] == b);
+                        // (More left rows of the key than room: the next look finds the run again, and leaves it to the step that stops inside one.)
+                        if (l < leftKeys.Length && leftKeys[l] == b) break;
+                        continue;
+                    }
+                    if (next == rightKeys.Length && moreRight) break;
                     // The one right row is that of every left row of the key: they follow each other, and need no other look.
                     do
                     {

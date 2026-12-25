@@ -94,8 +94,10 @@ once per pair of types; `Convert(array)` then applies it to every array.
 ## Smaller kernels
 
 * **`ArrowSizes.LogicalBytes`** counts what a compact copy of just the rows would take, the same for a slice as for its
-  copy: for sizing work by rows (segments, row groups, files). **`RetainedBytes`** counts every buffer the batches
-  keep alive once, however many arrays share it: for memory budgets.
+  copy: for sizing work by rows (segments, row groups, files). **`AboutBytes`** is the same of a batch with the long
+  values of a column of views taken from some of its rows: for whoever counts what is held ahead, batch after batch, on
+  a thread that has other work. **`RetainedBytes`** counts every buffer the batches keep alive once, however many arrays
+  share it: for memory budgets.
 * **`ArrowNulls.NullWhereAncestorsNull`** returns the value itself when no ancestor nulls a valid slot (`owned` false);
   else a new array the caller disposes, keeping the value alive until then.
 * **`RowNumbers`** arrays are Int64 in native memory of their own. `Shift` adds in place: only to an array made here
