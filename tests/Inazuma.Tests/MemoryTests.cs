@@ -121,15 +121,21 @@ public sealed class MemoryTests
     /// <summary>
     /// The most a merged join of two <see cref="GeneratedRows"/> may hold, twice over: of each side the batch at hand and one read ahead;
     /// the pairs of two morsels a thread (two numbers a pair); where the sides have a step, the rows of a morsel a thread on each side,
-    /// copied; and the right rows of one key, which are put together, as they grow and whole. Nothing in it follows the rows of a table.
+    /// copied; and the right rows of one key, which are put together, as they grow and whole. With more threads than one, once more:
+    /// the bytes the items may hold ahead (<see cref="AheadBytes"/> for each thread here: the batches read and the pairs made of
+    /// them), and what the item begun last may hold beyond them (a left batch, two right ones). Nothing in it follows the rows of a table.
     /// </summary>
     private static long MergedAtMost(int threads, bool filtered, int run)
     {
         const long rowBytes = 2 * sizeof(long), pairBytes = 2 * sizeof(int);
         long sides = 2 * 2 * GeneratedRows.BatchRows * rowBytes, pairs = 2 * threads * s_joining.MorselRows * pairBytes;
         long steps = filtered ? 2 * threads * s_joining.MorselRows * rowBytes : 0;
-        return 2 * (sides + pairs + steps + 2 * run * rowBytes);
+        long ahead = threads == 1 ? 0 : threads * AheadBytes + 3 * GeneratedRows.BatchRows * rowBytes;
+        return 2 * (sides + pairs + steps + 2 * run * rowBytes) + ahead;
     }
+
+    /// <summary>What a merged join may hold ahead here, for each of its threads: a batch of a table.</summary>
+    private const long AheadBytes = GeneratedRows.BatchRows * 2 * sizeof(long);
 
     /// <summary>
     /// A join of two tables that come in the order of its key, merged, holds neither: 40 million rows joined with 20 million, a gigabyte
@@ -153,14 +159,16 @@ public sealed class MemoryTests
         if (run == 0) return;
         // The rows of one key are held, copied: they are in the most held, and they are what it has more than the same join without them.
         Assert.True(held >= run * rowBytes, $"{held} bytes were held, with {run} rows of one key of {rowBytes} bytes each");
-        long more = held - Held(0, out _);
-        Assert.InRange(more, run * rowBytes / 2, 4 * run * rowBytes);
+        // (With items, the same join without those rows may hold what is allowed ahead while it is read, and the join with them holds
+        // little of that while the reading thread pairs the rows of the one key alone: by so much the difference may be less.)
+        long more = held - Held(0, out _), ahead = threads == 1 ? 0 : threads * AheadBytes + 3 * GeneratedRows.BatchRows * rowBytes;
+        Assert.InRange(more, run * rowBytes / 2 - ahead, 4 * run * rowBytes);
 
         // The most held while the join of two tables made anew is read, with so many right rows of one key; and the bytes the tables made.
         long Held(int ofOneKey, out long read)
         {
             GeneratedRows left = new("left", leftRows, perKey: 2, checks: checks), right = new("right", leftRows / 2, perKey: 1, ofOneKey, checks);
-            CompiledQuery query = CompiledQuery.Create(Summed(left, right, filtered), [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], s_joining with { Threads = threads, Merge = true });
+            CompiledQuery query = CompiledQuery.Create(Summed(left, right, filtered), [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], s_joining with { Threads = threads, Merge = true, AheadBytes = threads * AheadBytes });
             Assert.Equal(1, query.Merged);
             Assert.Equal([0, 1], query.LeansOn);
             NativeMemoryLedger.ResetPeak();
@@ -178,7 +186,7 @@ public sealed class MemoryTests
 
     /// <summary>
     /// The same join of the same tables, hashed, holds the side it builds its table of: 16 bytes a row of the 20 million for their columns
-    /// alone, which is two hundred times what the merged join may hold.
+    /// alone, which is a hundred times what the merged join may hold.
     /// </summary>
     [Fact]
     public void TheSameJoinHashed_HoldsTheSideItBuilds()
@@ -195,7 +203,7 @@ public sealed class MemoryTests
         long held = NativeMemoryLedger.Peak - before;
         Assert.Equal(Expected(left, right), (rows.Single()[0], rows.Single()[1], rows.Single()[2]));
         Assert.True(held >= 2 * sizeof(long) * right.Rows, $"the hashed join held {held} bytes");
-        Assert.True(held >= 200 * MergedAtMost(4, false, 0), $"the hashed join held {held} bytes, the merged one may hold {MergedAtMost(4, false, 0)}");
+        Assert.True(held >= 100 * MergedAtMost(4, false, 0), $"the hashed join held {held} bytes, the merged one may hold {MergedAtMost(4, false, 0)}");
     }
 
     /// <summary>The rows of the join of the two tables by their keys, counted, and the values of each side summed.</summary>

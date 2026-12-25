@@ -74,6 +74,7 @@ public partial class MergeJoinTests
     {
         var (from, to) = Environment.GetEnvironmentVariable("INAZUMA_MERGE_ROUNDS")?.Split('-') is [var a, var b] ? (int.Parse(a), int.Parse(b)) : (0, 300);
         long pairs = 0;
+        MergingWatch watch = new();
         for (int round = from; round < to; round++)
         {
             Random random = new(53000000 + round);
@@ -106,7 +107,9 @@ public partial class MergeJoinTests
                         break;
                 }
                 int block = 64 << random.Next(3);
-                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192);
+                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192,
+                    // Items ahead also for one thread; hardly a byte to hold ahead (a left batch whose right rows are in more than one batch is then the reading thread's), some, or more than there is.
+                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }) { Merging = watch };
                 List<string> hashed = Rows(plan, [left, right], options with { Merge = false }, 0), merged = Rows(plan, [left, right], options with { Merge = true }, 1);
                 if (!ordered)
                 {
@@ -126,7 +129,10 @@ public partial class MergeJoinTests
                 foreach (RecordBatch batch in rightBatches) batch.Dispose();
             }
         }
-        if (to - from >= 300) Assert.True(pairs > 30_000, $"only {pairs} rows were compared");
+        if (to - from < 300) return;
+        Assert.True(pairs > 30_000, $"only {pairs} rows were compared");
+        // No way of pairing that the rounds do not take: items, left batches the reading thread pairs alone, items gone on with.
+        Assert.True(watch.Items >= (to - from) / 2 && watch.Alone >= (to - from) / 20 && watch.Continued >= (to - from) / 20, $"{watch.Items} items, {watch.Alone} times alone, {watch.Continued} gone on with");
     }
 
     private static readonly string[] s_integers = ["S", "I", "U", "L"];
@@ -140,6 +146,7 @@ public partial class MergeJoinTests
     public void MergedChainsOfJoins_GiveWhatHashedOnesGive()
     {
         var (from, to) = Environment.GetEnvironmentVariable("INAZUMA_MERGE_ROUNDS")?.Split('-') is [var a, var b] ? (int.Parse(a), int.Parse(b)) : (0, 150);
+        MergingWatch watch = new();
         long rows = 0, byRight = 0;
         int chains = 0;
         for (int round = from; round < to; round++)
@@ -174,7 +181,9 @@ public partial class MergeJoinTests
                 // The first join's rows come by the first table's key, and by the second one's where every row has it equal to that one.
                 int expected = !right || lower.IsInner && !lowerNullsEqual ? 2 : 1;
                 int block = 64 << random.Next(3);
-                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192);
+                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192,
+                    // Items ahead also for one thread; hardly a byte to hold ahead (a left batch whose right rows are in more than one batch is then the reading thread's), some, or more than there is.
+                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }) { Merging = watch };
                 List<string> hashed = Rows(plan, sources, options with { Merge = false }, 0), merged = Rows(plan, sources, options with { Merge = true }, expected, expected == 2 ? [0, 1, 2] : [0, 1]);
                 if (!(lowerOrdered && upperOrdered))
                 {

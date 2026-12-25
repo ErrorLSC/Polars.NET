@@ -156,6 +156,26 @@ public partial class MergeJoinTests
         Assert.InRange(Rows(Joined(JoinKind.Inner), trusted, s_small with { Merge = true }, 1, [0, 1]).Count, 0, 401 * 401);
     }
 
+    /// <summary>
+    /// The check is made of the side whose table asks for it, and of no other: with one side alone checked, and that one out of
+    /// order, the join fails naming it, whichever side it is. (The other side's table says its order and asks for no check: were
+    /// the check made of that one, its rows in order would pass it and the join would end with whatever rows.)
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OneSideAloneCheckedAndOutOfOrder_FailsTheJoinNamingThatSide(bool leftLies)
+    {
+        using Made made = new();
+        Saying Table(bool lies, string name) => new(made.Of(Pairs(40, !lies), 7, name: name), ListModule.OfArray([new ColumnOrder("I", false, Microsoft.FSharp.Core.FSharpValueOption<bool>.Some(true))]), checks: lies);
+        IBatchSource[] sources = [Table(leftLies, "left"), Table(!leftLies, "right")];
+        foreach (int threads in (int[])[1, 5])
+        {
+            InvalidDataException wrong = Assert.Throws<InvalidDataException>(() => Rows(Join(Scan(0), Scan(1), ["I"], JoinKind.Left), sources, s_small with { Threads = threads, Merge = true }, 1, [0, 1]));
+            Assert.StartsWith($"Row 11 of the {(leftLies ? "left" : "right")} side of a join sorts before the row above it by 'I' (key 1 of the join): 5 after 15", wrong.Message);
+        }
+    }
+
     /// <summary>The most rows a join can give of so many on each side.</summary>
     private static long AtMost(JoinKind kind, long left, long right) => kind.IsInner ? left * right : kind.IsLeft ? left * Math.Max(right, 1) : left;
 
@@ -209,7 +229,8 @@ public partial class MergeJoinTests
                 JoinKind kind = s_kinds[random.Next(4)];
                 LogicalPlan plan = Join(Scan(0), Scan(1), keys, kind, nullsEqual: random.Next(2) == 0, ordered: random.Next(3) > 0);
                 int block = 64 << random.Next(3);
-                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192, Merge: true);
+                EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192, Merge: true,
+                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 });
                 int rows = Rows(plan, [left, right], options, 1, [0, 1]).Count;
                 Assert.True(rows <= AtMost(kind, leftRows, rightRows), $"round {round}: {rows} rows of {leftRows} and {rightRows}, {kind}");
                 given += rows;
@@ -285,6 +306,7 @@ public partial class MergeJoinTests
     [InlineData("a key of floats cast to doubles", 0)]
     [InlineData("keys of decimals cast to another scale", 0)]
     [InlineData("an integer beside a decimal", 0)]
+    [InlineData("a decimal beside an integer", 0)]
     [InlineData("a key the order does not start with", 0)]
     [InlineData("keys paired crosswise", 0)]
     [InlineData("a key paired with two", 0)]
@@ -292,6 +314,7 @@ public partial class MergeJoinTests
     [InlineData("nulls last, nulls first", 0)]
     [InlineData("a table ignored", 0)]
     [InlineData("a subplan on both sides", 0)]
+    [InlineData("a subplan on the right side, read again elsewhere", 0)]
     [InlineData("a key's name on two columns of the left", 0)]
     [InlineData("a key's name on two columns of the right", 0)]
     // Merged.
@@ -334,6 +357,7 @@ public partial class MergeJoinTests
             "keys of decimals cast to another scale" => (JoinOn(Scan(0), Scan(1), [Cast("M", LogicalType.NewArrow(new Apache.Arrow.Types.Decimal128Type(38, 6)))], [Cast("M", LogicalType.NewArrow(new Apache.Arrow.Types.Decimal128Type(38, 6)))], JoinKind.Inner), [By("M", 1), By("M", 2)], [], true),
             // The engine's own cast of the integer to the decimal may make a null of a value: no order to merge by.
             "an integer beside a decimal" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, rightKeys: ["M"]), [By("I", 1), By("M", 2)], [], true),
+            "a decimal beside an integer" => (Join(Scan(0), Scan(1), ["M"], JoinKind.Inner, rightKeys: ["I"]), [By("M", 1), By("I", 2)], [], true),
             "keys of two types" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner, rightKeys: ["L"]), [By("I", 1), By("L", 2)], [0, 1], true),
             "a short beside an int" => (Join(Scan(0), Scan(1), ["S"], JoinKind.Left, rightKeys: ["I"]), [By("S", 1), By("I", 2)], [0, 1], true),
             "an unsigned beside a long" => (Join(Scan(0), Scan(1), ["U"], JoinKind.Inner, rightKeys: ["L"]), [By("U", 1), By("L", 2)], [0, 1], true),
@@ -347,6 +371,8 @@ public partial class MergeJoinTests
             "nulls last, nulls first" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), [ByI(1), ByI(2, nullsFirst: true)], [], true),
             "a table ignored" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), [ByI(1), ByI(2, declared: DeclaredOrder.Ignore)], [], true),
             "a subplan on both sides" => (Join(shared, shared, ["I"], JoinKind.Inner), [ByI(1)], [], true),
+            // The left side is a table of its own: the subplan on the right alone keeps the join from merging, as the union reads it too.
+            "a subplan on the right side, read again elsewhere" => (LogicalPlan.NewUnion(Join(Scan(1), shared, ["I"], JoinKind.Semi), shared, true), [ByI(1), ByI(2)], [], true),
             "a key's name on two columns of the left" => (Project(Join(TwoNamedT(0), Scan(1), ["T"], JoinKind.Inner), ("I", Col("I")), ("L", Col("L")), ("T_r", Col("T_r")), ("V", Col("V"))), [By("V", 1), By("T", 2)], [], true),
             "a key's name on two columns of the right" => (Project(Join(Scan(0), TwoNamedT(1), ["T"], JoinKind.Semi), ("I", Col("I")), ("L", Col("L")), ("T", Col("T")), ("V", Col("V"))), [By("T", 1), By("V", 2)], [], true),
             "one key" => (Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), [ByI(1), ByI(2)], [0, 1], true),

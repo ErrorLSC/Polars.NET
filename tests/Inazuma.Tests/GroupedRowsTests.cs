@@ -118,7 +118,9 @@ public sealed class GroupedRowsTests
                 if (!joined && random.Next(3) == 0) plan = LogicalOptimizer.optimizeComplete(false, false, [SourceBinding.NewTable(source)], plan);
                 int block = 64 << random.Next(3);
                 EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(3) switch { 0 => 1, 1 => 7, _ => 65536 },
-                    GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 }, RunRows: random.Next(3) switch { 0 => 1, 1 => 8, _ => 128 }, GroupAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }) { Watch = watch };
+                    GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 }, RunRows: random.Next(3) switch { 0 => 1, 1 => 8, _ => 128 }, GroupAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 },
+                    // Hardly a byte to hold ahead (an item is then begun when the one before it is read), some, or more than there is.
+                    AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }) { Watch = watch };
                 groups += Same(plan, [source], options, 1, ordered, [0]).Count;
             }
             catch (Exception e) when (e is not Xunit.Sdk.XunitException)

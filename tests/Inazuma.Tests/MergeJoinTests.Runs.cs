@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Binding;
@@ -6,6 +8,7 @@ using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Data.Building;
 using Microsoft.FSharp.Collections;
 using static Inazuma.Tests.MergeJoinTests;
 
@@ -71,6 +74,12 @@ public sealed class MergeJoinRunTests
 
     private static readonly EngineOptions s_merging = new(BlockRows: 256, MorselRows: 1024, BatchRows: 700, Merge: true);
 
+    /// <summary>
+    /// <see cref="s_merging"/> with so many threads; a negative number: with one thread that is given as many items ahead (no other
+    /// thread begins one: each is paired when its pairs are taken, or when the join is let go of with items not begun).
+    /// </summary>
+    private static EngineOptions Merging(int threads) => threads > 0 ? s_merging with { Threads = threads } : s_merging with { Threads = 1, MergeAhead = -threads };
+
     /// <summary>The rows of a table through a filter the table does not apply itself: the side then has steps, and threads, of its own.</summary>
     private static LogicalPlan Side(int slot, bool filtered) => filtered ? LogicalPlan.NewFilter(Scan(slot), ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col("L"))) : Scan(slot);
 
@@ -91,6 +100,8 @@ public sealed class MergeJoinRunTests
     [InlineData(5, true, false)]
     [InlineData(5, false, true)]
     [InlineData(5, true, true)]
+    [InlineData(-4, false, false)]
+    [InlineData(-4, true, true)]
     public void AMergedJoinLeftEarly_LeavesNothing(int threads, bool async, bool filtered)
     {
         long before = NativeMemoryOwner.Live;
@@ -102,7 +113,7 @@ public sealed class MergeJoinRunTests
             {
                 for (int taken = 0; taken < 5; taken++)
                 {
-                    CompiledQuery query = CompiledQuery.Create(Join(Side(0, filtered), Side(1, filtered), ["I"], kind), [.. sources.Select(SourceBinding.NewTable)], s_merging with { Threads = threads });
+                    CompiledQuery query = CompiledQuery.Create(Join(Side(0, filtered), Side(1, filtered), ["I"], kind), [.. sources.Select(SourceBinding.NewTable)], Merging(threads));
                     Assert.Equal(1, query.Merged);
                     using IBatchStream stream = query.Execute();
                     for (int t = 0; t < taken; t++) Read(stream, async)!.Dispose();
@@ -127,6 +138,9 @@ public sealed class MergeJoinRunTests
     [InlineData(1, true, 2)]
     [InlineData(5, false, 2)]
     [InlineData(5, true, 2)]
+    [InlineData(-4, false, 0)]
+    [InlineData(-4, true, 1)]
+    [InlineData(-4, false, 2)]
     public void AMergedJoinCancelled_EndsAndLeavesNothing(int threads, bool async, int cancelsIn)
     {
         long before = NativeMemoryOwner.Live;
@@ -143,7 +157,7 @@ public sealed class MergeJoinRunTests
                     token.ThrowIfCancellationRequested();
                 }
                 Hooked[] sources = [new(left, cancelsIn == 1 ? Cancel : null), new(right, cancelsIn == 2 ? Cancel : null)];
-                CompiledQuery query = CompiledQuery.Create(Join(Side(0, filtered), Side(1, filtered), ["I"], JoinKind.Left), [.. sources.Select(SourceBinding.NewTable)], s_merging with { Threads = threads });
+                CompiledQuery query = CompiledQuery.Create(Join(Side(0, filtered), Side(1, filtered), ["I"], JoinKind.Left), [.. sources.Select(SourceBinding.NewTable)], Merging(threads));
                 Assert.Equal(1, query.Merged);
                 using (IBatchStream stream = query.Execute())
                 {
@@ -183,6 +197,8 @@ public sealed class MergeJoinRunTests
     [InlineData(5, true, false, true)]
     [InlineData(5, false, true, true)]
     [InlineData(5, true, true, true)]
+    [InlineData(-4, false, false, true)]
+    [InlineData(-4, true, true, true)]
     public void ASideThatFails_FailsTheJoinAfterTheRowsBeforeIt(int threads, bool async, bool rightFails, bool keepsUnmatched)
     {
         long before = NativeMemoryOwner.Live;
@@ -192,7 +208,7 @@ public sealed class MergeJoinRunTests
             foreach (bool filtered in (bool[])[false, true])
             {
                 LogicalPlan plan = PlanTests.Project(Join(Side(0, filtered), Side(1, filtered), ["I"], keepsUnmatched ? JoinKind.Left : JoinKind.Inner), ("I", Col("I")), ("L", Col("L")), ("T", Col("T")), ("T_r", Col("T_r")));
-                EngineOptions options = s_merging with { Threads = threads };
+                EngineOptions options = Merging(threads);
                 List<string> all = [];
                 using (IBatchStream whole = CompiledQuery.Create(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], options).Execute())
                 {
@@ -228,6 +244,168 @@ public sealed class MergeJoinRunTests
                 Assert.True(all.Take(given.Count).SequenceEqual(given), "the rows before the failure are not the join's first ones");
                 Assert.All(sources, static s => Assert.Equal((1, 1), (s.Opened, s.Closed)));
             }
+        }
+        Assert.Equal(before, NativeMemoryOwner.Live);
+    }
+
+    /// <summary>
+    /// A side that ends its read as cancelled, though no one cancelled the query, ends the join at once: the items begun before that
+    /// read are not waited for, as they are for a failure (their rows come before it), for whoever cancels wants no more rows. The left
+    /// table says so in its fourth read, of one thread that is given items ahead: the first left batch was read alone and paired, the
+    /// second and the third together; the pairs of the third, an item not yet read, never come.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASideThatEndsAsCancelled_EndsTheJoinBeforeTheItemsAhead(bool async)
+    {
+        long before = NativeMemoryOwner.Live;
+        using (Made made = new())
+        {
+            var (left, right) = Sides(made, 10_000);
+            Hooked[] sources = [new(left, static (read, _) =>
+            {
+                if (read == 4) throw new OperationCanceledException("the fourth read");
+            }), new(right)];
+            long given = 0;
+            using (IBatchStream stream = CompiledQuery.Create(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), [.. sources.Select(SourceBinding.NewTable)], Merging(-4)).Execute())
+            {
+                Assert.Equal("the fourth read", Assert.Throws<OperationCanceledException>(() =>
+                {
+                    while (Read(stream, async) is { } batch)
+                    {
+                        using (batch) given += batch.Length;
+                    }
+                }).Message);
+            }
+            // Two left batches of 512 rows were paired and read, a row a pair: no row of the third.
+            Assert.InRange(given, 1, 2 * 512);
+            Assert.All(sources, static s => Assert.Equal((1, 1), (s.Opened, s.Closed)));
+        }
+        Assert.Equal(before, NativeMemoryOwner.Live);
+    }
+
+    /// <summary>
+    /// Pairs made before the right side fails are given before its failure, and the failure is not passed over: the left rows are of
+    /// the numbers 1, 2 and 2, and the right side fails behind its first batch (1 and 2) while the merge reads on for the rows of 2.
+    /// The row of 1 comes, then the failure as it is, at that read and at every later one, and no row of 2 ever, though the batch
+    /// behind the one that failed has such a row and could be read. The failure is the table's own (its second read), or the join's:
+    /// a second batch out of the order the table has the join check.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PairsMadeBeforeTheRightSideFails_AreGivenAndThenItsFailure_EverAfter(bool outOfOrder)
+    {
+        long before = NativeMemoryOwner.Live;
+        using (Made made = new())
+        {
+            MemoryBatchSource left = made.Of([R(1, 0), R(2, 1), R(2, 2)], 3, s_byI);
+            IBatchSource right = outOfOrder
+                ? new Saying(made.Of([[R(1, 10), R(2, 11)], [R(1, 12)], [R(2, 13), R(3, 14)]], name: "right"), ListModule.OfArray([new ColumnOrder("I", false, Microsoft.FSharp.Core.FSharpValueOption<bool>.Some(true))]), checks: true)
+                : new Hooked(made.Of([[R(1, 10), R(2, 11)], [R(2, 12)], [R(2, 13), R(3, 14)]], s_byI), static (read, _) =>
+                {
+                    if (read == 2) throw new IOException("the second read");
+                });
+            LogicalPlan plan = PlanTests.Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("I", Col("I")), ("L", Col("L")), ("L_r", Col("L_r")));
+            // One thread, no items: the merge reads the right side as it pairs. A row a batch: none waits in a batch not yet full.
+            CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], new(BlockRows: 64, Threads: 1, MorselRows: 64, BatchRows: 1, PassRows: 1, Merge: true));
+            Assert.Equal(1, query.Merged);
+            List<string> given = [];
+            using IBatchStream stream = query.Execute();
+            void ReadOn()
+            {
+                while (Read(stream, async: false) is { } batch)
+                {
+                    using (batch) given.AddRange(Lines(batch));
+                }
+            }
+            string message = outOfOrder ? Assert.Throws<InvalidDataException>(ReadOn).Message : Assert.Throws<IOException>(ReadOn).Message;
+            Assert.StartsWith(outOfOrder ? "Row 2 of the right side of a join sorts before the row above it by 'I' (key 1 of the join): 1 after 2" : "the second read", message);
+            for (int again = 0; again < 2; again++) Assert.Equal(message, Assert.ThrowsAny<Exception>(ReadOn).Message);
+            Assert.Equal(["1|0|10"], given);
+        }
+        Assert.Equal(before, NativeMemoryOwner.Live);
+    }
+
+    /// <summary>
+    /// Rows of one key that fill right batches whole are copied together and their batches let go of, each one: 1500 right rows of
+    /// one number, in batches of 512 (the second of them is all of that number), with two left rows of it. Every pair comes, and
+    /// nothing stays allocated; on one thread, which reads the batches as it copies, and on several, where an item holds them.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void RightBatchesWhollyOfOneKey_AreLetGoOfOnceCopied(int threads)
+    {
+        long before = NativeMemoryOwner.Live;
+        using (Made made = new())
+        {
+            MemoryBatchSource left = made.Of([R(0, 0), R(1, 1), R(1, 2), R(2, 3)], 512, s_byI);
+            MemoryBatchSource right = made.Of([R(0, 0), .. Enumerable.Range(1, 1500).Select(static i => R(1, i)), R(2, 1501)], 512, s_byI);
+            LogicalPlan plan = PlanTests.Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L_r"))));
+            Assert.Equal([$"3002|{2 * (1500 * 1501 / 2) + 1501}"], Rows(plan, [left, right], Merging(threads), 1, [0, 1]));
+        }
+        Assert.Equal(before, NativeMemoryOwner.Live);
+    }
+
+    /// <summary>
+    /// Left rows that are read as they lie (each once, one after another) hold their batch's long strings only where they are many
+    /// of its rows: a few of them have their strings copied, as a few rows taken by their numbers have, and do not keep a whole
+    /// batch for a few strings. Told by where the result has its long strings, once the join and the tables are gone: for 20 rows
+    /// of each batch of 512, nowhere in the tables' memory; for 400 of each, in the memory of every batch of the table (shared, not
+    /// copied a second time). The strings are the hashed join's either way, and nothing stays allocated behind the result.
+    /// </summary>
+    [Theory]
+    [InlineData(20)]
+    [InlineData(400)]
+    public void AFewLeftRowsReadAsTheyLie_DoNotHoldTheirBatchesStrings(int matched)
+    {
+        static string Text(int i) => $"a text of the left row {i:D4}, long";
+        static unsafe nint At(ArrowBuffer buffer) => (nint)Unsafe.AsPointer(ref MemoryMarshal.GetReference(buffer.Span));
+        const int batches = 4;
+        List<RecordBatch> lefts = [], results = [];
+        long before = NativeMemoryOwner.Live;
+        try
+        {
+            HashSet<nint> tables;
+            using (Made made = new())
+            {
+                foreach (Row[] rows in Enumerable.Range(0, batches * 512).Select(static i => R(i, i, Text(i))).Chunk(512))
+                {
+                    using ArrowRowBuilder<Row> builder = new();
+                    builder.AppendRange(rows);
+                    lefts.Add(builder.ExportBatch());
+                }
+                MemoryBatchSource left = new("rows", lefts[0].Schema, lefts, s_byI, DeclaredOrder.Check);
+                // The rows 100 and on of each left batch.
+                MemoryBatchSource right = made.Of([.. Enumerable.Range(0, batches).SelectMany(b => Enumerable.Range(b * 512 + 100, matched)).Select(static i => R(i))], 512, s_byI);
+                LogicalPlan plan = PlanTests.Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("T", Col("T")));
+                // A morsel holds the pairs of a left batch: its rows with a match are one run of pairs.
+                EngineOptions options = new(BlockRows: 512, Threads: 1, MorselRows: 512, BatchRows: 512);
+                List<string> hashed = Rows(plan, [left, right], options with { Merge = false }, 0);
+                CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], options with { Merge = true });
+                Assert.Equal(1, query.Merged);
+                using (IBatchStream stream = query.Execute())
+                {
+                    while (stream.ReadNextRecordBatch() is { } batch) results.Add(batch);
+                }
+                Assert.Equal(hashed, results.SelectMany(Lines));
+                // Each left batch has its long strings in one buffer.
+                tables = [.. lefts.Select(static batch => At(batch.Column("T").Data.Buffers[2]))];
+                Assert.Equal(batches, tables.Count);
+            }
+            foreach (RecordBatch batch in lefts) batch.Dispose();
+            lefts.Clear();
+            // The join and the tables are gone: the strings are read from what the result holds.
+            Assert.Equal(Enumerable.Range(0, batches).SelectMany(b => Enumerable.Range(b * 512 + 100, matched)).Select(Text), results.SelectMany(Lines));
+            int shared = results.SelectMany(static batch => batch.Column(0).Data.Buffers.Skip(2)).Select(At).Where(tables.Contains).Distinct().Count();
+            Assert.Equal(matched * 8 < 512 ? 0 : batches, shared);
+        }
+        finally
+        {
+            foreach (RecordBatch batch in lefts) batch.Dispose();
+            foreach (RecordBatch batch in results) batch.Dispose();
         }
         Assert.Equal(before, NativeMemoryOwner.Live);
     }

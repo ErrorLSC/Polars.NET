@@ -620,6 +620,139 @@ public class MergePairsTests
         }
     }
 
+    /// <summary>
+    /// The first row that does not sort before a row of another batch, found by halving the rows: in rows that are in their order it is
+    /// the row a look at one row after another finds, from any row on, for every kind of key, direction and place of nulls, plain numbers
+    /// read plainly or not; in rows that are not, it is some row from where the search began to the end, never one outside.
+    /// </summary>
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("int32")]
+    [InlineData("string")]
+    [InlineData("double")]
+    [InlineData("int64,string")]
+    public void Reach_IsTheFirstRowThatDoesNotSortBeforeARow_AndStaysInsideWhereTheRowsLie(string keyKinds)
+    {
+        string[] kinds = keyKinds.Split(',');
+        int beyond = 0, inside = 0;
+        for (int seed = 0; seed < 200; seed++)
+        {
+            var random = new Random(seed * 7919 + keyKinds.Length);
+            SortKey[] order = [.. kinds.Select(_ => new SortKey(random.Next(2) == 0, random.Next(2) == 0))];
+            bool sorted = seed % 4 != 0, plain = random.Next(2) == 0;
+            using Side rows = Table(random, kinds, order, random.Next(1, 80), few: random.Next(2) == 0, nulls: random.Next(2) * 0.2, sorted);
+            using Side others = Table(random, kinds, order, random.Next(1, 20), few: random.Next(2) == 0, nulls: random.Next(2) * 0.2, sorted: true);
+            using Owned all = new(rows.Copy(0, rows.Rows)), other = new(others.Copy(0, others.Rows));
+            MergeKeys keys = new(all.Arrays, plain), against = new(other.Arrays, plain);
+            for (int row = 0; row < others.Rows; row++)
+            {
+                for (int from = 0; from <= rows.Rows; from += random.Next(1, 4))
+                {
+                    int reach = keys.Reach(from, against, row, order);
+                    Assert.InRange(reach, from, rows.Rows);
+                    if (!sorted) continue;
+                    int first = from;
+                    while (first < rows.Rows && Sign(first) < 0) first++;
+                    Assert.True(first == reach, $"{keyKinds} seed {seed}: from {from} by row {row}: {reach}, a look at each row says {first}");
+                    if (reach == rows.Rows) beyond++;
+                    else if (reach > from) inside++;
+
+                    int Sign(int r)
+                    {
+                        for (int k = 0; k < kinds.Length; k++)
+                        {
+                            if (Model(rows.Keys[k][r], others.Keys[k][row], order[k]) is var sign and not 0) return sign;
+                        }
+                        return 0;
+                    }
+                }
+            }
+            Assert.Throws<ArgumentOutOfRangeException>(() => keys.Reach(rows.Rows + 1, against, 0, order));
+        }
+        Assert.True(beyond > 100 && inside > 300, $"{beyond} behind all rows, {inside} inside");
+    }
+
+    /// <summary>Arrays of a test's own, freed with it.</summary>
+    private sealed class Owned(IArrowArray[] arrays) : IDisposable
+    {
+        public IArrowArray[] Arrays => arrays;
+
+        public void Dispose()
+        {
+            foreach (IArrowArray array in arrays) array.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The keys of one batch are read by several threads at once, each merging rows of its own with them: every thread gets the
+    /// pairs one thread gets, for plain numbers, strings and two keys with nulls.
+    /// </summary>
+    [Theory]
+    [InlineData("int64")]
+    [InlineData("string")]
+    [InlineData("int32,string")]
+    public void TheKeysOfABatch_AreMergedWithByThreadsAtOnce(string keyKinds)
+    {
+        string[] kinds = keyKinds.Split(',');
+        var random = new Random(keyKinds.Length);
+        SortKey[] order = [.. kinds.Select(static _ => new SortKey())];
+        using Side right = Table(random, kinds, order, 4000, few: false, nulls: 0.1, sorted: true);
+        using Owned shared = new(right.Copy(0, right.Rows));
+        MergeKeys rightKeys = new(shared.Arrays);
+        Side[] lefts = [.. Enumerable.Range(0, 6).Select(_ => Table(random, kinds, order, 3000, few: false, nulls: 0.1, sorted: true))];
+        try
+        {
+            List<(int, int)> Merge(Side left)
+            {
+                using Owned own = new(left.Copy(0, left.Rows));
+                MergeKeys leftKeys = new(own.Arrays);
+                var merge = new MergePairs(order, MergeKind.Left, nullsEqual: true);
+                MergeState state = default;
+                int[] ofLeft = new int[97], ofRight = new int[97];
+                List<(int, int)> pairs = [];
+                while (true)
+                {
+                    MergeStop stop = merge.Next(leftKeys, rightKeys, wholeRun: false, moreRight: false, ref state, ofLeft, ofRight, out int count);
+                    for (int i = 0; i < count; i++) pairs.Add((ofLeft[i], ofRight[i]));
+                    if (stop == MergeStop.RightEnd)
+                    {
+                        // No right row is left: the left rows that follow have none.
+                        while (true)
+                        {
+                            stop = merge.Rest(leftKeys.Length, ref state, ofLeft, ofRight, out count);
+                            for (int i = 0; i < count; i++) pairs.Add((ofLeft[i], ofRight[i]));
+                            if (stop == MergeStop.LeftEnd) return pairs;
+                        }
+                    }
+                    if (stop == MergeStop.LeftEnd) return pairs;
+                    Assert.Equal(MergeStop.Full, stop);
+                    // The end of a run ahead, by the row before it: what an item asks of the batch that follows.
+                    _ = rightKeys.RunEnd(Math.Min(state.Right + 1, rightKeys.Length), rightKeys, Math.Min(state.Right, rightKeys.Length - 1));
+                    _ = rightKeys.Reach(0, leftKeys, state.Left, order);
+                }
+            }
+            List<(int, int)>[] alone = [.. lefts.Select(Merge)];
+            Assert.All(alone, static pairs => Assert.True(pairs.Count >= 3000));
+            for (int round = 0; round < 5; round++)
+            {
+                var together = new List<(int, int)>[lefts.Length];
+                using Barrier start = new(lefts.Length);
+                Thread[] threads = [.. lefts.Select((left, i) => new Thread(() =>
+                {
+                    start.SignalAndWait();
+                    together[i] = Merge(left);
+                }))];
+                foreach (Thread thread in threads) thread.Start();
+                foreach (Thread thread in threads) thread.Join();
+                for (int i = 0; i < lefts.Length; i++) Assert.Equal(alone[i], together[i]);
+            }
+        }
+        finally
+        {
+            foreach (Side left in lefts) left.Dispose();
+        }
+    }
+
     [Fact]
     public void WhatCannotBeMerged_IsRefusedByName()
     {

@@ -183,6 +183,61 @@ public class ArrowSizesTests
         Assert.Equal(2 + 8 + 12 + 3, ArrowSizes.LogicalBytes(sparse, 0, 2));
     }
 
+    /// <summary>
+    /// The bytes of a batch's rows, about: those of <see cref="ArrowSizes.LogicalBytes(RecordBatch)"/> to the byte where no column is
+    /// of views, or has few rows; of many views the long values are those of some rows, times the rows between them: right where
+    /// the values are of one length, near where they are not, and of a slice its rows' alone.
+    /// </summary>
+    [Fact]
+    public void AboutBytes_AreTheLogicalOnes_TheLongValuesOfManyViewsBySomeOfThem()
+    {
+        const int rows = 10_000;
+        string[] even = [.. Enumerable.Range(0, rows).Select(static i => $"a long value of row number {i:D6}")];
+        // Short ones (in the view), and long ones of 20 to 59 bytes.
+        string[] mixed = [.. Enumerable.Range(0, rows).Select(static i => i % 3 == 0 ? "short" : new string('x', 20 + i * 7 % 40))];
+        var schema = new Schema([new Field("e", StringViewType.Default, false), new Field("m", StringViewType.Default, false), new Field("n", Int64Type.Default, true), new Field("t", StringType.Default, false)], null);
+        var batch = new RecordBatch(schema,
+            [new StringViewArray.Builder().AppendRange(even).Build(), new StringViewArray.Builder().AppendRange(mixed).Build(),
+             new Int64Array.Builder().AppendRange(Enumerable.Range(0, rows).Select(static i => (long)i)).Build(), new StringArray.Builder().AppendRange(even).Build()], rows);
+        long fixedAndOffsets = ArrowSizes.LogicalBytes(batch.Column(2), 0, rows) + ArrowSizes.LogicalBytes(batch.Column(3), 0, rows);
+        long evenBytes = ArrowSizes.LogicalBytes(batch.Column(0), 0, rows), mixedBytes = ArrowSizes.LogicalBytes(batch.Column(1), 0, rows);
+        long about = ArrowSizes.AboutBytes(batch);
+        // The even column to the byte; the mixed one within a tenth of its long values.
+        Assert.InRange(about - fixedAndOffsets - evenBytes, mixedBytes - (mixedBytes - 16L * rows) / 10, mixedBytes + (mixedBytes - 16L * rows) / 10);
+        Assert.NotEqual(mixedBytes, about - fixedAndOffsets - evenBytes);
+
+        // Few rows: every one is looked at.
+        RecordBatch few = batch.Slice(100, ArrowSizes.SampledViews);
+        Assert.Equal(ArrowSizes.LogicalBytes(few), ArrowSizes.AboutBytes(few));
+        // A slice: its rows alone, whatever buffers it shares.
+        RecordBatch part = batch.Slice(5000, 1000);
+        Assert.InRange(ArrowSizes.AboutBytes(part), ArrowSizes.LogicalBytes(part) * 9 / 10, ArrowSizes.LogicalBytes(part) * 11 / 10);
+        Assert.True(ArrowSizes.AboutBytes(part) < about / 8);
+        // Values that lie in their views count nothing more than the views, and a slice is sampled where its rows lie: short values
+        // above long ones, and the rows of the long ones alone.
+        string[] halves = [.. Enumerable.Range(0, rows).Select(static i => i < rows / 2 ? "short" : new string('y', 40))];
+        var twoHalves = new RecordBatch(new Schema([new Field("s", StringViewType.Default, false)], null), [new StringViewArray.Builder().AppendRange(halves).Build()], rows);
+        Assert.Equal(16L * 1000, ArrowSizes.AboutBytes(twoHalves.Slice(0, 1000)));
+        Assert.Equal((16L + 40) * 1000, ArrowSizes.AboutBytes(twoHalves.Slice(rows / 2, 1000)));
+        // Null rows count no long value, whatever their views hold: here a length of two gigabytes under every other row.
+        int[] views = new int[4 * rows];
+        byte[] valid = new byte[(rows + 7) / 8];
+        for (int row = 0; row < rows; row++)
+        {
+            if (row % 2 == 0) views[4 * row] = int.MaxValue;
+            else valid[row >> 3] |= (byte)(1 << (row & 7));
+        }
+        var holed = new RecordBatch(new Schema([new Field("h", StringViewType.Default, true)], null),
+            [new StringViewArray(new ArrayData(StringViewType.Default, rows, rows / 2, 0, [new ArrowBuffer(valid), new ArrowBuffer(System.Runtime.InteropServices.MemoryMarshal.AsBytes<int>(views).ToArray())]))], rows);
+        Assert.Equal(16L * rows + (rows + 7) / 8, ArrowSizes.LogicalBytes(holed));
+        Assert.Equal(16L * rows, ArrowSizes.AboutBytes(holed));
+        // (Of a slice too: its rows' own validity, from where they lie.)
+        Assert.Equal(16L * (rows - 1), ArrowSizes.AboutBytes(holed.Slice(1, rows - 1)));
+        // No views: the logical bytes.
+        var plain = new RecordBatch(new Schema([schema.GetFieldByIndex(2), schema.GetFieldByIndex(3)], null), [batch.Column(2), batch.Column(3)], rows);
+        Assert.Equal(ArrowSizes.LogicalBytes(batch.Column(2), 0, rows) + ArrowSizes.LogicalBytes(batch.Column(3), 0, rows), ArrowSizes.AboutBytes(plain));
+    }
+
     [Fact]
     public void RetainedBytes_CountEachBufferOnce_HoweverManySlicesHoldIt()
     {

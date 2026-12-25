@@ -82,6 +82,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
         "managed engine, a sorted file read with its order checked", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
         "managed engine, a sorted file grouped as its rows come, a group over many batches",
+        "managed engine, sorted files merged by their keys, hardly a byte held ahead",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -1122,10 +1123,15 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 };
             }
             case "managed engine, sorted files merged by their keys":
+            case "managed engine, sorted files merged by their keys, hardly a byte held ahead":
             {
-                // A join of two files sorted by its key, merged: each side is a query of its own, read by the thread that pairs the
-                // rows as it needs them, the order of its keys checked row group by row group; a filter the files are not handed
-                // gives each side a step, so that its stage forks work too, as the stage behind the join does.
+                // A join of two files sorted by its key, merged: each side is a query of its own, read by the thread that reads the
+                // pairs as it needs them, the order of its keys checked row group by row group; a filter the files are not handed
+                // gives each side a step, so that its stage forks work too, as the stage behind the join does. The join forks each
+                // left batch with its right batches as an item, for whichever thread is free: here none is, and the reading thread
+                // pairs each as it comes to it. Where hardly a byte may be held ahead, a left batch that needs a second right batch is
+                // no item: the reading thread takes the items before it and pairs it alone, reading the right side on as it goes.
+                bool alone = call.EndsWith("held ahead");
                 foreach (var (side, rows) in ((string, int)[])[("mergedLeft", 160_000), ("mergedRight", 80_000)])
                 {
                     Directory.CreateDirectory(At(side));
@@ -1143,7 +1149,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     ScalarExpr kept = ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))), ScalarExpr.NewColumn("id"));
                     LogicalPlan Side(int slot) => LogicalPlan.NewFilter(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), files[slot].Schema), kept);
                     LogicalPlan plan = LogicalPlan.NewJoin(Side(0), Side(1), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), ListModule.OfSeq([ScalarExpr.NewColumn("id")]), JoinKind.Inner, Microsoft.FSharp.Core.FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, false);
-                    CompiledQuery query = CompiledQuery.Create(plan, [.. files.Select(SourceBinding.NewTable)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Merge: true));
+                    MergingWatch watch = new();
+                    CompiledQuery query = CompiledQuery.Create(plan, [.. files.Select(SourceBinding.NewTable)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Merge: true, AheadBytes: alone ? 1 : 64 << 20) { Merging = watch });
                     Assert.Equal(1, query.Merged);
                     Assert.Equal([0, 1], query.LeansOn);
                     using IBatchStream stream = query.Execute();
@@ -1154,6 +1161,10 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     }
                     // Every row of the smaller file has its one match.
                     Assert.Equal(80_000, count);
+                    // No path of one thread alone: the left batches were forked as items. With hardly a byte the reading thread began to
+                    // pair alone, and went on so: the batches of both files end at the same numbers, so that it stands at the end of a
+                    // right batch, with the row of the last number copied, whenever a left batch ends.
+                    Assert.True(alone ? watch.Alone >= 1 && watch.Items <= 2 : watch.Items >= 20 && watch.Alone == 0, $"{watch.Items} items, {watch.Alone} times alone");
                 };
             }
             case "managed engine, a sorted file grouped as its rows come":

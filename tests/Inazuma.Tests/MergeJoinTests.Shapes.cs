@@ -78,6 +78,20 @@ public partial class MergeJoinTests
         static IEnumerable<Row> Keyed(params (int Key, int Times)[] keys) => keys.SelectMany(static k => Enumerable.Repeat(k.Key, k.Times)).Select(static (key, at) => R(key, at));
     }
 
+    /// <summary>
+    /// Pairs of as many left rows as lie from their first to their last are not thereby each row once: a left row with two right
+    /// rows and one with none, then one with its one, are three pairs of the rows 0, 0 and 2. The left column read by them is the
+    /// first row's value twice and the third's, not the three rows as they lie.
+    /// </summary>
+    [Fact]
+    public void ALeftRowTwiceAndTheNextNotAtAll_AreNotReadAsTheRowsLie()
+    {
+        using Made made = new();
+        // A right row behind the last match: the rows of 3 are known to end, and the three pairs are made at once.
+        IBatchSource[] sources = [made.Of([R(1, t: "a"), R(2, t: "b"), R(3, t: "c")], 64, s_byI), made.Of([R(1), R(1), R(3), R(4)], 64, s_byI)];
+        Assert.Equal(["a", "a", "c"], Same(Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("T", Col("T"))), sources, 1, s_small with { Threads = 1 }, leansOn: [0, 1]));
+    }
+
     /// <summary>A side without rows, or both: no pairs, and the left rows that need no match.</summary>
     [Theory]
     [InlineData(0, 5)]

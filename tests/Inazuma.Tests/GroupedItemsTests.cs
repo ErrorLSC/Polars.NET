@@ -219,7 +219,44 @@ public sealed class GroupedItemsTests
         Assert.Throws<InvalidDataException>(() => stream.ReadNextRecordBatch());
     }
 
-    /// <summary>The items ahead are none or some: a number below none is refused.</summary>
+    /// <summary>
+    /// The bytes held ahead are counted and looked at: with few of them allowed, one thread that is given eight items ahead begins an
+    /// item only when the one before it is read (at no time are more than three items' groups ahead of the groups given); with more
+    /// allowed than the grouping holds, the items are ahead by eight. Every byte taken (of the batches read, of the groups made, and
+    /// what an item is taken to make before it has) is given back once the result is let go of.
+    /// </summary>
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(64L << 20)]
+    public void TheBytesHeldAhead_BoundTheItemsBegun(long aheadBytes)
+    {
+        using Made made = new();
+        // A group a row, 512 rows a batch: an item is a batch, its groups one lot, and that a batch of the result.
+        MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 40_000).Select(static i => R(i, i))], 512, s_byI);
+        LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L")))], inOrder: false);
+        GroupingWatch watch = new();
+        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 512, Threads: 1, MorselRows: 512, BatchRows: 512, PassRows: 1, Group: true, GroupAhead: 8, AheadBytes: aheadBytes) { Watch = watch });
+        Assert.Equal(1, query.Grouped);
+        long given = 0, most = 0;
+        using (IBatchStream stream = query.Execute())
+        {
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                most = Math.Max(most, watch.Items - given / 512);
+                given += batch.Length;
+                batch.Dispose();
+            }
+        }
+        Assert.Equal(40_000, given);
+        Assert.True(watch.Items >= 78, $"{watch.Items} items");
+        // (The groups given are behind the items read by the groups of a batch of the result or two.)
+        if (aheadBytes == 1) Assert.InRange(most, 1, 3);
+        else Assert.InRange(most, 6, 11);
+        Assert.True(watch.Bytes!.Peak > 512 * 12, $"{watch.Bytes.Peak} bytes held at the most");
+        Assert.Equal(0, watch.Bytes.Held);
+    }
+
+    /// <summary>The items ahead are none or some: a number below none is refused, of a grouping's as of a merged join's, and so are no bytes to hold ahead.</summary>
     [Fact]
     public void ItemsAhead_AreNotFewerThanNone()
     {
@@ -227,5 +264,7 @@ public sealed class GroupedItemsTests
         MemoryBatchSource source = made.Of([R(1)], 1, s_byI);
         LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null))], inOrder: false);
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(GroupAhead: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(MergeAhead: -1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(AheadBytes: 0)));
     }
 }
