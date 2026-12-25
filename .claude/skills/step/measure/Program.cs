@@ -381,19 +381,39 @@ else if (args[1] is "mjs")
     long rows = long.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "20000000");
     string shape = args.Length > 2 ? args[2] : "fk", arm = Environment.GetEnvironmentVariable("ARM");
     var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
-    bool text = shape == "str";
+    // The key's kind: a string of 11 digits (str), one of 24 bytes behind a prefix all share (strlong), a number and a string of two digits
+    // (two), two numbers the second of which is null in every sixteenth row (i64n2); else one number.
+    string kind = shape is "str" or "strlong" or "two" or "i64n2" ? shape : shape == "hotw" ? "wide" : "";
+    long keyRows = long.Parse(Environment.GetEnvironmentVariable("KEYROWS") ?? "3000");
     List<RecordBatch> Table(string key, string value, long n, Func<long, long> of)
     {
-        Schema schema = new([new Field(key, text ? Apache.Arrow.Types.StringType.Default : Apache.Arrow.Types.Int64Type.Default, true), new Field(value, Apache.Arrow.Types.Int64Type.Default, true)], null);
+        var int64 = Apache.Arrow.Types.Int64Type.Default; var str = Apache.Arrow.Types.StringType.Default;
+        Field[] fields = kind switch
+        {
+            "str" or "strlong" => [new(key, str, true), new(value, int64, true)],
+            "two" => [new(key, int64, true), new(key + "2", str, true), new(value, int64, true)],
+            "i64n2" => [new(key, int64, true), new(key + "2", int64, true), new(value, int64, true)],
+            "wide" => [new(key, int64, true), new(value, int64, true), new(value + "2", int64, true), new(value + "s", str, true)],
+            _ => [new(key, int64, true), new(value, int64, true)],
+        };
+        Schema schema = new(fields, null);
         List<RecordBatch> all = [];
         for (long first = 0; first < n; first += 65536)
         {
             int length = (int)Math.Min(65536, n - first);
-            Int64Array.Builder v = new(); v.Reserve(length); for (long r = first; r < first + length; r++) v.Append(r * 7919 % 10007);
-            IArrowArray k;
-            if (text) { StringArray.Builder b = new(); for (long r = first; r < first + length; r++) b.Append(of(r).ToString("D11")); k = b.Build(pool); }
-            else { Int64Array.Builder b = new(); b.Reserve(length); for (long r = first; r < first + length; r++) b.Append(of(r)); k = b.Build(pool); }
-            all.Add(new(schema, [k, v.Build(pool)], length));
+            IArrowArray Longs(Func<long, long?> at) { Int64Array.Builder b = new(); b.Reserve(length); for (long r = first; r < first + length; r++) { if (at(r) is { } x) b.Append(x); else b.AppendNull(); } return b.Build(pool); }
+            IArrowArray Texts(Func<long, string> at) { StringArray.Builder b = new(); for (long r = first; r < first + length; r++) b.Append(at(r)); return b.Build(pool); }
+            IArrowArray v = Longs(static r => r * 7919 % 10007);
+            IArrowArray[] columns = kind switch
+            {
+                "str" => [Texts(r => of(r).ToString("D11")), v],
+                "strlong" => [Texts(r => "key-" + of(r).ToString("D20")), v],
+                "two" => [Longs(r => of(r) / 16), Texts(r => (of(r) % 16).ToString("D2")), v],
+                "i64n2" => [Longs(r => of(r) / 16), Longs(r => of(r) % 16 == 15 ? null : of(r) % 16), v],
+                "wide" => [Longs(r => of(r)), v, Longs(static r => r % 1013), Texts(static r => "payload of the row " + (r * 31 % 100003).ToString("D8"))],
+                _ => [Longs(r => of(r)), v],
+            };
+            all.Add(new(schema, columns, length));
         }
         return all;
     }
@@ -401,13 +421,15 @@ else if (args[1] is "mjs")
     {
         "rev" => (Table("k", "a", rows / 2, static r => r), Table("rk", "b", rows, static r => r / 2)),
         "sparse" => (Table("k", "a", rows / 16, static r => r * 16), Table("rk", "b", rows, static r => r)),
-        "hot" => (Table("k", "a", rows, static r => r / 3000), Table("rk", "b", rows, static r => r / 3000)),
+        "hot" or "hotw" => (Table("k", "a", rows, r => r / keyRows), Table("rk", "b", rows, r => r / keyRows)),
         "left" => (Table("k", "a", rows, static r => r / 2), Table("rk", "b", rows / 4, static r => r * 2)),
         _ => (Table("k", "a", rows, static r => r / 2), Table("rk", "b", rows / 2, static r => r)),
     };
+    bool twoKeys = kind is "two" or "i64n2";
     DeclaredOrder declared = shape == "check" ? DeclaredOrder.Check : DeclaredOrder.Trust;
-    IBatchSource left = new MemoryBatchSource("left", lrows[0].Schema, lrows, [("k", new Kaminari.Sazanami.Ordering.SortKey())], declared);
-    IBatchSource right = new MemoryBatchSource("right", rrows[0].Schema, rrows, [("rk", new Kaminari.Sazanami.Ordering.SortKey())], declared);
+    (string, Kaminari.Sazanami.Ordering.SortKey)[] Order(string key) => twoKeys ? [(key, new()), (key + "2", new())] : [(key, new())];
+    IBatchSource left = new MemoryBatchSource("left", lrows[0].Schema, lrows, Order("k"), declared);
+    IBatchSource right = new MemoryBatchSource("right", rrows[0].Schema, rrows, Order("rk"), declared);
     SourceBinding[] sources = [SourceBinding.NewTable(left), SourceBinding.NewTable(right)];
     LogicalPlan Scan(int slot, IBatchSource s)
     {
@@ -415,10 +437,14 @@ else if (args[1] is "mjs")
         string v = slot == 0 ? "a" : "b";
         return shape == "filter" ? LogicalPlan.NewFilter(scan, ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, C(v), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))), C(v))) : scan;
     }
-    LogicalPlan join = LogicalPlan.NewJoin(Scan(0, left), Scan(1, right), ListModule.OfArray([C("k")]), ListModule.OfArray([C("rk")]), shape == "left" ? JoinKind.Left : JoinKind.Inner, null, JoinKeyCoalescing.Default, false, false);
+    ScalarExpr[] Keys(string key) => twoKeys ? [C(key), C(key + "2")] : [C(key)];
+    LogicalPlan join = LogicalPlan.NewJoin(Scan(0, left), Scan(1, right), ListModule.OfArray(Keys("k")), ListModule.OfArray(Keys("rk")), shape == "left" ? JoinKind.Left : JoinKind.Inner, null, JoinKeyCoalescing.Default, false, false);
     if (shape == "nested")
         join = LogicalPlan.NewJoin(P(join, ("k", C("k")), ("a", C("a")), ("b", C("b"))), P(Scan(1, right), ("k2", C("rk")), ("c", C("b"))), ListModule.OfArray([C("k")]), ListModule.OfArray([C("k2")]), JoinKind.Inner, null, JoinKeyCoalescing.Default, false, false);
-    LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, sources, P(join, ("n", A(AggKind.Len, null)), ("a", A(AggKind.Sum, C("a"))), ("b", A(AggKind.Sum, C("b")))));
+    (string, ScalarExpr)[] read = [("n", A(AggKind.Len, null)), ("a", A(AggKind.Sum, C("a"))), ("b", A(AggKind.Sum, C("b")))];
+    // hotw: more columns of each side are read, a string among them.
+    if (kind == "wide") read = [.. read, ("a2", A(AggKind.Sum, C("a2"))), ("b2", A(AggKind.Sum, C("b2"))), ("as", A(AggKind.Max, C("as"))), ("bs", A(AggKind.Max, C("bs")))];
+    LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, sources, P(join, read));
     if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
     long n = lrows.Sum(static b => (long)b.Length);
     foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,4,16").Split(','))
@@ -426,12 +452,12 @@ else if (args[1] is "mjs")
         (string Name, bool? Merge)[] arms = [("hashed", false), ("merged", true)];
         arms = [.. arms.Where(a => arm is null || a.Name.StartsWith(arm))];
         MergingWatch watch = new();
-        EngineOptions asked = new(Threads: int.Parse(o), MergeAhead: int.Parse(Environment.GetEnvironmentVariable("AHEAD") ?? "0"), AheadBytes: long.Parse(Environment.GetEnvironmentVariable("ABYTES") ?? "67108864")) { Merging = watch };
+        EngineOptions asked = new(Threads: int.Parse(o), MergeAhead: int.Parse(Environment.GetEnvironmentVariable("AHEAD") ?? "0"), AheadBytes: long.Parse(Environment.GetEnvironmentVariable("ABYTES") ?? "67108864"), RunPairs: int.Parse(Environment.GetEnvironmentVariable("RUNPAIRS") ?? "16384")) { Merging = watch };
         CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, sources, asked with { Merge = a.Merge }))];
         string Read(int a)
         {
             using var s = queries[a].Execute(); string said = "";
-            while (s.ReadNextRecordBatch() is { } b) using (b) said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array x => x.GetValue(0).ToString(), UInt32Array x => x.GetValue(0).ToString(), UInt64Array x => x.GetValue(0).ToString(), var x => x.Data.DataType.Name }));
+            while (s.ReadNextRecordBatch() is { } b) using (b) said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array x => x.GetValue(0).ToString(), UInt32Array x => x.GetValue(0).ToString(), UInt64Array x => x.GetValue(0).ToString(), StringViewArray x => x.GetString(0), var x => x.Data.DataType.Name }));
             if (arms[a].Merge == true && queries[a].Merged == 0) throw new InvalidOperationException($"{arms[a].Name}: the join was not merged");
             return said;
         }
@@ -450,7 +476,7 @@ else if (args[1] is "mjs")
             times[a].Sort(); double m = times[a][times[a].Count / 2];
             Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes; Read(a); long peak = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before;
             // (Counted ahead: what the join's own count of the bytes it holds ahead came to at the most, in the run that is measured for its peak.)
-            string counted = arms[a].Merge == true && watch.Bytes is { } bytes ? $"  counted ahead {bytes.Peak / 1048576.0,6:F1} MB, {watch.Items} items, {watch.Alone} alone" : "";
+            string counted = arms[a].Merge == true && watch.Bytes is { } bytes ? $"  counted ahead {bytes.Peak / 1048576.0,6:F1} MB (sides {(watch.Left?.Peak ?? 0) / 1048576.0:F1} + {(watch.Right?.Peak ?? 0) / 1048576.0:F1}), {watch.Items} items, {watch.Alone} alone, {watch.Runs} runs" : "";
             Console.WriteLine($"mjs {shape,-7} {n} left rows  {arms[a].Name,-7} T{o,-3} {m,8:F2} ms {m * 1e6 / n,6:F2} ns/row  peak {peak / 1048576.0,7:F1} MB  {said[a]}{counted}");
         }
     }
@@ -539,7 +565,7 @@ else if (args[1] is "grp")
             {
                 times[a].Sort(); double m = times[a][times[a].Count / 2];
                 Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes; Read(a); long peak = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before;
-                string counted = arms[a].Grouped && watch.Bytes is { } bytes ? $"  counted ahead {bytes.Peak / 1048576.0,6:F1} MB" : "";
+                string counted = arms[a].Grouped && watch.Bytes is { } bytes ? $"  counted ahead {bytes.Peak / 1048576.0,6:F1} MB (input {(watch.Input?.Peak ?? 0) / 1048576.0:F1})" : "";
                 Console.WriteLine($"grp {kind,-8} {rows} rows, {each,4} a key  {arms[a].Name,-12} T{o,-3} {m,7:F3} s {m * 1e9 / rows,6:F2} ns/row  peak {peak / 1048576.0,8:F1} MB  {said[a]}{counted}");
             }
         }

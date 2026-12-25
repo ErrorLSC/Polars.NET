@@ -14,8 +14,11 @@
 #                                  process, the median of five; shape: fk (two left rows a key, a right one), rev (the other way round), sparse (a left
 #                                  row for every 16th right key), hot (keys of 3000 rows on both sides: ROWS=60000), str (fk, the key a string), filter
 #                                  (fk, each side behind a filter that keeps every row), nested (fk joined with the right table once more), check (fk,
-#                                  the order checked), left (a left join, every other right key missing); ARM=hashed|merged: that way alone (prof mjs
-#                                  <shape>: its profile, from when the tables are held); AHEAD, ABYTES: EngineOptions.MergeAhead and AheadBytes
+#                                  the order checked), left (a left join, every other right key missing), strlong (fk, the key a string of 24 bytes), two
+#                                  (fk, a number and a string of two digits as the key), i64n2 (fk, two numbers as the key, the second null in every
+#                                  sixteenth row), hotw (hot, with two more columns of each side read, one a string); KEYROWS: the rows of a key of hot
+#                                  (3000); ARM=hashed|merged: that way alone (prof mjs <shape>: its profile, from when the tables are held); AHEAD,
+#                                  ABYTES, RUNPAIRS: EngineOptions.MergeAhead, AheadBytes and RunPairs
 #   run.sh time big                 tables made as they are read, ROWS left rows joined with half as many right ones, once: MERGE=1 merged,
 #                                  else hashed; MEM=<limit> the memory the run may take (1G: the hashed join of 100M rows is killed)
 #                                  GROUP=<rows a key>: ROWS rows grouped by their key instead (a count, a sum, the greatest of each), the groups
@@ -39,7 +42,8 @@
 #   run.sh prof <li|syn|tpch|grp|mjs> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh polars group            what `time grp i64` times, with the same ROWS and GROUP (POLARS_MAX_THREADS=1 beside T=1)
-#   run.sh polars join             what `time mjs fk` times (SHAPE=rev: `mjs rev`), with the same ROWS, the tables flagged sorted and not
+#   run.sh polars join             what `time mjs fk` times (SHAPE=rev|str|hot: `mjs rev`, `str`, `hot` with KEYROWS), with the same ROWS, the tables
+#                                  flagged sorted and not
 #   run.sh polars-sql [query ...]  the texts of $INAZUMA_BENCH/tpch-sql on Python Polars' SQL over the files of TPCH_DATA, both engines
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
 # Environment: AOT=1 times the Native AOT build; ISA=<set> (with aot and AOT=1) one built for that instruction set; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
