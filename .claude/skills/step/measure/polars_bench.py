@@ -15,6 +15,22 @@ if len(sys.argv)>2 and sys.argv[2]=="group":
    for _ in range(6): a=time.perf_counter(); r=q.collect(engine=e); ts.append(time.perf_counter()-a)
    print(f"group: {n} rows, {each} a key, held {e:10} {sorted(ts[1:])[2]:7.3f} s  peak rss over the input {(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss-base)/1024:8.1f} MB  {r.row(0)}")
  sys.exit()
+if len(sys.argv)>2 and sys.argv[2]=="join":
+ # What `run.sh time mjs fk|rev` times: two tables of (key, value) held in memory in the order of the key, joined by it (a count and a sum of each side),
+ # flagged sorted (a merge-join in the streaming engine) and not (hashed), the median of five after one that is dropped. SHAPE: fk (ROWS left rows, two a
+ # key, half as many right ones) or rev (the sides the other way round).
+ n=int(os.environ.get("ROWS","20000000")); rev=os.environ.get("SHAPE","fk")=="rev"
+ many=pl.DataFrame({"k":pl.int_range(0,n,eager=True)//2,"a":pl.int_range(0,n,eager=True)*7919%10007}); one=pl.DataFrame({"k":pl.int_range(0,n//2,eager=True),"a":pl.int_range(0,n//2,eager=True)*7919%10007})
+ l,r=(one,many) if rev else (many,one)
+ for flagged in(True,False):
+  x=l.lazy().set_sorted("k") if flagged else l.lazy(); y=r.lazy().rename({"k":"rk","a":"b"}); y=y.set_sorted("rk") if flagged else y
+  q=x.join(y,left_on="k",right_on="rk").select(pl.len(),pl.col("a").sum(),pl.col("b").sum())
+  nodes=q.show_graph(engine="streaming",plan_stage="physical",raw_output=True).count("merge-join")
+  for e in("streaming","in-memory"):
+   ts=[]
+   for _ in range(6): a=time.perf_counter(); res=q.collect(engine=e); ts.append(time.perf_counter()-a)
+   print(f"join {'rev' if rev else 'fk'}: {l.height} left rows, {'flagged sorted' if flagged else 'not flagged':14} {e:10} {sorted(ts[1:])[2]*1000:8.2f} ms  merge-join nodes: {nodes}  {res.row(0)}")
+ sys.exit()
 from decimal import Decimal as M
 from datetime import date
 li=pl.read_ipc(D+"li.arrow"); t=pl.read_ipc(D+"t.arrow")

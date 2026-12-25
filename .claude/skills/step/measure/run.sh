@@ -10,6 +10,12 @@
 #                                  groups of that size and read; FILE=<path>: another Parquet file read (the cases of rows alone)
 #   run.sh time mj [name]          lineitem joined with orders by the order key, both files saying that order: hashed and merged
 #                                  (one plan; EngineOptions.Merge alone differs), from the files and from memory, with the ledger's peak
+#   run.sh time mjs [shape]        two tables of ROWS rows held in memory in the order of their key, joined by it: hashed and merged, in turn in one
+#                                  process, the median of five; shape: fk (two left rows a key, a right one), rev (the other way round), sparse (a left
+#                                  row for every 16th right key), hot (keys of 3000 rows on both sides: ROWS=60000), str (fk, the key a string), filter
+#                                  (fk, each side behind a filter that keeps every row), nested (fk joined with the right table once more), check (fk,
+#                                  the order checked), left (a left join, every other right key missing); ARM=hashed|merged: that way alone (prof mjs
+#                                  <shape>: its profile, from when the tables are held); AHEAD, ABYTES: EngineOptions.MergeAhead and AheadBytes
 #   run.sh time big                 tables made as they are read, ROWS left rows joined with half as many right ones, once: MERGE=1 merged,
 #                                  else hashed; MEM=<limit> the memory the run may take (1G: the hashed join of 100M rows is killed)
 #                                  GROUP=<rows a key>: ROWS rows grouped by their key instead (a count, a sum, the greatest of each), the groups
@@ -21,7 +27,7 @@
 #                                  out of order), mixed (a key of 200000 rows, then as many rows of keys of GROUP rows, and so on), file (the sorted
 #                                  lineitem of `time ord`, from its file, by the order key); ARM=hashed|as: that way alone (prof grp <kind>: its
 #                                  profile, from when the table is held); BATCH: the rows of the table's batches (65536); FILTER=1: behind a filter
-#                                  that keeps every row; GROUPROWS, AHEAD: EngineOptions.GroupRows and GroupAhead
+#                                  that keeps every row; GROUPROWS, AHEAD, ABYTES: EngineOptions.GroupRows, GroupAhead and AheadBytes
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
@@ -30,9 +36,10 @@
 #                                  first run, ours from the file of `time ord`: run that first), beside Snappier's and, on the JIT
 #                                  only, any class Snappy* dropped into $INAZUMA_BENCH/src; DEC: the decoders named so; PASSES: so
 #                                  many passes (under perf stat)
-#   run.sh prof <li|syn|tpch|grp> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
+#   run.sh prof <li|syn|tpch|grp|mjs> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh polars group            what `time grp i64` times, with the same ROWS and GROUP (POLARS_MAX_THREADS=1 beside T=1)
+#   run.sh polars join             what `time mjs fk` times (SHAPE=rev: `mjs rev`), with the same ROWS, the tables flagged sorted and not
 #   run.sh polars-sql [query ...]  the texts of $INAZUMA_BENCH/tpch-sql on Python Polars' SQL over the files of TPCH_DATA, both engines
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
 # Environment: AOT=1 times the Native AOT build; ISA=<set> (with aot and AOT=1) one built for that instruction set; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
@@ -71,8 +78,8 @@ case "$command" in
         limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
-        # grp: the samples from when its table is held on (the harness says when), not after a time that fits no table
-        from=(-D 4500); if [ "${1:-}" = grp ]; then rm -f "$work/perf.ctl"; mkfifo "$work/perf.ctl"; export PERF_CTL="$work/perf.ctl"; from=(-D -1 --control="fifo:$work/perf.ctl"); fi
+        # grp, mjs: the samples from when its tables are held on (the harness says when), not after a time that fits no table
+        from=(-D 4500); if [ "${1:-}" = grp ] || [ "${1:-}" = mjs ]; then rm -f "$work/perf.ctl"; mkfifo "$work/perf.ctl"; export PERF_CTL="$work/perf.ctl"; from=(-D -1 --control="fifo:$work/perf.ctl"); fi
         limited env T="${T:-1}" SECS="${SECS:-6}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
             perf record -q -F 1000 "${from[@]}" -o "$work/perf.data" "${run[@]}" "$work/data" "$@"
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
