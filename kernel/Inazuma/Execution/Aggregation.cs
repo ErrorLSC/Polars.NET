@@ -213,6 +213,108 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             }
             Grow(_groups.Count);
         }
+        Add(columns, length, groups, only, known, places, scratch);
+    }
+
+    /// <summary>
+    /// Appends rows that come group after group, for whoever knows where each group starts: <paramref name="starts"/> are the rows of
+    /// the block, ascending, that begin a group, a new one each; the rows above the first of them are of the last group there is. A table
+    /// takes all its rows this way or none: a key is looked for nowhere (rows of one that come apart are two groups), and such a table is
+    /// only read, never merged with others or partitioned.
+    /// </summary>
+    /// <exception cref="ArgumentException">Rows of the last group, and there is none.</exception>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void AppendRuns(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<int> starts, BlockScratch scratch)
+    {
+        if (_groups is null) throw new InvalidOperationException("Rows without keys are one group: none begins.");
+        int known = _count;
+        if (known == 0 && (starts.IsEmpty || starts[0] != 0)) throw new ArgumentException("The first rows of a table begin a group.", nameof(starts));
+        // Each group has a row here: one that began at none, or twice, would have its states read where none were written.
+        int above = -1;
+        foreach (int start in starts)
+        {
+            if (start <= above || start >= length) throw new ArgumentException($"A group begins at row {start} of {length}, after one at {above}.", nameof(starts));
+            above = start;
+        }
+        if (!starts.IsEmpty)
+        {
+            Span<ColumnBlock> keys = scratch.Rent<ColumnBlock>(_keyInputs.Length);
+            for (int k = 0; k < keys.Length; k++)
+            {
+                keys[k] = columns[_keyInputs[k]];
+                if (starts.Length == 1 && starts[0] == 0) keys[k].Length = 1; // one key to read, not a block to make flat
+            }
+            _groups.Append(keys, _keyTypes, starts, scratch);
+            Grow(_groups.Count);
+        }
+        // One group: the last there is, or the one that begins with the block.
+        if (starts.IsEmpty || starts.Length == 1 && starts[0] == 0)
+        {
+            Add(columns, length, null, _count - 1, known, null, scratch);
+            return;
+        }
+        // Group numbers go on from the last there was.
+        int* groups = scratch.RentPointer<int>(length);
+        if (starts.Length == length)
+        {
+            for (int row = 0; row < length; row++) groups[row] = known + row; // every row a group
+        }
+        else if (starts.Length * RunToFill > length)
+        {
+            // Short runs: row by row, the next start beside it.
+            int group = known - 1, next = 0;
+            fixed (int* begin = starts)
+            {
+                for (int row = 0; row < length; row++)
+                {
+                    int begins = next < starts.Length && begin[next] == row ? 1 : 0;
+                    group += begins;
+                    next += begins;
+                    groups[row] = group;
+                }
+            }
+        }
+        else
+        {
+            int group = known - 1, row = 0;
+            foreach (int start in starts)
+            {
+                new Span<int>(groups + row, start - row).Fill(group++);
+                row = start;
+            }
+            new Span<int>(groups + row, length - row).Fill(group);
+        }
+        Add(columns, length, groups, 0, known, null, scratch);
+    }
+
+    /// <summary>The rows a group has on average from which the numbers of a block's groups are written a run at a time.</summary>
+    private const int RunToFill = 16;
+
+    /// <summary>
+    /// Makes room for the states and keys of <paramref name="groups"/> groups, of a table without rows yet, where whoever fills it knows
+    /// about how many will come: none is copied as the groups are made. (Numbers only: strings grow as they come.)
+    /// </summary>
+    public void Expect(int groups)
+    {
+        // (More than a query holds: left to the groups that come to say so.)
+        if (_count > 0 || groups <= 0 || (long)groups * Math.Max(1, _sink.Aggregates.Length) > System.Array.MaxLength) return;
+        _groups?.Reserve(groups);
+        _rows.Reserve(groups);
+        _wide.Reserve(groups);
+        _longs.Reserve(groups);
+        _doubles.Reserve(groups);
+        _deviations.Reserve(groups);
+        foreach (Extremes extremes in _extremes)
+        {
+            if (extremes is not TextExtremes) extremes.Reserve(groups, 0);
+        }
+        foreach (Picked picked in _picked) picked.Places.Reserve(groups);
+    }
+
+    // The rows of a block into the states of their groups: of `groups`, or all of `only`.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Add(ReadOnlySpan<ColumnBlock> columns, int length, int* groups, int only, int known, Int128* places, BlockScratch scratch)
+    {
         if (groups == null) _rows.At(only) += length;
         else AggregateKernels.Count(groups, length, Pointer(_rows));
         for (int i = 0; i < _nulls.Length; i++) CountNulls(i, columns[i], groups, only, scratch);

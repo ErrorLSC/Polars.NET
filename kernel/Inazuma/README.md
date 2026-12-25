@@ -88,6 +88,13 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   rule chooses yet). Neither the rows nor all the groups are held then: the input is stages of its own, run as a stream (`GroupedRows`,
   an entry of the reader's stage as a merged join is), and one thread puts the rows into a table of groups that is handed on to the
   reader where a group ends, once it holds enough (`EngineOptions.GroupRows`), and another one begun.
+  * **A group starts where a row has not the key of the row above it** (`MergeKeys.RunStarts`, the first row of a batch against the
+    last of the batch before): no key is hashed or looked up. The groups are numbered as they start and their keys listed
+    (`AggregateTable.AppendRuns`, `KeyGroups.Append`). A block of long groups (`EngineOptions.RunRows` rows a group on average) is cut
+    where they start, and each group's aggregates are made of its values at once; a block of short ones is added row by row, by
+    the groups' numbers. A table gets room for as many groups as the one before it had (`AggregateTable.Expect`). Where the keys' kind
+    has its rows compared by a call for each pair (`MergeKeys.TiesAtOnce` false: 16-bit floats), a table finds its groups by
+    hashing the keys instead, as the other grouping does; a table is of one kind for its life.
   * **When:** the keys are all columns, and exactly they lead the order the rows are known to come in, in any order of them and
     whichever way each is sorted (Samidare's `RowOrders.Grouping`; a column of the order may be one its key is known to equal). The
     rows of a group then stand together, and a group is never in two tables: every aggregate is of all its rows.

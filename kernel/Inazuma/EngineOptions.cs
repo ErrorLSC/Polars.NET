@@ -52,8 +52,13 @@ namespace Kaminari.Inazuma;
 /// The groups such a grouping holds before it hands them on, where the next group ends (long strings and the values of a distinct
 /// count are counted as the tables put aside count them): with a block's rows more at most, what one lot of groups holds.
 /// </param>
+/// <param name="RunRows">
+/// The rows a group of such a grouping has at least, on average over a block, for the block to be cut where its groups start: each
+/// group's aggregates are then made of its values at once instead of row by row. Cutting costs about what 64 rows added one by one
+/// do (measured with three aggregates), and from twice that on it is never the slower way.
+/// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128)
 {
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;

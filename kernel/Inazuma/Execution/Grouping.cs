@@ -1,5 +1,8 @@
+using System.Numerics;
 using Apache.Arrow;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Joining;
 using Kaminari.Sazanami.Ordering;
 
@@ -29,6 +32,12 @@ internal sealed record GroupedInput(Stage[] Input, Schema InputSchema, Aggregate
 /// never in two of them, so each aggregate is of all its rows. Nothing of the input is held but the batch at hand and the one
 /// before it (the last row grouped tells where its group ends).
 /// </summary>
+/// <remarks>
+/// A group starts at each row that has not the key of the row above it (<see cref="MergeKeys.RunStarts"/>): no key is hashed or
+/// looked up, the groups are numbered as they start and their keys listed (<see cref="AggregateTable.AppendRuns"/>). Rows of one key
+/// that do not come together, in a table whose said order is false, are so many groups. Where the keys' kind has its rows
+/// compared by a call for each pair (<see cref="MergeKeys.TiesAtOnce"/>), the table finds the groups by hashing the keys instead.
+/// </remarks>
 internal sealed class GroupedRows(GroupedInput grouped, EngineOptions options) : IStageEntry
 {
     private readonly IBatchStream _input = new ResultStream(grouped.Input, grouped.InputSchema, options, feeds: true);
@@ -38,6 +47,7 @@ internal sealed class GroupedRows(GroupedInput grouped, EngineOptions options) :
     private Held? _batch, _before; // the batch at hand; the one before it, all of whose rows are in a table
     private int _start; // the first row of the batch at hand that is in no table yet
     private bool _ended;
+    private int _handed; // the groups of the last table handed on
 
     /// <exception cref="InvalidDataException">The rows, whose order is checked, do not come in it.</exception>
     public async ValueTask<SharedRows?> NextAsync(bool async, CancellationToken cancellationToken)
@@ -78,13 +88,60 @@ internal sealed class GroupedRows(GroupedInput grouped, EngineOptions options) :
         {
             _table = new(grouped.Sink);
             _table.Begin(0);
+            // As many groups as the lot before had, and what one more block may bring.
+            if (_handed > 0) _table.Expect(_handed + options.BlockRows);
+            // For the table's life: its keys are listed as the groups begin, or found by their hashes.
+            _byRuns = _batch!.Keys.TiesAtOnce;
         }
-        _scratch.Reset();
-        Span<ColumnBlock> blocks = _scratch.Rent<ColumnBlock>(grouped.InputSchema.FieldsList.Count);
-        for (int c = 0; c < blocks.Length; c++) blocks[c] = _batch!.Blocks.Block(c, _start, length, _scratch);
-        _table.Append(blocks, length, _scratch);
+        if (!_byRuns)
+        {
+            Rows(0, length, default, hashed: true);
+            _start += length;
+            return;
+        }
+        // Where each group starts: at a row that has not the key of the row above it. The first row of a batch goes by the last of the
+        // batch before, and the first of a table starts one whatever is above it.
+        _mask.Reserve(Masks.Words(length));
+        _starts.Reserve(length);
+        Span<ulong> mask = _mask.AsSpan(0, Masks.Words(length));
+        _batch!.Keys.RunStarts(_start, length, mask);
+        if (_table.Groups == 0 || _start == 0 && (_before is null || !_batch.Keys.Ties(0, _before.Keys, _before.Rows - 1))) mask[0] |= 1;
+        Span<int> starts = _starts.Span;
+        int count = 0;
+        for (int w = 0; w < mask.Length; w++)
+        {
+            for (ulong bits = mask[w]; bits != 0; bits &= bits - 1) starts[count++] = (w << 6) + BitOperations.TrailingZeroCount(bits);
+        }
+        starts = starts[..count];
+        if ((long)count * options.RunRows > length) Rows(0, length, starts, hashed: false);
+        else
+        {
+            // Long runs (EngineOptions.RunRows), each alone: an aggregate is then made of a run of values at once, not row by row.
+            int from = 0;
+            bool begins = false; // the rows above the first start go on with the last group
+            foreach (int start in starts)
+            {
+                if (start > from) Rows(from, start - from, begins ? [0] : [], hashed: false);
+                (from, begins) = (start, true);
+            }
+            Rows(from, length - from, begins ? [0] : [], hashed: false);
+        }
         _start += length;
+
+        // Some of them, from `from` on: the rows of `begin` each start a group, or the keys tell the groups (`hashed`).
+        void Rows(int from, int rows, ReadOnlySpan<int> begin, bool hashed)
+        {
+            _scratch.Reset();
+            Span<ColumnBlock> blocks = _scratch.Rent<ColumnBlock>(grouped.InputSchema.FieldsList.Count);
+            for (int c = 0; c < blocks.Length; c++) blocks[c] = _batch!.Blocks.Block(c, _start + from, rows, _scratch);
+            if (hashed) _table!.Append(blocks, rows, _scratch);
+            else _table!.AppendRuns(blocks, rows, begin, _scratch);
+        }
     }
+
+    private readonly NativeArray<ulong> _mask = new(); // of the block at hand: the rows that start a group
+    private readonly NativeArray<int> _starts = new(); // and which they are
+    private bool _byRuns; // whether the table at hand takes its groups from where they start
 
     // The groups at hand as rows, theirs who reads them; null without any.
     private SharedRows? Handed()
@@ -98,6 +155,7 @@ internal sealed class GroupedRows(GroupedInput grouped, EngineOptions options) :
                 table.Dispose();
                 return null;
             }
+            _handed = table.Groups;
             table.Settle(threads: 1);
             return new(new Groups(table, grouped.Columns), table.Groups);
         }
@@ -162,6 +220,8 @@ internal sealed class GroupedRows(GroupedInput grouped, EngineOptions options) :
         _input.Dispose();
         _check?.Dispose();
         _scratch.Dispose();
+        _mask.Dispose();
+        _starts.Dispose();
     }
 
     /// <summary>A batch of the input while its rows are grouped.</summary>
