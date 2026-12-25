@@ -86,8 +86,21 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     what its remaining rows would have failed with is not met, as beneath a limit.
 * **A grouping whose rows come group after group can be done as they come** instead (`EngineOptions.Group`; off unless asked for: no
   rule chooses yet). Neither the rows nor all the groups are held then: the input is stages of its own, run as a stream (`GroupedRows`,
-  an entry of the reader's stage as a merged join is), and one thread puts the rows into a table of groups that is handed on to the
-  reader where a group ends, once it holds enough (`EngineOptions.GroupRows`), and another one begun.
+  an entry of the reader's stage as a merged join is), and the rows are put into tables of groups, each handed on to the reader where
+  a group ends, once it holds enough (`EngineOptions.GroupRows`), and another one begun.
+  * **The threads group items of rows, cut where a group ends.** The thread that reads the groups reads the input and cuts it: an
+    item is the rows of a batch from where the item before ended, and the first rows of the next batch that go on with its last group
+    (`MergeKeys.EqualPrefix` by the last row read: a look at neighbouring rows, which leans on no order and searches nothing). Any
+    thread groups an item, into lots of its own, and the lots are read in the order of the rows (`OrderedQueue`,
+    `EngineOptions.GroupAhead` items ahead, helpers of its own). No two items share a group: nothing of two threads is ever merged,
+    so first and last values, distinct counts and the kind of a table need nothing more than one thread does.
+  * **A group too long for an item is one thread's.** Where the rows not cut off yet are twice `EngineOptions.MorselRows` or more and
+    the next batch goes on with their last group whole, the reading thread groups them alone, and that group batch by batch, once
+    the items before them are read; items begin again where the group ends. So what is held follows the threads and the rows of a
+    batch (the batches of the items ahead, and their lots), never the rows of a group or of the table. With one thread, unless it
+    is given a number of items ahead, there are no items: it groups batch by batch and holds two batches.
+  * **A failure comes in the order of the rows:** an item's when its lots are read; the input's (a row that breaks the order checked)
+    after the items of the rows before it. The order of a checked source is checked by the reading thread, before a row is in an item.
   * **A group starts where a row has not the key of the row above it** (`MergeKeys.RunStarts`, the first row of a batch against the
     last of the batch before): no key is hashed or looked up. The groups are numbered as they start and their keys listed
     (`AggregateTable.AppendRuns`, `KeyGroups.Append`). A block of long groups (`EngineOptions.RunRows` rows a group on average) is cut

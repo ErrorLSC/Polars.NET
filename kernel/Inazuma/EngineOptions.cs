@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma;
 /// The rows a result batch is gathered up to. A piece one thread made whole is a batch as it is from half as many on, and so is a
 /// piece of the source handed on (<see cref="PassRows"/>); what was gathered before such a piece is a batch of its own, however short.
 /// </param>
-/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted, and each side of a join that merges its inputs, and the input of a grouping done as the rows come, works with as many of its own.</param>
+/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted, and each side of a join that merges its inputs, the input of a grouping done as the rows come, and that grouping itself work with as many of their own.</param>
 /// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
 /// <param name="RowsApart">The groups in a thread's table before it is put aside, to be merged with the others by partitions, and another one begun.</param>
 /// <param name="MostApart">The groups in tables put aside before those are merged, not only at the end.</param>
@@ -42,28 +42,54 @@ namespace Kaminari.Inazuma;
 /// </param>
 /// <param name="Group">
 /// Whether a grouping of rows that come group after group (in an order its keys lead) is done as they come (<c>GroupedRows</c>): the
-/// groups are handed on some at a time, in the order of the rows, and neither the rows nor all the groups are held, but one thread
-/// alone groups. True: wherever a grouping can be; false or null: never (no rule chooses yet). With it or <paramref name="Merge"/>
+/// groups are handed on some at a time, in the order of the rows, and neither the rows nor all the groups are held: the threads
+/// group the rows of a batch each, cut where a group ends (<see cref="GroupAhead"/>), and one alone the rows of a group that goes on
+/// over many batches. True: wherever a grouping can be; false or null: never (no rule chooses yet). With it or <paramref name="Merge"/>
 /// a sort of rows that then come in its order is left out. Like <paramref name="Merge"/> it changes the rows only where a source's
 /// declared order is wrong and trusted (a group may then come more than once); besides, a sum of floating values is added up in
 /// another order (its last bits may differ), and a query that fails may have given rows before: groups are given as they are done.
 /// </param>
 /// <param name="GroupRows">
-/// The groups such a grouping holds before it hands them on, where the next group ends (long strings and the values of a distinct
-/// count are counted as the tables put aside count them): with a block's rows more at most, what one lot of groups holds.
+/// The groups a lot of such a grouping holds before it is handed on, where the next group ends (long strings and the values of a
+/// distinct count are counted as the tables put aside count them): with a block's rows more, the most one lot holds. A lot also ends
+/// where the rows a thread groups at a time do, so many are smaller.
 /// </param>
 /// <param name="RunRows">
 /// The rows a group of such a grouping has at least, on average over a block, for the block to be cut where its groups start: each
 /// group's aggregates are then made of its values at once instead of row by row. Cutting costs about what 64 rows added one by one
 /// do (measured with three aggregates), and from twice that on it is never the slower way.
 /// </param>
+/// <param name="GroupAhead">
+/// The items of such a grouping at work or done ahead of its reader: an item is the rows of a batch of the input from where the item
+/// before ended, with the first rows of the next that go on with its last group, grouped by one thread; its batches and its lots of
+/// groups are held until they are read, so this many times a batch and its groups are, at most. 0: one for each of
+/// <see cref="Threads"/>, and none at all with one thread, which then groups batch by batch and holds two batches (given a number, one
+/// thread groups that many items ahead itself). Where the rows not cut off yet are twice <see cref="MorselRows"/> or more and the next
+/// batch goes on with their last group whole, they are no item: one thread groups them and that group, holding no more of it than a batch.
+/// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0)
 {
+    /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
+    public GroupingWatch? Watch { get; init; }
+
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
 
     public static EngineOptions Default { get; } = new();
+}
+
+/// <summary>What groupings done as the rows come did, in all their runs with the options it is of: for tests, which also may look in as an item is begun.</summary>
+internal sealed class GroupingWatch
+{
+    /// <summary>The items forked: rows cut off where a group ends, grouped by any thread.</summary>
+    public long Items;
+
+    /// <summary>The times a group was too long for an item, and the reading thread grouped it alone.</summary>
+    public long Alone;
+
+    /// <summary>Called as an item is begun, by the thread that groups it.</summary>
+    public Action? Item { get; init; }
 }
 
 /// <summary>A side of a join.</summary>
