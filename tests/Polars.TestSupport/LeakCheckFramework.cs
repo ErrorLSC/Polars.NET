@@ -15,7 +15,8 @@ namespace Polars.TestSupport;
 /// assembly cleanup failure) when one was never released. Nothing frees a buffer that is not released, but one a frame owns
 /// (a scan of data in memory) is released with the frame, by its finalizer when a test does not dispose it. No collection
 /// is forced here, on purpose: it would hide what the library itself forgets to dispose. So a buffer reported is a leak, or
-/// a frame the test should dispose.
+/// a frame the test should dispose. The run also has a temporary directory of its own, and fails when a test leaves
+/// something in it (<see cref="TempRoot"/>).
 /// </summary>
 public sealed class LeakCheckFramework : XunitTestFramework
 {
@@ -31,6 +32,7 @@ public sealed class LeakCheckFramework : XunitTestFramework
         // Each allocation's stack only when asked (it costs a stack walk per allocation): the test is named regardless.
         NativeLeakTracking.Stacks = Environment.GetEnvironmentVariable(StacksVariable) is "1" or "true";
         NativeLeakTracking.Enabled = true;
+        TempRoot.Begin();
     }
 
     protected override ITestFrameworkExecutor CreateExecutor(AssemblyName assemblyName)
@@ -119,6 +121,7 @@ public sealed class LeakCheckFramework : XunitTestFramework
             await base.BeforeTestAssemblyFinishedAsync();
             string assembly = TestAssembly.Assembly.AssemblyPath;
             if (Leaks(assembly) is { } report) Aggregator.Add(new NativeBufferLeakException(report));
+            if (TempRoot.Left() is { } left) Aggregator.Add(new TemporaryFilesLeftException(left));
             // That the check ran (a framework that fails to load is replaced by xunit's own, silently: regress.sh looks for this).
             if (Environment.GetEnvironmentVariable("POLARS_NET_LEAK_CHECKED") is { Length: > 0 } checkedFile)
                 File.AppendAllText(checkedFile, $"{Path.GetFileNameWithoutExtension(assembly)}\n");
