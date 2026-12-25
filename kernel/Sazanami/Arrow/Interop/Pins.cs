@@ -19,12 +19,21 @@ internal sealed unsafe class Pins(int capacity = 8) : IDisposable
     {
         if (buffer.IsEmpty) return null;
         // Native memory stays put: its address alone (the batch keeps it while it is used), no handle.
-        if (MemoryMarshal.TryGetMemoryManager(buffer.Memory, out MemoryManager<byte>? manager, out int start, out _) && manager is INativeMemory native)
-            return native.Pointer + start;
+        if (TryNative(buffer, out byte* address)) return address;
         MemoryHandle handle = buffer.Memory.Pin();
         if (_count == _handles.Length) System.Array.Resize(ref _handles, _count == 0 ? Math.Max(1, capacity) : _count * 2);
         _handles[_count++] = handle;
         return (byte*)handle.Pointer;
+    }
+
+    /// <summary>Where <paramref name="buffer"/> lies when it is native memory (<see cref="INativeMemory"/>), which stays put while whoever holds it does; false for other memory, and for an empty buffer.</summary>
+    public static bool TryNative(ArrowBuffer buffer, out byte* address)
+    {
+        address = null;
+        if (buffer.IsEmpty || !MemoryMarshal.TryGetMemoryManager(buffer.Memory, out MemoryManager<byte>? manager, out int start, out _) || manager is not INativeMemory native)
+            return false;
+        address = native.Pointer + start;
+        return true;
     }
 
     /// <summary>The data buffers of a string or binary view array (its buffers from the third), pinned, by address.</summary>

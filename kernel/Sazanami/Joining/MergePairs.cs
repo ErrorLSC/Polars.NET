@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Sazanami.Joining;
@@ -45,6 +46,14 @@ internal enum MergeStop
 
     /// <summary>The left row is not of the run that is the window (or the window is empty): on with the rows behind the run.</summary>
     RunDone,
+
+    /// <summary>
+    /// The left rows from the state's left row up to <see cref="MergeState.LeftEnd"/> each pair with every right row of the run at
+    /// the state's right row (from it to the state's run end; of a whole run, with the whole window), and those pairs are many: none
+    /// of them was written (pairs made before are in the buffers). The caller takes some of those left rows, one at least, with all
+    /// of the run, tells the state (<see cref="MergeState.Took"/>) and calls again. Only where the caller asked for it.
+    /// </summary>
+    Product,
 }
 
 /// <summary>
@@ -65,6 +74,17 @@ internal struct MergeState
 
     /// <summary>How many rows of the run the left row was paired with already (a call stopped inside the run).</summary>
     public int Paired;
+
+    /// <summary>At <see cref="MergeStop.Product"/>: the first left row behind <see cref="Left"/> that is not of its key. Written there alone, and not read by <see cref="MergePairs.Next"/>.</summary>
+    public int LeftEnd;
+
+    /// <summary>After <see cref="MergeStop.Product"/>: <paramref name="rows"/> left rows from <see cref="Left"/> on were taken with every row of the run.</summary>
+    public void Took(int rows)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(rows, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(rows, LeftEnd - Left);
+        Left += rows;
+    }
 
     /// <summary>A new left batch: its row 0 is next. The right rows stay as they are, a run with them.</summary>
     public void NextLeft()
@@ -87,7 +107,8 @@ internal struct MergeState
 
 /// <summary>
 /// The key columns of one batch of a merge join's side, as <see cref="MergePairs"/> compares them: made once per batch
-/// (the only managed objects of a batch). The arrays must outlive it.
+/// (the only managed objects of a batch). The arrays must outlive it. Rows are read by the addresses of the arrays' buffers, found
+/// once here (<see cref="ArrowOrder.Columns"/>): the pins given for buffers that are not native memory must outlive it too.
 /// </summary>
 internal sealed class MergeKeys
 {
@@ -99,8 +120,9 @@ internal sealed class MergeKeys
     /// Whether one key of 32 or 64 bit whole numbers (dates, times, small decimals) without nulls may be read as plain
     /// numbers. Tests say no, to have the general comparison on the same rows.
     /// </param>
+    /// <param name="pins">Holds the keys' buffers that are not native memory in place for as long as the keys are used; null: those are read through their arrays.</param>
     /// <exception cref="NotSupportedException">A key's values have no order (<see cref="ArrowOrder.CanOrder"/>).</exception>
-    public MergeKeys(ReadOnlySpan<IArrowArray> keys, bool plain = true)
+    public MergeKeys(ReadOnlySpan<IArrowArray> keys, bool plain = true, Pins? pins = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(keys.Length, 1, nameof(keys));
         var columns = new OrderColumn[keys.Length];
@@ -113,7 +135,7 @@ internal sealed class MergeKeys
             MayBeNull |= keys[k].NullCount != 0;
             columns[k] = new OrderColumn(keys[k]);
         }
-        _columns = ArrowOrder.Columns(columns);
+        _columns = ArrowOrder.Columns(columns, pins);
         _first = keys[0];
         Length = _first.Length;
         if (plain && keys.Length == 1 && !MayBeNull)
@@ -132,6 +154,9 @@ internal sealed class MergeKeys
     /// a call for each pair of rows (16-bit floats, decimals of 32 bytes, dictionaries of such): slower than hashing the rows.
     /// </summary>
     public bool TiesAtOnce => _columns.All(static c => c.PairsAtOnce);
+
+    /// <summary>Whether every key is read by the addresses of its buffers (<see cref="ArrowOrder.Columns"/>).</summary>
+    internal bool ByAddress => _columns.All(static c => c.ByAddress);
 
     /// <summary>The rows of the batch.</summary>
     public int Length { get; }
@@ -421,9 +446,18 @@ internal sealed class MergePairs
     /// <paramref name="lefts"/> for inner and left joins; not written for semi and anti joins.
     /// </param>
     /// <param name="count">The pairs written.</param>
+    /// <param name="runPairs">
+    /// The pairs a run of right rows makes with the left rows of its key from which they are not written but reported
+    /// (<see cref="MergeStop.Product"/>): the caller takes them as so many left rows by so many right rows. 0: never, every pair is
+    /// written. Only joins that give right rows report, and only where a left row has none of its pairs written yet.
+    /// </param>
+    /// <param name="runRows">The right rows a run has at least to be reported so (short runs are never looked at for it).</param>
     /// <returns>Why the call stopped.</returns>
-    public MergeStop Next(MergeKeys left, MergeKeys right, bool wholeRun, bool moreRight, ref MergeState state, Span<int> lefts, Span<int> rights, out int count)
+    public MergeStop Next(MergeKeys left, MergeKeys right, bool wholeRun, bool moreRight, ref MergeState state, Span<int> lefts, Span<int> rights, out int count,
+        int runPairs = 0, int runRows = ProductFromRows)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(runPairs);
+        ArgumentOutOfRangeException.ThrowIfLessThan(runRows, 1);
         SameTypes(left, right);
         if (left.Count != _order.Length) throw new ArgumentException($"The batch has {left.Count} keys, the order {_order.Length}.", nameof(left));
         bool pairs = HasRights, unmatched = _kind is MergeKind.Left or MergeKind.Anti;
@@ -444,8 +478,8 @@ internal sealed class MergePairs
             // Plain numbers go on by themselves, up to a run that may go on behind the window or has no room in the buffers; the step below takes that.
             if (plain && end == 0 && paired == 0)
             {
-                if (left.Width == 4) Plain(left4, right4, _kind, moreRight, ref l, ref r, lefts, rights, ref n);
-                else Plain(left8, right8, _kind, moreRight, ref l, ref r, lefts, rights, ref n);
+                if (left.Width == 4) Plain(left4, right4, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs);
+                else Plain(left8, right8, _kind, moreRight, ref l, ref r, lefts, rights, ref n, runPairs);
             }
             if (l == leftRows)
             {
@@ -505,14 +539,34 @@ internal sealed class MergePairs
             }
             if (end == 0)
             {
-                int e = r + 1;
-                while (e < rightRows && right.Ties(r, right, e)) e++;
+                // The first rows one by one (most runs are short); one that goes on, by many pairs of neighbours at a time.
+                int e = r + 1, soon = (int)Math.Min(rightRows, r + 1L + RunSoon);
+                while (e < soon && right.Ties(r, right, e)) e++;
+                if (e == soon && e < rightRows) e = right.RunEnd(e, right, r);
                 if (e == rightRows && moreRight)
                 {
                     stop = MergeStop.RunAtEnd;
                     break;
                 }
                 end = e;
+            }
+            if (runPairs > 0 && paired == 0 && end - r >= runRows)
+            {
+                // Many right rows: with enough left rows of the key the pairs are not written. One look at the left row that many
+                // further on tells whether there may be (under order, the rows between tie as well); the run of left rows itself
+                // is then found exactly, whatever their order.
+                int run = end - r;
+                long need = ((long)runPairs + run - 1) / run;
+                if (leftRows - l >= need && (need == 1 || left.Ties(l + (int)need - 1, left, l)))
+                {
+                    int leftEnd = left.RunEnd(l + 1, left, l);
+                    if (leftEnd - l >= need)
+                    {
+                        state.LeftEnd = leftEnd;
+                        stop = MergeStop.Product;
+                        break;
+                    }
+                }
             }
             int from = r + paired, take = Math.Min(end - from, room - n);
             lefts.Slice(n, take).Fill(l);
@@ -538,6 +592,12 @@ internal sealed class MergePairs
         count = n;
         return stop;
     }
+
+    /// <summary>The right rows a run has at least for its pairs to be reported instead of written (<see cref="MergeStop.Product"/>), unless the caller says another number.</summary>
+    internal const int ProductFromRows = 16;
+
+    // The rows of a run that are compared one by one before its end is looked for many pairs at a time.
+    private const int RunSoon = 4;
 
     /// <summary>
     /// The left rows from the state's on once the right side has ended (after <see cref="MergeStop.RightEnd"/> of its
@@ -590,10 +650,12 @@ internal sealed class MergePairs
     /// <summary>
     /// The merge over one ascending key of plain numbers without nulls, as long as each left row's pairs have room: it
     /// stops in front of a run at the window's end that may go on, of one whose rows are more than the buffers have room
-    /// for, and at the end of a side or of the buffers. A loop of branches on purpose: measured faster than one without.
+    /// for, of one whose pairs may be many enough not to be written (<paramref name="runPairs"/>: the left row that many pairs
+    /// further on has the key too; the step that reports them looks closer), and at the end of a side or of the buffers. A loop of
+    /// branches on purpose: measured faster than one without.
     /// </summary>
     private static void Plain<T>(ReadOnlySpan<T> leftKeys, ReadOnlySpan<T> rightKeys, MergeKind kind, bool moreRight, ref int left, ref int right,
-        Span<int> lefts, Span<int> rights, ref int count)
+        Span<int> lefts, Span<int> rights, ref int count, int runPairs)
         where T : unmanaged, IComparisonOperators<T, T, bool>
     {
         int l = left, r = right, n = count;
@@ -626,6 +688,14 @@ internal sealed class MergePairs
                         while (end < rightKeys.Length && rightKeys[end] == b) end++;
                         int run = end - r;
                         if (end == rightKeys.Length && moreRight || run > lefts.Length - n) break;
+                        if (run >= ProductFromRows && runPairs != 0)
+                        {
+                            // (About the left rows that make the pairs many, found without a division or a call, which cost every key here:
+                            // those of the power of two below the run's rows, up to twice what is needed, and one fewer at most where
+                            // the pairs asked for are no power of two. The step that reports counts exactly.)
+                            int need = Math.Max(1, runPairs >> BitOperations.Log2((uint)run));
+                            if (need <= leftKeys.Length - l && leftKeys[l + need - 1] == b) break;
+                        }
                         do
                         {
                             for (int i = 0; i < run; i++)

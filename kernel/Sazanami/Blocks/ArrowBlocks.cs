@@ -58,6 +58,9 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         for (; _count < arrays.Length; _count++) _columns[_count] = reads is null || reads.Contains(_count) ? Read(arrays[_count].Data) : default;
     }
 
+    /// <summary>What holds the open columns' buffers in place: until the next <see cref="Open"/> or <see cref="Dispose"/>, as the columns.</summary>
+    internal Pins Pins => _pins;
+
     /// <summary>The columns open.</summary>
     public int Count => _count;
 

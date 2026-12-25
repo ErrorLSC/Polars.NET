@@ -37,6 +37,12 @@ check, a sampler of range boundaries or a counting sort of your own.
 * strings and binaries by their bytes, unsigned (code point order for UTF-8);
 * dictionary-encoded values by the values their indices name.
 
+Rows are read by the addresses of a column's buffers where those are known for as long as the column is used
+(`ArrowOrder.Columns`, internal): native memory as it is, other memory through the `Arrow/Interop/Pins` the caller gives and
+keeps; validity, whole numbers, 32 and 64 bit floats and views are read so, with the row and every view checked against
+its buffer. Without an address (managed memory and no pins, a validity shorter than its rows) and for the other kinds a row
+is read through its array, to the same result.
+
 A `SortKey(Descending, NullsFirst)` gives each key its direction and where its nulls go. A row is null at a nested key
 (`OrderColumn.Fields`: the child index at each struct level) when the field or a struct above it is null.
 

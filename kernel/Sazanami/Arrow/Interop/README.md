@@ -18,7 +18,7 @@ GC as memory pressure and are banned (`BannedSymbols.txt`, `AGENTS.md`).
 | Buffers built in native memory turned into Apache.Arrow arrays (builders, compute kernels) | `NativeBatchExport` (`Allocate`, `Own`, `NewArray`, `Import` / `ImportArray`, `FreeAll`) |
 | A buffer of another natively held batch put into a new one without copying | `NativeBatchExport.TryShare` |
 | One pool block that several arrays point into | `SharedBlock` (`Share`) |
-| The addresses of an array's buffers while it is held (native memory as it is, managed memory pinned) | `Pins` (`Pin`, `ViewData`) |
+| The addresses of an array's buffers while it is held (native memory as it is, managed memory pinned) | `Pins` (`Pin`, `ViewData`; `TryNative`: the address of native memory alone, which needs no holding) |
 | The native memory behind arrays' buffers, freed with the last of them | `NativeMemoryOwner`; one buffer's view of it is `NativeBufferMemory` |
 | The C structs themselves | `NativeCArray` (`ArrowArray`), `NativeCSchema` (`ArrowSchema`), `CArrowArrayStream` (`ArrowArrayStream`) |
 

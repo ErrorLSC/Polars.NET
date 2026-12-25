@@ -16,6 +16,7 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 | The rows found taken from a column | `Blocks/BlockKernels.Take` |
 | The pairs of rows (left, right) of two sides sorted by the keys, a buffer at a time | `MergePairs.Next`, with a `MergeKeys` per batch and one `MergeState` per join |
 | The left rows that are left once the right side has ended | `MergePairs.Rest` |
+| Many left rows of a key by its many right rows without their pairs written (the caller takes them as rows by rows) | `MergePairs.Next` with `runPairs` → `MergeStop.Product`, `MergeState.LeftEnd`, `Took` |
 | How far a run of equal keys goes on in the next batch | `MergeKeys.EqualPrefix` |
 | The first row of a batch that does not sort before a row of the other side, by halving (where a batch may be entered: the one search of the merge) | `MergeKeys.Reach` |
 | Where the rows of a key end, from any row on (rows that come group after group, grouped as they come): the first rows compared one by one, a run that goes on by its neighbouring pairs, many at a time | `MergeKeys.RunEnd` |
@@ -50,7 +51,8 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
   gives some row of the batch, in as many steps.
 * **The keys of a batch are read by many threads at once** (compared, their runs' ends found): nothing of them is written
   after they are made.
-* **Keys are compared by `Ordering/ArrowOrder`** (the columns made once per batch), and tie as they sort. One ascending
+* **Keys are compared by `Ordering/ArrowOrder`** (the columns made once per batch, which read rows by the addresses of their
+  buffers: `MergeKeys` takes the `Pins` that hold memory that is not native in place), and tie as they sort. One ascending
   key of 32 or 64 bit whole numbers without nulls is compared as plain numbers, runs of several right rows too: up to a
   run that may go on behind the window, or that has more rows than the buffers have room for.
 * **With nulls not equal** a left row with a null at any key has no match, whatever it ties with, and only the left row
@@ -58,5 +60,11 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 * **A run at the end of a window** that more rows may follow is reported, not paired (`RunAtEnd`): the caller copies it
   together with what follows of it and gives that window as the whole run (`RunDone` at the first left row of another
   key). Semi and anti joins need no run: one right row of the key decides.
+* **A run of many right rows with many left rows of its key is reported, not written**, where the caller asks for it
+  (`runPairs`, from `runRows` right rows on): `Product`, with the left rows of the key from the state's left row to `LeftEnd`
+  (found by `MergeKeys.RunEnd`, which leans on no order) and the run at the state's right row. The caller takes some of those
+  left rows with all of the run (`Took`) and calls again. One look at the left row that many pairs further on says whether a
+  run is worth the closer look; the plain loop makes that look with a shift (about the left rows needed: those of the power of
+  two below the run's rows), for a division or a call inside it costs every key. Pairs written before the stop are in the buffers.
 * **A call stops where the buffers are full**, inside a run if need be; the state holds the left row, the right row, the
   run's end and how much of it the left row has. A new batch or window is told to the state (`NextLeft`, `NextRight`).

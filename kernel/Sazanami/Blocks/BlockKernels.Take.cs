@@ -68,6 +68,40 @@ internal static unsafe partial class BlockKernels
         }
     }
 
+    /// <summary>
+    /// Row numbers that go up by one every <paramref name="each"/> places: <paramref name="first"/> for the places left of it from
+    /// <paramref name="phase"/> on (each - phase of them), then first + 1 for each places, and so on, <paramref name="count"/> in
+    /// all into <paramref name="rows"/>. What <see cref="Take"/> takes for rows that are each given so many times one after another.
+    /// </summary>
+    public static void Repeated(int first, int each, int phase, int* rows, int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(each, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)phase, (uint)each, nameof(phase));
+        for (int i = 0; i < count; first++, phase = 0)
+        {
+            int n = Math.Min(each - phase, count - i);
+            new Span<int>(rows + i, n).Fill(first);
+            i += n;
+        }
+    }
+
+    /// <summary>
+    /// Row numbers that go round <paramref name="each"/> rows: from <paramref name="first"/> + <paramref name="phase"/> up to
+    /// first + each - 1, then from first again, <paramref name="count"/> in all into <paramref name="rows"/>. What <see cref="Take"/>
+    /// takes for a run of rows given again and again.
+    /// </summary>
+    public static void Cycled(int first, int each, int phase, int* rows, int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(each, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)phase, (uint)each, nameof(phase));
+        for (int i = 0; i < count; phase = 0)
+        {
+            int n = Math.Min(each - phase, count - i), row = first + phase;
+            for (int j = 0; j < n; j++) rows[i + j] = row + j;
+            i += n;
+        }
+    }
+
     private static T* Values<T>(void* values, int* rows, int count, BlockScratch scratch) where T : unmanaged
     {
         T* from = (T*)values, target = scratch.RentPointer<T>(count);

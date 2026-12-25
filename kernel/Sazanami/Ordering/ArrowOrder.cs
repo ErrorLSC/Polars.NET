@@ -6,6 +6,7 @@ using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Kernels;
@@ -206,14 +207,20 @@ public static class ArrowOrder
             new(type, 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer((byte[])[0, 0, 0, 0, .. BitConverter.GetBytes(bytes.Length)]), new ArrowBuffer(bytes.ToArray())]);
     }
 
-    internal static Column[] Columns(ReadOnlySpan<OrderColumn> keys)
+    /// <summary>
+    /// The keys' columns. Each finds the addresses of its buffers once, here, and reads rows by them: those of native memory
+    /// (<see cref="INativeMemory"/>) as they are, the others through <paramref name="pins"/> where given (which must then outlive the
+    /// columns, as the arrays must); a buffer without an address is read through its array as ever, to the same result.
+    /// </summary>
+    internal static Column[] Columns(ReadOnlySpan<OrderColumn> keys, Pins? pins = null)
     {
         var columns = new Column[keys.Length];
-        for (int k = 0; k < keys.Length; k++) columns[k] = Column.Of(keys[k]);
+        for (int k = 0; k < keys.Length; k++) columns[k] = Column.Of(keys[k], pins);
         return columns;
     }
 
     /// <summary>How two rows compare at one key.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int Compare(Column x, int a, Column y, int b, SortKey order)
     {
         bool aNull = x.IsNull(a), bNull = y.IsNull(b);
@@ -233,8 +240,15 @@ public static class ArrowOrder
     private static bool IsSet(ReadOnlySpan<ulong> bits, int j) => (bits[j >> 6] >> (j & 63) & 1) != 0;
 
     /// <summary>A key's values in one batch: the field's array, the structs above it, and where its rows lie in it.</summary>
-    internal abstract class Column
+    /// <remarks>
+    /// Read by many threads at once: nothing of it is written once it is made, but what a dictionary learns of its values' order
+    /// (the same from every thread).
+    /// </remarks>
+    internal abstract unsafe class Column
     {
+        private readonly byte* _validity; // the field array's validity by address, where it may hold nulls and is read so
+        private readonly long _validityBit; // the bit of the array's index 0 in it
+        private readonly bool _directNulls; // the array's own validity alone says which index is null, and is read by address (or there are no nulls)
         private StructArray[] _parents = [];
         private int[] _parentShifts = [];
         private bool _nulls; // whether a row may be null at the key (the field's or a struct's validity, or a dictionary's null values)
@@ -244,7 +258,7 @@ public static class ArrowOrder
         public int RowsChecked { get; set; } = int.MaxValue;
 
 
-        public static Column Of(OrderColumn key)
+        public static Column Of(OrderColumn key, Pins? pins = null)
         {
             IArrowArray array = key.Column;
             List<StructArray> parents = [];
@@ -259,7 +273,7 @@ public static class ArrowOrder
                 shift += s.Offset; // its children's data is not sliced with it (StructArray.Fields is: not taken)
                 array = ArrowArrayFactory.BuildArray(s.Data.Children[f]);
             }
-            Column column = Leaf(array);
+            Column column = Leaf(array, pins);
             column._parents = [.. parents];
             column._parentShifts = [.. shifts];
             column.Shift = shift;
@@ -267,54 +281,106 @@ public static class ArrowOrder
             return column;
         }
 
-        public static Column Leaf(IArrowArray array) => array switch
+        public static Column Leaf(IArrowArray array, Pins? pins = null) => array switch
         {
-            Int8Array a => new Numbers<sbyte>(a),
-            Int16Array a => new Numbers<short>(a),
-            Int32Array a => new Numbers<int>(a),
-            Int64Array a => new Numbers<long>(a),
-            UInt8Array a => new Numbers<byte>(a),
-            UInt16Array a => new Numbers<ushort>(a),
-            UInt32Array a => new Numbers<uint>(a),
-            UInt64Array a => new Numbers<ulong>(a),
-            Date32Array a => new Numbers<int>(a),
-            Date64Array a => new Numbers<long>(a),
-            Time32Array a => new Numbers<int>(a),
-            Time64Array a => new Numbers<long>(a),
-            TimestampArray a => new Numbers<long>(a),
-            DurationArray a => new Numbers<long>(a),
-            Decimal32Array a => new Numbers<int>(a),
-            Decimal64Array a => new Numbers<long>(a),
-            HalfFloatArray a => new Halves(a),
-            FloatArray a => new Floats<float>(a),
-            DoubleArray a => new Floats<double>(a),
-            Decimal128Array a => new Wide(a, 16),
-            Decimal256Array a => new Wide(a, 32),
-            BooleanArray a => new Booleans(a),
-            BinaryArray a => new OffsetBytes(a), // StringArray too
-            LargeBinaryArray a => new LargeOffsetBytes(a),
-            BinaryViewArray a => new ViewBytes(a), // StringViewArray too
-            FixedSizeBinaryArray a => new FixedBytes(a, ((FixedSizeBinaryType)a.Data.DataType).ByteWidth),
-            DictionaryArray a => new Dictionary(a),
+            Int8Array a => new Numbers<sbyte>(a, pins),
+            Int16Array a => new Numbers<short>(a, pins),
+            Int32Array a => new Numbers<int>(a, pins),
+            Int64Array a => new Numbers<long>(a, pins),
+            UInt8Array a => new Numbers<byte>(a, pins),
+            UInt16Array a => new Numbers<ushort>(a, pins),
+            UInt32Array a => new Numbers<uint>(a, pins),
+            UInt64Array a => new Numbers<ulong>(a, pins),
+            Date32Array a => new Numbers<int>(a, pins),
+            Date64Array a => new Numbers<long>(a, pins),
+            Time32Array a => new Numbers<int>(a, pins),
+            Time64Array a => new Numbers<long>(a, pins),
+            TimestampArray a => new Numbers<long>(a, pins),
+            DurationArray a => new Numbers<long>(a, pins),
+            Decimal32Array a => new Numbers<int>(a, pins),
+            Decimal64Array a => new Numbers<long>(a, pins),
+            HalfFloatArray a => new Halves(a, pins),
+            FloatArray a => new Floats<float>(a, pins),
+            DoubleArray a => new Floats<double>(a, pins),
+            Decimal128Array a => new Wide(a, 16, pins),
+            Decimal256Array a => new Wide(a, 32, pins),
+            BooleanArray a => new Booleans(a, pins),
+            BinaryArray a => new OffsetBytes(a, pins), // StringArray too
+            LargeBinaryArray a => new LargeOffsetBytes(a, pins),
+            BinaryViewArray a => new ViewBytes(a, pins), // StringViewArray too
+            FixedSizeBinaryArray a => new FixedBytes(a, ((FixedSizeBinaryType)a.Data.DataType).ByteWidth, pins),
+            DictionaryArray a => new Dictionary(a, pins),
             _ => throw new NotSupportedException($"Values of type {array.Data.DataType.Name} have no order here."),
         };
 
-        protected Column(IArrowArray array) => Array = array;
+        /// <param name="array">The field's array.</param>
+        /// <param name="pins">Holds the buffers that are not native memory in place; null: those are read through the array.</param>
+        /// <param name="ownNulls">Whether the array's validity alone says which index is null (a dictionary's values may be null too).</param>
+        protected Column(IArrowArray array, Pins? pins, bool ownNulls = true)
+        {
+            Array = array;
+            Rows = array.Length;
+            if (!ownNulls) return;
+            ArrayData data = array.Data;
+            if (array.NullCount == 0)
+            {
+                _directNulls = true;
+                return;
+            }
+            if (data.Buffers.Length == 0) return;
+            byte* validity = Address(data.Buffers[0], pins);
+            if (validity == null || data.Buffers[0].Length < ((long)data.Offset + data.Length + 7) >> 3) return;
+            _validity = validity;
+            _validityBit = data.Offset;
+            _directNulls = true;
+        }
 
         protected IArrowArray Array { get; }
+
+        /// <summary>The indexes of the field's array.</summary>
+        protected int Rows { get; }
+
+        /// <summary>Whether rows are read by the addresses of the array's buffers (their nulls and their values), not through the array: for the kinds that can be.</summary>
+        public virtual bool ByAddress => false;
+
+        /// <summary>Whether a row's being null is read by address (or no index is null).</summary>
+        protected bool NullsByAddress => _directNulls;
+
+        /// <summary>Where <paramref name="buffer"/> lies, when that is known for as long as the column is used: native memory, or held in place by <paramref name="pins"/>; else null (an empty buffer too).</summary>
+        protected static byte* Address(ArrowBuffer buffer, Pins? pins) => AddressOf(buffer, pins);
+
+        internal static byte* AddressOf(ArrowBuffer buffer, Pins? pins)
+        {
+            if (pins is not null) return pins.Pin(buffer);
+            return Pins.TryNative(buffer, out byte* address) ? address : null;
+        }
+
+        protected static ArgumentOutOfRangeException Outside(int i, int rows) => new("row", $"Index {i} lies outside the {rows} values of a key's array.");
 
 
         /// <summary>Whether the field's own array may hold nulls.</summary>
         protected virtual bool LeafNulls => Array.NullCount > 0;
 
         /// <summary>Whether the column's row <paramref name="row"/> is null at the key.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool IsNull(int row)
+        {
+            if (_parents.Length != 0 && ParentNull(row)) return true;
+            int i = row + Shift;
+            if (!_directNulls) return IsNullAt(i);
+            if ((uint)i >= (uint)Rows) throw Outside(i, Rows);
+            if (_validity == null) return false;
+            long bit = _validityBit + i;
+            return (_validity[bit >> 3] >> (int)(bit & 7) & 1) == 0;
+        }
+
+        private bool ParentNull(int row)
         {
             for (int p = 0; p < _parents.Length; p++)
             {
                 if (_parents[p].IsNull(row + _parentShifts[p])) return true;
             }
-            return IsNullAt(row + Shift);
+            return false;
         }
 
         /// <summary>Whether index <paramref name="i"/> of the field's array is null.</summary>
@@ -442,11 +508,22 @@ public static class ArrowOrder
     }
 
     /// <summary>Integers, and values stored as integers (dates, times, timestamps, durations, small decimals).</summary>
-    private sealed class Numbers<T>(IArrowArray array) : Column(array) where T : unmanaged, INumber<T>
+    private sealed unsafe class Numbers<T>(IArrowArray array, Pins? pins) : Column(array, pins) where T : unmanaged, INumber<T>
     {
-        internal ReadOnlySpan<T> Values => MemoryMarshal.Cast<byte, T>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
+        private readonly T* _values = (T*)ValuesAddress(array, sizeof(T), pins); // index 0's, where read by address
 
-        public override int CompareAt(int i, Column other, int j) => Values[i].CompareTo(((Numbers<T>)other).Values[j]);
+        public override bool ByAddress => NullsByAddress && (_values != null || Rows == 0);
+
+        internal ReadOnlySpan<T> Values => _values != null ? new(_values, Rows) : MemoryMarshal.Cast<byte, T>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
+
+        public override int CompareAt(int i, Column other, int j)
+        {
+            var o = (Numbers<T>)other;
+            if (_values == null || o._values == null) return Values[i].CompareTo(o.Values[j]);
+            if ((uint)i >= (uint)Rows) throw Outside(i, Rows);
+            if ((uint)j >= (uint)o.Rows) throw Outside(j, o.Rows);
+            return _values[i].CompareTo(o._values[j]);
+        }
 
         public override int KeepAt(int i, NativeArray<byte> into) => Put(MemoryMarshal.AsBytes(Values.Slice(i, 1)), into);
 
@@ -458,6 +535,18 @@ public static class ArrowOrder
 
         public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both) =>
             NumberPairs(Values, first, n, descending, bad, tie, ties);
+    }
+
+    /// <summary>
+    /// Where index 0 of an array of values <paramref name="width"/> bytes wide lies (its second buffer, from the array's offset on), when
+    /// the buffer has an address (<see cref="Column.Address"/>) and holds every index; else null.
+    /// </summary>
+    private static unsafe byte* ValuesAddress(IArrowArray array, int width, Pins? pins)
+    {
+        ArrayData data = array.Data;
+        if (data.Buffers.Length < 2) return null;
+        byte* address = Column.AddressOf(data.Buffers[1], pins);
+        return address != null && data.Buffers[1].Length >= ((long)data.Offset + data.Length) * width ? address + (long)data.Offset * width : null;
     }
 
     /// <summary>Pairs of fixed-width numbers, a vector at a time (a vector's lanes divide a bitmap word).</summary>
@@ -495,11 +584,22 @@ public static class ArrowOrder
     }
 
     /// <summary>FLOAT and DOUBLE: NaN above every number and equal to itself, -0.0 equal to 0.0.</summary>
-    private sealed class Floats<T>(IArrowArray array) : Column(array) where T : unmanaged, IFloatingPoint<T>
+    private sealed unsafe class Floats<T>(IArrowArray array, Pins? pins) : Column(array, pins) where T : unmanaged, IFloatingPoint<T>
     {
-        private ReadOnlySpan<T> Values => MemoryMarshal.Cast<byte, T>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
+        private readonly T* _values = (T*)ValuesAddress(array, sizeof(T), pins); // index 0's, where read by address
 
-        public override int CompareAt(int i, Column other, int j) => CompareFloats(Values[i], ((Floats<T>)other).Values[j]);
+        public override bool ByAddress => NullsByAddress && (_values != null || Rows == 0);
+
+        private ReadOnlySpan<T> Values => _values != null ? new(_values, Rows) : MemoryMarshal.Cast<byte, T>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
+
+        public override int CompareAt(int i, Column other, int j)
+        {
+            var o = (Floats<T>)other;
+            if (_values == null || o._values == null) return CompareFloats(Values[i], o.Values[j]);
+            if ((uint)i >= (uint)Rows) throw Outside(i, Rows);
+            if ((uint)j >= (uint)o.Rows) throw Outside(j, o.Rows);
+            return CompareFloats(_values[i], o._values[j]);
+        }
 
         public override int KeepAt(int i, NativeArray<byte> into) => Put(MemoryMarshal.AsBytes(Values.Slice(i, 1)), into);
 
@@ -564,7 +664,7 @@ public static class ArrowOrder
     }
 
     /// <summary>FLOAT16, compared one by one (no vectors of halves).</summary>
-    private sealed class Halves(IArrowArray array) : Column(array)
+    private sealed class Halves(IArrowArray array, Pins? pins) : Column(array, pins)
     {
         public override bool PairsAtOnce => false;
 
@@ -578,7 +678,7 @@ public static class ArrowOrder
     }
 
     /// <summary>Decimals of 16 or 32 bytes (little-endian two's complement).</summary>
-    private sealed class Wide(IArrowArray array, int width) : Column(array)
+    private sealed class Wide(IArrowArray array, int width, Pins? pins) : Column(array, pins)
     {
         public override bool PairsAtOnce => width == 16;
 
@@ -621,7 +721,7 @@ public static class ArrowOrder
     }
 
     /// <summary>Booleans, false first: compared a bitmap word at a time.</summary>
-    private sealed class Booleans(BooleanArray array) : Column(array)
+    private sealed class Booleans(BooleanArray array, Pins? pins) : Column(array, pins)
     {
         public override int CompareAt(int i, Column other, int j) => array.GetValue(i)!.Value.CompareTo(((Booleans)other).Get(j));
 
@@ -645,7 +745,7 @@ public static class ArrowOrder
     }
 
     /// <summary>Strings and binaries: their bytes, unsigned. Pairs holding a null are not looked at (a view there may point anywhere).</summary>
-    private abstract class Bytes(IArrowArray array) : Column(array)
+    private abstract class Bytes(IArrowArray array, Pins? pins) : Column(array, pins)
     {
         protected abstract ReadOnlySpan<byte> Get(int i);
 
@@ -669,7 +769,7 @@ public static class ArrowOrder
     }
 
     /// <summary>Strings and binaries with int offsets: their pairs by <see cref="AdjacentBytes.Order"/> (offsets checked; nulls' bits cleared after).</summary>
-    private sealed class OffsetBytes(BinaryArray array) : Bytes(array)
+    private sealed class OffsetBytes(BinaryArray array, Pins? pins) : Bytes(array, pins)
     {
         protected override ReadOnlySpan<byte> Get(int i) => array.GetBytes(i);
 
@@ -683,7 +783,7 @@ public static class ArrowOrder
     }
 
     /// <summary>Strings and binaries with long offsets: each pair's bytes sliced from the data (checked), compared where they first differ.</summary>
-    private sealed class LargeOffsetBytes(LargeBinaryArray array) : Bytes(array)
+    private sealed class LargeOffsetBytes(LargeBinaryArray array, Pins? pins) : Bytes(array, pins)
     {
         protected override ReadOnlySpan<byte> Get(int i) => array.GetBytes(i);
 
@@ -707,14 +807,56 @@ public static class ArrowOrder
         }
     }
 
-    /// <summary>String and binary views: their 4-byte prefixes, inline, decide most pairs.</summary>
     /// <summary>
     /// String and binary views: each row's bytes found once (inline, or in its data buffer: buffer, offset and length
     /// checked against it), then each pair compared where they first differ (<see cref="AdjacentBytes.CommonPrefix(ref byte, ref byte, int)"/>).
     /// </summary>
-    private sealed class ViewBytes(BinaryViewArray array) : Bytes(array)
+    private sealed unsafe class ViewBytes : Bytes
     {
-        protected override ReadOnlySpan<byte> Get(int i) => array.GetBytes(i);
+        private readonly BinaryViewArray _array;
+        private readonly byte* _views; // index 0's view, where the views and every data buffer are read by address
+        private readonly (nint Start, int Length)[] _data = []; // the data buffers then
+
+        public ViewBytes(BinaryViewArray array, Pins? pins) : base(array, pins)
+        {
+            _array = array;
+            ArrowBuffer[] buffers = array.Data.Buffers;
+            if (buffers.Length < 2) return;
+            byte* views = Address(buffers[1], pins);
+            if (views == null || buffers[1].Length < ((long)array.Data.Offset + array.Data.Length) * 16) return;
+            (nint, int)[] data = buffers.Length == 2 ? [] : new (nint, int)[buffers.Length - 2];
+            for (int b = 0; b < data.Length; b++)
+            {
+                byte* start = Address(buffers[b + 2], pins);
+                // (An empty buffer has no address and no byte to read: a view into it is refused as one past its data is.)
+                if (start == null && !buffers[b + 2].IsEmpty) return;
+                data[b] = ((nint)start, buffers[b + 2].Length);
+            }
+            _views = views + (long)array.Data.Offset * 16;
+            _data = data;
+        }
+
+        public override bool ByAddress => NullsByAddress && (_views != null || Rows == 0);
+
+        protected override ReadOnlySpan<byte> Get(int i) => _views != null ? View(i) : _array.GetBytes(i);
+
+        // The bytes of index i (not null: a null's view may hold anything), by address: the index, and a view into a data buffer, checked.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ReadOnlySpan<byte> View(int i)
+        {
+            if ((uint)i >= (uint)Rows) throw Outside(i, Rows);
+            byte* view = _views + 16L * i;
+            int length = Unsafe.ReadUnaligned<int>(view);
+            if ((uint)length <= 12) return new(view + 4, length);
+            int buffer = Unsafe.ReadUnaligned<int>(view + 8), offset = Unsafe.ReadUnaligned<int>(view + 12);
+            (nint Start, int Length)[] data = _data;
+            if (length < 0 || (uint)buffer >= (uint)data.Length || offset < 0 || (long)offset + length > data[buffer].Length)
+                throw new InvalidDataException($"A string view of row {i} has a negative length or points past its data.");
+            return new((byte*)data[buffer].Start + offset, length);
+        }
+
+        public override int CompareAt(int i, Column other, int j) =>
+            _views != null && other is ViewBytes { _views: not null } o ? Math.Sign(AdjacentBytes.Compare(View(i), o.View(j))) : base.CompareAt(i, other, j);
 
         // Its scratch (about 49 KB a chunk of rows: each row's bytes' place and length) is written before it is read:
         // not zeroed per chunk.
@@ -728,7 +870,7 @@ public static class ArrowOrder
                 base.ValuePairs(first, n, descending, bad, tie, ties, both);
                 return;
             }
-            Pins pins = default; // on the stack: no array per chunk
+            ViewPins pins = default; // on the stack: no array per chunk
             Span<System.Buffers.MemoryHandle> pinned = pins;
             nint* starts = stackalloc nint[dataBuffers + 1];
             int* lengths = stackalloc int[dataBuffers + 1];
@@ -793,12 +935,12 @@ public static class ArrowOrder
 
     /// <summary>The pins of a view array's buffers while a chunk is compared: the views' and up to 64 data buffers'.</summary>
     [InlineArray(65)]
-    private struct Pins
+    private struct ViewPins
     {
         private System.Buffers.MemoryHandle _first;
     }
 
-    private sealed class FixedBytes(FixedSizeBinaryArray array, int width) : Bytes(array)
+    private sealed class FixedBytes(FixedSizeBinaryArray array, int width, Pins? pins) : Bytes(array, pins)
     {
         protected override ReadOnlySpan<byte> Get(int i) => Array.Data.Buffers[1].Span.Slice((Array.Data.Offset + i) * width, width);
 
@@ -827,11 +969,11 @@ public static class ArrowOrder
         private readonly bool _nullValues;
         private int _sorted; // 0 not known yet, 1 the values distinct and ascending, -1 not
 
-        public Dictionary(DictionaryArray array) : base(array)
+        public Dictionary(DictionaryArray array, Pins? pins) : base(array, pins, ownNulls: false)
         {
-            _values = Leaf(array.Dictionary);
+            _values = Leaf(array.Dictionary, pins);
             Indices = array.Indices;
-            _indices = Leaf(Indices);
+            _indices = Leaf(Indices, pins);
             _nullValues = array.Dictionary.NullCount > 0;
         }
 
