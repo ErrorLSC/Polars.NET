@@ -1,0 +1,82 @@
+namespace Kaminari.Linq;
+
+/// <summary>Why a query is refused.</summary>
+internal enum RefusalKind
+{
+    /// <summary>The engine does not run a part of the plan (yet).</summary>
+    Engine,
+
+    /// <summary>A step would have to run over the rows in memory, by the client's own code: never done unasked.</summary>
+    ClientEvaluation,
+
+    /// <summary>The elements are not rows: groups, chunks, pairs of a key and what its rows fold to.</summary>
+    Elements,
+
+    /// <summary>The query ends in one value (Count, First, Sum, ...).</summary>
+    Terminal,
+
+    /// <summary>The query calls a method the compiler knows no plan for: one of the caller's own, or of a library.</summary>
+    Method,
+}
+
+/// <summary>
+/// A query that is not run: refused before a row is read, never run another way. Thrown as the
+/// <see cref="NotSupportedException"/> it is; what it holds beside the message is for counting refusals.
+/// </summary>
+internal sealed class QueryRefusedException(RefusalKind kind, string message, IReadOnlyList<string> parts) : NotSupportedException(message)
+{
+    public RefusalKind Kind { get; } = kind;
+
+    /// <summary>Each part refused: the engine's (one of the plan each), or the one reason of the other kinds.</summary>
+    public IReadOnlyList<string> Parts { get; } = parts;
+}
+
+internal static class Refusals
+{
+    private const string InMemory =
+        "Nothing was read. To run a step over the rows in memory yourself, end the query before it with AsEnumerable().";
+
+    // How the plan's text names a call of a method that is no operator of the plan's.
+    private const string Call = "UDF:";
+
+    /// <summary>What the engine refuses of a plan; a method the compiler left in it as a call is told as that.</summary>
+    public static QueryRefusedException Engine(IReadOnlyList<string> parts)
+    {
+        string[] methods = [.. parts.Where(static part => part.Contains(Call, StringComparison.Ordinal)).Select(static part => part[(part.IndexOf(Call, StringComparison.Ordinal) + Call.Length)..].Split('(')[0]).Distinct()];
+        return methods.Length == 0
+            ? Unrun(parts)
+            : new(RefusalKind.Method,
+                $"The query cannot run: it calls {(methods.Length == 1 ? "a method" : "methods")} the engine has no operator for ({string.Join(", ", methods)}), and a method of the caller's or of a library is "
+                + $"never called on the rows unasked. Write it with operators of the query, or end the query before that step with AsEnumerable(). In the plan:\n- {string.Join("\n- ", parts)}\n{InMemory}",
+                parts);
+    }
+
+    private static QueryRefusedException Unrun(IReadOnlyList<string> parts) =>
+        new(RefusalKind.Engine,
+            $"The query cannot run: the engine does not run {(parts.Count == 1 ? "this part" : $"these {parts.Count} parts")} of its plan yet (each named by its operator, "
+            + $"then the expression and the types it is over):\n- {string.Join("\n- ", parts)}\n{InMemory}",
+            parts);
+
+    public static QueryRefusedException Client(string reason) =>
+        new(RefusalKind.ClientEvaluation,
+            $"The query cannot run in the engine as a whole, and no part of a query is ever run over the rows in memory unasked: {reason}\n{InMemory}",
+            [reason]);
+
+    public static QueryRefusedException Elements(string what) =>
+        new(RefusalKind.Elements,
+            $"The query cannot run: its elements are {what}, which are made of the rows in memory, and queries give rows alone for now. "
+            + "Select what is needed of each group in the query (its key, its aggregates), or end the query before that step with AsEnumerable().",
+            [what]);
+
+    public static QueryRefusedException Upcast(Type element, Type? rows) =>
+        new(RefusalKind.Elements,
+            $"The query cannot run: its elements are asked for as {element.Name}, {(rows is null ? "which is no type of rows (it has no columns to read)" : $"not as the {rows.Name} the rows are")}, "
+            + "and rows are read as the type they are. End the query with AsEnumerable() before the cast.",
+            [$"elements as {element.Name}"]);
+
+    public static QueryRefusedException Terminal(string method) =>
+        new(RefusalKind.Terminal,
+            $"The query cannot run: {method} asks for one value, and queries give rows alone for now (ToList, ToArray, foreach). "
+            + $"End the query with AsEnumerable() before {method} to take the value of the rows in memory.",
+            [method]);
+}

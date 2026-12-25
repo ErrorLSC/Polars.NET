@@ -1,7 +1,8 @@
 # Kaminari.Inazuma
 
 The managed query engine: it runs plans of the query compiler's IR (`Samidare`) over Arrow batches, in C# alone, under
-the JIT as under Native AOT. In development: not packed, without a public API, used by tests alone.
+the JIT as under Native AOT. In development: not packed, without a public API, used by tests alone. LINQ queries reach
+it through its facade, `api/Kaminari`.
 
 ## What it runs
 

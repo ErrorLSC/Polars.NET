@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The facade of the managed engine: LINQ queries compiled by Samidare and run by Inazuma, never by Polars. In
+       development: not packed, used by tests alone. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <AssemblyName>Kaminari</AssemblyName>
+    <RootNamespace>Kaminari</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kaminari.Tests" />
+    <InternalsVisibleTo Include="Polars.Config.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\kernel\Sazanami\Sazanami.csproj" />
+    <ProjectReference Include="..\..\kernel\Samidare\Samidare.fsproj" />
+    <ProjectReference Include="..\..\kernel\Inazuma\Inazuma.csproj" />
+  </ItemGroup>
+
+</Project>
