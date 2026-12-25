@@ -270,7 +270,8 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         return views;
     }
 
-    private void Close()
+    /// <summary>Lets go of the batch open, and keeps its own memory for the next one (<see cref="Open"/>).</summary>
+    public void Close()
     {
         _pins.Dispose(); // usable again: it holds nothing then
         foreach (GCHandle owner in _owners) owner.Free();
