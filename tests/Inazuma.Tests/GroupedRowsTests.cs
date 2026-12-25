@@ -1,9 +1,11 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Inazuma;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.IR.Passes;
+using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
@@ -65,7 +67,8 @@ public sealed class GroupedRowsTests
     /// Random tables in random orders, in batches of a few rows, grouped by the columns that lead their order (in any order of those,
     /// under other names, one twice at times), with aggregates of every kind: the groups made as the rows come are the hashed
     /// grouping's, in its order where the plan keeps one, however few groups are handed on at a time (so that most groups end where
-    /// one lot does, and many go on over the end of a batch), whatever the threads; and they are made so.
+    /// one lot does, and many go on over the end of a batch), whether blocks are cut where their groups start (every block, those of
+    /// some rows a group, or hardly any), whatever the threads; and they are made so.
     /// </summary>
     [Fact]
     public void GroupsMadeAsTheRowsCome_AreWhatTheHashedGroupingGives()
@@ -112,7 +115,7 @@ public sealed class GroupedRowsTests
                 if (!joined && random.Next(3) == 0) plan = LogicalOptimizer.optimizeComplete(false, false, [SourceBinding.NewTable(source)], plan);
                 int block = 64 << random.Next(3);
                 EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(3) switch { 0 => 1, 1 => 7, _ => 65536 },
-                    GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 });
+                    GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 }, RunRows: random.Next(3) switch { 0 => 1, 1 => 8, _ => 128 });
                 groups += Same(plan, [source], options, 1, ordered, [0]).Count;
             }
             catch (Exception e) when (e is not Xunit.Sdk.XunitException)
@@ -321,6 +324,248 @@ public sealed class GroupedRowsTests
         List<string> trusted = Rows(plan, [new MergeJoinTests.Saying(asking, byI, checks: false)], options, 1, [0]);
         Assert.Equal(201 + 2, trusted.Count);
         Assert.Equal(401, trusted.Sum(static row => int.Parse(row.Split('|')[1])));
+
+        // However many groups a lot holds, and all in one: a key is looked for nowhere, its rows are a group where they stand together.
+        foreach (int runRows in (int[])[1, 128])
+        {
+            trusted = Rows(plan, [new MergeJoinTests.Saying(asking, byI, checks: false)], options with { GroupRows = 65536, RunRows = runRows }, 1, [0]);
+            Assert.Equal(201 + 2, trusted.Count);
+            Assert.Equal(2, trusted.Count(static row => row.StartsWith("50|")));
+            Assert.Equal(401, trusted.Sum(static row => int.Parse(row.Split('|')[1])));
+        }
+    }
+
+    /// <summary>
+    /// Groups of one row and of hundreds, in batches that are slices of longer ones, cut inside groups and exactly where one starts (a
+    /// group that begins with a batch, one that goes on over the ends of several): each group is one, with every kind of aggregate, the
+    /// first and last rows among them, whether every block is cut where its groups start, only those of long groups, or none, in one
+    /// lot of groups or many, on one thread or several.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 65536, 1)]
+    [InlineData(128, 65536, 5)]
+    [InlineData(1, 3, 5)]
+    [InlineData(128, 3, 1)]
+    [InlineData(8, 64, 2)]
+    [InlineData(100_000, 65536, 1)]
+    public void GroupsThatStartWithABatchOrGoOnOverItsEnd_AreEachOne(int runRows, int groupRows, int threads)
+    {
+        int[] lengths = [1, 1, 3, 700, 1, 64, 64, 2, 130, 5, 1, 1, 300, 64, 7, 128, 129, 127];
+        Random random = new(20261225);
+        List<Row[]> segments = [];
+        List<Row> rows = [];
+        const int Groups = 54;
+        for (int g = 0; g < Groups; g++)
+        {
+            // A batch ends before some groups: they start with the next one.
+            if (g % 5 == 3 && rows.Count > 0)
+            {
+                segments.Add([.. rows]);
+                rows.Clear();
+            }
+            int? key = g == Groups - 1 ? null : g;
+            for (int i = 0; i < lengths[g % lengths.Length]; i++) rows.Add(Tables.Random(random, 0.2) with { I = key });
+        }
+        segments.Add([.. rows]);
+        List<RecordBatch> batches = [.. segments.SelectMany(segment => Tables.Batches(random, segment))];
+        try
+        {
+            Assert.Contains(batches, static b => b.Column(0).Data.Offset > 0);
+            MemoryBatchSource source = new("rows", batches[0].Schema, batches, s_byI, DeclaredOrder.Check);
+            LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))], s_aggregates, inOrder: true);
+            List<string> got = Same(plan, [source], s_small with { Threads = threads, GroupRows = groupRows, RunRows = runRows }, 1, ordered: true, [0]);
+            Assert.Equal(Groups, got.Count);
+            Assert.Equal(Enumerable.Range(0, Groups).Select(g => $"{(g == Groups - 1 ? "~" : g.ToString())}|{lengths[g % lengths.Length]}|"), got.Select(static row => row[..(row.IndexOf('|', row.IndexOf('|') + 1) + 1)]));
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Keys of the kinds the rows of the other tests do not have, grouped as they come: 16-bit floats (whose rows are compared one pair
+    /// at a time: their groups are found by hashing), doubles, binaries of a fixed size, of the width of a number and of another, and
+    /// booleans alone. A zero is one key with or without its sign and every NaN is one, read back as the hashed grouping reads them:
+    /// without the sign, without the payload; a binary of eight bytes comes back as bytes.
+    /// </summary>
+    [Theory]
+    [InlineData("half", 5)]
+    [InlineData("double", 5)]
+    [InlineData("fixed 8", 5)]
+    [InlineData("fixed 5", 5)]
+    [InlineData("boolean", 3)]
+    public void KeysOfEveryKind_AreReadBackAsTheHashedGroupingReadsThem(string kind, int groups)
+    {
+        var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
+        IArrowArray Fixed(int width, params string?[] values)
+        {
+            ArrowBuffer.Builder<byte> bytes = new();
+            ArrowBuffer.BitmapBuilder valid = new();
+            foreach (string? value in values)
+            {
+                bytes.AppendRange(System.Text.Encoding.ASCII.GetBytes((value ?? "").PadRight(width, '.')));
+                valid.Append(value is not null);
+            }
+            return new Apache.Arrow.Arrays.FixedSizeBinaryArray(new ArrayData(new Apache.Arrow.Types.FixedSizeBinaryType(width), values.Length, values.Count(static v => v is null), 0, [valid.Build(pool), bytes.Build(pool)]));
+        }
+        // Each in ascending order, nulls last: the order the table says.
+        IArrowArray keys = kind switch
+        {
+            "half" => new HalfFloatArray.Builder().AppendRange([(Half)(-1), (Half)(-0.0), (Half)0, (Half)0, (Half)1, (Half)1, Half.NaN, BitConverter.UInt16BitsToHalf(0x7E01)]).AppendNull().AppendNull().Build(pool),
+            "double" => new DoubleArray.Builder().AppendRange([-1, -0.0, 0, 0, 1, 1, double.NaN, BitConverter.UInt64BitsToDouble(0x7FF8_0000_0000_0001)]).AppendNull().AppendNull().Build(pool),
+            "fixed 8" => Fixed(8, "aaaaaaaa", "aaaaaaaa", "aaaaaaab", "b", "b", "b", "c", null, null, null),
+            "fixed 5" => Fixed(5, "aaaaa", "aaaaa", "aaaab", "b", "b", "b", "c", null, null, null),
+            _ => new BooleanArray.Builder().AppendRange([false, false, false, true, true, true, true]).AppendNull().AppendNull().AppendNull().Build(pool),
+        };
+        Schema schema = new([new Field("k", keys.Data.DataType, true), new Field("v", Apache.Arrow.Types.Int64Type.Default, true)], null);
+        using RecordBatch all = new(schema, [keys, new Int64Array.Builder().AppendRange(Enumerable.Range(0, keys.Length).Select(static i => 1L << i)).Build(pool)], keys.Length);
+        // In batches of three rows: slices, and a group over the end of one.
+        List<RecordBatch> batches = [.. Enumerable.Range(0, (all.Length + 2) / 3).Select(b => new RecordBatch(schema,
+            Enumerable.Range(0, 2).Select(c => ArrowArrayFactory.Slice(all.Column(c), 3 * b, Math.Min(3, all.Length - 3 * b))), Math.Min(3, all.Length - 3 * b)))];
+        MemoryBatchSource source = new("rows", schema, batches, [("k", new SortKey())], DeclaredOrder.Check);
+        LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("k", Col("k"))], [("n", Len), ("s", PlanTests.Agg(AggKind.Sum, Col("v")))], inOrder: true);
+        foreach (int runRows in (int[])[1, 128])
+        {
+            List<string> hashed = Read(new(BlockRows: 64, Threads: 1, Group: false), 0), got = Read(new(BlockRows: 64, Threads: 1, Group: true, GroupRows: 2, RunRows: runRows), 1);
+            Assert.Equal(hashed, got);
+            Assert.Equal(groups, got.Count);
+            // Every row is in one group, and the rows of a group stand together: its sum is of neighbouring powers of two.
+            Assert.Equal((1L << all.Length) - 1, got.Sum(static row => long.Parse(row.Split('|')[2])));
+            Assert.All(got, static row => Assert.True(long.Parse(row.Split('|')[2]) is var sum && (sum / (sum & -sum) & (sum / (sum & -sum) + 1)) == 0, row));
+        }
+
+        List<string> Read(EngineOptions options, int grouped)
+        {
+            CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options);
+            Assert.Equal(grouped, query.Grouped);
+            using IBatchStream stream = query.Execute();
+            List<string> rows = [];
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++) rows.Add(string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(c => batch.Column(c) switch
+                    {
+                        var a when a.IsNull(i) => "~",
+                        HalfFloatArray a => BitConverter.HalfToUInt16Bits(a.GetValue(i)!.Value).ToString("X4"),
+                        DoubleArray a => BitConverter.DoubleToUInt64Bits(a.GetValue(i)!.Value).ToString("X16"),
+                        BooleanArray a => a.GetValue(i).ToString(),
+                        Apache.Arrow.Arrays.FixedSizeBinaryArray a => System.Text.Encoding.ASCII.GetString(a.GetBytes(i)),
+                        BinaryViewArray a => System.Text.Encoding.ASCII.GetString(a.GetBytes(i)),
+                        BinaryArray a => System.Text.Encoding.ASCII.GetString(a.GetBytes(i)),
+                        Int64Array a => a.GetValue(i).ToString(),
+                        UInt32Array a => a.GetValue(i).ToString(),
+                        var a => throw new NotSupportedException(a.Data.DataType.Name),
+                    })));
+                }
+            }
+            return rows;
+        }
+    }
+
+    /// <summary>
+    /// Which way a table finds its groups goes by the kind of its keys: doubles are compared many rows at a time, and a group starts
+    /// wherever the key changes; 16-bit floats would take a call for each pair of rows, and their groups are found by hashing. A table
+    /// trusted to come in an order it does not come in shows which: a key whose rows stand apart is two groups one way, one the other
+    /// (within one lot of groups).
+    /// </summary>
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 2)]
+    public void TheKindOfAKey_SaysWhetherItsGroupsAreFoundWhereTheyStart(bool halves, int groups)
+    {
+        var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
+        using IArrowArray keys = halves ? new HalfFloatArray.Builder().AppendRange([(Half)1, (Half)2, (Half)2, (Half)1]).Build(pool) : new DoubleArray.Builder().AppendRange([1, 2, 2, 1]).Build(pool);
+        using IArrowArray values = new Int64Array.Builder().AppendRange([1, 2, 4, 8]).Build(pool);
+        Schema schema = new([new Field("k", keys.Data.DataType, true), new Field("v", Int64Type.Default, true)], null);
+        MemoryBatchSource source = new("rows", schema, [new RecordBatch(schema, [keys, values], 4)], [("k", new SortKey())], DeclaredOrder.Trust);
+        LogicalPlan plan = PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), [("k", Col("k"))], [("s", PlanTests.Agg(AggKind.Sum, Col("v")))], inOrder: false);
+        foreach (int runRows in (int[])[1, 128])
+        {
+            CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(BlockRows: 64, Threads: 1, Group: true, RunRows: runRows));
+            Assert.Equal(1, query.Grouped);
+            using IBatchStream stream = query.Execute();
+            List<long> sums = [];
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch) sums.AddRange(((Int64Array)batch.Column(1)).Select(static s => s!.Value));
+            }
+            Assert.Equal(halves ? [9, 6] : [1, 6, 8], sums);
+            Assert.Equal(groups, sums.Count);
+        }
+    }
+
+    /// <summary>
+    /// What a table takes of rows whose groups its caller knows the starts of (<see cref="AggregateTable.AppendRuns"/>): the rows above
+    /// the first start go on with the last group, each start begins a new one whatever its key, one row of a block or all of them; the
+    /// keys and aggregates are read back group by group. The first rows of a table begin a group, starts ascend within the block, and
+    /// such a table and one that finds its groups by their keys are two kinds: neither takes rows the other's way, nor the other's groups.
+    /// </summary>
+    [Fact]
+    public unsafe void RowsWhoseGroupsAreKnownByTheirStarts_GoToThoseGroups()
+    {
+        IArrowType int64 = Apache.Arrow.Types.Int64Type.Default;
+        AggregateSink sink = new([new GroupKey(0, int64, StorageType.Int64)],
+        [
+            new Aggregate(AggKind.Len, -1, int64, 0, Apache.Arrow.Types.UInt32Type.Default, Len), new Aggregate(AggKind.Sum, 1, int64, 0, int64, Col("v")), new Aggregate(AggKind.Max, 1, int64, 0, int64, Col("v")),
+            new Aggregate(AggKind.First, 1, int64, 0, int64, Col("v")), new Aggregate(AggKind.Last, 1, int64, 0, int64, Col("v")),
+        ], inOrder: false);
+        using BlockScratch scratch = new();
+        using Kaminari.Sazanami.Buffers.NativeArray<long> keys = new(8), values = new(8);
+        ColumnBlock[] Block(long[] k, long[] v)
+        {
+            k.CopyTo(keys.Span);
+            v.CopyTo(values.Span);
+            return [ColumnBlock.Flat(StorageType.Int64, keys.Pointer, null, k.Length), ColumnBlock.Flat(StorageType.Int64, values.Pointer, null, v.Length)];
+        }
+        long[] Column(AggregateTable table, int column)
+        {
+            ColumnBlock block = table.Block(column, 0, table.Groups, scratch);
+            return block.Storage == StorageType.UInt32 ? [.. new ReadOnlySpan<uint>(block.Values, table.Groups).ToArray().Select(static x => (long)x)] : new ReadOnlySpan<long>(block.Values, table.Groups).ToArray();
+        }
+
+        using AggregateTable table = new(sink);
+        table.Begin(0);
+        // No group yet for rows to go on with.
+        Assert.Throws<ArgumentException>(() => table.AppendRuns(Block([7, 7], [1, 2]), 2, [], scratch));
+        Assert.Throws<ArgumentException>(() => table.AppendRuns(Block([7, 7], [1, 2]), 2, [1], scratch));
+        Assert.Equal(0, table.Groups);
+        // Starts that do not ascend, or lie outside the block: no group is made of them.
+        table.AppendRuns(Block([7, 7, 7, 8, 8], [1, 2, 3, 40, 5]), 5, [0, 3], scratch);
+        foreach (int[] starts in (int[][])[[2, 2], [3, 1], [1, 5], [-1, 2], [5]])
+        {
+            Assert.Throws<ArgumentException>(() => table.AppendRuns(Block([8, 8, 9, 9, 9], [1, 1, 1, 1, 1]), 5, starts, scratch));
+            Assert.Equal(2, table.Groups);
+        }
+        // Rows of the last group alone; a block that is one new group; the last group, then two new ones, the key of one met before; every row a group.
+        table.AppendRuns(Block([8, 8], [6, 7]), 2, [], scratch);
+        table.AppendRuns(Block([9, 9, 9], [100, 300, 200]), 3, [0], scratch);
+        table.AppendRuns(Block([9, 7, 7, 3], [1, 10, 20, 30]), 4, [1, 3], scratch);
+        table.AppendRuns(Block([4, 5, 6], [1, 2, 3]), 3, [0, 1, 2], scratch);
+        table.Settle(threads: 1);
+        Assert.Equal([7, 8, 9, 7, 3, 4, 5, 6], Column(table, 0));
+        Assert.Equal([3, 4, 4, 2, 1, 1, 1, 1], Column(table, 1));
+        Assert.Equal([6, 58, 601, 30, 30, 1, 2, 3], Column(table, 2));
+        Assert.Equal([3, 40, 300, 20, 30, 1, 2, 3], Column(table, 3));
+        Assert.Equal([1, 40, 100, 10, 30, 1, 2, 3], Column(table, 4));
+        Assert.Equal([3, 7, 1, 20, 30, 1, 2, 3], Column(table, 5));
+
+        // Two kinds of table.
+        using AggregateTable listed = new(sink), hashed = new(sink), other = new(sink);
+        foreach (AggregateTable each in (AggregateTable[])[listed, hashed, other]) each.Begin(0);
+        listed.AppendRuns(Block([1, 2], [1, 2]), 2, [0, 1], scratch);
+        hashed.Append(Block([1, 2], [1, 2]), 2, scratch);
+        other.Append(Block([2, 3], [1, 2]), 2, scratch);
+        Assert.Throws<InvalidOperationException>(() => listed.Append(Block([1, 2], [1, 2]), 2, scratch));
+        Assert.Throws<InvalidOperationException>(() => hashed.AppendRuns(Block([3], [1]), 1, [0], scratch));
+        Assert.Throws<InvalidOperationException>(() => hashed.Merge(listed, new int[2]));
+        Assert.Throws<InvalidOperationException>(() => listed.Merge(other, new int[2]));
+        Assert.Throws<InvalidOperationException>(listed.Partition);
+        Assert.Equal((2, 2), (listed.Groups, hashed.Groups));
+        // Without keys there is one group, and nothing to start.
+        using AggregateTable keyless = new(new AggregateSink([], sink.Aggregates, inOrder: false));
+        Assert.Throws<InvalidOperationException>(() => keyless.AppendRuns(Block([1], [1])[1..], 1, [], scratch));
     }
 
     /// <summary>
@@ -543,5 +788,6 @@ public sealed class GroupedRowsRunTests
     {
         GeneratedRows rows = new("rows", 10, perKey: 1);
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(Summed(rows), [SourceBinding.NewTable(rows)], new(GroupRows: 0)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(Summed(rows), [SourceBinding.NewTable(rows)], new(RunRows: 0)));
     }
 }
