@@ -203,15 +203,41 @@ internal sealed class MergeKeys
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)row, (uint)run.Length, nameof(row));
         if (Width != 0 && Width == run.Width)
             return from + (Width == 4 ? Prefix(Numbers<int>()[from..], run.Numbers<int>()[row]) : Prefix(Numbers<long>()[from..], run.Numbers<long>()[row]));
-        int n = from;
-        while (n < Length && Ties(n, run, row)) n++;
-        return n;
+        // The first rows one by one, against that row: most runs end soon. A run that goes on is followed by its neighbours, many
+        // pairs at a time: it lasts as long as each row ties with the one above it.
+        int n = from, soon = (int)Math.Min(Length, from + (long)RunEndSoon);
+        while (n < soon && Ties(n, run, row)) n++;
+        return n < soon ? n : RunEndFar(n);
 
         static int Prefix<T>(ReadOnlySpan<T> values, T value) where T : unmanaged, IEquatable<T>
         {
             int n = values.IndexOfAnyExcept(value);
             return n < 0 ? values.Length : n;
         }
+    }
+
+    /// <summary>The rows <see cref="RunEnd"/> compares one by one before it asks the keys about many pairs at a time.</summary>
+    internal const int RunEndSoon = 8;
+
+    // The first row from `from` on (not the batch's first) that does not tie with the row above it; Length without one.
+    [SkipLocalsInit] // 1.5 KB a call, a call for a run that goes on: every word read is written first (Pairs clears those it gives)
+    private int RunEndFar(int from)
+    {
+        int to = Length;
+        Span<ulong> tied = stackalloc ulong[StartsAtOnce / 64], bad = stackalloc ulong[StartsAtOnce / 64], tie = stackalloc ulong[StartsAtOnce / 64];
+        // Few pairs first, then more: a run that ends soon costs little.
+        for (int most = 64; from < to; most = Math.Min(StartsAtOnce, most * 4))
+        {
+            int pairs = Math.Min(most, to - from), words = (pairs + 63) >> 6;
+            Tied(from, pairs, tied, bad, tie);
+            for (int w = 0; w < words; w++)
+            {
+                // (The bits past the last pair are clear: taken for a row that does not tie, it is one past them.)
+                if (tied[w] != ulong.MaxValue) return Math.Min(to, from + (w << 6) + BitOperations.TrailingZeroCount(~tied[w]));
+            }
+            from += pairs;
+        }
+        return to;
     }
 
     /// <summary>The pairs of rows <see cref="RunStarts"/> asks the keys about at a time (64 bitmap words).</summary>

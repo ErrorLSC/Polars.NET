@@ -17,7 +17,7 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 | The pairs of rows (left, right) of two sides sorted by the keys, a buffer at a time | `MergePairs.Next`, with a `MergeKeys` per batch and one `MergeState` per join |
 | The left rows that are left once the right side has ended | `MergePairs.Rest` |
 | How far a run of equal keys goes on in the next batch | `MergeKeys.EqualPrefix` |
-| Where the rows of a key end, from any row on (rows that come group after group, grouped as they come) | `MergeKeys.RunEnd` |
+| Where the rows of a key end, from any row on (rows that come group after group, grouped as they come): the first rows compared one by one, a run that goes on by its neighbouring pairs, many at a time | `MergeKeys.RunEnd` |
 | Which rows of a batch start a run of equal keys, a bit a row (the groups of rows that come group after group) | `MergeKeys.RunStarts`; `MergeKeys.TiesAtOnce` says whether every key is compared many rows at a time |
 
 ## How it works
