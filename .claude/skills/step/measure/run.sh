@@ -14,7 +14,11 @@
 #                                  else hashed; MEM=<limit> the memory the run may take (1G: the hashed join of 100M rows is killed)
 #                                  GROUP=<rows a key>: ROWS rows grouped by their key instead (a count, a sum, the greatest of each), the groups
 #                                  counted and added up; GROUPED=1 as the rows come, else hashed; SORTED=1: the groups sorted by the key and read
-#                                  HELD=1: the table made first and held in memory, the fastest of three runs (Python Polars: `polars group`)
+#                                  HELD=1: the table made first and held in memory, the fastest of three runs (for timing: `time grp`)
+#   run.sh time grp [kind]         ROWS rows held in memory in the order of their key, GROUP rows a key ("1,4,1000"), grouped by it as the rows
+#                                  come; HASHED=1: hashed too, in turn in one process; the median of five; kind: i64, check (their order checked),
+#                                  i64n (with nulls), f64, str, strlong, fsb (16 bytes), two (a number and a string), dec, dict, dictu (a dictionary
+#                                  out of order); ARM=hashed|as: that way alone (prof grp <kind>: its profile, from when the table is held)
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
@@ -23,8 +27,9 @@
 #                                  first run, ours from the file of `time ord`: run that first), beside Snappier's and, on the JIT
 #                                  only, any class Snappy* dropped into $INAZUMA_BENCH/src; DEC: the decoders named so; PASSES: so
 #                                  many passes (under perf stat)
-#   run.sh prof <li|syn|tpch> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
+#   run.sh prof <li|syn|tpch|grp> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
+#   run.sh polars group            what `time grp i64` times, with the same ROWS and GROUP (POLARS_MAX_THREADS=1 beside T=1)
 #   run.sh polars-sql [query ...]  the texts of $INAZUMA_BENCH/tpch-sql on Python Polars' SQL over the files of TPCH_DATA, both engines
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
 # Environment: AOT=1 times the Native AOT build; ISA=<set> (with aot and AOT=1) one built for that instruction set; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread
@@ -63,8 +68,10 @@ case "$command" in
         limited timeout 10m "${pin[@]}" "${run[@]}" "$work/data" "$@" ;;
     prof)
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
+        # grp: the samples from when its table is held on (the harness says when), not after a time that fits no table
+        from=(-D 4500); if [ "${1:-}" = grp ]; then rm -f "$work/perf.ctl"; mkfifo "$work/perf.ctl"; export PERF_CTL="$work/perf.ctl"; from=(-D -1 --control="fifo:$work/perf.ctl"); fi
         limited env T="${T:-1}" SECS="${SECS:-6}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
-            perf record -q -F 1000 -D 4500 -o "$work/perf.data" "${run[@]}" "$work/data" "$@"
+            perf record -q -F 1000 "${from[@]}" -o "$work/perf.data" "${run[@]}" "$work/data" "$@"
         perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;

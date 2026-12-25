@@ -370,6 +370,83 @@ else if (args[1] is "mj")
         }
     }
 }
+else if (args[1] is "grp")
+{
+    // ROWS rows held in memory in the order of their key (args[2]: its kind), GROUP rows a key (a list), grouped by it (a count, a sum and the
+    // greatest of each group), the groups counted and added up: each way of grouping in one process, in turn, the median of five after one
+    // that is dropped; all must say the same. HASHED=1: the hashed grouping too (it holds every group). ARM=hashed|as: that one alone (prof).
+    long rows = long.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "20000000");
+    string kind = args.Length > 2 ? args[2] : "i64", arm = Environment.GetEnvironmentVariable("ARM");
+    var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
+    foreach (string eachText in (Environment.GetEnvironmentVariable("GROUP") ?? "1,4,1000").Split(','))
+    {
+        int each = int.Parse(eachText);
+        List<RecordBatch> all = []; Schema schema = null; string[] keys = null;
+        for (long first = 0; first < rows; first += 65536)
+        {
+            int length = (int)Math.Min(65536, rows - first);
+            long low = first / each, count = (first + length - 1) / each - low + 1;
+            IArrowArray Longs(Func<long, long?> of) { Int64Array.Builder b = new(); b.Reserve(length); for (long r = first; r < first + length; r++) { if (of(r) is { } x) b.Append(x); else b.AppendNull(); } return b.Build(pool); }
+            IArrowArray Texts(long from, long n, Func<long, string> of) { StringArray.Builder b = new(); for (long r = from; r < from + n; r++) b.Append(of(r)); return b.Build(pool); }
+            (string, IArrowArray)[] columns = kind switch
+            {
+                "i64" or "check" => [("k", Longs(r => r / each))],
+                "i64n" => [("k", Longs(r => r >= rows - rows / 100 ? null : r / each))],
+                "f64" => [("k", new DoubleArray.Builder().AppendRange(Enumerable.Range(0, length).Select(i => (double)((first + i) / each))).Build(pool))],
+                "str" => [("k", Texts(first, length, r => (r / each).ToString("D11")))],
+                "fsb" => [("k", new Apache.Arrow.Arrays.FixedSizeBinaryArray(new ArrayData(new Apache.Arrow.Types.FixedSizeBinaryType(16), length, 0, 0, [ArrowBuffer.Empty,
+                    new ArrowBuffer.Builder<byte>().AppendRange(Enumerable.Range(0, length).SelectMany(i => System.Text.Encoding.ASCII.GetBytes(((first + i) / each).ToString("D16")))).Build(pool)])))],
+                "strlong" => [("k", Texts(first, length, r => "key-" + (r / each).ToString("D20")))],
+                "two" => [("a", Longs(r => r / each / 16)), ("b", Texts(first, length, r => (r / each % 16).ToString("D2")))],
+                "dec" => [("k", new Decimal128Array(new ArrayData(new Apache.Arrow.Types.Decimal128Type(38, 0), length, 0, 0, [ArrowBuffer.Empty,
+                    new ArrowBuffer.Builder<Int128>().AppendRange(Enumerable.Range(0, length).Select(i => (Int128)((first + i) / each))).Build(pool)])))],
+                "dict" => [("k", new DictionaryArray(new Apache.Arrow.Types.DictionaryType(Apache.Arrow.Types.Int32Type.Default, Apache.Arrow.Types.StringType.Default, false),
+                    new Int32Array.Builder().AppendRange(Enumerable.Range(0, length).Select(i => (int)((first + i) / each - low))).Build(pool), Texts(low, count, g => g.ToString("D11"))))],
+                "dictu" => [("k", new DictionaryArray(new Apache.Arrow.Types.DictionaryType(Apache.Arrow.Types.Int32Type.Default, Apache.Arrow.Types.StringType.Default, false),
+                    new Int32Array.Builder().AppendRange(Enumerable.Range(0, length).Select(i => (int)(count - 1 - ((first + i) / each - low)))).Build(pool), Texts(0, count, g => (low + count - 1 - g).ToString("D11"))))],
+                _ => throw new ArgumentException($"no kind of key '{kind}': i64, check, i64n, f64, str, strlong, fsb, two, dec, dict, dictu"),
+            };
+            keys ??= [.. columns.Select(static c => c.Item1)];
+            schema ??= new([.. columns.Select(static c => new Field(c.Item1, c.Item2.Data.DataType, true)), new Field("v", Apache.Arrow.Types.Int64Type.Default, true)], null);
+            all.Add(new(schema, [.. columns.Select(static c => c.Item2), Longs(static r => r * 7919 % 10007)], length));
+        }
+        MemoryBatchSource table = new("table", schema, all, [.. keys.Select(static k => (k, new Kaminari.Sazanami.Ordering.SortKey()))], kind == "check" ? DeclaredOrder.Check : DeclaredOrder.Trust);
+        SourceBinding[] one = [SourceBinding.NewTable(table)];
+        LogicalPlan groups = G(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [.. keys.Select(C)], ("n", A(AggKind.Len, null)), ("s", A(AggKind.Sum, C("v"))), ("m", A(AggKind.Max, C("v"))));
+        LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, one, P(groups, ("groups", A(AggKind.Len, null)), ("n", A(AggKind.Sum, C("n"))), ("s", A(AggKind.Sum, C("s"))), ("m", A(AggKind.Sum, C("m")))));
+        if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
+        foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1").Split(','))
+        {
+            (string Name, bool Grouped)[] arms = [("hashed", false), ("as they come", true)];
+            arms = [.. arms.Where(a => arm is null ? a.Grouped || Environment.GetEnvironmentVariable("HASHED") == "1" : a.Name.StartsWith(arm))];
+            CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, one, new(Threads: int.Parse(o), Group: a.Grouped)))];
+            string Read(int a)
+            {
+                using var s = queries[a].Execute(); string said = "";
+                while (s.ReadNextRecordBatch() is { } b) using (b) said = string.Join(" ", Enumerable.Range(0, b.ColumnCount).Select(c => b.Column(c) switch { Int64Array x => x.GetValue(0).ToString(), UInt32Array x => x.GetValue(0).ToString(), UInt64Array x => x.GetValue(0).ToString(), var x => x.Data.DataType.Name }));
+                if (arms[a].Grouped && queries[a].Grouped == 0) throw new InvalidOperationException($"{arms[a].Name}: the grouping was not done as the rows come");
+                return said;
+            }
+            string[] said = [.. arms.Select((_, a) => Read(a))]; // the run that is dropped
+            if (said.Distinct().Count() != 1) throw new InvalidOperationException($"the ways differ: {string.Join(" | ", said)}");
+            if (Environment.GetEnvironmentVariable("PERF_CTL") is { } control) File.WriteAllText(control, "enable\n");
+            List<double>[] times = [.. arms.Select(static _ => new List<double>())];
+            int rounds = arm is null ? 5 : (int)Math.Max(5, seconds / 0.2);
+            for (int round = 0; round < rounds; round++)
+            {
+                for (int a = 0; a < arms.Length; a++) { long t = Stopwatch.GetTimestamp(); Read(a); times[a].Add(Stopwatch.GetElapsedTime(t).TotalSeconds); }
+            }
+            if (Environment.GetEnvironmentVariable("PERF_CTL") is { } done) File.WriteAllText(done, "disable\n");
+            for (int a = 0; a < arms.Length; a++)
+            {
+                times[a].Sort(); double m = times[a][times[a].Count / 2];
+                Kaminari.Sazanami.Buffers.NativeMemoryLedger.ResetPeak(); long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes; Read(a); long peak = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before;
+                Console.WriteLine($"grp {kind,-8} {rows} rows, {each,4} a key  {arms[a].Name,-12} T{o,-3} {m,7:F3} s {m * 1e9 / rows,6:F2} ns/row  peak {peak / 1048576.0,8:F1} MB  {said[a]}");
+            }
+        }
+        foreach (RecordBatch batch in all) batch.Dispose();
+    }
+}
 else if (args[1] is "big")
 {
     // Tables made as they are read, far larger than memory may hold: ROWS left rows (two a key) joined with half as many right ones (a
@@ -382,8 +459,8 @@ else if (args[1] is "big")
         // added up; GROUPED=1: the groups made as the rows come (EngineOptions.Group), else hashed; SORTED=1: the groups sorted by k and
         // read as they are (counted and added up here) instead.
         bool asRowsCome = Environment.GetEnvironmentVariable("GROUPED") == "1", sorted = Environment.GetEnvironmentVariable("SORTED") == "1";
-        // HELD=1: the table made first and held in memory, saying its order, and each case run three times, the fastest told: what Python
-        // Polars is timed with (polars_bench.py group).
+        // HELD=1: the table made first and held in memory, saying its order, and each case run three times, the fastest told (what is
+        // timed against Python Polars is `grp`).
         bool held = Environment.GetEnvironmentVariable("HELD") == "1";
         IBatchSource table = new Made("table", rows, int.Parse(each));
         if (held)
@@ -649,7 +726,7 @@ sealed class Backend : IQueryBackend
     public Exception CreatePushdownFailure(string stage, string expressionText, string unsupportedFeature) => new NotSupportedException(unsupportedFeature);
 }
 
-/// <summary>A table of (k, v) made as it is read, in the order of k: <paramref name="each"/> rows of every key from 0 on, v the row's number.</summary>
+/// <summary>A table of (k, v) made as it is read, in the order of k: <paramref name="each"/> rows of every key from 0 on, v the row's number scrambled (a greatest value that is not the last one).</summary>
 sealed class Made(string name, long rows, int each) : IBatchSource, ISourceStatistics, ISourceOrdering
 {
     private static readonly Schema s_schema = new([new Field("k", Apache.Arrow.Types.Int64Type.Default, true), new Field("v", Apache.Arrow.Types.Int64Type.Default, true)], null);
@@ -681,7 +758,7 @@ sealed class Made(string name, long rows, int each) : IBatchSource, ISourceStati
             {
                 Int64Array.Builder values = new();
                 values.Reserve(length);
-                for (long row = _next; row < _next + length; row++) values.Append(columns[c] == 0 ? row / each : row);
+                for (long row = _next; row < _next + length; row++) values.Append(columns[c] == 0 ? row / each : row * 7919 % 10007);
                 arrays[c] = values.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
             }
             _next += length;
