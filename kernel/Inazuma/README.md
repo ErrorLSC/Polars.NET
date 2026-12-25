@@ -71,8 +71,13 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     Any thread pairs an item, from the first right row that does not sort before its first left row (`MergeKeys.Reach`, by
     halving: the one search), and the items' pairs are read in the order of the left rows (`OrderedQueue`,
     `EngineOptions.MergeAhead` items ahead, helpers of its own). Each left row is in one item with every right row of its key:
-    nothing of two threads is ever put together. An item that would make more pairs than it has rows (many rows of a key on both
-    sides) makes that many ahead, and the rest as they are read.
+    nothing of two threads is ever put together. An item that would write more pairs than it has rows (many rows of a key on both
+    sides) writes that many ahead, and the rest as they are read.
+  * **Many rows of a key on both sides are not written as pairs.** From `EngineOptions.RunPairs` pairs on, of a run of sixteen
+    right rows or more, they are handed on as so many left rows by so many right rows (`MergeStop.Product`): the threads that read
+    them number the rows of each block they take themselves (`BlockKernels.Repeated`, `Cycled`), so no thread writes what all
+    others wait for, and such rows hold nothing but their two batches. Fewer pairs of a key are written as ever, by one thread
+    once an item is past what it may write ahead.
   * **A left batch whose right batches hold too much is one thread's.** Where they hold more than may be held ahead
     (`EngineOptions.AheadBytes`) before one ends behind the batch, or where rows of one key fill whole right batches that hold
     more than a thread's share of it (an item copies such rows together, and so would each item beside it), the reading thread
@@ -80,7 +85,12 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     rows of one key are at hand. With one thread, unless it is given a number of items ahead, there are no items.
   * **The bytes held ahead are counted** (`Sazanami/Concurrency`'s `ByteBudget`): the batches read while anyone holds them, the
     pairs made. No item is begun while more than `EngineOptions.AheadBytes` are held, but for the one the reader waits for; the
-    grouping done as the rows come counts its batches and groups the same way.
+    grouping done as the rows come counts its batches and groups the same way. What the threads of a side's own stream hold
+    ahead of the merge (the pieces they made that it has not read; a bare scan holds none) has a count of its own, a quarter as
+    many bytes (`ResultStream.Ahead`): a morsel of the side is counted from when it is begun, by what a row of the last one came
+    to, and none is begun while more is held, but for the one the merge waits for. The same of a grouping's input.
+  * **Keys are read by the addresses of their buffers**, found once a batch (`MergeKeys`, `ArrowOrder.Columns`): the batch's
+    blocks hold buffers of memory that is not the pool's in place, and the keys are made once those are open.
   * **Which joins:** inner, left, semi and anti joins whose keys are columns both sides are known to be sorted by, in the same order of
     the same pairs, the same direction and nulls place (Samidare's `RowOrders.Merge`). A key is the column as it is, or an integer
     column cast to a wider integer type, by the engine (keys of two types) or by the plan (as SQL writes them): the cast keeps every

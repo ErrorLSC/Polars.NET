@@ -82,11 +82,14 @@ internal sealed class GroupedRows : IStageEntry
     public GroupedRows(GroupedInput grouped, EngineOptions options)
     {
         (_grouped, _options) = (grouped, options);
-        _input = new ResultStream(grouped.Input, grouped.InputSchema, options, feeds: true);
+        bool items = options.Workers > 1 || options.GroupAhead > 0;
+        if (items) _budget = new(options.AheadBytes);
+        // The input's stream has a count of its own for what its threads hold ahead of the grouping.
+        ByteBudget? ahead = ResultStream.Ahead(_budget);
+        if (options.Watch is { } watch) (watch.Bytes, watch.Input) = (_budget, ahead);
+        _input = new ResultStream(grouped.Input, grouped.InputSchema, options, feeds: true, ahead);
         _check = grouped.Checks is null ? null : new(grouped.Order);
-        if (options.Workers == 1 && options.GroupAhead == 0) return;
-        _budget = new(options.AheadBytes);
-        if (options.Watch is { } watch) watch.Bytes = _budget;
+        if (!items) return;
         // The reading thread has the input to read and the groups' reader to serve: it groups the item it waits for where no thread
         // has begun it, and no later one.
         _ahead = new(options.GroupAhead > 0 ? options.GroupAhead : options.Workers, options.Workers, help: false, opened: false, dropped: static lots => Free(lots));
@@ -310,7 +313,9 @@ internal sealed class GroupedRows : IStageEntry
                     throw;
                 }
             }
-            return new(batch, _grouped.Keys, _budget); // its own from here, also where that fails
+            Held held = new(batch, _grouped.Keys, _budget); // its own from here, also where that fails
+            if (_options.Watch is { } watch && !held.Keys.ByAddress) Interlocked.Increment(ref watch.ThroughArrays);
+            return held;
         }
         return null;
     }
@@ -543,7 +548,7 @@ internal sealed class GroupedRows : IStageEntry
             try
             {
                 Blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
-                Keys = new([.. keys.Select(batch.Column)]);
+                Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
                 if (budget is null) return;
                 _bytes = ArrowSizes.AboutBytes(batch);
                 (_budget = budget).Take(_bytes);

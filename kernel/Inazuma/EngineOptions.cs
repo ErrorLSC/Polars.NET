@@ -78,18 +78,25 @@ namespace Kaminari.Inazuma;
 /// before them to their end and hold more than one thread's share of those bytes, is no item: one thread pairs it, reading the right
 /// side on as it goes.
 /// </param>
+/// <param name="RunPairs">
+/// The pairs the rows of one key make in a join that merges its sides, many left rows with many right ones, from which they are not
+/// written: the reader has them as so many left rows by so many right rows, and its threads take the columns of each part of them
+/// (a key of 3000 rows on both sides is nine million pairs: written by one thread they are what all others wait for). Fewer pairs,
+/// and those of right rows fewer than sixteen a key, are written as ever. 0: all are written.
+/// </param>
 /// <param name="AheadBytes">
 /// The bytes held ahead of the reader of a join that merges its sides, or of a grouping done as the rows come, by all its threads:
 /// the batches read of the inputs while anyone holds them, the pairs made of them, the groups made. Counted as they are taken and
 /// let go, about (the rows of a batch as a copy of them would take, also where they lie in memory another holds; strings by a sample
 /// of their lengths; groups as the tables put aside count them: more than they take where their keys and values are few bytes), and
-/// not what the inputs' own stages hold ahead of them. Looked at before another item is begun: none is while more is held, but for the one the reader waits for. So the item begun last may make what is held
+/// not what the inputs' own streams hold ahead of them: each of those has a quarter as many bytes more, counted apart, for the rows
+/// its threads made that the join or grouping has not read yet (where an input is more than a table read as it is). Looked at before another item is begun: none is while more is held, but for the one the reader waits for. So the item begun last may make what is held
 /// exceed it: by its batches and its pairs or groups, and by the rows of one key it copies together, which hold no more than a
 /// thread's share of it and a batch. Whatever the threads: an item of a grouping with a group a row holds some 10 MB, so that four
 /// threads need 40 MB to work side by side, and sixteen work no faster with more than 64 MB (measured; with less they wait in turn).
 /// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20, int RunPairs = 16384)
 {
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }
@@ -117,6 +124,12 @@ internal sealed class GroupingWatch
 
     /// <summary>The bytes held ahead, as the grouping begun last counts them: none once its rows and groups are let go of.</summary>
     public Kaminari.Sazanami.Concurrency.ByteBudget? Bytes;
+
+    /// <summary>The batches read whose keys were not all read by the addresses of their buffers (<c>MergeKeys.ByAddress</c>): some through its array, a call a value, as the kinds without such a read always are (booleans, wide decimals, dictionaries).</summary>
+    public long ThroughArrays;
+
+    /// <summary>What the stream of its input holds ahead of it, in a count of its own (<c>ResultStream.Ahead</c>).</summary>
+    public Kaminari.Sazanami.Concurrency.ByteBudget? Input;
 }
 
 /// <summary>What joins that merge their sides did, in all their runs with the options it is of: for tests, which also may look in as an item is begun.</summary>
@@ -128,14 +141,23 @@ internal sealed class MergingWatch
     /// <summary>The times a left batch was no item (its right batches hold too much, or one key fills one of them), and the reading thread began to pair alone.</summary>
     public long Alone;
 
-    /// <summary>The items that made as many pairs as they may ahead, and were gone on with as their pairs were read.</summary>
+    /// <summary>The items that wrote as many pairs as they may ahead, and were gone on with as their pairs were read.</summary>
     public long Continued;
+
+    /// <summary>The times the rows of one key were handed on as left rows by right rows, their pairs not written (<see cref="EngineOptions.RunPairs"/>).</summary>
+    public long Runs;
 
     /// <summary>Called as an item is begun, by the thread that pairs it.</summary>
     public Action? Item { get; init; }
 
     /// <summary>The bytes held ahead, as the join begun last counts them: none once its batches and pairs are let go of.</summary>
     public Kaminari.Sazanami.Concurrency.ByteBudget? Bytes;
+
+    /// <summary>The batches read whose keys were not all read by the addresses of their buffers (<c>MergeKeys.ByAddress</c>): some through its array, a call a value, as the kinds without such a read always are (booleans, wide decimals, dictionaries).</summary>
+    public long ThroughArrays;
+
+    /// <summary>What the streams of its sides hold ahead of it, each in a count of its own (<c>ResultStream.Ahead</c>).</summary>
+    public Kaminari.Sazanami.Concurrency.ByteBudget? Left, Right;
 }
 
 /// <summary>A side of a join.</summary>

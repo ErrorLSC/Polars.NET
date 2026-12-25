@@ -23,7 +23,7 @@ internal sealed class StageRun : IDisposable
     private readonly Lock _merging = new();
     private IGathering? _gathering; // all of it when rows go there in order, else what was merged so far
     private readonly Workers? _workers; // the one thread's
-    private readonly OrderedQueue<List<RecordBatch>?>? _ahead; // the threads'
+    private readonly OrderedQueue<Pieces>? _ahead; // the threads'
     private readonly ConcurrentBag<Workers> _lanes = []; // the threads', those not at work: each into a PieceGatherer, or a gathering of its own
     private readonly ConcurrentBag<IPartialGathering> _full = []; // partitioned, to be combined
     private bool _more = true;
@@ -37,14 +37,26 @@ internal sealed class StageRun : IDisposable
     private readonly SharedRows?[] _gathered;
     private readonly bool _passes; // the rows are a source's as they come
     private Morsel? _passed; // rows to hand on as they are, once those the threads are at work on, which come before, are
+    private readonly ByteBudget? _side; // counts what the threads hold ahead of an entry these rows are an input of
+    private double _pieceBytes; // the bytes of a morsel's pieces for each of its rows, as the last one done had them
+
+    /// <summary>What a thread made of a morsel: its batches where they are handed on in order (null: gathered apart), and the bytes they are counted as while they wait.</summary>
+    private readonly record struct Pieces(List<RecordBatch>? Batches, long Bytes);
 
     /// <param name="stage">The stage.</param>
     /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
     /// <param name="result">Takes the rows of a stage that gathers none.</param>
     /// <param name="options">How to work.</param>
     /// <param name="feeds">Whether its rows are an input of a stage's entry (a join that merges them, a grouping done as they come): whoever reads them has work of its own: it runs the piece it waits for where no thread has begun it, and no later one.</param>
-    public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options, bool feeds = false)
+    /// <param name="ahead">
+    /// Counts and bounds what the threads hold ahead of such an entry: a morsel is counted as its rows by what a row of the last one
+    /// done came to from when it is begun, as its pieces once they are made, and no more once the entry has them (which then counts
+    /// the batches it makes of them). None is begun while more is held than it allows, but for the one the reader waits for. Null:
+    /// no one counts.
+    /// </param>
+    public StageRun(Stage stage, SharedRows?[] gathered, IOrderedSink result, EngineOptions options, bool feeds = false, ByteBudget? ahead = null)
     {
+        _side = ahead;
         stage = stage with { Sink = stage.Sink?.ForRun() };
         _passes = stage.Passes;
         (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes ? result.Schema : null));
@@ -61,7 +73,7 @@ internal sealed class StageRun : IDisposable
             _workers = new(stage, gathered, options, (IBlockSink?)_gathering ?? _ordered!, _stop);
             if (_gathering is IPartialGathering { Partitions: true }) _workers.Appended = Look;
         }
-        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null, dropped: static pieces => pieces?.ForEach(static p => p.Dispose()));
+        else _ahead = new(feeds ? options.Workers : 2 * options.Workers, options.Workers, help: !feeds, opened: stage.Sink is not null, dropped: Drop);
     }
 
     /// <summary>Works on through the rows; false when there are none left, or no more are needed.</summary>
@@ -133,7 +145,8 @@ internal sealed class StageRun : IDisposable
 
     private async ValueTask<bool> StepAheadAsync(bool async, CancellationToken cancellationToken)
     {
-        while (_more && _ahead!.HasRoom && _passed is null)
+        // (Whatever is held, the morsel the reader waits for is begun: with none at work the loop's end is the rows' end.)
+        while (_more && _ahead!.HasRoom && _passed is null && (_side is null || _ahead.Count == 0 || _side.HasRoom))
         {
             Morsel? next = null;
             try
@@ -151,7 +164,10 @@ internal sealed class StageRun : IDisposable
             else if (next is { } morsel)
             {
                 long number = _morsels++;
-                _ahead.Fork(() => Run(morsel, number));
+                // What its pieces will hold is not known before they are made: taken to be what the last morsel's held, a row.
+                long expected = _side is null ? 0 : (long)(Volatile.Read(ref _pieceBytes) * morsel.Length);
+                _side?.Take(expected);
+                _ahead.Fork(() => Run(morsel, number, expected));
             }
             else if (_input.Waits) break; // for those at work
             else _more = false;
@@ -174,7 +190,9 @@ internal sealed class StageRun : IDisposable
             _failedRead?.Throw();
             return false;
         }
-        List<RecordBatch>? pieces = await _ahead.TakeAsync(async).ConfigureAwait(false);
+        Pieces made = await _ahead.TakeAsync(async).ConfigureAwait(false);
+        _side?.Give(made.Bytes); // the reader's from here: what it makes of them it counts itself
+        List<RecordBatch>? pieces = made.Batches;
         if (cancellationToken.IsCancellationRequested)
         {
             pieces?.ForEach(static p => p.Dispose());
@@ -198,9 +216,18 @@ internal sealed class StageRun : IDisposable
         return true;
     }
 
-    // On any thread: the rows of a morsel as batches when they are handed on in order (null: they are gathered apart).
-    private List<RecordBatch>? Run(Morsel morsel, long number)
+    // Pieces no one takes: counted no more, and freed.
+    private void Drop(Pieces pieces)
     {
+        _side?.Give(pieces.Bytes);
+        pieces.Batches?.ForEach(static p => p.Dispose());
+    }
+
+    // On any thread: the rows of a morsel as batches when they are handed on in order (null: they are gathered apart). `expected`:
+    // the bytes it was counted as when it was begun.
+    private Pieces Run(Morsel morsel, long number, long expected)
+    {
+        bool counted = false;
         try
         {
             if (!_lanes.TryTake(out Workers? lane)) lane = Lane();
@@ -215,8 +242,25 @@ internal sealed class StageRun : IDisposable
                 List<RecordBatch>? pieces = null;
                 if (lane.Sink is PieceGatherer rows) pieces = rows.Take();
                 else if (lane.Sink is IPartialGathering { Partitions: false } apart && apart.Rows > _options.RowsApart) Merge(lane);
+                long bytes = 0;
+                if (_side is not null && pieces is not null)
+                {
+                    try
+                    {
+                        foreach (RecordBatch piece in pieces) bytes += ArrowSizes.AboutBytes(piece);
+                    }
+                    catch
+                    {
+                        pieces.ForEach(static p => p.Dispose()); // the lane has them no more
+                        throw;
+                    }
+                    if (morsel.Length > 0) Volatile.Write(ref _pieceBytes, (double)bytes / morsel.Length);
+                    // In one move from what was expected to what was made: never both at once.
+                    _side.Take(bytes - expected);
+                    counted = true;
+                }
                 _lanes.Add(lane);
-                return pieces;
+                return new(pieces, bytes);
             }
             catch
             {
@@ -226,6 +270,7 @@ internal sealed class StageRun : IDisposable
         }
         finally
         {
+            if (!counted) _side?.Give(expected);
             morsel.Rows.Release();
         }
     }

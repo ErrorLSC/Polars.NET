@@ -99,8 +99,11 @@ internal sealed class MergedRows : IStageEntry
         }
         try
         {
-            _left = new ResultStream(join.Left, join.LeftSchema, options, feeds: true);
-            _right = new ResultStream(join.Right, join.RightSchema, options, feeds: true);
+            // Each side's stream has a count of its own for what its threads hold ahead of the merge.
+            ByteBudget? ofLeft = ResultStream.Ahead(_budget), ofRight = ResultStream.Ahead(_budget);
+            if (options.Merging is { } sides) (sides.Left, sides.Right) = (ofLeft, ofRight);
+            _left = new ResultStream(join.Left, join.LeftSchema, options, feeds: true, ofLeft);
+            _right = new ResultStream(join.Right, join.RightSchema, options, feeds: true, ofRight);
             _checkLeft = join.ChecksLeft is null ? null : new(join.Order);
             _checkRight = join.ChecksRight is null ? null : new(join.Order);
         }
@@ -110,6 +113,16 @@ internal sealed class MergedRows : IStageEntry
             throw;
         }
     }
+
+    /// <summary>The rows that left rows by right rows are handed on as at a time, about: more left rows of the key are the next ones.</summary>
+    private const int MostRows = 1 << 30;
+
+    /// <summary>
+    /// How many of <paramref name="leftRows"/> left rows of a key are handed on at once with its <paramref name="run"/> right rows:
+    /// as many as make about <see cref="MostRows"/> rows, one at least (a run of more rows than that is taken a left row at a time:
+    /// the rows of a batch are numbered by an int, and so are a left row's with them).
+    /// </summary>
+    internal static int LeftRowsTaken(int leftRows, int run) => Math.Max(1, Math.Min(leftRows, MostRows / run));
 
     /// <summary>The next pairs, as rows to read by blocks, held for the caller (<see cref="SharedRows.Release"/>); null at the end.</summary>
     /// <exception cref="InvalidDataException">A side whose order is checked gave rows that do not come in it.</exception>
@@ -293,8 +306,9 @@ internal sealed class MergedRows : IStageEntry
                     Free(chunks);
                     return null;
                 }
-                // More pairs than rows: of many left rows with many right ones each. The rest is made as it is read.
-                if ((pairs += chunk.Rows) >= most && item.HasLeft)
+                // More pairs written than rows: of many left rows with many right ones each. The rest is made as it is read. (Rows by
+                // rows whose pairs are not written hold nothing, and do not count.)
+                if ((pairs += chunk.Written) >= most && item.HasLeft)
                 {
                     if (_options.Merging is { } watch) Interlocked.Increment(ref watch.Continued);
                     kept = true;
@@ -349,7 +363,9 @@ internal sealed class MergedRows : IStageEntry
                         throw;
                     }
                 }
-                return new(batch, keys, _budget); // its own from here, also where that fails
+                Held held = new(batch, keys, _budget); // its own from here, also where that fails
+                if (_options.Merging is { } watch && !held.Keys.ByAddress) Interlocked.Increment(ref watch.ThroughArrays);
+                return held;
             }
             return null;
         }
@@ -539,6 +555,8 @@ internal sealed class MergedRows : IStageEntry
                         case MergeStop.RunAtEnd:
                             await GatherRunAsync(async, cancellationToken).ConfigureAwait(false);
                             break;
+                        case MergeStop.Product:
+                            break; // the same batches, on from the left rows taken
                         case MergeStop.RunDone:
                             Release(ref _r);
                             // No rows of one key are at hand any more: also where none follow them (the right side ended in the run).
@@ -577,12 +595,20 @@ internal sealed class MergedRows : IStageEntry
                 Span<int> ofLeft = new(lefts, capacity), ofRight = new(rights1, rights1 == null ? 0 : capacity);
                 stop = _r is null
                     ? pairs.Rest(_l!.Rows, ref _state, ofLeft, ofRight, out int count)
-                    : pairs.Next(_l!.Keys, _r.Keys, _wholeRun, moreRight: !_wholeRun && rights.GoesOn(_r), ref _state, ofLeft, ofRight, out count);
+                    : pairs.Next(_l!.Keys, _r.Keys, _wholeRun, moreRight: !_wholeRun && rights.GoesOn(_r), ref _state, ofLeft, ofRight, out count, merge._options.RunPairs);
                 if (count == 0)
                 {
                     NativeMemoryPool.Free(lefts);
                     NativeMemoryPool.Free(rights1);
-                    return null;
+                    lefts = rights1 = null;
+                    if (stop != MergeStop.Product) return null;
+                    // Many left rows of one key by its many right rows: as many of them as rows may be numbered, the rest at the next call.
+                    int run = _wholeRun ? _r!.Rows : _state.RunEnd - _state.Right, first = _wholeRun ? 0 : _state.Right;
+                    int taken = LeftRowsTaken(_state.LeftEnd - _state.Left, run);
+                    Chunk rows = new(_l, _r!, _state.Left, taken, first, run, merge._join.Columns);
+                    _state.Took(taken);
+                    if (merge._options.Merging is { } watch) Interlocked.Increment(ref watch.Runs);
+                    return rows;
                 }
                 // Few pairs, up to where a batch ends: they do not hold the room of many while they wait to be read.
                 if (count <= capacity / TrimBelow)
@@ -694,7 +720,7 @@ internal sealed class MergedRows : IStageEntry
                 Blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
                 _columns = [.. Enumerable.Range(0, batch.ColumnCount).Select(c => Blocks.Block(c, 0, batch.Length, _lasting))];
                 _copied = [.. _columns.Select(c => JoinRows.Unheld(c, _lasting))];
-                Keys = new([.. keys.Select(batch.Column)]);
+                Keys = new([.. keys.Select(batch.Column)], pins: Blocks.Pins); // after the blocks are open: opening lets go of what was held in place
                 if (budget is null) return;
                 Bytes = ArrowSizes.AboutBytes(batch);
                 (_budget = budget).Take(Bytes);
@@ -750,6 +776,31 @@ internal sealed class MergedRows : IStageEntry
         private readonly bool _shareLeft, _shareRight;
         private readonly ByteBudget? _budget;
         private readonly long _bytes;
+        private readonly int _firstLeft, _firstRight, _run; // _run > 0: the rows are those of so many right rows from _firstRight on with each left row from _firstLeft on, and no pair is written
+        private int _freed;
+
+
+        /// <summary>Left rows that each pair with every row of a run of right rows, left row after left row: no pair is written, and whoever reads a block numbers its rows.</summary>
+        /// <param name="left">The left batch.</param>
+        /// <param name="right">The right rows: a batch, or the rows of one key put together.</param>
+        /// <param name="firstLeft">The first of the left rows.</param>
+        /// <param name="leftRows">How many they are.</param>
+        /// <param name="firstRight">The first right row of the run.</param>
+        /// <param name="run">Its rows.</param>
+        /// <param name="columns">Of each column the side and its place there.</param>
+        public Chunk(Held left, Held right, int firstLeft, int leftRows, int firstRight, int run, (bool Right, int Column)[] columns)
+        {
+            // (No block read is checked against the batches: these numbers are.)
+            if (firstLeft < 0 || leftRows < 1 || firstLeft > left.Rows - leftRows || firstRight < 0 || run < 1 || firstRight > right.Rows - run || (long)leftRows * run > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(run), $"{leftRows} left rows from {firstLeft} of {left.Rows} by {run} right rows from {firstRight} of {right.Rows}.");
+            (_left, _right, _columns) = (left, right, columns);
+            (_firstLeft, _firstRight, _run) = (firstLeft, firstRight, run);
+            Rows = leftRows * run;
+            _shareLeft = Rows >= left.Rows * ArrowFilter.ShareViewDataFrom;
+            _shareRight = Rows >= right.Rows * ArrowFilter.ShareViewDataFrom;
+            left.Hold();
+            right.Hold();
+        }
 
         /// <param name="left">The left batch.</param>
         /// <param name="right">The right rows the pairs are of.</param>
@@ -798,9 +849,17 @@ internal sealed class MergedRows : IStageEntry
 
         public int Rows { get; }
 
+        /// <summary>The pairs written, which hold memory: none where the rows are left rows by right rows.</summary>
+        public int Written => _run > 0 ? 0 : Rows;
+
         public ColumnBlock Block(int column, int start, int length, BlockScratch scratch)
         {
             var (right, at) = _columns[column];
+            if (_run > 0)
+            {
+                if (start < 0 || length < 0 || start > Rows - length) throw new ArgumentOutOfRangeException(nameof(start), $"Rows {start} to {(long)start + length} of {Rows}.");
+                return right ? RunRight(at, start % _run, length, null, scratch) : RunLeft(at, start, length, null, scratch);
+            }
             if (right)
             {
                 return _right is null ? ColumnBlock.Nulls(length) : BlockKernels.Take(_right.Column(at, _shareRight), _rights + start, length, _unmatched, scratch);
@@ -810,9 +869,56 @@ internal sealed class MergedRows : IStageEntry
             return _shareLeft ? block : JoinRows.Unheld(block, scratch);
         }
 
+        public void Blocks(ReadOnlySpan<int> columns, int start, int length, BlockScratch scratch, Span<ColumnBlock> blocks)
+        {
+            if (_run == 0)
+            {
+                for (int c = 0; c < columns.Length; c++) blocks[c] = Block(columns[c], start, length, scratch);
+                return;
+            }
+            if (start < 0 || length < 0 || start > Rows - length) throw new ArgumentOutOfRangeException(nameof(start), $"Rows {start} to {(long)start + length} of {Rows}.");
+            // The rows of each side are numbered once for all its columns.
+            int phase = start % _run;
+            int* lefts = null, rights = null;
+            for (int c = 0; c < columns.Length; c++)
+            {
+                var (right, at) = _columns[columns[c]];
+                if (!right) blocks[c] = RunLeft(at, start, length, lefts is null ? lefts = LeftRows(start, length, scratch) : lefts, scratch);
+                else if (phase + length <= _run) blocks[c] = RunRight(at, phase, length, null, scratch);
+                else blocks[c] = RunRight(at, phase, length, rights is null ? rights = RightRows(phase, length, scratch) : rights, scratch);
+            }
+        }
+
+        // The left row of each row from `start` on: each of them for as many rows as the run has.
+        private int* LeftRows(int start, int length, BlockScratch scratch)
+        {
+            int* rows = scratch.RentPointer<int>(length);
+            BlockKernels.Repeated(_firstLeft + start / _run, _run, start % _run, rows, length);
+            return rows;
+        }
+
+        // The right row of each: the run's, again and again.
+        private int* RightRows(int phase, int length, BlockScratch scratch)
+        {
+            int* rows = scratch.RentPointer<int>(length);
+            BlockKernels.Cycled(_firstRight, _run, phase, rows, length);
+            return rows;
+        }
+
+        private ColumnBlock RunLeft(int at, int start, int length, int* rows, BlockScratch scratch) =>
+            BlockKernels.Take(_left.Column(at, _shareLeft), rows is null ? LeftRows(start, length, scratch) : rows, length, nullRows: false, scratch);
+
+        private ColumnBlock RunRight(int at, int phase, int length, int* rows, BlockScratch scratch)
+        {
+            if (phase + length > _run) return BlockKernels.Take(_right!.Column(at, _shareRight), rows is null ? RightRows(phase, length, scratch) : rows, length, nullRows: false, scratch);
+            // Inside one turn of the run: its rows as they lie.
+            ColumnBlock block = _right!.Blocks.Block(at, _firstRight + phase, length, scratch);
+            return _shareRight ? block : JoinRows.Unheld(block, scratch);
+        }
+
         public void Dispose()
         {
-            if (_lefts == null) return;
+            if (Interlocked.Exchange(ref _freed, 1) != 0) return;
             NativeMemoryPool.Free(_lefts);
             NativeMemoryPool.Free(_rights);
             _lefts = _rights = null;
