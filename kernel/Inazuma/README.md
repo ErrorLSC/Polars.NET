@@ -221,14 +221,19 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
   * Rows that are a source's as they come (a result of the source's columns alone, nothing computed, left out or numbered by the
     engine: `Stage.Passes`) are given to no thread: the reader of the result hands pieces of the source's batches on, cut at the
-    morsels, which share the source's memory (`ArrowBatches.SliceShared`). A batch of another type than the result's, or whose
-    memory a slice cannot hold alive (`ArrowBatches.HoldsItsMemory`), is copied by the threads as ever, in its place among the others.
+    morsels, which share the source's memory (`ArrowBatches.SliceShared`). Strings and binaries the source has with 32-bit offsets
+    are views in the result: a piece gets views of its own over the same bytes (`ArrowBatches.ViewsShared`, `SharedRows.Piece`),
+    and those are a thread's work, a morsel each, never the reader's (a batch of fewer rows than `EngineOptions.PassRows` is copied
+    instead: its pieces would be copied again by the reader). A batch of another type than the result's (a null array, a
+    decimal of fewer digits, strings with 64-bit offsets or in a dictionary), or whose memory a slice cannot hold alive
+    (`ArrowBatches.HoldsItsMemory`), is copied by the threads as ever, in its place among the others.
   * Rows of a source behind steps that only leave some out (filters and what they compute, nothing else computed for the result,
     no limit: `Stage.PassesKept`) go to the threads, and a morsel of which none is left out is handed on as such a piece instead of
     a copy (`KeptMorsel`): its blocks are remembered while every row is kept, and copied as they would have been once one is not.
     A morsel is one piece or all copied, never cut where rows are left out, and one of fewer rows than `EngineOptions.PassRows` is
     copied: batches of a few thousand rows cost whoever reads them more than the copy. So a filter by a range of the order's key
-    copies the rows at its two ends alone, and one that keeps rows here and there copies as ever.
+    copies the rows at its two ends alone, and one that keeps rows here and there copies as ever. The columns no step reads are
+    not read as a block begins but when its rows are appended or compacted (`Worker`): of a morsel kept whole they never are.
   * Aggregates are gathered by each thread in a table of its own, no larger than its cache (`EngineOptions.RowsApart`). A
     full one is put in order of partitions, by the hash of the keys, and set aside, and another one begun; at the end the
     threads merge them a range of partitions each, and lay the results side by side. Few groups in all are merged two and two.

@@ -17,9 +17,37 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
 {
     /// <summary>
     /// The arrays of the result's columns, where the rows are a source's batch whose pieces may be the result as they are
-    /// (<see cref="Stage.Passes"/>, <see cref="Stage.PassesKept"/>): of the result's types, and with memory a shared slice keeps alive. Null: the rows are copied.
+    /// (<see cref="Stage.Passes"/>, <see cref="Stage.PassesKept"/>): of the result's types but for the layout of strings
+    /// (<see cref="PassedAsViews"/>), and with memory a shared slice keeps alive. Null: the rows are copied.
     /// </summary>
     public IArrowArray[]? Passed { get; init; }
+
+    /// <summary>
+    /// Which of <see cref="Passed"/> are strings or binaries with 32-bit offsets where the result has views: a piece gets views of
+    /// its own over the same bytes, made by whoever makes the piece. Null: none is.
+    /// </summary>
+    public bool[]? PassedAsViews { get; init; }
+
+    /// <summary>The <paramref name="length"/> rows from <paramref name="start"/> of <see cref="Passed"/> as a batch of the result (<paramref name="schema"/>) over the source's memory.</summary>
+    public RecordBatch Piece(Schema schema, int start, int length)
+    {
+        IArrowArray[] passed = Passed!;
+        if (PassedAsViews is not { } views) return ArrowBatches.SliceShared(schema, passed, start, length);
+        var columns = new IArrowArray[passed.Length];
+        try
+        {
+            for (int c = 0; c < columns.Length; c++)
+            {
+                columns[c] = views[c] ? ArrowBatches.ViewsShared(passed[c], schema.FieldsList[c].DataType, start, length) : ArrowBatches.SliceShared(passed[c], start, length);
+            }
+            return new(schema, columns, length);
+        }
+        catch
+        {
+            foreach (IArrowArray? column in columns) column?.Dispose();
+            throw;
+        }
+    }
 
     private int _holders = 1; // whoever made it
 
@@ -121,7 +149,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 }
                 if (_source is not null && await _source.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
                 {
-                    _rows = Open(stage.Pipelines[_at], batch, batch.Length < passFrom ? null : passed, _passedAt);
+                    _rows = Open(stage.Pipelines[_at], batch, batch.Length < passFrom ? null : passed, _passedAt, options.PassRows);
                     continue;
                 }
             }
@@ -303,7 +331,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private bool MeetsNone(int entry) => !stage.Pipelines[entry].ChecksOneRow && stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).Table!.Rows == 0);
 
     /// <exception cref="InvalidDataException">The batch's columns are not those the source declared.</exception>
-    private static SharedRows Open(Pipeline pipeline, RecordBatch batch, Schema? passed, int[]? passedAt)
+    private static SharedRows Open(Pipeline pipeline, RecordBatch batch, Schema? passed, int[]? passedAt, int viewsFrom)
     {
         ArrowBlocks blocks = new();
         try
@@ -322,7 +350,12 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                     throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave column '{columns[c].Name}' as Decimal({given.Precision}, {given.Scale}), not Decimal({declared.Precision}, {declared.Scale}).");
             }
             blocks.Open(arrays, views: true);
-            return new(blocks, batch.Length, batch) { Passed = passed is null ? null : PassedArrays(passedAt!, arrays, batch.Length, passed) };
+            bool[]? views = null;
+            IArrowArray[]? whole = passed is null ? null : PassedArrays(passedAt!, arrays, batch.Length, passed, out views);
+            // Views made for a piece too short to be a batch of the result would be read once more to copy its rows, and the bytes with
+            // them, by the one thread that reads: the threads copy such a batch as ever.
+            if (views is not null && batch.Length < viewsFrom) whole = null;
+            return new(blocks, batch.Length, batch) { Passed = whole, PassedAsViews = whole is null ? null : views };
         }
         catch
         {
@@ -332,15 +365,22 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         }
 
         // The arrays of the result's columns, where pieces of them can be the result: each as the worker reads it (by its place among the
-        // columns asked for), of the very type the result says (a null array, a decimal of fewer digits or another layout of strings is
-        // read as that type, but is not of it), of the batch's rows, and with buffers that a slice holds.
-        static IArrowArray[]? PassedArrays(int[] at, IArrowArray[] arrays, int rows, Schema result)
+        // columns asked for), of the very type the result says (a null array, a decimal of fewer digits, strings with 64-bit offsets
+        // or in a dictionary are read as that type, but are not of it), of the batch's rows, and with buffers that a slice holds.
+        // Strings and binaries with 32-bit offsets where the result has views are told apart (`views`): their bytes can be a piece's.
+        static IArrowArray[]? PassedArrays(int[] at, IArrowArray[] arrays, int rows, Schema result, out bool[]? views)
         {
+            views = null;
             var passed = new IArrowArray[at.Length];
             for (int o = 0; o < passed.Length; o++)
             {
                 IArrowArray array = arrays[at[o]];
-                if (array.Length != rows || !ArrowTypes.SameType(array.Data.DataType, result.FieldsList[o].DataType) || !ArrowBatches.HoldsItsMemory(array.Data)) return null;
+                if (array.Length != rows || !ArrowBatches.HoldsItsMemory(array.Data)) return null;
+                if (!ArrowTypes.SameType(array.Data.DataType, result.FieldsList[o].DataType))
+                {
+                    if ((array.Data.DataType, result.FieldsList[o].DataType) is not ((StringType, StringViewType) or (BinaryType, BinaryViewType))) return null;
+                    (views ??= new bool[at.Length])[o] = true;
+                }
                 passed[o] = array;
             }
             return passed;

@@ -19,7 +19,9 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     private int _read;
     private long _kept;
 
-    public Worker this[int pipeline] => _workers[pipeline] ??= new(stage.Pipelines[pipeline], this, options);
+    private readonly bool _late = stage.PassesKept; // a morsel kept whole is handed on unread but for what the steps read
+
+    public Worker this[int pipeline] => _workers[pipeline] ??= new(stage.Pipelines[pipeline], this, options, _late);
 
     /// <summary>What the threads' steps have in common; null: there is one thread.</summary>
     public CommonStates? Common => common;

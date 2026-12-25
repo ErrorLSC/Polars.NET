@@ -326,9 +326,12 @@ internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, int bl
         sink.Append(columns, length, keep, kept, scratch, share);
     }
 
-    // As many rows as the block has, which follows those remembered: none was left out, and they are the batch's as they lie. Else
-    // what was remembered is copied first (a block without a row kept in between appended nothing).
-    private bool Whole(int length, bool share)
+    /// <summary>
+    /// Whether <paramref name="length"/> rows to append are remembered instead, and their columns not needed: as many as the block
+    /// has, which follows those remembered: none was left out, and they are the batch's as they lie. Else what was remembered is
+    /// copied first (a block without a row kept in between appended nothing), and the rows are to be appended.
+    /// </summary>
+    public bool Whole(int length, bool share)
     {
         if (_rows is null) return false;
         if (length != _length || _to != _block)

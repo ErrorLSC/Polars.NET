@@ -20,17 +20,34 @@ internal sealed unsafe class Worker : IDisposable
     private readonly FilterProgram.State?[] _predicates;
     private readonly JoinTable.Memory[] _joins;
     private readonly Dictionary<Step, IDisposable> _states = [];
-    private readonly int[] _read; // the columns of the input, but for row numbers
+    private readonly int[] _read, _readAt; // the columns of the input read as a block begins, but for row numbers, and their registers
+    private readonly (int Register, long First)[] _numbers; // the row numbers among its columns
+    private readonly int[]? _lateRead, _lateAt; // those no step reads, where rows may go on unread (a morsel kept whole): read once rows are appended; null: none
+    private IRowBlocks? _lateRows; // the rows of the block at hand, while those columns are unread
+    private int _lateStart;
     private BlockScratch? _pairs; // the rows a join gives, one block of them after another
     private long _taken; // of the build side, by the join at the end
     private ulong* _selection; // the rows kept, or null: every row
 
-    public Worker(Pipeline pipeline, Workers all, EngineOptions options)
+    /// <param name="pipeline">The pipeline.</param>
+    /// <param name="all">The thread's workers, this one among them.</param>
+    /// <param name="options">How to work.</param>
+    /// <param name="late">Whether the columns no step reads are left unread until rows are appended (<see cref="Stage.PassesKept"/>: of a block kept whole they never are).</param>
+    public Worker(Pipeline pipeline, Workers all, EngineOptions options, bool late = false)
     {
         (_pipeline, _all, _options) = (pipeline, all, options);
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
-        _read = [.. pipeline.Given.Select((c, given) => pipeline.Reads >= 0 ? c.Ordinal : given)];
+        (int Column, int Register)[] given = [.. pipeline.Given.Select((c, given) => (pipeline.Reads >= 0 ? c.Ordinal : given, c.Register))];
+        HashSet<int> used = late ? [.. pipeline.Steps.SelectMany(static s => s.Reads)] : [];
+        (int Column, int Register)[] first = late ? [.. given.Where(c => used.Contains(c.Register))] : given;
+        (_read, _readAt) = ([.. first.Select(static c => c.Column)], [.. first.Select(static c => c.Register)]);
+        if (first.Length < given.Length)
+        {
+            (int Column, int Register)[] rest = [.. given.Where(c => !used.Contains(c.Register))];
+            (_lateRead, _lateAt) = ([.. rest.Select(static c => c.Column)], [.. rest.Select(static c => c.Register)]);
+        }
+        _numbers = [.. pipeline.Columns.Where(static c => c.Ordinal == SourceColumn.RowNumber).Select(static c => (c.Register, c.First))];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
         _joins = new JoinTable.Memory[pipeline.Joins];
         _literals = [.. pipeline.Literals.Select(l => l.Load(_literalValues))];
@@ -87,11 +104,9 @@ internal sealed unsafe class Worker : IDisposable
         // A batch holds the columns asked for, a stage's rows all it computed.
         Span<ColumnBlock> blocks = Scratch.Rent<ColumnBlock>(_read.Length);
         rows.Blocks(_read, start, length, Scratch, blocks);
-        int read = 0;
-        foreach (SourceColumn column in _pipeline.Columns)
-        {
-            Registers[column.Register] = column.Ordinal == SourceColumn.RowNumber ? Numbers(number + column.First, length) : blocks[read++];
-        }
+        for (int c = 0; c < blocks.Length; c++) Registers[_readAt[c]] = blocks[c];
+        foreach ((int register, long first) in _numbers) Registers[register] = Numbers(number + first, length);
+        (_lateRows, _lateStart) = (_lateRead is null ? null : rows, start);
         RunSteps();
     }
 
@@ -103,6 +118,16 @@ internal sealed unsafe class Worker : IDisposable
         Scratch.Reset();
         foreach (SourceColumn column in _pipeline.Columns) Registers[column.Register] = columns[column.Ordinal];
         RunSteps();
+    }
+
+    // The columns left unread as the block began, before its rows are appended or compacted: all of them, as they lie in the input.
+    private void ReadLate()
+    {
+        if (_lateRows is not { } rows) return;
+        _lateRows = null;
+        Span<ColumnBlock> blocks = Scratch.Rent<ColumnBlock>(_lateRead!.Length);
+        rows.Blocks(_lateRead, _lateStart, Length, Scratch, blocks);
+        for (int c = 0; c < blocks.Length; c++) Registers[_lateAt![c]] = blocks[c];
     }
 
     private void RunSteps()
@@ -123,6 +148,16 @@ internal sealed unsafe class Worker : IDisposable
             return;
         }
         bool share = _all.Shares(Kept);
+        if (_lateRows is not null)
+        {
+            // Every row kept, and what takes them remembers the block as it lies in its batch: the other columns are never read.
+            if (Kept == Length && _all.Sink is KeptMorsel whole && whole.Whole(Length, share))
+            {
+                _lateRows = null;
+                return;
+            }
+            ReadLate();
+        }
         if (_selection != null && _all.Sink is ISelectingBlockSink selecting)
         {
             selecting.Append(Gather(_pipeline.Output), Length, new(_selection, Masks.Words(Length)), Kept, Scratch, share);
@@ -280,7 +315,9 @@ internal sealed unsafe class Worker : IDisposable
             NextUse.Filter => _options.CompactBeforeFilter ?? by.CompactBeforeFilter(Registers),
             _ => 0,
         };
-        if (Kept <= most * Length) Compact(by.Live);
+        if (Kept > most * Length) return;
+        ReadLate(); // with all their rows still
+        Compact(by.Live);
     }
 
     // The registers without the rows not kept (one named twice is compacted once: it then has fewer rows).

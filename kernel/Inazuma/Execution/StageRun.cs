@@ -12,7 +12,8 @@ namespace Kaminari.Inazuma.Execution;
 /// into what takes them. With more, runs of rows are worked through side by side, ahead of the consumer, which is one of
 /// the threads: each fills a batch of its own, handed on in order (<see cref="IOrderedSink"/>), or gathers apart, all
 /// of it merged at the end (<see cref="IPartialGathering"/>). Where the rows are a source's as they come (<see cref="Stage.Passes"/>)
-/// no thread works on them: the consumer hands pieces of the source's batches on, which share their memory. Where steps only leave
+/// no thread works on them: the consumer hands pieces of the source's batches on, which share their memory (but where strings with
+/// offsets become views over the same bytes: the threads make those). Where steps only leave
 /// some of them out (<see cref="Stage.PassesKept"/>), a morsel of which none is left out is such a piece too (<see cref="KeptMorsel"/>).
 /// </summary>
 internal sealed class StageRun : IDisposable
@@ -111,7 +112,7 @@ internal sealed class StageRun : IDisposable
         if (await _input.NextAsync(_passes || _passesKept ? _options.MorselRows : _options.BlockRows, Spread, workers, idle: true, async, cancellationToken).ConfigureAwait(false) is not { } block) return false;
         try
         {
-            if (_passes && block.Rows.Passed is { } columns) Pass(block, columns);
+            if (_passes && block.Rows.Passed is not null) Pass(block);
             else
             {
                 _kept?.Begin(block);
@@ -122,7 +123,7 @@ internal sealed class StageRun : IDisposable
                     workers.Run(block, done, rows);
                 }
                 // Every row kept: the morsel as it lies. (Of one left before its end no one wants the rows remembered either.)
-                if (!_stop.IsSet && _kept?.End() == true) Pass(block, block.Rows.Passed!);
+                if (!_stop.IsSet && _kept?.End() == true) Pass(block);
             }
         }
         finally
@@ -153,8 +154,8 @@ internal sealed class StageRun : IDisposable
         }
     }
 
-    // The rows of a morsel as a batch over the source's memory: no thread is given what costs less than giving it.
-    private void Pass(in Morsel morsel, IArrowArray[] columns) => _ordered!.AppendPassed(ArrowBatches.SliceShared(_ordered.Schema, columns, morsel.Start, morsel.Length));
+    // The rows of a morsel as a batch over the source's memory.
+    private void Pass(in Morsel morsel) => _ordered!.AppendPassed(morsel.Rows.Piece(_ordered.Schema, morsel.Start, morsel.Length));
 
     private async ValueTask<bool> StepAheadAsync(bool async, CancellationToken cancellationToken)
     {
@@ -170,7 +171,8 @@ internal sealed class StageRun : IDisposable
             {
                 _failedRead = ExceptionDispatchInfo.Capture(e); // the rows before it come first, or their failure
             }
-            if (_passes && next is { Rows.Passed: not null })
+            // No thread is given what costs less than giving it: a slice. (Views to make of strings with offsets are a thread's work.)
+            if (_passes && next is { Rows.Passed: not null, Rows.PassedAsViews: null })
             {
                 _passed = next; // behind what the threads are at work on: no more is read until it is handed on
             }
@@ -192,7 +194,7 @@ internal sealed class StageRun : IDisposable
                 _passed = null;
                 try
                 {
-                    Pass(whole, whole.Rows.Passed!);
+                    Pass(whole);
                 }
                 finally
                 {
@@ -242,12 +244,26 @@ internal sealed class StageRun : IDisposable
     private Pieces Run(Morsel morsel, long number, long expected)
     {
         bool counted = false;
+        Workers? lane = null;
         try
         {
-            if (!_lanes.TryTake(out Workers? lane)) lane = Lane();
-            lane.Morsel = number;
-            try
+            List<RecordBatch>? pieces = null;
+            bool passed;
+            if (_passes && morsel.Rows.Passed is not null)
             {
+                // The source's rows as they come, but for the layout of their strings: the piece is all there is to make.
+                passed = !_stop.IsSet;
+                pieces = [];
+                if (passed)
+                {
+                    Made(morsel.Length);
+                    pieces.Add(morsel.Rows.Piece(_ordered!.Schema, morsel.Start, morsel.Length));
+                }
+            }
+            else
+            {
+                if (!_lanes.TryTake(out lane)) lane = Lane();
+                lane.Morsel = number;
                 (lane.Sink as IPartialGathering)?.Begin(number);
                 KeptMorsel? kept = lane.Sink as KeptMorsel;
                 kept?.Begin(morsel);
@@ -257,41 +273,40 @@ internal sealed class StageRun : IDisposable
                     kept?.Block(morsel.Start + done, length);
                     lane.Run(morsel, done, length);
                 }
-                List<RecordBatch>? pieces = null;
-                bool passed = !_stop.IsSet && kept?.End() == true; // (of a morsel left before its end no one wants the rows remembered)
+                passed = !_stop.IsSet && kept?.End() == true; // (of a morsel left before its end no one wants the rows remembered)
                 if (passed)
                 {
                     // Every row kept: the morsel as it lies in the source's memory, of which nothing was copied.
                     Made(morsel.Length);
-                    pieces = [ArrowBatches.SliceShared(_ordered!.Schema, morsel.Rows.Passed!, morsel.Start, morsel.Length)];
+                    pieces = [morsel.Rows.Piece(_ordered!.Schema, morsel.Start, morsel.Length)];
                 }
                 else if ((kept?.Sink ?? lane.Sink) is PieceGatherer rows) pieces = rows.Take();
                 else if (lane.Sink is IPartialGathering { Partitions: false } apart && apart.Rows > _options.RowsApart) Merge(lane);
-                long bytes = 0;
-                if (_side is not null && pieces is not null)
-                {
-                    try
-                    {
-                        foreach (RecordBatch piece in pieces) bytes += ArrowSizes.AboutBytes(piece);
-                    }
-                    catch
-                    {
-                        pieces.ForEach(static p => p.Dispose()); // the lane has them no more
-                        throw;
-                    }
-                    if (morsel.Length > 0) Volatile.Write(ref _pieceBytes, (double)bytes / morsel.Length);
-                    // In one move from what was expected to what was made: never both at once.
-                    _side.Take(bytes - expected);
-                    counted = true;
-                }
-                _lanes.Add(lane);
-                return new(pieces, passed, bytes);
             }
-            catch
+            long bytes = 0;
+            if (_side is not null && pieces is not null)
             {
-                Free(lane); // it holds a part of these rows
-                throw;
+                try
+                {
+                    foreach (RecordBatch piece in pieces) bytes += ArrowSizes.AboutBytes(piece);
+                }
+                catch
+                {
+                    pieces.ForEach(static p => p.Dispose()); // the lane has them no more
+                    throw;
+                }
+                if (morsel.Length > 0) Volatile.Write(ref _pieceBytes, (double)bytes / morsel.Length);
+                // In one move from what was expected to what was made: never both at once.
+                _side.Take(bytes - expected);
+                counted = true;
             }
+            if (lane is not null) _lanes.Add(lane);
+            return new(pieces, passed, bytes);
+        }
+        catch
+        {
+            if (lane is not null) Free(lane); // it holds a part of these rows
+            throw;
         }
         finally
         {
