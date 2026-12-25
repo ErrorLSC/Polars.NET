@@ -91,6 +91,12 @@ public partial class MergeJoinTests
                 LogicalPlan l = Scan(0), r = Scan(1);
                 if (random.Next(3) == 0) l = LogicalPlan.NewFilter(l, ScalarExpr.NewBinary(BinaryOp.NotEq, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(1))));
                 if (random.Next(3) == 0) r = LogicalPlan.NewFilter(r, ScalarExpr.NewBinary(BinaryOp.Lt, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(3))));
+                // A filter that keeps every row (its morsels are handed on as they lie), alone or with the one above. (Drawn apart, so that
+                // the rounds stay those they were.)
+                Random kept = new(59000000 + round);
+                ScalarExpr every = ScalarExpr.NewBinary(BinaryOp.Or, ScalarExpr.NewUnary(UnaryOp.IsNull, Col("S")), ScalarExpr.NewBinary(BinaryOp.Lt, Col("S"), ScalarExpr.NewLiteral(LiteralValue.NewInt16(100))));
+                if (kept.Next(3) == 0) l = LogicalPlan.NewFilter(l, every);
+                if (kept.Next(3) == 0) r = LogicalPlan.NewFilter(r, every);
                 // The right side's columns under names of their own, or a few of them.
                 if (random.Next(3) == 0) r = LogicalPlan.NewProject(r, ListModule.OfSeq(keys.Append("V").Distinct().Select(static c => Tuple.Create(c, Col(c)))));
                 LogicalPlan plan = Join(l, r, keys, kind, nullsEqual, ordered);
