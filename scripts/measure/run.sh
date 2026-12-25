@@ -56,7 +56,7 @@
 # DUCK_PYTHON one with duckdb and pyarrow.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-repo=$(cd "$here/../../../.." && pwd)
+repo=$(cd "$here/../.." && pwd)
 work=${INAZUMA_BENCH:-$HOME/.cache/seseragi/inazuma-bench}
 python=${BENCH_PYTHON:-$HOME/.cache/seseragi/polars22-venv/bin/python}
 export TPCH_DATA=${TPCH_DATA:-$repo/Polars.Benchmarks/Data/tpch-sf1}

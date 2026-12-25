@@ -43,7 +43,7 @@ codec, a decompression loop or a checksum of a compressed format of your own.
 * **`SnappyBlock.Decompress`** requires a destination exactly the length the data declares (`UncompressedLength`). The
   decoder is our own (Snappier only compresses). Its fast loop is shaped by where the next tag is found, the one
   chain every tag waits on: read the class's summary before changing it, time a change with
-  `.claude/skills/step/measure/run.sh time snappy` (pages of several writers and made-up shapes; on the JIT beside
+  `scripts/measure/run.sh time snappy` (pages of several writers and made-up shapes; on the JIT beside
   the decoder of another commit, then alone under Native AOT), and keep the tests that bracket `FastMargin`
   (`SnappyAfter`, the short literal run into a copy) around what a step of the loop reads and writes.
 * **`DeflateBlock`** decompresses one complete DEFLATE stream through the BCL's inflater and compresses one through its

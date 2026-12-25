@@ -5,7 +5,7 @@
 # under limits of its own: one that hangs is killed and said so.
 #   rounds.sh [rounds, a multiple of 8: 20000]
 set -u
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 total=${1:-20000}; each=$((total / 8)); logs=$(mktemp -d)
 # What dotnet and its build nodes leave in the temporary directory goes with this run (the tests keep to one of their own in it).
 mkdir "$logs/tmp"; export TMPDIR="$logs/tmp" MSBUILDDISABLENODEREUSE=1
