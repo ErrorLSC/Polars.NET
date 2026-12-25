@@ -321,7 +321,13 @@ internal sealed class StoredKeys : IDisposable
         _nulls.At(group) = isNull ? (byte)1 : (byte)0;
         _images.Grow(group + 1, group);
         _images.At(group) = image;
-        if (Kind != KeyKind.Bytes) return;
+        if (Kind == KeyKind.Bytes) Keep(group, bytes);
+    }
+
+    // The bytes of the key of a group, the next one, behind those of the others.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Keep(int group, ReadOnlySpan<byte> bytes)
+    {
         if (bytes.Length > System.Array.MaxLength - _arenaLength) throw new NotSupportedException($"The distinct {Family!.Name} keys to group by take more than 2 GB together.");
         int end = _arenaLength + bytes.Length;
         _arena.Grow(end, _arenaLength);
@@ -329,6 +335,49 @@ internal sealed class StoredKeys : IDisposable
         _arenaLength = end;
         _offsets.Grow(group + 2, group + 1);
         _offsets.At(group + 1) = end;
+    }
+
+    /// <summary>
+    /// Stores the keys of the groups from <paramref name="group"/> on, one behind another: the values of the rows
+    /// <paramref name="rows"/> of the batch column, read by the reader of its kind (byte strings by their bytes: no reader).
+    /// </summary>
+    public void Append<TReader>(int group, in BatchKey key, ReadOnlySpan<int> rows) where TReader : struct, IKeyReader
+    {
+        int end = group + rows.Length;
+        _nulls.Grow(end, group);
+        _images.Grow(end, group);
+        Span<byte> nulls = _nulls.AsSpan(group, rows.Length);
+        Span<UInt128> images = _images.AsSpan(group, rows.Length);
+        if (Kind == KeyKind.Bytes)
+        {
+            for (int i = 0; i < rows.Length; i++)
+            {
+                int at = key.Resolve(rows[i]);
+                ReadOnlySpan<byte> bytes = at < 0 ? default : key.Bytes(at);
+                nulls[i] = at < 0 ? (byte)1 : (byte)0;
+                images[i] = at < 0 ? default : KeyImage.Of(bytes);
+                Keep(group + i, bytes);
+            }
+            return;
+        }
+        if (key.Kind == KeyKind.Null)
+        {
+            nulls.Fill(1);
+            images.Clear();
+            return;
+        }
+        if (key.Plain)
+        {
+            nulls.Clear();
+            for (int i = 0; i < rows.Length; i++) images[i] = TReader.Read(in key, rows[i], out _);
+            return;
+        }
+        for (int i = 0; i < rows.Length; i++)
+        {
+            int at = key.Resolve(rows[i]);
+            nulls[i] = at < 0 ? (byte)1 : (byte)0;
+            images[i] = at < 0 ? default : TReader.Read(in key, at, out _);
+        }
     }
 
     /// <summary>
@@ -453,6 +502,13 @@ internal sealed class StoredKeys : IDisposable
         _offsets.At(0) = 0;
     }
 
+    /// <summary>Makes room for <paramref name="groups"/> keys, before the first one: none is written.</summary>
+    public void Reserve(int groups)
+    {
+        _nulls.Reserve(Math.Max(1, groups));
+        _images.Reserve(Math.Max(1, groups));
+    }
+
     /// <summary>The bytes of all its byte strings.</summary>
     public int Bytes => _arenaLength;
 
@@ -504,11 +560,19 @@ internal static unsafe class KeyImage
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static UInt128 OfBytes(ReadOnlySpan<byte> bytes, out ulong hash)
     {
+        UInt128 image = Of(bytes);
+        hash = bytes.Length <= InlineBytes ? Hash128((ulong)image, (ulong)(image >> 64)) : ByteHash.Of(bytes);
+        return image;
+    }
+
+    /// <summary>The image of a byte string, whatever its layout.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static UInt128 Of(ReadOnlySpan<byte> bytes)
+    {
         UInt128 image = 0;
         Span<byte> parts = MemoryMarshal.AsBytes(new Span<UInt128>(ref image));
         BinaryPrimitives.WriteInt32LittleEndian(parts, bytes.Length);
         bytes[..Math.Min(bytes.Length, InlineBytes)].CopyTo(parts[4..]);
-        hash = bytes.Length <= InlineBytes ? Hash128((ulong)image, (ulong)(image >> 64)) : ByteHash.Of(bytes);
         return image;
     }
 

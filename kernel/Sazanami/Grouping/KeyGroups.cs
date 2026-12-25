@@ -92,6 +92,7 @@ internal sealed partial class KeyGroups : IDisposable
         }
         if (ids.Length < rows || groups.Length < rows || firstRows.Length < rows)
             throw new ArgumentException($"The ids, groups and first rows take {rows} entries each.");
+        NotListed();
 
         int locals = 0;
         try
@@ -160,6 +161,7 @@ internal sealed partial class KeyGroups : IDisposable
             if (keys[c].Length != rows) throw new ArgumentException($"Key column {c} has {keys[c].Length} rows; column 0 has {rows}.", nameof(keys));
         }
         if (groups.Length < rows) throw new ArgumentException($"The groups take {rows} entries.", nameof(groups));
+        NotListed();
         if (Count == 0)
         {
             groups[..rows].Fill(-1);
@@ -215,7 +217,10 @@ internal sealed partial class KeyGroups : IDisposable
     public void Clear()
     {
         Count = 0;
-        _slots.AsSpan(0, _slotCount).Clear();
+        // Keys that were listed had no slots: the table is again one that finds or lists the keys to come.
+        if (_listed) EmptyTable(_slotCount);
+        else _slots.AsSpan(0, _slotCount).Clear();
+        _listed = false;
         foreach (StoredKeys stored in _stored) stored.Reset();
         _codes?.Clear();
     }

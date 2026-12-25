@@ -1,5 +1,7 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Ordering;
@@ -125,6 +127,12 @@ internal sealed class MergeKeys
         }
     }
 
+    /// <summary>
+    /// Whether <see cref="RunStarts"/> compares the rows of every key in a loop of that key's own, many at a time; else some key takes
+    /// a call for each pair of rows (16-bit floats, decimals of 32 bytes, dictionaries of such): slower than hashing the rows.
+    /// </summary>
+    public bool TiesAtOnce => _columns.All(static c => c.PairsAtOnce);
+
     /// <summary>The rows of the batch.</summary>
     public int Length { get; }
 
@@ -203,6 +211,99 @@ internal sealed class MergeKeys
         {
             int n = values.IndexOfAnyExcept(value);
             return n < 0 ? values.Length : n;
+        }
+    }
+
+    /// <summary>The pairs of rows <see cref="RunStarts"/> asks the keys about at a time (64 bitmap words).</summary>
+    private const int StartsAtOnce = 4096;
+
+    /// <summary>
+    /// Which of the <paramref name="n"/> rows from <paramref name="from"/> on do not have the key of the row above them, each the
+    /// first of a run of equal keys: bit i of <paramref name="starts"/> for row from + i, the bits from n on cleared. Rows tie as in
+    /// <see cref="RunEnd"/>, key by key, a bitmap word at a time. Row 0 of the batch has no row above it here: its bit is left
+    /// clear, the caller's to set by the batch before (<see cref="Ties"/>). Nothing leans on the order of the rows.
+    /// </summary>
+    [SkipLocalsInit] // 1.5 KB a call, a call for a block of rows: every word read is written first (Pairs clears those it gives)
+    public void RunStarts(int from, int n, Span<ulong> starts)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(from);
+        ArgumentOutOfRangeException.ThrowIfNegative(n);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(n, Length - from, nameof(n));
+        starts = starts[..((n + 63) >> 6)];
+        if (n == 0) return;
+        Span<ulong> tied = stackalloc ulong[StartsAtOnce / 64], bad = stackalloc ulong[StartsAtOnce / 64], tie = stackalloc ulong[StartsAtOnce / 64];
+        int at = 0;
+        if (from == 0)
+        {
+            // The first word apart: the pairs of the rows 1 to 63, a bit further up than they are given.
+            int pairs = Math.Min(63, n - 1);
+            starts[0] = 0;
+            if (pairs > 0)
+            {
+                Tied(1, pairs, tied, bad, tie);
+                starts[0] = (~tied[0] & ((1UL << pairs) - 1)) << 1;
+            }
+            at = 64;
+        }
+        for (; at < n; at += StartsAtOnce)
+        {
+            int pairs = Math.Min(StartsAtOnce, n - at), words = (pairs + 63) >> 6;
+            Tied(from + at, pairs, tied, bad, tie);
+            for (int w = 0; w < words; w++) starts[(at >> 6) + w] = ~tied[w];
+        }
+        // A pair that is not there does not tie: no start past the last row.
+        if ((n & 63) != 0) starts[^1] &= (1UL << (n & 63)) - 1;
+    }
+
+    // The pairs of rows (r - 1, r), r from `first` on, that tie at every key: bit r - first.
+    private void Tied(int first, int pairs, Span<ulong> tied, Span<ulong> bad, Span<ulong> tie)
+    {
+        if (Width == 8)
+        {
+            Equal(Numbers<long>(), first, pairs, tied);
+            return;
+        }
+        if (Width == 4)
+        {
+            Equal(Numbers<int>(), first, pairs, tied);
+            return;
+        }
+        int words = (pairs + 63) >> 6;
+        for (int k = 0; k < _columns.Length; k++)
+        {
+            _columns[k].Pairs(first, pairs, default, bad, k == 0 ? tied : tie, ties: true);
+            if (k == 0) continue;
+            bool any = false;
+            for (int w = 0; w < words; w++) any |= (tied[w] &= tie[w]) != 0;
+            if (!any) return; // no pair left for later keys to tie
+        }
+
+        // One key of whole numbers without nulls: equal neighbours, a vector at a time (a vector's lanes divide a bitmap word).
+        static void Equal<T>(ReadOnlySpan<T> values, int first, int pairs, Span<ulong> tied) where T : unmanaged, INumber<T>
+        {
+            tied[..((pairs + 63) >> 6)].Clear();
+            ref T v = ref MemoryMarshal.GetReference(values);
+            int j = 0;
+            if (Vector256.IsHardwareAccelerated && Vector256<T>.IsSupported)
+            {
+                for (; j + Vector256<T>.Count <= pairs; j += Vector256<T>.Count)
+                {
+                    Vector256<T> x = Vector256.LoadUnsafe(ref v, (nuint)(first + j - 1)), y = Vector256.LoadUnsafe(ref v, (nuint)(first + j));
+                    tied[j >> 6] |= (ulong)Vector256.ExtractMostSignificantBits(Vector256.Equals(x, y)) << (j & 63);
+                }
+            }
+            else if (Vector128.IsHardwareAccelerated && Vector128<T>.IsSupported)
+            {
+                for (; j + Vector128<T>.Count <= pairs; j += Vector128<T>.Count)
+                {
+                    Vector128<T> x = Vector128.LoadUnsafe(ref v, (nuint)(first + j - 1)), y = Vector128.LoadUnsafe(ref v, (nuint)(first + j));
+                    tied[j >> 6] |= (ulong)Vector128.ExtractMostSignificantBits(Vector128.Equals(x, y)) << (j & 63);
+                }
+            }
+            for (; j < pairs; j++)
+            {
+                if (Unsafe.Add(ref v, first + j - 1) == Unsafe.Add(ref v, first + j)) tied[j >> 6] |= 1UL << (j & 63);
+            }
         }
     }
 }

@@ -22,6 +22,7 @@ internal sealed partial class KeyGroups
     public void Assign(ReadOnlySpan<ColumnBlock> keys, ReadOnlySpan<IArrowType> types, Span<int> groups, BlockScratch scratch)
     {
         if (keys.Length != _stored.Length || types.Length != keys.Length) throw new ArgumentException($"{keys.Length} key columns of {types.Length} types; the groups take {_stored.Length}.", nameof(keys));
+        NotListed();
         int rows = groups.Length;
         Span<ColumnBlock> flat = scratch.Rent<ColumnBlock>(keys.Length);
         for (int c = 0; c < keys.Length; c++)
@@ -52,6 +53,63 @@ internal sealed partial class KeyGroups
     }
 
     /// <summary>
+    /// Adds the keys of the rows <paramref name="rows"/> of key columns given as blocks (as <see cref="Assign(ReadOnlySpan{ColumnBlock}, ReadOnlySpan{IArrowType}, Span{int}, BlockScratch)"/>
+    /// takes them) as new groups, numbered on in the order of <paramref name="rows"/>, without looking whether a key is there
+    /// already: for rows that come group after group, where whoever groups them knows the row each group starts at. Keys are
+    /// stored as they are compared (a zero without its sign, a NaN without its payload). A table takes all its keys this way or
+    /// none: they are found by nothing, only read back (<see cref="Keys"/>, <see cref="TextBytes"/>).
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The table has keys that were assigned or merged.</exception>
+    public void Append(ReadOnlySpan<ColumnBlock> keys, ReadOnlySpan<IArrowType> types, ReadOnlySpan<int> rows, BlockScratch scratch)
+    {
+        if (keys.Length != _stored.Length || types.Length != keys.Length) throw new ArgumentException($"{keys.Length} key columns of {types.Length} types; the groups take {_stored.Length}.", nameof(keys));
+        if (!_listed)
+        {
+            if (Count > 0) throw new InvalidOperationException("Keys that are found by their hashes are not listed as well.");
+            _listed = true;
+            _slots.Dispose();
+        }
+        if (rows.IsEmpty) return;
+        try
+        {
+            for (int c = 0; c < keys.Length; c++) Prepare(c, BlockKernels.Flatten(keys[c], keys[c].Storage, scratch), types[c]);
+            for (int c = 0; c < keys.Length; c++)
+            {
+                ref readonly BatchKey key = ref _batch[c];
+                StoredKeys stored = _stored[c];
+                switch (key.Kind)
+                {
+                    case KeyKind.Fixed8: stored.Append<Fixed8Reader>(Count, in key, rows); break;
+                    case KeyKind.Fixed16: stored.Append<Fixed16Reader>(Count, in key, rows); break;
+                    case KeyKind.Fixed32: stored.Append<Fixed32Reader>(Count, in key, rows); break;
+                    case KeyKind.Fixed64: stored.Append<Fixed64Reader>(Count, in key, rows); break;
+                    case KeyKind.Fixed128: stored.Append<Fixed128Reader>(Count, in key, rows); break;
+                    default: stored.Append<NormalizedReader>(Count, in key, rows); break; // booleans and floats; nulls and byte strings are read by none
+                }
+            }
+        }
+        finally
+        {
+            System.Array.Clear(_batch);
+        }
+        Count += rows.Length;
+    }
+
+    /// <summary>Makes room for the keys of <paramref name="groups"/> groups (not for the bytes of strings), of a table without keys yet: none is copied as they are added.</summary>
+    public void Reserve(int groups)
+    {
+        if (Count > 0) throw new InvalidOperationException("Room is made before the first key.");
+        foreach (StoredKeys stored in _stored) stored.Reserve(groups);
+    }
+
+    private bool _listed; // its keys are listed (Append), found by nothing: no slots, no hashes
+
+    private void NotListed()
+    {
+        if (_listed) throw new InvalidOperationException("Keys that were listed as their groups came are found by nothing: they are only read.");
+    }
+
+    /// <summary>
     /// Takes in the keys of <paramref name="other"/>, which had the same columns: <paramref name="groups"/> receives, for
     /// each of its groups, the group its key has here (new keys numbered on, in the order it has them). Nothing is hashed again.
     /// </summary>
@@ -68,6 +126,8 @@ internal sealed partial class KeyGroups
         if (other._stored.Length != _stored.Length) throw new ArgumentException($"Keys of {other._stored.Length} columns; the groups take {_stored.Length}.", nameof(other));
         if ((uint)first > (uint)other.Count || groups.Length > other.Count - first) throw new ArgumentException($"{groups.Length} groups for {other.Count} keys.", nameof(groups));
         if (groups.IsEmpty) return;
+        NotListed();
+        other.NotListed();
         for (int c = 0; c < _stored.Length; c++) Match(c, other._stored[c].Kind, other._stored[c].Family!, other._stored[c].Family!);
         for (int g = 0; g < groups.Length; g++)
         {
@@ -116,11 +176,16 @@ internal sealed partial class KeyGroups
     /// The groups by partition, the top bits of their keys' hashes, in <paramref name="order"/> (as many as groups), and where each
     /// partition starts there (<paramref name="starts"/>, one more than <see cref="Partitions"/>). A key is in the same one in every table.
     /// </summary>
-    public void Partition(Span<int> order, Span<int> starts) => Partition(_groupHashes.AsSpan(0, Count), order, starts);
+    public void Partition(Span<int> order, Span<int> starts)
+    {
+        NotListed();
+        Partition(_groupHashes.AsSpan(0, Count), order, starts);
+    }
 
     /// <summary>As <see cref="Partition(Span{int}, Span{int})"/>, of rows by their keys (see <see cref="Assign(ReadOnlySpan{ColumnBlock}, ReadOnlySpan{IArrowType}, Span{int}, BlockScratch)"/>): none is grouped, those of a partition stay in order.</summary>
     public void Partition(ReadOnlySpan<ColumnBlock> keys, ReadOnlySpan<IArrowType> types, Span<int> order, Span<int> starts, BlockScratch scratch)
     {
+        NotListed();
         int rows = order.Length;
         try
         {

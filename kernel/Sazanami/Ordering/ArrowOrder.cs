@@ -419,6 +419,9 @@ public static class ArrowOrder
             for (int w = 0; w < words.Length; w++) words[w] = Bits.Word(validity, data.Offset + first + 64L * w);
         }
 
+        /// <summary>Whether <see cref="ValuePairs"/> is a loop of the kind's own over the values; else each pair takes a call (<see cref="CompareAt"/>).</summary>
+        public virtual bool PairsAtOnce => true;
+
         /// <summary>
         /// The pairs of indexes (i - 1, i) of the field's array for i in <paramref name="first"/> .. +<paramref name="n"/>
         /// whose values are out of order (larger first, or with <paramref name="descending"/> smaller first) into
@@ -563,6 +566,8 @@ public static class ArrowOrder
     /// <summary>FLOAT16, compared one by one (no vectors of halves).</summary>
     private sealed class Halves(IArrowArray array) : Column(array)
     {
+        public override bool PairsAtOnce => false;
+
         private ReadOnlySpan<Half> Values => MemoryMarshal.Cast<byte, Half>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
 
         public override int CompareAt(int i, Column other, int j) => CompareFloats(Values[i], ((Halves)other).Values[j]);
@@ -575,6 +580,8 @@ public static class ArrowOrder
     /// <summary>Decimals of 16 or 32 bytes (little-endian two's complement).</summary>
     private sealed class Wide(IArrowArray array, int width) : Column(array)
     {
+        public override bool PairsAtOnce => width == 16;
+
         private ReadOnlySpan<byte> Value(int i) => Array.Data.Buffers[1].Span.Slice((Array.Data.Offset + i) * width, width);
 
         public override int CompareAt(int i, Column other, int j) => Compare(Value(i), ((Wide)other).Value(j));
@@ -585,6 +592,23 @@ public static class ArrowOrder
 
         // Exactly (38 or 76 digits pass what System.Decimal holds).
         protected override string FormatAt(int i) => FormatDecimal(new BigInteger(Value(i), isUnsigned: false, isBigEndian: false), ScaleOf(Array.Data.DataType));
+
+        public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
+        {
+            if (width != 16)
+            {
+                base.ValuePairs(first, n, descending, bad, tie, ties, both);
+                return;
+            }
+            // Numbers of 16 bytes, read as such (what lies under a null too: its bits are cleared after).
+            ReadOnlySpan<Int128> values = MemoryMarshal.Cast<byte, Int128>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
+            for (int j = 0; j < n; j++)
+            {
+                Int128 x = values[first + j - 1], y = values[first + j];
+                if (descending ? x < y : x > y) Set(bad, j);
+                else if (ties && x == y) Set(tie, j);
+            }
+        }
 
         private int Compare(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
         {
@@ -814,6 +838,8 @@ public static class ArrowOrder
         private IArrowArray Indices { get; }
 
         protected override bool LeafNulls => Indices.NullCount > 0 || _nullValues;
+
+        public override bool PairsAtOnce => _values.PairsAtOnce;
 
         private int Index(int i) => Indices switch
         {
