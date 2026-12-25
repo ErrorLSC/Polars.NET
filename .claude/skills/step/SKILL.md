@@ -27,7 +27,8 @@ The step: $ARGUMENTS (none given: the one the Inazuma design note in memory call
 6. **Review.** Running this skill is the user's request for this workflow: two reviewers with different topics over the
    uncommitted diff, each finding then checked by a verifier who tries to refute it. Tell them what the tests cover and
    what is known and accepted; they edit nothing. Fix what is real, with a test for each.
-7. **Regression.** `scripts/regress.sh inazuma conformance aot sazanami files lakehouse`, plus `config-starved-1..4`
+7. **Regression.** The groups the change touches, as `AGENTS.md` says (it outranks this list): for a change of the engine's
+   or Sazanami's code `scripts/regress.sh inazuma conformance aot sazanami files lakehouse`, plus `config-starved-1..4`
    when threads or blocking calls changed, plus `linq fsharp tpc` when the query compiler did. No Spark without
    evidence. Report failures and what the durations list; rerun alone what is listed as slower.
 8. **Commit** by topic (Sazanami apart from Inazuma) and push, only if the user allowed it in this session; else say

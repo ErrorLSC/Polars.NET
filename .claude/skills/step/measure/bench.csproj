@@ -11,6 +11,9 @@
     <EnableTrimAnalyzer>false</EnableTrimAnalyzer><EnableAotAnalyzer>false</EnableAotAnalyzer>
     <ILLinkTreatWarningsAsErrors>false</ILLinkTreatWarningsAsErrors><IlcTreatWarningsAsErrors>false</IlcTreatWarningsAsErrors>
   </PropertyGroup>
+  <!-- The facade's cases (time linq) are the JIT's: a LINQ provider, not built with Native AOT. -->
+  <PropertyGroup Condition="'$(Aot)' != 'true'"><DefineConstants>$(DefineConstants);FACADE</DefineConstants></PropertyGroup>
+  <ItemGroup Condition="'$(Aot)' != 'true'"><ProjectReference Include="$(Repo)/api/Kaminari/Kaminari.csproj" /></ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(Repo)/kernel/Inazuma/Inazuma.csproj" />
     <ProjectReference Include="$(Repo)/kernel/Inazuma.Files/Inazuma.Files.csproj" />

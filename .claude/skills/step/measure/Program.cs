@@ -665,6 +665,33 @@ else if (args[1] is "big")
         Console.WriteLine($"big: {rows} x {rows / 2} rows {(merge ? "merged" : "hashed")} T{o,-3} {w.Elapsed.TotalSeconds,7:F2} s  peak {(Kaminari.Sazanami.Buffers.NativeMemoryLedger.Peak - before) / 1048576.0,8:F1} MB  joins merged: {q.Merged}  {said}");
     }
 }
+#if FACADE
+else if (args[1] is "linq")
+{
+    // The facade (api/Kaminari), as its users get it: ROWS rows held in a list as objects, the rows of a LINQ query over them asked for
+    // (ToList): the query compiled (met before: its plan is the compiler's to keep), bound, the objects made batches as the engine reads,
+    // run on every thread, the result read back as objects. Beside each, LINQ to Objects over the same list: the same work asked of both.
+    int n = int.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "2000000");
+    List<Sale> sales = [.. Enumerable.Range(0, n).Select(static i => new Sale(i, i % 1000, i * 7919L % 10007 * 0.25, $"r{i % 7}"))];
+    List<Sale> none = [];
+    void Time(string name, Func<int> run)
+    {
+        if (args.Length > 2 && !name.Contains(args[2])) return;
+        int rows = 0; var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 1.2) rows = run();
+        List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); run(); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+        ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-52} {m,9:F3} ms {m * 1e6 / n,7:F2} ns/row  ({rows} rows out)");
+    }
+    Time("facade   no rows: compile, bind, run", () => Kaminari.Linq.QueryExtensions.AsQuery(none).Where(static s => s.Key % 16 == 0).Select(static s => new KeyPrice(s.Key, s.Price)).ToList().Count);
+    Time("facade   filter 1 of 16, two columns", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).Where(static s => s.Key % 16 == 0).Select(static s => new KeyPrice(s.Key, s.Price)).ToList().Count);
+    Time("objects  filter 1 of 16, two columns", () => sales.Where(static s => s.Key % 16 == 0).Select(static s => new KeyPrice(s.Key, s.Price)).ToList().Count);
+    Time("facade   every row read back", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).Where(static s => s.Id >= 0).ToList().Count);
+    Time("objects  every row read back", () => sales.Where(static s => s.Id >= 0).Select(static s => s with { }).ToList().Count);
+    Time("facade   1000 groups, a count and a sum", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).GroupBy(static s => s.Key).Select(static g => new KeySum(g.Key, g.Count(), g.Sum(static s => s.Price))).ToList().Count);
+    Time("objects  1000 groups, a count and a sum", () => sales.GroupBy(static s => s.Key).Select(static g => new KeySum(g.Key, g.Count(), g.Sum(static s => s.Price))).ToList().Count);
+    Time("facade   sorted by a string, then a number", () => Kaminari.Linq.QueryExtensions.AsQuery(sales).OrderBy(static s => s.Region).ThenByDescending(static s => s.Id).Select(static s => s.Id).ToList().Count);
+    Time("objects  sorted by a string, then a number", () => sales.OrderBy(static s => s.Region, StringComparer.Ordinal).ThenByDescending(static s => s.Id).Select(static s => s.Id).ToList().Count);
+}
+#endif
 else if (args[1] is "li")
 {
     var bs = Load("li.arrow"); long n = bs.Sum(static b => (long)b.Length); MemoryBatchSource src = new("li", bs[0].Schema, bs);
@@ -923,3 +950,8 @@ sealed class Made(string name, long rows, int each) : IBatchSource, ISourceStati
     }
 }
 
+#if FACADE
+public sealed record Sale(int Id, int Key, double Price, string Region);
+public sealed record KeyPrice(int Key, double Price);
+public sealed record KeySum(int Key, int Count, double Sum);
+#endif

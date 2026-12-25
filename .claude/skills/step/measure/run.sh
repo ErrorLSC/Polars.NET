@@ -27,6 +27,8 @@
 #                                  GROUP=<rows a key>: ROWS rows grouped by their key instead (a count, a sum, the greatest of each), the groups
 #                                  counted and added up; GROUPED=1 as the rows come, else hashed; SORTED=1: the groups sorted by the key and read
 #                                  HELD=1: the table made first and held in memory, the fastest of three runs (for timing: `time grp`)
+#   run.sh time linq [name]        the facade (api/Kaminari): ROWS (2000000) objects in a list, the rows of LINQ queries over them asked for, each
+#                                  beside LINQ to Objects over the same list; every thread; the JIT alone (no such cases in the AOT build)
 #   run.sh time grp [kind]         ROWS rows held in memory in the order of their key, GROUP rows a key ("1,4,1000"), grouped by it as the rows
 #                                  come; HASHED=1: hashed too, in turn in one process; the median of five; kind: i64, check (their order checked),
 #                                  i64n (with nulls), f64, str, strlong, fsb (16 bytes), two (a number and a string), dec, dict, dictu (a dictionary
