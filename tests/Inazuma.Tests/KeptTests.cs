@@ -311,7 +311,7 @@ public sealed class KeptTests
             WorkWatch work = new();
             LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))), ("T", Col("T")), ("I", Col("I")));
             CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(new MemoryBatchSource("rows", all.Schema, source))],
-                new(BlockRows: 64, BatchRows: 256, Threads: threads, MorselRows: 2048, PassRows: 512) { Work = work });
+                new(BlockRows: 64, BatchRows: 256, Threads: threads, MorselRows: 8192, PassRows: 512) { Work = work });
             using (IBatchStream stream = query.Execute())
             {
                 Read(stream, results);
@@ -321,8 +321,8 @@ public sealed class KeptTests
             int[] starts = [.. sizes.Select((size, b) => (size, At: sizes.Take(b).Sum())).Where(static s => s.size >= 512).Select(static s => s.At)];
             Assert.Equal(starts, results.Where(r => Shares(r, source)).Select(static r => r.Column(1).Data.Offset));
             Assert.All(results.Where(r => Shares(r, source)), static r => Assert.True(r.Length is 512 or 600 or 700));
-            // With threads: five morsels an item, about (one thread takes them one by one, and gives none away).
-            if (threads > 1) Assert.True(work.Morsels == 60 && work.Items is >= 10 and <= 20 && work.MostRows is > 1024 and <= 2048, $"{work.Morsels} morsels in {work.Items} items, of up to {work.MostRows} rows");
+            // With threads: some twenty morsels an item, each of fewer rows than an eighth of a morsel's (one thread takes them one by one, and gives none away).
+            if (threads > 1) Assert.True(work.Morsels == 60 && work.Items is >= 3 and <= 8 && work.MostRows is > 4096 and <= 8192, $"{work.Morsels} morsels in {work.Items} items, of up to {work.MostRows} rows");
         }
         finally
         {

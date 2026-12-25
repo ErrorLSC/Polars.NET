@@ -227,7 +227,7 @@ public sealed unsafe class PassTests
         {
             WorkWatch work = new();
             CompiledQuery query = CompiledQuery.Create(Project(Scan(), ("T", Col("T")), ("I", Col("I"))), [SourceBinding.NewTable(new MemoryBatchSource("rows", all.Schema, source))],
-                new(BlockRows: 64, BatchRows: 256, Threads: threads, MorselRows: 2048, PassRows: 512) { Work = work });
+                new(BlockRows: 64, BatchRows: 256, Threads: threads, MorselRows: 8192, PassRows: 512) { Work = work });
             using (IBatchStream stream = query.Execute())
             {
                 Read(stream, results);
@@ -236,7 +236,7 @@ public sealed unsafe class PassTests
             // A batch is looked at from half a batch of the result on (128 rows, fewer than PassRows): thirty of them, each as it lies.
             int[] starts = [.. sizes.Select((size, b) => (size, At: sizes.Take(b).Sum())).Where(static s => s.size >= 128).Select(static s => s.At)];
             Assert.Equal(starts, results.Where(r => Tables.ViewsOver(r, source)).Select(static r => r.Column(1).Data.Offset));
-            if (threads > 1) Assert.True(work.Morsels == 60 && work.Items is >= 9 and <= 20 && work.MostRows is > 1024 and <= 2048, $"{work.Morsels} morsels in {work.Items} items, of up to {work.MostRows} rows");
+            if (threads > 1) Assert.True(work.Morsels == 60 && work.Items is >= 3 and <= 8 && work.MostRows is > 4096 and <= 8192, $"{work.Morsels} morsels in {work.Items} items, of up to {work.MostRows} rows");
         }
         finally
         {
