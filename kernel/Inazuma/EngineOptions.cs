@@ -18,7 +18,7 @@ namespace Kaminari.Inazuma;
 /// The rows a result batch is gathered up to. A piece one thread made whole is a batch as it is from half as many on, and so is a
 /// piece of the source handed on (<see cref="PassRows"/>); what was gathered before such a piece is a batch of its own, however short.
 /// </param>
-/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted, and each side of a join that merges its inputs, the input of a grouping done as the rows come, and that grouping itself work with as many of their own.</param>
+/// <param name="Threads">The threads at work at once, the caller's among them; 0: one per processor. The source's own are not counted, and each side of a join that merges its inputs, the pairing of that join, the input of a grouping done as the rows come, and that grouping itself work with as many of their own.</param>
 /// <param name="MorselRows">The rows a thread takes at a time (whole blocks; fewer at the end of a source's batch).</param>
 /// <param name="RowsApart">The groups in a thread's table before it is put aside, to be merged with the others by partitions, and another one begun.</param>
 /// <param name="MostApart">The groups in tables put aside before those are merged, not only at the end.</param>
@@ -36,7 +36,8 @@ namespace Kaminari.Inazuma;
 /// </param>
 /// <param name="Merge">
 /// Whether a join of two inputs whose rows come in the order of its keys is done by merging them (<c>MergedRows</c>): neither side is
-/// held, but one thread alone pairs the rows. True: wherever a join can be; false or null: never (no rule chooses yet). With it or
+/// held; the threads pair the rows of a left batch each, with the right batches they can have a match in (<see cref="MergeAhead"/>),
+/// and one alone where those hold too much. True: wherever a join can be; false or null: never (no rule chooses yet). With it or
 /// <paramref name="Group"/> a sort of rows that then come in its order is left out (the source that order rests on is leaned on). It changes
 /// the rows only where a source's declared order is wrong and trusted; where such a source has its order checked (<see cref="DeclaredOrder.Check"/>), the query fails instead.
 /// </param>
@@ -62,16 +63,39 @@ namespace Kaminari.Inazuma;
 /// <param name="GroupAhead">
 /// The items of such a grouping at work or done ahead of its reader: an item is the rows of a batch of the input from where the item
 /// before ended, with the first rows of the next that go on with its last group, grouped by one thread; its batches and its lots of
-/// groups are held until they are read, so this many times a batch and its groups are, at most. 0: one for each of
+/// groups are held until they are read, so this many times a batch and its groups are, at most, and no more than
+/// <see cref="AheadBytes"/> allows. 0: one for each of
 /// <see cref="Threads"/>, and none at all with one thread, which then groups batch by batch and holds two batches (given a number, one
 /// thread groups that many items ahead itself). Where the rows not cut off yet are twice <see cref="MorselRows"/> or more and the next
 /// batch goes on with their last group whole, they are no item: one thread groups them and that group, holding no more of it than a batch.
 /// </param>
+/// <param name="MergeAhead">
+/// The items of a join that merges its sides at work or done ahead of its reader: an item is a batch of the left side with the
+/// batches of the right side its rows can have a match in (those from the first that does not end before its first row to the first
+/// that ends after its last one), paired by one thread. 0: one for each of <see cref="Threads"/>, and none at all with one thread,
+/// which then pairs as it reads (given a number, one thread pairs that many items ahead itself). A left batch whose right batches
+/// hold more than <see cref="AheadBytes"/> before one ends after it, or meets right batches that go on with one key from the batch
+/// before them to their end and hold more than one thread's share of those bytes, is no item: one thread pairs it, reading the right
+/// side on as it goes.
+/// </param>
+/// <param name="AheadBytes">
+/// The bytes held ahead of the reader of a join that merges its sides, or of a grouping done as the rows come, by all its threads:
+/// the batches read of the inputs while anyone holds them, the pairs made of them, the groups made. Counted as they are taken and
+/// let go, about (the rows of a batch as a copy of them would take, also where they lie in memory another holds; strings by a sample
+/// of their lengths; groups as the tables put aside count them: more than they take where their keys and values are few bytes), and
+/// not what the inputs' own stages hold ahead of them. Looked at before another item is begun: none is while more is held, but for the one the reader waits for. So the item begun last may make what is held
+/// exceed it: by its batches and its pairs or groups, and by the rows of one key it copies together, which hold no more than a
+/// thread's share of it and a batch. Whatever the threads: an item of a grouping with a group a row holds some 10 MB, so that four
+/// threads need 40 MB to work side by side, and sixteen work no faster with more than 64 MB (measured; with less they wait in turn).
+/// </param>
 internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow = 0.75, double? CompactBeforeFilter = null, int BatchRows = 65536, int Threads = 0,
-    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0)
+    int MorselRows = 65536, int RowsApart = 16384, int MostApart = 1 << 21, JoinSide? Build = null, long KeyTestRows = 500_000, int PassRows = 8192, bool? Merge = null, bool? Group = null, int GroupRows = 65536, int RunRows = 128, int GroupAhead = 0, int MergeAhead = 0, long AheadBytes = 64 << 20)
 {
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }
+
+    /// <summary>Told what the joins that merge their sides do; for tests.</summary>
+    public MergingWatch? Merging { get; init; }
 
     /// <summary><see cref="Threads"/>, counted.</summary>
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
@@ -90,6 +114,28 @@ internal sealed class GroupingWatch
 
     /// <summary>Called as an item is begun, by the thread that groups it.</summary>
     public Action? Item { get; init; }
+
+    /// <summary>The bytes held ahead, as the grouping begun last counts them: none once its rows and groups are let go of.</summary>
+    public Kaminari.Sazanami.Concurrency.ByteBudget? Bytes;
+}
+
+/// <summary>What joins that merge their sides did, in all their runs with the options it is of: for tests, which also may look in as an item is begun.</summary>
+internal sealed class MergingWatch
+{
+    /// <summary>The items forked: a left batch and the right batches its rows can have a match in, paired by any thread.</summary>
+    public long Items;
+
+    /// <summary>The times a left batch was no item (its right batches hold too much, or one key fills one of them), and the reading thread began to pair alone.</summary>
+    public long Alone;
+
+    /// <summary>The items that made as many pairs as they may ahead, and were gone on with as their pairs were read.</summary>
+    public long Continued;
+
+    /// <summary>Called as an item is begun, by the thread that pairs it.</summary>
+    public Action? Item { get; init; }
+
+    /// <summary>The bytes held ahead, as the join begun last counts them: none once its batches and pairs are let go of.</summary>
+    public Kaminari.Sazanami.Concurrency.ByteBudget? Bytes;
 }
 
 /// <summary>A side of a join.</summary>

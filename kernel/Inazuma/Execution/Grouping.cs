@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Numerics;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
@@ -45,7 +46,9 @@ internal sealed record GroupedInput(Stage[] Input, Schema InputSchema, Aggregate
 /// Where the rows not cut off yet are twice <see cref="EngineOptions.MorselRows"/> or more, and the next batch goes on with their
 /// last group whole, they are no item: the reading thread groups them alone, and that group batch by batch, once the items before
 /// them are taken, and items begin again where it ends. So what is held follows the threads and the rows of a batch, never the rows
-/// of a group or of the table: the batches of the items ahead and their lots. With one thread that is given no number of items ahead
+/// of a group or of the table: the batches of the items ahead and their lots, counted as they are taken and let go, and no item
+/// begun while they hold more than <see cref="EngineOptions.AheadBytes"/> (but the one the reader waits for; what an item's lots
+/// will hold is taken to be what the last one's held, a row). With one thread that is given no number of items ahead
 /// there are none at all: it groups batch by batch, and holds the batch at hand and the one before it.
 /// </para>
 /// <para>
@@ -62,6 +65,8 @@ internal sealed class GroupedRows : IStageEntry
     private readonly IBatchStream _input;
     private readonly OrderCheck? _check;
     private readonly OrderedQueue<List<SharedRows>?>? _ahead; // the items at work; null: one thread groups, without any
+    private readonly ByteBudget? _budget; // what the batches and lots of the items may hold; null without items
+    private double _lotBytes; // the bytes of an item's lots for each of its rows, as the last one done had them
     private readonly ConcurrentBag<GroupFiller> _fillers = []; // the threads', those not at work
     private readonly StopFlag _stop = new();
     private readonly Queue<SharedRows> _ready = new(); // lots to hand on, before all others
@@ -80,6 +85,8 @@ internal sealed class GroupedRows : IStageEntry
         _input = new ResultStream(grouped.Input, grouped.InputSchema, options, feeds: true);
         _check = grouped.Checks is null ? null : new(grouped.Order);
         if (options.Workers == 1 && options.GroupAhead == 0) return;
+        _budget = new(options.AheadBytes);
+        if (options.Watch is { } watch) watch.Bytes = _budget;
         // The reading thread has the input to read and the groups' reader to serve: it groups the item it waits for where no thread
         // has begun it, and no later one.
         _ahead = new(options.GroupAhead > 0 ? options.GroupAhead : options.Workers, options.Workers, help: false, opened: false, dropped: static lots => Free(lots));
@@ -94,7 +101,8 @@ internal sealed class GroupedRows : IStageEntry
             if (_ready.TryDequeue(out SharedRows? lot)) return lot;
             if (_ahead is not null)
             {
-                while (!_ended && !_alone && _ahead.HasRoom) await CutAsync(async, cancellationToken).ConfigureAwait(false);
+                // One item at least, whatever is held: the groups' reader is whom the budget waits for.
+                while (!_ended && !_alone && _ahead.HasRoom && (_ahead.Count == 0 || _budget!.HasRoom)) await CutAsync(async, cancellationToken).ConfigureAwait(false);
                 if (_ahead.Count > 0)
                 {
                     List<SharedRows>? lots = await _ahead.TakeAsync(async).ConfigureAwait(false);
@@ -175,10 +183,13 @@ internal sealed class GroupedRows : IStageEntry
     {
         if (_open.Count == 0) return;
         Piece[] pieces = [.. _open];
+        // What its lots will hold is not known before they are made: taken to be what the last item's held, a row.
+        long lots = (long)(Volatile.Read(ref _lotBytes) * _openRows);
+        _budget!.Take(lots);
         _open.Clear();
         _openRows = 0;
         if (_options.Watch is { } watch) Interlocked.Increment(ref watch.Items);
-        _ahead!.Fork(() => Run(pieces));
+        _ahead!.Fork(() => Run(pieces, lots));
     }
 
     private void Close()
@@ -189,7 +200,7 @@ internal sealed class GroupedRows : IStageEntry
     }
 
     // On any thread: the groups of an item, as lots; null when no one wants them any more.
-    private List<SharedRows>? Run(Piece[] pieces)
+    private List<SharedRows>? Run(Piece[] pieces, long expected)
     {
         List<SharedRows> lots = [];
         GroupFiller? filler = null;
@@ -197,7 +208,7 @@ internal sealed class GroupedRows : IStageEntry
         {
             if (_stop.IsSet) return null;
             _options.Watch?.Item?.Invoke();
-            if (!_fillers.TryTake(out filler)) filler = new(_grouped, _options);
+            if (!_fillers.TryTake(out filler)) filler = new(_grouped, _options, _budget);
             for (int p = 0; p < pieces.Length; p++)
             {
                 if (filler.Add(pieces[p].Batch, p > 0 ? pieces[p - 1].Batch : null, pieces[p].From, pieces[p].To, lots, _stop)) continue;
@@ -208,6 +219,10 @@ internal sealed class GroupedRows : IStageEntry
             }
             filler.Finish(lots);
             _fillers.Add(filler);
+            long rows = 0, bytes = 0;
+            foreach (Piece piece in pieces) rows += piece.To - piece.From;
+            foreach (SharedRows lot in lots) bytes += ((Groups)lot.Blocks).Bytes;
+            Volatile.Write(ref _lotBytes, (double)bytes / rows);
             return lots;
         }
         catch
@@ -218,6 +233,7 @@ internal sealed class GroupedRows : IStageEntry
         }
         finally
         {
+            _budget!.Give(expected); // the lots made are counted as they are
             foreach (Piece piece in pieces) piece.Batch.Release();
         }
     }
@@ -226,7 +242,7 @@ internal sealed class GroupedRows : IStageEntry
     // over, up to its end.
     private async ValueTask FillAsync(bool async, CancellationToken cancellationToken)
     {
-        _mine ??= new(_grouped, _options);
+        _mine ??= new(_grouped, _options, _budget);
         try
         {
             if (_open.Count > 0)
@@ -294,7 +310,7 @@ internal sealed class GroupedRows : IStageEntry
                     throw;
                 }
             }
-            return new(batch, _grouped.Keys); // its own from here, also where that fails
+            return new(batch, _grouped.Keys, _budget); // its own from here, also where that fails
         }
         return null;
     }
@@ -347,7 +363,7 @@ internal sealed class GroupedRows : IStageEntry
     /// <see cref="EngineOptions.GroupRows"/>, and at the end of what it is given. Rows are added in their order, each piece after the
     /// one above it. One thread's at a time.
     /// </summary>
-    private sealed class GroupFiller(GroupedInput grouped, EngineOptions options) : IDisposable
+    private sealed class GroupFiller(GroupedInput grouped, EngineOptions options, ByteBudget? budget) : IDisposable
     {
         private readonly BlockScratch _scratch = new();
         private readonly NativeArray<ulong> _mask = new(); // of the block at hand: the rows that start a group
@@ -485,7 +501,7 @@ internal sealed class GroupedRows : IStageEntry
                 }
                 _handed = table.Groups;
                 table.Settle(threads: 1);
-                lots.Add(new(new Groups(table, grouped.Columns), table.Groups));
+                lots.Add(new(new Groups(table, grouped.Columns, budget), table.Groups));
             }
             catch
             {
@@ -514,17 +530,23 @@ internal sealed class GroupedRows : IStageEntry
     private sealed class Held
     {
         private readonly RecordBatch _batch;
+        private readonly ByteBudget? _budget;
+        private readonly long _bytes;
         private int _holders = 1;
 
         /// <param name="batch">The batch, this one's from now on.</param>
         /// <param name="keys">Where the keys lie in it.</param>
-        public Held(RecordBatch batch, int[] keys)
+        /// <param name="budget">Counts the bytes of its rows while it is held; null: no one does.</param>
+        public Held(RecordBatch batch, int[] keys, ByteBudget? budget)
         {
             _batch = batch;
             try
             {
                 Blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
                 Keys = new([.. keys.Select(batch.Column)]);
+                if (budget is null) return;
+                _bytes = ArrowSizes.AboutBytes(batch);
+                (_budget = budget).Take(_bytes);
             }
             catch
             {
@@ -548,18 +570,44 @@ internal sealed class GroupedRows : IStageEntry
 
         private void Free()
         {
+            _budget?.Give(_bytes);
             Blocks.Dispose();
             _batch.Dispose();
         }
     }
 
     /// <summary>The groups of a table as the rows a pipeline reads: its columns are those of the table it asked for. Read by any number of threads at once.</summary>
-    private sealed class Groups(AggregateTable table, int[] columns) : IRowBlocks
+    private sealed class Groups : IRowBlocks
     {
-        public int Rows => table.Groups;
+        private readonly AggregateTable _table;
+        private readonly int[] _columns;
+        private readonly ByteBudget? _budget;
+        private int _disposed;
 
-        public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => table.Block(columns[column], start, length, scratch);
+        /// <param name="table">The groups, settled: this one's from now on.</param>
+        /// <param name="columns">Which of the table's columns each column is.</param>
+        /// <param name="budget">Counts the bytes of the table while it is held; null: no one does.</param>
+        public Groups(AggregateTable table, int[] columns, ByteBudget? budget)
+        {
+            (_table, _columns) = (table, columns);
+            if (budget is null) return;
+            // As the tables put aside are counted: a row of a common size for each group, more where long strings take more.
+            Bytes = table.Held * IPartialGathering.BytesOfARow;
+            (_budget = budget).Take(Bytes);
+        }
 
-        public void Dispose() => table.Dispose();
+        /// <summary>The bytes of the table, about, where they are counted.</summary>
+        public long Bytes { get; }
+
+        public int Rows => _table.Groups;
+
+        public ColumnBlock Block(int column, int start, int length, BlockScratch scratch) => _table.Block(_columns[column], start, length, scratch);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _budget?.Give(Bytes);
+            _table.Dispose();
+        }
     }
 }

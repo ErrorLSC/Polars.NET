@@ -50,6 +50,8 @@ internal sealed class CompiledQuery
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.GroupRows, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.RunRows, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.GroupAhead, nameof(options));
+        ArgumentOutOfRangeException.ThrowIfNegative(options.MergeAhead, nameof(options));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.AheadBytes, nameof(options));
         var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge == true, options.Group == true, out int[] leaned, out int merged, out int grouped);
         return new(stages, schema, options, leaned, merged, grouped);
     }

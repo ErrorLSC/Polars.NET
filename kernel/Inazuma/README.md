@@ -60,11 +60,27 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
 * **A join whose two sides come in the order of its keys can be merged** instead (`EngineOptions.Merge`; off unless asked for: no rule
   chooses yet). Neither side is held then: each is stages of its own, run as a stream while the merge needs its rows (`MergedRows`), so
-  what a side is made of (filters, sorts, joins, another merge) runs as ever, and a bare scan hands on the source's batches. One thread
-  pairs the rows (`Sazanami/Joining`'s `MergePairs`); the pairs enter the stage of whoever reads the join, whose threads take the columns
-  they read by them, the left rows as they lie where each has one match. Memory is a few batches of each side (what its threads and its
-  reader are ahead by), and of the right side the rows of one key, which are copied together where they go on over the end of a batch:
-  a key with a million right rows holds a million rows.
+  what a side is made of (filters, sorts, joins, another merge) runs as ever, and a bare scan hands on the source's batches. The rows
+  are paired forwards (`Sazanami/Joining`'s `MergePairs`); the pairs enter the stage of whoever reads the join, whose threads take the
+  columns they read by them, the left rows as they lie where each has one match. Memory is a few batches of each side (what its threads
+  and its reader are ahead by), what the items hold ahead, and of the right side the rows of one key, which are copied together where
+  they go on over the end of a batch: a key with a million right rows holds a million rows.
+  * **The threads pair items: a left batch with the right batches its rows can have a match in.** The thread that reads the pairs
+    reads both sides and tells by the end rows of the batches which those are: a right batch whose last row sorts before the first
+    left row is behind every left row to come, and the first one whose last row sorts after the last left row is the last needed.
+    Any thread pairs an item, from the first right row that does not sort before its first left row (`MergeKeys.Reach`, by
+    halving: the one search), and the items' pairs are read in the order of the left rows (`OrderedQueue`,
+    `EngineOptions.MergeAhead` items ahead, helpers of its own). Each left row is in one item with every right row of its key:
+    nothing of two threads is ever put together. An item that would make more pairs than it has rows (many rows of a key on both
+    sides) makes that many ahead, and the rest as they are read.
+  * **A left batch whose right batches hold too much is one thread's.** Where they hold more than may be held ahead
+    (`EngineOptions.AheadBytes`) before one ends behind the batch, or where rows of one key fill whole right batches that hold
+    more than a thread's share of it (an item copies such rows together, and so would each item beside it), the reading thread
+    pairs the batch alone once the items before it are read, reading the right side on as it goes; items begin again once no
+    rows of one key are at hand. With one thread, unless it is given a number of items ahead, there are no items.
+  * **The bytes held ahead are counted** (`Sazanami/Concurrency`'s `ByteBudget`): the batches read while anyone holds them, the
+    pairs made. No item is begun while more than `EngineOptions.AheadBytes` are held, but for the one the reader waits for; the
+    grouping done as the rows come counts its batches and groups the same way.
   * **Which joins:** inner, left, semi and anti joins whose keys are columns both sides are known to be sorted by, in the same order of
     the same pairs, the same direction and nulls place (Samidare's `RowOrders.Merge`). A key is the column as it is, or an integer
     column cast to a wider integer type, by the engine (keys of two types) or by the plan (as SQL writes them): the cast keeps every
@@ -80,10 +96,14 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     is still known by the column it came by: a projection between the joins that drops that column drops the order.
   * **The order is leaned on as the source says it is to be** (`DeclaredOrder`): the slots of the sources a merge leans on are read in
     order as those a Sort was left out for (`CompiledQuery.LeansOn`), and where such a source has its order checked the merge checks the
-    keys it reads as well, between a file's row groups too. A trusted source is never checked: rows out of order then miss matches,
-    without a word; the merge still ends, for it only ever moves forward. An order that is the plan's own (a Sort beneath) leans on no source.
+    keys it reads as well, between a file's row groups too (on the thread that reads the sides, before a batch's end rows tell
+    anything). A trusted source is never checked: rows out of order then miss matches, without a word, and which ones follows the
+    threads and the batches too (the end rows tell wrong, the search finds another row); the merge still ends and reads no row
+    outside a batch, for the pairing only ever moves forward. An order that is the plan's own (a Sort beneath) leans on no source.
   * **A side that ends early ends the other** where no row of that one can come out (an inner or semi join; the right side of the others):
-    what its remaining rows would have failed with is not met, as beneath a limit.
+    what its remaining rows would have failed with is not met, as beneath a limit. A side's failure comes after the pairs of the
+    left batches read before it; of the left batch at hand when the right side fails an item gives no pair, and the reading
+    thread, where it pairs that batch itself, those it made before the read that failed.
 * **A grouping whose rows come group after group can be done as they come** instead (`EngineOptions.Group`; off unless asked for: no
   rule chooses yet). Neither the rows nor all the groups are held then: the input is stages of its own, run as a stream (`GroupedRows`,
   an entry of the reader's stage as a merged join is), and the rows are put into tables of groups, each handed on to the reader where
@@ -97,8 +117,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * **A group too long for an item is one thread's.** Where the rows not cut off yet are twice `EngineOptions.MorselRows` or more and
     the next batch goes on with their last group whole, the reading thread groups them alone, and that group batch by batch, once
     the items before them are read; items begin again where the group ends. So what is held follows the threads and the rows of a
-    batch (the batches of the items ahead, and their lots), never the rows of a group or of the table. With one thread, unless it
-    is given a number of items ahead, there are no items: it groups batch by batch and holds two batches.
+    batch (the batches of the items ahead, and their lots, counted against `EngineOptions.AheadBytes` as a merged join's are),
+    never the rows of a group or of the table. With one thread, unless it is given a number of items ahead, there are no items: it
+    groups batch by batch and holds two batches.
   * **A failure comes in the order of the rows:** an item's when its lots are read; the input's (a row that breaks the order checked)
     after the items of the rows before it. The order of a checked source is checked by the reading thread, before a row is in an item.
   * **A group starts where a row has not the key of the row above it** (`MergeKeys.RunStarts`, the first row of a batch against the
