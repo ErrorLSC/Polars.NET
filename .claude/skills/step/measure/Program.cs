@@ -278,7 +278,8 @@ else if (args[1] is "ord")
         if (args.Contains("plan")) Console.WriteLine($"{IrOps.Format(optimized)}\n  read in order: {string.Join(",", leaned)}");
         foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
         {
-            var q = CompiledQuery.Create(optimized, sources, new(Threads: int.Parse(o)), check ?? [.. leaned]);
+            // (A plan that keeps its Sort is timed with it: the engine, left to itself, would leave it out as the optimizer does.)
+            var q = CompiledQuery.Create(optimized, sources, new(Threads: int.Parse(o), Merge: leaning ? null : false, Group: leaning ? null : false), check ?? [.. leaned]);
             var w = Stopwatch.StartNew(); while (w.Elapsed.TotalSeconds < 1.2) Run(q);
             List<double> ts = []; w.Restart(); while (w.Elapsed.TotalSeconds < seconds || ts.Count < 5) { long t = Stopwatch.GetTimestamp(); Run(q); ts.Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
             ts.Sort(); double m = ts[ts.Count / 2]; Console.WriteLine($"{name,-58} T{o,-3} {m,8:F2} ms {m * 1e6 / n,7:F2} ns/row");
@@ -363,7 +364,7 @@ else if (args[1] is "mj")
         foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
         {
             EngineOptions options = new(Threads: int.Parse(o), MergeAhead: int.Parse(Environment.GetEnvironmentVariable("AHEAD") ?? "0"), AheadBytes: long.Parse(Environment.GetEnvironmentVariable("ABYTES") ?? "67108864"));
-            Time($"mj {where}: hashed", o, CompiledQuery.Create(plan, sources, options));
+            Time($"mj {where}: hashed", o, CompiledQuery.Create(plan, sources, options with { Merge = false, Group = false }));
             Thread.Sleep(300);
             Time($"mj {where}: merged", o, CompiledQuery.Create(plan, sources, options with { Merge = true }));
             Time($"mj {where}: merged, order checked", o, CompiledQuery.Create(plan, checking, options with { Merge = true }));
@@ -453,7 +454,10 @@ else if (args[1] is "mjs")
         arms = [.. arms.Where(a => arm is null || a.Name.StartsWith(arm))];
         MergingWatch watch = new();
         EngineOptions asked = new(Threads: int.Parse(o), MergeAhead: int.Parse(Environment.GetEnvironmentVariable("AHEAD") ?? "0"), AheadBytes: long.Parse(Environment.GetEnvironmentVariable("ABYTES") ?? "67108864"), RunPairs: int.Parse(Environment.GetEnvironmentVariable("RUNPAIRS") ?? "16384")) { Merging = watch };
-        CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, sources, asked with { Merge = a.Merge }))];
+        CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, sources, asked with { Merge = a.Merge, Group = a.Merge == false ? false : null }))];
+        // Left to itself the engine merges what it merges when asked to: the merged arm is what it does of its own accord.
+        if (CompiledQuery.Create(plan, sources, asked with { Merge = null }) is var unasked && unasked.Merged != CompiledQuery.Create(plan, sources, asked with { Merge = true }).Merged || unasked.Merged == 0)
+            throw new InvalidOperationException($"left to the engine, {unasked.Merged} joins are merged");
         string Read(int a)
         {
             using var s = queries[a].Execute(); string said = "";
@@ -542,7 +546,9 @@ else if (args[1] is "grp")
             arms = [.. arms.Where(a => arm is null ? a.Grouped || Environment.GetEnvironmentVariable("HASHED") == "1" : a.Name.StartsWith(arm))];
             GroupingWatch watch = new();
             EngineOptions asked = new(Threads: int.Parse(o), GroupRows: int.Parse(Environment.GetEnvironmentVariable("GROUPROWS") ?? "65536"), GroupAhead: int.Parse(Environment.GetEnvironmentVariable("AHEAD") ?? "0"), AheadBytes: long.Parse(Environment.GetEnvironmentVariable("ABYTES") ?? "67108864")) { Watch = watch };
-            CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, one, asked with { Group = a.Grouped }))];
+            CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, one, asked with { Group = a.Grouped, Merge = a.Grouped ? null : false }))];
+            // Left to itself the engine makes the groups as the rows come: that arm is what it does of its own accord.
+            if (CompiledQuery.Create(plan, one, asked).Grouped == 0) throw new InvalidOperationException("left to the engine, the grouping is not done as the rows come");
             string Read(int a)
             {
                 using var s = queries[a].Execute(); string said = "";
