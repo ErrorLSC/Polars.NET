@@ -47,14 +47,17 @@ internal sealed class StageRun : IDisposable
 
     private readonly List<Morsel> _group = []; // morsels of few rows read and not yet given to a thread: one item of work together
     private int _groupRows;
-    private long _groupBegun; // when the first of them was read
 
     // The most morsels of an item: each is a batch held with all its objects until the item is done, and what the threads hold
     // at once the collector walks through.
     private const int GroupMost = 32;
 
-    // The longest morsels wait for more to make an item with: some hundreds of batches read from memory.
-    private static readonly TimeSpan GroupWait = TimeSpan.FromMilliseconds(1);
+    // A morsel waits for others where it has fewer rows than this part of what a thread is given at a time.
+    private const int GroupFrom = 8;
+
+    // A morsel that took longer to read waits for no other: its source has no batches at hand (one read from memory takes a
+    // hundredth of it), and the next would take as long.
+    private static readonly TimeSpan GroupRead = TimeSpan.FromMicroseconds(100);
 
     /// <summary>What a thread made of the morsels it was given: its batches where they are handed on in order (null: gathered apart), which of them are a morsel as it lies in the source's memory (null: none), and the bytes they are counted as while they wait.</summary>
     private readonly record struct Pieces(List<RecordBatch>? Batches, List<bool>? Passed, long Bytes);
@@ -175,6 +178,7 @@ internal sealed class StageRun : IDisposable
         while (_more && _ahead!.HasRoom && _passed is null && (_side is null || _ahead.Count == 0 || _side.HasRoom))
         {
             Morsel? next = null;
+            long asked = Stopwatch.GetTimestamp();
             try
             {
                 next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0 && _group.Count == 0, async, cancellationToken).ConfigureAwait(false);
@@ -183,6 +187,7 @@ internal sealed class StageRun : IDisposable
             {
                 _failedRead = ExceptionDispatchInfo.Capture(e); // the rows before it come first, or their failure
             }
+            bool slow = Stopwatch.GetElapsedTime(asked) > GroupRead;
             // No thread is given what costs less than giving it: a slice. (Views to make of strings with offsets are a thread's work.)
             if (_passes && next is { Rows.Passed: not null, Rows.PassedAsViews: null })
             {
@@ -193,14 +198,16 @@ internal sealed class StageRun : IDisposable
             {
                 // Morsels of few rows (the batches of a source that has small ones) are one item of work together, up to the rows a
                 // thread is given at a time: giving each to a thread would cost more than its rows do. The first of all is given at
-                // once, and none waits for more longer than a source that has its batches at hand takes to give them (GroupWait): rows
-                // of a source that is slow to give are not held back for those to come.
+                // once, and so is one that took long to read (GroupRead): the rows of a source that is slow to give are not held back
+                // for those to come.
                 if (_group.Count > 0 && (_groupRows + morsel.Length > _input.Most || morsel.Pipeline != _group[0].Pipeline)) Fork();
-                if (_group.Count == 0) _groupBegun = Stopwatch.GetTimestamp();
                 _group.Add(morsel);
                 _groupRows += morsel.Length;
-                // (What a stage before gathered, or an entry makes as it is asked, comes cut as it is to be worked on.)
-                if (_groupRows >= _input.Most || _group.Count >= GroupMost || _morsels == 0 || _stage.Pipelines[morsel.Pipeline].Source is null || Stopwatch.GetElapsedTime(_groupBegun) > GroupWait) Fork();
+                // (What a stage before gathered, or an entry makes as it is asked, comes cut as it is to be worked on; and a morsel
+                // of an eighth of the rows a thread is given or more is worth a thread of its own at once: a file's row groups are
+                // such, and each takes the reader long enough that one held back for the next would lie idle.)
+                if (_groupRows >= _input.Most || _group.Count >= GroupMost || _morsels == 0 || morsel.Length >= _input.Most / GroupFrom
+                    || _stage.Pipelines[morsel.Pipeline].Source is null || slow) Fork();
             }
             else
             {

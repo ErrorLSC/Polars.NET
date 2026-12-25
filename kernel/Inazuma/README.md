@@ -221,9 +221,11 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
   * Morsels of few rows (a source whose batches are small) are one item of work together, up to the rows of a morsel
     (`StageRun.Fork`): a thread is given some thousands of rows at least, whatever the batches, and what it copies of them is one
-    piece. Only a source's morsels are (what a stage gathered or an entry makes comes cut as it is to be worked on), no more than 32
-    an item (each is a batch held, with its objects, until the item is done), the first of all at once, and none waits for more
-    longer than a source with its batches at hand takes to give them (a millisecond): rows of a slow source are not held back. A batch's reader
+    piece. Only a source's morsels are (what a stage gathered or an entry makes comes cut as it is to be worked on), and only those of
+    fewer rows than an eighth of a morsel's (a file's row group of some ten thousand rows is given at once: held back for the next
+    read it would lie idle), no more than 32
+    an item (each is a batch held, with its objects, until the item is done), the first of all at once, and so is one that took
+    long to read (a tenth of a millisecond: a hundred reads from memory): rows of a slow source are not held back. A batch's reader
     (`ArrowBlocks`) is used for one batch after another (`BatchReaders`).
   * Rows that are a source's as they come (a result of the source's columns alone, nothing computed, left out or numbered by the
     engine: `Stage.Passes`) are given to no thread: the reader of the result hands pieces of the source's batches on, cut at the
