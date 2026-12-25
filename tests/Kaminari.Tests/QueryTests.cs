@@ -1,0 +1,360 @@
+using System.Collections;
+using System.Linq.Expressions;
+using Kaminari.Inazuma;
+using Kaminari.Linq;
+
+namespace Kaminari.Tests;
+
+/// <summary>What the shapes cannot tell: when the rows are enumerated and let go, what a failure is, what a refusal says.</summary>
+public sealed class QueryTests
+{
+    /// <summary>Rows that count how they are read, and how often an enumerator of theirs is disposed.</summary>
+    private sealed class Watched<T>(IEnumerable<T> rows, int failAt = -1, bool failsToClose = false) : IEnumerable<T>
+    {
+        public int Enumerations, Disposals, Read;
+
+        private int FailAt => failAt;
+
+        private bool FailsToClose => failsToClose;
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            Interlocked.Increment(ref Enumerations);
+            return new Enumerator(this, rows.GetEnumerator());
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+        private sealed class Enumerator(Watched<T> owner, IEnumerator<T> rows) : IEnumerator<T>
+        {
+            private int _at;
+
+            public T Current => rows.Current;
+
+            object? IEnumerator.Current => Current;
+
+            public bool MoveNext()
+            {
+                if (_at++ == owner.FailAt) throw new InvalidTimeZoneException("the rows fail here");
+                if (!rows.MoveNext()) return false;
+                Interlocked.Increment(ref owner.Read);
+                return true;
+            }
+
+            public void Reset() => throw new NotSupportedException();
+
+            public void Dispose()
+            {
+                Interlocked.Increment(ref owner.Disposals);
+                rows.Dispose();
+                if (owner.FailsToClose) throw new IOException("the rows fail to close");
+            }
+        }
+    }
+
+    private static readonly EngineOptions OneThread = new(Threads: 1);
+
+    [Fact]
+    public void TheRows_AreEnumeratedWhenTheQueryRuns_OnceARun_AndLetGo()
+    {
+        Watched<Order> rows = new(Rows.Orders);
+        IQueryable<int> query = rows.AsQuery().Where(static x => x.Paid).Select(static x => x.Id);
+        Assert.Equal(0, rows.Enumerations);
+        using (IEnumerator<int> run = query.GetEnumerator())
+        {
+            // Compiled and bound, and still nothing read.
+            Assert.Equal(0, rows.Enumerations);
+            Assert.True(run.MoveNext());
+            Assert.Equal(1, rows.Enumerations);
+        }
+        Assert.Equal(1, rows.Disposals);
+        Assert.Equal(Rows.Orders.Where(static x => x.Paid).Select(static x => x.Id), query.ToList());
+        Assert.Equal(Rows.Orders.Where(static x => x.Paid).Select(static x => x.Id), query.ToArray());
+        Assert.Equal((3, 3), (rows.Enumerations, rows.Disposals));
+    }
+
+    [Fact]
+    public void ALimit_EndsTheEnumerationEarly_AndLetsItGo()
+    {
+        Watched<Order> rows = new(Enumerable.Range(0, 1000).SelectMany(static _ => Rows.Orders));
+        Assert.Equal(Rows.Orders.Take(3), rows.AsQuery(OneThread, 64).Take(3).ToList());
+        Assert.Equal((1, 1), (rows.Enumerations, rows.Disposals));
+        Assert.InRange(rows.Read, 3, 10_000);
+    }
+
+    [Fact]
+    public void AnEnumerationGivenUp_LetsTheRowsGo()
+    {
+        Watched<Order> rows = new(Enumerable.Range(0, 1000).SelectMany(static _ => Rows.Orders));
+        foreach (Order row in rows.AsQuery(OneThread, 64))
+        {
+            Assert.Equal(0, row.Id);
+            break;
+        }
+        Assert.Equal((1, 1), (rows.Enumerations, rows.Disposals));
+        // (Batches of few rows are put together, a morsel of them: the engine reads so many before it gives the first.)
+        Assert.InRange(rows.Read, 1, 4 * 65536);
+    }
+
+    [Fact]
+    public void AListAFilterLooksIn_IsValuesOfThePlan_AndACollectionJoined_ATable()
+    {
+        int[] ids = [1, 2, 3];
+        string values = ((Query<Order>)Rows.Orders.AsQuery().Where(x => ids.Contains(x.Customer))).Plan;
+        Assert.Contains("IN [", values);
+        Assert.DoesNotContain("Source[1]", values);
+        Assert.Contains("Source[1]", ((Query<int>)Rows.Orders.AsQuery().Join(ids, static x => x.Customer, static y => y, static (x, y) => x.Id)).Plan);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(70)]
+    [InlineData(499)]
+    public void WhatTheRowsThrow_IsTheRunsFailure_AsItIs(int failAt)
+    {
+        foreach (EngineOptions? options in (EngineOptions?[])[null, OneThread, new(Threads: 4)])
+        {
+            Watched<Order> rows = new(Rows.Orders, failAt);
+            IQueryable<Order> query = rows.AsQuery(options, 64).Where(static x => x.Id >= 0);
+            Assert.Equal("the rows fail here", Assert.Throws<InvalidTimeZoneException>(() => query.ToList()).Message);
+            Assert.Equal((1, 1), (rows.Enumerations, rows.Disposals));
+            // A sort reads all the rows before it gives one.
+            Assert.Throws<InvalidTimeZoneException>(() => rows.AsQuery(options, 64).OrderBy(static x => x.Id).ToList());
+            Assert.Equal((2, 2), (rows.Enumerations, rows.Disposals));
+        }
+    }
+
+    [Fact]
+    public void ANullRow_FailsTheRun_NamingIt()
+    {
+        Order?[] rows = [Rows.Orders[0], null, Rows.Orders[2]];
+        Assert.Contains("A null Order row", Assert.Throws<ArgumentException>(() => rows.AsQuery().Select(static x => x!.Id).ToList()).Message);
+    }
+
+    [Fact]
+    public void AQueryThatReadsItsRowsTwice_EnumeratesThemTwice()
+    {
+        Watched<Order> rows = new(Rows.Orders);
+        Query<Order> orders = rows.AsQuery();
+        var joined = orders.Join(orders, static x => x.Id, static y => y.Id + 1, static (x, y) => new { x.Id, Before = y.Id }).ToList();
+        Assert.Equal(Rows.Orders.Length - 1, joined.Count);
+        Assert.All(joined, static pair => Assert.Equal(pair.Id - 1, pair.Before));
+        Assert.Equal((2, 2), (rows.Enumerations, rows.Disposals));
+    }
+
+    [Fact]
+    public void NoRows_GiveNoRows()
+    {
+        Order[] none = [];
+        Assert.Empty(none.AsQuery().ToList());
+        Assert.Empty(none.AsQuery().Where(static x => x.Paid).Select(static x => new { x.Id, x.Region }).ToList());
+        Assert.Empty(none.AsQuery().GroupBy(static x => x.Region).Select(static g => new { g.Key, N = g.Count() }).ToList());
+        Assert.Empty(none.AsQuery().OrderBy(static x => x.Id).Take(3).ToList());
+        Assert.Empty(none.AsQuery().Join(Rows.Customers.AsQuery(), static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, y.Name }).ToList());
+        Assert.Empty(Rows.Customers.AsQuery().Join(none.AsQuery(), static y => y.Id, static x => x.Customer, static (y, x) => new { x.Id, y.Name }).ToList());
+    }
+
+    [Fact]
+    public void RowsOfMoreThanABatch_AreAllRead()
+    {
+        IEnumerable<Order> many = Enumerable.Range(0, 300).SelectMany(static copy => Rows.Orders.Select(x => x with { Id = copy * 1000 + x.Id }));
+        Order[] expected = [.. many];
+        Assert.Equal(150_000, expected.Length);
+        Assert.Equal(expected.Where(static x => x.Quantity == 9).Select(static x => x.Id).Order(), many.AsQuery().Where(static x => x.Quantity == 9).Select(static x => x.Id).ToList().Order());
+        var totals = many.AsQuery().GroupBy(static x => x.Region).Select(static g => new { g.Key, N = g.Count(), S = g.Sum(static x => x.Amount) }).ToList();
+        Assert.Equal(
+            expected.GroupBy(static x => x.Region).Select(static g => (g.Key, N: g.Count(), S: g.Sum(static x => x.Amount))).Order(),
+            totals.Select(static t => (t.Key, t.N, t.S)).Order());
+        // As they come: sorted by the engine, and a filter's rows in the order of the rows.
+        Assert.Equal(expected.OrderBy(static x => x.Id), many.AsQuery().OrderBy(static x => x.Id).ToList());
+        Assert.Equal(expected.Where(static x => x.Paid).Select(static x => x.Id), many.AsQuery().Where(static x => x.Paid).Select(static x => x.Id).ToList());
+    }
+
+    [Fact]
+    public void RowsThatAreValues_AreOneColumn()
+    {
+        int[] numbers = [5, 3, 8, 1, 9, 2];
+        Assert.Equal([8, 9], numbers.AsQuery().Where(static x => x > 5).ToList().Order());
+        Assert.Equal([2, 4, 6, 10, 16, 18], numbers.AsQuery().Select(static x => x * 2).OrderBy(static x => x).ToList());
+        string?[] words = ["b", null, "a"];
+        Assert.Equal(["a", "b"], words.AsQuery().Where(static x => x != null).OrderBy(static x => x).ToList());
+        Assert.Equal([null, "a", "b"], words.AsQuery().OrderBy(static x => x).ToList());
+    }
+
+    private readonly record struct Point(int X, double? Y);
+
+    private sealed class Mutable
+    {
+        public int A { get; set; }
+
+        public string? B { get; set; }
+    }
+
+    [Fact]
+    public void RowsOfStructs_OfClassesWithSetters_OfAnonymousTypes_AreRead()
+    {
+        Point[] points = [new(1, 1.5), new(2, null), new(3, -2)];
+        Assert.Equal([points[0], points[1]], points.AsQuery().Where(static p => p.X < 3).OrderBy(static p => p.X).ToList());
+        Mutable[] mutable = [new() { A = 1, B = "x" }, new() { A = 2 }];
+        List<Mutable> read = mutable.AsQuery().Where(static m => m.A > 0).OrderBy(static m => m.A).ToList();
+        Assert.Equal([(1, "x"), (2, null)], read.Select(static m => (m.A, m.B)));
+        var anonymous = Rows.Orders.Select(static x => new { x.Id, Total = x.Price * x.Quantity });
+        Assert.Equal(anonymous.Where(static r => r.Total > 300).OrderBy(static r => r.Id), anonymous.AsQuery().Where(static r => r.Total > 300).OrderBy(static r => r.Id).ToList());
+    }
+
+    [Fact]
+    public void AQuery_RunsAgain_OverTheRowsAsTheyAreThen()
+    {
+        List<Order> rows = [.. Rows.Orders.Take(10)];
+        IQueryable<int> query = rows.AsQuery().Where(static x => x.Id % 2 == 0).Select(static x => x.Id);
+        Assert.Equal([0, 2, 4, 6, 8], query.ToList().Order());
+        rows.AddRange(Rows.Orders.Skip(10).Take(4));
+        Assert.Equal([0, 2, 4, 6, 8, 10, 12], query.ToList().Order());
+    }
+
+    /// <summary>The plan of a query met before is kept by the compiler: a collection the query reads is the one of this query, not of the first.</summary>
+    [Fact]
+    public void ACollectionAQueryReads_IsThisQuerys_HoweverOftenTheShapeIsCompiled()
+    {
+        for (int round = 0; round < 6; round++)
+        {
+            Customer[] some = [.. Rows.Customers.Skip(round * 3).Take(4)];
+            int[] ids = [.. some.Select(static y => y.Id)];
+            var joined = Rows.Orders.AsQuery().Join(some, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, y.Name }).ToList();
+            Assert.Equal(
+                Rows.Orders.Join(some, static x => x.Customer, static y => y.Id, static (x, y) => (x.Id, y.Name)).Order(),
+                joined.Select(static r => (r.Id, r.Name)).Order());
+            Assert.Equal(Rows.Orders.Where(x => ids.Contains(x.Customer)).Select(static x => x.Id), Rows.Orders.AsQuery().Where(x => ids.Contains(x.Customer)).Select(static x => x.Id).ToList().Order());
+            Assert.Equal(some.Select(static y => y.Id).Concat(ids).Order(), some.AsQuery().Select(static y => y.Id).Concat(ids).ToList().Order());
+        }
+    }
+
+    [Fact]
+    public void ACollectionAQueryReads_IsEnumeratedWhenItRuns_NotBefore()
+    {
+        Watched<Customer> customers = new(Rows.Customers);
+        var query = Rows.Orders.AsQuery().Join(customers, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, y.Name });
+        Assert.Equal(0, customers.Enumerations);
+        Assert.Equal(Rows.Orders.Count(static x => x.Customer < 40), query.ToList().Count);
+        Assert.Equal((1, 1), (customers.Enumerations, customers.Disposals));
+    }
+
+    [Fact]
+    public void RunsOfOneQueryAtOnce_GiveTheSameRows()
+    {
+        IQueryable<(string Region, int N)> query = Rows.Orders.AsQuery().GroupBy(static x => x.Region).Select(static g => ValueTuple.Create(g.Key, g.Count()));
+        (string, int)[] expected = [.. Rows.Orders.GroupBy(static x => x.Region).Select(static g => (g.Key, g.Count())).Order()];
+        Parallel.For(0, 16, _ => Assert.Equal(expected, query.ToList().Order()));
+    }
+
+    [Fact]
+    public void AsQuery_OfAQuery_IsThatQuery_AndOfNothing_IsRefused()
+    {
+        Query<Order> query = Rows.Orders.AsQuery();
+        Assert.Same(query, query.AsQuery());
+        Assert.Throws<ArgumentNullException>(static () => ((IEnumerable<Order>)null!).AsQuery());
+        Assert.Equal(typeof(Order), query.ElementType);
+    }
+
+    [Fact]
+    public void TheProvider_MakesQueriesOfExpressions_OfAnyElementType()
+    {
+        Query<Order> orders = Rows.Orders.AsQuery();
+        Expression<Func<IQueryable<Order>, IQueryable<int>>> ids = static o => o.Where(x => x.Id < 3).Select(x => x.Id);
+        Expression rooted = new Rooted(ids.Parameters[0], orders.Expression).Visit(ids.Body);
+        IQueryable made = orders.Provider.CreateQuery(rooted);
+        Assert.Equal(typeof(int), made.ElementType);
+        Assert.Equal([0, 1, 2], made.Cast<object>().Select(static x => (int)x).Order());
+        Assert.Throws<ArgumentException>(() => orders.Provider.CreateQuery(Expression.Constant(1)));
+    }
+
+    private sealed class Rooted(ParameterExpression parameter, Expression root) : ExpressionVisitor
+    {
+        protected override Expression VisitParameter(ParameterExpression node) => node == parameter ? root : node;
+    }
+
+    private static NotSupportedException Refused(Func<object?> run)
+    {
+        NotSupportedException refused = Assert.ThrowsAny<NotSupportedException>(() => run());
+        Assert.IsType<QueryRefusedException>(refused);
+        return refused;
+    }
+
+    [Fact]
+    public void ARefusal_NamesThePart_AndTheWayOut_AndNothingIsRead()
+    {
+        Watched<Order> rows = new(Rows.Orders);
+        Query<Order> orders = rows.AsQuery();
+
+        string engine = Refused(() => orders.Select(static x => x.At.Hour).ToList()).Message;
+        Assert.Contains("the engine does not run this part of its plan yet", engine);
+        Assert.Contains("dt_hour(col(\"At\"))", engine);
+        Assert.Contains("AsEnumerable()", engine);
+
+        string two = Refused(() => orders.Where(static x => x.At.Hour > 3).Select(static x => Math.Sqrt(x.Price)).ToList()).Message;
+        Assert.Contains("these 2 parts", two);
+        Assert.Contains("dt_hour", two);
+        Assert.Contains("sqrt", two);
+
+        string terminal = Refused(() => orders.Count(static x => x.Paid)).Message;
+        Assert.Contains("Count asks for one value", terminal);
+        Assert.Contains("AsEnumerable() before Count", terminal);
+        Assert.Contains("First asks for one value", Refused(() => orders.Provider.Execute(Expression.Call(typeof(Queryable), nameof(Queryable.First), [typeof(Order)], orders.Expression))).Message);
+
+        string groups = Refused(() => orders.GroupBy(static x => x.Region).ToList()).Message;
+        Assert.Contains("groups of rows (IGrouping)", groups);
+        Assert.Contains("its key, its aggregates", groups);
+
+        NotSupportedException function = Refused(() => orders.Select(static x => Twice(x.Quantity)).ToList());
+        Assert.Equal(RefusalKind.Method, ((QueryRefusedException)function).Kind);
+        Assert.Contains("it calls a method the engine has no operator for (Twice)", function.Message);
+        Assert.Contains("never called on the rows unasked", function.Message);
+
+        string cast = Refused(() => orders.Cast<object>().ToList()).Message;
+        Assert.Contains("asked for as Object, not as the Order the rows are", cast);
+        Assert.Contains("AsEnumerable() before the cast", cast);
+        Assert.Contains("asked for as Object, which is no type of rows", Refused(() => ((IQueryable<object>)orders).Where(static x => x != null).ToList()).Message);
+
+        Assert.Equal((0, 0), (rows.Enumerations, rows.Read));
+        // What the refusals tell to do runs.
+        Assert.Equal(Rows.Orders.Count(static x => x.Paid), orders.Where(static x => x.Paid).AsEnumerable().Count());
+        Assert.Equal(Rows.Orders.Select(static x => x.At.Hour), orders.AsEnumerable().Select(static x => x.At.Hour));
+    }
+
+    private static int Twice(int value) => value * 2;
+
+    private sealed record Node(int Id, Node? Parent);
+
+    [Fact]
+    public void ARowTypeWithoutColumns_IsRefusedAsSuch_AlsoOfACollectionAQueryReads()
+    {
+        Node[] nodes = [new(1, null)];
+        Assert.Contains("contains itself", Assert.Throws<NotSupportedException>(() => nodes.AsQuery()).Message);
+        // Again: no failure of the first time is kept in the way of the second.
+        Assert.Contains("contains itself", Assert.Throws<NotSupportedException>(() => nodes.AsQuery()).Message);
+        Assert.Contains("contains itself", Assert.Throws<NotSupportedException>(() => Rows.Orders.AsQuery().Join(nodes, static x => x.Id, static n => n.Id, static (x, n) => x.Id).ToList()).Message);
+    }
+
+    [Fact]
+    public void RowsThatFailToClose_FailTheRun_AndTheirBatchesAreFreed()
+    {
+        // (Freed: the run of the tests fails for a native buffer left.)
+        Watched<Order> rows = new(Rows.Orders, failsToClose: true);
+        Assert.Equal("the rows fail to close", Assert.Throws<IOException>(() => rows.AsQuery(OneThread, 64).Where(static x => x.Paid).ToList()).Message);
+        Assert.Equal((1, 1), (rows.Enumerations, rows.Disposals));
+    }
+
+    [Fact]
+    public void AQueryableOfObjectsAQueryReads_IsEnumeratedWhenItRuns_WithItsSteps()
+    {
+        Watched<Customer> customers = new(Rows.Customers);
+        IQueryable<Customer> old = customers.AsQueryable().Where(static y => Twice(y.Id) > 20);
+        var query = Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, y.Name });
+        using (var run = query.GetEnumerator()) Assert.Equal(0, customers.Enumerations);
+        Assert.Equal(Rows.Orders.Count(static x => x.Customer is > 10 and < 40), query.ToList().Count);
+        Assert.Equal((1, 1), (customers.Enumerations, customers.Disposals));
+        // Refused, and nothing read of it.
+        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => x.At.Hour).ToList());
+        Assert.Equal(1, customers.Enumerations);
+    }
+}

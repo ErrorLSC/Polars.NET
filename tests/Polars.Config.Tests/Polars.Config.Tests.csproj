@@ -38,6 +38,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\kernel\Inazuma\Inazuma.csproj" />
     <ProjectReference Include="..\..\kernel\Inazuma.Files\Inazuma.Files.csproj" />
+    <ProjectReference Include="..\..\api\Kaminari\Kaminari.csproj" />
     <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.CSharp\Polars.CSharp.csproj" />
   </ItemGroup>
