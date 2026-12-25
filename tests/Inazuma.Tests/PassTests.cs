@@ -354,7 +354,8 @@ public sealed unsafe class PassTests
     [InlineData(1, 3)]
     public void AnAbandonedRead_LeavesNothing(int threads, int dictionaryEvery)
     {
-        long before = NativeMemoryOwner.Live;
+        // (The views and the validity made for a piece are blocks of the pool, which no batch's owner counts: the ledger does.)
+        long before = NativeMemoryOwner.Live, bytes = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
         Row[] rows = [.. Enumerable.Range(0, 20_480).Select(static i => new Row(i, i, null, null, null, null, $"a text of row {i}, long", i % 3 == 0 ? null : "v", null, null, null, null))];
         List<RecordBatch> source = [];
         // Batches of two morsels: the piece of a copied batch's last one is a batch of the result, read while the next piece waits to be handed on.
@@ -365,7 +366,7 @@ public sealed unsafe class PassTests
             RecordBatch batch = builder.ExportBatch();
             if (dictionaryEvery > 0 && b % dictionaryEvery == 1)
             {
-                // A batch with its strings in another layout: copied, between pieces handed on.
+                // A batch with its strings in another layout: its pieces get views of their own, made by the threads, between pieces handed on as they lie.
                 int text = batch.Schema.GetFieldIndex(nameof(Row.T));
                 IArrowArray[] columns = [.. batch.Arrays];
                 using IArrowArray offsets = new Kaminari.Sazanami.Arrow.Compute.RelayoutConversion(StringType.Default).Convert(columns[text]);
@@ -383,6 +384,7 @@ public sealed unsafe class PassTests
         }
         foreach (RecordBatch batch in source) batch.Dispose();
         Assert.Equal(before, NativeMemoryOwner.Live);
+        Assert.Equal(bytes, Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes);
     }
 
     /// <summary>A piece of the source starts at a row of its buffers and has part of their nulls: it crosses the C data interface and the IPC format as its rows.</summary>
