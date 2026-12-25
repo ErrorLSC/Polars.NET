@@ -72,6 +72,36 @@ internal static class Tables
         return batches;
     }
 
+    /// <summary>The batch with the strings of <paramref name="names"/> laid out with 32-bit offsets (not as the views the row builder makes); it shares the batch's other columns.</summary>
+    public static RecordBatch WithOffsets(RecordBatch batch, params string[] names)
+    {
+        IArrowArray[] columns = [.. batch.Arrays];
+        List<IArrowArray> made = [];
+        try
+        {
+            foreach (string name in names)
+            {
+                int at = batch.Schema.GetFieldIndex(name);
+                made.Add(columns[at] = new RelayoutConversion(StringType.Default).Convert(columns[at]));
+            }
+            return ArrowBatches.SliceShared(batch.Schema, columns, 0, batch.Length);
+        }
+        finally
+        {
+            foreach (IArrowArray array in made) array.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Whether a column of <paramref name="result"/> is views made for it alone over the bytes of a column with offsets of
+    /// <paramref name="source"/>: a piece of the source whose strings were laid out again, no row of it copied. (Rows that are
+    /// copied may share those bytes too: their views are a built batch's, among its other buffers.)
+    /// </summary>
+    public static bool ViewsOver(RecordBatch result, List<RecordBatch> source) =>
+        result.Arrays.Any(a => a.Data.DataType is StringViewType && a.Data.Buffers.Length == 3
+            && !System.Runtime.InteropServices.MemoryMarshal.TryGetMemoryManager(a.Data.Buffers[1].Memory, out Kaminari.Sazanami.Arrow.Interop.NativeBufferMemory? _)
+            && source.Any(b => b.Arrays.Any(s => s.Data.DataType is StringType && s.Data.Buffers[2].Memory.Equals(a.Data.Buffers[2].Memory))));
+
     /// <summary>The values of each row of a query's result, as the IR's literals hold them.</summary>
     public static List<object?[]> Run(LogicalPlan plan, IBatchSource source, EngineOptions? options = null, IReadOnlyCollection<int>? inOrder = null)
     {

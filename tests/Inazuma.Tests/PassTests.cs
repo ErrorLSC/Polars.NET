@@ -36,7 +36,7 @@ public sealed unsafe class PassTests
     public void RandomScans_GiveTheSourcesRows_SharedWhereASliceHoldsThem()
     {
         List<string> wrong = [];
-        long shared = 0, copied = 0, short_ = 0, sourceFirst = 0, withText = 0;
+        long shared = 0, copied = 0, short_ = 0, sourceFirst = 0, withText = 0, views = 0;
         string[] names = [.. Tables.Schema.Fields.Select(static f => f.Name)];
         int[] lengths = [0, 1, 64, 65, 700, 2500, 6000];
         for (int round = 0; round < 600; round++)
@@ -64,6 +64,7 @@ public sealed unsafe class PassTests
                 {
                     if (Shares(result, source)) shared++;
                     else copied++;
+                    if (Tables.ViewsOver(result, source)) views++;
                     if (result.Length < options.BatchRows / 2) short_++;
                     foreach (IArrowArray column in result.Arrays)
                     {
@@ -104,7 +105,8 @@ public sealed unsafe class PassTests
             }
         }
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} scans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
-        Assert.True(shared > 500 && copied > 500 && short_ > 100 && sourceFirst > 100 && withText > 100, $"{shared} batches shared, {copied} copied, {short_} short, the table disposed first {sourceFirst} times, {withText} scans with strings");
+        Assert.True(shared > 500 && copied > 500 && short_ > 100 && sourceFirst > 100 && withText > 100 && views > 100,
+            $"{shared} batches shared, {copied} copied, {short_} short, the table disposed first {sourceFirst} times, {withText} scans with strings, {views} batches of views over strings with offsets");
     }
 
     /// <summary>Whole batches of the source are the result's, cut at the morsels; what a slice cannot hold alive is copied.</summary>
@@ -148,6 +150,107 @@ public sealed unsafe class PassTests
         {
             foreach (RecordBatch batch in source) batch.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Strings with offsets where the result has views: a piece's views are its own, over the bytes of the source's batch, which starts
+    /// at a row of its buffers that is no multiple of eight and has nulls here and there; rows under the least handed on are copied;
+    /// the same rows either way, read after the source went.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void StringsWithOffsets_AreViewsOverTheSourcesBytes(int threads)
+    {
+        Row[] rows = [.. Enumerable.Range(0, 30_005).Select(static i => new Row(i, i, null, null, null, null, i % 7 == 0 ? null : $"a text of row {i}, long", i % 5 == 0 ? null : $"v{i % 13}", null, null, null, null))];
+        using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch views = builder.ExportBatch();
+        using RecordBatch all = Tables.WithOffsets(views, "T", "V");
+        // From row 5 on: batches of 10,000, 100 (under the least rows handed on), 12,000, 7,900.
+        int[] cuts = [10_000, 100, 12_000, 7_900];
+        List<RecordBatch> source = [];
+        for (int c = 0, at = 5; c < cuts.Length; at += cuts[c++]) source.Add(Kaminari.Sazanami.Arrow.Compute.ArrowBatches.SliceShared(all.Schema, [.. all.Arrays], at, cuts[c]));
+        List<RecordBatch> results = [];
+        try
+        {
+            CompiledQuery query = CompiledQuery.Create(Project(Scan(), ("T", Col("T")), ("I", Col("I")), ("V", Col("V"))), [SourceBinding.NewTable(new MemoryBatchSource("rows", all.Schema, source))], new(Threads: threads, MorselRows: 8192));
+            using (IBatchStream stream = query.Execute())
+            {
+                while (stream.ReadNextRecordBatch() is { } batch) results.Add(batch);
+            }
+            // As where every column is the result's as it lies: 8192 handed on; 1808 and 100 copied together; 8192 handed on; the rest copied.
+            Assert.Equal([8192, 1908, 8192, 11_708], results.Select(static r => r.Length));
+            Assert.Equal([true, false, true, false], results.Select(r => Tables.ViewsOver(r, source)));
+            Assert.Equal([5, 0, 10_105, 0], results.Select(static r => r.Column(1).Data.Offset));
+            foreach (RecordBatch piece in (RecordBatch[])[results[0], results[2]])
+            {
+                foreach (int text in (int[])[0, 2])
+                {
+                    // Views from row 0 of buffers of their own (the views, the validity), the bytes the source's.
+                    ArrayData made = piece.Column(text).Data;
+                    Assert.IsType<StringViewType>(made.DataType);
+                    Assert.Equal((0, 8192 * 16, 8192 / 8), (made.Offset, made.Buffers[1].Length, made.Buffers[0].Length));
+                    Assert.True(made.Buffers[2].Memory.Equals(all.Column(text == 0 ? "T" : "V").Data.Buffers[2].Memory));
+                    Assert.Equal(Enumerable.Range(0, piece.Length).Count(piece.Column(text).IsNull), made.NullCount);
+                }
+            }
+            foreach (RecordBatch batch in source) batch.Dispose();
+            source.Clear();
+            Assert.Equal(rows.Skip(5).Select(static r => ((object?)r.T, (object?)r.I, (object?)r.V)), Values(results).Select(static v => (v[0], v[1], v[2])));
+        }
+        finally
+        {
+            foreach (RecordBatch batch in results) batch.Dispose();
+            foreach (RecordBatch batch in source) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A batch whose offsets name bytes its data does not have, between batches that are right: the query fails with it by name,
+    /// whoever makes the views, after the rows before it or with none of them; nothing is left held.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void OffsetsOutsideTheData_FailTheQuery(int threads)
+    {
+        Schema schema = new([new Field("T", StringType.Default, true)], null);
+        // 20,000 strings of three bytes each; of the second batch the data ends after 100 of them.
+        RecordBatch Batch(int bytes)
+        {
+            byte[] offsets = new byte[20_001 * sizeof(int)];
+            Span<int> starts = MemoryMarshal.Cast<byte, int>(offsets);
+            for (int i = 0; i < starts.Length; i++) starts[i] = 3 * i;
+            byte[] data = new byte[bytes];
+            data.AsSpan().Fill((byte)'t');
+            return new(schema, [new StringArray(new ArrayData(StringType.Default, 20_000, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(offsets), new ArrowBuffer(data)]))], 20_000);
+        }
+        List<RecordBatch> source = [Batch(60_000), Batch(300), Batch(60_000)];
+        long before = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes, given = 0;
+        try
+        {
+            MemoryBatchSource rows = new("rows", schema, source);
+            CompiledQuery query = CompiledQuery.Create(Scan(rows.Schema), [SourceBinding.NewTable(rows)], new(Threads: threads, MorselRows: 8192));
+            using (IBatchStream stream = query.Execute())
+            {
+                InvalidDataException failure = Assert.Throws<InvalidDataException>(() =>
+                {
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        given += batch.Length;
+                        batch.Dispose();
+                    }
+                });
+                Assert.Contains("outside its data buffer of 300 bytes", failure.Message);
+            }
+            Assert.InRange(given, 0, 20_000);
+        }
+        finally
+        {
+            foreach (RecordBatch batch in source) batch.Dispose();
+        }
+        Assert.Equal(before, Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes);
     }
 
     // Native memory that nobody counts references of: written over when its batch is disposed, as an owner that frees it would leave it.

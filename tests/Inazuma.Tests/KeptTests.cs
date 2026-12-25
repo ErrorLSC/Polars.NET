@@ -41,7 +41,7 @@ public sealed class KeptTests
     public void RandomFilters_GiveTheRowsTheyKeep_WholeMorselsAsTheyLie()
     {
         List<string> wrong = [];
-        long shared = 0, copied = 0, both = 0, numbered = 0, sourceFirst = 0;
+        long shared = 0, copied = 0, both = 0, numbered = 0, sourceFirst = 0, views = 0, twice = 0;
         string[] names = [.. Tables.Schema.Fields.Select(static f => f.Name)];
         int[] lengths = [0, 1, 64, 65, 700, 2500, 6000];
         for (int round = 0; round < 1500; round++)
@@ -67,10 +67,22 @@ public sealed class KeptTests
             };
             int[] picked = [.. Enumerable.Range(0, random.Next(1, 6)).Select(_ => random.Next(names.Length))];
             LogicalPlan input = byNumber ? LogicalPlan.NewWithRowIndex(Scan(), "n", FSharpOption<uint>.None) : Scan();
-            LogicalPlan plan = Project(LogicalPlan.NewFilter(input, predicate), [.. picked.Select((p, i) => (random.Next(2) == 0 && picked.Count(q => q == p) == 1 ? names[p] : $"c{i}", Col(names[p])))]);
+            LogicalPlan filtered = LogicalPlan.NewFilter(input, predicate);
+            // A second filter behind the first in a third of the rounds, which leaves out the rows of every seventh S, or none: the rows
+            // the first one keeps are compacted before it at times, the columns no filter reads with them.
+            int second = random.Next(6);
+            if (second < 2)
+            {
+                short?[] values = [.. rows.Select(static r => r.S)];
+                Func<int, bool> first = keeps;
+                filtered = LogicalPlan.NewFilter(filtered, second == 0 ? Bin(BinaryOp.NotEq, Bin(BinaryOp.Modulo, Col("S"), Lit(LiteralValue.NewInt16(7))), Lit(LiteralValue.NewInt16(0))) : Bin(BinaryOp.Gt, Col("I"), Int(-1)));
+                if (second == 0) keeps = i => first(i) && values[i] is { } s && s % 7 != 0;
+                twice++;
+            }
+            LogicalPlan plan = Project(filtered, [.. picked.Select((p, i) => (random.Next(2) == 0 && picked.Count(q => q == p) == 1 ? names[p] : $"c{i}", Col(names[p])))]);
             int block = random.Next(2) == 0 ? 64 : 128;
             EngineOptions options = new(block, BatchRows: random.Next(3) switch { 0 => 1, 1 => 256, _ => 65536 }, Threads: random.Next(3) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(4),
-                PassRows: random.Next(3) switch { 0 => 1, 1 => 100, _ => 8192 });
+                PassRows: random.Next(3) switch { 0 => 1, 1 => 100, _ => 8192 }, CompactBeforeFilter: random.Next(3) switch { 0 => 1, 1 => 0, _ => null });
             string What() => $"round {round}, kind {kind}, rows {a} and {b} of {count}, {options}\n{IrOps.Format(plan)}";
             List<RecordBatch> source = Tables.Batches(random, rows), results = [];
             try
@@ -85,6 +97,7 @@ public sealed class KeptTests
                 {
                     if (Shares(result, source)) shared++;
                     else copied++;
+                    if (Tables.ViewsOver(result, source)) views++;
                     foreach (IArrowArray column in result.Arrays)
                     {
                         if (column.Data.NullCount != Enumerable.Range(0, column.Length).Count(column.IsNull)) wrong.Add($"a column of {column.Length} rows says {column.Data.NullCount} nulls\n{What()}");
@@ -121,7 +134,8 @@ public sealed class KeptTests
             }
         }
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} filters went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
-        Assert.True(shared > 500 && copied > 500 && both > 100 && numbered > 100 && sourceFirst > 100, $"{shared} batches shared, {copied} copied, both in {both} rounds, rows numbered in {numbered}, the table disposed first {sourceFirst} times");
+        Assert.True(shared > 500 && copied > 500 && both > 100 && numbered > 100 && sourceFirst > 100 && views > 100 && twice > 300,
+            $"{shared} batches shared, {copied} copied, both in {both} rounds, rows numbered in {numbered}, the table disposed first {sourceFirst} times, {views} batches of views over strings with offsets, two filters in {twice} rounds");
     }
 
     /// <summary>
@@ -169,6 +183,60 @@ public sealed class KeptTests
         }
         finally
         {
+            foreach (RecordBatch batch in source) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The same of a batch whose strings have offsets: the morsel kept whole is a piece with views of its own over the batch's bytes,
+    /// the others are copied; whether the filter reads a string itself (then cut for every block) or the strings are columns no step
+    /// reads (cut only where rows are copied), and also where the rows a first filter keeps are compacted before a second one.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false, false)]
+    [InlineData(5, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(5, true, false)]
+    [InlineData(1, false, true)]
+    [InlineData(5, false, true)]
+    public void AMorselKeptWhole_OfStringsWithOffsets_IsViewsOverItsBatch(int threads, bool readsText, bool compacts)
+    {
+        Row[] rows = [.. Enumerable.Range(0, 4096).Select(static i => new Row(i, 3L * i, (short)(i % 100), null, null, null, i % 7 == 0 ? null : $"a text of row {i}, long", $"v{i}", null, null, null, null))];
+        using ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch views = builder.ExportBatch();
+        List<RecordBatch> source = [Tables.WithOffsets(views, "T", "V")];
+        List<RecordBatch> results = [];
+        try
+        {
+            ScalarExpr place = And(Bin(BinaryOp.Lt, Col("I"), Int(2500)), Bin(BinaryOp.NotEq, Col("I"), Int(1500)));
+            LogicalPlan filtered = LogicalPlan.NewFilter(Scan(), readsText ? And(place, Bin(BinaryOp.NotEq, Col("V"), Lit(LiteralValue.NewString("v1600")))) : place);
+            // Every row the first filter keeps but those of one S in a hundred: few enough rows left of the third morsel to compact.
+            if (compacts) filtered = LogicalPlan.NewFilter(filtered, Bin(BinaryOp.NotEq, Col("S"), Lit(LiteralValue.NewInt16(77))));
+            LogicalPlan plan = Project(filtered, ("T", Col("T")), ("L", Col("L")), ("again", Col("T")), ("V", Col("V")));
+            CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(new MemoryBatchSource("rows", views.Schema, source))],
+                new(BlockRows: 128, Threads: threads, MorselRows: 1024, PassRows: 512, CompactBeforeFilter: compacts ? 1 : null));
+            using (IBatchStream stream = query.Execute())
+            {
+                while (stream.ReadNextRecordBatch() is { } batch) results.Add(batch);
+            }
+            Row[] kept = [.. rows.Where(r => r.I < 2500 && r.I != 1500 && !(readsText && r.I == 1600) && !(compacts && r.S == 77))];
+            // The first morsel as it lies, but where the second filter leaves a row of it out; then what was copied of the two after it.
+            Assert.Equal(compacts ? [kept.Length] : [1024, kept.Length - 1024], results.Select(static r => r.Length));
+            Assert.Equal(compacts ? [false] : [true, false], results.Select(r => Tables.ViewsOver(r, source)));
+            if (!compacts)
+            {
+                ArrayData text = results[0].Column(0).Data, again = results[0].Column(2).Data;
+                Assert.Equal((1024 * 16, 1024 / 8, Enumerable.Range(0, 1024).Count(static i => i % 7 == 0)), (text.Buffers[1].Length, text.Buffers[0].Length, text.NullCount));
+                Assert.True(text.Buffers[2].Memory.Equals(again.Buffers[2].Memory) && !text.Buffers[1].Memory.Equals(again.Buffers[1].Memory));
+            }
+            foreach (RecordBatch batch in source) batch.Dispose();
+            source.Clear();
+            Assert.Equal(kept.Select(static r => ((object?)r.T, (object?)r.L, (object?)r.T, (object?)r.V)), results.SelectMany(Values).Select(static v => (v[0], v[1], v[2], v[3])));
+        }
+        finally
+        {
+            foreach (RecordBatch batch in results) batch.Dispose();
             foreach (RecordBatch batch in source) batch.Dispose();
         }
     }
