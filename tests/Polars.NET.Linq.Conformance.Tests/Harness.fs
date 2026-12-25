@@ -53,6 +53,11 @@ type InazumaEngine() =
     /// The plan's rows, the tables saying the orders `said` of their rows (by slot; an empty one says none), and those of
     /// the slots `inOrder` read with their order checked: as a plan runs that the optimizer took a Sort out of by them.
     static member Run(plan: LogicalPlan, sources: SourceBinding array, said: (string * Kaminari.Sazanami.Ordering.SortKey) list array, inOrder: int list) : ResultTable =
+        InazumaEngine.Run(plan, sources, said, inOrder, null)
+
+    /// The same with the engine's options: null for those it has of itself, with which it merges joins, makes groups as
+    /// the rows come and leaves a Sort out wherever it can.
+    static member Run(plan: LogicalPlan, sources: SourceBinding array, said: (string * Kaminari.Sazanami.Ordering.SortKey) list array, inOrder: int list, options: EngineOptions) : ResultTable =
             let batches =
                 [| for source in sources ->
                        match source with
@@ -65,7 +70,7 @@ type InazumaEngine() =
                     |> Array.mapi (fun slot b ->
                         let order = if slot < said.Length then said[slot] |> List.map (fun (column, key) -> struct (column, key)) |> Array.ofList else [||]
                         SourceBinding.Table(MemoryBatchSource("table", b.Schema, [| b |], order, DeclaredOrder.Check)))
-                let query = CompiledQuery.Create(plan, tables, null, inOrder)
+                let query = CompiledQuery.Create(plan, tables, options, inOrder)
                 use stream = query.Execute()
                 let rec rows () =
                     match stream.ReadNextRecordBatch CancellationToken.None with
@@ -83,6 +88,11 @@ type InazumaEngine() =
     interface IIrEngine with
         member _.Name = "Inazuma"
         member _.Execute(plan, sources) = InazumaEngine.Run(plan, sources, [||], [])
+
+    /// The plan with every Sort it has run: no join merged and no groups made as the rows come, for which the engine,
+    /// left to itself, leaves out the Sorts of rows that come in their order (as the optimizer's pass takes them out).
+    static member RunEverySort(plan: LogicalPlan, sources: SourceBinding array) : ResultTable =
+        InazumaEngine.Run(plan, sources, [||], [], EngineOptions(Merge = Nullable false, Group = Nullable false))
 
 module Engines =
     let all: IIrEngine list = [ PolarsEngine(); InazumaEngine() ]

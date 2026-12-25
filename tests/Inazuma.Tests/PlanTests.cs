@@ -155,7 +155,7 @@ public sealed partial class PlanTests
     public void RandomPlans_GiveWhatTheModelGives()
     {
         List<string> wrong = [];
-        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0, takenOut = 0, inOrderReads = 0, refused = 0, believed = 0, trustedWrongly = 0;
+        long compared = 0, handed = 0, leftOut = 0, filtered = 0, besideFilters = 0, takenOut = 0, inOrderReads = 0, refused = 0, believed = 0, trustedWrongly = 0, merged = 0, grouped = 0, hashed = 0;
         int[] lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1000, 2500];
         // INAZUMA_ROUNDS=from-to runs other rounds than the first thousand: a step's 20000 as shards side by side (the /step skill).
         int[] rounds = [.. (Environment.GetEnvironmentVariable("INAZUMA_ROUNDS") ?? "0-1000").Split('-').Select(int.Parse)];
@@ -184,6 +184,17 @@ public sealed partial class PlanTests
                 return said.Take(keys.Length).All(k => model.Columns.Exists(c => c.Name == k.Column)) ? SortedBy(plan, model, keys) : (plan, model);
             }
             if (said.Length > 0 && orders.Next(2) == 0) (plan, model) = SortedAsSaid(plan, model);
+            // Over a table that says an order, in half the rounds (by draws of their own again): a join with the table itself by the first
+            // columns it says, or its groups by them, which the engine merges and makes as the rows come where that is left to it. (No
+            // groups by floating keys: which zero a key is given as is open, and what is computed of it next would tell.)
+            Random ways = new(55000000 + round);
+            if (said.Length > 0 && ways.Next(2) == 0)
+            {
+                string[] by = [.. said.Take(ways.Next(1, said.Length + 1)).Select(static k => k.Column)];
+                bool floats = by.Any(name => model.Columns.Find(c => c.Name == name).Type is var type && (type.Equals(LogicalTypes.Float32) || type.Equals(LogicalTypes.Float64)));
+                if (ways.Next(2) == 0) (plan, model) = Joined(ways, plan, model, new(ways), by);
+                else if (!floats) (plan, model) = Aggregated(ways, plan, model, new(ways), 2, [.. by.OrderBy(_ => ways.Next()).Select(static name => (name, (ScalarExpr)Col(name)))]);
+            }
             for (int step = random.Next(1, 5); step > 0; step--)
             {
                 (plan, model) = Grow(random, plan, model);
@@ -193,6 +204,10 @@ public sealed partial class PlanTests
             options = options with { Threads = random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows = options.BlockRows << random.Next(3), RowsApart = random.Next(3) switch { 0 => 0, 1 => 7, _ => 65536 }, MostApart = random.Next(3) switch { 0 => 0, 1 => 100, _ => 1 << 21 }, Build = random.Next(3) switch { 0 => JoinSide.Left, 1 => JoinSide.Right, _ => null } };
             // Rows that are the source's as they come are handed on by pieces from one row on, in half the rounds (no draw: the plans stay what they were).
             if (round % 2 == 0) options = options with { PassRows = 1 };
+            // Joins and groupings are the engine's to do in half the rounds each (merged, made as the rows come, a sort left out for them:
+            // where a table says an order), and hashed in the others (no draw).
+            options = options with { Merge = round / 2 % 2 == 0 ? null : false, Group = round / 4 % 2 == 0 ? null : false };
+            bool leans = false;
             string What() => $"round {round}, {options}{(said.Length > 0 ? $", the source says {string.Join(", ", said)}{(holds ? "" : ", which is wrong")}{(way == DeclaredOrder.Trust ? ", trusted" : "")}" : "")}\n{IrOps.Format(plan)}";
             List<object?[]> actual;
             FSharpList<int> leaned = FSharpList<int>.Empty;
@@ -209,7 +224,12 @@ public sealed partial class PlanTests
                     (LogicalPlan without, leaned) = KnownOrder.dropRedundantSortsLeaning(true, FuncConvert.FromFunc<LogicalPlanSource, FSharpList<ColumnOrder>>(slot => KnownOrder.saidBy(sources, slot)), plan);
                     try
                     {
-                        List<object?[]> given = Tables.Run(without, tested, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0 }, [.. leaned]);
+                        CompiledQuery query = CompiledQuery.Create(without, sources, options with { KeyTestRows = round % 4 == 0 ? EngineOptions.Default.KeyTestRows : 0 }, [.. leaned]);
+                        // What the engine leans on of itself is read as what the optimizer left a Sort out for is.
+                        leans = query.LeansOn.Count > 0;
+                        (merged, grouped) = (merged + query.Merged, grouped + query.Grouped);
+                        if (said.Length > 0 && query.Merged + query.Grouped == 0) hashed++;
+                        List<object?[]> given = Tables.Run(query, without);
                         (handed, leftOut, filtered) = (handed + tested.Handed.Count, leftOut + tested.LeftOut, filtered + tested.Filtered);
                         if (tested.Filtered > 0) besideFilters += tested.Handed.Count;
                         return given;
@@ -217,12 +237,12 @@ public sealed partial class PlanTests
                     finally
                     {
                         opened = tested.Opened;
-                        Assert.Equal(leaned.IsEmpty ? 0 : tested.Opened, tested.OpenedInOrder);
+                        Assert.Equal(leans ? tested.Opened : 0, tested.OpenedInOrder);
                     }
                 }, said, way);
             }
             // A plan that leans on an order the rows do not come in fails by the first read of them, naming the row.
-            catch (InvalidDataException e) when (!leaned.IsEmpty && !holds && way == DeclaredOrder.Check && e.Message.Contains("of 'rows' sorts before the row above it by '"))
+            catch (InvalidDataException e) when (leans && !holds && way == DeclaredOrder.Check && e.Message.Contains("of 'rows' sorts before the row above it by '"))
             {
                 refused++;
                 continue;
@@ -232,13 +252,13 @@ public sealed partial class PlanTests
                 wrong.Add($"{e}\n{What()}");
                 continue;
             }
-            if (!leaned.IsEmpty)
+            if (leans)
             {
-                takenOut++;
+                if (!leaned.IsEmpty) takenOut++;
                 inOrderReads += opened;
                 if (!holds && way == DeclaredOrder.Trust)
                 {
-                    // Rows of a plan that sorted nothing: not the model's, and no one's to tell.
+                    // Rows of a plan that sorted nothing, merged what was in no order or took rows apart for groups: not the model's, and no one's to tell.
                     trustedWrongly++;
                     continue;
                 }
@@ -257,6 +277,7 @@ public sealed partial class PlanTests
         Assert.True(filtered > 20 && besideFilters > 5, $"sources took {filtered} filters, and were handed {besideFilters} tests of rows in the runs with one");
         Assert.True(takenOut > 50 && inOrderReads > 50 && refused > 10 && believed > 10 && trustedWrongly > 3,
             $"{takenOut} plans ran without a Sort by what their source says ({inOrderReads} reads with the order checked), {refused} were refused for a wrong order, {believed} wrong orders did not matter, {trustedWrongly} were trusted");
+        Assert.True(merged > 10 && grouped > 10 && hashed > 50, $"{merged} joins were merged and {grouped} groupings done as their rows came; {hashed} plans over a table that says an order had neither");
         if (wrong.Count > 0) Assert.Fail($"{wrong.Count} plans went wrong:\n{string.Join("\n\n", wrong.OrderBy(static w => w.Length).Take(5))}");
     }
 

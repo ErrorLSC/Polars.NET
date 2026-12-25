@@ -74,10 +74,11 @@ public sealed partial class PlanTests
             [.. sets.Select((set, l) => (set, ((string, ScalarExpr)[])[("level", Int(l)), ("text", Lit(l % 3 == 1 ? LiteralValue.NewNull(LogicalTypes.String) : LiteralValue.NewString($"the text of level {l}")))]))], inOrder), result);
     }
 
-    internal static (LogicalPlan, Model) Aggregated(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth)
+    /// <param name="by">The keys, where they are not to be drawn.</param>
+    internal static (LogicalPlan, Model) Aggregated(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, int depth, (string Name, ScalarExpr Value)[]? by = null)
     {
         LogicalSchema schema = SchemaOf(model);
-        (string Name, ScalarExpr Value)[] keys = [.. Enumerable.Range(0, random.Next(4)).Select(i =>
+        (string Name, ScalarExpr Value)[] keys = by ?? [.. Enumerable.Range(0, random.Next(4)).Select(i =>
         {
             ScalarExpr key = expressions.Of(model.Columns, random.Next(depth));
             return ($"k{i}", OneZero(key, IrOps.InferType(schema, key)));

@@ -112,7 +112,7 @@ public partial class MergeJoinTests
                     MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 },
                     // The rows of one key as left rows by right rows from few pairs on, from more, or never.
                     RunPairs: random.Next(3) switch { 0 => 0, 1 => 20, _ => 300 }) { Merging = watch };
-                List<string> hashed = Rows(plan, [left, right], options with { Merge = false }, 0), merged = Rows(plan, [left, right], options with { Merge = true }, 1);
+                List<string> hashed = Rows(plan, [left, right], options with { Merge = false, Group = false }, 0, []), merged = Rows(plan, [left, right], options with { Merge = true }, 1);
                 if (!ordered)
                 {
                     hashed.Sort(StringComparer.Ordinal);
@@ -189,7 +189,7 @@ public partial class MergeJoinTests
                     MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 },
                     // The rows of one key as left rows by right rows from few pairs on, from more, or never.
                     RunPairs: random.Next(3) switch { 0 => 0, 1 => 20, _ => 300 }) { Merging = watch };
-                List<string> hashed = Rows(plan, sources, options with { Merge = false }, 0), merged = Rows(plan, sources, options with { Merge = true }, expected, expected == 2 ? [0, 1, 2] : [0, 1]);
+                List<string> hashed = Rows(plan, sources, options with { Merge = false, Group = false }, 0, []), merged = Rows(plan, sources, options with { Merge = true }, expected, expected == 2 ? [0, 1, 2] : [0, 1]);
                 if (!(lowerOrdered && upperOrdered))
                 {
                     hashed.Sort(StringComparer.Ordinal);

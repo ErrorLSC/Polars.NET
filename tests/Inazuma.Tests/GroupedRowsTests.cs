@@ -120,7 +120,7 @@ public sealed class GroupedRowsTests
                 EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(3) switch { 0 => 1, 1 => 7, _ => 65536 },
                     GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 }, RunRows: random.Next(3) switch { 0 => 1, 1 => 8, _ => 128 }, GroupAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 },
                     // Hardly a byte to hold ahead (an item is then begun when the one before it is read), some, or more than there is.
-                    AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }) { Watch = watch };
+                    AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }, Merge: false) { Watch = watch };
                 groups += Same(plan, [source], options, 1, ordered, [0]).Count;
             }
             catch (Exception e) when (e is not Xunit.Sdk.XunitException)
@@ -153,7 +153,8 @@ public sealed class GroupedRowsTests
     [InlineData("groups kept by a count", 1)]
     [InlineData("the groups of a subplan read once", 1)]
     // Hashed.
-    [InlineData("not asked for", 0)]
+    [InlineData("left to the engine", 1)]
+    [InlineData("refused", 0)]
     [InlineData("the second key alone", 0)]
     [InlineData("a key the order does not have", 0)]
     [InlineData("a key computed", 0)]
@@ -186,7 +187,8 @@ public sealed class GroupedRowsTests
             "no aggregate" => (PlanTests.GroupBy(Scan(0), [("I", Col("I"))], [], inOrder: false), rows, true),
             "groups kept by a count" => (PlanTests.GroupBy(Scan(0), [("I", Col("I"))], sums, ScalarExpr.NewBinary(BinaryOp.Gt, Len, ScalarExpr.NewLiteral(LiteralValue.NewInt32(2))), false), rows, true),
             "the groups of a subplan read once" => (LogicalPlan.NewShared(1, ByI(Scan(0))), rows, true),
-            "not asked for" => (ByI(Scan(0)), rows, null),
+            "left to the engine" => (ByI(Scan(0)), rows, null),
+            "refused" => (ByI(Scan(0)), rows, false),
             "the second key alone" => (PlanTests.GroupBy(Scan(0), [("T", Col("T"))], sums, inOrder: false), rows, true),
             "a key the order does not have" => (PlanTests.GroupBy(Scan(0), [("I", Col("I")), ("S", Col("S"))], sums, inOrder: false), rows, true),
             "a key computed" => (PlanTests.GroupBy(Scan(0), [("I", ScalarExpr.NewBinary(BinaryOp.Add, Col("I"), Col("I")))], sums, inOrder: false), rows, true),
@@ -726,7 +728,7 @@ public sealed class GroupedRowsRunTests
         if (millions < 8) return;
         // Hashed, a quarter of the rows hold more than all of them do here: every group is kept, with its key and its states.
         GeneratedRows fewer = new("rows", count / 4, perKey: 1);
-        var (hashed, _) = Run(fewer, s_grouping with { Threads = threads }, 0);
+        var (hashed, _) = Run(fewer, s_grouping with { Threads = threads, Group = false }, 0);
         Assert.True(hashed >= 40 * fewer.Rows && hashed >= 4 * bound, $"the hashed grouping held {hashed} bytes of {fewer.Rows} groups, this one may hold {bound}");
     }
 

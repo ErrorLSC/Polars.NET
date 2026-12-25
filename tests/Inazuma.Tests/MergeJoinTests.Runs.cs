@@ -383,7 +383,7 @@ public sealed class MergeJoinRunTests
                 LogicalPlan plan = PlanTests.Project(Join(Scan(0), Scan(1), ["I"], JoinKind.Inner), ("T", Col("T")));
                 // A morsel holds the pairs of a left batch: its rows with a match are one run of pairs.
                 EngineOptions options = new(BlockRows: 512, Threads: 1, MorselRows: 512, BatchRows: 512);
-                List<string> hashed = Rows(plan, [left, right], options with { Merge = false }, 0);
+                List<string> hashed = Rows(plan, [left, right], options with { Merge = false, Group = false }, 0, []);
                 CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], options with { Merge = true });
                 Assert.Equal(1, query.Merged);
                 using (IBatchStream stream = query.Execute())

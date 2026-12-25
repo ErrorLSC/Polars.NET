@@ -75,7 +75,12 @@ internal static class Tables
     /// <summary>The values of each row of a query's result, as the IR's literals hold them.</summary>
     public static List<object?[]> Run(LogicalPlan plan, IBatchSource source, EngineOptions? options = null, IReadOnlyCollection<int>? inOrder = null)
     {
-        CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options, inOrder);
+        return Run(CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options, inOrder), plan);
+    }
+
+    /// <summary>The rows of <paramref name="plan"/> as compiled, its columns checked to be the plan's.</summary>
+    public static List<object?[]> Run(CompiledQuery query, LogicalPlan plan)
+    {
         LogicalSchema schema = IrOps.InferSchema(plan);
         Assert.Equal(schema.Fields.Select(f => f.Name), query.Schema.FieldsList.Select(f => f.Name));
         using IBatchStream stream = query.Execute();

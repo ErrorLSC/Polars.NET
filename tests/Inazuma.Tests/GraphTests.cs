@@ -75,11 +75,12 @@ public sealed partial class PlanTests
     internal static Model? s_start; // the table of the plan being grown
 
     /// <summary>The rows joined with others: of the table again, or of the plan itself.</summary>
-    internal static (LogicalPlan, Model) Joined(Random random, LogicalPlan plan, Model model, RandomExpressions expressions)
+    /// <param name="by">The columns both sides are joined by, where the keys are not to be drawn: with the table itself then, as it is or filtered, by a join that can be merged.</param>
+    internal static (LogicalPlan, Model) Joined(Random random, LogicalPlan plan, Model model, RandomExpressions expressions, string[]? by = null)
     {
         LogicalPlan left = plan, right;
         Model other;
-        if (random.Next(4) == 0)
+        if (by is null && random.Next(4) == 0)
         {
             left = right = LogicalPlan.NewShared(Interlocked.Increment(ref s_shared), plan);
             other = model;
@@ -90,11 +91,11 @@ public sealed partial class PlanTests
             ScalarExpr predicate = expressions.Of(LogicalTypes.Boolean, other.Columns, 2);
             (right, other) = (LogicalPlan.NewFilter(right, predicate), other with { Rows = [.. other.Rows.Where(r => IrEvaluator.Eval(predicate, other.At(r)) is true)] });
         }
-        if (random.Next(3) == 0) (right, other) = Distinct(random, right, other);
+        if (by is null && random.Next(3) == 0) (right, other) = Distinct(random, right, other);
 
         // Keys of one type each, columns or computed.
-        List<(ScalarExpr Left, ScalarExpr Right)> keys = [];
-        for (int k = random.Next(1, 4); k > 0; k--)
+        List<(ScalarExpr Left, ScalarExpr Right)> keys = [.. (by ?? []).Select(static name => (Col(name), Col(name)))];
+        for (int k = by is null ? random.Next(1, 4) : 0; k > 0; k--)
         {
             var (name, type) = model.Columns[random.Next(model.Columns.Count)];
             var same = other.Columns.Where(c => c.Type.Equals(type)).ToArray();
@@ -104,7 +105,7 @@ public sealed partial class PlanTests
         if (keys.Count == 0) return (plan, model);
         bool ordered = random.Next(2) == 0;
         bool nullsEqual = random.Next(2) == 0;
-        JoinKind kind = random.Next(6) switch { 0 => JoinKind.Inner, 1 => JoinKind.Left, 2 => JoinKind.Semi, 3 => JoinKind.Anti, 4 => JoinKind.Full, _ => JoinKind.Cross };
+        JoinKind kind = random.Next(by is null ? 6 : 4) switch { 0 => JoinKind.Inner, 1 => JoinKind.Left, 2 => JoinKind.Semi, 3 => JoinKind.Anti, 4 => JoinKind.Full, _ => JoinKind.Cross };
         if (kind.IsCross)
         {
             // A few rows of the right side, when that one can be cut.

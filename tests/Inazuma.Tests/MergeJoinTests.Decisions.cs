@@ -14,8 +14,8 @@ public partial class MergeJoinTests
     /// <summary>Ascending, nulls last: by the numbers, and by two strings.</summary>
     internal static readonly (string, SortKey)[] s_byI = [("I", new SortKey())], s_byTexts = [("T", new SortKey()), ("V", new SortKey())];
 
-    /// <summary>Blocks and morsels of a few rows, so that some hundred rows are many of each.</summary>
-    internal static readonly EngineOptions s_small = new(BlockRows: 64, Threads: 5, MorselRows: 64, BatchRows: 100);
+    /// <summary>Blocks and morsels of a few rows, so that some hundred rows are many of each; every join hashed and every grouping too, unless a test says otherwise.</summary>
+    internal static readonly EngineOptions s_small = new(BlockRows: 64, Threads: 5, MorselRows: 64, BatchRows: 100, Merge: false, Group: false);
 
     private static readonly JoinKind[] s_kinds = [JoinKind.Inner, JoinKind.Left, JoinKind.Semi, JoinKind.Anti];
 
@@ -72,7 +72,7 @@ public partial class MergeJoinTests
     internal static List<string> Same(LogicalPlan plan, IBatchSource[] sources, int merged, EngineOptions? options = null, bool ordered = true, int[]? leansOn = null)
     {
         options ??= s_small;
-        List<string> hashed = Rows(plan, sources, options with { Merge = false }, 0, []), got = Rows(plan, sources, options with { Merge = true }, merged, leansOn);
+        List<string> hashed = Rows(plan, sources, options with { Merge = false, Group = false }, 0, []), got = Rows(plan, sources, options with { Merge = true }, merged, leansOn);
         List<string> rows = [.. got];
         if (!ordered)
         {
@@ -411,14 +411,15 @@ public partial class MergeJoinTests
         Assert.NotEmpty(Same(Join(left, Scan(1), ["I"], JoinKind.Semi), sources, merged: 1, leansOn: [0, 1]));
     }
 
-    /// <summary>Merging is asked for: left to the engine, or refused, every join is hashed and no table's order is leaned on.</summary>
+    /// <summary>Merging is the engine's to choose: left to it, or asked for, every join that can be is merged and the tables' orders leaned on; refused, every join is hashed and no order leaned on.</summary>
     [Theory]
-    [InlineData(null)]
-    [InlineData(false)]
-    public void NoJoinIsMerged_UnlessAskedFor(bool? merge)
+    [InlineData(null, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    public void EveryJoinThatCanBeIsMerged_UnlessRefused(bool? merge, int merged)
     {
         using Made made = new();
         IBatchSource[] sources = [made.Random(1, 200, 0.2, s_byI), made.Random(2, 200, 0.2, s_byI)];
-        foreach (JoinKind kind in s_kinds) Rows(Join(Scan(0), Scan(1), ["I"], kind), sources, s_small with { Merge = merge }, 0, []);
+        foreach (JoinKind kind in s_kinds) Rows(Join(Scan(0), Scan(1), ["I"], kind), sources, s_small with { Merge = merge }, merged, merged == 0 ? [] : [0, 1]);
     }
 }

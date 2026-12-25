@@ -283,6 +283,13 @@ let rec private smallestBreaking (facts: OrderFacts) (engine: IIrEngine) (plan: 
         | _ -> None)
     |> Option.defaultValue plan
 
+/// The plan's rows with every Sort of it run, to hold those of the plan without its redundant Sorts against: Inazuma,
+/// left to itself, leaves such Sorts out as the pass does, and would be held against itself.
+let private withEverySort (engine: IIrEngine) (plan: LogicalPlan) (sources: SourceBinding array) : ResultTable =
+    match engine with
+    | :? InazumaEngine -> InazumaEngine.RunEverySort(plan, sources)
+    | _ -> engine.Execute(plan, sources)
+
 let private holdsOn (engine: IIrEngine) (plan: LogicalPlan) =
     match check facts engine plan with
     | Holds _ -> ()
@@ -908,7 +915,7 @@ let ``The rows of generated plans are in their known order`` () =
                 if not results.IsEmpty then
                     for engine in Engines.all do
                         try
-                            let expected = engine.Execute(plan, sources)
+                            let expected = withEverySort engine plan sources
                             for label, after in results do
                                 let actual = engine.Execute(after, sources)
                                 if actual.Columns <> expected.Columns || not (sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows)) then
@@ -1025,7 +1032,7 @@ let ``A Shared plan loses its redundant Sort in every occurrence`` () =
         | _ -> Assert.Fail(name + ": the plan no longer reads the Shared plan twice:\n" + LogicalPlanOps.formatPlan after)
         Assert.True((KnownOrder.dropRedundantSorts true after = after), name + ": nothing more to take out")
         for engine in Engines.all do
-            let expected, actual = engine.Execute(plan, sources), engine.Execute(after, sources)
+            let expected, actual = withEverySort engine plan sources, engine.Execute(after, sources)
             Assert.Equal<string list>(expected.Columns, actual.Columns)
             Assert.True(sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows), engine.Name + ", " + name + ": other rows without the Sort:\n" + rowsText (normalizeRows actual.Rows))
 
@@ -1049,7 +1056,7 @@ let ``A Sort by the order two Sorts make together is redundant of stable sorts a
         Assert.True((KnownOrder.dropRedundantSorts stableSorts other = other))
     // The engines' sorts are stable: the rows are the same without the Sort.
     for engine in Engines.all do
-        let expected, actual = engine.Execute(both, sources), engine.Execute(two, sources)
+        let expected, actual = withEverySort engine both sources, engine.Execute(two, sources)
         Assert.True(sameRows (normalizeRows expected.Rows) (normalizeRows actual.Rows), engine.Name + ": other rows without the Sort:\n" + rowsText (normalizeRows actual.Rows))
 
 // ---- Beyond one batch: tables of several batches, morsels and threads ----
@@ -1226,6 +1233,10 @@ let ``Beyond one batch, a plan gives the same rows without its redundant Sort`` 
                   "Inazuma", onInazuma EngineOptions.Default tables
                   "Inazuma, one thread", onInazuma (EngineOptions(Threads = 1)) tables
                   "Inazuma, small morsels", onInazuma (EngineOptions(BlockRows = 256, MorselRows = 1024, RowsApart = 7, MostApart = 100)) tables
+                  // Left to itself the engine leaves the Sort out of both plans, and makes groups by leading keys as the rows come:
+                  // here it sorts, and hashes every grouping.
+                  "Inazuma, every Sort run", onInazuma (EngineOptions(Merge = Nullable false, Group = Nullable false)) tables
+                  "Inazuma, every Sort run, small morsels", onInazuma (EngineOptions(BlockRows = 256, MorselRows = 1024, RowsApart = 7, MostApart = 100, Merge = Nullable false, Group = Nullable false)) tables
                   if isJoin then
                       // The tables are below the rows at which a source is handed a join's tests of its own accord.
                       "Inazuma, the joins' tests handed to the source", onInazuma (EngineOptions(KeyTestRows = 50_000L)) tables
