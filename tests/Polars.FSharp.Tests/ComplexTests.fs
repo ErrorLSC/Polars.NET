@@ -287,9 +287,12 @@ type ``Complex Query Tests`` () =
         // lf1: [a]
         // lf2: [b]
         // lf3: [a]
-        let lf1 = LazyFrame.ScanCsv (new TempCsv "a\n1").Path
-        let lf2 = LazyFrame.ScanCsv (new TempCsv "b\n2").Path
-        let lf3 = LazyFrame.ScanCsv (new TempCsv "a\n3").Path
+        use csv1 = new TempCsv "a\n1"
+        use csv2 = new TempCsv "b\n2"
+        use csv3 = new TempCsv "a\n3"
+        let lf1 = LazyFrame.ScanCsv csv1.Path
+        let lf2 = LazyFrame.ScanCsv csv2.Path
+        let lf3 = LazyFrame.ScanCsv csv3.Path
 
         // Horizontal: [a, b]
         let dfHorz =

@@ -15,7 +15,7 @@ namespace Polars.Config.Tests;
 /// allocations) and still sorts. The native memory of Polars.NET's own data (its buffer pool) is mirrored into the
 /// engine's accounting, which counts only its own allocations: frames built here and batches of managed readers count too.
 /// </summary>
-public class OutOfCoreTests
+public class OutOfCoreTests : IClassFixture<OutOfCoreTests.Spill>
 {
     private sealed record Row(long id, int x);
 
@@ -87,22 +87,25 @@ public class OutOfCoreTests
     /// The spill directory of this test process: one for the process, kept to its end (Polars makes its per-process
     /// directory under it on the first spill and keeps using that: a directory changed or removed later makes spills fail).
     /// </summary>
-    private static readonly string SpillDir = SpillDirectory();
+    // One directory for all the class's tests (the engine keeps to the one it first spilled into): made before the first, gone
+    // after the last.
+    private static readonly string SpillDir = Path.Combine(Path.GetTempPath(), $"polars-ooc-{Path.GetRandomFileName()}");
 
-    private static string SpillDirectory()
+    /// <summary>The spill directory, for as long as the class's tests run.</summary>
+    public sealed class Spill : IDisposable
     {
-        string dir = Directory.CreateTempSubdirectory("polars-ooc-").FullName;
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        public Spill() => Directory.CreateDirectory(SpillDir);
+
+        public void Dispose()
         {
             try
             {
-                Directory.Delete(dir, recursive: true);
+                Directory.Delete(SpillDir, recursive: true);
             }
             catch (IOException)
             {
             }
-        };
-        return dir;
+        }
     }
 
     /// <summary>Runs <paramref name="query"/> with every allocation counted against a zero budget (as Python Polars' own spill

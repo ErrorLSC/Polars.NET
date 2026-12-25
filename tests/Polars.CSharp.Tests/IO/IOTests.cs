@@ -987,7 +987,7 @@ public class IoTests
 2,Banana,3.7,2023-05-20
 3,Cherry,,2023-10-10";
 
-        string filePath = Path.GetTempFileName() + ".csv";
+        string filePath = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".csv"); // (GetTempFileName would leave its own empty file beside this one)
         File.WriteAllText(filePath, csvContent);
 
         try
@@ -1014,7 +1014,7 @@ public class IoTests
     public void Test_ScanCsv_With_Explicit_Schema()
     {
         string csvContent = "val\n100\n200";
-        string filePath = Path.GetTempFileName() + ".csv";
+        string filePath = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".csv"); // (GetTempFileName would leave its own empty file beside this one)
         File.WriteAllText(filePath, csvContent);
 
         try

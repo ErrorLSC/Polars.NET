@@ -98,7 +98,15 @@ public sealed class IcebergMetadataTests
         // Given the file, it reads.
         Assert.Equal(2, MetadataFiles.Load(IcebergCorpus.Storage("py_v2"), IcebergCorpus.MetadataFile("py_v2")).Metadata.FormatVersion);
         // No metadata at all.
-        Assert.Throws<IcebergTableNotFoundException>(() => MetadataFiles.Load(new LocalFileSystem(Directory.CreateTempSubdirectory().FullName)));
+        DirectoryInfo empty = Directory.CreateTempSubdirectory("iceberg-none-");
+        try
+        {
+            Assert.Throws<IcebergTableNotFoundException>(() => MetadataFiles.Load(new LocalFileSystem(empty.FullName)));
+        }
+        finally
+        {
+            empty.Delete(recursive: true);
+        }
     }
 
     [Fact]

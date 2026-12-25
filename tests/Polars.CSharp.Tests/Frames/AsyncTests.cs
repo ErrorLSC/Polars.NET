@@ -15,7 +15,8 @@ public class AsyncTests
         Assert.Equal(2, df.Width);
 
         // Filter(val > 15) -> Select(id)
-        using var lf = LazyFrame.ScanCsv(new DisposableFile("id,val\n1,10\n2,20\n3,30",".csv").Path);
+        using var scanned = new DisposableFile("id,val\n1,10\n2,20\n3,30", ".csv");
+        using var lf = LazyFrame.ScanCsv(scanned.Path);
         
         var query = lf
             .Filter(Pl.Col("val") > 15)
