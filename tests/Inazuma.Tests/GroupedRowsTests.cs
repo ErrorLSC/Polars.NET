@@ -68,18 +68,21 @@ public sealed class GroupedRowsTests
     /// under other names, one twice at times), with aggregates of every kind: the groups made as the rows come are the hashed
     /// grouping's, in its order where the plan keeps one, however few groups are handed on at a time (so that most groups end where
     /// one lot does, and many go on over the end of a batch), whether blocks are cut where their groups start (every block, those of
-    /// some rows a group, or hardly any), whatever the threads; and they are made so.
+    /// some rows a group, or hardly any), whatever the threads and however many items of rows they group ahead of the reader (with one
+    /// thread too, which then groups them all itself); and they are made so. Some tables are long enough for groups that no item
+    /// holds: both ways are gone, the items' and the reading thread's alone.
     /// </summary>
     [Fact]
     public void GroupsMadeAsTheRowsCome_AreWhatTheHashedGroupingGives()
     {
         var (from, to) = Environment.GetEnvironmentVariable("INAZUMA_GROUP_ROUNDS")?.Split('-') is [var a, var b] ? (int.Parse(a), int.Parse(b)) : (0, 200);
         long groups = 0;
+        GroupingWatch watch = new();
         for (int round = from; round < to; round++)
         {
             Random random = new(55000000 + round);
             string[] order = s_orders[random.Next(s_orders.Length)];
-            int[] sizes = [0, 1, 2, 64, 65, 200, 300];
+            int[] sizes = [0, 1, 2, 64, 65, 200, 300, 1500];
             using Made made = new();
             MemoryBatchSource source = made.Random(random.Next(), sizes[random.Next(sizes.Length)], random.Next(3) * 0.2, [.. order.Select(k => (k, new SortKey(random.Next(3) == 0, random.Next(2) == 0)))]);
             try
@@ -115,7 +118,7 @@ public sealed class GroupedRowsTests
                 if (!joined && random.Next(3) == 0) plan = LogicalOptimizer.optimizeComplete(false, false, [SourceBinding.NewTable(source)], plan);
                 int block = 64 << random.Next(3);
                 EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(3) switch { 0 => 1, 1 => 7, _ => 65536 },
-                    GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 }, RunRows: random.Next(3) switch { 0 => 1, 1 => 8, _ => 128 });
+                    GroupRows: random.Next(3) switch { 0 => 1, 1 => 2, _ => 64 }, RunRows: random.Next(3) switch { 0 => 1, 1 => 8, _ => 128 }, GroupAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }) { Watch = watch };
                 groups += Same(plan, [source], options, 1, ordered, [0]).Count;
             }
             catch (Exception e) when (e is not Xunit.Sdk.XunitException)
@@ -127,7 +130,9 @@ public sealed class GroupedRowsTests
                 throw new Xunit.Sdk.XunitException($"round {round}: {e.Message}");
             }
         }
-        if (to - from >= 200) Assert.True(groups > 1500, $"only {groups} groups were compared");
+        if (to - from < 200) return;
+        Assert.True(groups > 1500, $"only {groups} groups were compared");
+        Assert.True(watch.Items >= (to - from) / 2 && watch.Alone >= (to - from) / 50, $"only {watch.Items} items of rows were grouped, and {watch.Alone} groups were too long for one");
     }
 
     /// <summary>
@@ -429,6 +434,10 @@ public sealed class GroupedRowsTests
         {
             List<string> hashed = Read(new(BlockRows: 64, Threads: 1, Group: false), 0), got = Read(new(BlockRows: 64, Threads: 1, Group: true, GroupRows: 2, RunRows: runRows), 1);
             Assert.Equal(hashed, got);
+            // The same of items of a batch or two, grouped by any thread: a table of each, of whichever kind.
+            GroupingWatch watch = new();
+            Assert.Equal(hashed, Read(new(BlockRows: 64, Threads: 5, BatchRows: 2, Group: true, GroupRows: 2, RunRows: runRows) { Watch = watch }, 1));
+            Assert.True(watch.Items >= 3, $"{watch.Items} items");
             Assert.Equal(groups, got.Count);
             // Every row is in one group, and the rows of a group stand together: its sum is of neighbouring powers of two.
             Assert.Equal((1L << all.Length) - 1, got.Sum(static row => long.Parse(row.Split('|')[2])));
@@ -672,6 +681,17 @@ public sealed class GroupedRowsRunTests
         PlanTests.GroupBy(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), rows.Schema), [("k", Col("k"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("v"))), ("m", PlanTests.Agg(AggKind.Max, Col("v")))], inOrder: false),
         ("groups", PlanTests.Agg(AggKind.Len, null)), ("n", PlanTests.Agg(AggKind.Sum, Col("n"))), ("s", PlanTests.Agg(AggKind.Sum, Col("s"))), ("m", PlanTests.Agg(AggKind.Sum, Col("m"))));
 
+    // What such a grouping may hold. A lot of groups and what it grows by (a block's more), with what a table of that many keeps for
+    // each: for the morsels in flight and the one being made. With threads, the items ahead, one being cut and one read: each the
+    // rows of whole batches up to two morsels' rows and of one batch more (a batch of the input is a morsel of the source's, or what
+    // was put together of smaller pieces: half a batch more than a batch at most, and a block), as so many groups, and those batches.
+    private static long Bound(int threads)
+    {
+        long lots = (2L * threads + 2) * (s_grouping.GroupRows + s_grouping.BlockRows) * 256;
+        long batch = Math.Max(s_grouping.MorselRows, 3L * s_grouping.BatchRows / 2) + s_grouping.BlockRows, item = Math.Max(2L * s_grouping.MorselRows, batch) + batch;
+        return lots + (threads == 1 ? 4L * GeneratedRows.BatchRows * 2 * sizeof(long) : (threads + 2) * item * (256 + 2 * sizeof(long)));
+    }
+
     private static (long Held, List<object?[]> Rows) Run(GeneratedRows rows, EngineOptions options, int grouped)
     {
         CompiledQuery query = CompiledQuery.Create(Summed(rows), [SourceBinding.NewTable(rows)], options);
@@ -685,8 +705,9 @@ public sealed class GroupedRowsRunTests
 
     /// <summary>
     /// A grouping of a table that comes in the order of its key, done as the rows come, holds neither the rows nor the groups: 8
-    /// million rows of as many groups, 128 MB made and read, with no more held than some lots of groups and a few batches: a bound that
-    /// follows no table's rows, and that the rows read are many times; the same grouping hashed holds every group. On one thread and four, the keys checked or not.
+    /// million rows of as many groups, 128 MB made and read, with no more held than some lots of groups and a few batches, and with
+    /// threads the items they group ahead of the reader: a bound that follows no table's rows, and that the rows read are several
+    /// times; the same grouping hashed holds every group. On one thread and four, the keys checked or not.
     /// </summary>
     [Theory]
     [InlineData(8, 4, false)]
@@ -695,13 +716,11 @@ public sealed class GroupedRowsRunTests
     {
         long count = millions * 1_000_000L;
         GeneratedRows rows = new("rows", count, perKey: 1, checks: checks);
-        // A lot of groups and what it grows by (a block's more), with what a table of that many keeps for each: for the morsels in
-        // flight and the one being made; and the batches at hand.
-        long bound = (2L * threads + 2) * (s_grouping.GroupRows + s_grouping.BlockRows) * 256 + 4L * GeneratedRows.BatchRows * 2 * sizeof(long);
+        long bound = Bound(threads);
         var (held, result) = Run(rows, s_grouping with { Threads = threads, Group = true }, 1);
         Assert.Equal($"{count}|{count}|{count * (count - 1) / 2}|{count * (count - 1) / 2}", string.Join("|", result.Single()));
         Assert.InRange(held, 1, bound);
-        Assert.True(rows.Made >= 6 * bound, $"{rows.Made} bytes were read, against {bound} to be held at most");
+        Assert.True(rows.Made >= 3 * bound, $"{rows.Made} bytes were read, against {bound} to be held at most");
         if (millions < 8) return;
         // Hashed, a quarter of the rows hold more than all of them do here: every group is kept, with its key and its states.
         GeneratedRows fewer = new("rows", count / 4, perKey: 1);
@@ -780,6 +799,99 @@ public sealed class GroupedRowsRunTests
         Assert.Equal(before, Kaminari.Sazanami.Arrow.Interop.NativeMemoryOwner.Live);
         // (The tables of groups are no arrays of a batch: the ledger of all native memory tells of them.)
         Assert.Equal(bytes, Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes);
+    }
+
+    /// <summary>
+    /// What is left when the threads group items of rows and the query stops in the middle of them: cancelled while an item is being
+    /// begun (the items begun after it do nothing, those at work stop at their next block, and the read fails as cancelled, as every
+    /// later one); an item that fails (the read fails with its failure, and every later one); a reader that needs a few groups only
+    /// (few items are ever cut). Nothing stays allocated: not the batches the items hold, nor their tables, nor the lots made and never read.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 0, false)]
+    [InlineData(5, 0, true)]
+    [InlineData(1, 4, false)]
+    [InlineData(2, 8, true)]
+    public void ItemsOfAGroupingStoppedOnTheWay_LeaveNothing(int threads, int ahead, bool async)
+    {
+        long before = Kaminari.Sazanami.Arrow.Interop.NativeMemoryOwner.Live, bytes = Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes;
+        using (MergeJoinTests.Made made = new())
+        {
+            MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 30_000).Select(static i => R(i / 2, i, $"a text of the row {i}, too long for a view", $"v{i % 3}", (short)(i % 100)))], 512, s_byI);
+            LogicalPlan plan = PlanTests.GroupBy(Scan(0), [("I", Col("I"))],
+                [("n", PlanTests.Agg(AggKind.Len, null)), ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("most", PlanTests.Agg(AggKind.Max, Col("T"))), ("d", PlanTests.Agg(AggKind.Count, Col("V"), distinct: true))], inOrder: true);
+            EngineOptions options = new(BlockRows: 64, MorselRows: 256, BatchRows: 512, Threads: threads, Group: true, GroupRows: 100, GroupAhead: ahead);
+
+            // Cancelled by the sixth item as it is begun, on whichever thread that is.
+            using CancellationTokenSource cancelled = new();
+            int begun = 0;
+            GroupingWatch stopping = new() { Item = () => { if (Interlocked.Increment(ref begun) == 6) cancelled.Cancel(); } };
+            using (IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options with { Watch = stopping }).Execute())
+            {
+                Assert.ThrowsAny<OperationCanceledException>(() =>
+                {
+                    while (Read(stream, async, cancelled.Token) is { } batch) batch.Dispose();
+                });
+                Assert.ThrowsAny<OperationCanceledException>(() => Read(stream, !async));
+            }
+            Assert.InRange(stopping.Items, 6, 6 + 2 * Math.Max(ahead, threads));
+
+            // The ninth item fails as it is begun: the groups of the items before it may have been given, never those after it.
+            int failing = 0;
+            GroupingWatch failed = new() { Item = () => { if (Interlocked.Increment(ref failing) == 9) throw new InvalidOperationException("the ninth item"); } };
+            using (IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options with { Watch = failed }).Execute())
+            {
+                long groups = 0;
+                InvalidOperationException thrown = Assert.Throws<InvalidOperationException>(() =>
+                {
+                    while (Read(stream, async) is { } batch)
+                    {
+                        using (batch) groups += batch.Length;
+                    }
+                });
+                Assert.Equal("the ninth item", thrown.Message);
+                // (An item is a batch of 512 rows, or the rest of one with the next one's first rows: 256 groups each.)
+                Assert.InRange(groups, 0, 8 * 257);
+                Assert.Equal("the ninth item", Assert.Throws<InvalidOperationException>(() => Read(stream, !async)).Message);
+            }
+
+            // The first groups alone: the items are cut as their groups are asked for, a few ahead.
+            GroupingWatch few = new();
+            using (IBatchStream stream = CompiledQuery.Create(LogicalPlan.NewLimit(plan, 0, 300), [SourceBinding.NewTable(source)], options with { Watch = few }).Execute())
+            {
+                long groups = 0;
+                while (Read(stream, async) is { } batch)
+                {
+                    using (batch) groups += batch.Length;
+                }
+                Assert.Equal(300, groups);
+            }
+            Assert.InRange(few.Items, 2, 4 + 2 * Math.Max(ahead, threads));
+        }
+        Assert.Equal(before, Kaminari.Sazanami.Arrow.Interop.NativeMemoryOwner.Live);
+        Assert.Equal(bytes, Kaminari.Sazanami.Buffers.NativeMemoryLedger.Bytes);
+
+        static RecordBatch? Read(IBatchStream stream, bool async, CancellationToken cancellationToken = default) =>
+            async ? stream.ReadNextRecordBatchAsync(cancellationToken).AsTask().GetAwaiter().GetResult() : stream.ReadNextRecordBatch(cancellationToken);
+    }
+
+    /// <summary>
+    /// A group of millions of rows between groups of one holds no more than they do: the reading thread groups it batch by batch, and no
+    /// item ever holds more than a few batches, whatever the threads.
+    /// </summary>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(1)]
+    public void AGroupOfMillionsOfRows_HoldsNoMoreThanShortOnes(int threads)
+    {
+        const long Count = 8_000_000;
+        GroupingWatch watch = new();
+        GeneratedRows rows = new("rows", Count, perKey: 1, run: 4_000_000);
+        var (held, result) = Run(rows, s_grouping with { Threads = threads, Group = true, Watch = watch }, 1);
+        Assert.Equal($"{Count - 4_000_000 + 1}|{Count}|{Count * (Count - 1) / 2}", string.Join("|", result.Single()[..3]));
+        Assert.InRange(held, 1, Bound(threads));
+        Assert.True(rows.Made >= 3 * Bound(threads), $"{rows.Made} bytes were read, against {Bound(threads)} to be held at most");
+        if (threads > 1) Assert.Equal(1, watch.Alone);
     }
 
     /// <summary>A lot of no groups is none.</summary>

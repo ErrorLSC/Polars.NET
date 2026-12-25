@@ -542,6 +542,84 @@ public class MergePairsTests
         Assert.Equal(2, both.RunEnd(2, both, 0));
     }
 
+    /// <summary>
+    /// A run that goes on past the first rows, which are compared one by one, is followed by the pairs of neighbouring rows, some at a
+    /// time and then many: it ends where rows compared one by one say it does, for runs of every length around the sizes of those
+    /// steps, from its first row and from any row inside it, by a row of the batch itself or by the last one of the batch before;
+    /// with strings short and long, doubles (a zero of either sign, NaNs of two payloads), nulls, two keys, and in slices.
+    /// </summary>
+    [Theory]
+    [InlineData("string")]
+    [InlineData("double")]
+    [InlineData("int64")]
+    [InlineData("two")]
+    public void RunEnd_OfARunThatGoesOn_IsWhereRowsComparedOneByOneSayItEnds(string kind)
+    {
+        Random random = new(20261226);
+        int[] lengths = [1, 2, 7, 8, 9, 10, 63, 64, 65, 71, 72, 73, 74, 135, 136, 327, 328, 329, 330, 1351, 1352, 1353, 4096, 5447, 5448, 5449, 9545, 12000];
+        int[] runs = [.. lengths.OrderBy(_ => random.Next()), .. lengths.OrderBy(_ => random.Next())];
+        List<object?> first = [], second = [];
+        for (int g = 0; g < runs.Length; g++)
+        {
+            for (int i = 0; i < runs[g]; i++)
+            {
+                // Values that tie where they are one key: a zero with its sign or without, one NaN with another, a null with a null.
+                first.Add(kind switch
+                {
+                    "string" => g % 7 == 3 ? null : g % 2 == 0 ? $"k{g}" : $"a key of the run {g}, longer than twelve bytes",
+                    "double" => g % 7 == 3 ? null : g % 5 == 1 ? (i % 2 == 0 ? 0.0 : -0.0) : g % 5 == 2 ? (i % 2 == 0 ? double.NaN : BitConverter.UInt64BitsToDouble(0x7FF8_0000_0000_0001)) : g + 0.5,
+                    "int64" => g % 7 == 3 ? null : (long)g,
+                    _ => g / 2,
+                });
+                second.Add(g % 2 == 0 ? null : $"the second key of the run {g}");
+            }
+        }
+        string type = kind == "two" ? "int32" : kind;
+        using IArrowArray whole = Build(type, [.. first]), others = Build("string", [.. second]);
+        foreach (int offset in (int[])[0, 5])
+        {
+            // (A slice shares its buffers: none is disposed but the whole.)
+            IArrowArray sliced = ArrowArrayFactory.Slice(whole, offset, whole.Length - offset), slicedOthers = ArrowArrayFactory.Slice(others, offset, whole.Length - offset);
+            MergeKeys keys = kind == "two" ? new([sliced, slicedOthers]) : new([sliced]);
+            Assert.Equal(0, keys.Width);
+            int at = -offset, checkedRuns = 0;
+            foreach (int length in runs)
+            {
+                int start = Math.Max(0, at), end = at + length;
+                at = end;
+                if (end <= 0) continue;
+                int[] froms = [start, Math.Min(end - 1, start + 1), Math.Min(end - 1, start + 7), Math.Min(end - 1, start + 8), Math.Min(end - 1, start + 72), random.Next(start, end), end - 1];
+                foreach (int from in froms)
+                {
+                    Assert.Equal(Slowly(keys, from, keys, from), keys.RunEnd(from, keys, from));
+                    Assert.Equal(end, keys.RunEnd(from, keys, start));
+                }
+                // Past its end by its own key: there at once; and the rows of the run after it by its last row: none.
+                if (end < keys.Length) Assert.Equal((end, end), (keys.RunEnd(end, keys, start), keys.RunEnd(end, keys, end - 1)));
+                checkedRuns++;
+
+                // The same run as the first rows of a batch of its own, by the last row of the one before it.
+                if (start == 0 || length < 9) continue;
+                IArrowArray head = ArrowArrayFactory.Slice(sliced, start - 1, 1), headOthers = ArrowArrayFactory.Slice(slicedOthers, start - 1, 1);
+                IArrowArray rest = ArrowArrayFactory.Slice(sliced, start, keys.Length - start), restOthers = ArrowArrayFactory.Slice(slicedOthers, start, keys.Length - start);
+                IArrowArray tail = ArrowArrayFactory.Slice(sliced, start, length), tailOthers = ArrowArrayFactory.Slice(slicedOthers, start, length);
+                MergeKeys above = kind == "two" ? new([head, headOthers]) : new([head]), next = kind == "two" ? new([rest, restOthers]) : new([rest]), only = kind == "two" ? new([tail, tailOthers]) : new([tail]);
+                Assert.Equal(0, next.EqualPrefix(above, 0));
+                Assert.Equal(length, next.EqualPrefix(keys, start));
+                // To the very end of a batch: every row has the key.
+                Assert.Equal(length, only.EqualPrefix(keys, end - 1));
+            }
+            Assert.True(checkedRuns >= runs.Length - 1);
+        }
+
+        static int Slowly(MergeKeys keys, int from, MergeKeys run, int row)
+        {
+            int n = from;
+            while (n < keys.Length && keys.Ties(n, run, row)) n++;
+            return n;
+        }
+    }
+
     [Fact]
     public void WhatCannotBeMerged_IsRefusedByName()
     {

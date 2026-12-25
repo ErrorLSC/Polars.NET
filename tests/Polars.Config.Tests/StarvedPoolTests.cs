@@ -81,6 +81,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "linq method over groups, a batch in parts",
         "managed engine, files joined by their keys", "managed engine, files joined by their keys beside a filter",
         "managed engine, a sorted file read with its order checked", "managed engine, sorted files merged by their keys", "managed engine, a sorted file grouped as its rows come",
+        "managed engine, a sorted file grouped as its rows come, a group over many batches",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -411,18 +412,18 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     }
 
     // Rows of increasing ids and a few strings.
-    private static RecordBatch SortedIds(int rows)
+    private static RecordBatch SortedIds(int rows, Func<int, int>? id = null)
     {
         var ids = new Int64Array.Builder();
         var names = new StringArray.Builder();
         for (int i = 0; i < rows; i++)
         {
-            ids.Append(i);
+            ids.Append(id is null ? i : id(i));
             names.Append($"name {i % 100}");
         }
-        Int64Array id = ids.Build();
+        Int64Array column = ids.Build();
         StringArray name = names.Build();
-        return new RecordBatch(new Schema([new Apache.Arrow.Field("id", id.Data.DataType, false), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [id, name], rows);
+        return new RecordBatch(new Schema([new Apache.Arrow.Field("id", column.Data.DataType, false), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [column, name], rows);
     }
 
     /// <summary>
@@ -1156,26 +1157,33 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 };
             }
             case "managed engine, a sorted file grouped as its rows come":
+            case "managed engine, a sorted file grouped as its rows come, a group over many batches":
             {
                 // A grouping of a file sorted by its key, done as the rows come: the input is a query of its own, read by the thread
                 // that groups as it needs rows, the order of the keys checked; a filter the file is not handed gives the input a
-                // step, so that its stage forks work too, as the stage that reads the groups does.
-                Directory.CreateDirectory(At("grouped"));
-                Written(Path.Combine("grouped", "rows.parquet"), path =>
+                // step, so that its stage forks work too, as the stage that reads the groups does. The grouping forks its rows as
+                // items, cut where a group ends, for whichever thread is free: here none is, and the reading thread groups each as it
+                // comes to it. Where a quarter of the rows have one key, that group is too long for an item, and the reading thread
+                // takes the items before it and then groups it batch by batch.
+                bool lasting = call.EndsWith("many batches");
+                string directory = lasting ? "grouped-long" : "grouped";
+                Directory.CreateDirectory(At(directory));
+                Written(Path.Combine(directory, "rows.parquet"), path =>
                 {
-                    using RecordBatch ids = SortedIds(160_000);
+                    using RecordBatch ids = lasting ? SortedIds(160_000, static i => i < 60_000 ? i : i < 100_000 ? 60_000 : i) : SortedIds(160_000);
                     ParquetWriter.Write(path, ids.Schema, [ids], new ParquetWriteOptions { RowGroupRows = 20_000, SortingColumns = [new ParquetSortingColumn("id")] });
                 });
                 return () =>
                 {
-                    using ParquetDataset rows = ParquetDataset.Open(At("grouped"));
+                    using ParquetDataset rows = ParquetDataset.Open(At(directory));
                     Unfiltered file = new(new("rows", rows, DeclaredOrder.Check));
                     // True of every row; the file's reader is not handed it.
                     ScalarExpr kept = ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))), ScalarExpr.NewColumn("id"));
                     LogicalPlan input = LogicalPlan.NewFilter(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), file.Schema), kept);
                     LogicalPlan plan = LogicalPlan.NewGroupBy(input, ListModule.OfSeq([ScalarExpr.NewColumn("id")]),
                         ListModule.OfSeq([Tuple.Create("n", ScalarExpr.NewAggregation(AggKind.Len, Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.None, false))]), Microsoft.FSharp.Core.FSharpOption<ScalarExpr>.None, false);
-                    CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(file)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Group: true, GroupRows: 2048));
+                    GroupingWatch watch = new();
+                    CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(file)], new EngineOptions(BatchRows: 1000, Threads: 4, MorselRows: 2048, Group: true, GroupRows: 2048) { Watch = watch });
                     Assert.Equal(1, query.Grouped);
                     Assert.Equal([0], query.LeansOn);
                     using IBatchStream stream = query.Execute();
@@ -1184,7 +1192,10 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     {
                         using (batch) count += batch.Length;
                     }
-                    Assert.Equal(160_000, count);
+                    Assert.Equal(lasting ? 120_001 : 160_000, count);
+                    // No path of one thread alone: the rows were forked as items, and the long group left to the reading thread.
+                    Assert.True(watch.Items >= 20, $"{watch.Items} items");
+                    Assert.Equal(lasting ? 1 : 0, watch.Alone);
                 };
             }
             case "ordered maps, stopped early":
