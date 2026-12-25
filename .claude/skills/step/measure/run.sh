@@ -59,6 +59,8 @@ work=${INAZUMA_BENCH:-$HOME/.cache/seseragi/inazuma-bench}
 python=${BENCH_PYTHON:-$HOME/.cache/seseragi/polars22-venv/bin/python}
 export TPCH_DATA=${TPCH_DATA:-$repo/Polars.Benchmarks/Data/tpch-sf1}
 mkdir -p "$work/data" "$work/src"
+# What dotnet and its build nodes leave in the temporary directory goes with this run.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bench.XXXXXX"); trap 'rm -rf "${scratch:?}"' EXIT; export TMPDIR="$scratch" MSBUILDDISABLENODEREUSE=1
 aot=aot${ISA:+-$ISA}
 limited() { systemd-run --user --scope -q -p MemoryMax="${MEM:-12G}" -p MemorySwapMax=0 "$@"; }
 pin=(); [ -n "${CPUS:-}" ] && pin=(taskset -c "$CPUS")
@@ -87,9 +89,12 @@ case "$command" in
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
         # grp, mjs: the samples from when its tables are held on (the harness says when), not after a time that fits no table
         from=(-D 4500); if [ "${1:-}" = grp ] || [ "${1:-}" = mjs ]; then rm -f "$work/perf.ctl"; mkfifo "$work/perf.ctl"; export PERF_CTL="$work/perf.ctl"; from=(-D -1 --control="fifo:$work/perf.ctl"); fi
-        limited env T="${T:-1}" SECS="${SECS:-6}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
+        # (TMPDIR as perf knows it: the runtime writes its map of the JIT's code where TMPDIR says, perf reads /tmp.)
+        limited env TMPDIR=/tmp T="${T:-1}" SECS="${SECS:-6}" DOTNET_PerfMapEnabled=1 DOTNET_EnableWriteXorExecute=0 timeout 2m "${pin[@]}" \
             perf record -q -F 1000 "${from[@]}" -o "$work/perf.data" "${run[@]}" "$work/data" "$@"
-        perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220 ;;
+        perf report -i "$work/perf.data" --no-children --percent-limit 1 2>/dev/null | sed '/^#/d;/^$/d' | cut -c1-220
+        # (The runtime writes its map for perf to /tmp itself: those of processes that are gone.)
+        for map in /tmp/perf-*.map /tmp/jit-*.dump; do pid=${map##*-}; pid=${pid%%.*}; [ -e "$map" ] && [ ! -d "/proc/$pid" ] && rm -f "$map"; done ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;

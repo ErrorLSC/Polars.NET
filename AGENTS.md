@@ -77,6 +77,12 @@ systemd-run --user --scope -q -p MemoryMax=8G -p CPUQuota=800% \
 systemd-run --user --scope -q -p MemoryMax=8G timeout 30m dotnet <tool.dll> <args>
 ```
 
+`scripts/limited.sh [-m <memory>] [-c <quota>|none] <time> <command>...` is the same with a temporary directory of its own,
+removed when the command ends: every `dotnet` invocation leaves a directory in the temporary directory, and its build
+nodes sockets and pipes. Prefer it for one-off builds and test runs. The tests keep to a directory of their own there too
+(`Polars.TestSupport/TempRoot`), and a run fails when a test leaves a file in it: a test that makes a temporary file or
+directory deletes it, also when it fails (`using` a holder, or try / finally).
+
 Local Release builds link the native library with thin LTO (Cargo profile `release-local`, a few minutes); released
 binaries are fat-LTO builds from CI. A performance measurement builds with `-p:RustProfile=release` (fat LTO, as
 shipped) and checks the library it loads (`md5sum bin/Release/*/libnative_shim.so native_shim/target/release/libnative_shim.so`):

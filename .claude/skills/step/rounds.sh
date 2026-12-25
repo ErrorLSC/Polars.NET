@@ -7,6 +7,8 @@
 set -u
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 total=${1:-20000}; each=$((total / 8)); logs=$(mktemp -d)
+# What dotnet and its build nodes leave in the temporary directory goes with this run (the tests keep to one of their own in it).
+mkdir "$logs/tmp"; export TMPDIR="$logs/tmp" MSBUILDDISABLENODEREUSE=1
 systemd-run --user --scope -q -p MemoryMax=10G -p CPUQuota=1200% timeout 10m dotnet build "$repo/tests/Inazuma.Tests/Inazuma.Tests.csproj" -c Debug -v q -nologo > "$logs/build.txt" 2>&1 || { tail -20 "$logs/build.txt"; exit 1; }
 for i in 0 1 2 3 4 5 6 7; do
     INAZUMA_ROUNDS=$((i * each))-$(((i + 1) * each)) systemd-run --user --scope -q -p MemoryMax=4G -p CPUQuota=180% timeout 12m dotnet test "$repo/tests/Inazuma.Tests/Inazuma.Tests.csproj" \
@@ -32,5 +34,6 @@ for o in 0 1; do
     echo "${others[$o]%%:*}, rounds 0-8000: ${line:-NO RESULT (killed by a limit?)}"
     case "$line" in *"Passed!"*) ;; *) failed=1; grep -E "Error Message" -A12 "$logs/other-$o.txt" | head -40 ;; esac
 done
+rm -rf "${logs:?}/tmp"
 [ $failed = 0 ] && rm -rf "$logs" || echo "logs in $logs"
 exit $failed

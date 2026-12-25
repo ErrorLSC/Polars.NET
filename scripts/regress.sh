@@ -63,6 +63,12 @@ done
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 logs=${REGRESS_LOG_DIR:-${TMPDIR:-/tmp}/polars-regress}
+# A temporary directory of its own for everything it runs, removed when it ends: every dotnet invocation leaves a directory
+# there, its build nodes sockets and pipes (no nodes are kept for the next build: they would hold sockets in a directory
+# that is gone), and a test run that a limit killed its own (the tests keep to one there: Polars.TestSupport/TempRoot).
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/regress.XXXXXX") || exit 1
+trap 'rm -rf "${scratch:?}"' EXIT
+export TMPDIR=$scratch MSBUILDDISABLENODEREUSE=1
 mkdir -p "$logs"
 rm -rf "$logs/status" "$logs/trx"
 rm -f "$logs"/*.log "$logs"/*.txt
