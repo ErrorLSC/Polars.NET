@@ -297,7 +297,11 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
         _sharedAt is not null && _sharedAt.TryGetValue((nint)pointer, out int at) && _buffers[at].Length >= length ? at : -1;
 
     /// <summary>The view of <paramref name="value"/> if it is stored in buffer <paramref name="buffer"/> at <paramref name="offset"/> (inline when short).</summary>
-    public static Int128 View(ReadOnlySpan<byte> value, int buffer, int offset)
+    public static Int128 View(ReadOnlySpan<byte> value, int buffer, int offset) => ViewOf(value, buffer, offset);
+
+    // The same within a loop over values (a call a value costs as much as the view).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Int128 ViewOf(ReadOnlySpan<byte> value, int buffer, int offset)
     {
         // Put together in registers: a view written in parts and read back whole waits for the writes (3-4 ns a value).
         int length = value.Length;
@@ -326,6 +330,30 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
             rest = 0;
         }
         return new Int128(rest, (uint)length | first << 32);
+    }
+
+    /// <summary>
+    /// The views of <paramref name="length"/> values that 32-bit offsets cut out of <paramref name="data"/>, which is their data
+    /// buffer 0: the bytes stay where they are, those of up to 12 are copied inline. A row <paramref name="valid"/> (empty: every
+    /// row) has no bit of gets the empty view, whatever its offsets say. Every view is written.
+    /// </summary>
+    /// <exception cref="InvalidDataException">A value's offsets lie outside the <paramref name="dataLength"/> bytes of the data.</exception>
+    public static void Views(int* offsets, byte* data, long dataLength, ReadOnlySpan<ulong> valid, int length, Int128* views)
+    {
+        for (int i = 0; i < length; i++)
+        {
+            if (!valid.IsEmpty && (valid[i >> 6] >> (i & 63) & 1) == 0)
+            {
+                views[i] = default;
+                continue;
+            }
+            int start = offsets[i], size = offsets[i + 1] - start;
+            if ((ulong)(uint)start + (uint)size > (ulong)dataLength) Outside(start, size, dataLength);
+            views[i] = ViewOf(new ReadOnlySpan<byte>(data + (uint)start, size), 0, start);
+        }
+
+        static void Outside(int offset, int length, long dataLength) =>
+            throw new InvalidDataException($"A value of {(uint)length} bytes at {(uint)offset} is outside its data buffer of {dataLength} bytes.");
     }
 
     public void Append(ReadOnlySpan<byte> value)

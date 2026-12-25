@@ -254,16 +254,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
     private static Int128* ToViews(int* offsets, BytesBuffer data, ReadOnlySpan<ulong> valid, int length, BlockScratch scratch)
     {
         Int128* views = scratch.RentPointer<Int128>(length);
-        for (int i = 0; i < length; i++)
-        {
-            if (!valid.IsEmpty && (valid[i >> 6] >> (i & 63) & 1) == 0)
-            {
-                views[i] = default;
-                continue;
-            }
-            int start = offsets[i];
-            views[i] = NativeBinaryViewBuilder.View(data.Slice(start, offsets[i + 1] - start), 0, start);
-        }
+        NativeBinaryViewBuilder.Views(offsets, data.Pointer, data.Length, valid, length, views);
         return views;
     }
 

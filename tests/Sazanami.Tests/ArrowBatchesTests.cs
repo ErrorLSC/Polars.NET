@@ -185,4 +185,108 @@ public class ArrowBatchesTests
         using RecordBatch none = ArrowBatches.SliceShared(new Schema([], null), [], 3, 4);
         Assert.Equal((0, 4), (none.ColumnCount, none.Length));
     }
+
+    // Strings with 32-bit offsets over buffers made here: offsets and bytes as given, a row null where `valid` says so.
+    private static ArrayData Offsets(IArrowType type, int[] offsets, byte[] bytes, bool[]? valid = null, ArrowBuffer? data = null)
+    {
+        int rows = offsets.Length - 1;
+        byte[] bits = new byte[(rows + 7) / 8];
+        for (int i = 0; i < rows; i++)
+        {
+            if (valid is null || valid[i]) bits[i >> 3] |= (byte)(1 << (i & 7));
+        }
+        byte[] starts = new byte[offsets.Length * sizeof(int)];
+        Buffer.BlockCopy(offsets, 0, starts, 0, starts.Length);
+        return new(type, rows, valid?.Count(static v => !v) ?? 0, 0, [valid is null ? ArrowBuffer.Empty : new ArrowBuffer(bits), new ArrowBuffer(starts), data ?? new ArrowBuffer(bytes)]);
+    }
+
+    /// <summary>
+    /// Any run of rows of strings with offsets as views of their own over the array's bytes: values of every length around the 12 a
+    /// view holds inline, empty ones and nulls, from arrays that start at any row; the nulls counted, and their views empty.
+    /// </summary>
+    [Fact]
+    public void ViewsShared_GivesTheRowsAsViews_OverTheArraysBytes()
+    {
+        Random random = new(7);
+        string?[] values = [.. Enumerable.Range(0, 300).Select(i => i % 11 == 3 ? null : string.Concat(Enumerable.Range(0, i % 31).Select(j => (char)('a' + (i + j) % 26))))];
+        StringArray.Builder builder = new();
+        foreach (string? value in values) builder.Append(value);
+        using StringArray whole = builder.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        using IArrowArray inner = ArrowBatches.SliceShared(whole, 13, 280);
+        foreach (IArrowArray array in (IArrowArray[])[whole, inner])
+        {
+            int first = array.Data.Offset;
+            foreach ((int start, int length) in ((int, int)[])[(0, array.Length), (0, 0), (array.Length, 0), (5, 64), (5, 65), (70, 1), (3, 129), .. Enumerable.Range(0, 40).Select(_ => random.Next(array.Length)).Select(s => (s, random.Next(array.Length - s + 1)))])
+            {
+                using StringViewArray views = (StringViewArray)ArrowBatches.ViewsShared(array, StringViewType.Default, start, length);
+                Assert.Equal((length, 0), (views.Length, views.Data.Offset));
+                string?[] expected = values[(first + start)..(first + start + length)];
+                Assert.Equal(expected, Enumerable.Range(0, length).Select(i => views.GetString(i)));
+                Assert.Equal(expected.Count(static v => v is null), views.Data.NullCount);
+                Assert.Equal(views.Data.NullCount == 0, views.Data.Buffers[0].IsEmpty);
+                ReadOnlySpan<Int128> made = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Int128>(views.Data.Buffers[1].Span);
+                for (int i = 0; i < length; i++)
+                {
+                    // A null or an empty value: the empty view. A short one: no bytes behind its own.
+                    if (expected[i] is not { Length: > 0 } value) Assert.Equal(default, made[i]);
+                    else if (value.Length < 12) Assert.Equal(default, made[i] >> (32 + 8 * value.Length));
+                }
+                if (length > 0) Assert.True(views.Data.Buffers[2].Memory.Equals(whole.Data.Buffers[2].Memory));
+                Assert.True(ArrowBatches.HoldsItsMemory(views.Data));
+            }
+        }
+    }
+
+    /// <summary>The views hold the array's bytes after the array went, and let go of them; a row that is null has the empty view whatever bytes its offsets name.</summary>
+    [Fact]
+    public void ViewsShared_HoldsTheBytes_AndLooksAtNoBytesOfANull()
+    {
+        byte[] text = "a value of the first row, then one of the third"u8.ToArray();
+        Counted counted = new(text.Length);
+        text.CopyTo(counted.Memory.Span);
+        ArrowBuffer owned = Kaminari.Sazanami.Arrow.Interop.NativeBatchExport.NewBuffer(counted);
+        // The second row is null over 26 bytes of the data (a writer may leave such); the fourth over offsets no data has.
+        BinaryArray array = new(Offsets(BinaryType.Default, [0, 24, 26, 47, 4000], text, [true, false, true, false], owned));
+        BinaryViewArray views = (BinaryViewArray)ArrowBatches.ViewsShared(array, BinaryViewType.Default, 0, 4);
+        array.Dispose();
+        Assert.False(counted.Freed);
+        Assert.Equal(2, views.NullCount);
+        Assert.Equal("a value of the first row", System.Text.Encoding.UTF8.GetString(views.GetBytes(0)));
+        Assert.Equal("then one of the third", System.Text.Encoding.UTF8.GetString(views.GetBytes(2)));
+        ReadOnlySpan<Int128> made = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Int128>(views.Data.Buffers[1].Span);
+        Assert.Equal((default(Int128), default(Int128)), (made[1], made[3]));
+        // Bits past the last row are clear, in whole words.
+        Assert.Equal([0b0101, 0, 0, 0, 0, 0, 0, 0], views.Data.Buffers[0].Span.ToArray());
+        views.Dispose();
+        Assert.True(counted.Freed);
+    }
+
+    /// <summary>Offsets that name bytes the data does not have, or run backwards, fail by name; so do other layouts, and nothing is made of them.</summary>
+    [Fact]
+    public void ViewsShared_RefusesWhatItCannotRead()
+    {
+        byte[] text = "twelve bytes"u8.ToArray();
+        using StringArray beyond = new(Offsets(StringType.Default, [0, 6, 13], text));
+        Assert.Contains("outside its data buffer of 12 bytes", Assert.Throws<InvalidDataException>(() => ArrowBatches.ViewsShared(beyond, StringViewType.Default, 0, 2)).Message);
+        using (IArrowArray first = ArrowBatches.ViewsShared(beyond, StringViewType.Default, 0, 1)) Assert.Equal("twelve", ((StringViewArray)first).GetString(0));
+        using StringArray backwards = new(Offsets(StringType.Default, [0, 8, 3], text));
+        Assert.Throws<InvalidDataException>(() => ArrowBatches.ViewsShared(backwards, StringViewType.Default, 0, 2));
+        using StringArray negative = new(Offsets(StringType.Default, [-4, 3], text));
+        Assert.Throws<InvalidDataException>(() => ArrowBatches.ViewsShared(negative, StringViewType.Default, 0, 1));
+        // An array that says more rows than it has offsets of.
+        using StringArray few = new(new ArrayData(StringType.Default, 5, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(new byte[12]), new ArrowBuffer(text)]));
+        Assert.Throws<ArgumentException>(() => ArrowBatches.ViewsShared(few, StringViewType.Default, 0, 5));
+        using (IArrowArray two = ArrowBatches.ViewsShared(few, StringViewType.Default, 0, 2)) Assert.Equal(2, two.Length);
+        // No rows: nothing is read, not even offsets an empty array may come without.
+        using StringArray empty = new(new ArrayData(StringType.Default, 0, 0, 0, [ArrowBuffer.Empty, ArrowBuffer.Empty, ArrowBuffer.Empty]));
+        using (IArrowArray none = ArrowBatches.ViewsShared(empty, StringViewType.Default, 0, 0)) Assert.Equal((0, 0), (none.Length, none.Data.NullCount));
+        using StringArray good = new(Offsets(StringType.Default, [0, 6, 12], text));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ArrowBatches.ViewsShared(good, StringViewType.Default, 1, 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ArrowBatches.ViewsShared(good, StringViewType.Default, -1, 1));
+        Assert.Throws<ArgumentException>(() => ArrowBatches.ViewsShared(good, StringType.Default, 0, 2));
+        using StringViewArray views = new StringViewArray.Builder().Append("v").Build();
+        Assert.Throws<ArgumentException>(() => ArrowBatches.ViewsShared(views, StringViewType.Default, 0, 1));
+        using LargeStringArray large = new(new ArrayData(LargeStringType.Default, 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(new byte[16]), new ArrowBuffer(text)]));
+        Assert.Throws<ArgumentException>(() => ArrowBatches.ViewsShared(large, StringViewType.Default, 0, 1));
+    }
 }

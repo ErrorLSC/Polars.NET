@@ -28,6 +28,7 @@ between Arrow types or a size estimate of your own.
 | A field below a struct column, down a path of names (a filter's argument) | `ArrowProjection.Below` |
 | A batch's first rows, without copying | `ArrowBatches.Head` |
 | Some rows of arrays as a batch of its own that shares their memory; whether such a slice keeps that memory alive | `ArrowBatches.SliceShared` / `ArrowBatches.HoldsItsMemory` |
+| Some rows of strings or binaries with 32-bit offsets as views over the same bytes (no value copied, any memory a slice can hold) | `ArrowBatches.ViewsShared` (the loop alone: `NativeBinaryViewBuilder.Views`) |
 
 ## Results and ownership
 
