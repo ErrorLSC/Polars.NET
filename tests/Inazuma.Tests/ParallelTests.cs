@@ -116,6 +116,64 @@ public sealed partial class PlanTests
         foreach (RecordBatch batch in batches) batch.Dispose();
     }
 
+    /// <summary>
+    /// A source of batches of fifty rows: its morsels are given to the threads many at a time, up to the rows of a morsel, never one
+    /// each; the rows of a scan and of a filter stay in order, groups come in the order of their first rows, sums and sorts are those
+    /// of one thread, and the row that fails first is the one named.
+    /// </summary>
+    [Fact]
+    public void MorselsOfFewRows_AreGivenToAThreadTogether()
+    {
+        Row[] rows = [.. Enumerable.Range(0, 30_000).Select(static i => new Row(i, i < 20_000 ? i % 977 : int.MaxValue + (long)i, (short)(i % 13), null, null, null, i % 5 == 0 ? null : $"a text of row {i}, long", null, null, null, null, null))];
+        using ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch all = builder.ExportBatch();
+        List<RecordBatch> batches = [.. Enumerable.Range(0, 600).Select(b => Kaminari.Sazanami.Arrow.Compute.ArrowBatches.SliceShared(all.Schema, [.. all.Arrays], 50 * b, 50))];
+        try
+        {
+            MemoryBatchSource source = new("rows", all.Schema, batches);
+            LogicalPlan early = LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Lt, Col("I"), Int(20_000)));
+            (string Name, LogicalPlan Plan)[] plans =
+            [
+                ("scan", Project(Scan(), ("I", Col("I")), ("T", Col("T")))),
+                ("filter", Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.NotEq, Col("S"), Lit(LiteralValue.NewInt16(7)))), ("I", Col("I")), ("T", Col("T")))),
+                ("every row kept", Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))), ("T", Col("T")), ("I", Col("I")))),
+                ("groups", GroupBy(early, [("k", Col("L"))], [("n", Agg(AggKind.Len, null)), ("s", Agg(AggKind.Sum, Col("I")))], inOrder: true)),
+                ("sum", Project(Scan(), ("s", Agg(AggKind.Sum, Col("I"))))),
+                ("sort", Sort(early, (Col("L"), true, false), (Col("I"), false, false))),
+            ];
+            foreach ((string name, LogicalPlan plan) in plans)
+            {
+                List<object?[]> alone = Tables.Run(plan, source, new(Threads: 1));
+                foreach (int morselRows in (int[])[1024, 65536])
+                {
+                    WorkWatch work = new();
+                    List<object?[]> several = Tables.Run(plan, source, new(BlockRows: 64, Threads: 4, MorselRows: morselRows, PassRows: 512, RowsApart: 500) { Work = work });
+                    Assert.True(alone.Count == several.Count && alone.Zip(several).All(static p => p.First.SequenceEqual(p.Second)), $"{name}, morsels of {morselRows}: other rows than one thread gives");
+                    // Twenty morsels an item where a morsel has 1024 rows, and no item of more rows than that; thirty-two, the most an
+                    // item has, where it has room for all.
+                    Assert.True(work.MostRows <= morselRows && work.MostRows >= 1000, $"{name}, morsels of {morselRows}: an item of {work.MostRows} rows");
+                    Assert.Equal(morselRows == 1024 ? 20 : 32, work.MostMorsels);
+                    Assert.True(work.Morsels >= 400 && work.Items <= work.Morsels / 10, $"{name}, morsels of {morselRows}: {work.Morsels} morsels in {work.Items} items");
+                }
+            }
+            // The first row that cannot be a 32-bit number is row 20,000, in the middle of an item, whichever thread fails first.
+            ScalarExpr narrow = ScalarExpr.NewCast(Col("L"), LogicalTypes.Int32, true);
+            foreach (LogicalPlan plan in (LogicalPlan[])[Project(Scan(), ("x", narrow)), Project(Scan(), ("x", Agg(AggKind.Sum, narrow))), Sort(Scan(), (narrow, false, false))])
+            {
+                for (int round = 0; round < 10; round++)
+                {
+                    string message = Assert.Throws<OverflowException>(() => Tables.Run(plan, source, new(BlockRows: 64, Threads: 4, MorselRows: 1024, RowsApart: round % 2 * 500))).Message;
+                    Assert.Contains($"{int.MaxValue + 20_000L}", message);
+                }
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in batches) batch.Dispose();
+        }
+    }
+
     /// <summary>A read cancelled while the source reads fails itself, though rows before it are there to give.</summary>
     [Fact]
     public async Task ACancelledRead_FailsAtOnce()

@@ -242,6 +242,96 @@ public sealed class KeptTests
     }
 
     /// <summary>
+    /// Batches of two morsels each, by turns one kept whole by the filter and one of which three rows of the second morsel are
+    /// kept: what a thread kept of one batch says nothing of the next one, though the same reader reads both: the three rows are
+    /// copied with their strings, and hold no batch.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    public void AFewRowsOfABatch_HoldItNot_WhateverWasKeptOfTheBatchBefore(int threads)
+    {
+        List<RecordBatch> source = [], results = [];
+        for (int b = 0; b < 400; b++)
+        {
+            using ArrowRowBuilder<Row> builder = new();
+            builder.AppendRange([.. Enumerable.Range(0, 2048).Select(i => new Row(i, b, null, null, null, null, $"a text of row {i} of batch {b}, long", null, null, null, null, null))]);
+            source.Add(builder.ExportBatch());
+        }
+        try
+        {
+            ScalarExpr even = Bin(BinaryOp.Eq, Bin(BinaryOp.Modulo, Col("L"), Lit(LiteralValue.NewInt64(2))), Lit(LiteralValue.NewInt64(0)));
+            LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Or, even, And(Bin(BinaryOp.GtEq, Col("I"), Int(1024)), Bin(BinaryOp.Lt, Col("I"), Int(1027))))), ("T", Col("T")), ("L", Col("L")));
+            // A piece a morsel, each a batch of the result (PassRows: no morsel is handed on as it lies).
+            CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(new MemoryBatchSource("rows", source[0].Schema, source))],
+                new(BlockRows: 64, BatchRows: 1, Threads: threads, MorselRows: 1024, PassRows: 1 << 20));
+            using (IBatchStream stream = query.Execute())
+            {
+                Read(stream, results);
+            }
+            Assert.Equal(200 * 2048 + 200 * 3, results.Sum(static r => (long)r.Length));
+            RecordBatch[] few = [.. results.Where(static r => r.Length == 3)];
+            Assert.Equal(200, few.Length);
+            // Their strings lie in memory of their own: no bytes of theirs are a batch's.
+            bool InABatch(RecordBatch result) => result.Column(0).Data.Buffers.Skip(2).Any(buffer => !buffer.IsEmpty && source.Any(b => b.Column("T").Data.Buffers.Skip(2).Any(s => Within(buffer, s))));
+            Assert.All(few, r => Assert.False(InABatch(r)));
+            // (The morsels kept whole do share them, from an eighth of the rows on.)
+            Assert.Equal(400, results.Count(r => r.Length == 1024 && InABatch(r)));
+
+            static bool Within(ArrowBuffer buffer, ArrowBuffer of) =>
+                System.Runtime.CompilerServices.Unsafe.ByteOffset(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(of.Span), ref System.Runtime.InteropServices.MemoryMarshal.GetReference(buffer.Span)) is >= 0 and var offset && offset < of.Length;
+        }
+        finally
+        {
+            foreach (RecordBatch batch in results) batch.Dispose();
+            foreach (RecordBatch batch in source) batch.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Batches of few rows and of many, by turns, behind a filter that keeps every row: those of few rows are given to a thread
+    /// together with their neighbours, so one item of work copies some morsels and hands others on as they lie: every batch from
+    /// <see cref="EngineOptions.PassRows"/> rows on is a batch of the result over the table's memory, between the copies of the
+    /// others, all in the order of the rows.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void MorselsCopiedAndKeptWhole_OfOneItem_ComeInTheirOrder(int threads)
+    {
+        int[] sizes = [.. Enumerable.Range(0, 60).Select(static b => (b % 6) switch { 0 => 100, 1 => 600, 2 => 50, 3 => 700, 4 => 30, _ => 512 })];
+        Row[] rows = [.. Enumerable.Range(0, sizes.Sum()).Select(static i => new Row(i, 3L * i, null, null, null, null, i % 7 == 0 ? null : $"a text of row {i}, long", null, null, null, null, null))];
+        using ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch all = builder.ExportBatch();
+        List<RecordBatch> source = [], results = [];
+        for (int b = 0, at = 0; b < sizes.Length; at += sizes[b++]) source.Add(ArrowBatches.SliceShared(all.Schema, [.. all.Arrays], at, sizes[b]));
+        try
+        {
+            WorkWatch work = new();
+            LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.GtEq, Col("I"), Int(0))), ("T", Col("T")), ("I", Col("I")));
+            CompiledQuery query = CompiledQuery.Create(plan, [SourceBinding.NewTable(new MemoryBatchSource("rows", all.Schema, source))],
+                new(BlockRows: 64, BatchRows: 256, Threads: threads, MorselRows: 2048, PassRows: 512) { Work = work });
+            using (IBatchStream stream = query.Execute())
+            {
+                Read(stream, results);
+            }
+            Assert.Equal(rows.Select(static r => ((object?)r.T, (object?)r.I)), results.SelectMany(Values).Select(static v => (v[0], v[1])));
+            // The thirty batches of 512 rows or more, each as it lies: at the row of the table it starts at.
+            int[] starts = [.. sizes.Select((size, b) => (size, At: sizes.Take(b).Sum())).Where(static s => s.size >= 512).Select(static s => s.At)];
+            Assert.Equal(starts, results.Where(r => Shares(r, source)).Select(static r => r.Column(1).Data.Offset));
+            Assert.All(results.Where(r => Shares(r, source)), static r => Assert.True(r.Length is 512 or 600 or 700));
+            // With threads: five morsels an item, about (one thread takes them one by one, and gives none away).
+            if (threads > 1) Assert.True(work.Morsels == 60 && work.Items is >= 10 and <= 20 && work.MostRows is > 1024 and <= 2048, $"{work.Morsels} morsels in {work.Items} items, of up to {work.MostRows} rows");
+        }
+        finally
+        {
+            foreach (RecordBatch batch in results) batch.Dispose();
+            foreach (RecordBatch batch in source) batch.Dispose();
+        }
+    }
+
+    /// <summary>
     /// A block of which no row is kept, between blocks kept whole (the filter leaves out rows 128 to 255, a block exactly): nothing is
     /// appended for it, and the morsel is no piece of the batch: its rows kept are copied, without those. The morsel after it is one.
     /// </summary>

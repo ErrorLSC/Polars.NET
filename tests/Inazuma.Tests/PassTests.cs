@@ -207,6 +207,136 @@ public sealed unsafe class PassTests
     }
 
     /// <summary>
+    /// Batches of few rows and of many, by turns, their strings with offsets: one item of work copies the short ones and makes views
+    /// for the others, each a piece over its batch's bytes between the copies, in the order of the rows.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void BatchesCopiedAndLaidOutAsViews_OfOneItem_ComeInTheirOrder(int threads)
+    {
+        int[] sizes = [.. Enumerable.Range(0, 60).Select(static b => (b % 6) switch { 0 => 100, 1 => 600, 2 => 50, 3 => 700, 4 => 30, _ => 128 })];
+        Row[] rows = [.. Enumerable.Range(0, sizes.Sum()).Select(static i => new Row(i, i, null, null, null, null, i % 7 == 0 ? null : $"a text of row {i}, long", null, null, null, null, null))];
+        using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        using RecordBatch views = builder.ExportBatch();
+        using RecordBatch all = Tables.WithOffsets(views, "T");
+        List<RecordBatch> source = [], results = [];
+        for (int b = 0, at = 0; b < sizes.Length; at += sizes[b++]) source.Add(Kaminari.Sazanami.Arrow.Compute.ArrowBatches.SliceShared(all.Schema, [.. all.Arrays], at, sizes[b]));
+        try
+        {
+            WorkWatch work = new();
+            CompiledQuery query = CompiledQuery.Create(Project(Scan(), ("T", Col("T")), ("I", Col("I"))), [SourceBinding.NewTable(new MemoryBatchSource("rows", all.Schema, source))],
+                new(BlockRows: 64, BatchRows: 256, Threads: threads, MorselRows: 2048, PassRows: 512) { Work = work });
+            using (IBatchStream stream = query.Execute())
+            {
+                Read(stream, results);
+            }
+            Assert.Equal(rows.Select(static r => ((object?)r.T, (object?)r.I)), Values(results).Select(static v => (v[0], v[1])));
+            // A batch is looked at from half a batch of the result on (128 rows, fewer than PassRows): thirty of them, each as it lies.
+            int[] starts = [.. sizes.Select((size, b) => (size, At: sizes.Take(b).Sum())).Where(static s => s.size >= 128).Select(static s => s.At)];
+            Assert.Equal(starts, results.Where(r => Tables.ViewsOver(r, source)).Select(static r => r.Column(1).Data.Offset));
+            if (threads > 1) Assert.True(work.Morsels == 60 && work.Items is >= 9 and <= 20 && work.MostRows is > 1024 and <= 2048, $"{work.Morsels} morsels in {work.Items} items, of up to {work.MostRows} rows");
+        }
+        finally
+        {
+            foreach (RecordBatch batch in results) batch.Dispose();
+            foreach (RecordBatch batch in source) batch.Dispose();
+        }
+    }
+
+    // A source that makes a batch of its own for every read, in native memory the batch owns.
+    private sealed class MadeSource(int batches, int rows) : IBatchSource
+    {
+        public string Name => "rows";
+
+        public LogicalSchema Schema => Tables.Schema;
+
+        public IBatchStream Open(IReadOnlyList<int> columns) => new Stream(batches, rows, columns);
+
+        private static readonly Schema s_all = All();
+
+        private static Schema All()
+        {
+            using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+            builder.AppendRange([OfNumber(0)]);
+            using RecordBatch one = builder.ExportBatch();
+            return one.Schema;
+        }
+
+        private sealed class Stream(int batches, int rows, IReadOnlyList<int> columns) : IBatchStream
+        {
+            private int _next;
+
+            public Schema Schema { get; } = new([.. columns.Select(static c => s_all.GetFieldByIndex(c))], null);
+
+            public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default) => new(ReadNextRecordBatch(cancellationToken));
+
+            public RecordBatch? ReadNextRecordBatch(CancellationToken cancellationToken = default)
+            {
+                if (_next >= batches) return null;
+                using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+                builder.AppendRange([.. Enumerable.Range(_next++ * rows, rows).Select(OfNumber)]);
+                using RecordBatch all = builder.ExportBatch();
+                return Kaminari.Sazanami.Arrow.Compute.ArrowBatches.SliceShared(Schema, [.. columns.Select(all.Column)], 0, rows);
+            }
+
+            public void Dispose()
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// What read a batch lets go of it when its rows are done with, though it is kept to read another: once the rows are read, the
+    /// batches of a source that made them for the reads are gone, while the stream is still open.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void BatchesDoneWith_AreLetGoOf_WhileTheStreamIsOpen(int threads)
+    {
+        long before = NativeMemoryOwner.Live;
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.NotEq, Col("I"), Int(7))), ("I", Col("I")));
+        using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(new MadeSource(300, 50))], new(BlockRows: 64, Threads: threads, MorselRows: 1024)).Execute();
+        long rows = 0;
+        while (stream.ReadNextRecordBatch() is { } batch)
+        {
+            rows += batch.Length;
+            batch.Dispose();
+        }
+        Assert.Equal(14_999, rows);
+        Assert.Equal(before, NativeMemoryOwner.Live);
+    }
+
+    /// <summary>A read cancelled while morsels of few rows are read and not yet given to a thread lets go of them with the rest: nothing stays allocated, without a collection.</summary>
+    [Fact]
+    public void ACancelledRead_WithMorselsNotYetGiven_LeavesNothing()
+    {
+        long before = NativeMemoryOwner.Live;
+        Row[] rows = [.. Enumerable.Range(0, 10_000).Select(static i => new Row(i, i, null, null, null, null, $"a text of row {i}, long", null, null, null, null, null))];
+        using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+        builder.AppendRange(rows);
+        RecordBatch all = builder.ExportBatch();
+        List<RecordBatch> source = [.. Enumerable.Range(0, 200).Select(b => Kaminari.Sazanami.Arrow.Compute.ArrowBatches.SliceShared(all.Schema, [.. all.Arrays], 50 * b, 50))];
+        all.Dispose();
+        using CancellationTokenSource cancelled = new();
+        // The thirtieth batch is asked for while those before it wait to fill an item of 4096 rows.
+        Counting counting = new(new MemoryBatchSource("rows", source[0].Schema, source), times: 1) { CancelsAt = 30, Cancelled = cancelled };
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.NotEq, Col("I"), Int(7))), ("T", Col("T")), ("I", Col("I")));
+        using (IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(counting)], new(BlockRows: 64, Threads: 4, MorselRows: 4096)).Execute())
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() =>
+            {
+                while (stream.ReadNextRecordBatch(cancelled.Token) is { } batch) batch.Dispose();
+            });
+            Assert.Equal(29, counting.Read);
+        }
+        foreach (RecordBatch batch in source) batch.Dispose();
+        Assert.Equal(before, NativeMemoryOwner.Live);
+    }
+
+    /// <summary>
     /// A batch whose offsets name bytes its data does not have, between batches that are right: the query fails with it by name,
     /// whoever makes the views, after the rows before it or with none of them; nothing is left held.
     /// </summary>
