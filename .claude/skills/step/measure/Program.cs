@@ -301,6 +301,10 @@ else if (args[1] is "ord")
         Timed($"ord file: maxima, {what}", files, G(Of(scan, columns), [], [.. columns.Select(c => (c, A(AggKind.Max, C(c))))]), false);
         Timed($"ord file: rows, {what}, order checked", files, Of(scan, columns), false, [0]);
     }
+    // Rows behind a filter the engine applies (a table in memory filters nothing itself): one that keeps every row, the first half by the
+    // key, half the rows here and there.
+    foreach (var (what, column, below) in ((string, string, long)[])[("every row", "l_orderkey", long.MaxValue), ("the first half", "l_orderkey", 3_000_000), ("half, here and there", "l_partkey", 100_000)])
+        Timed($"ord memory: rows where {what}, 4 columns", silent, Of(LogicalPlan.NewFilter(scan, ScalarExpr.NewBinary(BinaryOp.Lt, C(column), ScalarExpr.NewLiteral(LiteralValue.NewInt64(below)))), four), false);
 }
 else if (args[1] is "mj")
 {
