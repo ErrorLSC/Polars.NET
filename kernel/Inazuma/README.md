@@ -58,8 +58,9 @@ batches (`IBatchStream`), read by awaiting or by waiting.
   them are done (`BuildRows`).
 * **A build side without rows** spares the other one, where the join drops what it does not match.
 * **Keys** of two integer or decimal types are cast to one that holds both; others are the plan's to cast.
-* **A join whose two sides come in the order of its keys can be merged** instead (`EngineOptions.Merge`; off unless asked for: no rule
-  chooses yet). Neither side is held then: each is stages of its own, run as a stream while the merge needs its rows (`MergedRows`), so
+* **A join whose two sides come in the order of its keys is merged** instead (unless `EngineOptions.Merge` refuses it). Every such
+  join, whatever the rows of its tables: no estimate is asked and nothing is weighed, for a merged join holds neither side, and
+  where it is the slower way that is the merge's to be made faster. Neither side is held then: each is stages of its own, run as a stream while the merge needs its rows (`MergedRows`), so
   what a side is made of (filters, sorts, joins, another merge) runs as ever, and a bare scan hands on the source's batches. The rows
   are paired forwards (`Sazanami/Joining`'s `MergePairs`); the pairs enter the stage of whoever reads the join, whose threads take the
   columns they read by them, the left rows as they lie where each has one match. Memory is a few batches of each side (what its threads
@@ -114,8 +115,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     what its remaining rows would have failed with is not met, as beneath a limit. A side's failure comes after the pairs of the
     left batches read before it; of the left batch at hand when the right side fails an item gives no pair, and the reading
     thread, where it pairs that batch itself, those it made before the read that failed.
-* **A grouping whose rows come group after group can be done as they come** instead (`EngineOptions.Group`; off unless asked for: no
-  rule chooses yet). Neither the rows nor all the groups are held then: the input is stages of its own, run as a stream (`GroupedRows`,
+* **A grouping whose rows come group after group is done as they come** instead (unless `EngineOptions.Group` refuses it; every such
+  grouping, as every join that can be is merged). Neither the rows nor all the groups are held then: the input is stages of its own, run as a stream (`GroupedRows`,
   an entry of the reader's stage as a merged join is), and the rows are put into tables of groups, each handed on to the reader where
   a group ends, once it holds enough (`EngineOptions.GroupRows`), and another one begun.
   * **The threads group items of rows, cut where a group ends.** The thread that reads the groups reads the input and cuts it: an
@@ -147,8 +148,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     anyway), and rows that go through a stage of windows first.
   * **The groups come in the order of the rows,** whether the plan asks for an order or not. The binder tells Samidare so
     (`RowOrders.Keeps`), and what is above follows: a join merges by the keys, and a sort of the groups by their keys is left out
-    (`RowOrders.Sorted`: with `Group` or `Merge` asked for, a sort of rows that come in its order is no stage; it would hold them all
-    again). It only helps where the reader does not hold the groups itself (a sort by something else, a join's built side, a result
+    (`RowOrders.Sorted`: unless `Group` and `Merge` are both refused, a sort of rows that come in its order is no stage; it would hold
+    them all again). It only helps where the reader does not hold the groups itself (a sort by something else, a join's built side, a result
     kept).
   * **What differs from the same grouping hashed:** groups are given as they are done, so a query that fails later (a row of the
     input, a sum too large) may have given rows before; a sum of floating values is added up in another order, and may differ in its

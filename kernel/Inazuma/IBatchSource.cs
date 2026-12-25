@@ -37,7 +37,8 @@ internal enum DeclaredOrder
     /// <summary>
     /// The table says the order (<see cref="ISourceOrdering"/>) and nothing checks it, as readers of such declarations do: a plan that leans
     /// on it reads at no cost of a check, and where the rows do not come as declared its result is wrong without a word (rows not in the
-    /// order asked for; matches that a join merging by that order misses; a group given more than once by a grouping done as the rows come). The default.
+    /// order asked for; matches that a join merging by that order misses; a group given more than once by a grouping done as the rows come). The default,
+    /// and the engine leans on it wherever it can without the plan asking (<see cref="EngineOptions.Merge"/>, <see cref="EngineOptions.Group"/>): a table whose declaration may be wrong is given with <see cref="Check"/> or <see cref="Ignore"/>.
     /// </summary>
     Trust,
 

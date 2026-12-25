@@ -137,8 +137,8 @@ internal sealed partial class PlanBinder
     /// <param name="sources">The sources its scans read, by slot.</param>
     /// <param name="build">The side every join builds, to try both; null: the one estimated smaller.</param>
     /// <param name="inOrder">The slots of the sources whose said order the plan leans on (the optimizer left a Sort out for it): they are read with it checked.</param>
-    /// <param name="merge">Whether joins of inputs in the order of their keys merge them (<see cref="EngineOptions.Merge"/>).</param>
-    /// <param name="group">Whether groupings of rows that come group after group are done as the rows come (<see cref="EngineOptions.Group"/>).</param>
+    /// <param name="merge">Whether joins of inputs in the order of their keys merge them (<see cref="EngineOptions.Merge"/>, unless refused): every one that can, whatever the rows of its sides; no estimate is asked.</param>
+    /// <param name="group">Whether groupings of rows that come group after group are done as the rows come (<see cref="EngineOptions.Group"/>, unless refused): every one that can be.</param>
     /// <param name="leaned">The slots of the sources read in the order they say: the caller's, and those the merged joins, the groupings done as their rows come and the sorts left out lean on.</param>
     /// <param name="merged">How many joins merge.</param>
     /// <param name="grouped">How many groupings are done as their rows come.</param>
@@ -669,7 +669,7 @@ internal sealed partial class PlanBinder
             return new(into, new(columns));
         }
 
-        // The join as a merge of its inputs, where their rows come in the order of its keys and merging is asked for; null: it is hashed.
+        // The join as a merge of its inputs, where their rows come in the order of its keys and merging is not refused (it is the engine's way wherever it can be); null: it is hashed.
         // Each side then is stages of its own, read as the merge needs its rows: a subplan others read too cannot be among them.
         // Whether it is merged depends on the join and what is beneath it alone: what is told of it (RowOrders.Keeps) holds wherever the node stands.
         Bound? Merging(List<int> ofLeft, List<int> ofRight)
@@ -873,7 +873,7 @@ internal sealed partial class PlanBinder
         columns.AddRange(results.Zip(over, (result, e) => (result.Name, e is null ? ExpressionBinder.None : after.Expressions.Bind(e, computed, node), (string?)null)));
         return new(after, new([.. columns, .. own]));
 
-        // The grouping done as its rows come, where they are known to come group after group and it is asked for; null: all the groups
+        // The grouping done as its rows come, where they are known to come group after group and that is not refused (it is the engine's way wherever it can be); null: all the groups
         // are made first. The input then is stages of its own: a subplan others read too cannot be among them.
         GroupDraft? AsRowsCome(LogicalPlan.GroupBy group)
         {

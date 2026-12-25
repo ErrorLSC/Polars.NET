@@ -18,14 +18,15 @@ internal sealed class CompiledQuery
 
     /// <summary>
     /// The slots of the sources each run reads in the order they say, ascending: those given with the plan, and those whose order a join
-    /// that merges its inputs, a grouping done as its rows come, or a sort left out for them leans on.
+    /// that merges its inputs, a grouping done as its rows come, or a sort left out for them leans on (the engine's own choice, where
+    /// the options do not refuse it: a table that says an order is leaned on without the plan asking).
     /// </summary>
     public IReadOnlyList<int> LeansOn { get; }
 
-    /// <summary>How many joins merge their inputs (<see cref="EngineOptions.Merge"/>).</summary>
+    /// <summary>How many joins merge their inputs: every one that can, unless <see cref="EngineOptions.Merge"/> refuses it.</summary>
     public int Merged { get; }
 
-    /// <summary>How many groupings are done as their rows come (<see cref="EngineOptions.Group"/>).</summary>
+    /// <summary>How many groupings are done as their rows come: every one that can be, unless <see cref="EngineOptions.Group"/> refuses it.</summary>
     public int Grouped { get; }
 
     /// <summary>The result's columns (strings as views).</summary>
@@ -53,7 +54,7 @@ internal sealed class CompiledQuery
         ArgumentOutOfRangeException.ThrowIfNegative(options.MergeAhead, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.AheadBytes, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegative(options.RunPairs, nameof(options));
-        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge == true, options.Group == true, out int[] leaned, out int merged, out int grouped);
+        var (stages, schema) = PlanBinder.Bind(plan, sources, options.Build, inOrder, options.Merge != false, options.Group != false, out int[] leaned, out int merged, out int grouped);
         return new(stages, schema, options, leaned, merged, grouped);
     }
 

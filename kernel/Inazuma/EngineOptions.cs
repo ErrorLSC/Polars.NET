@@ -1,6 +1,10 @@
 namespace Kaminari.Inazuma;
 
-/// <summary>How the engine works through the rows: never what it gives, but for <paramref name="Merge"/> and <paramref name="Group"/> where a table's declared order is wrong, in the last bits of sums of floating values, and in the rows given before a failure.</summary>
+/// <summary>
+/// How the engine works through the rows: never what it gives, but where joins are merged and groups made as the rows come (<paramref name="Merge"/>
+/// and <paramref name="Group"/>: what the engine does wherever it can, unless refused): there a table's declared order that is wrong and
+/// trusted changes the rows, sums of floating values may differ in their last bits, and a query that fails may have given rows before.
+/// </summary>
 /// <param name="BlockRows">
 /// The rows of a block (a multiple of 64). What a thread computes must stay in its share of the cache: with a thread per
 /// processor TPC-H's Q1 took three times as long with 8K rows as with 2K. One thread alone is up to a tenth faster from 4K on.
@@ -37,16 +41,19 @@ namespace Kaminari.Inazuma;
 /// <param name="Merge">
 /// Whether a join of two inputs whose rows come in the order of its keys is done by merging them (<c>MergedRows</c>): neither side is
 /// held; the threads pair the rows of a left batch each, with the right batches they can have a match in (<see cref="MergeAhead"/>),
-/// and one alone where those hold too much. True: wherever a join can be; false or null: never (no rule chooses yet). With it or
-/// <paramref name="Group"/> a sort of rows that then come in its order is left out (the source that order rests on is leaned on). It changes
-/// the rows only where a source's declared order is wrong and trusted; where such a source has its order checked (<see cref="DeclaredOrder.Check"/>), the query fails instead.
+/// and one alone where those hold too much. Null or true: wherever a join can be, whatever the rows of its tables (few or many, of
+/// any keys: a join that would be faster hashed is merged all the same, for what it does not hold); false: never, every join is
+/// hashed. Unless it and <paramref name="Group"/> are both false, a sort of rows that then come in its order is left out (the source
+/// that order rests on is leaned on). It changes the rows only where a source's declared order is wrong and trusted (as a table's is
+/// unless it says otherwise: <see cref="DeclaredOrder"/>); where such a source has its order checked (<see cref="DeclaredOrder.Check"/>),
+/// the query fails instead, and one given to be ignored (<see cref="DeclaredOrder.Ignore"/>) says no order to merge by.
 /// </param>
 /// <param name="Group">
 /// Whether a grouping of rows that come group after group (in an order its keys lead) is done as they come (<c>GroupedRows</c>): the
 /// groups are handed on some at a time, in the order of the rows, and neither the rows nor all the groups are held: the threads
 /// group the rows of a batch each, cut where a group ends (<see cref="GroupAhead"/>), and one alone the rows of a group that goes on
-/// over many batches. True: wherever a grouping can be; false or null: never (no rule chooses yet). With it or <paramref name="Merge"/>
-/// a sort of rows that then come in its order is left out. Like <paramref name="Merge"/> it changes the rows only where a source's
+/// over many batches. Null or true: wherever a grouping can be, whatever the rows of its table; false: never, all the groups are made
+/// first. Unless it and <paramref name="Merge"/> are both false, a sort of rows that then come in its order is left out. Like <paramref name="Merge"/> it changes the rows only where a source's
 /// declared order is wrong and trusted (a group may then come more than once); besides, a sum of floating values is added up in
 /// another order (its last bits may differ), and a query that fails may have given rows before: groups are given as they are done.
 /// </param>
