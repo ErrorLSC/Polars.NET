@@ -61,7 +61,10 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **A join whose two sides come in the order of its keys is merged** instead (unless `EngineOptions.Merge` refuses it). Every such
   join, whatever the rows of its tables: no estimate is asked and nothing is weighed, for a merged join holds neither side, and
   where it is the slower way that is the merge's to be made faster. Neither side is held then: each is stages of its own, run as a stream while the merge needs its rows (`MergedRows`), so
-  what a side is made of (filters, sorts, joins, another merge) runs as ever, and a bare scan hands on the source's batches. The rows
+  what a side is made of (filters, sorts, joins, another merge) runs as ever, a bare scan hands on the source's batches, and so does
+  a filter the morsels it keeps whole. What a side's thread made of a morsel is a batch of the side as it is from
+  `EngineOptions.PassRows` rows on (half a batch's, where that is fewer), and put together with its neighbours below that: the merge takes batches of any size, and the
+  thread that would copy them once more is the one that reads for all (the same of a grouping's input). The rows
   are paired forwards (`Sazanami/Joining`'s `MergePairs`); the pairs enter the stage of whoever reads the join, whose threads take the
   columns they read by them, the left rows as they lie where each has one match. Memory is a few batches of each side (what its threads
   and its reader are ahead by), what the items hold ahead, and of the right side the rows of one key, which are copied together where
@@ -220,6 +223,12 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     engine: `Stage.Passes`) are given to no thread: the reader of the result hands pieces of the source's batches on, cut at the
     morsels, which share the source's memory (`ArrowBatches.SliceShared`). A batch of another type than the result's, or whose
     memory a slice cannot hold alive (`ArrowBatches.HoldsItsMemory`), is copied by the threads as ever, in its place among the others.
+  * Rows of a source behind steps that only leave some out (filters and what they compute, nothing else computed for the result,
+    no limit: `Stage.PassesKept`) go to the threads, and a morsel of which none is left out is handed on as such a piece instead of
+    a copy (`KeptMorsel`): its blocks are remembered while every row is kept, and copied as they would have been once one is not.
+    A morsel is one piece or all copied, never cut where rows are left out, and one of fewer rows than `EngineOptions.PassRows` is
+    copied: batches of a few thousand rows cost whoever reads them more than the copy. So a filter by a range of the order's key
+    copies the rows at its two ends alone, and one that keeps rows here and there copies as ever.
   * Aggregates are gathered by each thread in a table of its own, no larger than its cache (`EngineOptions.RowsApart`). A
     full one is put in order of partitions, by the hash of the keys, and set aside, and another one begun; at the end the
     threads merge them a range of partitions each, and lay the results side by side. Few groups in all are merged two and two.
@@ -232,13 +241,14 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
   * One thread runs a stage with a limit (it counts rows in order), a distinct that keeps the first of equal rows, and a
     stage over a few rows.
-  * The failure of the rows that come first is the query's, whichever thread failed first.
+  * The failure of the rows that come first is the query's, whichever thread failed first. Rows of the morsel a failure lies in
+    are not given before it where a morsel is taken at a time (by the threads; by one thread where pieces of the source are handed on).
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
 * **Strings come out shared** with the source (`Sazanami/Blocks`' README): a result then holds the source's batch until
-  it is disposed. **Whole columns do too** where the rows are the source's as they come: a batch of the result then holds the whole
-  buffers of the source's batch it was cut from, however few its rows (a file's reader gives batches of its own; of a table in memory
-  it is the caller's batch). A piece of fewer rows than `EngineOptions.PassRows` is copied and put together with its neighbours. Long ones that a function makes lie in memory made to be shared too (`TextRoom`, one for each such step of a worker). Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
-  that a few rows never hold a whole batch, wherever in it they lie.
+  it is disposed. **Whole columns do too** where the rows are the source's as they come, and where a filter kept a whole morsel of
+  them: a batch of the result then holds the whole buffers of the source's batch it was cut from, however few its rows (a file's
+  reader gives batches of its own; of a table in memory it is the caller's batch). A piece of fewer rows than `EngineOptions.PassRows` is copied and put together with its neighbours. Long ones that a function makes lie in memory made to be shared too (`TextRoom`, one for each such step of a worker). Behind a filter or a limit they are copied until an eighth of the batch (or of a morsel) was kept, so
+  that a few rows never hold a whole batch, wherever in it they lie; a morsel kept whole is no few rows.
 * **Blocks are small** because every value computed takes memory of its own: what a thread touches for a block must stay
   in its share of the cache, or threads wait for memory.
 * **Sources** are `IBatchSource`s: batches of the columns asked for, opened once per run, and not read past a limit. A source may

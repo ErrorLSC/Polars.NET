@@ -275,3 +275,105 @@ internal sealed class PieceGatherer(Schema schema, int pieceRows, Action<long> m
         _rows.Dispose();
     }
 }
+
+/// <summary>
+/// Before a sink of rows that are a source's, some left out (<see cref="Stage.PassesKept"/>): the blocks of a morsel whose rows are
+/// all kept are not copied but remembered, and a morsel kept whole is handed on by its caller as one piece of the source's batch,
+/// which shares its memory (<see cref="End"/> says so). Once a row of it is left out, what was remembered is copied as it would have
+/// been, block by block, and the rest goes on as it comes: a morsel is one piece or all copied, never cut where rows are left out
+/// (pieces of a few thousand rows cost whoever reads them more than their copy). One thread's.
+/// </summary>
+/// <param name="sink">Takes the rows that are copied; not its own.</param>
+/// <param name="columns">Where the sink's columns lie among those a block of the source is read by (<see cref="Pipeline.GivenAt"/>).</param>
+/// <param name="blockRows">The rows of a block (<see cref="EngineOptions.BlockRows"/>).</param>
+/// <param name="passRows">The rows a morsel has at least to be handed on as it is (<see cref="EngineOptions.PassRows"/>).</param>
+internal sealed class KeptMorsel(ISelectingBlockSink sink, int[] columns, int blockRows, int passRows) : ISelectingBlockSink, IDisposable
+{
+    private readonly BlockScratch _scratch = new();
+    private SharedRows? _rows; // the batch at hand, while every row of the morsel so far was kept and it can be handed on
+    private int _start, _end; // the morsel
+    private int _block, _length; // the block at hand: its first row in the batch, and its rows
+    private int _to; // the rows from _start on that were all kept
+    private ulong[] _shared = []; // of each block remembered, whether its strings might have been shared (Workers.Shares)
+
+    /// <summary>Takes the rows that are copied; not its own.</summary>
+    public ISelectingBlockSink Sink => sink;
+
+    /// <summary>The rows to come are those of <paramref name="morsel"/>, block after block (<see cref="Block"/>).</summary>
+    public void Begin(in Morsel morsel)
+    {
+        // Few rows are worth no piece of their own: they go on as they come.
+        _rows = morsel.Rows.Passed is null || morsel.Length < passRows ? null : morsel.Rows;
+        (_start, _end) = (morsel.Start, morsel.Start + morsel.Length);
+        _to = _start;
+        int blocks = (morsel.Length + blockRows - 1) / blockRows;
+        if (_rows is not null && _shared.Length * 64 < blocks) _shared = new ulong[(blocks + 63) / 64];
+    }
+
+    /// <summary>The rows appended next are those kept of <paramref name="length"/> rows of the batch, from <paramref name="start"/> on.</summary>
+    public void Block(int start, int length) => (_block, _length) = (start, length);
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+    {
+        if (Whole(length, share)) return;
+        sink.Append(columns, length, scratch, share);
+    }
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
+    {
+        if (kept == length && Whole(length, share)) return;
+        if (_rows is not null) Copy(); // rows are left out: what was remembered comes before these
+        sink.Append(columns, length, keep, kept, scratch, share);
+    }
+
+    // As many rows as the block has, which follows those remembered: none was left out, and they are the batch's as they lie. Else
+    // what was remembered is copied first (a block without a row kept in between appended nothing).
+    private bool Whole(int length, bool share)
+    {
+        if (_rows is null) return false;
+        if (length != _length || _to != _block)
+        {
+            Copy();
+            return false;
+        }
+        int block = (_block - _start) / blockRows;
+        if (share) _shared[block >> 6] |= 1UL << (block & 63);
+        else _shared[block >> 6] &= ~(1UL << (block & 63));
+        _to = _block + _length;
+        return true;
+    }
+
+    // The blocks remembered, read again and appended each as it would have been.
+    private void Copy()
+    {
+        IRowBlocks rows = _rows!.Blocks;
+        _rows = null;
+        for (int at = _start, block = 0; at < _to; at += blockRows, block++)
+        {
+            int length = Math.Min(blockRows, _to - at);
+            _scratch.Reset();
+            Span<ColumnBlock> blocks = _scratch.Rent<ColumnBlock>(columns.Length);
+            rows.Blocks(columns, at, length, _scratch, blocks);
+            sink.Append(blocks, length, _scratch, share: (_shared[block >> 6] >> (block & 63) & 1) != 0);
+        }
+        _scratch.Reset();
+    }
+
+    /// <summary>
+    /// At the morsel's end: whether every row of it was kept, and none appended: the caller hands it on as a piece of the batch. Else
+    /// all its rows kept are in the sink. (Not called for a morsel left before its end: <see cref="Begin"/> forgets what was remembered.)
+    /// </summary>
+    public bool End()
+    {
+        if (_rows is null) return false;
+        if (_to == _end)
+        {
+            _rows = null;
+            return true;
+        }
+        Copy();
+        return false;
+    }
+
+    public void Dispose() => _scratch.Dispose();
+}

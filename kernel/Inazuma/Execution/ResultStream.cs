@@ -27,7 +27,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     /// </summary>
     public static ByteBudget? Ahead(ByteBudget? entry) => entry is null ? null : new(Math.Max(1, entry.Max / AheadShare));
 
-    private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows);
+    private readonly ResultRows _result = new(schema, options.BatchRows, options.PassRows, feeds);
     private int _stage;
     private StageRun? _run; // of the stage at hand
     private readonly SharedRows?[] _gathered = new SharedRows?[stages.Length]; // by the stages before, those still to be read
@@ -111,8 +111,10 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
     /// <paramref name="batchRows"/>; a piece of half as many is a batch as it is, and so is a piece of the source's own memory
     /// from <paramref name="passRows"/> on (a copy of it would cost what it did not). What was put together before such a piece is
     /// a batch of its own then, however short: copying a large piece to fill it up would cost more than a short batch does.
+    /// Where the rows feed a stage's entry (<paramref name="feeds"/>), every piece is a batch as it is from <paramref name="passRows"/>
+    /// on (or from half of <paramref name="batchRows"/>, where that is fewer): a merge or a grouping takes batches of any size, and a second copy would be made by the one thread that reads for all.
     /// </summary>
-    private sealed class ResultRows(Schema schema, int batchRows, int passRows) : IOrderedSink, IDisposable
+    private sealed class ResultRows(Schema schema, int batchRows, int passRows, bool feeds) : IOrderedSink, IDisposable
     {
         private readonly BlockAppender _rows = new(schema);
         private readonly Queue<RecordBatch> _whole = []; // before those in _rows
@@ -134,7 +136,7 @@ internal sealed class ResultStream(Stage[] stages, Schema schema, EngineOptions 
             Cut();
         }
 
-        public void Append(RecordBatch piece) => Append(piece, batchRows / 2);
+        public void Append(RecordBatch piece) => Append(piece, feeds ? Math.Min(passRows, batchRows / 2) : batchRows / 2);
 
         public void AppendPassed(RecordBatch piece) => Append(piece, Math.Min(passRows, batchRows / 2));
 

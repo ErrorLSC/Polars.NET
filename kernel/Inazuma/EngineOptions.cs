@@ -36,7 +36,10 @@ namespace Kaminari.Inazuma;
 /// <param name="PassRows">
 /// The rows a piece of a source's batch has at least to be handed on to the result as it is, sharing the source's memory, where the
 /// result is columns of the source and nothing else: the result's batches are then the source's, cut at <see cref="MorselRows"/>.
-/// Fewer rows are copied and put together, so that a source of small batches does not give a result of as many.
+/// Fewer rows are copied and put together, so that a source of small batches does not give a result of as many. The same of a
+/// morsel a filter kept every row of, and of what a thread made of a morsel for a join that merges its sides or a grouping done
+/// as the rows come (a batch of that input as it is from so many rows on). Never more than half of <see cref="BatchRows"/>: a
+/// piece of that many rows is a batch as it is anyway.
 /// </param>
 /// <param name="Merge">
 /// Whether a join of two inputs whose rows come in the order of its keys is done by merging them (<c>MergedRows</c>): neither side is

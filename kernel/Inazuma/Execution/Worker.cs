@@ -30,7 +30,7 @@ internal sealed unsafe class Worker : IDisposable
         (_pipeline, _all, _options) = (pipeline, all, options);
         Registers = new ColumnBlock[pipeline.Registers];
         Limits = [.. pipeline.Limits];
-        _read = [.. pipeline.Columns.Index().Where(static c => c.Item.Ordinal != SourceColumn.RowNumber).Select(c => pipeline.Reads >= 0 ? c.Item.Ordinal : c.Index)];
+        _read = [.. pipeline.Given.Select((c, given) => pipeline.Reads >= 0 ? c.Ordinal : given)];
         _predicates = new FilterProgram.State?[pipeline.Predicates];
         _joins = new JoinTable.Memory[pipeline.Joins];
         _literals = [.. pipeline.Literals.Select(l => l.Load(_literalValues))];

@@ -67,6 +67,12 @@ internal sealed record Pipeline(
     /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>); else null.</summary>
     public StageEntry? Entry { get; init; }
 
+    /// <summary>The columns a source gives, in the order it is asked for them: the numbers of its rows are none of them.</summary>
+    public IEnumerable<SourceColumn> Given => Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);
+
+    /// <summary>Where the column of <paramref name="register"/> lies among those a source gives (<see cref="Given"/>): a batch of the source, and its blocks, have it there.</summary>
+    public int GivenAt(int register) => Given.Index().First(c => c.Item.Register == register).Index;
+
     /// <summary>Whether it leaves some rows out.</summary>
     public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 
