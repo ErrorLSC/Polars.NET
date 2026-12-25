@@ -378,19 +378,24 @@ else if (args[1] is "grp")
     long rows = long.Parse(Environment.GetEnvironmentVariable("ROWS") ?? "20000000");
     string kind = args.Length > 2 ? args[2] : "i64", arm = Environment.GetEnvironmentVariable("ARM");
     var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
-    foreach (string eachText in (Environment.GetEnvironmentVariable("GROUP") ?? "1,4,1000").Split(','))
+    // (The file's rows have the keys they have: one pass, whatever GROUP says; its rows are counted by the first run.)
+    foreach (string eachText in kind == "file" ? ["0"] : (Environment.GetEnvironmentVariable("GROUP") ?? "1,4,1000").Split(','))
     {
         int each = int.Parse(eachText);
         List<RecordBatch> all = []; Schema schema = null; string[] keys = null;
-        for (long first = 0; first < rows; first += 65536)
+        int batchRows = int.Parse(Environment.GetEnvironmentVariable("BATCH") ?? "65536");
+        // mixed: a key of 200000 rows, then as many rows of keys of `each`, and so on.
+        long Key(long r) { if (kind != "mixed") return r / each; long at = r % 400_000, ahead = r / 400_000 * (1 + 200_000 / each); return ahead + (at < 200_000 ? 0 : 1 + (at - 200_000) / each); }
+        for (long first = 0; kind != "file" && first < rows; first += batchRows)
         {
-            int length = (int)Math.Min(65536, rows - first);
+            int length = (int)Math.Min(batchRows, rows - first);
             long low = first / each, count = (first + length - 1) / each - low + 1;
             IArrowArray Longs(Func<long, long?> of) { Int64Array.Builder b = new(); b.Reserve(length); for (long r = first; r < first + length; r++) { if (of(r) is { } x) b.Append(x); else b.AppendNull(); } return b.Build(pool); }
             IArrowArray Texts(long from, long n, Func<long, string> of) { StringArray.Builder b = new(); for (long r = from; r < from + n; r++) b.Append(of(r)); return b.Build(pool); }
             (string, IArrowArray)[] columns = kind switch
             {
                 "i64" or "check" => [("k", Longs(r => r / each))],
+                "mixed" => [("k", Longs(r => Key(r)))],
                 "i64n" => [("k", Longs(r => r >= rows - rows / 100 ? null : r / each))],
                 "f64" => [("k", new DoubleArray.Builder().AppendRange(Enumerable.Range(0, length).Select(i => (double)((first + i) / each))).Build(pool))],
                 "str" => [("k", Texts(first, length, r => (r / each).ToString("D11")))],
@@ -404,22 +409,28 @@ else if (args[1] is "grp")
                     new Int32Array.Builder().AppendRange(Enumerable.Range(0, length).Select(i => (int)((first + i) / each - low))).Build(pool), Texts(low, count, g => g.ToString("D11"))))],
                 "dictu" => [("k", new DictionaryArray(new Apache.Arrow.Types.DictionaryType(Apache.Arrow.Types.Int32Type.Default, Apache.Arrow.Types.StringType.Default, false),
                     new Int32Array.Builder().AppendRange(Enumerable.Range(0, length).Select(i => (int)(count - 1 - ((first + i) / each - low)))).Build(pool), Texts(0, count, g => (low + count - 1 - g).ToString("D11"))))],
-                _ => throw new ArgumentException($"no kind of key '{kind}': i64, check, i64n, f64, str, strlong, fsb, two, dec, dict, dictu"),
+                _ => throw new ArgumentException($"no kind of key '{kind}': i64, check, i64n, f64, str, strlong, fsb, two, dec, dict, dictu, mixed, file"),
             };
             keys ??= [.. columns.Select(static c => c.Item1)];
             schema ??= new([.. columns.Select(static c => new Field(c.Item1, c.Item2.Data.DataType, true)), new Field("v", Apache.Arrow.Types.Int64Type.Default, true)], null);
             all.Add(new(schema, [.. columns.Select(static c => c.Item2), Longs(static r => r * 7919 % 10007)], length));
         }
-        MemoryBatchSource table = new("table", schema, all, [.. keys.Select(static k => (k, new Kaminari.Sazanami.Ordering.SortKey()))], kind == "check" ? DeclaredOrder.Check : DeclaredOrder.Trust);
+        IBatchSource table = kind == "file" ? Kaminari.Inazuma.Files.ParquetBatchSource.Open(Path.Combine(data, "lineitem-sorted.parquet"), declaredOrder: DeclaredOrder.Trust)
+            : new MemoryBatchSource("table", schema, all, [.. keys.Select(static k => (k, new Kaminari.Sazanami.Ordering.SortKey()))], kind == "check" ? DeclaredOrder.Check : DeclaredOrder.Trust);
         SourceBinding[] one = [SourceBinding.NewTable(table)];
-        LogicalPlan groups = G(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema), [.. keys.Select(C)], ("n", A(AggKind.Len, null)), ("s", A(AggKind.Sum, C("v"))), ("m", A(AggKind.Max, C("v"))));
+        LogicalPlan input = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), table.Schema);
+        if (kind == "file") { input = P(input, ("k", C("l_orderkey")), ("v", C("l_partkey"))); keys = ["k"]; }
+        // FILTER=1: behind a filter that keeps every row, so that the input's stage computes.
+        if (Environment.GetEnvironmentVariable("FILTER") == "1") input = LogicalPlan.NewFilter(input, ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, C("v"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))), C("v")));
+        LogicalPlan groups = G(input, [.. keys.Select(C)], ("n", A(AggKind.Len, null)), ("s", A(AggKind.Sum, C("v"))), ("m", A(AggKind.Max, C("v"))));
         LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, one, P(groups, ("groups", A(AggKind.Len, null)), ("n", A(AggKind.Sum, C("n"))), ("s", A(AggKind.Sum, C("s"))), ("m", A(AggKind.Sum, C("m")))));
         if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
         foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1").Split(','))
         {
             (string Name, bool Grouped)[] arms = [("hashed", false), ("as they come", true)];
             arms = [.. arms.Where(a => arm is null ? a.Grouped || Environment.GetEnvironmentVariable("HASHED") == "1" : a.Name.StartsWith(arm))];
-            CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, one, new(Threads: int.Parse(o), Group: a.Grouped)))];
+            EngineOptions asked = new(Threads: int.Parse(o), GroupRows: int.Parse(Environment.GetEnvironmentVariable("GROUPROWS") ?? "65536"), GroupAhead: int.Parse(Environment.GetEnvironmentVariable("AHEAD") ?? "0"));
+            CompiledQuery[] queries = [.. arms.Select(a => CompiledQuery.Create(plan, one, asked with { Group = a.Grouped }))];
             string Read(int a)
             {
                 using var s = queries[a].Execute(); string said = "";
@@ -429,12 +440,13 @@ else if (args[1] is "grp")
             }
             string[] said = [.. arms.Select((_, a) => Read(a))]; // the run that is dropped
             if (said.Distinct().Count() != 1) throw new InvalidOperationException($"the ways differ: {string.Join(" | ", said)}");
+            if (kind == "file") rows = long.Parse(said[0].Split(' ')[1]);
             if (Environment.GetEnvironmentVariable("PERF_CTL") is { } control) File.WriteAllText(control, "enable\n");
             List<double>[] times = [.. arms.Select(static _ => new List<double>())];
             int rounds = arm is null ? 5 : (int)Math.Max(5, seconds / 0.2);
             for (int round = 0; round < rounds; round++)
             {
-                for (int a = 0; a < arms.Length; a++) { long t = Stopwatch.GetTimestamp(); Read(a); times[a].Add(Stopwatch.GetElapsedTime(t).TotalSeconds); }
+                for (int a = 0; a < arms.Length; a++) { long t = Stopwatch.GetTimestamp(); Read(a); times[a].Add(Stopwatch.GetElapsedTime(t).TotalSeconds); if (arms.Length > 1) Thread.Sleep(100); }
             }
             if (Environment.GetEnvironmentVariable("PERF_CTL") is { } done) File.WriteAllText(done, "disable\n");
             for (int a = 0; a < arms.Length; a++)

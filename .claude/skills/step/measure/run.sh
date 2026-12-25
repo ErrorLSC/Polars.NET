@@ -18,7 +18,10 @@
 #   run.sh time grp [kind]         ROWS rows held in memory in the order of their key, GROUP rows a key ("1,4,1000"), grouped by it as the rows
 #                                  come; HASHED=1: hashed too, in turn in one process; the median of five; kind: i64, check (their order checked),
 #                                  i64n (with nulls), f64, str, strlong, fsb (16 bytes), two (a number and a string), dec, dict, dictu (a dictionary
-#                                  out of order); ARM=hashed|as: that way alone (prof grp <kind>: its profile, from when the table is held)
+#                                  out of order), mixed (a key of 200000 rows, then as many rows of keys of GROUP rows, and so on), file (the sorted
+#                                  lineitem of `time ord`, from its file, by the order key); ARM=hashed|as: that way alone (prof grp <kind>: its
+#                                  profile, from when the table is held); BATCH: the rows of the table's batches (65536); FILTER=1: behind a filter
+#                                  that keeps every row; GROUPROWS, AHEAD: EngineOptions.GroupRows and GroupAhead
 #   run.sh time tpch [query]       every TPC-H text of $INAZUMA_BENCH/tpch-sql over the Parquet tables of TPCH_DATA (SF1's by
 #                                  default) held in memory; [query] plan: with its plan; TPCH_OUT: writes the rows instead;
 #                                  FILES=1: from the files instead of memory; AB=keytests: in one process, in turn, without
