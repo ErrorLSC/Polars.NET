@@ -384,7 +384,7 @@ else if (args[1] is "mjs")
     var pool = Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance;
     // The key's kind: a string of 11 digits (str), one of 24 bytes behind a prefix all share (strlong), a number and a string of two digits
     // (two), two numbers the second of which is null in every sixteenth row (i64n2); else one number.
-    string kind = shape is "str" or "strlong" or "two" or "i64n2" ? shape : shape == "hotw" ? "wide" : "";
+    string kind = shape is "str" or "strlong" or "two" or "i64n2" ? shape : shape == "hotw" || Environment.GetEnvironmentVariable("WIDE") == "1" ? "wide" : "";
     long keyRows = long.Parse(Environment.GetEnvironmentVariable("KEYROWS") ?? "3000");
     List<RecordBatch> Table(string key, string value, long n, Func<long, long> of)
     {
@@ -399,12 +399,14 @@ else if (args[1] is "mjs")
         };
         Schema schema = new(fields, null);
         List<RecordBatch> all = [];
-        for (long first = 0; first < n; first += 65536)
+        // BATCH: the rows of the tables' batches; VMOD: the values of the column the filter looks at are below it (DROP then leaves out one row in so many).
+        int batch = int.Parse(Environment.GetEnvironmentVariable("BATCH") ?? "65536"); long vmod = long.Parse(Environment.GetEnvironmentVariable("VMOD") ?? "10007");
+        for (long first = 0; first < n; first += batch)
         {
-            int length = (int)Math.Min(65536, n - first);
+            int length = (int)Math.Min(batch, n - first);
             IArrowArray Longs(Func<long, long?> at) { Int64Array.Builder b = new(); b.Reserve(length); for (long r = first; r < first + length; r++) { if (at(r) is { } x) b.Append(x); else b.AppendNull(); } return b.Build(pool); }
             IArrowArray Texts(Func<long, string> at) { StringArray.Builder b = new(); for (long r = first; r < first + length; r++) b.Append(at(r)); return b.Build(pool); }
-            IArrowArray v = Longs(static r => r * 7919 % 10007);
+            IArrowArray v = Longs(r => r * 7919 % vmod);
             IArrowArray[] columns = kind switch
             {
                 "str" => [Texts(r => of(r).ToString("D11")), v],
@@ -436,7 +438,16 @@ else if (args[1] is "mjs")
     {
         LogicalPlan scan = LogicalPlan.NewScan(LogicalPlanSource.NewSlot(slot), s.Schema);
         string v = slot == 0 ? "a" : "b";
-        return shape == "filter" ? LogicalPlan.NewFilter(scan, ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, C(v), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))), C(v))) : scan;
+        if (shape != "filter") return scan;
+        // KEEP=<percent>: the filter keeps that share of the rows, scattered (by the value); DROP=<value>: all but the rows of that value (one in
+        // 10007, scattered); KEEPKEY=<percent>: the first so many, by the key; else every row.
+        ScalarExpr L(long x) => ScalarExpr.NewLiteral(LiteralValue.NewInt64(x));
+        ScalarExpr kept = Environment.GetEnvironmentVariable("KEEP") is { } share ? ScalarExpr.NewBinary(BinaryOp.Lt, C(v), L(10007 * long.Parse(share) / 100))
+            : Environment.GetEnvironmentVariable("KEEPV") is { } below ? ScalarExpr.NewBinary(BinaryOp.Lt, C(v), L(long.Parse(below)))
+            : Environment.GetEnvironmentVariable("DROP") is { } one ? ScalarExpr.NewBinary(BinaryOp.NotEq, C(v), L(long.Parse(one)))
+            : Environment.GetEnvironmentVariable("KEEPKEY") is { } first ? ScalarExpr.NewBinary(BinaryOp.Lt, C(slot == 0 ? "k" : "rk"), L(rows / 2 * long.Parse(first) / 100))
+            : ScalarExpr.NewBinary(BinaryOp.NotEq, ScalarExpr.NewBinary(BinaryOp.Add, C(v), L(1)), C(v));
+        return LogicalPlan.NewFilter(scan, kept);
     }
     ScalarExpr[] Keys(string key) => twoKeys ? [C(key), C(key + "2")] : [C(key)];
     LogicalPlan join = LogicalPlan.NewJoin(Scan(0, left), Scan(1, right), ListModule.OfArray(Keys("k")), ListModule.OfArray(Keys("rk")), shape == "left" ? JoinKind.Left : JoinKind.Inner, null, JoinKeyCoalescing.Default, false, false);
@@ -448,6 +459,9 @@ else if (args[1] is "mjs")
     LogicalPlan plan = LogicalOptimizer.optimizeComplete(false, false, sources, P(join, read));
     if (args.Contains("plan")) Console.WriteLine(IrOps.Format(plan));
     long n = lrows.Sum(static b => (long)b.Length);
+    if (Environment.GetEnvironmentVariable("KEEP") is { } keep) shape += " " + keep + "%";
+    if (Environment.GetEnvironmentVariable("KEEPKEY") is { } keepKey) shape += " k" + keepKey + "%";
+    if (Environment.GetEnvironmentVariable("DROP") is not null) shape += " drop";
     foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,4,16").Split(','))
     {
         (string Name, bool? Merge)[] arms = [("hashed", false), ("merged", true)];
