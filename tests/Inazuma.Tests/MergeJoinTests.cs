@@ -109,7 +109,9 @@ public partial class MergeJoinTests
                 int block = 64 << random.Next(3);
                 EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192,
                     // Items ahead also for one thread; hardly a byte to hold ahead (a left batch whose right rows are in more than one batch is then the reading thread's), some, or more than there is.
-                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }) { Merging = watch };
+                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 },
+                    // The rows of one key as left rows by right rows from few pairs on, from more, or never.
+                    RunPairs: random.Next(3) switch { 0 => 0, 1 => 20, _ => 300 }) { Merging = watch };
                 List<string> hashed = Rows(plan, [left, right], options with { Merge = false }, 0), merged = Rows(plan, [left, right], options with { Merge = true }, 1);
                 if (!ordered)
                 {
@@ -132,7 +134,8 @@ public partial class MergeJoinTests
         if (to - from < 300) return;
         Assert.True(pairs > 30_000, $"only {pairs} rows were compared");
         // No way of pairing that the rounds do not take: items, left batches the reading thread pairs alone, items gone on with.
-        Assert.True(watch.Items >= (to - from) / 2 && watch.Alone >= (to - from) / 20 && watch.Continued >= (to - from) / 20, $"{watch.Items} items, {watch.Alone} times alone, {watch.Continued} gone on with");
+        Assert.True(watch.Items >= (to - from) / 2 && watch.Alone >= (to - from) / 20 && watch.Continued >= (to - from) / 20 && watch.Runs >= (to - from) / 20,
+            $"{watch.Items} items, {watch.Alone} times alone, {watch.Continued} gone on with, {watch.Runs} runs of one key not written");
     }
 
     private static readonly string[] s_integers = ["S", "I", "U", "L"];
@@ -183,7 +186,9 @@ public partial class MergeJoinTests
                 int block = 64 << random.Next(3);
                 EngineOptions options = new(BlockRows: block, Threads: random.Next(4) switch { 0 => 1, 1 => 2, _ => 5 }, MorselRows: block << random.Next(3), BatchRows: random.Next(2) == 0 ? 7 : 65536, PassRows: random.Next(2) == 0 ? 1 : 8192,
                     // Items ahead also for one thread; hardly a byte to hold ahead (a left batch whose right rows are in more than one batch is then the reading thread's), some, or more than there is.
-                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 }) { Merging = watch };
+                    MergeAhead: random.Next(4) switch { 0 => 1, 1 => 3, _ => 0 }, AheadBytes: random.Next(3) switch { 0 => 1, 1 => 2000, _ => 64 << 20 },
+                    // The rows of one key as left rows by right rows from few pairs on, from more, or never.
+                    RunPairs: random.Next(3) switch { 0 => 0, 1 => 20, _ => 300 }) { Merging = watch };
                 List<string> hashed = Rows(plan, sources, options with { Merge = false }, 0), merged = Rows(plan, sources, options with { Merge = true }, expected, expected == 2 ? [0, 1, 2] : [0, 1]);
                 if (!(lowerOrdered && upperOrdered))
                 {

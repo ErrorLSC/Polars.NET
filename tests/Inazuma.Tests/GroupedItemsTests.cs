@@ -3,6 +3,7 @@ using Apache.Arrow;
 using Kaminari.Inazuma;
 using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Ordering;
 using static Inazuma.Tests.MergeJoinTests;
 
@@ -266,5 +267,43 @@ public sealed class GroupedItemsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(GroupAhead: -1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(MergeAhead: -1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], new(AheadBytes: 0)));
+    }
+
+    /// <summary>
+    /// What the threads of the input's own stream hold ahead of the grouping is counted, in a count of the input's own, and bounded by
+    /// it: a quarter of the bytes the grouping may hold ahead. The input is behind a filter (a bare table is handed on as it is),
+    /// eight threads, a morsel of 64 rows whose piece holds 768 bytes (a number and its key). With more allowed than there is, eight
+    /// morsels are ahead; with 8 KB (2 KB for the input) one is begun only while fewer than three wait; with a byte, only the one the
+    /// reader waits for. The groups are the same, and nothing stays counted, read to the end or let go of after a batch.
+    /// </summary>
+    [Theory]
+    [InlineData(64L << 20)]
+    [InlineData(8L << 10)]
+    [InlineData(1L)]
+    public void WhatTheInputsThreadsHoldAhead_IsCountedAndBoundedByItsShare(long aheadBytes)
+    {
+        using Made made = new();
+        MemoryBatchSource source = made.Of([.. Enumerable.Range(0, 20_000).Select(static i => R(i / 4, i))], 512, s_byI);
+        LogicalPlan kept = LogicalPlan.NewFilter(Scan(0), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("L"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0))));
+        LogicalPlan plan = PlanTests.GroupBy(kept, [("I", Col("I"))], [("n", PlanTests.Agg(AggKind.Len, null)), ("s", PlanTests.Agg(AggKind.Sum, Col("L")))], inOrder: true);
+        GroupingWatch watch = new();
+        EngineOptions options = new(BlockRows: 64, Threads: 8, MorselRows: 64, BatchRows: 100, PassRows: 1, Group: true, GroupRows: 16, AheadBytes: aheadBytes);
+        Assert.Equal([.. Enumerable.Range(0, 5000).Select(static g => $"{g}|4|{16 * g + 6}")], Exact(plan, source, options with { Watch = watch }));
+        const long piece = 64 * 12;
+        ByteBudget input = watch.Input!;
+        Assert.Equal(Math.Max(1, aheadBytes / 4), input.Max);
+        Assert.Equal((0, 0), (input.Held, watch.Bytes!.Held));
+        // (The first morsel of all is begun before a piece's bytes are known, and counted once it is made.)
+        if (aheadBytes == 64L << 20) Assert.InRange(input.Peak, 5 * piece, 9 * piece);
+        else if (aheadBytes == 8L << 10) Assert.InRange(input.Peak, 2 * piece, input.Max + 2 * piece);
+        else Assert.InRange(input.Peak, piece, 2 * piece);
+        GroupingWatch stopped = new();
+        using (IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(source)], options with { Watch = stopped }).Execute())
+        {
+            using RecordBatch? first = stream.ReadNextRecordBatch();
+            Assert.NotNull(first);
+        }
+        Assert.Equal((0, 0), (stopped.Input!.Held, stopped.Bytes!.Held));
+        Assert.True(stopped.Input.Peak > 0, "nothing of the input was counted");
     }
 }

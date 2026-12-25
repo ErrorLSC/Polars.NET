@@ -180,6 +180,9 @@ public class MergePairsTests
     {
         var merge = new MergePairs(order, kind, nullsEqual);
         List<(int Left, int Right)> pairs = [];
+        // Runs of right rows reported with their left rows instead of written, from a few pairs on, or never.
+        int runPairs = random.Next(3) == 0 ? 0 : random.Next(1, 40), runRows = random.Next(1, 4);
+        bool reported = false; // a call stopped at such a run with pairs in the buffers: the next one stops there with none
         int capacity = random.Next(1, 8);
         int[] lefts = new int[capacity], rights = new int[capacity];
         MergeState state = default;
@@ -202,8 +205,13 @@ public class MergePairsTests
                 MergeState before = state;
                 MergeStop stop = ended
                     ? merge.Rest(leftKeys.Length, ref state, lefts, rights, out int count)
-                    : merge.Next(leftKeys, window!, wholeRun, moreRight, ref state, lefts, rights, out count);
+                    : merge.Next(leftKeys, window!, wholeRun, moreRight, ref state, lefts, rights, out count, runPairs, runRows);
                 Assert.InRange(count, 0, capacity);
+                if (reported)
+                {
+                    Assert.True(stop == MergeStop.Product && count == 0, $"{where}: a run reported once is not reported again ({stop}, {count} pairs)");
+                    reported = false;
+                }
                 for (int i = 0; i < count; i++)
                 {
                     Assert.InRange(lefts[i], 0, leftKeys.Length - 1);
@@ -239,6 +247,32 @@ public class MergePairsTests
                     case MergeStop.Full:
                         Assert.Equal(capacity, count);
                         break;
+                    case MergeStop.Product:
+                    {
+                        Assert.True(merge.HasRights && runPairs > 0 && !ended, $"{where}: a run reported where none is asked for");
+                        // (Neither the left row nor the right one moved: the state says the same again, as the asserts above allow.)
+                        Assert.Equal(0, state.Paired);
+                        Assert.InRange(state.LeftEnd, state.Left + 1, leftKeys.Length);
+                        int first = wholeRun ? 0 : state.Right, last = wholeRun ? window!.Length : state.RunEnd;
+                        Assert.InRange(last, first + runRows, window!.Length);
+                        Assert.True((long)(state.LeftEnd - state.Left) * (last - first) >= runPairs, $"{where}: fewer pairs than asked for are reported");
+                        if (count > 0 && random.Next(2) == 0)
+                        {
+                            // As one that hands the pairs on first: the same stop again.
+                            reported = true;
+                            break;
+                        }
+                        int taken = random.Next(1, state.LeftEnd - state.Left + 1);
+                        for (int l = state.Left; l < state.Left + taken; l++)
+                        {
+                            for (int r = first; r < last; r++) pairs.Add((left.Start(leftBatch) + l, windowStart + r));
+                        }
+                        int at = state.Left;
+                        state.Took(taken);
+                        Assert.Equal(at + taken, state.Left);
+                        t_products++;
+                        break;
+                    }
                     case MergeStop.RunAtEnd:
                         Assert.True(merge.HasRights && !wholeRun && moreRight, $"{where}: a run reported where none is asked for");
                         Assert.InRange(state.Right, 0, window!.Length - 1);
@@ -303,6 +337,10 @@ public class MergePairsTests
         }
     }
 
+    /// <summary>The runs <see cref="Drive"/> was given as left rows by right rows, on this thread.</summary>
+    [ThreadStatic]
+    private static int t_products;
+
     private static string Text(List<(int Left, int Right)> pairs) => string.Join(" ", pairs.Select(p => $"{p.Left}:{p.Right}"));
 
     [Theory]
@@ -320,6 +358,7 @@ public class MergePairsTests
     {
         string[] kinds = keyKinds.Split(',');
         int plainRounds = 0;
+        t_products = 0;
         for (int seed = 0; seed < 400; seed++)
         {
             var random = new Random(seed * 7919 + keyKinds.Length);
@@ -341,6 +380,96 @@ public class MergePairsTests
         }
         // Not vacuous: plain keys were read plainly in a good part of the rounds.
         if (kinds.Length == 1 && IsPlain(kinds[0])) Assert.InRange(plainRounds, 20, 400);
+        // Nor are the runs given as left rows by right rows: a hundred and more (with two keys, fewer rows have one), in the pairs compared above.
+        Assert.True(t_products >= 100, $"{keyKinds}: {t_products} runs reported");
+    }
+
+    /// <summary>
+    /// Where a run of right rows is reported with its left rows (<see cref="MergeStop.Product"/>) and where its pairs are written:
+    /// from <paramref name="runRows"/> right rows on, with left rows enough for <paramref name="runPairs"/> pairs, neither one less.
+    /// The pairs are the same either way (the theories above); this is about which way.
+    /// </summary>
+    [Theory]
+    // right rows, left rows, pairs asked for, right rows asked for, plain numbers read plainly: the runs reported
+    [InlineData(5, 4, 20, 5, false, 1)] // exactly as many of both
+    [InlineData(5, 3, 20, 5, false, 0)] // a left row short: 15 pairs
+    [InlineData(4, 100, 20, 5, false, 0)] // a right row short, however many left rows
+    [InlineData(5, 100, 0, 5, false, 0)] // not asked for
+    [InlineData(5, 4, 17, 5, false, 1)] // 17 pairs need four left rows of five right ones
+    [InlineData(5, 3, 16, 5, false, 0)] // and 16 need four as well
+    [InlineData(40, 1, 20, 5, false, 1)] // one left row is enough where the right rows alone are that many pairs
+    [InlineData(16, 4, 64, 16, true, 1)] // the plain loop leaves such a run to be reported: from sixteen right rows on, whatever is asked
+    [InlineData(16, 3, 64, 16, true, 0)]
+    [InlineData(16, 1, 8, 16, true, 1)] // fewer pairs asked for than the run has rows: one left row is looked at, not the row before it
+    [InlineData(15, 100, 64, 1, true, 0)] // fewer than sixteen: the plain loop writes them, having room
+    [InlineData(24, 3, 64, 16, false, 1)] // 72 pairs
+    [InlineData(24, 3, 64, 16, true, 0)] // which the plain loop writes: it looks four left rows on (64 by the next power of two below 24)
+    [InlineData(24, 4, 64, 16, true, 1)]
+    public void ARunIsReportedWithItsLeftRows_FromEnoughRowsOfBothSidesOn(int rightRows, int leftRows, int runPairs, int runRows, bool plain, int expected)
+    {
+        // A key before the run on each side, and one after it.
+        object?[] leftValues = [1L, .. Enumerable.Repeat((object?)5L, leftRows), 9L], rightValues = [3L, .. Enumerable.Repeat((object?)5L, rightRows), 7L, 9L];
+        using var left = new Side(["int64"], [leftValues], [0, leftValues.Length]);
+        using var right = new Side(["int64"], [rightValues], [0, rightValues.Length]);
+        foreach (MergeKind kind in (MergeKind[])[MergeKind.Inner, MergeKind.Left])
+        {
+            var merge = new MergePairs([new SortKey()], kind, nullsEqual: false);
+            MergeKeys leftKeys = left.Batch(0, plain), rightKeys = right.Batch(0, plain);
+            int[] lefts = new int[8192], rights = new int[8192];
+            MergeState state = default;
+            int products = 0, written = 0;
+            MergeStop stop;
+            int count;
+            while ((stop = merge.Next(leftKeys, rightKeys, wholeRun: false, moreRight: false, ref state, lefts, rights, out count, runPairs, runRows)) == MergeStop.Product)
+            {
+                written += count;
+                products++;
+                // The left rows of the key, all of them, by the right rows of the run: those the state names.
+                Assert.Equal((1, 1 + leftRows, 1, 1 + rightRows, 0), (state.Left, state.LeftEnd, state.Right, state.RunEnd, state.Paired));
+                state.Took(leftRows);
+            }
+            written += count;
+            Assert.Equal(MergeStop.LeftEnd, stop);
+            Assert.Equal(expected, products);
+            // What is not reported is written: a pair a left row of the keys 1 (without a match: a left join's) and 9, and those of the run.
+            Assert.Equal((kind == MergeKind.Left ? 2 : 1) + (expected == 0 ? leftRows * rightRows : 0), written);
+        }
+        // A semi join never reports: one right row of a key decides.
+        var semi = new MergePairs([new SortKey()], MergeKind.Semi, nullsEqual: false);
+        MergeState semiState = default;
+        int[] rows = new int[8192];
+        Assert.Equal(MergeStop.LeftEnd, semi.Next(left.Batch(0, plain), right.Batch(0, plain), false, false, ref semiState, rows, [], out int kept, Math.Max(1, runPairs), 1));
+        Assert.Equal(leftRows + 1, kept);
+    }
+
+    [Fact]
+    public void ALeftRowWithPairsWritten_IsNotReported_TheRowsBehindItAre()
+    {
+        // Five right rows of a key and four left ones, buffers for three pairs. Nothing is to be reported at first: the call stops
+        // inside the run, three pairs of the first left row written.
+        object?[] leftValues = [.. Enumerable.Repeat((object?)5L, 4)], rightValues = [.. Enumerable.Repeat((object?)5L, 5)];
+        using var left = new Side(["int64"], [leftValues], [0, 4]);
+        using var right = new Side(["int64"], [rightValues], [0, 5]);
+        var merge = new MergePairs([new SortKey()], MergeKind.Inner, nullsEqual: false);
+        MergeKeys leftKeys = left.Batch(0, plain: false), rightKeys = right.Batch(0, plain: false);
+        int[] lefts = new int[3], rights = new int[3];
+        MergeState state = default;
+        Assert.Equal(MergeStop.Full, merge.Next(leftKeys, rightKeys, wholeRun: false, moreRight: false, ref state, lefts, rights, out int count));
+        Assert.Equal((3, 0, 3), (count, state.Left, state.Paired));
+        // Runs are to be reported from now on: the row's other two pairs are written all the same, and the rows behind it reported.
+        Assert.Equal(MergeStop.Product, merge.Next(leftKeys, rightKeys, wholeRun: false, moreRight: false, ref state, lefts, rights, out count, runPairs: 1, runRows: 1));
+        Assert.Equal((2, 1, 4, 0), (count, state.Left, state.LeftEnd, state.Paired));
+        Assert.Equal((0, 3, 0, 4), (lefts[0], rights[0], lefts[1], rights[1]));
+    }
+
+    [Fact]
+    public void LeftRowsTakenOfAReportedRun_AreCheckedAgainstIt()
+    {
+        MergeState state = new() { Left = 3, LeftEnd = 7 };
+        Assert.Throws<ArgumentOutOfRangeException>(() => state.Took(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => state.Took(5));
+        state.Took(4);
+        Assert.Equal(7, state.Left);
     }
 
     [Theory]

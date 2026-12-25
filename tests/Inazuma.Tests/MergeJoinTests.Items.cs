@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
+using Apache.Arrow;
 using Kaminari.Inazuma;
+using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Ordering;
 
 namespace Inazuma.Tests;
@@ -9,8 +12,8 @@ namespace Inazuma.Tests;
 public partial class MergeJoinTests
 {
     /// <summary>Batches as the tables give them (none put together), 64 rows a block and a morsel.</summary>
-    private static EngineOptions Items(int threads, int ahead, MergingWatch watch, long aheadBytes = 64 << 20) =>
-        new(BlockRows: 64, Threads: threads, MorselRows: 64, BatchRows: 100, PassRows: 1, MergeAhead: ahead, AheadBytes: aheadBytes) { Merging = watch };
+    private static EngineOptions Items(int threads, int ahead, MergingWatch watch, long aheadBytes = 64 << 20, int runPairs = 16384) =>
+        new(BlockRows: 64, Threads: threads, MorselRows: 64, BatchRows: 100, PassRows: 1, MergeAhead: ahead, AheadBytes: aheadBytes, RunPairs: runPairs) { Merging = watch };
 
     /// <summary>
     /// The bytes a thread may hold ahead in the shape `long`: more than two batches of 64 right rows hold (a number and its key, 768
@@ -40,6 +43,8 @@ public partial class MergeJoinTests
     /// <item>back: three left rows of every other number in batches of two, two right rows of it and one of the next in batches of
     /// three, and hardly a byte: a left batch that needs two right batches is the reading thread's, which ends it in the middle of a
     /// key, standing at the first right row of that key; the next left batch, an item, has its right rows from that row on.</item>
+    /// <item>runs: the rows of `many`, and the rows of one key handed on as left rows by right rows from 256 pairs on (seven left rows
+    /// of a key by its forty right ones), their pairs not written: an item is not gone on with for them, however many they are.</item>
     /// <item>nulls: a tail of null keys on both sides, behind keys of two and one rows.</item>
     /// <item>gaps: every other key on each side missing, some of the left's past the last right row.</item>
     /// </list>
@@ -52,6 +57,7 @@ public partial class MergeJoinTests
     [InlineData("sparse")]
     [InlineData("wide")]
     [InlineData("back")]
+    [InlineData("runs")]
     [InlineData("nulls")]
     [InlineData("gaps")]
     public void ALeftBatchAndItsRightBatches_ArePairedAsAnItem_OrByTheReadingThread(string shape)
@@ -62,7 +68,7 @@ public partial class MergeJoinTests
         {
             "fk" => (Of(4000, static i => i / 2), Of(2000, static i => i), 96, 80),
             "unique" => (Of(1000, static i => i), Of(4000, static i => i / 4), 96, 80),
-            "many" or "wide" => (Of(600, static i => i / 40), Of(600, static i => i / 40), 64, 72),
+            "many" or "wide" or "runs" => (Of(600, static i => i / 40), Of(600, static i => i / 40), 64, 72),
             "back" => (Of(300, static i => i / 3 * 2), Of(300, static i => i / 3 * 2 + (i % 3 == 2 ? 1 : 0)), 2, 3),
             "long" => (Of(1500, static i => i / 2), Of(1300, static i => i < 400 ? i : i < 700 ? 400 : i - 299), 96, 64),
             "sparse" => (Of(250, static i => i * 16), Of(4000, static i => i), 50, 80),
@@ -72,17 +78,20 @@ public partial class MergeJoinTests
         MemoryBatchSource left = made.Of(leftRows, leftBatch, s_byI), right = made.Of(rightRows, rightBatch, s_byI);
         // Hardly a byte for `sparse`; for `long` what the batches of a short key hold, and not those of the long one.
         long bytes = shape switch { "sparse" or "wide" => 64, "back" => 1, "long" => LongShare, _ => 64 << 20 };
+        int runPairs = shape == "runs" ? 256 : 16384;
         foreach (JoinKind kind in s_kinds)
         {
             foreach (bool nullsEqual in (bool[])[false, true])
             {
                 LogicalPlan plan = Project(Join(Scan(0), Scan(1), ["I"], kind, nullsEqual), [.. ((string[])["I", "L", "T", .. kind.IsInner || kind.IsLeft ? (string[])["L_r"] : []]).Select(static c => (c, Col(c)))]);
                 MergingWatch one = new(), five = new(), two = new(), none = new();
-                List<string> rows = Same(plan, [left, right], 1, Items(1, 4, one, bytes));
-                Assert.Equal(rows, Same(plan, [left, right], 1, Items(5, 0, five, bytes)));
-                Assert.Equal(rows, Same(plan, [left, right], 1, Items(2, 3, two, bytes)));
-                Assert.Equal(rows, Same(plan, [left, right], 1, Items(1, 0, none, bytes)));
-                string where = $"{shape}, {kind}, nulls equal {nullsEqual}: {one.Items} items, {one.Alone} times alone, {one.Continued} gone on with";
+                List<string> rows = Same(plan, [left, right], 1, Items(1, 4, one, bytes, runPairs));
+                Assert.Equal(rows, Same(plan, [left, right], 1, Items(5, 0, five, bytes, runPairs)));
+                Assert.Equal(rows, Same(plan, [left, right], 1, Items(2, 3, two, bytes, runPairs)));
+                Assert.Equal(rows, Same(plan, [left, right], 1, Items(1, 0, none, bytes, runPairs)));
+                string where = $"{shape}, {kind}, nulls equal {nullsEqual}: {one.Items} items, {one.Alone} times alone, {one.Continued} gone on with, {one.Runs} runs not written";
+                // Only where it is asked for from few pairs on is a key's rows handed on unwritten; and whoever pairs, the same of them.
+                if (shape != "runs") Assert.True((one.Runs, five.Runs, two.Runs, none.Runs) == (0, 0, 0, 0), where);
                 // No items at all with one thread that is given none ahead.
                 Assert.Equal((0, 0, 0), (none.Items, none.Alone, none.Continued));
                 // The reading thread decides by the rows, whoever pairs: the threads change nothing of it (the bytes held do: not here, but for `sparse`).
@@ -96,6 +105,13 @@ public partial class MergeJoinTests
                     case "many":
                         // Semi and anti joins make a pair a left row at most.
                         Assert.True(one.Items >= 5 && one.Alone == 0 && (pairs ? one.Continued >= 3 : one.Continued == 0), where);
+                        break;
+                    case "runs":
+                        // Fifteen keys; one whose left rows end a batch with fewer than seven of them has those written. (Semi and anti
+                        // joins pair no rows.) Without the pairs of whole keys an item writes fewer pairs than it has rows.
+                        Assert.True(pairs ? one.Runs >= 15 && one.Runs == five.Runs && one.Runs == two.Runs && none.Runs >= 15 && one.Continued == 0 : (one.Runs, five.Runs, none.Runs) == (0, 0, 0),
+                            $"{where}; five threads: {five.Runs} runs, two: {two.Runs}, one without items: {none.Runs}");
+                        Assert.True(one.Items >= 5 && one.Alone == 0, where);
                         break;
                     case "long":
                         // (Semi and anti joins copy no rows of a key: one right row of it decides.)
@@ -159,6 +175,141 @@ public partial class MergeJoinTests
         const long item = 3 * 512 * 12 + 2 * 512 * 8;
         Assert.InRange(watch.Bytes!.Peak, item / 2, aheadBytes == 1 ? 3 * item : aheadBytes == 40 << 10 ? aheadBytes + 2 * item : 16 * item);
         Assert.Equal(0, watch.Bytes.Held);
+    }
+
+    /// <summary>
+    /// Rows of one key handed on as left rows by right rows hold their two batches until they are let go of, read or not: a reader
+    /// that wants ten rows of them and stops leaves nothing counted (their batches are freed), with items and without.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 0)]
+    [InlineData(1, 3)]
+    [InlineData(1, 0)]
+    public void RowsOfOneKeyNotWritten_AreLetGoOfWhenTheReaderStops(int threads, int ahead)
+    {
+        using Made made = new();
+        Row[] rows = [.. Enumerable.Range(0, 600).Select(static i => R(i / 40, i))];
+        MemoryBatchSource left = made.Of(rows, 64, s_byI), right = made.Of(rows, 72, s_byI);
+        foreach (JoinKind kind in (JoinKind[])[JoinKind.Inner, JoinKind.Left])
+        {
+            MergingWatch watch = new();
+            LogicalPlan plan = LogicalPlan.NewLimit(Project(Join(Scan(0), Scan(1), ["I"], kind), ("L", Col("L")), ("L_r", Col("L_r"))), 0, 50);
+            List<string> got = Rows(plan, [left, right], Items(threads, ahead, watch, runPairs: 256) with { Merge = true }, 1, [0, 1]);
+            // The first left row with the forty right rows of its key, then the second with its first ten.
+            Assert.Equal([.. Enumerable.Range(0, 50).Select(static i => $"{i / 40}|{i % 40}")], got);
+            Assert.True(watch.Runs >= 1, $"{kind}: {watch.Runs} runs not written");
+            if (watch.Bytes is { } held) Assert.Equal(0, held.Held);
+        }
+    }
+
+    /// <summary>
+    /// Left rows of a key handed on with its right rows are as many as make about 2^30 rows at a time, and one where the right rows
+    /// alone are more: rows are numbered by an int, and one left row by the rows of any batch is within it.
+    /// </summary>
+    [Theory]
+    [InlineData(3, 10, 3)]
+    [InlineData(5000, 3000, 5000)]
+    [InlineData(5, 1 << 29, 2)]
+    [InlineData(5, (1 << 30) + 1, 1)]
+    [InlineData(5, int.MaxValue, 1)]
+    [InlineData(int.MaxValue, 16, 1 << 26)]
+    public void LeftRowsHandedOnWithTheRightRowsOfTheirKey_AreNumberedWithinAnInt(int leftRows, int run, int expected)
+    {
+        int taken = MergedRows.LeftRowsTaken(leftRows, run);
+        Assert.Equal(expected, taken);
+        Assert.InRange((long)taken * run, 1, int.MaxValue);
+    }
+
+    /// <summary>
+    /// What the threads of a side's own stream hold ahead of the merge is counted, in a count of the side's own, and bounded by it: a
+    /// quarter of the bytes the merge may hold ahead. Each side is behind a filter here (a bare table is handed on as it is, and
+    /// nothing of it is ahead), eight threads, a morsel of 64 rows whose piece holds 768 bytes (a number and its key). With more
+    /// allowed than there is, eight morsels are ahead; with 8 KB (2 KB a side) a morsel is begun only while fewer than three wait;
+    /// with a byte, only the one the reader waits for. The rows are the same, and nothing stays counted: whether the join is read to
+    /// its end, or let go of after a batch.
+    /// </summary>
+    [Theory]
+    [InlineData(64L << 20)]
+    [InlineData(8L << 10)]
+    [InlineData(1L)]
+    public void WhatASidesThreadsHoldAhead_IsCountedAndBoundedByItsShare(long aheadBytes)
+    {
+        using Made made = new();
+        var (left, right) = ForeignKey(made, 20_000);
+        static LogicalPlan Kept(int slot) => LogicalPlan.NewFilter(Scan(slot), ScalarExpr.NewBinary(BinaryOp.GtEq, Col("L"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(0))));
+        LogicalPlan plan = Project(Join(Kept(0), Kept(1), ["I"], JoinKind.Inner), ("I", Col("I")), ("L", Col("L")), ("L_r", Col("L_r")));
+        MergingWatch watch = new();
+        List<string> rows = Same(plan, [left, right], 1, Items(8, 0, watch, aheadBytes));
+        Assert.Equal(40_000, rows.Count);
+        const long piece = 64 * 12;
+        ByteBudget[] sides = [watch.Left!, watch.Right!];
+        foreach (ByteBudget side in sides)
+        {
+            Assert.Equal(Math.Max(1, aheadBytes / 4), side.Max);
+            Assert.Equal(0, side.Held);
+            // (The first morsel of all is begun before a piece's bytes are known, and counted once it is made.)
+            if (aheadBytes == 64L << 20) Assert.InRange(side.Peak, 5 * piece, 9 * piece);
+            else if (aheadBytes == 8L << 10) Assert.InRange(side.Peak, 2 * piece, side.Max + 2 * piece);
+            else Assert.InRange(side.Peak, piece, 2 * piece);
+        }
+        Assert.Equal(0, watch.Bytes!.Held);
+        // Let go of after a batch: what the sides' threads made and no one read is given back as it is freed.
+        MergingWatch stopped = new();
+        using (IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(left), SourceBinding.NewTable(right)], Items(8, 0, stopped, aheadBytes) with { Merge = true }).Execute())
+        {
+            using RecordBatch? first = stream.ReadNextRecordBatch();
+            Assert.NotNull(first);
+        }
+        Assert.Equal((0, 0, 0), (stopped.Left!.Held, stopped.Right!.Held, stopped.Bytes!.Held));
+        Assert.True(stopped.Left.Peak > 0 && stopped.Right.Peak > 0, "nothing of the sides was counted");
+    }
+
+    /// <summary>
+    /// Keys in memory that is not the pool's (arrays of another library, here managed arrays) are read by the addresses of their
+    /// buffers as well, held in place for as long as the batch is held: a string view key and a number, a table handed on to the
+    /// merge as it is. The rows are the hashed join's.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(4, 0)]
+    public void KeysInMemoryOfAnother_AreReadByAddressToo(int threads, int ahead)
+    {
+        using Made made = new();
+        Row[] Of(int rows, int each) => [.. Enumerable.Range(0, rows).Select(i => R(i, i / each, $"a key longer than a view holds, {i / each / 3:D5}"))];
+        (string, SortKey)[] byTL = [("T", new SortKey()), ("L", new SortKey())];
+        List<RecordBatch> managed = [];
+        try
+        {
+            MemoryBatchSource Managed(Row[] rows, int batchRows)
+            {
+                int first = managed.Count;
+                foreach (Row[] some in rows.Chunk(batchRows))
+                {
+                    using Kaminari.Sazanami.Data.Building.ArrowRowBuilder<Row> builder = new();
+                    builder.AppendRange(some);
+                    using RecordBatch batch = builder.ExportBatch();
+                    managed.Add(new(batch.Schema, [.. Enumerable.Range(0, batch.ColumnCount).Select(c =>
+                    {
+                        ArrayData data = batch.Column(c).Data;
+                        return ArrowArrayFactory.BuildArray(new ArrayData(data.DataType, data.Length, data.NullCount, data.Offset, [.. data.Buffers.Select(static b => b.IsEmpty ? ArrowBuffer.Empty : new ArrowBuffer(b.Span.ToArray()))]));
+                    })], batch.Length));
+                }
+                return new("rows", managed[first].Schema, managed[first..], byTL, DeclaredOrder.Check);
+            }
+            MemoryBatchSource left = Managed(Of(900, 2), 96), right = Managed(Of(400, 1), 80);
+            foreach (JoinKind kind in s_kinds)
+            {
+                MergingWatch watch = new();
+                LogicalPlan plan = Project(Join(Scan(0), Scan(1), ["T", "L"], kind), [.. ((string[])["I", "T", .. kind.IsInner || kind.IsLeft ? (string[])["I_r"] : []]).Select(static c => (c, Col(c)))]);
+                List<string> rows = Same(plan, [left, right], 1, Items(threads, ahead, watch));
+                Assert.Equal(kind.IsInner || kind.IsSemi ? 800 : kind.IsLeft ? 900 : 100, rows.Count);
+                Assert.Equal(0, watch.ThroughArrays);
+            }
+        }
+        finally
+        {
+            foreach (RecordBatch batch in managed) batch.Dispose();
+        }
     }
 
     /// <summary>
@@ -240,32 +391,39 @@ public partial class MergeJoinTests
     /// left row of a left join; whatever the bytes that may be held ahead.
     /// </summary>
     [Theory]
-    [InlineData(1, 4, 64 << 20)]
-    [InlineData(5, 0, 64 << 20)]
-    [InlineData(5, 0, 1)]
-    [InlineData(2, 3, 300)]
-    public void TablesTrustedWrongly_EndTheJoinMadeOfItems(int threads, int ahead, long aheadBytes)
+    [InlineData(1, 4, 64 << 20, 16384)]
+    [InlineData(5, 0, 64 << 20, 16)]
+    [InlineData(5, 0, 1, 16)]
+    [InlineData(2, 3, 300, 16384)]
+    public void TablesTrustedWrongly_EndTheJoinMadeOfItems(int threads, int ahead, long aheadBytes, int runPairs)
     {
         using Made made = new();
-        long items = 0;
+        long items = 0, runs = 0;
         for (int seed = 0; seed < 12; seed++)
         {
             Random random = new(56000000 + seed);
             Row[] Shuffled(int rows) => [.. Enumerable.Range(0, rows).Select(i => R(random.Next(5) == 0 ? null : random.Next(40), i))];
             // In order but for some rows, or in none.
             Row[] Nearly(int rows) => [.. Enumerable.Range(0, rows).Select(i => R(random.Next(20) == 0 ? random.Next(rows / 2) : i / 2, i))];
-            bool near = seed % 2 == 0;
-            MemoryBatchSource left = made.Of(near ? Nearly(600) : Shuffled(600), 1 + seed % 7 * 9, s_byI, DeclaredOrder.Trust), right = made.Of(near ? Nearly(400) : Shuffled(400), 1 + seed % 5 * 11, s_byI, DeclaredOrder.Trust);
+            // Keys of thirty rows, some rows of other keys among them: where rows of one key are handed on unwritten, the look ahead that
+            // says there may be enough of them is wrong at times.
+            Row[] Hot(int rows) => [.. Enumerable.Range(0, rows).Select(i => R(random.Next(20) == 0 ? random.Next(rows / 30) : i / 30, i))];
+            bool near = seed % 2 == 0, hot = seed % 3 == 2;
+            MemoryBatchSource left = made.Of(hot ? Hot(600) : near ? Nearly(600) : Shuffled(600), 1 + seed % 7 * 9, s_byI, DeclaredOrder.Trust),
+                right = made.Of(hot ? Hot(400) : near ? Nearly(400) : Shuffled(400), 1 + seed % 5 * 11, s_byI, DeclaredOrder.Trust);
             foreach (JoinKind kind in s_kinds)
             {
                 MergingWatch watch = new();
-                List<string> rows = Rows(Project(Join(Scan(0), Scan(1), ["I"], kind, nullsEqual: seed % 3 == 0), ("L", Col("L"))), [left, right], Items(threads, ahead, watch, aheadBytes) with { Merge = true }, 1, [0, 1]);
+                List<string> rows = Rows(Project(Join(Scan(0), Scan(1), ["I"], kind, nullsEqual: seed % 3 == 0), ("L", Col("L"))), [left, right], Items(threads, ahead, watch, aheadBytes, runPairs) with { Merge = true }, 1, [0, 1]);
                 Assert.InRange(rows.Count, 0, AtMost(kind, 600, 400));
+                runs += watch.Runs;
                 if (kind.IsLeft) Assert.Equal(600, rows.Distinct().Count());
                 else if (!kind.IsInner) Assert.Equal(rows.Count, rows.Distinct().Count());
                 items += watch.Items;
             }
         }
         Assert.True(items > 100, $"{items} items");
+        // (With a byte to hold ahead most left batches are the reading thread's, and fewer keys are whole in a window.)
+        Assert.True(runPairs == 16 ? runs >= 5 : runs == 0, $"{runs} runs of one key not written");
     }
 }
