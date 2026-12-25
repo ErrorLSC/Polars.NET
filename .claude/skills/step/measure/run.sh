@@ -45,8 +45,8 @@
 #   run.sh prof <li|syn|tpch|grp|mjs> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh polars group            what `time grp i64` times, with the same ROWS and GROUP (POLARS_MAX_THREADS=1 beside T=1)
-#   run.sh polars join             what `time mjs fk` times (SHAPE=rev|str|hot: `mjs rev`, `str`, `hot` with KEYROWS), with the same ROWS, the tables
-#                                  flagged sorted and not
+#   run.sh polars join             what `time mjs fk` times (SHAPE=rev|str|hot|wide: `mjs rev`, `str`, `hot` with KEYROWS, `WIDE=1 mjs fk`), with the
+#                                  same ROWS, the tables flagged sorted and not
 #   run.sh polars-sql [query ...]  the texts of $INAZUMA_BENCH/tpch-sql on Python Polars' SQL over the files of TPCH_DATA, both engines
 #   run.sh duck                    the same on Python DuckDB (T: one number of threads)
 # Environment: AOT=1 times the Native AOT build; ISA=<set> (with aot and AOT=1) one built for that instruction set; T threads ("1,2,4,8,16"), B block rows, M morsel rows, A groups a thread

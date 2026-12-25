@@ -19,15 +19,18 @@ if len(sys.argv)>2 and sys.argv[2]=="join":
  # What `run.sh time mjs fk|rev` times: two tables of (key, value) held in memory in the order of the key, joined by it (a count and a sum of each side),
  # flagged sorted (a merge-join in the streaming engine) and not (hashed), the median of five after one that is dropped. SHAPE: fk (ROWS left rows, two a
  # key, half as many right ones), rev (the sides the other way round), str (fk, the key a string of 11 digits: `mjs str`) or hot (keys of KEYROWS rows,
- # 3000 unless said, on both sides: `mjs hot`, ROWS=60000 or 600000).
+ # 3000 unless said, on both sides: `mjs hot`, ROWS=60000 or 600000) or wide (fk with two columns more of each side read, a number added up and a string
+ # of 27 bytes whose greatest is taken: `WIDE=1 mjs fk`, ROWS=4000000).
  n=int(os.environ.get("ROWS","20000000")); shape=os.environ.get("SHAPE","fk"); rev=shape=="rev"; each=int(os.environ.get("KEYROWS","3000"))
  many=pl.DataFrame({"k":pl.int_range(0,n,eager=True)//2,"a":pl.int_range(0,n,eager=True)*7919%10007}); one=pl.DataFrame({"k":pl.int_range(0,n//2,eager=True),"a":pl.int_range(0,n//2,eager=True)*7919%10007})
  if shape=="hot": many=one=pl.DataFrame({"k":pl.int_range(0,n,eager=True)//each,"a":pl.int_range(0,n,eager=True)*7919%10007})
  if shape=="str": many,one=(t.with_columns(pl.col("k").cast(pl.String).str.zfill(11)) for t in (many,one))
+ if shape=="wide": many,one=(t.with_row_index("r").with_columns((pl.col("r")%1013).cast(pl.Int64).alias("a2"),(pl.lit("payload of the row ")+(pl.col("r").cast(pl.Int64)*31%100003).cast(pl.String).str.zfill(8)).alias("as")).drop("r") for t in (many,one))
  l,r=(one,many) if rev else (many,one)
+ more=[pl.col("a2").sum(),pl.col("b2").sum(),pl.col("as").max(),pl.col("bs").max()] if shape=="wide" else []
  for flagged in(True,False):
-  x=l.lazy().set_sorted("k") if flagged else l.lazy(); y=r.lazy().rename({"k":"rk","a":"b"}); y=y.set_sorted("rk") if flagged else y
-  q=x.join(y,left_on="k",right_on="rk").select(pl.len(),pl.col("a").sum(),pl.col("b").sum())
+  x=l.lazy().set_sorted("k") if flagged else l.lazy(); y=r.lazy().rename({"k":"rk","a":"b","a2":"b2","as":"bs"},strict=False); y=y.set_sorted("rk") if flagged else y
+  q=x.join(y,left_on="k",right_on="rk").select(pl.len(),pl.col("a").sum(),pl.col("b").sum(),*more)
   nodes=q.show_graph(engine="streaming",plan_stage="physical",raw_output=True).count("merge-join")
   for e in("streaming","in-memory"):
    ts=[]
