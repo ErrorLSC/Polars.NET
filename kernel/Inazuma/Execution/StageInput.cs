@@ -49,6 +49,9 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
         }
     }
 
+    /// <summary>Where <see cref="Blocks"/> go back to once no one holds the rows, to read another batch; null: they are disposed.</summary>
+    public BatchReaders? Readers { get; init; }
+
     private int _holders = 1; // whoever made it
 
     public IRowBlocks Blocks => blocks;
@@ -72,8 +75,59 @@ internal sealed class SharedRows(IRowBlocks blocks, int count, IDisposable? owne
     public void Release()
     {
         if (Interlocked.Decrement(ref _holders) > 0) return;
-        blocks.Dispose();
+        if (Readers is { } readers) readers.Return((ArrowBlocks)blocks);
+        else blocks.Dispose();
         owner?.Dispose();
+    }
+}
+
+/// <summary>
+/// The readers of a source's batches (<see cref="ArrowBlocks"/>), each used for one batch after another: a new one for every batch,
+/// with memory of its own, costs a batch of few rows more than its rows do. Whoever is done with a batch gives its reader back, on
+/// any thread, also after the input was closed (it is disposed then).
+/// </summary>
+internal sealed class BatchReaders : IDisposable
+{
+    private const int Most = 1024; // kept: about as many batches as the threads hold at once where a batch has a thousand rows
+
+    private readonly Lock _lock = new();
+    private readonly Stack<ArrowBlocks> _free = [];
+    private bool _closed;
+
+    public ArrowBlocks Rent()
+    {
+        lock (_lock)
+        {
+            if (_free.TryPop(out ArrowBlocks? free)) return free;
+        }
+        return new();
+    }
+
+    /// <summary>Takes <paramref name="blocks"/> back: the batch it read is let go of here.</summary>
+    public void Return(ArrowBlocks blocks)
+    {
+        blocks.Close();
+        lock (_lock)
+        {
+            if (!_closed && _free.Count < Most)
+            {
+                _free.Push(blocks);
+                return;
+            }
+        }
+        blocks.Dispose();
+    }
+
+    public void Dispose()
+    {
+        ArrowBlocks[] free;
+        lock (_lock)
+        {
+            _closed = true;
+            free = [.. _free];
+            _free.Clear();
+        }
+        foreach (ArrowBlocks blocks in free) blocks.Dispose();
     }
 }
 
@@ -110,10 +164,12 @@ internal readonly record struct Morsel(SharedRows Rows, int Start, int Length, i
 /// <param name="gathered">What the stages before gathered, by number (null: no longer there, or not yet).</param>
 /// <param name="options">How the query works: its threads, for the sources; the rows a source has at least to be handed the tests of joins (<see cref="EngineOptions.KeyTestRows"/>); and all of it for the stages an entry runs.</param>
 /// <param name="passed">The result's columns where pieces of a source's batch may be handed on as they are (<see cref="Stage.Passes"/>, <see cref="Stage.PassesKept"/>); null: none is.</param>
-/// <param name="passFrom">The rows a batch has at least for that to be looked at: a piece of fewer would be copied anyway.</param>
+/// <param name="passFrom">The rows a batch has at least for that to be looked at: a piece of fewer would be copied anyway, by the one thread that reads: the threads copy such a batch, with its neighbours.</param>
 internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOptions options, Schema? passed = null, int passFrom = 0) : IDisposable
 {
     private readonly int[]? _passedAt = passed is null ? null : [.. stage.Pipelines[0].Output.Select(stage.Pipelines[0].GivenAt)]; // where the result's columns lie in a batch of the source
+    private readonly BatchReaders _readers = new();
+    private SourceColumn[] _given = []; // the columns asked of the source at hand
     private IStageEntry? _entry; // where the rows read are an entry's: a merged join's, a grouping's
     private int _at = -1; // the pipeline whose rows are read
     private IBatchStream? _source;
@@ -122,6 +178,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private long _number;
 
     private int _fanOut = 1; // how many rows a join makes of one that enters, about
+
+    /// <summary>The most rows the last call of <see cref="NextAsync"/> would give: fewer than it was asked for where joins make many of each.</summary>
+    public int Most { get; private set; }
 
     /// <summary>Whether rows are left that must wait for all those given to be done with.</summary>
     public bool Waits { get; private set; }
@@ -149,7 +208,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
                 }
                 if (_source is not null && await _source.ReadAsync(async, cancellationToken).ConfigureAwait(false) is { } batch)
                 {
-                    _rows = Open(stage.Pipelines[_at], batch, batch.Length < passFrom ? null : passed, _passedAt, options.PassRows);
+                    _rows = Open(stage.Pipelines[_at], _given, batch, batch.Length < passFrom ? null : passed, _passedAt, _readers);
                     continue;
                 }
             }
@@ -164,6 +223,7 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             Enter(next);
         }
         most = Math.Max(1, most / Math.Max(1, _fanOut / spread));
+        Most = most;
         Morsel morsel = new(_rows, _next, Math.Min(most, Math.Min(_rows.Count, _rows.Blocks.EndOfPiece(_next)) - _next), _at, _number);
         _next += morsel.Length;
         _number += morsel.Length;
@@ -197,8 +257,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
         {
             _entry = pipeline.Entry?.Start(options);
             if (pipeline.Source is null) return;
+            _given = [.. pipeline.Given];
             var (asked, tests) = Asked(pipeline);
-            _source = pipeline.Source.Open(new SourceRead([.. pipeline.Given.Select(static c => c.Ordinal)], asked, options.Workers) { Tests = tests, InOrder = pipeline.InOrder });
+            _source = pipeline.Source.Open(new SourceRead([.. _given.Select(static c => c.Ordinal)], asked, options.Workers) { Tests = tests, InOrder = pipeline.InOrder });
         }
     }
 
@@ -331,12 +392,11 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     private bool MeetsNone(int entry) => !stage.Pipelines[entry].ChecksOneRow && stage.Route(entry).SelectMany(p => stage.Pipelines[p].Needs).Any(s => Built(s).Table!.Rows == 0);
 
     /// <exception cref="InvalidDataException">The batch's columns are not those the source declared.</exception>
-    private static SharedRows Open(Pipeline pipeline, RecordBatch batch, Schema? passed, int[]? passedAt, int viewsFrom)
+    private static SharedRows Open(Pipeline pipeline, SourceColumn[] columns, RecordBatch batch, Schema? passed, int[]? passedAt, BatchReaders readers)
     {
-        ArrowBlocks blocks = new();
+        ArrowBlocks blocks = readers.Rent();
         try
         {
-            SourceColumn[] columns = [.. pipeline.Given];
             if (batch.ColumnCount != columns.Length) throw new InvalidDataException($"The source '{pipeline.Source!.Name}' gave {batch.ColumnCount} columns where {columns.Length} were asked for.");
             var arrays = new IArrowArray[columns.Length];
             for (int c = 0; c < arrays.Length; c++)
@@ -352,14 +412,11 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
             blocks.Open(arrays, views: true);
             bool[]? views = null;
             IArrowArray[]? whole = passed is null ? null : PassedArrays(passedAt!, arrays, batch.Length, passed, out views);
-            // Views made for a piece too short to be a batch of the result would be read once more to copy its rows, and the bytes with
-            // them, by the one thread that reads: the threads copy such a batch as ever.
-            if (views is not null && batch.Length < viewsFrom) whole = null;
-            return new(blocks, batch.Length, batch) { Passed = whole, PassedAsViews = whole is null ? null : views };
+            return new(blocks, batch.Length, batch) { Passed = whole, PassedAsViews = whole is null ? null : views, Readers = readers };
         }
         catch
         {
-            blocks.Dispose();
+            readers.Return(blocks);
             batch.Dispose();
             throw;
         }
@@ -403,5 +460,9 @@ internal sealed class StageInput(Stage stage, SharedRows?[] gathered, EngineOpti
     }
 
     /// <summary>Lets go of the source, and of the rows but for the runs still held.</summary>
-    public void Dispose() => Close();
+    public void Dispose()
+    {
+        Close();
+        _readers.Dispose();
+    }
 }

@@ -15,7 +15,8 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     private readonly Worker?[] _workers = new Worker?[stage.Pipelines.Length];
     private readonly bool[] _selects = [.. stage.Pipelines.Select((_, p) => stage.Route(p).Any(at => stage.Pipelines[at].Selects))];
     private bool _selected; // of the rows at hand some may be left out
-    private IRowBlocks? _from; // the rows last read, up to _read: _kept of them were kept
+    private SharedRows? _of; // the rows last read (what reads a batch reads another one after it: the rows tell them apart), only ever compared
+    private IRowBlocks? _from; // their blocks, read up to _read: _kept of them were kept
     private int _read;
     private long _kept;
 
@@ -49,8 +50,8 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     {
         int start = morsel.Start + done;
         _selected = _selects[morsel.Pipeline];
-        if (morsel.Rows.Blocks != _from || start < _read) _kept = 0;
-        (_from, _read) = (morsel.Rows.Blocks, start + length);
+        if (morsel.Rows != _of || start < _read) _kept = 0;
+        (_of, _from, _read) = (morsel.Rows, morsel.Rows.Blocks, start + length);
         this[morsel.Pipeline].Run(_from, start, length, morsel.Number + done);
     }
 

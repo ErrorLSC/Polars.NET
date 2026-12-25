@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -44,8 +45,19 @@ internal sealed class StageRun : IDisposable
     private readonly ByteBudget? _side; // counts what the threads hold ahead of an entry these rows are an input of
     private double _pieceBytes; // the bytes of a morsel's pieces for each of its rows, as the last one done had them
 
-    /// <summary>What a thread made of a morsel: its batches where they are handed on in order (null: gathered apart), whether they are the morsel as it lies in the source's memory, and the bytes they are counted as while they wait.</summary>
-    private readonly record struct Pieces(List<RecordBatch>? Batches, bool Passed, long Bytes);
+    private readonly List<Morsel> _group = []; // morsels of few rows read and not yet given to a thread: one item of work together
+    private int _groupRows;
+    private long _groupBegun; // when the first of them was read
+
+    // The most morsels of an item: each is a batch held with all its objects until the item is done, and what the threads hold
+    // at once the collector walks through.
+    private const int GroupMost = 32;
+
+    // The longest morsels wait for more to make an item with: some hundreds of batches read from memory.
+    private static readonly TimeSpan GroupWait = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>What a thread made of the morsels it was given: its batches where they are handed on in order (null: gathered apart), which of them are a morsel as it lies in the source's memory (null: none), and the bytes they are counted as while they wait.</summary>
+    private readonly record struct Pieces(List<RecordBatch>? Batches, List<bool>? Passed, long Bytes);
 
     /// <param name="stage">The stage.</param>
     /// <param name="gathered">What the stages before gathered, by number: those it reads are there.</param>
@@ -64,7 +76,7 @@ internal sealed class StageRun : IDisposable
         stage = stage with { Sink = stage.Sink?.ForRun() };
         _passes = stage.Passes;
         _passesKept = stage.PassesKept;
-        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes || _passesKept ? result.Schema : null, _passesKept ? options.PassRows : 0));
+        (_stage, _options, _gathered, _input) = (stage, options, gathered, new(stage, gathered, options, _passes || _passesKept ? result.Schema : null, _passesKept ? options.PassRows : Math.Min(options.PassRows, options.BatchRows / 2)));
         // A limit counts rows in order, and a few rows, and what joins make of them, are not worth a thread.
         bool alone = options.Workers == 1 || stage.Sink is { OneThread: true } || stage.Pipelines.Any(static p => p.Limits.Length > 0)
             || stage.Pipelines.All(static p => p.Source is null && p.Entry is null) && stage.Pipelines.Index().Where(static p => p.Item.Reads >= 0).Sum(p => gathered[p.Item.Reads]!.Count * _input.FanOut(p.Index)) <= options.BlockRows;
@@ -165,7 +177,7 @@ internal sealed class StageRun : IDisposable
             Morsel? next = null;
             try
             {
-                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0, async, cancellationToken).ConfigureAwait(false);
+                next = await _input.NextAsync(_options.MorselRows, 1, null, idle: _ahead.Count == 0 && _group.Count == 0, async, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (!cancellationToken.IsCancellationRequested)
             {
@@ -174,20 +186,32 @@ internal sealed class StageRun : IDisposable
             // No thread is given what costs less than giving it: a slice. (Views to make of strings with offsets are a thread's work.)
             if (_passes && next is { Rows.Passed: not null, Rows.PassedAsViews: null })
             {
+                Fork();
                 _passed = next; // behind what the threads are at work on: no more is read until it is handed on
             }
             else if (next is { } morsel)
             {
-                long number = _morsels++;
-                // What its pieces will hold is not known before they are made: taken to be what the last morsel's held, a row.
-                long expected = _side is null ? 0 : (long)(Volatile.Read(ref _pieceBytes) * morsel.Length);
-                _side?.Take(expected);
-                _ahead.Fork(() => Run(morsel, number, expected));
+                // Morsels of few rows (the batches of a source that has small ones) are one item of work together, up to the rows a
+                // thread is given at a time: giving each to a thread would cost more than its rows do. The first of all is given at
+                // once, and none waits for more longer than a source that has its batches at hand takes to give them (GroupWait): rows
+                // of a source that is slow to give are not held back for those to come.
+                if (_group.Count > 0 && (_groupRows + morsel.Length > _input.Most || morsel.Pipeline != _group[0].Pipeline)) Fork();
+                if (_group.Count == 0) _groupBegun = Stopwatch.GetTimestamp();
+                _group.Add(morsel);
+                _groupRows += morsel.Length;
+                // (What a stage before gathered, or an entry makes as it is asked, comes cut as it is to be worked on.)
+                if (_groupRows >= _input.Most || _group.Count >= GroupMost || _morsels == 0 || _stage.Pipelines[morsel.Pipeline].Source is null || Stopwatch.GetElapsedTime(_groupBegun) > GroupWait) Fork();
             }
-            else if (_input.Waits) break; // for those at work
-            else _more = false;
+            else
+            {
+                Fork();
+                if (_input.Waits) break; // for those at work
+                _more = false;
+            }
         }
-        if (_ahead!.Count == 0)
+        // (Morsels read and not yet given wait for more only while threads are at work: a read comes back before long then.)
+        if (_ahead!.Count == 0) Fork();
+        if (_ahead.Count == 0)
         {
             if (_passed is { } whole)
             {
@@ -219,7 +243,7 @@ internal sealed class StageRun : IDisposable
             {
                 try
                 {
-                    if (made.Passed) _ordered!.AppendPassed(pieces[p]);
+                    if (made.Passed?[p] == true) _ordered!.AppendPassed(pieces[p]);
                     else _ordered!.Append(pieces[p]);
                 }
                 catch
@@ -239,32 +263,53 @@ internal sealed class StageRun : IDisposable
         pieces.Batches?.ForEach(static p => p.Dispose());
     }
 
-    // On any thread: the rows of a morsel as batches when they are handed on in order (null: they are gathered apart). `expected`:
-    // the bytes it was counted as when it was begun.
-    private Pieces Run(Morsel morsel, long number, long expected)
+    // The morsels read and not yet given to a thread become one item of work.
+    private void Fork()
+    {
+        if (_group.Count == 0) return;
+        Morsel[] morsels = [.. _group];
+        long first = _morsels, rows = _groupRows;
+        _morsels += morsels.Length;
+        if (_options.Work is { } watch)
+        {
+            // (One thread's at a time, as the input is; several stages of a query may run at once.)
+            Interlocked.Increment(ref watch.Items);
+            Interlocked.Add(ref watch.Morsels, morsels.Length);
+            for (long most = Volatile.Read(ref watch.MostRows); rows > most; most = Volatile.Read(ref watch.MostRows)) Interlocked.CompareExchange(ref watch.MostRows, rows, most);
+            for (long most = Volatile.Read(ref watch.MostMorsels); morsels.Length > most; most = Volatile.Read(ref watch.MostMorsels)) Interlocked.CompareExchange(ref watch.MostMorsels, morsels.Length, most);
+        }
+        _group.Clear();
+        _groupRows = 0;
+        // What its pieces will hold is not known before they are made: taken to be what the last item's held, a row.
+        long expected = _side is null ? 0 : (long)(Volatile.Read(ref _pieceBytes) * rows);
+        _side?.Take(expected);
+        _ahead!.Fork(() => Run(morsels, first, expected));
+    }
+
+    // On any thread: the rows of some morsels, one after another (the first is morsel `first`), as batches when they are handed on in
+    // order (null: they are gathered apart). `expected`: the bytes they were counted as when they were begun.
+    private Pieces Run(Morsel[] morsels, long first, long expected)
     {
         bool counted = false;
         Workers? lane = null;
+        List<RecordBatch>? pieces = _ordered is null ? null : [];
+        List<bool>? passed = null;
         try
         {
-            List<RecordBatch>? pieces = null;
-            bool passed;
-            if (_passes && morsel.Rows.Passed is not null)
+            long rows = 0;
+            for (int m = 0; m < morsels.Length && !_stop.IsSet; m++)
             {
-                // The source's rows as they come, but for the layout of their strings: the piece is all there is to make.
-                passed = !_stop.IsSet;
-                pieces = [];
-                if (passed)
+                Morsel morsel = morsels[m];
+                rows += morsel.Length;
+                if (_passes && morsel.Rows.Passed is not null)
                 {
-                    Made(morsel.Length);
-                    pieces.Add(morsel.Rows.Piece(_ordered!.Schema, morsel.Start, morsel.Length));
+                    // The source's rows as they come, but for the layout of their strings: the piece is all there is to make.
+                    Whole(morsel);
+                    continue;
                 }
-            }
-            else
-            {
-                if (!_lanes.TryTake(out lane)) lane = Lane();
-                lane.Morsel = number;
-                (lane.Sink as IPartialGathering)?.Begin(number);
+                if (lane is null && !_lanes.TryTake(out lane)) lane = Lane();
+                lane.Morsel = first + m;
+                (lane.Sink as IPartialGathering)?.Begin(first + m);
                 KeptMorsel? kept = lane.Sink as KeptMorsel;
                 kept?.Begin(morsel);
                 for (int done = 0; done < morsel.Length && !_stop.IsSet; done += _options.BlockRows)
@@ -273,29 +318,17 @@ internal sealed class StageRun : IDisposable
                     kept?.Block(morsel.Start + done, length);
                     lane.Run(morsel, done, length);
                 }
-                passed = !_stop.IsSet && kept?.End() == true; // (of a morsel left before its end no one wants the rows remembered)
-                if (passed)
-                {
-                    // Every row kept: the morsel as it lies in the source's memory, of which nothing was copied.
-                    Made(morsel.Length);
-                    pieces = [morsel.Rows.Piece(_ordered!.Schema, morsel.Start, morsel.Length)];
-                }
-                else if ((kept?.Sink ?? lane.Sink) is PieceGatherer rows) pieces = rows.Take();
+                // Every row kept: the morsel as it lies in the source's memory, of which nothing was copied. (Of a morsel left before
+                // its end no one wants the rows remembered.)
+                if (!_stop.IsSet && kept?.End() == true) Whole(morsel);
                 else if (lane.Sink is IPartialGathering { Partitions: false } apart && apart.Rows > _options.RowsApart) Merge(lane);
             }
+            Gathered();
             long bytes = 0;
             if (_side is not null && pieces is not null)
             {
-                try
-                {
-                    foreach (RecordBatch piece in pieces) bytes += ArrowSizes.AboutBytes(piece);
-                }
-                catch
-                {
-                    pieces.ForEach(static p => p.Dispose()); // the lane has them no more
-                    throw;
-                }
-                if (morsel.Length > 0) Volatile.Write(ref _pieceBytes, (double)bytes / morsel.Length);
+                foreach (RecordBatch piece in pieces) bytes += ArrowSizes.AboutBytes(piece);
+                if (rows > 0) Volatile.Write(ref _pieceBytes, (double)bytes / rows);
                 // In one move from what was expected to what was made: never both at once.
                 _side.Take(bytes - expected);
                 counted = true;
@@ -305,13 +338,35 @@ internal sealed class StageRun : IDisposable
         }
         catch
         {
+            pieces?.ForEach(static p => p.Dispose()); // no one takes them
             if (lane is not null) Free(lane); // it holds a part of these rows
             throw;
         }
         finally
         {
             if (!counted) _side?.Give(expected);
-            morsel.Rows.Release();
+            foreach (Morsel morsel in morsels) morsel.Rows.Release();
+        }
+
+        // What the lane gathered of the morsels so far, as pieces of their own.
+        void Gathered()
+        {
+            if (lane is null || ((lane.Sink as KeptMorsel)?.Sink ?? lane.Sink) is not PieceGatherer rows) return;
+            foreach (RecordBatch piece in rows.Take())
+            {
+                pieces!.Add(piece);
+                passed?.Add(false);
+            }
+        }
+
+        // A morsel as a piece of its batch, behind what was copied of those before it.
+        void Whole(in Morsel morsel)
+        {
+            Gathered();
+            Made(morsel.Length);
+            passed ??= [.. Enumerable.Repeat(false, pieces!.Count)];
+            pieces!.Add(morsel.Rows.Piece(_ordered!.Schema, morsel.Start, morsel.Length));
+            passed.Add(true);
         }
     }
 
@@ -456,6 +511,8 @@ internal sealed class StageRun : IDisposable
         _ahead?.Dispose(); // no thread is at work after it
         _passed?.Rows.Release();
         _passed = null;
+        foreach (Morsel morsel in _group) morsel.Rows.Release();
+        _group.Clear();
         foreach (Workers lane in _lanes) Free(lane);
         _lanes.Clear();
         foreach (IPartialGathering full in _full) full.Dispose();

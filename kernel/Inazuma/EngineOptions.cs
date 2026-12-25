@@ -111,6 +111,9 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     /// <summary>Told what the groupings done as the rows come do; for tests.</summary>
     public GroupingWatch? Watch { get; init; }
 
+    /// <summary>Told what the threads of the stages are given; for tests.</summary>
+    public WorkWatch? Work { get; init; }
+
     /// <summary>Told what the joins that merge their sides do; for tests.</summary>
     public MergingWatch? Merging { get; init; }
 
@@ -118,6 +121,19 @@ internal sealed record EngineOptions(int BlockRows = 2048, double CompactBelow =
     public int Workers => Threads == 0 ? Environment.ProcessorCount : Threads;
 
     public static EngineOptions Default { get; } = new();
+}
+
+/// <summary>What the threads of the stages were given, in all the runs with the options it is of: for tests.</summary>
+internal sealed class WorkWatch
+{
+    /// <summary>The items of work given to the threads: a morsel, or several of few rows together.</summary>
+    public long Items;
+
+    /// <summary>The morsels in them.</summary>
+    public long Morsels;
+
+    /// <summary>The most rows an item had, and the most morsels.</summary>
+    public long MostRows, MostMorsels;
 }
 
 /// <summary>What groupings done as the rows come did, in all their runs with the options it is of: for tests, which also may look in as an item is begun.</summary>

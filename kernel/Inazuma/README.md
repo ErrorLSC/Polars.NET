@@ -219,12 +219,19 @@ batches (`IBatchStream`), read by awaiting or by waiting.
 * **Threads** (`EngineOptions.Threads`, the reader of the result among them) each take a run of rows, a `Morsel`, of a
   batch they share (`SharedRows`: the last one done frees it) and work through it ahead of the reader:
   * Rows that must stay in order (the result, a sort's) come as a batch per morsel, taken in the order of the rows.
+  * Morsels of few rows (a source whose batches are small) are one item of work together, up to the rows of a morsel
+    (`StageRun.Fork`): a thread is given some thousands of rows at least, whatever the batches, and what it copies of them is one
+    piece. Only a source's morsels are (what a stage gathered or an entry makes comes cut as it is to be worked on), no more than 32
+    an item (each is a batch held, with its objects, until the item is done), the first of all at once, and none waits for more
+    longer than a source with its batches at hand takes to give them (a millisecond): rows of a slow source are not held back. A batch's reader
+    (`ArrowBlocks`) is used for one batch after another (`BatchReaders`).
   * Rows that are a source's as they come (a result of the source's columns alone, nothing computed, left out or numbered by the
     engine: `Stage.Passes`) are given to no thread: the reader of the result hands pieces of the source's batches on, cut at the
     morsels, which share the source's memory (`ArrowBatches.SliceShared`). Strings and binaries the source has with 32-bit offsets
     are views in the result: a piece gets views of its own over the same bytes (`ArrowBatches.ViewsShared`, `SharedRows.Piece`),
-    and those are a thread's work, a morsel each, never the reader's (a batch of fewer rows than `EngineOptions.PassRows` is copied
-    instead: its pieces would be copied again by the reader). A batch of another type than the result's (a null array, a
+    and those are a thread's work, a morsel each, never the reader's. A batch of fewer rows than `EngineOptions.PassRows` (or half a
+    batch of the result, where that is fewer) is copied by the threads, with its neighbours: its pieces would be copied by the
+    reader, one thread for all. A batch of another type than the result's (a null array, a
     decimal of fewer digits, strings with 64-bit offsets or in a dictionary), or whose memory a slice cannot hold alive
     (`ArrowBatches.HoldsItsMemory`), is copied by the threads as ever, in its place among the others.
   * Rows of a source behind steps that only leave some out (filters and what they compute, nothing else computed for the result,
@@ -246,8 +253,8 @@ batches (`IBatchStream`), read by awaiting or by waiting.
     groups, and a merge keeps the lesser. Rows only partitioned keep their places too.
   * One thread runs a stage with a limit (it counts rows in order), a distinct that keeps the first of equal rows, and a
     stage over a few rows.
-  * The failure of the rows that come first is the query's, whichever thread failed first. Rows of the morsel a failure lies in
-    are not given before it where a morsel is taken at a time (by the threads; by one thread where pieces of the source are handed on).
+  * The failure of the rows that come first is the query's, whichever thread failed first. Rows of the item of work a failure lies in
+    (a morsel, or some of few rows) are not given before it where an item is taken at a time (by the threads; by one thread where pieces of the source are handed on).
   * It is `Sazanami/Concurrency`'s `OrderedQueue`: the pool's threads are help, never waited for, in either mode.
 * **Strings come out shared** with the source (`Sazanami/Blocks`' README): a result then holds the source's batch until
   it is disposed. **Whole columns do too** where the rows are the source's as they come, and where a filter kept a whole morsel of
