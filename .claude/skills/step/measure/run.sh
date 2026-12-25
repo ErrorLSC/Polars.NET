@@ -21,7 +21,7 @@
 #                                  ABYTES, RUNPAIRS: EngineOptions.MergeAhead, AheadBytes and RunPairs; of filter: KEEP=<percent> of the rows kept, here
 #                                  and there, KEEPV=<v> those of a value below v of VMOD (10007) values, DROP=<v> all but those of one value,
 #                                  KEEPKEY=<percent> the first so many by the key (else every row); WIDE=1: two columns more of each side, one a
-#                                  string (ROWS=4000000); BATCH: the rows of the tables' batches (65536)
+#                                  string (ROWS=4000000); BATCH: the rows of the tables' batches (65536); VIEWS=1: the tables' strings as views, not with offsets
 #   run.sh time big                 tables made as they are read, ROWS left rows joined with half as many right ones, once: MERGE=1 merged,
 #                                  else hashed; MEM=<limit> the memory the run may take (1G: the hashed join of 100M rows is killed)
 #                                  GROUP=<rows a key>: ROWS rows grouped by their key instead (a count, a sum, the greatest of each), the groups

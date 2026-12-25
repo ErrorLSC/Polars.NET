@@ -392,7 +392,7 @@ else if (args[1] is "mjs")
     long keyRows = long.Parse(Environment.GetEnvironmentVariable("KEYROWS") ?? "3000");
     List<RecordBatch> Table(string key, string value, long n, Func<long, long> of)
     {
-        var int64 = Apache.Arrow.Types.Int64Type.Default; var str = Apache.Arrow.Types.StringType.Default;
+        var int64 = Apache.Arrow.Types.Int64Type.Default; Apache.Arrow.Types.IArrowType str = Environment.GetEnvironmentVariable("VIEWS") == "1" ? Apache.Arrow.Types.StringViewType.Default : Apache.Arrow.Types.StringType.Default;
         Field[] fields = kind switch
         {
             "str" or "strlong" => [new(key, str, true), new(value, int64, true)],
@@ -409,7 +409,12 @@ else if (args[1] is "mjs")
         {
             int length = (int)Math.Min(batch, n - first);
             IArrowArray Longs(Func<long, long?> at) { Int64Array.Builder b = new(); b.Reserve(length); for (long r = first; r < first + length; r++) { if (at(r) is { } x) b.Append(x); else b.AppendNull(); } return b.Build(pool); }
-            IArrowArray Texts(Func<long, string> at) { StringArray.Builder b = new(); for (long r = first; r < first + length; r++) b.Append(at(r)); return b.Build(pool); }
+            // VIEWS=1: the strings as views, as the engine has them, and not with offsets.
+            IArrowArray Texts(Func<long, string> at)
+            {
+                if (Environment.GetEnvironmentVariable("VIEWS") == "1") { StringViewArray.Builder w = new(); for (long r = first; r < first + length; r++) w.Append(at(r)); return w.Build(pool); }
+                StringArray.Builder b = new(); for (long r = first; r < first + length; r++) b.Append(at(r)); return b.Build(pool);
+            }
             IArrowArray v = Longs(r => r * 7919 % vmod);
             IArrowArray[] columns = kind switch
             {
