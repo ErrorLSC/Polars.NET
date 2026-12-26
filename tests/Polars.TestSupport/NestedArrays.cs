@@ -140,7 +140,73 @@ public static class NestedArrays
             Int16Array x => x.GetValue(i).ToString()!,
             Int32Array x => x.GetValue(i).ToString()!,
             Int64Array x => x.GetValue(i).ToString()!,
+            Int8Array x => x.GetValue(i).ToString()!,
+            UInt64Array x => x.GetValue(i).ToString()!,
+            FloatArray d => d.GetValue(i)!.Value.ToString("R"),
+            Decimal128Array x => x.GetValue(i).ToString()!,
             _ => throw new NotSupportedException(array.GetType().Name),
         };
+    }
+
+    /// <summary>A row of an array as plain objects: a list or a struct is an object?[] of its items or fields, a map the list of its entries (key, value), a string its bytes.</summary>
+    public static object? Model(IArrowArray array, int i)
+    {
+        if (array.IsNull(i)) return null;
+        return array switch
+        {
+            StructArray s => (object?[])[.. s.Fields.Select(f => Model(f, i))],
+            MapArray m => (object?[])[.. Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => (object?)(object?[])[Model(m.Keys, j), Model(m.Values, j)])],
+            ListArray l => (object?[])[.. Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Model(l.Values, j))],
+            LargeListArray l => (object?[])[.. Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(j => Model(l.Values, j))],
+            BooleanArray b => b.GetValue(i),
+            DoubleArray d => d.GetValue(i),
+            FloatArray d => d.GetValue(i),
+            StringArray t => t.GetBytes(i).ToArray(),
+            StringViewArray t => t.GetBytes(i).ToArray(),
+            BinaryArray t => t.GetBytes(i).ToArray(),
+            Int8Array x => x.GetValue(i),
+            Int16Array x => x.GetValue(i),
+            Int32Array x => x.GetValue(i),
+            Int64Array x => x.GetValue(i),
+            UInt8Array x => x.GetValue(i),
+            UInt64Array x => x.GetValue(i),
+            Decimal128Array x => x.GetValue(i),
+            _ => throw new NotSupportedException(array.GetType().Name),
+        };
+    }
+
+    /// <summary>
+    /// How two such values compare by the rule of lists, structs and maps as values (SEMANTICS.md), written out plainly: a null the
+    /// smallest, lists item by item and the shorter first, structs field by field, NaN the largest and one, -0 as 0, strings by their bytes.
+    /// </summary>
+    public static int Compare(object? a, object? b)
+    {
+        if (a is null || b is null) return (a is null ? 0 : 1) - (b is null ? 0 : 1);
+        switch (a)
+        {
+            case object?[] x:
+            {
+                object?[] y = (object?[])b;
+                for (int k = 0; k < Math.Min(x.Length, y.Length); k++)
+                {
+                    if (Compare(x[k], y[k]) is var c and not 0) return c;
+                }
+                return x.Length.CompareTo(y.Length);
+            }
+            case byte[] x:
+                return Math.Sign(x.AsSpan().SequenceCompareTo((byte[])b));
+            case double x:
+            {
+                double y = (double)b;
+                return double.IsNaN(x) || double.IsNaN(y) ? (double.IsNaN(x) ? 1 : 0) - (double.IsNaN(y) ? 1 : 0) : x < y ? -1 : x > y ? 1 : 0;
+            }
+            case float x:
+            {
+                float y = (float)b;
+                return float.IsNaN(x) || float.IsNaN(y) ? (float.IsNaN(x) ? 1 : 0) - (float.IsNaN(y) ? 1 : 0) : x < y ? -1 : x > y ? 1 : 0;
+            }
+            default:
+                return Math.Sign(((IComparable)a).CompareTo(b));
+        }
     }
 }

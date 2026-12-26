@@ -13,7 +13,13 @@ using Kaminari.Sazanami.Filters;
 namespace Kaminari.Sazanami.Grouping;
 
 /// <summary>How a key column's values are compared (and stored): by a normalized 64-bit value, 128 bits, or bytes.</summary>
-internal enum KeyKind : byte { Null, Bool, Fixed8, Fixed16, Fixed32, Fixed64, Float16, Float32, Float64, Fixed128, Bytes }
+internal enum KeyKind : byte
+{
+    Null, Bool, Fixed8, Fixed16, Fixed32, Fixed64, Float16, Float32, Float64, Fixed128, Bytes,
+
+    /// <summary>Lists, maps and structs, of blocks alone: hashed where they lie, held as the bytes <see cref="NestedKeys"/> writes of them.</summary>
+    Nested,
+}
 
 /// <summary>Where the bytes of a byte-string key column are.</summary>
 internal enum BytesLayout : byte { None, Offsets32, Offsets64, Views, FixedWidth }
@@ -24,7 +30,7 @@ internal static class KeyKinds
     /// The kind of a column of <paramref name="type"/> (a dictionary's value type for dictionary arrays) and its family:
     /// the type a later batch's column must have (strings and binaries in any layout are one family each).
     /// </summary>
-    /// <exception cref="NotSupportedException">A type without a key kind here (nested types).</exception>
+    /// <exception cref="NotSupportedException">A type without a key kind here (fixed-size lists, unions, lists and structs no block holds).</exception>
     public static KeyKind Of(IArrowType type, out IArrowType family)
     {
         family = type;
@@ -48,6 +54,7 @@ internal static class KeyKinds
             case FixedWidthType { BitWidth: 32 }: return KeyKind.Fixed32;
             case FixedWidthType { BitWidth: 64 }: return KeyKind.Fixed64;
             case FixedWidthType { BitWidth: 128 }: return KeyKind.Fixed128;
+            case NestedType when StorageTypes.Carried(type) is StorageType.List or StorageType.Struct: return KeyKind.Nested;
             default: throw new NotSupportedException($"Grouping by {type.Name} keys is not supported.");
         }
     }
@@ -81,6 +88,7 @@ internal unsafe struct BatchKey
     public int Width;      // fixed-size binaries
     public BytesBuffer* Buffers; // views' data buffers
     public int BufferCount;
+    public ColumnBlock Block;    // lists, maps and structs: the block itself
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Bit(byte* bits, long bit) => (bits[bit >> 3] >> (int)(bit & 7) & 1) != 0;
@@ -254,6 +262,7 @@ internal unsafe struct BatchKey
     public static void Prepare(ref BatchKey key, in ColumnBlock block, KeyKind kind)
     {
         key = new BatchKey { Kind = kind, RowValidity = (byte*)block.Valid, Values = (byte*)block.Values };
+        if (kind == KeyKind.Nested) key.Block = block;
         if (kind != KeyKind.Bytes) return;
         key.Layout = BytesLayout.Views;
         key.Buffers = block.Buffers;
@@ -305,14 +314,26 @@ internal sealed class StoredKeys : IDisposable
     /// Stores group <paramref name="group"/>'s key: value <paramref name="at"/> of the batch column (-1: null), whose
     /// image is <paramref name="image"/>.
     /// </summary>
-    public void Append(int group, in BatchKey key, int at, UInt128 image) =>
+    public void Append(int group, in BatchKey key, int at, UInt128 image)
+    {
+        if (Kind == KeyKind.Nested && at >= 0)
+        {
+            // Written behind the others' bytes, where it stays.
+            Append(group, false, image, default);
+            Kept(group, NestedKeys.Encode(key.Block, at, _arena, _arenaLength));
+            return;
+        }
         Append(group, at < 0, image, Kind != KeyKind.Bytes || at < 0 ? default : key.Bytes(at));
+    }
+
+    /// <summary>Whether the keys are held by their bytes: strings, binaries, and what lists, maps and structs are written as.</summary>
+    private bool HasBytes => Kind is KeyKind.Bytes or KeyKind.Nested;
 
     /// <summary>Stores group <paramref name="group"/>'s key: that of group <paramref name="from"/> of <paramref name="other"/>, of the same kind.</summary>
     public void Append(int group, StoredKeys other, int from) => Append(group, other._nulls.At(from) != 0, other._images.At(from), other.BytesOf(from));
 
     // The bytes of a group's key; none but for byte strings.
-    private ReadOnlySpan<byte> BytesOf(int group) => Kind != KeyKind.Bytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
+    private ReadOnlySpan<byte> BytesOf(int group) => !HasBytes ? default : _arena.AsSpan(_offsets.At(group), _offsets.At(group + 1) - _offsets.At(group));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Append(int group, bool isNull, UInt128 image, ReadOnlySpan<byte> bytes)
@@ -321,7 +342,14 @@ internal sealed class StoredKeys : IDisposable
         _nulls.At(group) = isNull ? (byte)1 : (byte)0;
         _images.Grow(group + 1, group);
         _images.At(group) = image;
-        if (Kind == KeyKind.Bytes) Keep(group, bytes);
+        if (HasBytes) Keep(group, bytes);
+    }
+
+    // The bytes of the key of a group, the next one, are there already, up to <paramref name="end"/>.
+    private void Kept(int group, int end)
+    {
+        _arenaLength = end;
+        _offsets.At(group + 1) = end;
     }
 
     // The bytes of the key of a group, the next one, behind those of the others.
@@ -348,6 +376,18 @@ internal sealed class StoredKeys : IDisposable
         _images.Grow(end, group);
         Span<byte> nulls = _nulls.AsSpan(group, rows.Length);
         Span<UInt128> images = _images.AsSpan(group, rows.Length);
+        if (Kind == KeyKind.Nested)
+        {
+            for (int i = 0; i < rows.Length; i++)
+            {
+                int at = key.Resolve(rows[i]);
+                nulls[i] = at < 0 ? (byte)1 : (byte)0;
+                images[i] = at < 0 ? default : NestedReader.Read(in key, at, out _);
+                Keep(group + i, default);
+                if (at >= 0) Kept(group + i, NestedKeys.Encode(key.Block, at, _arena, _arenaLength));
+            }
+            return;
+        }
         if (Kind == KeyKind.Bytes)
         {
             for (int i = 0; i < rows.Length; i++)
@@ -390,6 +430,7 @@ internal sealed class StoredKeys : IDisposable
         bool isNull = _nulls.At(group) != 0;
         if (at < 0 || isNull) return at < 0 && isNull;
         if (_images.At(group) != image) return false;
+        if (Kind == KeyKind.Nested) return NestedKeys.Matches(BytesOf(group), key.Block, at);
         if (Kind != KeyKind.Bytes || KeyImage.Whole(image)) return true;
         return BytesOf(group).SequenceEqual(key.Bytes(at));
     }
@@ -400,7 +441,7 @@ internal sealed class StoredKeys : IDisposable
         bool isNull = _nulls.At(group) != 0;
         if (isNull || other._nulls.At(from) != 0) return isNull && other._nulls.At(from) != 0;
         UInt128 image = _images.At(group);
-        return image == other._images.At(from) && (Kind != KeyKind.Bytes || KeyImage.Whole(image) || BytesOf(group).SequenceEqual(other.BytesOf(from)));
+        return image == other._images.At(from) && (!HasBytes || KeyImage.Whole(image) || BytesOf(group).SequenceEqual(other.BytesOf(from)));
     }
 
     /// <summary>
@@ -413,6 +454,7 @@ internal sealed class StoredKeys : IDisposable
         if (storage == StorageType.Null) return ColumnBlock.Nulls(count);
         ReadOnlySpan<UInt128> images = _images.AsSpan(first, count);
         ReadOnlySpan<byte> nulls = _nulls.AsSpan(first, count);
+        if (Kind == KeyKind.Nested) return NestedKeys.Decode(_arena.AsSpan(0, _arenaLength), _offsets.AsSpan(first, count + 1), nulls, Family!, scratch);
         ColumnBlock keys = ColumnBlock.Flat(storage, null, null, count);
         if (nulls.IndexOfAnyExcept((byte)0) >= 0)
         {
@@ -469,7 +511,7 @@ internal sealed class StoredKeys : IDisposable
     /// <summary>The keys of the groups <paramref name="order"/> names, each once, numbered anew in its order.</summary>
     public void Reorder(ReadOnlySpan<int> order)
     {
-        if (Kind == KeyKind.Bytes)
+        if (HasBytes)
         {
             using NativeArray<byte> bytes = new(Math.Max(1, _arenaLength));
             using NativeArray<int> starts = new(order.Length + 1);
@@ -517,7 +559,7 @@ internal sealed class StoredKeys : IDisposable
     {
         part._nulls.AsSpan(0, count).CopyTo(_nulls.AsSpan(group));
         part._images.AsSpan(0, count).CopyTo(_images.AsSpan(group));
-        if (Kind != KeyKind.Bytes) return;
+        if (!HasBytes) return;
         part._arena.AsSpan(0, part._arenaLength).CopyTo(_arena.AsSpan(at));
         for (int g = 1; g <= count; g++) _offsets.At(group + g) = at + part._offsets.At(g);
     }
@@ -643,6 +685,13 @@ internal struct Fixed128Reader : IKeyReader
         hash = KeyImage.Hash128((ulong)value, (ulong)(value >> 64));
         return value;
     }
+}
+
+/// <summary>A list, map or struct: hashed where it lies; its image is that hash, in the place of a long string's (which says nothing of equality).</summary>
+internal struct NestedReader : IKeyReader
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static UInt128 Read(in BatchKey key, int at, out ulong hash) => new(hash = NestedKeys.Hash(key.Block, at), uint.MaxValue);
 }
 
 internal struct ViewReader : IKeyReader

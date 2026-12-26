@@ -18,6 +18,9 @@ hash table of composite keys, or serializing keys per row to group them, of your
 | Tables without a key in common laid side by side | `KeyGroups.Concatenate` |
 | The number of distinct keys seen; forgetting them | `Count` / `Clear()` |
 
+| A list, map or struct hashed where it lies in a block, written as bytes that compare as the values do, compared with such bytes, and read back from them | `NestedKeys` (`Hash`, `Encode`, `Matches`, `Decode`) |
+| An array of lists, maps or structs as binaries a sort takes in its place | `NestedKeys.Encoded` |
+
 The other types of the folder (`KeyKind`, `BatchKey`, `StoredKeys`, `KeyImage`, `KeyCodes`, the key readers) are how `KeyGroups`
 reads and stores keys.
 
@@ -45,8 +48,8 @@ reads and stores keys.
   every lookup (`Assign`, `Find`, `Merge`, `Partition`) throws `InvalidOperationException`; a table that assigned keys lists none.
   `Reserve(groups)` makes the room before the first key.
 * **Columns keep their first batch's kind and type.** A later batch may change a string or binary column's layout
-  (plain, large, view) or send a dictionary of the same value type; another type throws `ArgumentException`. Nested
-  types are not keys (`NotSupportedException`).
+  (plain, large, view) or send a dictionary of the same value type; another type throws `ArgumentException`. Lists,
+  maps and structs are keys of blocks alone (see below); as arrays they are not (`NotSupportedException`).
 * **Memory:** the keys seen live in native memory, column by column; `Clear()` forgets them and keeps the memory,
   `Dispose()` frees it. `ScratchBytes` is what it holds.
 * **Not thread-safe**, `Find` included: a probe shared by threads reading side by side takes a lock.
@@ -60,6 +63,13 @@ Keys are equal as the IR's grouping takes them (`kernel/Samidare/IR/SEMANTICS.md
 * strings and binaries by their bytes, whatever their layout;
 * dictionary arrays by the values their entries stand for;
 * other values by what they store.
+
+Lists, maps and structs (column blocks alone) are equal as the IR's rule of such values says (SEMANTICS.md, "Lists,
+structs and maps as values"): item by item, field by field, entry by entry, a null inside equal to a null. One walk of a
+value serves three ends (`NestedKeys`): its hash where it lies, bytes that compare as the values do, and the comparison of
+a row with such bytes. A row is hashed in place and compared in place with the bytes of the key found; only a new key is
+written, into the bytes the table holds, and the keys read back (`Keys`) are made of those: normalized inside too. The
+same bytes are what a sort takes for such a column (`NestedKeys.Encoded`): direction and whole nulls stay the sort's.
 
 `emptyIsNull` (per column, off by default) takes an empty string or binary as null, as Hive partition values do.
 

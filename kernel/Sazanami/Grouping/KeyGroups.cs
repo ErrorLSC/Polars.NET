@@ -80,7 +80,7 @@ internal sealed partial class KeyGroups : IDisposable
     /// </summary>
     /// <exception cref="ArgumentException">Another column count, columns of unequal lengths, short spans, or a column whose
     /// kind or type differs from its first batch's.</exception>
-    /// <exception cref="NotSupportedException">A key type not covered (nested types).</exception>
+    /// <exception cref="NotSupportedException">A key type not covered (lists, maps and structs are keys of blocks alone).</exception>
     public int Assign(IReadOnlyList<IArrowArray> keys, Span<int> ids, Span<int> groups, Span<int> firstRows)
     {
         ArgumentNullException.ThrowIfNull(keys);
@@ -257,6 +257,7 @@ internal sealed partial class KeyGroups : IDisposable
     {
         IArrowType type = array.Data.DataType is DictionaryType d ? d.ValueType : array.Data.DataType;
         KeyKind kind = KeyKinds.Of(type, out IArrowType family);
+        if (kind == KeyKind.Nested) throw new NotSupportedException($"Grouping arrays by {type.Name} keys is not supported: lists, maps and structs are grouped as blocks.");
         StoredKeys stored = _stored[c];
         if (stored.Family is null) stored.Start(kind, family);
         else if (stored.Kind != kind || !ArrowTypes.SameType(stored.Family, family))
@@ -299,6 +300,7 @@ internal sealed partial class KeyGroups : IDisposable
             case KeyKind.Fixed128: Hash<Fixed128Reader>(in key, hashes, at, images); break;
             case KeyKind.Bytes when key.Layout == BytesLayout.Views: Hash<ViewReader>(in key, hashes, at, images); break;
             case KeyKind.Bytes: Hash<BytesReader>(in key, hashes, at, images); break;
+            case KeyKind.Nested: Hash<NestedReader>(in key, hashes, at, images); break;
             default: Hash<NormalizedReader>(in key, hashes, at, images); break; // booleans and floats
         }
     }

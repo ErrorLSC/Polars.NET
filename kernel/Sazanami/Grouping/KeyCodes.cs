@@ -117,7 +117,7 @@ internal sealed unsafe class KeyCodes : IDisposable
                     if (!Views(key, codes, rows, bits, shift)) return false;
                     continue;
                 case StorageType.List or StorageType.Struct:
-                    throw new NotSupportedException($"A key of {key.Storage} values has no code: lists, maps and structs are not grouped by yet.");
+                    return false; // hashed where they lie
                 default:
                     int width = StorageTypes.Size(key.Storage) * 8;
                     // A null needs a code no value has.

@@ -21,6 +21,7 @@ check, a sampler of range boundaries or a counting sort of your own.
 | Liquid clustering: Hilbert keys, bucket boundaries from a sample, each row's bucket | `ClusteringKeys.HilbertKeys` / `BucketBoundaries` / `Buckets` / `Bucket` |
 | A range id spread over a number of bits; the bits a range id takes | `ClusteringKeys.Scaled` / `BitsFor` |
 | The order of rows by several keys, or its first rows, by several threads | `RowSort.Order` |
+| Rows ordered by a column of lists, maps or structs | `Grouping/NestedKeys.Encoded` gives binaries that sort as the values do: a key for `RowSort` |
 | A bound for the first rows of a sort that several threads look for | `FirstImages`, over the numbers `OrderedPrefix.Write` gives a block's values (`Value`: back) |
 | Rows in partitions, each in an order of its own, and where partitions and tied rows begin | `RowSort.Partition` (read through `Windowing.RowPartitions`) |
 | Rows put in group order from dense group ids (stable, no comparisons) | `CountingSort.Permutation` |

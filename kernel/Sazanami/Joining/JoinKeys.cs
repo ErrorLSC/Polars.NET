@@ -113,6 +113,7 @@ internal sealed unsafe class JoinKeys
                 case KeyKind.Fixed64: Fold<Fixed64Reader>(key, start, hashes, c, shift); break;
                 case KeyKind.Fixed128: Fold<Fixed128Reader>(key, start, hashes, c, shift); break;
                 case KeyKind.Bytes: Fold<ViewReader>(key, start, hashes, c, shift); break;
+                case KeyKind.Nested: Fold<NestedReader>(key, start, hashes, c, shift); break;
                 default: Fold<NormalizedReader>(key, start, hashes, c, shift); break; // booleans and floats
             }
         }
@@ -184,6 +185,13 @@ internal sealed unsafe class JoinKeys
                         if (same[i] == 0) continue;
                         int x = a.Resolve(leftRows[i]), y = b.Resolve(rightRows[i]);
                         same[i] = One(x < 0 || y < 0 ? x < 0 && y < 0 : ByteArrayDictionary.Same(a.Bytes(x), b.Bytes(y)));
+                    }
+                    break;
+                case KeyKind.Nested:
+                    // Where they lie, on both sides.
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (same[i] != 0) same[i] = One(NestedBlocks.Same(a.Block, leftRows[i], b.Block, rightRows[i]));
                     }
                     break;
                 default: Values<NormalizedReader>(a, leftRows, b, rightRows, count, same); break;

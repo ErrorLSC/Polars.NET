@@ -24,7 +24,8 @@ own; to number the distinct keys themselves (a grouping, a partitioned write) us
 
 ## How it works
 
-* **Keys** are equal as grouping keys are (`Grouping/README.md`). With nulls not equal a row with a null key is in no
+* **Keys** are equal as grouping keys are (`Grouping/README.md`); lists, maps and structs are hashed where they lie
+  (`Grouping/NestedKeys`) and compared where they lie on both sides (`Blocks/NestedBlocks.Same`). With nulls not equal a row with a null key is in no
   table and finds nothing. Keys of up to 64 bits in all are hashed by a bijection: equal hashes are equal keys, and no key
   is read again. Wider ones, and those of several columns where nulls are equal, are compared once found.
 * **One whole number, date or time of a small range** is no hash at all: `JoinPlaces`, an array with a place for each number
