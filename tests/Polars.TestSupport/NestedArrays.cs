@@ -119,7 +119,8 @@ public static class NestedArrays
                 throw new NotSupportedException(type.Name);
         }
 
-        static string Text(Random random) => random.Next(3) == 0 ? "a text longer than what a view holds, no. " + random.Next(50) : "t" + random.Next(50);
+        // Short, of a view's twelve bytes at most, and longer than a view holds.
+        static string Text(Random random) => random.Next(4) switch { 0 => "a text longer than what a view holds, no. " + random.Next(50), 1 => "eight or " + random.Next(50), _ => "t" + random.Next(50) };
     }
 
     /// <summary>A row of an array as text.</summary>
