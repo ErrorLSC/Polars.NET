@@ -57,6 +57,8 @@ module internal SqlExpressions =
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
               "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
+    /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
+    let private listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
     /// Window functions placing a row among its partition's rows.
     let private distributionNames = set [ "ntile"; "percent_rank"; "cume_dist" ]
@@ -93,6 +95,7 @@ module internal SqlExpressions =
         | SqlExprKind.Function call when isAggregateCall call -> true
         | SqlExprKind.Function call ->
             call.Arguments |> List.exists containsAggregate
+            || call.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)
             || call.Filter |> Option.exists containsAggregate
             || (call.Over
                 |> Option.exists (fun w -> w.PartitionBy |> List.exists containsAggregate || w.OrderBy |> List.exists (fun o -> containsAggregate o.Expr)))
@@ -126,6 +129,7 @@ module internal SqlExpressions =
             Option.toList operand @ (whens |> List.collect (fun (t, v) -> [ t; v ])) @ Option.toList otherwise
         | SqlExprKind.Function call ->
             call.Arguments
+            @ (call.OrderBy |> List.map (fun o -> o.Expr))
             @ Option.toList call.Filter
             @ (call.Over |> Option.map (fun w -> w.PartitionBy @ (w.OrderBy |> List.map (fun o -> o.Expr))) |> Option.defaultValue [])
 
@@ -992,8 +996,9 @@ module internal SqlExpressions =
         let call =
             match call.Filter with
             | None -> call
-            // (A list is of the rows the condition holds for alone: a null in place of the others would be an item.)
-            | Some _ when name = "array_agg" || name = "list" -> call
+            // (A list is of the rows the condition holds for alone: a null in place of the others would be an item. Joined
+            // texts are a list's.)
+            | Some _ when listNames.Contains name -> call
             | Some condition ->
                 if not (aggregateNames.Contains name) then fail binder condition.Span $"FILTER is for aggregates, not {name}()" None
                 let kept (x: SqlExpr) = { Kind = SqlExprKind.Case(None, [ condition, x ], None); Span = x.Span }
@@ -1004,6 +1009,11 @@ module internal SqlExpressions =
                 | _ when call.Star -> { call with Filter = None }
                 | first :: rest -> { call with Filter = None; Arguments = kept first :: rest }
                 | [] -> call
+        // ORDER BY inside the parentheses is the order an aggregate reads its rows in.
+        match call.OrderBy with
+        | first :: _ when not (aggregateNames.Contains name) -> fail binder first.Span $"ORDER BY inside the parentheses is for aggregates, not {name}()" None
+        | first :: _ when call.Over.IsSome -> fail binder first.Span $"ORDER BY inside {name}() is not supported with OVER" (Some "Order the window: OVER (... ORDER BY ...).")
+        | _ -> ()
         match call.Over with
         | Some window ->
             match binder.WindowsRefused with
@@ -1037,6 +1047,37 @@ module internal SqlExpressions =
             | args -> fail binder span $"{name}() takes one argument, not {args.Length}" None
         let agg kind (arg: ScalarExpr) = ScalarExpr.Aggregation(kind, Some arg, distinct)
         let asBigint (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
+        // The order written inside the call: a list and joined texts are in it, a NULL key where the query's ORDER BY has it
+        // (first upwards), rows equal in every key in the order of the rows. What another aggregate gives does not depend
+        // on it; any_value() would, and is not read in an order yet.
+        let orders = call.OrderBy |> List.map (fun item -> orderOf binder item, item)
+        if not orders.IsEmpty && name = "any_value" then fail binder call.OrderBy.Head.Span "any_value() with ORDER BY is not supported yet" None
+        /// The values of the group as a list that is never NULL: of the rows the condition holds for, each value once with
+        /// DISTINCT (in the order of its first row, NULL one of them), in the order written (LINQ's shapes of
+        /// g.Where(p).Select(v).Distinct().OrderBy(k): each step over the rows the steps before it left, a key written
+        /// under the same steps as the value).
+        let listOf (v: SqlValue) (kept: ScalarExpr option) : ScalarExpr =
+            if kept.IsNone && not distinct && orders.IsEmpty then ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
+            else
+                if distinct then
+                    match orders |> List.tryFind (fun ((order, _), _) -> order.Expr <> v.Expr) with
+                    | Some(_, item) ->
+                        fail binder item.Span $"{name}(DISTINCT ...) is ordered by its argument alone" (Some "Order by the argument itself, or sort the list: list_sort(...).")
+                    | None -> ()
+                let filtered (x: ScalarExpr) (t: LogicalType) = match kept with Some condition -> ScalarExpr.Function(ScalarFunction.Filter, [ x; condition ], t) | None -> x
+                let rows (x: ScalarExpr) (t: LogicalType) =
+                    if distinct then
+                        let first = ScalarExpr.Function(ScalarFunction.IsFirstDistinct, [ filtered v.Expr v.Type ], LogicalTypes.Boolean)
+                        ScalarExpr.Function(ScalarFunction.Filter, [ filtered x t; first ], t)
+                    else filtered x t
+                let values = rows v.Expr v.Type
+                let values = if orders.IsEmpty then values else ScalarExpr.SortBy(values, orders |> List.map (fun ((order, key), _) -> { order with Expr = rows order.Expr key.Type }))
+                ScalarExpr.Function(ScalarFunction.Implode, [ values; lit (LiteralValue.Bool true) ], LogicalType.ListOf v.Type)
+        let kept () = call.Filter |> Option.map (fun c -> (expectBoolean binder c.Span "A FILTER condition" (bind binder c)).Expr)
+        /// Whether the group has no value that is not NULL among the rows a condition holds for.
+        let noValues (v: SqlValue) (kept: ScalarExpr option) =
+            let counted = match kept with Some condition -> ScalarExpr.Conditional(condition, v.Expr, lit (LiteralValue.Null v.Type)) | None -> v.Expr
+            ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), lit (LiteralValue.Int64 0L))
         match name with
         | "count" when call.Star -> value (asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false))) LogicalTypes.Int64
         | "approx_count_distinct" when call.Star -> fail binder span "approx_count_distinct(*) is not an aggregate; only count(*) is" None
@@ -1124,9 +1165,9 @@ module internal SqlExpressions =
         | "string_agg"
         | "listagg"
         | "group_concat" ->
-            // The group's texts that are not NULL, in the order of the rows, with the separator (a comma when not given)
-            // between them; none: NULL.
-            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported yet" None
+            // The group's texts that are not NULL, in the order of the rows or in the one written, with the separator (a
+            // comma when not given) between them; none: NULL. With DISTINCT each text once; with FILTER those of the rows
+            // its condition holds for.
             let v, separator =
                 match call.Arguments with
                 | [ a ] -> bind binder a, ","
@@ -1137,33 +1178,30 @@ module internal SqlExpressions =
                 | args -> fail binder span $"{name}() takes a text and a separator, not {args.Length} argument(s)" None
             match SqlTypes.classify v.Type with
             | SqlTypeClass.String ->
-                let texts = ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
-                let joined = ScalarExpr.Function(ScalarFunction.ListJoin true, [ texts; lit (LiteralValue.String separator) ], LogicalTypes.String)
-                let none = ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some v.Expr, false)), lit (LiteralValue.Int64 0L))
-                value (ScalarExpr.Conditional(none, lit (LiteralValue.Null LogicalTypes.String), joined)) LogicalTypes.String
+                let kept = kept ()
+                let joined = ScalarExpr.Function(ScalarFunction.ListJoin true, [ listOf v kept; lit (LiteralValue.String separator) ], LogicalTypes.String)
+                value (ScalarExpr.Conditional(noValues v kept, lit (LiteralValue.Null LogicalTypes.String), joined)) LogicalTypes.String
             | SqlTypeClass.Null -> nullOf LogicalTypes.String
             | _ -> fail binder call.Arguments.Head.Span $"{name}() joins texts, not values of type {SqlTypes.display v.Type}" (Some "Convert them with CAST(... AS VARCHAR).")
         | "array_agg"
         | "list" ->
-            // The group's values as a list, nulls too, in the order of the rows; over no rows NULL (the IR's list has no item).
-            // With FILTER the rows its condition holds for are the group's.
-            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported yet" (Some $"Write list_distinct({name}(...)).")
+            // The group's values as a list, nulls too, in the order of the rows or in the one written; over no rows NULL (the
+            // IR's list has no item). With FILTER the rows its condition holds for are the group's; with DISTINCT each
+            // value is there once, NULL too.
             let v = single ()
-            let kept = call.Filter |> Option.map (fun c -> (expectBoolean binder c.Span "A FILTER condition" (bind binder c)).Expr)
+            let kept = kept ()
             match SqlTypes.classify v.Type with
             | SqlTypeClass.Null -> fail binder span $"{name}() of NULL has no item type" (Some "Give it one: CAST(NULL AS INTEGER).")
             | _ ->
                 let t = LogicalType.ListOf v.Type
                 let zero = lit (LiteralValue.Int64 0L)
-                let noRows, list =
+                let noRows =
                     match kept with
-                    | None -> ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false)), zero), ScalarExpr.Aggregation(AggKind.List, Some v.Expr, false)
+                    | None -> ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Len, None, false)), zero)
                     | Some condition ->
                         let counted = ScalarExpr.Conditional(condition, lit (LiteralValue.Int32 1), lit (LiteralValue.Null LogicalTypes.Int32))
-                        let rows = ScalarExpr.Function(ScalarFunction.Filter, [ v.Expr; condition ], v.Type)
-                        ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), zero),
-                        ScalarExpr.Function(ScalarFunction.Implode, [ rows; lit (LiteralValue.Bool true) ], t)
-                value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), list)) t
+                        ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), zero)
+                value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), listOf v kept)) t
         | "any_value" ->
             // A value of the group that is not null: its first.
             let v = single ()

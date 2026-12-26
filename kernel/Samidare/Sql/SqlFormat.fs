@@ -111,6 +111,7 @@ module internal SqlFormat =
                 else
                     (if call.Distinct then "DISTINCT " else "")
                     + (call.Arguments |> List.map expression |> join ", ")
+                    + (if call.OrderBy.IsEmpty then "" else " ORDER BY " + (call.OrderBy |> List.map orderItem |> join ", "))
                     + (if call.IgnoreNulls then " IGNORE NULLS" else "")
             let filter = call.Filter |> Option.map (fun f -> " FILTER (WHERE " + expression f + ")") |> Option.defaultValue ""
             let over =

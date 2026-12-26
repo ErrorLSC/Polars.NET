@@ -771,7 +771,7 @@ module internal SqlParser =
                             subject :: this.CommaList(fun () -> this.Expression())
                         else [ subject ])
                 let name = [ { Text = word.Text; Quoted = false; Span = word.Span } ]
-                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Filter = None; Over = None }, start)
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // TRIM([BOTH | LEADING | TRAILING] [characters] FROM x) as well as trim(x[, characters]).
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "TRIM" && this.IsSymbol("(", 1) ->
                 let word = this.Advance()
@@ -791,7 +791,7 @@ module internal SqlParser =
                             elif this.AcceptSymbol "," then functionName, first :: this.CommaList(fun () -> this.Expression())
                             else functionName, [ first ])
                 let name = [ { Text = functionName; Quoted = false; Span = word.Span } ]
-                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Filter = None; Over = None }, start)
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             // POSITION(text IN x): where the text starts in x, counted from 1.
             | SqlTokenKind.Word when not dialect.IsSpark && this.IsWord "POSITION" && this.IsSymbol("(", 1) ->
                 let word = this.Advance()
@@ -801,7 +801,7 @@ module internal SqlParser =
                         this.ExpectWord("IN", "in POSITION(text IN value)")
                         [ this.Expression(); search ])
                 let name = [ { Text = "strpos"; Quoted = false; Span = word.Span } ]
-                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; IgnoreNulls = false; Filter = None; Over = None }, start)
+                this.Node(SqlExprKind.Function { Name = name; Distinct = false; Star = false; Arguments = arguments; OrderBy = []; IgnoreNulls = false; Filter = None; Over = None }, start)
             | SqlTokenKind.Word when this.IsWord "EXTRACT" && this.IsSymbol("(", 1) ->
                 this.Advance() |> ignore
                 let field, expr =
@@ -827,12 +827,12 @@ module internal SqlParser =
             else None
 
         member this.FunctionCall(name: SqlName, start: int) : SqlExpr =
-            let distinct, star, arguments, inside =
+            let distinct, star, arguments, orderBy, inside =
                 this.Parenthesized(fun () ->
                     if this.IsSymbol "*" then
                         this.Advance() |> ignore
-                        false, true, [], None
-                    elif this.IsSymbol ")" then false, false, [], None
+                        false, true, [], [], None
+                    elif this.IsSymbol ")" then false, false, [], [], None
                     else
                         let distinct =
                             if this.AcceptWord "DISTINCT" then true
@@ -840,7 +840,15 @@ module internal SqlParser =
                                 this.AcceptWord "ALL" |> ignore
                                 false
                         let arguments = this.CommaList(fun () -> this.Expression())
-                        distinct, false, arguments, this.NullTreatment())
+                        // The order an aggregate reads its rows in: `array_agg(x ORDER BY y DESC, z)`.
+                        let orderBy =
+                            if this.IsWord "ORDER" && this.IsWord("BY", 1) then
+                                if dialect.IsSpark then this.Fail("ORDER BY inside a function call is not supported", this.Peek.Span, "Sort the list it gives: sort_array(collect_list(...)).")
+                                this.Advance() |> ignore
+                                this.Advance() |> ignore
+                                this.CommaList(fun () -> this.OrderItem())
+                            else []
+                        distinct, false, arguments, orderBy, this.NullTreatment())
             // Both spellings: inside the parentheses (DuckDB, BigQuery) and after them (ISO, Oracle, SQL Server, Spark).
             let treatmentStart = this.Peek.Span
             let ignoreNulls =
@@ -888,7 +896,7 @@ module internal SqlParser =
                         let named = this.Identifier "after OVER"
                         Some { Base = Some named; PartitionBy = []; OrderBy = []; Frame = None; Span = named.Span }
                 else None
-            this.Node(SqlExprKind.Function { Name = name; Distinct = distinct; Star = star; Arguments = arguments; IgnoreNulls = ignoreNulls; Filter = filter; Over = over }, start)
+            this.Node(SqlExprKind.Function { Name = name; Distinct = distinct; Star = star; Arguments = arguments; OrderBy = orderBy; IgnoreNulls = ignoreNulls; Filter = filter; Over = over }, start)
 
         member this.Window() : SqlWindow =
             let start = this.Peek.Span.Start

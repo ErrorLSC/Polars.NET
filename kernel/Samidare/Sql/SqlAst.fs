@@ -150,6 +150,9 @@ and internal SqlFunctionCall =
       /// `f(*)`: no arguments, every row.
       Star: bool
       Arguments: SqlExpr list
+      /// `ORDER BY` after the arguments, inside the parentheses (`array_agg(x ORDER BY y DESC)`): the order an aggregate
+      /// reads its rows in.
+      OrderBy: SqlOrderItem list
       /// `IGNORE NULLS`, written inside the parentheses (`lag(x IGNORE NULLS)`) or after them (`lag(x) IGNORE NULLS`);
       /// false for `RESPECT NULLS` and when not written.
       IgnoreNulls: bool

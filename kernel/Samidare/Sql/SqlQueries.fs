@@ -186,6 +186,7 @@ module internal SqlQueries =
                 SqlExprKind.Function
                     { call with
                         Arguments = List.map s call.Arguments
+                        OrderBy = call.OrderBy |> List.map (fun o -> { o with Expr = s o.Expr })
                         Filter = Option.map s call.Filter
                         Over =
                             call.Over

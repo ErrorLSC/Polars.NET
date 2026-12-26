@@ -1435,14 +1435,39 @@ module internal Decorrelation =
             let hoisted = ResizeArray<string * ScalarExpr>()
             let hoist (e: ScalarExpr) =
                 if ScalarExprOps.containsSubquery e then
-                    let name = opts.Fresh "__sqarg"
-                    hoisted.Add((name, e))
-                    ScalarExpr.Column name
+                    // (One column for equal expressions: a condition written under a value and under its keys stays one condition.)
+                    match hoisted |> Seq.tryFind (fun (_, known) -> known = e) with
+                    | Some(name, _) -> ScalarExpr.Column name
+                    | None ->
+                        let name = opts.Fresh "__sqarg"
+                        hoisted.Add((name, e))
+                        ScalarExpr.Column name
                 else
                     e
+            /// Under the steps over a group's rows (`Filter`, `SortBy`, `Slice`) each part is a value of a row: the value, a
+            /// condition and a key become columns apart, never the step itself, which has no value for each row
+            /// (SQL `array_agg(x ORDER BY y) FILTER (WHERE x IN (SELECT ...))`).
+            let rec holdsStep (e: ScalarExpr) =
+                match e with
+                | ScalarExpr.Function((ScalarFunction.Filter | ScalarFunction.IsFirstDistinct | ScalarFunction.ReverseRows | ScalarFunction.Unique), _, _)
+                | ScalarExpr.SortBy _
+                | ScalarExpr.Slice _ -> true
+                | ScalarExpr.Subquery _ -> false
+                | _ -> ScalarExprOps.children e |> List.exists holdsStep
+            let rec hoistRows (e: ScalarExpr) =
+                match e with
+                | ScalarExpr.Function((ScalarFunction.Filter | ScalarFunction.IsFirstDistinct | ScalarFunction.ReverseRows | ScalarFunction.Unique) as step, parts, t) ->
+                    ScalarExpr.Function(step, parts |> List.map hoistRows, t)
+                | ScalarExpr.SortBy(rows, keys) -> ScalarExpr.SortBy(hoistRows rows, keys |> List.map (fun key -> { key with Expr = hoistRows key.Expr }))
+                | ScalarExpr.Slice(rows, offset, length) -> ScalarExpr.Slice(hoistRows rows, offset, length)
+                // (A value computed from such steps: `Cast(Filter(v, p))`.)
+                | ScalarExpr.Subquery _ -> hoist e
+                | _ when holdsStep e -> mapChildren hoistRows e
+                | _ -> hoist e
             let rec inAggregates (e: ScalarExpr) =
                 match e with
-                | ScalarExpr.Aggregation(kind, Some arg, distinct) -> ScalarExpr.Aggregation(kind, Some(hoist arg), distinct)
+                | ScalarExpr.Aggregation(kind, Some arg, distinct) -> ScalarExpr.Aggregation(kind, Some(hoistRows arg), distinct)
+                | ScalarExpr.Function(ScalarFunction.Implode, rows :: flags, t) -> ScalarExpr.Function(ScalarFunction.Implode, hoistRows rows :: flags, t)
                 | _ -> mapChildren inAggregates e
             let keys = keys |> List.map (function ScalarExpr.Alias(k, n) -> ScalarExpr.Alias(hoist k, n) | k -> hoist k)
             let exprs = exprs |> List.map inAggregates

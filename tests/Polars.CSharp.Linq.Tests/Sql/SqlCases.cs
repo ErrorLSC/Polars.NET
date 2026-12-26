@@ -118,6 +118,22 @@ public static class SqlCases
         "SELECT g, array_agg(o) FILTER (WHERE NOT (k > 1)) AS a, array_agg(o) FILTER (WHERE NOT (k IS NULL OR k > 1) IS NOT FALSE) AS b, list(o) FILTER (WHERE (k > 1) IS NOT TRUE) AS c, array_agg(o) FILTER (WHERE NOT (d < 2 AND k = 2)) AS e FROM t GROUP BY g ORDER BY g",
         "SELECT array_agg(g) FILTER (WHERE x > 1.5) AS a, array_agg(s) FILTER (WHERE g = 9) AS b, len(array_agg(o) FILTER (WHERE s LIKE 'a%')) AS c FROM t",
         "SELECT g, array_to_string(array_agg(s) FILTER (WHERE o < 3), '+') AS a, list_sum(array_agg(o) FILTER (WHERE o <> 2)) AS b FROM t GROUP BY g ORDER BY g",
+        // In the order written inside the call: a NULL key where the query's ORDER BY has it (first upwards, last downwards) or where it is told,
+        // several keys, a key that is computed, NaN the largest; rows that tie in every key told apart by a last one.
+        "SELECT g, array_agg(o ORDER BY k) AS a, array_agg(o ORDER BY k DESC) AS b, array_agg(o ORDER BY k NULLS LAST, o DESC) AS c, array_agg(k ORDER BY k) AS d, array_agg(s ORDER BY x DESC, s) AS e, list(o ORDER BY x) AS f FROM t GROUP BY g ORDER BY g",
+        "SELECT array_agg(o ORDER BY g DESC, o) AS a, array_agg(s ORDER BY length(s), s DESC) AS b, array_agg(g ORDER BY d DESC NULLS FIRST, g) AS c, len(array_agg(o ORDER BY 1)) AS e FROM t",
+        // Of the rows a condition holds for, in an order; beside an aggregate the order changes nothing of; over no rows NULL.
+        "SELECT g, sum(o ORDER BY k) AS a, array_agg(o ORDER BY k DESC) FILTER (WHERE o <> 2) AS b, array_agg(s ORDER BY o DESC) FILTER (WHERE k IS NULL) AS c, count(*) AS n FROM t GROUP BY g ORDER BY g",
+        "SELECT array_agg(o ORDER BY k) AS a, array_agg(DISTINCT o) AS b, string_agg(s, ',' ORDER BY s) AS c, array_agg(DISTINCT o ORDER BY o) FILTER (WHERE o < 0) AS e FROM t WHERE o > 9",
+        // Each value once, NULL too: in the order of the argument itself, or in none (counted, or sorted where no item is NULL).
+        "SELECT g, array_agg(DISTINCT k ORDER BY k DESC) AS a, array_agg(DISTINCT g ORDER BY g) AS b, len(array_agg(DISTINCT k)) AS c, list_sort(list(DISTINCT o)) AS e FROM t GROUP BY g ORDER BY g",
+        "SELECT array_agg(DISTINCT o ORDER BY o DESC) AS a, array_agg(DISTINCT k ORDER BY k NULLS LAST) AS b, array_agg(DISTINCT k) FILTER (WHERE k > 5) AS c, array_agg(DISTINCT g ORDER BY g) FILTER (WHERE o < 3) AS e, list_sort(array_agg(DISTINCT g)) AS f FROM t",
+        // Texts joined in an order, each once, of the rows a condition holds for; a NULL text is passed over wherever its key puts it.
+        "SELECT g, string_agg(s, ',' ORDER BY s DESC) AS a, string_agg(DISTINCT s, ',' ORDER BY s) AS b, string_agg(s, '+' ORDER BY o DESC) FILTER (WHERE o < 3) AS c, listagg(s, '' ORDER BY k NULLS LAST, s) AS e FROM t GROUP BY g ORDER BY g",
+        "SELECT string_agg(DISTINCT CAST(g AS VARCHAR), '|' ORDER BY CAST(g AS VARCHAR) DESC) AS a, string_agg(label, '/' ORDER BY u.k DESC, label) AS b, string_agg(DISTINCT label, ',' ORDER BY label) FILTER (WHERE u.k = 2) AS c, string_agg(label, ',') FILTER (WHERE u.k > 7) AS e FROM t, u WHERE t.o = 1",
+        // A condition that asks a subquery, as under another aggregate.
+        "SELECT g, array_agg(o) FILTER (WHERE k IN (SELECT k FROM u)) AS a, sum(o) FILTER (WHERE k IN (SELECT k FROM u)) AS b, array_agg(o ORDER BY o DESC) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k)) AS c FROM t GROUP BY g ORDER BY g",
+        "SELECT array_agg(o) FILTER (WHERE k IN (SELECT k FROM u)) AS a, string_agg(s, ',' ORDER BY s) FILTER (WHERE k NOT IN (SELECT k FROM u WHERE k IS NOT NULL)) AS b FROM t",
         // Lists one behind another: a column's and one written out, three of them, with an empty and a NULL one (NULL).
         "SELECT id, a || [7, 8] AS a, [0] || a AS b, a || a AS c, s || ['z'] AS f, a || NULL AS j, a || CAST([] AS INTEGER[]) AS k, len(a || [i]) AS l FROM arrays ORDER BY id",
         "SELECT id, list_concat(a, [id], a) AS a, array_concat(d, d) AS b, list_cat(s, s) AS c, array_cat([id], [i]) AS e FROM arrays WHERE id <> 3 ORDER BY id",
