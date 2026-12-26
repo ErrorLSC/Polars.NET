@@ -62,6 +62,18 @@ internal sealed partial class ExpressionBinder
                 Steps.Add(new ListItemStep(target, lists, index));
                 return target;
             }
+            // The sum of a list's integers taken in a wider type, which holds it whatever the items (the frontends' checked
+            // sums: a CheckedNarrow around it brings the total back): the items are added as they lie, widened one by one.
+            case ScalarExpr.Function { func.IsListSum: true, args: [ScalarExpr.Cast { expr: var narrow, targetType: var listed }] } when WideItems(listed) is { } wide:
+            {
+                int lists = Bind(narrow, node);
+                if (lists == None) return None;
+                if ((ItemOf(TypeOf(lists)), wide) is not ((Int32Type, Int64Type) or (Int64Type, Decimal128Type { Scale: 0, Precision: DecimalMath.MaxDigits }))) return null;
+                // (Of longs: the 19 digits of an item and the 10 of how many a list has at most.)
+                int target = Add(wide, e, Under(lists), 29);
+                Steps.Add(new ListSumStep(target, lists, Storage(wide)));
+                return target;
+            }
             case ScalarExpr.Function { func: { IsListSum: true } or { IsListMean: true } or { IsListMin: true } or { IsListMax: true }, args: [var whole] } f:
             {
                 int lists = Bind(whole, node);
@@ -116,6 +128,49 @@ internal sealed partial class ExpressionBinder
                 if (ItemOf(TypeOf(lists)) is not (StringType or StringViewType or NullType)) return null;
                 int target = Add(StringViewType.Default, e, Under(lists));
                 Steps.Add(new ListJoinStep(target, lists, System.Text.Encoding.UTF8.GetBytes(separator.Item)));
+                return target;
+            }
+            // Lists made of a list's items: the type is the list's own.
+            case ScalarExpr.Function { func: { IsListHead: true } or { IsListTail: true } or { IsListSlice: true }, args: var sliced } f when sliced.Length == (f.func.IsListSlice ? 3 : 2):
+            {
+                ScalarExpr[] numbers = [.. sliced.Skip(1)];
+                int lists = Bind(sliced[0], node);
+                // (Every item from an offset on is written as a count no list has.)
+                int[] counts = [.. numbers.Select(number => number is ScalarExpr.Literal { value: LiteralValue.Int64 { Item: long.MaxValue } } ? int.MinValue : Bind(number, node))];
+                if (lists == None || counts.Contains(None)) return None;
+                if (ItemOf(TypeOf(lists)) is null || counts.Any(count => count != int.MinValue && TypeOf(count) is not (Int32Type or Int64Type or NullType))) return null;
+                for (int c = 0; c < counts.Length; c++) counts[c] = counts[c] == int.MinValue ? None : counts[c];
+                int target = Add(TypeOf(lists), e, Under([lists, .. counts.Where(static count => count != None)]));
+                Steps.Add(f.func.IsListSlice ? new ListSliceStep(target, lists, counts[0], counts[1], false) : new ListSliceStep(target, lists, None, counts[0], f.func.IsListTail));
+                return target;
+            }
+            case ScalarExpr.Function { func.IsListReverse: true, args: [var whole] }:
+            {
+                int lists = Bind(whole, node);
+                if (lists == None) return None;
+                if (ItemOf(TypeOf(lists)) is null) return null;
+                int target = Add(TypeOf(lists), e, Under(lists));
+                Steps.Add(new ListReverseStep(target, lists));
+                return target;
+            }
+            case ScalarExpr.Function { func: { IsListSort: true } or { IsListUnique: true }, args: var sorted } f
+                when f.func.IsListUnique ? sorted.Length == 1 : sorted.Length == 2 && sorted[1] is ScalarExpr.Literal { value: LiteralValue.Bool }:
+            {
+                int lists = Bind(sorted[0], node);
+                if (lists == None) return None;
+                // Items that are lists or structs are not put in order here yet.
+                if (ItemOf(TypeOf(lists)) is not { } item || !ListBlocks.HasOrder(Storage(item))) return null;
+                int target = Add(TypeOf(lists), e, Under(lists));
+                Steps.Add(new ListSortStep(target, lists, f.func.IsListSort && sorted[1] is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }, f.func.IsListUnique));
+                return target;
+            }
+            case ScalarExpr.Function { func: { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: [var one, var other] } f:
+            {
+                int first = Bind(one, node), second = Bind(other, node);
+                if (first == None || second == None) return None;
+                if (ItemOf(TypeOf(first)) is not { } item || ItemOf(TypeOf(second)) is not { } items || !ListBlocks.HasOrder(Storage(item)) || !SameKind(ValueTypes.ValueType(item), ValueTypes.ValueType(items))) return null;
+                int target = Add(TypeOf(first), e, Under(first, second));
+                Steps.Add(new ListSetStep(target, first, second, f.func.IsListIntersection ? ListBlocks.SetKind.Both : f.func.IsListUnion ? ListBlocks.SetKind.Either : ListBlocks.SetKind.FirstAlone));
                 return target;
             }
             // A list of the row's values, which are of one type.
@@ -216,6 +271,14 @@ internal sealed partial class ExpressionBinder
                 return null;
         }
 
+        // The type of the items of a list type that is one of whole numbers of 64 bits or of decimals; null for another type.
+        static IArrowType? WideItems(LogicalType type) => type switch
+        {
+            LogicalType.ListOf { element: LogicalType.Arrow { arrowType: Int64Type or Decimal128Type } wide } => wide.arrowType,
+            LogicalType.Arrow { arrowType: var list } when ItemOf(list) is Int64Type or Decimal128Type => ItemOf(list),
+            _ => null,
+        };
+
         // The type of a list's items; null for another type.
         static IArrowType? ItemOf(IArrowType type) => type switch
         {
@@ -299,6 +362,9 @@ internal sealed partial class ExpressionBinder
         ScalarExpr.Function { func.IsMapGet: true, args: [var whole, _] } => Read(whole) is MapType map ? map.ValueField.DataType : null,
         ScalarExpr.Function { func: { IsMapKeys: true } or { IsMapValues: true }, args: [var whole] } f =>
             Read(whole) is MapType map ? new ListType(f.func.IsMapKeys ? map.KeyField.DataType : map.ValueField.DataType) : null,
+        // A list made of a list's items is of the list's type.
+        ScalarExpr.Function { func: { IsListHead: true } or { IsListTail: true } or { IsListSlice: true } or { IsListReverse: true } or { IsListSort: true } or { IsListUnique: true }
+            or { IsListIntersection: true } or { IsListUnion: true } or { IsListDifference: true }, args: { IsEmpty: false } args } => Read(args.Head),
         _ => null,
     };
 }

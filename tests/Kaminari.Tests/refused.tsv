@@ -33,19 +33,11 @@ groups themselves	Elements	groups of rows (IGrouping)
 list All predicate	Engine	Filter: there is no column ''
 list Any predicate	Engine	Filter: there is no column ''
 list Count predicate	Engine	Project: there is no column ''
-list Distinct	Engine	Project: list_unique(col("Names")) (over LargeList<StringView>)
-list Distinct Count	Engine	Project: list_unique(col("Counts")) (over LargeList<Int32>)
 list Except	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 list FirstOrDefault() of texts	Method	Project: UDF:FirstOrDefault(col("Names")) (over LargeList<StringView>)
 list Intersect	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 list Min nullable double	Engine	Project: there is no column ''
-list Order	Engine	Project: list_sort(col("Counts"), false) (over LargeList<Int32>, Boolean)
-list OrderDescending	Engine	Project: list_sort(col("Units"), true) (over LargeList<Int64>, Boolean)
-list Reverse	Engine	Project: list_reverse(col("Names")) (over LargeList<StringView>)
 list Select	Engine	Project: there is no column ''
-list Skip	Engine	Project: list_slice(col("Counts"), 2, 9223372036854775807L) (over LargeList<Int32>, Int32, Int64)
-list Take	Engine	Project: list_head(col("Counts"), 2) (over LargeList<Int32>, Int32)
-list TakeLast	Engine	Project: list_tail(col("Counts"), 2) (over LargeList<Int32>, Int32)
 list Union	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 list Where	Engine	Project: there is no column ''
 list string.Join ints	Engine	Project: list_join(col("Counts"), "|") (over LargeList<Int32>, StringView)

@@ -640,6 +640,109 @@ public sealed class NestedCarryTests
     }
 
     /// <summary>
+    /// Behind a filter, every way: the first and the last items of a list, those from an offset on (a count below 0 none, a
+    /// null one a null list), its items the other way around, in the order of the rule (a null first, equal ones as they
+    /// were) and each once in the order of its first place, and the items two lists share, have together or one has
+    /// alone, are what the tests' own comparer makes of the arrays.
+    /// </summary>
+    [Fact]
+    public void Lists_AreCutTurnedOrderedAndPutTogether()
+    {
+        using Table table = new(new Random(16), 300, 0);
+        const int Longs = 0, Texts = 1, Flags = 3, Ints = 9;
+        static ScalarExpr Long(long value) => Lit(LiteralValue.NewInt64(value));
+        ScalarExpr less = Bin(BinaryOp.Subtract, Col("k"), Int(2)), head = Fn(ScalarFunction.ListHead, Col("n9"), Int(3)), tail = Fn(ScalarFunction.ListTail, Col("n9"), Int(3));
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(60)),
+            ("id", Col("id")),
+            ("head", Fn(ScalarFunction.ListHead, Col("n0"), Int(2))),
+            ("tail", Fn(ScalarFunction.ListTail, Col("n1"), less)),
+            ("slice", Fn(ScalarFunction.ListSlice, Col("n9"), Int(1), less)),
+            ("skip", Fn(ScalarFunction.ListSlice, Col("n0"), less, Long(long.MaxValue))),
+            ("turned", Fn(ScalarFunction.ListReverse, Col("n1"))),
+            ("ordered", Fn(ScalarFunction.ListSort, Col("n1"), Lit(LiteralValue.NewBool(false)))),
+            ("down", Fn(ScalarFunction.ListSort, Col("n9"), Lit(LiteralValue.NewBool(true)))),
+            ("once", Fn(ScalarFunction.ListUnique, Col("n3"))),
+            ("texts", Fn(ScalarFunction.ListUnique, Col("n1"))),
+            ("both", Fn(ScalarFunction.ListIntersection, head, tail)),
+            ("either", Fn(ScalarFunction.ListUnion, head, tail)),
+            ("alone", Fn(ScalarFunction.ListDifference, Col("n9"), tail)),
+            // Strings of two columns, long ones among them: the items of both in one list.
+            ("strings", Fn(ScalarFunction.ListUnion, Col("n1"), Col("n2"))),
+            ("shared", Fn(ScalarFunction.ListIntersection, Col("n2"), Col("n1"))),
+            // A list made of a list's items is a value as another: compared, and tested for null.
+            ("same", Bin(BinaryOp.Eq, Fn(ScalarFunction.ListSort, Col("n9"), Lit(LiteralValue.NewBool(false))), Fn(ScalarFunction.ListReverse, Fn(ScalarFunction.ListSort, Col("n9"), Lit(LiteralValue.NewBool(true)))))),
+            ("none", ScalarExpr.NewUnary(UnaryOp.IsNull, Fn(ScalarFunction.ListReverse, Col("n0")))));
+        static string Show(IEnumerable<object?>? items) =>
+            items is null ? "null" : "[" + string.Join(",", items.Select(static v => v switch { null => "null", byte[] text => System.Text.Encoding.UTF8.GetString(text), _ => v.ToString() })) + "]";
+        static List<object?> Once(IEnumerable<object?> items)
+        {
+            List<object?> kept = [];
+            foreach (object? item in items)
+            {
+                if (!kept.Any(k => NestedArrays.Compare(k, item) == 0)) kept.Add(item);
+            }
+            return kept;
+        }
+        static bool In(IEnumerable<object?> items, object? item) => items.Any(v => NestedArrays.Compare(v, item) == 0);
+        var rule = Comparer<object?>.Create(NestedArrays.Compare);
+        Dictionary<long, string[]> expected = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            for (int i = 0; i < batch.Length; i++)
+            {
+                int? k = ((Int32Array)batch.Column(1)).GetValue(i);
+                if (((Int32Array)batch.Column(2)).GetValue(i)!.Value >= 60) continue;
+                object?[]? Items(int column) => NestedArrays.Model(batch.Column(3 + column), i) as object?[];
+                object?[]? longs = Items(Longs), texts = Items(Texts), flags = Items(Flags), ints = Items(Ints), views = Items(2);
+                int? count = k - 2;
+                object?[]? first = ints?.Take(3).ToArray(), last = ints?.TakeLast(3).ToArray();
+                expected.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value,
+                [
+                    Show(longs?.Take(2)),
+                    Show(texts is null || count is null ? null : texts.TakeLast(Math.Max(0, count.Value))),
+                    Show(ints is null || count is null ? null : ints.Skip(1).Take(Math.Max(0, count.Value))),
+                    Show(longs is null || count is null ? null : longs.Skip(Math.Max(0, count.Value))),
+                    Show(texts?.Reverse()),
+                    Show(texts?.OrderBy(static v => v, rule)),
+                    Show(ints?.OrderByDescending(static v => v, rule)),
+                    Show(flags is null ? null : Once(flags)),
+                    Show(texts is null ? null : Once(texts)),
+                    Show(ints is null ? null : Once(first!).Where(v => In(last!, v))),
+                    Show(ints is null ? null : Once([.. first!, .. last!])),
+                    Show(ints is null ? null : Once(ints).Where(v => !In(last!, v))),
+                    Show(texts is null || views is null ? null : Once([.. texts, .. views])),
+                    Show(texts is null || views is null ? null : Once(views).Where(v => In(texts, v))),
+                    // (Sorted down and turned is sorted up but for equal items, which are the same either way.)
+                    ints is null ? "null" : "True",
+                    (longs is null).ToString(),
+                ]);
+            }
+        }
+        for (int c = 0; c < 12; c++) Assert.True(expected.Values.Select(row => row[c]).Distinct().Count() > 10, $"column {c}");
+        // Equal items among a list's, lists the two parts of which share items, and a count below 0, are among them.
+        Assert.Contains(expected.Values, static row => row[8].Split(',').Length < row[4].Split(',').Length);
+        Assert.Contains(expected.Values, static row => row[9].Length > 2 && row[11].Length > 2);
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            int rows = 0;
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++, rows++)
+                    {
+                        long id = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
+                        string[] got = [.. Enumerable.Range(1, batch.ColumnCount - 1).Select(c => NestedArrays.Render(batch.Column(c), i))];
+                        Assert.True(expected[id].SequenceEqual(got), $"{way}: row {id}:\n{string.Join(" | ", got)}\nnot\n{string.Join(" | ", expected[id])}");
+                    }
+                }
+            }
+            Assert.Equal(expected.Count, rows);
+        }
+    }
+
+    /// <summary>
     /// A batch of the result, and of the rows a thread makes, ends before the items of a column of lists would pass what a
     /// batch may hold of them: the rows come all the same, in more batches, none with more items than that.
     /// </summary>
@@ -977,6 +1080,11 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListJoin, n, Lit(LiteralValue.NewString(",")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.NewListContains(true), n, Col("sel"))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListOf, Col("id"), Col("sel"))))),
+            // Items that are structs or lists are not put in order yet; two lists of other items are not put together.
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListSort, Col("n6"), Lit(LiteralValue.NewBool(false)))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListUnique, Col("n7"))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListUnion, n, Col("n9"))))),
+            ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.ListHead, n, Lit(LiteralValue.NewString("2")))))),
             // Structs of the same fields in another order are other types; a field a struct has not is no field.
             ("Project: ", Project(table.Scan(), ("c", Bin(BinaryOp.Eq, Fn(ScalarFunction.AsStruct, Col("k"), Col("sel")), Fn(ScalarFunction.AsStruct, Col("sel"), Col("k")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByName, Col("n5"), Lit(LiteralValue.NewString("none")))))),

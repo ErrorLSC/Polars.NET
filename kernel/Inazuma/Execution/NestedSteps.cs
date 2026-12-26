@@ -85,6 +85,43 @@ internal sealed class ListContainsStep(int target, int lists, int value, bool nu
     protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Contains(first, second, nullsEqual, wanted, scratch);
 }
 
+/// <summary>
+/// Of each list the items from an offset on (register <paramref name="offset"/>; -1: from the first), so many at most
+/// (register <paramref name="count"/>; -1: all), or with <paramref name="last"/> the last so many.
+/// </summary>
+internal sealed unsafe class ListSliceStep(int target, int lists, int offset, int count, bool last) : Step
+{
+    public override IEnumerable<int> Reads => [lists, .. offset < 0 ? (int[])[] : [offset], .. count < 0 ? (int[])[] : [count]];
+
+    public override int Writes => target;
+
+    public override bool TakesSelection => true;
+
+    public override void Run(Worker worker)
+    {
+        ColumnBlock from = offset < 0 ? default : worker.Registers[offset], most = count < 0 ? default : worker.Registers[count];
+        worker.Registers[target] = ListBlocks.Slice(worker.Registers[lists], offset < 0 ? null : &from, count < 0 ? null : &most, last, worker.Wanted, worker.Scratch);
+    }
+}
+
+/// <summary>The items of each list the other way around.</summary>
+internal sealed class ListReverseStep(int target, int lists) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Reverse(block, wanted, scratch);
+}
+
+/// <summary>The items of each list in order (<paramref name="descending"/>: the greatest first), or with <paramref name="distinct"/> each once in the order of its first place.</summary>
+internal sealed class ListSortStep(int target, int lists, bool descending, bool distinct) : NestedStep1(target, lists)
+{
+    protected override ColumnBlock Make(in ColumnBlock block, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Sort(block, descending, distinct, wanted, scratch);
+}
+
+/// <summary>The items two lists share, have together, or the first has alone, each once.</summary>
+internal sealed class ListSetStep(int target, int first, int second, ListBlocks.SetKind kind) : NestedStep2(target, first, second)
+{
+    protected override ColumnBlock Make(in ColumnBlock first, in ColumnBlock second, ReadOnlySpan<ulong> wanted, BlockScratch scratch) => ListBlocks.Together(first, second, kind, wanted, scratch);
+}
+
 /// <summary>A list of each row from registers, one an item; never null.</summary>
 internal sealed class ListOfStep(int target, int[] parts) : Step
 {

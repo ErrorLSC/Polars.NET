@@ -54,6 +54,21 @@ public sealed class QueryTests
 
     private static readonly EngineOptions OneThread = new(Threads: 1);
 
+    /// <summary>A list's Sum of int and long items is its total where that is in range, whatever the sums on the way, and fails past it, as .NET's does; not on rows a filter leaves out.</summary>
+    [Fact]
+    public void AListsSum_IsCheckedByItsTotal()
+    {
+        Basket[] rows = [new(0, [int.MaxValue, 1, -1], [], null, [long.MaxValue, 1, -1], []), new(1, [int.MaxValue, 1], [], null, [long.MinValue, -1], [])];
+        Assert.Equal([int.MaxValue], rows.AsQuery().Where(static x => x.Id == 0).Select(static x => x.Counts.Sum()).ToList());
+        Assert.Equal([long.MaxValue], rows.AsQuery().Where(static x => x.Id == 0).Select(static x => x.Units.Sum()).ToList());
+        Assert.Throws<OverflowException>(() => rows.AsQuery().Select(static x => x.Counts.Sum()).ToList());
+        Assert.Throws<OverflowException>(() => rows.AsQuery().Select(static x => x.Units.Sum()).ToList());
+        // Sums on the way of more digits than a long has by far.
+        Basket[] many = [new(0, [], [], null, [.. Enumerable.Repeat(long.MaxValue, 12), .. Enumerable.Repeat(-long.MaxValue, 12), 7], []), new(1, [], [], null, [.. Enumerable.Repeat(long.MaxValue, 12)], [])];
+        Assert.Equal([7L], many.AsQuery().Where(static x => x.Id == 0).Select(static x => x.Units.Sum()).ToList());
+        Assert.Throws<OverflowException>(() => many.AsQuery().Select(static x => x.Units.Sum()).ToList());
+    }
+
     [Fact]
     public void TheRows_AreEnumeratedWhenTheQueryRuns_OnceARun_AndLetGo()
     {
