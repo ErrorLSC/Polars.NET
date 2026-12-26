@@ -107,6 +107,19 @@ public static class ArrowReader
         if (targetType == typeof(object))
         {
             targetType = ArrowTypeResolver.GetNetTypeFromArrowType(array.Data.DataType);
+            // A list with a null item among values that have no null of their own (numbers, dates): an array of nullable
+            // items. A list without one stays an array of the items' own type.
+            IArrowArray? items = array switch
+            {
+                ListArray list => list.Values,
+                LargeListArray list => list.Values,
+                FixedSizeListArray list => list.Values,
+                _ => null,
+            };
+            if (items is not null && targetType.IsArray && targetType.GetElementType() is { IsValueType: true } item && Nullable.GetUnderlyingType(item) is null && HasNull(items))
+            {
+                targetType = typeof(Nullable<>).MakeGenericType(item).MakeArrayType();
+            }
         }
 
         // Direct check for FSharpOption<U>
@@ -606,6 +619,17 @@ public static class ArrowReader
     /// <summary>
     /// Read single Array index i item
     /// </summary>
+    /// Whether an array has a null value (counted where the array does not say how many it has).
+    private static bool HasNull(IArrowArray array)
+    {
+        if (array.Data.NullCount >= 0) return array.Data.NullCount > 0;
+        for (int i = 0; i < array.Length; i++)
+        {
+            if (array.IsNull(i)) return true;
+        }
+        return false;
+    }
+
     public static T? ReadItem<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IArrowArray array, int index)
     {
         var accessor = CreateAccessor(array, typeof(T));

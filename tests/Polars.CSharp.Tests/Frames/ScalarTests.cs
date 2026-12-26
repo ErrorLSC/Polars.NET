@@ -56,6 +56,24 @@ public class ScalarTests
         Assert.IsType<TimeOnly>(df[0, "time"]);
         Assert.IsType<decimal>(df[0, "d"]);
     }
+    /// <summary>
+    /// The untyped indexer reads a list with a null item as an array of nullable items (it used to fail); a list without
+    /// one, in a column that has none, stays an array of the items' own type, and a null list is null.
+    /// </summary>
+    [Fact]
+    public void Indexer_reads_a_list_with_a_null_item()
+    {
+        using var df = DataFrame.From<ListRow>([new(1, [1, null, 3]), new(2, [4, 5]), new(3, null)]);
+        Assert.Equal([1, null, 3], Assert.IsType<int?[]>(df[0, 1]));
+        Assert.Equal([4, 5], Assert.IsAssignableFrom<IEnumerable<int?>>(df[1, 1]));
+        Assert.Null(df[2, 1]);
+        using var whole = DataFrame.From<ListRow>([new(1, [1, 3]), new(2, [4, 5])]);
+        Assert.Equal([4, 5], Assert.IsType<int[]>(whole[1, 1]));
+        Assert.Equal([1, null, 3], df["Xs"].GetValue<List<int?>>(0));
+    }
+
+    private sealed record ListRow(int Id, int?[] Xs);
+
     [Fact]
     public void Test_SyntaxSugar_Indexer()
     {
