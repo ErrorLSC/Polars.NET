@@ -13,7 +13,7 @@ kernel that must handle offsets, dictionaries and constants itself.
 | How an Arrow type is stored, and whether a block can hold it | `StorageTypes` (`TryOf`, `Of`, `Size`) |
 | The columns of a batch read as blocks, a run of rows at a time | `ArrowBlocks` (`Open`, `Block`, `OpenAll`) |
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
-| A block made flat; rows chosen from two blocks; rows compacted by a mask; floating values rounded to places | `BlockKernels` (`Flatten`, `Choose`, `Compact`, `Round`) |
+| A block made flat; rows chosen from two blocks; rows compacted by a mask; floating values rounded to places; the bytes of a block that lie outside its rows (long strings, the items of lists) | `BlockKernels` (`Flatten`, `Choose`, `Compact`, `Round`, `LongBytes`) |
 | The years and the other parts of dates and times, the dates of times and the midnights of dates, times in another unit, dates months later | `TemporalBlocks` (`Years`, `Parts`, `Dates`, `Midnights`, `InUnit`, `OffsetMonths`) |
 | Parts of strings as views of the same bytes (substrings, strings without characters at their ends, the n-th part between separators); strings rewritten (upper or lower case, replaced, reversed, padded, one behind another); their lengths, and where a string starts in them; numbers, truths, dates and times as text, and text read as them, the rows whose text is none named | `TextBlocks` (`Substring`, `Stripped`, `SplitParts`; `Cased`, `Replaced`, `Reversed`, `Padded`, `Concat`; `Lengths`, `Positions`; `Shown`, `Read`) |
 | Functions of floating numbers: whole numbers, roots, powers, logarithms, trigonometry | `MathBlocks` (`Map`) |
@@ -53,6 +53,9 @@ kernel that must handle offsets, dictionaries and constants itself.
   scratch, as are dictionary indices of other widths.
 * **`BlockAppender`** gives batches that own or hold all their memory, whatever became of the blocks. It takes whole
   batches too, and of a block the rows a mask keeps: do not compact what is only going to be appended.
+* **The items of a column of lists go into one buffer**, of at most 2 GB a batch. `HasRoom` says whether rows go behind those there
+  in one batch; an appender made with someone to take batches (`full`) gives the rows there are as a batch of their own first, and
+  rows that have no room without that, or in a batch alone, fail by name before anything is copied.
 * **Long strings are shared, not copied**, where that is possible and pays: `BytesBuffer.Owner` says who holds a data
   buffer (native memory read through `ArrowBlocks` with `views: true`; none for literals, scratch and managed memory),
   and it stays with the buffer through `Flatten`, `Compact` and `Choose`. The appender takes a reference as it appends,

@@ -62,17 +62,60 @@ internal static unsafe partial class BlockKernels
         return flat;
     }
 
-    /// <summary>The bytes of the strings of a flat block of views that lie in its data buffers.</summary>
+    /// <summary>
+    /// The bytes of a flat block that lie outside its rows: of views the strings in the data buffers, of offsets the strings
+    /// they span, of lists their items (the width of each, and what lies outside those in turn), of structs what lies outside
+    /// their fields. Lists are counted by their two end offsets, whatever rows are null.
+    /// </summary>
     public static long LongBytes(in ColumnBlock block)
     {
-        if (block.Storage != StorageType.Views) return 0;
-        long bytes = 0;
-        for (int row = 0; row < block.Length; row++)
+        switch (block.Storage)
         {
-            int length = *(int*)((byte*)block.Values + 16L * row);
-            if (length > BytesTests.MaxInline && (block.Valid == null || (block.Valid[row >> 6] >> (row & 63) & 1) != 0)) bytes += length;
+            case StorageType.Views:
+            {
+                long bytes = 0;
+                for (int row = 0; row < block.Length; row++)
+                {
+                    int length = *(int*)((byte*)block.Values + 16L * row);
+                    if (length > BytesTests.MaxInline && (block.Valid == null || (block.Valid[row >> 6] >> (row & 63) & 1) != 0)) bytes += length;
+                }
+                return bytes;
+            }
+            case StorageType.Offsets:
+                return block.Length == 0 ? 0 : ((int*)block.Values)[block.Length] - ((int*)block.Values)[0];
+            case StorageType.List:
+            {
+                ColumnBlock items = block.Items;
+                return RowBytes(items) + LongBytes(items);
+            }
+            case StorageType.Struct:
+            {
+                long bytes = 0;
+                for (int f = 0; f < block.Width; f++) bytes += LongBytes(block.Field(f));
+                return bytes;
+            }
+            default:
+                return 0;
         }
-        return bytes;
+
+        // What the rows of a block take themselves: values, views, offsets, a struct's fields each.
+        static long RowBytes(in ColumnBlock block)
+        {
+            switch (block.Storage)
+            {
+                case StorageType.Null: return 0;
+                case StorageType.Bit: return (block.Length + 7) / 8;
+                case StorageType.FixedBytes: return (long)block.Length * block.Width;
+                case StorageType.Offsets or StorageType.List: return (long)block.Length * sizeof(int);
+                case StorageType.Struct:
+                {
+                    long bytes = 0;
+                    for (int f = 0; f < block.Width; f++) bytes += RowBytes(block.Field(f));
+                    return bytes;
+                }
+                default: return (long)block.Length * StorageTypes.Size(block.Storage);
+            }
+        }
     }
 
     /// <summary>The rows valid in both blocks of as many rows (null: all of them), which may be a mask of theirs; a constant's own null is the caller's to look at.</summary>

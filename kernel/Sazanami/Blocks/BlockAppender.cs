@@ -13,7 +13,9 @@ namespace Kaminari.Sazanami.Blocks;
 /// Rows given as <see cref="ColumnBlock"/>s gathered into Arrow batches of a schema, which <see cref="Take"/> gives. A
 /// block's memory may go once an append returns: its values are copied, but for the bytes of long strings and binaries,
 /// which a batch shares with the one they came from unless told not to (it then holds that one's memory, all columns,
-/// until it is disposed). Not thread-safe.
+/// until it is disposed). The items of a column of lists go into one buffer of at most 2 GB: where the rows to come would pass
+/// that, the rows there are given as a batch of their own first to whoever asked for it (<c>full</c>), else the append
+/// fails by name. Not thread-safe.
 /// </summary>
 internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 {
@@ -23,14 +25,25 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     private readonly Column[] _columns;
     private ArrowBlocks? _read; // of the batches appended
     private BlockScratch? _scratch;
+    private readonly Action<RecordBatch>? _full;
+    private readonly bool _lists; // a column holds lists: their items are counted
 
+    /// <summary>The bytes the items of a column of lists take at most in a batch: a buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64.</summary>
+    public const long MostItemBytes = int.MaxValue - 63;
+
+    /// <param name="schema">The columns.</param>
+    /// <param name="full">Takes the rows there are as a batch of its own (its from then on) before rows whose items of lists would not go into the same one; none: such rows fail.</param>
+    /// <param name="itemBytes">The bytes the items of a column of lists take at most in a batch (less than <see cref="MostItemBytes"/>: for tests).</param>
     /// <exception cref="ArgumentException">A column is of a type no block holds.</exception>
-    public BlockAppender(Schema schema)
+    public BlockAppender(Schema schema, Action<RecordBatch>? full = null, long itemBytes = MostItemBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(itemBytes, MostItemBytes);
+        _full = full;
         foreach (Field field in schema.FieldsList) _ = StorageTypes.Carried(field.DataType) ?? StorageTypes.Of(field.DataType);
         _schema = schema;
         if (schema.FieldsList.Count > 0) _rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
-        _columns = [.. _rows?.Children.Select(Column.For) ?? []];
+        _columns = [.. _rows?.Children.Select(b => Column.For(b, itemBytes)) ?? []];
+        _lists = _columns.Any(static c => c.HoldsLists);
     }
 
     public Schema Schema => _schema;
@@ -42,6 +55,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
     {
         Check(columns, length);
+        MakeRoom(columns);
         for (int c = 0; c < columns.Length; c++) _columns[c].AppendAll(columns[c], scratch, share);
         End(length);
     }
@@ -50,8 +64,29 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
     {
         Check(columns, length);
+        MakeRoom(columns);
         for (int c = 0; c < columns.Length; c++) _columns[c].AppendAllKept(columns[c], keep, kept, scratch, share);
         End(kept);
+    }
+
+    /// <summary>
+    /// Whether the rows of <paramref name="columns"/> go behind those there in one batch: not where the items of a column of
+    /// lists would pass what a buffer holds (counted as if every row were kept).
+    /// </summary>
+    public bool HasRoom(ReadOnlySpan<ColumnBlock> columns)
+    {
+        if (!_lists) return true;
+        for (int c = 0; c < columns.Length; c++)
+        {
+            if (!_columns[c].HasRoom(columns[c])) return false;
+        }
+        return true;
+    }
+
+    // The rows there are go first, where someone takes them, when those to come have no room behind them.
+    private void MakeRoom(ReadOnlySpan<ColumnBlock> columns)
+    {
+        if (_full is not null && _count > 0 && !HasRoom(columns)) _full(Take());
     }
 
     private void End(int rows)
@@ -129,16 +164,22 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
         /// <summary>The bytes a row takes in the widest buffer the column fills row by row (a view's 16, a list's offset); what lists and strings hold beside is counted where it is appended.</summary>
         public abstract int Width { get; }
 
-        public static Column For(NativeColumnBuilder builder) => builder switch
+        /// <summary>Whether lists are among its values, at any depth.</summary>
+        public virtual bool HoldsLists => false;
+
+        /// <summary>Whether the rows of a block (of any encoding) go behind those there: its lists' items, all of them, into the buffers the items there are in.</summary>
+        public virtual bool HasRoom(in ColumnBlock block) => true;
+
+        public static Column For(NativeColumnBuilder builder, long itemBytes) => builder switch
         {
             NativeNullBuilder nulls => new Nulls(nulls),
             NativeBooleanBuilder bits => new Bits(bits),
             NativeBinaryViewBuilder views => new Views(views),
             NativeBinaryBuilder binary => new Bytes<NativeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
             NativeFixedSizeBinaryBuilder binary => new Bytes<NativeFixedSizeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
-            NativeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount),
-            NativeLargeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount),
-            NativeStructBuilder structs => new Structs(structs),
+            NativeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount, itemBytes),
+            NativeLargeListBuilder lists => new Lists(lists.Values, lists.AppendLists, lists.AppendNull, () => lists.ItemCount, itemBytes),
+            NativeStructBuilder structs => new Structs(structs, itemBytes),
             _ => ValueTypes.Visit<FixedFactory, Column>(builder.Type, new(builder)),
         };
 
@@ -211,17 +252,26 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     private delegate void AppendLists(ReadOnlySpan<int> lengths, SlotMask valid);
 
     /// <summary>Lists of either width of offsets: the items into <paramref name="values"/>, then their lengths.</summary>
-    private sealed class Lists(NativeColumnBuilder values, AppendLists appendLists, Action appendNull, Func<long> itemCount) : Column(StorageType.List)
+    private sealed class Lists(NativeColumnBuilder values, AppendLists appendLists, Action appendNull, Func<long> itemCount, long itemBytes) : Column(StorageType.List)
     {
-        private readonly Column _items = For(values);
+        private readonly Column _items = For(values, itemBytes);
 
         public override int Width => sizeof(long);
 
-        // A buffer has at most 2^31 - 1 bytes, and is given in whole blocks of 64: the items of a batch's lists are counted against it here.
+        public override bool HoldsLists => true;
+
+        public override bool HasRoom(in ColumnBlock block)
+        {
+            if (block.Storage != StorageType.List) return true; // nulls: no items
+            ColumnBlock items = block.Items;
+            return (itemCount() + items.Length) * Math.Max(1, _items.Width) <= itemBytes && _items.HasRoom(items);
+        }
+
+        // The items of a batch's lists are counted here against what a buffer holds.
         private void Count(long more)
         {
             long items = itemCount() + more;
-            if (items * Math.Max(1, _items.Width) > int.MaxValue - 63)
+            if (items * Math.Max(1, _items.Width) > itemBytes)
                 throw new NotSupportedException($"A query that holds {items} items of lists at once, of {_items.Width} bytes each (in a sort, a join's build side, rows read more than once, or one batch of the result): a column of them would pass 2 GB.");
         }
 
@@ -256,11 +306,23 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
         }
     }
 
-    private sealed class Structs(NativeStructBuilder builder) : Column(StorageType.Struct)
+    private sealed class Structs(NativeStructBuilder builder, long itemBytes) : Column(StorageType.Struct)
     {
-        private readonly Column[] _fields = [.. builder.Children.Select(For)];
+        private readonly Column[] _fields = [.. builder.Children.Select(b => For(b, itemBytes))];
 
         public override int Width => _fields.Max(static f => f.Width);
+
+        public override bool HoldsLists => _fields.Any(static f => f.HoldsLists);
+
+        public override bool HasRoom(in ColumnBlock block)
+        {
+            if (block.Storage != StorageType.Struct) return true;
+            for (int f = 0; f < _fields.Length; f++)
+            {
+                if (!_fields[f].HasRoom(block.Field(f))) return false;
+            }
+            return true;
+        }
 
         public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {

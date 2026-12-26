@@ -200,6 +200,121 @@ public unsafe class NestedBlockTests
         static void Append(BlockAppender appender, ColumnBlock block, int rows, BlockScratch scratch) => appender.Append([block], rows, scratch);
     }
 
+    /// <summary>
+    /// With someone to take them, the rows there are leave as a batch of their own before rows whose items would not go into the
+    /// same one: every row comes, in order, in batches that each hold no more items than a buffer is said to hold.
+    /// </summary>
+    [Fact]
+    public void RowsWithoutRoomBehindThoseThere_StartABatchOfTheirOwn()
+    {
+        const int Most = 1024; // a run of 8 rows has 32 items of at most 16 bytes, and 128 of 4 inside those
+        var random = new Random(20261227);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        // (Lists of lists of wide items: the inner ones are full before the outer ones are.)
+        foreach (IArrowType type in (IArrowType[])[.. Types, new ListType(new ListType(Int64Type.Default)), new StructType([new Field("l", new ListType(Int64Type.Default), true)])])
+        {
+            Schema schema = new([new Field("v", type, true)], null);
+            using IArrowArray array = Make(random, type, 600);
+            List<string> rows = Rows(array), expected = [], got = [];
+            List<RecordBatch> batches = [];
+            try
+            {
+                using var appender = new BlockAppender(schema, batches.Add, Most);
+                blocks.Open([array], views: true);
+                for (int start = 0; start < array.Length;)
+                {
+                    int n = random.Next(1, Math.Min(8, array.Length - start) + 1);
+                    scratch.Reset();
+                    ColumnBlock block = blocks.Block(0, start, n, scratch);
+                    bool room = appender.HasRoom([block]);
+                    int before = batches.Count;
+                    if (random.Next(2) == 0)
+                    {
+                        appender.Append([block], n, scratch);
+                        expected.AddRange(rows.Skip(start).Take(n));
+                    }
+                    else
+                    {
+                        ulong[] keep = Mask(random, n, out int kept);
+                        appender.Append([block], n, keep, kept, scratch);
+                        expected.AddRange(Enumerable.Range(0, n).Where(i => (keep[i >> 6] >> (i & 63) & 1) != 0).Select(i => rows[start + i]));
+                    }
+                    // A batch is given exactly where the rows had no room, and never an empty one.
+                    Assert.Equal(room ? 0 : 1, batches.Count - before);
+                    start += n;
+                }
+                blocks.Close();
+                batches.Add(appender.Take());
+                Assert.All(batches.SkipLast(1), static b => Assert.True(b.Length > 0));
+                foreach (RecordBatch batch in batches) got.AddRange(Rows(batch.Column(0)));
+                Assert.Equal(expected, got);
+                if (type is ListType { ValueDataType: Int64Type })
+                {
+                    Assert.True(batches.Count > 3, $"{batches.Count} batches");
+                    Assert.All(batches, static b => Assert.True(((ListArray)b.Column(0)).Values.Length * sizeof(long) <= Most));
+                }
+                if (type is StructType { Fields: [{ DataType: BooleanType }, ..] }) Assert.Single(batches); // no lists: nothing is counted
+            }
+            finally
+            {
+                foreach (RecordBatch batch in batches) batch.Dispose();
+            }
+        }
+    }
+
+    /// <summary>What lies outside the rows of a block: the items of its lists by their width, and what lies outside those in turn; long strings of views.</summary>
+    [Fact]
+    public void BytesOutsideTheRows_AreThoseOfItemsAndLongStrings()
+    {
+        static ArrowBuffer Offsets(params int[] offsets) => new(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray());
+        static IArrowArray List(IArrowType type, int rows, int[] offsets, ArrayData items) => ArrowArrayFactory.BuildArray(new ArrayData(type, rows, 0, 0, [ArrowBuffer.Empty, Offsets(offsets)], [items]));
+
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        long Bytes(IArrowArray array, int start, int length)
+        {
+            blocks.Open([array], views: true);
+            long bytes = BlockKernels.LongBytes(blocks.Block(0, start, length, scratch));
+            blocks.Close();
+            return bytes;
+        }
+
+        ArrayData longs = new Int64Array.Builder().AppendRange(Enumerable.Range(0, 9).Select(static i => (long)i)).Build().Data;
+        using IArrowArray numbers = List(new ListType(Int64Type.Default), 3, [0, 2, 2, 7], longs);
+        Assert.Equal(56, Bytes(numbers, 0, 3));
+        Assert.Equal(40, Bytes(numbers, 1, 2));
+        Assert.Equal(0, Bytes(numbers, 1, 1));
+        Assert.Equal(0, Bytes(numbers, 0, 0));
+
+        ArrayData shorts = new Int16Array.Builder().AppendRange([1, 2, 3, 4, 5, 6]).Build().Data;
+        StructType pairType = new([new Field("a", Int32Type.Default, true), new Field("l", new ListType(Int16Type.Default), true)]);
+        using IArrowArray inner = List(new ListType(Int16Type.Default), 3, [0, 1, 3, 6], shorts);
+        using var pairs = new StructArray(pairType, 3, [new Int32Array.Builder().AppendRange([1, 2, 3]).Build(), inner], ArrowBuffer.Empty, 0);
+        Assert.Equal(12, Bytes(pairs, 0, 3));
+        Assert.Equal(10, Bytes(pairs, 1, 2));
+
+        StructType pointType = new([new Field("x", Int32Type.Default, true), new Field("y", Int64Type.Default, true), new Field("b", BooleanType.Default, true)]);
+        var points = new StructArray(pointType, 5, [new Int32Array.Builder().AppendRange([1, 2, 3, 4, 5]).Build(), new Int64Array.Builder().AppendRange([1, 2, 3, 4, 5]).Build(),
+            new BooleanArray.Builder().AppendRange([true, false, true, true, false]).Build()], ArrowBuffer.Empty, 0);
+        using IArrowArray listed = List(new ListType(pointType), 2, [0, 3, 5], points.Data);
+        Assert.Equal(5 * 4 + 5 * 8 + 1, Bytes(listed, 0, 2));
+
+        const string Long = "a string that no view holds in itself";
+        ArrayData texts = new StringViewArray.Builder().Append("ab").Append(Long).AppendNull().Append("twelve bytes").Build().Data;
+        using IArrowArray named = List(new ListType(StringViewType.Default), 2, [0, 3, 4], texts);
+        Assert.Equal(4 * 16 + Long.Length, Bytes(named, 0, 2));
+        Assert.Equal(16, Bytes(named, 1, 1));
+
+        ArrayData ints = new Int32Array.Builder().AppendRange([1, 2, 3, 4, 5, 6]).Build().Data;
+        using IArrowArray lists = List(new ListType(Int32Type.Default), 3, [0, 1, 4, 6], ints);
+        using IArrowArray nested = List(new ListType(new ListType(Int32Type.Default)), 2, [0, 2, 3], lists.Data);
+        Assert.Equal(3 * 4 + 6 * 4, Bytes(nested, 0, 2));
+        Assert.Equal(1 * 4 + 2 * 4, Bytes(nested, 1, 1));
+
+        Assert.Equal(0, BlockKernels.LongBytes(ColumnBlock.Nulls(5)));
+    }
+
     [Fact]
     public void TypesNoBlockHolds_AreNamed()
     {
