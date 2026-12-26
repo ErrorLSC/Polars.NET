@@ -1,0 +1,305 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Binding;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Grouping;
+using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Ordering;
+
+namespace Kaminari.Inazuma.Execution;
+
+// Sums, means and deviations of a group's values.
+internal sealed unsafe partial class AggregateTable
+{
+    /// <summary>The values of a block as numbers to add, null rows as 0.</summary>
+    private abstract class Loader<T> where T : unmanaged
+    {
+        public abstract T* Load(in ColumnBlock block, BlockScratch scratch);
+    }
+
+    private sealed class NumberLoader<TFrom, T> : Loader<T> where TFrom : unmanaged, INumber<TFrom> where T : unmanaged, INumber<T>
+    {
+        public override T* Load(in ColumnBlock block, BlockScratch scratch) => AggregateKernels.Values<TFrom, T>(block, T.Zero, scratch);
+    }
+
+    private sealed class BooleanLoader : Loader<long>
+    {
+        public override long* Load(in ColumnBlock block, BlockScratch scratch) => AggregateKernels.Booleans(block, scratch);
+    }
+
+    private readonly struct Converter<T> : INumericVisitor<Loader<T>> where T : unmanaged, INumber<T>
+    {
+        public Loader<T> Visit<TFrom>(bool floating) where TFrom : unmanaged, INumber<TFrom> => new NumberLoader<TFrom, T>();
+    }
+
+    /// <summary>Sums of one kind of number, those of a group side by side.</summary>
+    private class Sums<T> : IDisposable where T : unmanaged, INumber<T>
+    {
+        private readonly List<(int Input, Loader<T> Loader)> _columns = [];
+        protected NativeArray<T> States { get; } = new();
+
+        /// <summary>The sums of a group.</summary>
+        protected int Stride => _columns.Count;
+
+        /// <summary>The number of the sum of an input, a new one when it is not summed yet.</summary>
+        public int Of(int input, Loader<T> loader)
+        {
+            int known = _columns.FindIndex(c => c.Input == input);
+            if (known >= 0) return known;
+            _columns.Add((input, loader));
+            return _columns.Count - 1;
+        }
+
+        public virtual void Grow(int from, int to) => Extend(States, from * Stride, to * Stride, T.Zero);
+
+        public void Add(ReadOnlySpan<ColumnBlock> blocks, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            if (Stride == 0) return;
+            T** values = (T**)scratch.RentPointer<nint>(Stride);
+            int* bounds = scratch.RentPointer<int>(Stride);
+            for (int c = 0; c < Stride; c++)
+            {
+                ref readonly ColumnBlock block = ref blocks[_columns[c].Input];
+                values[c] = _columns[c].Loader.Load(block, scratch);
+                bounds[c] = block.Bound;
+            }
+            Add(values, bounds, groups, only, rows);
+        }
+
+        protected virtual void Add(T** values, int* bounds, int* groups, int only, int rows)
+        {
+            T* states = Pointer(States);
+            if (groups != null) AggregateKernels.Add(values, Stride, groups, rows, states);
+            else for (int c = 0; c < Stride; c++) states[(long)only * Stride + c] += AggregateKernels.Sum(values[c], rows, bounds[c]);
+        }
+
+        /// <summary>Adds the sums of <paramref name="other"/>: those of its group <c>g</c> to those of <c>groups[g]</c>.</summary>
+        public void Merge(Sums<T> other, ReadOnlySpan<int> groups, int first)
+        {
+            if (Stride == 0) return;
+            T* states = Pointer(States), others = Pointer(other.States) + (long)first * Stride;
+            for (int g = 0; g < groups.Length; g++)
+            {
+                T* state = states + (long)groups[g] * Stride;
+                for (int c = 0; c < Stride; c++) state[c] += *others++;
+            }
+        }
+
+        public ColumnBlock Read<TTo>(int state, int start, int length, BlockScratch scratch) where TTo : unmanaged, INumber<TTo>
+        {
+            TTo* result = scratch.RentPointer<TTo>(length);
+            T* states = Pointer(States) + (long)start * Stride + state;
+            for (int i = 0; i < length; i++) result[i] = TTo.CreateTruncating(states[(long)i * Stride]);
+            return ColumnBlock.Flat(StorageTypes.Of<TTo>(), result, null, length);
+        }
+
+        public virtual void Reorder(ReadOnlySpan<int> order) => States.Reorder(order, Stride);
+
+        /// <summary>Room for the sums of <paramref name="count"/> groups, not written.</summary>
+        public void Reserve(int count) => States.Reserve(count * Stride);
+
+        /// <summary>The sums of the first <paramref name="count"/> groups of <paramref name="part"/> as those of the groups from <paramref name="at"/> on.</summary>
+        public virtual void Put(Sums<T> part, int count, int at) => part.States.AsSpan(0, count * Stride).CopyTo(States.AsSpan(at * Stride));
+
+        public virtual void Dispose() => States.Dispose();
+    }
+
+    /// <summary>What variances are made of, those of a group side by side: one for each input, whatever is asked of it.</summary>
+    private sealed class Deviations : IDisposable
+    {
+        private readonly List<(int Input, Loader<double> Loader)> _columns = [];
+        private readonly NativeArray<Deviation> _states = new();
+
+        private int Stride => _columns.Count;
+
+        public int Of(int input, Loader<double> loader)
+        {
+            int known = _columns.FindIndex(c => c.Input == input);
+            if (known >= 0) return known;
+            _columns.Add((input, loader));
+            return _columns.Count - 1;
+        }
+
+        public void Grow(int from, int to) => Extend(_states, from * Stride, to * Stride, default);
+
+        public void Add(ReadOnlySpan<ColumnBlock> blocks, int* groups, int only, int rows, BlockScratch scratch)
+        {
+            for (int c = 0; c < Stride; c++)
+            {
+                ref readonly ColumnBlock block = ref blocks[_columns[c].Input];
+                ulong* valid = scratch.RentPointer<ulong>(Masks.Words(rows));
+                if (block.LoadValid(new(valid, Masks.Words(rows)))) valid = null;
+                AggregateKernels.Deviate(_columns[c].Loader.Load(block, scratch), valid, groups, rows, Pointer(_states) + (long)only * Stride + c, Stride, scratch);
+            }
+        }
+
+        /// <summary>Takes in the states of <paramref name="other"/>: those of its group <c>first + g</c> into those of <c>groups[g]</c>.</summary>
+        public void Merge(Deviations other, ReadOnlySpan<int> groups, int first)
+        {
+            if (Stride == 0) return;
+            Deviation* states = Pointer(_states), others = Pointer(other._states) + (long)first * Stride;
+            for (int g = 0; g < groups.Length; g++)
+            {
+                Deviation* state = states + (long)groups[g] * Stride;
+                for (int c = 0; c < Stride; c++) state[c].Merge(*others++);
+            }
+        }
+
+        public ColumnBlock Read(int state, int start, int length, AggKind kind, BlockScratch scratch)
+        {
+            (int ddof, bool root) = kind is AggKind.Std std ? (std.ddof, true) : (((AggKind.Var)kind).ddof, false);
+            double* result = scratch.RentPointer<double>(length);
+            Span<ulong> valid = scratch.RentMask(length);
+            valid.Clear();
+            Deviation* states = Pointer(_states) + (long)start * Stride + state;
+            for (int i = 0; i < length; i++) valid[i >> 6] |= (states[(long)i * Stride].Read(ddof, root, out result[i]) ? 1UL : 0) << (i & 63);
+            ColumnBlock block = ColumnBlock.Flat(StorageType.Float64, result, null, length);
+            if (Masks.IsFull(valid, length)) return block;
+            fixed (ulong* bits = valid) block.Valid = bits; // scratch: native memory, whose address holds
+            return block;
+        }
+
+        public void Reorder(ReadOnlySpan<int> order) => _states.Reorder(order, Stride);
+
+        public void Reserve(int count) => _states.Reserve(count * Stride);
+
+        public void Put(Deviations part, int count, int at) => part._states.AsSpan(0, count * Stride).CopyTo(_states.AsSpan(at * Stride));
+
+        public void Dispose() => _states.Dispose();
+    }
+
+    /// <summary>
+    /// Sums of decimals, exact whatever the order: 128 bits, and once some sum might leave them the times each did
+    /// (<see cref="AggregateKernels.AddCarrying(ref Int128, ref long, Int128)"/>).
+    /// </summary>
+    private sealed class WideSums : Sums<Int128>
+    {
+        /// <summary>The digits of which 2^62 values have a sum of 128 bits.</summary>
+        private const int AlwaysFit = 19;
+
+        private readonly List<int> _digits = [];
+        private readonly List<UInt128> _reach = []; // what no partial sum is beyond, by the bounds of the blocks added
+        private readonly NativeArray<long> _carries = new();
+        private bool _carrying;
+
+        public int Of(int input, int digits)
+        {
+            int state = Of(input, new NumberLoader<Int128, Int128>());
+            if (state < _digits.Count) return state;
+            _digits.Add(digits);
+            _reach.Add(0);
+            return state;
+        }
+
+        public override void Grow(int from, int to)
+        {
+            base.Grow(from, to);
+            if (_carrying) Extend(_carries, from * Stride, to * Stride, 0);
+        }
+
+        protected override void Add(Int128** values, int* bounds, int* groups, int only, int rows)
+        {
+            for (int c = 0; c < Stride && !_carrying; c++)
+            {
+                if (_digits[c] <= AlwaysFit) continue;
+                if (bounds[c] == 0) bounds[c] = DecimalBlocks.BoundOf(new(values[c], rows));
+                UInt128 most = bounds[c] + BitOperations.Log2((uint)rows) + 1 < 127 ? (UInt128)(uint)rows << bounds[c] : UInt128.MaxValue / 2;
+                _reach[c] += most;
+                if (_reach[c] >= (UInt128)Int128.MaxValue) StartCarrying();
+            }
+            if (!_carrying)
+            {
+                base.Add(values, bounds, groups, only, rows);
+                return;
+            }
+            long first = (long)only * Stride;
+            for (int c = 0; c < Stride; c++) AggregateKernels.AddCarrying(values[c], groups, rows, Pointer(States) + first + c, Pointer(_carries) + first + c, Stride);
+        }
+
+        public void Merge(WideSums other, ReadOnlySpan<int> groups, int first)
+        {
+            for (int c = 0; c < Stride && !_carrying; c++)
+            {
+                _reach[c] += other._reach[c]; // each below 2^127
+                if (other._carrying || _reach[c] >= (UInt128)Int128.MaxValue) StartCarrying();
+            }
+            if (!_carrying)
+            {
+                base.Merge(other, groups, first);
+                return;
+            }
+            Int128* states = Pointer(States), others = Pointer(other.States);
+            for (int g = 0; g < groups.Length; g++)
+            {
+                for (int c = 0; c < Stride; c++)
+                {
+                    int from = (first + g) * Stride + c, to = groups[g] * Stride + c;
+                    ref long carries = ref _carries.At(to);
+                    AggregateKernels.AddCarrying(ref states[to], ref carries, others[from]);
+                    if (other._carrying) carries += other._carries.At(from);
+                }
+            }
+        }
+
+        public void Reserve(int count, WideSums[] parts)
+        {
+            Reserve(count);
+            _carrying = parts.Any(static p => p._carrying);
+            if (_carrying) _carries.Reserve(count * Stride);
+        }
+
+        public override void Put(Sums<Int128> part, int count, int at)
+        {
+            base.Put(part, count, at);
+            if (!_carrying) return;
+            WideSums wide = (WideSums)part;
+            Span<long> carries = _carries.AsSpan(at * Stride, count * Stride);
+            if (wide._carrying) wide._carries.AsSpan(0, carries.Length).CopyTo(carries);
+            else carries.Clear();
+        }
+
+        /// <summary>No sums yet.</summary>
+        public void Clear()
+        {
+            _carrying = false;
+            for (int c = 0; c < _reach.Count; c++) _reach[c] = 0;
+        }
+
+        private void StartCarrying()
+        {
+            _carrying = true;
+            Extend(_carries, 0, States.Capacity, 0);
+        }
+
+        public override void Reorder(ReadOnlySpan<int> order)
+        {
+            base.Reorder(order);
+            if (_carrying) _carries.Reorder(order, Stride);
+        }
+
+        public ColumnBlock Read(int state, int start, int length, ScalarExpr shown, BlockScratch scratch)
+        {
+            ColumnBlock sums = Read<Int128>(state, start, length, scratch);
+            var values = (Int128*)sums.Values;
+            for (int i = 0; i < length; i++)
+            {
+                if (!DecimalMath.Fits(values[i], DecimalMath.MaxDigits) || _carrying && _carries.At((start + i) * Stride + state) != 0)
+                    throw new OverflowException($"A total has more than the {DecimalMath.MaxDigits} digits a decimal holds: {ExactExpressions.Text(shown)}");
+            }
+            return sums;
+        }
+
+        public override void Dispose()
+        {
+            base.Dispose();
+            _carries.Dispose();
+        }
+    }
+}

@@ -1,0 +1,152 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Binding;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Grouping;
+using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Ordering;
+
+namespace Kaminari.Inazuma.Execution;
+
+/// <summary>
+/// Rows of an <see cref="AggregateSink"/> that are not grouped yet, only put in order of partitions: where grouping them would make
+/// hardly fewer, a table of each thread's own is work done twice. The table a partition ends in takes them.
+/// </summary>
+internal sealed unsafe class PartitionedRows : IPartialGathering
+{
+    /// <summary>The rows it takes, for each group a table would (<see cref="EngineOptions.RowsApart"/>).</summary>
+    private const int RowsPerGroup = 4;
+
+    /// <summary>How many of these come after one another before a table looks again whether the rows have become ones to group.</summary>
+    private const int MostInARow = 15;
+
+    private readonly AggregateSink _sink;
+    private readonly RowGatherer _rows;
+    private readonly int[] _starts = new int[KeyGroups.Partitions + 1];
+    private readonly int _before; // how many came before it
+    private readonly List<(int Row, Int128 Place)> _runs = []; // where the places of the rows do not follow from the one before: from which row on, and its place
+    private readonly NativeArray<int> _order = new(); // of the rows by partition, where their places are asked for
+    private TakenRows? _sorted;
+    private int _count;
+    private long _bytes; // of long strings
+
+    public PartitionedRows(AggregateSink sink, int before = 0)
+    {
+        (_sink, _before) = (sink, before);
+        _rows = new([.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))]);
+
+        // As blocks hold it: strings as views. (What is neither a key, a value nor a column of a step over a list's rows is a condition.)
+        IArrowType TypeOf(int register) => (sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
+            ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType
+            ?? sink.Aggregates.SelectMany(static a => a.Steps).SelectMany(static s => s.Columns).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default) switch
+        {
+            StringType => StringViewType.Default,
+            BinaryType => BinaryViewType.Default,
+            var type => type,
+        };
+    }
+
+    public int Rows => _count / RowsPerGroup;
+
+    /// <summary>Known once it is partitioned.</summary>
+    public long Held => Math.Max(Rows, _bytes / IPartialGathering.BytesOfARow);
+
+    public bool Partitions => true;
+
+    /// <summary>The place of the row that comes next.</summary>
+    public Int128 NextPlace => _runs is [.., var (row, place)] ? place + (_count - row) : 0;
+
+    public void Begin(long number, IPartialGathering? after = null) => _runs.Add((_count, AggregateTable.PlaceOf(number, after)));
+
+    public IPartialGathering Next() => _before + 1 < MostInARow ? new PartitionedRows(_sink, _before + 1) : new AggregateTable(_sink);
+
+    public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
+    {
+        _rows.Append(columns, length, scratch, share);
+        _count += length;
+    }
+
+    public void Partition()
+    {
+        using NativeArray<int> order = new(Math.Max(1, _count));
+        Span<int> rows = order.AsSpan(0, _count);
+        using RecordBatch batch = _rows.Take(threads: 1);
+        if (_count > 0)
+        {
+            using ArrowBlocks blocks = new();
+            using BlockScratch scratch = new();
+            using KeyGroups hashing = new(_sink.Keys.Length);
+            blocks.Open([.. Enumerable.Range(0, batch.ColumnCount).Select(batch.Column)], views: true);
+            hashing.Partition([.. _sink.Keys.Select(k => blocks.Block(_sink.Inputs.IndexOf(k.Register), 0, _count, scratch))], [.. _sink.Keys.Select(static k => k.Type)], rows, _starts, scratch);
+        }
+        int[] all = [.. Enumerable.Range(0, batch.ColumnCount)];
+        _sorted = new(batch, rows, all, all);
+        using (BlockScratch reading = new())
+        {
+            foreach (int c in all) _bytes += _count == 0 ? 0 : BlockKernels.LongBytes(_sorted.Block(c, 0, _count, reading));
+        }
+        if (!_sink.ReadsOrder) return;
+        _order.Reserve(Math.Max(1, _count));
+        rows.CopyTo(_order.Span);
+    }
+
+    /// <summary>The rows of the partitions from <paramref name="low"/> to before <paramref name="high"/> into their table; from any thread.</summary>
+    public void AppendTo(AggregateTable table, int low, int high)
+    {
+        using BlockScratch scratch = new();
+        for (int start = _starts[low]; start < _starts[high]; start += Step)
+        {
+            scratch.Reset();
+            int length = Math.Min(Step, _starts[high] - start);
+            Span<ColumnBlock> columns = scratch.Rent<ColumnBlock>(_sink.Inputs.Length);
+            for (int c = 0; c < columns.Length; c++) columns[c] = _sorted!.Block(c, start, length, scratch);
+            table.Append(columns, length, _sink.ReadsOrder ? Places(start, length, scratch) : null, scratch);
+        }
+    }
+
+    // The places of rows by partition. Those of a partition are in the order they came: so are the runs they are of.
+    private Int128* Places(int start, int length, BlockScratch scratch)
+    {
+        Int128* places = scratch.RentPointer<Int128>(length);
+        for (int i = 0, run = 0; i < length; i++)
+        {
+            int row = _order.At(start + i);
+            if (row < _runs[run].Row) run = 0; // the next partition
+            while (run + 1 < _runs.Count && _runs[run + 1].Row <= row) run++;
+            places[i] = _runs[run].Place + (row - _runs[run].Row);
+        }
+        return places;
+    }
+
+    private const int Step = 2048;
+
+    public IGathering? Combine(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
+    {
+        using AggregateTable none = new(_sink);
+        return none.Combine(parts, threads, stop);
+    }
+
+    public IReadOnlyList<IPartialGathering>? Condense(IReadOnlyList<IPartialGathering> parts, int threads, StopFlag stop)
+    {
+        using AggregateTable none = new(_sink);
+        return none.Condense(parts, threads, stop);
+    }
+
+    public void Merge(IPartialGathering other) => throw new NotSupportedException();
+
+    public IRowBlocks Finish(int threads, StopFlag stop) => throw new NotSupportedException();
+
+    public void Dispose()
+    {
+        _rows.Dispose();
+        _order.Dispose();
+        _sorted?.Dispose();
+    }
+}
