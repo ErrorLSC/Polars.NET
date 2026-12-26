@@ -259,7 +259,8 @@ module internal FilterLowering =
     /// Whether a cast from `source` to `target` lowers: one type to itself (a decimal to no less precision: beyond a
     /// smaller one the value is null, or fails the query), integers and Float32 / Float64 among
     /// themselves but floating to integer (a non-strict cast wraps or rounds as .NET's unchecked conversion; a strict
-    /// one only where it keeps every value, or an integer to a floating type, which never fails).
+    /// one only where it keeps every value, or to a floating type, which never fails: the nearest value of it, an
+    /// infinity beyond its range).
     let private castLowers (source: IArrowType) (target: IArrowType) (strict: bool) : bool =
         (match source, target with
          | (:? Decimal128Type), (:? Decimal128Type) -> FilterShapes.castKeepsValues source target
@@ -267,7 +268,7 @@ module internal FilterLowering =
         || ValueTypes.IsArithmetic source
            && ValueTypes.IsArithmetic target
            && not (ValueTypes.IsFloating source && not (ValueTypes.IsFloating target))
-           && (not strict || FilterShapes.castKeepsValues source target || not (ValueTypes.IsFloating source) && ValueTypes.IsFloating target)
+           && (not strict || FilterShapes.castKeepsValues source target || ValueTypes.IsFloating target)
 
     /// The count of `t`'s stored units in a duration, where a date or time of type `t` may be moved by it: whole units, and a
     /// type whose units are of one length (a wall clock with summer time has days of 23 hours).
