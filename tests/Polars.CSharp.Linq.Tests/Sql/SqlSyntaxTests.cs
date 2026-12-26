@@ -61,6 +61,7 @@ public class SqlSyntaxTests
     [InlineData("SELECT date_part('era', DATE '2024-01-01')", "date_part() does not read ERA")]
     [InlineData("SELECT EXTRACT(JULIAN FROM DATE '2024-01-01')", "EXTRACT does not read JULIAN")]
     [InlineData("SELECT approx_count_distinct(*) FROM t", "approx_count_distinct(*) is not an aggregate; only count(*) is")]
+    [InlineData("SELECT approx_count_distinct(k) OVER (ORDER BY o) FROM t", "approx_count_distinct(DISTINCT ...) OVER (ORDER BY ...) is not supported")]
     [InlineData("SELECT floor(s) FROM t", "floor() needs a number")]
     [InlineData("SELECT strpos(o, 'a') FROM t", "Argument 1 of strpos() is text, not a value of type INTEGER")]
     public void Refuses_by_name(string sql, string message)

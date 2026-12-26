@@ -306,8 +306,13 @@ module internal SqlExpressions =
             let thursday = SqlFunctions.dateOfDays (bin BinaryOp.Add (bin BinaryOp.Subtract (SqlFunctions.daysOf day) (part ScalarFunction.DtWeekday)) (int32 4))
             let isoYear = SqlFunctions.datePart ScalarFunction.DtYear thursday
             let isoWeek = bin BinaryOp.Add (bin BinaryOp.TruncatedDivide (bin BinaryOp.Subtract (SqlFunctions.datePart ScalarFunction.DtOrdinalDay thursday) (int32 1)) (int32 7)) (int32 1)
-            /// The years in spans of `n`, the first one the years 1 to n.
-            let spanOf (n: int) = bin BinaryOp.TruncatedDivide (bin BinaryOp.Add (part ScalarFunction.DtYear) (int32 (n - 1))) (int32 n)
+            /// The years in spans of `n`: the first one the years 1 to n, the one before it (-1: there is no span 0) the
+            /// years down to 1 - n.
+            let spanOf (n: int) =
+                let year = part ScalarFunction.DtYear
+                ScalarExpr.Conditional(bin BinaryOp.Gt year (int32 0),
+                    bin BinaryOp.TruncatedDivide (bin BinaryOp.Add year (int32 (n - 1))) (int32 n),
+                    bin BinaryOp.Subtract (bin BinaryOp.TruncatedDivide year (int32 n)) (int32 1))
             match field with
             | "EPOCH"
             | "MILLISECOND"
@@ -340,7 +345,10 @@ module internal SqlExpressions =
                     | "WEEK"
                     | "WEEKOFYEAR" -> isoWeek
                     | "ISOYEAR" -> isoYear
-                    | "YEARWEEK" -> bin BinaryOp.Add (bin BinaryOp.Multiply isoYear (int32 100)) isoWeek
+                    // (Below year 1 the week is counted away from zero, as the year is.)
+                    | "YEARWEEK" ->
+                        let hundreds = bin BinaryOp.Multiply isoYear (int32 100)
+                        ScalarExpr.Conditional(bin BinaryOp.Gt isoYear (int32 0), bin BinaryOp.Add hundreds isoWeek, bin BinaryOp.Subtract hundreds isoWeek)
                     | "DECADE" -> bin BinaryOp.TruncatedDivide (part ScalarFunction.DtYear) (int32 10)
                     | "CENTURY" -> spanOf 100
                     | "MILLENNIUM" -> spanOf 1000

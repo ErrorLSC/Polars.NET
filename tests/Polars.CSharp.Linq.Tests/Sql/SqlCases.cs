@@ -80,6 +80,8 @@ public static class SqlCases
         "SELECT g, approx_count_distinct(k) AS a, approx_count_distinct(s) AS b, approx_count_distinct(o) AS c, approx_count_distinct(k) FILTER (WHERE o > 1) AS e FROM t GROUP BY g ORDER BY g",
         "SELECT approx_count_distinct(g) AS a, approx_count_distinct(k) AS b FROM t WHERE o > 9",
         "SELECT g, o, approx_count_distinct(k) OVER (PARTITION BY g) AS a, approx_count_distinct(s) OVER () AS b, count(DISTINCT k) OVER (PARTITION BY g) AS c FROM t ORDER BY g, o",
+        // Years before year 1, which a file may hold: the century and millennium before the first are -1, weeks count away from zero.
+        "SELECT century(d) AS a, millennium(d) AS b, decade(d) AS c, yearweek(d) AS e, week(d) AS f, isoyear(d) AS h, year(d) AS i FROM bc ORDER BY i",
         // Windows: n buckets as even as they go (more buckets than rows, one bucket), the share of rows before a row and up
         // to it with its peers; keys with ties and nulls, in both directions; partitions of one row.
         "SELECT g, o, ntile(2) OVER (ORDER BY g, o) AS a, ntile(4) OVER (ORDER BY g DESC, o) AS b, ntile(1) OVER (ORDER BY o) AS c, ntile(9) OVER (ORDER BY g, o) AS d, ntile(2) OVER (PARTITION BY g ORDER BY o) AS e, ntile(3) OVER (PARTITION BY o ORDER BY g DESC) AS f FROM t ORDER BY g, o",

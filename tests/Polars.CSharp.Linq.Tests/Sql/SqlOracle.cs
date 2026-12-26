@@ -47,6 +47,7 @@ public static class SqlOracle
                 (DATE '1900-03-01', TIMESTAMP '1900-03-01 00:00:01'), (DATE '0401-10-31', TIMESTAMP '1601-10-31 01:02:03')
             ) w(d, ts);
             COPY days TO '{{dir}}/days.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES (DATE '0001-01-01 (BC)'), (DATE '0044-03-15 (BC)'), (DATE '0101-06-01 (BC)'), (DATE '1001-12-31 (BC)'), (DATE '0001-01-01')) w(d)) TO '{{dir}}/bc.parquet' (FORMAT parquet);
             COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{{dir}}/units.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES
                 (1, MAP {'a': 1, 'b': 2}, MAP {1: 'one', 2: 'two'}),
