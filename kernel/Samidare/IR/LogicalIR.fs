@@ -439,6 +439,12 @@ type ScalarFunction =
     | StartsWith
     | EndsWith
     | StrFind
+    /// The place of the first occurrence of the second argument (a text) in the first, counted in characters (code
+    /// points) from 1: 0 where it has none, 1 for the empty text; null where either is null. An Int64.
+    | StrPosition
+    /// The n-th (the third argument, counted from 1) of the parts of the first argument that the second (a separator,
+    /// not empty) lies between: the empty text where it has fewer parts; null where the text is null.
+    | SplitPart
     | StrSplit
     | StrSplitN
     | StrExtract
@@ -786,6 +792,8 @@ type ScalarFunction =
         | ScalarFunction.StartsWith -> "starts_with"
         | ScalarFunction.EndsWith -> "ends_with"
         | ScalarFunction.StrFind -> "str_find"
+        | ScalarFunction.StrPosition -> "str_position"
+        | ScalarFunction.SplitPart -> "split_part"
         | ScalarFunction.StrSplit -> "str_split"
         | ScalarFunction.StrSplitN -> "str_split_n"
         | ScalarFunction.StrExtract -> "str_extract"
@@ -985,6 +993,8 @@ type ScalarFunction =
         | "starts_with" -> ScalarFunction.StartsWith
         | "ends_with" -> ScalarFunction.EndsWith
         | "str_find" -> ScalarFunction.StrFind
+        | "str_position" -> ScalarFunction.StrPosition
+        | "split_part" -> ScalarFunction.SplitPart
         | "str_split" -> ScalarFunction.StrSplit
         | "str_split_n" -> ScalarFunction.StrSplitN
         | "str_extract" -> ScalarFunction.StrExtract

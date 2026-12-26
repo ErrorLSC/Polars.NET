@@ -27,6 +27,7 @@
     <Compile Include="IR/RowShape.fs" />
     <Compile Include="IR/LogicalIR.fs" />
     <Compile Include="IR/ScalarExpr.fs" />
+    <Compile Include="IR/TextShapes.fs" />
     <Compile Include="IR/FilterShapes.fs" />
     <Compile Include="IR/LiteralConversion.fs" />
     <Compile Include="IR/FilterLowering.fs" />

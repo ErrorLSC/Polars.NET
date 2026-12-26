@@ -203,7 +203,10 @@ padding, indexers) are in code points, neither UTF-8 bytes nor .NET's UTF-16 uni
 counts once, where .NET counts it twice. Callbacks and client steps see .NET strings, and count as .NET does.
 The characters of a text taken by `Take`, `TakeLast` or `Reverse` stay text, and `Count` / `Any` of them count its
 code points; other operators over characters (`Skip`, `Where`) make a list of them, and operators read the form they
-are given.
+are given. `StrPosition` (SQL's `strpos` / `POSITION`) counts code points from 1, with 0 for a text that is not there;
+`SplitPart` gives the empty text for a part a text does not have. A text reversed (`Reverse`) keeps what a reader
+sees as one character together (a letter with its accents, an emoji made of several code points): it turns grapheme
+clusters around, not code points.
 
 **Membership of objects.** LINQ's `Contains` compares elements with their type's `Equals`. A class that keeps
 `object.Equals` (a plain class, an array) compares references, which the new objects of a query never match: the

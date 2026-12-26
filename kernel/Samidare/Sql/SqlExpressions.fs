@@ -388,17 +388,7 @@ module internal SqlExpressions =
 
     /// The position of the first `sub` in a text, counted in characters from 1; 0 where it has none.
     let private positionOf (s: ScalarExpr) (sub: string) : SqlValue =
-        let int64 (n: int64) = lit (LiteralValue.Int64 n)
-        if sub = "" then
-            value (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), lit (LiteralValue.Null LogicalTypes.Int64), int64 1L)) LogicalTypes.Int64
-        else
-            let found = ScalarExpr.Function(ScalarFunction.StrContains, [ s; lit (LiteralValue.String sub); lit (LiteralValue.Bool true) ], LogicalTypes.Boolean)
-            // The text before the first occurrence: the occurrence and all after it taken away.
-            let pattern = "(?s:" + Text.RegularExpressions.Regex.Escape sub + ".*)"
-            let before = ScalarExpr.Function(ScalarFunction.Replace, [ s; lit (LiteralValue.String pattern); lit (LiteralValue.String ""); int64 1L ], LogicalTypes.String)
-            let position = ScalarExpr.Binary(BinaryOp.Add, ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.LenChars, [ before ], LogicalTypes.UInt32), LogicalTypes.Int64, false), int64 1L)
-            let absent = ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, found), lit (LiteralValue.Null LogicalTypes.Int64), int64 0L)
-            value (ScalarExpr.Conditional(found, position, absent)) LogicalTypes.Int64
+        value (ScalarExpr.Function(ScalarFunction.StrPosition, [ s; lit (LiteralValue.String sub) ], LogicalTypes.Int64)) LogicalTypes.Int64
 
     /// The type an interval of months stands as until it is added to a date (it is never a value of its own).
     let private monthsType = LogicalTypes.Duration
@@ -1386,10 +1376,8 @@ module internal SqlExpressions =
             let n = integerLiteral 2
             if separator = "" then fail binder call.Arguments.[1].Span "The separator of split_part() cannot be empty" None
             if n < 1 then fail binder call.Arguments.[2].Span $"split_part() counts the parts from 1; part {n} is not supported" None
-            let parts = fn ScalarFunction.StrSplit [ s; str separator; lit (LiteralValue.Bool true) ] (LogicalType.ListOf LogicalTypes.String)
-            let part = fn ScalarFunction.ListGet [ parts; lit (LiteralValue.Int64(int64 (n - 1))) ] LogicalTypes.String
             // A part the text does not have is the empty text.
-            text (ScalarExpr.Conditional(ScalarExpr.Unary(UnaryOp.IsNull, s), lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Coalesce [ part; str "" ]))
+            text (fn ScalarFunction.SplitPart [ s; str separator; lit (LiteralValue.Int64(int64 n)) ] LogicalTypes.String)
         | "octet_length" ->
             arity [ 1 ]
             value (ScalarExpr.Cast(fn ScalarFunction.LenBytes [ textArg 0 ] LogicalTypes.UInt32, LogicalTypes.Int64, false)) LogicalTypes.Int64

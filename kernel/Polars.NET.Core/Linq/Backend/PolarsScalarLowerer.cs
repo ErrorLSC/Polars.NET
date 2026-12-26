@@ -761,6 +761,11 @@ internal static class PolarsScalarLowerer
                 return PolarsWrapper.StrContains(L(t), L(p), literal: literal.Item, strict: false);
             case ({ IsStartsWith: true }, [var t, var p]): return PolarsWrapper.StrStartsWith(L(t), L(p));
             case ({ IsEndsWith: true }, [var t, var p]): return PolarsWrapper.StrEndsWith(L(t), L(p));
+            // Polars finds bytes and splits into lists: the same values by its patterns and lists.
+            case ({ IsStrPosition: true }, [var t, ScalarExpr.Literal { value: LiteralValue.String sub }]):
+                return L(TextShapes.position(t, sub.Item));
+            case ({ IsSplitPart: true }, [var t, ScalarExpr.Literal { value: LiteralValue.String by }, ScalarExpr.Literal { value: LiteralValue.Int64 n }]):
+                return L(TextShapes.splitPart(t, by.Item, n.Item));
             case ({ IsStrFind: true }, [var t, var p, ScalarExpr.Literal { value: LiteralValue.Bool literal }]):
                 return PolarsWrapper.StrFind(L(t), L(p), literal: literal.Item, strict: false);
             case ({ IsStrSplit: true }, [var t, var by, ScalarExpr.Literal { value: LiteralValue.Bool literal }]):
