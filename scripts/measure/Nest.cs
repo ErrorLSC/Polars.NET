@@ -56,6 +56,7 @@ static unsafe class Nest
             case "look": Look(data); break;
             case "carry": Carry(data); break;
             case "map": Map(data); break;
+            case "mapq": MapQuery(data); break;
             case "sum": Sum(data); break;
             case "key": Key(data); break;
             default: throw new ArgumentException($"no '{what}': carry, map, sum, key, look");
@@ -490,6 +491,29 @@ static unsafe class Nest
         long rows = batches.Sum(static b => (long)b.Length);
         int block = s_blockRows;
         Int128 key = 2 | (Int128)'k' << 32 | (Int128)'3' << 40; // the view of "k3"
+        // The engine's own kernels over the same batches (NestedBlocks, BlockKernels), as a worker runs them after a filter.
+        ArrowBlocks[] opened = [.. batches.Select(static b => { var blocks = new ArrowBlocks(); blocks.Open([b.Column(b.Schema.GetFieldIndex("m"))], views: true); return blocks; })];
+        var looked = new ArrowBlocks();
+        looked.Open([new StringViewArray.Builder().Append("k3").Build()], views: true);
+        static long Valid(in ColumnBlock found, ulong* mask)
+        {
+            long sum = 0;
+            int* values = (int*)found.Values;
+            if (found.Storage == StorageType.Null) return 0;
+            for (int w = 0; w * 64 < found.Length; w++)
+            {
+                ulong bits = (found.Valid == null ? ulong.MaxValue : found.Valid[w]) & (mask == null ? ulong.MaxValue : mask[w]);
+                if (w == (found.Length - 1) / 64 && (found.Length & 63) != 0) bits &= (1UL << (found.Length & 63)) - 1;
+                for (; bits != 0; bits &= bits - 1) sum += values[w * 64 + BitOperations.TrailingZeroCount(bits)];
+            }
+            return sum;
+        }
+        ColumnBlock Key(State s, int n)
+        {
+            ColumnBlock k = looked.Block(0, 0, 1, s.Scratch);
+            (k.Encoding, k.Length) = (BlockEncoding.Constant, n);
+            return k;
+        }
         foreach (int keep in (Environment.GetEnvironmentVariable("KEEP") ?? "10,50,90").Split(',').Select(int.Parse))
         {
             void Blocks(State s, int unit, Action<State, Maps, int, int, int, IntPtr> kept)
@@ -542,6 +566,24 @@ static unsafe class Nest
                     for (int i = 0; i < kept; i++) sum += found[i];
                     s.Sum += sum;
                 })),
+                new Arm("engine: compact first", (s, u) => Blocks(s, u, (s, m, start, n, kept, at) =>
+                {
+                    if (kept == 0) return;
+                    ColumnBlock all = opened[u].Block(0, start, n, s.Scratch);
+                    ColumnBlock few = kept == n ? all : BlockKernels.Compact(all, new ReadOnlySpan<ulong>((ulong*)at, (n + 63) / 64), kept, s.Scratch);
+                    s.Sum += Valid(NestedBlocks.MapValue(few, Key(s, kept), default, s.Scratch), null);
+                })),
+                new Arm("engine: by the selection", (s, u) => Blocks(s, u, (s, m, start, n, kept, at) =>
+                {
+                    if (kept == 0) return;
+                    ColumnBlock all = opened[u].Block(0, start, n, s.Scratch);
+                    s.Sum += Valid(NestedBlocks.MapValue(all, Key(s, n), new ReadOnlySpan<ulong>((ulong*)at, (n + 63) / 64), s.Scratch), (ulong*)at);
+                })),
+                new Arm("engine: every row", (s, u) => Blocks(s, u, (s, m, start, n, kept, at) =>
+                {
+                    ColumnBlock all = opened[u].Block(0, start, n, s.Scratch);
+                    s.Sum += Valid(NestedBlocks.MapValue(all, Key(s, n), default, s.Scratch), (ulong*)at);
+                })),
                 new Arm("every row, then the mask", (s, u) => Blocks(s, u, (s, m, start, n, kept, at) =>
                 {
                     ulong* mask = (ulong*)at;
@@ -552,6 +594,41 @@ static unsafe class Nest
                         for (ulong bits = mask[w]; bits != 0; bits &= bits - 1) sum += found[w * 64 + BitOperations.TrailingZeroCount(bits)];
                     s.Sum += sum;
                 })));
+        }
+    }
+
+    /// <summary>
+    /// The query whole on the engine, sum(m['k3']) behind a filter that keeps KEEP percent: with the rows kept compacted first as other
+    /// columns are (EngineOptions.CompactNestedBelow as CompactBelow, 0.75) and as lists and maps are by default, in turn in one process (a b b a).
+    /// </summary>
+    private static void MapQuery(string data)
+    {
+        List<RecordBatch> batches = Read(data, Env("ENTRIES", 8) == 64 ? "nest64" : "nest");
+        Kaminari.Samidare.Sql.SqlCatalog catalog = new();
+        catalog.Register("nest", new Kaminari.Inazuma.MemoryBatchSource("nest", batches[0].Schema, batches));
+        foreach (int keep in (Environment.GetEnvironmentVariable("KEEP") ?? "10,50,90").Split(',').Select(int.Parse))
+        {
+            var (plan, sources, inOrder) = Kaminari.Samidare.SqlFrontend.Plan(catalog, Backend.Instance, $"SELECT sum(m['k3']) AS s FROM nest WHERE sel < {keep}");
+            foreach (string o in (Environment.GetEnvironmentVariable("T") ?? "1,16").Split(','))
+            {
+                Kaminari.Inazuma.CompiledQuery[] ways = [Kaminari.Inazuma.CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o), CompactNestedBelow: 0.75), inOrder), Kaminari.Inazuma.CompiledQuery.Create(plan, sources, new(Threads: int.Parse(o)), inOrder)];
+                static string Run(Kaminari.Inazuma.CompiledQuery query)
+                {
+                    using Kaminari.Inazuma.IBatchStream stream = query.Execute();
+                    string said = "";
+                    while (stream.ReadNextRecordBatch() is { } batch) { using (batch) said += batch.Length == 0 ? "" : batch.Column(0) switch { Int64Array x => x.GetValue(0).ToString(), Decimal128Array x => x.GetString(0), var other => other.GetType().Name }; }
+                    return said;
+                }
+                string[] said = [.. ways.Select(Run)];
+                if (said[0] != said[1]) throw new InvalidOperationException($"the two ways differ: {said[0]} and {said[1]}");
+                List<double>[] of = [[], []];
+                for (var w = Stopwatch.StartNew(); w.Elapsed.TotalSeconds < 2 || of[0].Count < 6;)
+                {
+                    foreach (int which in (int[])[0, 1, 1, 0]) { long t = Stopwatch.GetTimestamp(); Run(ways[which]); of[which].Add(Stopwatch.GetElapsedTime(t).TotalMilliseconds); }
+                }
+                double a = of[0].Order().ElementAt(of[0].Count / 2), b = of[1].Order().ElementAt(of[1].Count / 2);
+                Console.WriteLine($"query sum(m['k3']) {keep} % kept  T{o,-3} compacted first {a,8:F2} ms -> by the selection from an eighth on {b,8:F2} ms  x{b / a:F3}  (sum {said[0]})");
+            }
         }
     }
 

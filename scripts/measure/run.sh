@@ -47,7 +47,8 @@
 #   run.sh time nest <kind>        lists and maps (the tables of `run.sh nest-data`), kernels alone, block by block, each arm in turn in one process (T: "1,16"):
 #                                  carry (a list column through a filter and into batches, and read out of a sort: Arrow's running offsets against a
 #                                  start and an end a row; KEEP=<percent>, ITEMS=<items a list>: lists made here), map (sum(m['k3']) behind a filter;
-#                                  KEEP, ENTRIES=64), sum (sum(list_sum(l)); ITEMS), key (GROUP BY m: the map as bytes that keep its order, grouped,
+#                                  KEEP, ENTRIES=64; with the engine's own kernels beside), mapq (that query whole on the engine, the rows kept compacted first
+#                                  against the default for lists and maps, a b b a), sum (sum(list_sum(l)); ITEMS), key (GROUP BY m: the map as bytes that keep its order, grouped,
 #                                  beside a string of those bytes; ENTRIES=64, KEYB: the rows encoded at once); ARM: the arms named so alone; ROUNDS
 #   run.sh nest-data               makes those tables with DuckDB (once; 700 MB)
 #   run.sh duck-nest               what `time nest` times, on Python DuckDB (T: one number of threads)
