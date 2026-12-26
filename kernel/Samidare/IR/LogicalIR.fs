@@ -553,8 +553,8 @@ type ScalarFunction =
     | MapKeys
     /// The values of a map as a list, in entry order.
     | MapValues
-    /// A map of the entries given as arguments (key, value, key, value, ...): a key repeated keeps its first position
-    /// and its last value; a null key fails.
+    /// A map of the entries given as arguments (key, value, key, value, ..., guard): a key repeated keeps its first
+    /// position and its last value; a null key fails where the guard is true, and where it is not the map is null.
     | MapOf
     /// A list of the arguments, each row's (`new[] { x.A, x.B }`, F#'s `[ x.A; x.B ]`), as the function's list type: an
     /// argument that is a literal is the same in every row, a null one a null element. No argument is a list (an engine

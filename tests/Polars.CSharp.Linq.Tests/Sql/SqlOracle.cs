@@ -11,13 +11,13 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 /// </summary>
 public static class SqlOracle
 {
-    /// The small tables of the semantics tests (t, u, n) and of the kernels' edges (txt, num, days, units, casts), written as Parquet by DuckDB into a directory.
+    /// The small tables of the semantics tests (t, u, n), of the kernels' edges (txt, num, days, units, casts) and of maps (maps: Parquet MAP columns), written as Parquet by DuckDB into a directory.
     internal static void WriteTables(string dir)
     {
         using var connection = new DuckDBConnection("Data Source=:memory:");
         connection.Open();
         using var command = connection.CreateCommand();
-        command.CommandText = $"""
+        command.CommandText = $$"""
             CREATE TABLE t AS SELECT * FROM (VALUES
                 (1, 1, 'apple', 1.50::DECIMAL(7,2), 2.0::DOUBLE, 1),
                 (1, NULL, 'banana', NULL, NULL, 2),
@@ -27,27 +27,35 @@ public static class SqlOracle
                 (3, 3, 'a_b%c', NULL, NULL, 1)
             ) v(g, k, s, d, x, o);
             CREATE TABLE u AS SELECT * FROM (VALUES (1, 'one'), (2, 'two'), (NULL, 'none'), (2, 'deux')) v(k, label);
-            COPY t TO '{dir}/t.parquet' (FORMAT parquet);
-            COPY u TO '{dir}/u.parquet' (FORMAT parquet);
+            COPY t TO '{{dir}}/t.parquet' (FORMAT parquet);
+            COPY u TO '{{dir}}/u.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES
                 ('2020-01-01 10:00:00'::TIMESTAMP_NS, 1), ('2020-01-01 11:30:00'::TIMESTAMP_NS, 2), (NULL, 4), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 8), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 16)
-            ) w(ts, v)) TO '{dir}/n.parquet' (FORMAT parquet);
-            COPY (SELECT * FROM (VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b'), ('日本語のテキスト'), ('a.b.c'), ('e' || chr(769) || 'x👨‍👩‍👧'), ('a much longer text than twelve bytes, xx')) w(s)) TO '{dir}/txt.parquet' (FORMAT parquet);
+            ) w(ts, v)) TO '{{dir}}/n.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b'), ('日本語のテキスト'), ('a.b.c'), ('e' || chr(769) || 'x👨‍👩‍👧'), ('a much longer text than twelve bytes, xx')) w(s)) TO '{{dir}}/txt.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES
                 (-1.50::DECIMAL(7,2), -1.5::DOUBLE, -3), (1.50, 1.5, 3), (-0.25, -0.25, 0), (2.00, 2.0, 7), (0.00, 0.0, 1), (NULL, NULL, NULL), (-3.00, -3.0, -7),
                 (7.75, 'NaN'::DOUBLE, 2), (100.10, 'Infinity'::DOUBLE, 5), (-100.10, '-Infinity'::DOUBLE, -5), (0.5, 0.5, 4), (4.00, 4.0, 9)
-            ) w(v, f, i)) TO '{dir}/num.parquet' (FORMAT parquet);
+            ) w(v, f, i)) TO '{{dir}}/num.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES ('12'), (' 7 '), ('+5'), ('-3'), ('1e3'), ('1.0'), ('1.5'), ('2.5e0'), ('00012'), ('-0'), (''), ('abc'), ('99999999999'), ('1234567'), ('1.'), (NULL),
                 ('inf'), ('-Infinity'), ('NaN'), ('nan'), ('TRUE'), ('t'), ('F'), ('1'), ('0'), ('true'), ('false'), ('yes'), ('NO'), ('y'), ('n'),
                 ('2024-02-29'), ('2024-02-29 13:45'), ('2024-02-29T13:45:56.789'), ('2024-02-30'), ('0401-10-31'), ('1969-12-31 23:59:59.5'), ('a text of more than twelve bytes')
-            ) w(s)) TO '{dir}/casts.parquet' (FORMAT parquet);
+            ) w(s)) TO '{{dir}}/casts.parquet' (FORMAT parquet);
             CREATE TABLE days AS SELECT * FROM (VALUES
                 (DATE '2024-02-29', TIMESTAMP '2024-02-29 13:45:56.789'), (DATE '2023-12-31', TIMESTAMP '2023-12-31 23:59:59'), (DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00'),
                 (DATE '1969-07-20', TIMESTAMP '1969-07-20 20:17:40.5'), (NULL, NULL), (DATE '2021-08-15', TIMESTAMP '2021-08-15 06:00:00'), (DATE '2023-01-31', TIMESTAMP '2023-01-31 12:00:00'),
                 (DATE '1900-03-01', TIMESTAMP '1900-03-01 00:00:01'), (DATE '0401-10-31', TIMESTAMP '1601-10-31 01:02:03')
             ) w(d, ts);
-            COPY days TO '{dir}/days.parquet' (FORMAT parquet);
-            COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{dir}/units.parquet' (FORMAT parquet);
+            COPY days TO '{{dir}}/days.parquet' (FORMAT parquet);
+            COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{{dir}}/units.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES
+                (1, MAP {'a': 1, 'b': 2}, MAP {1: 'one', 2: 'two'}),
+                (2, MAP {'b': 2, 'a': 1}, MAP {2: 'deux'}),
+                (3, NULL, NULL),
+                (4, MAP {}::MAP(VARCHAR, INTEGER), MAP {}::MAP(INTEGER, VARCHAR)),
+                (5, MAP {'a': 1, 'b': 2}, MAP {3: NULL}),
+                (6, MAP {'c': NULL}, MAP {1: 'uno'})
+            ) v(id, m, n)) TO '{{dir}}/maps.parquet' (FORMAT parquet);
             """;
         command.ExecuteNonQuery();
     }

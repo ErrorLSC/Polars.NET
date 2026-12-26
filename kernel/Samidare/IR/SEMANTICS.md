@@ -245,10 +245,20 @@ The flag is always explicit. A backend never chooses it.
   `MapValues`);
 - a failed parse (`StrToDate`, `StrToInteger`).
 
-**Maps.** A map value holds entries in order; a key is never null and a null key is never found. `MapGet` finds a
-key's first entry (data from Arrow may hold a key twice); `MapOf` builds a map of its `[key; value; ...]` arguments,
+**Maps.** A map value holds entries in order; a key is never null and a null key is never found: `MapGet` of a null
+key is null, `MapContainsKey` of one is false (null for a null map). `MapGet` finds a
+key's first entry (data from Arrow may hold a key twice); a key is found as values inside a value are equal (see
+below): NaN finds NaN, -0.0 finds 0.0. `MapOf` builds a map of its `[key; value; ...; guard]` arguments,
 a key repeated keeping its first position and its last value. Maps compare, sort, group and join entry by entry, in
 entry order: `{a: 1, b: 2}` and `{b: 2, a: 1}` are two values.
+
+**A null key fails `MapOf`.** A key that is null in a row fails the query, as SQL engines refuse such a map (Spark's
+`NULL_MAP_KEY`, DuckDB, Trino): `MapOf` comes from the SQL frontends alone, and the rule of null where .NET would
+throw does not reach it. It is a raising expression (`ScalarExprOps.raises`) unless every key is a literal that is
+not null: it fails only on rows its plan position reaches (see Rows a raising expression sees), and only where its
+guard, the last of its arguments (`[key; value; ...; guard]`), is true (see Guards); elsewhere the map is null and no
+key is looked at. (A switch of policies as Spark's `spark.sql.mapKeyDedupPolicy`, for null and repeated keys, may come
+later.)
 
 **Lists, structs and maps as values.** One rule orders them and says when two are equal, for comparisons, sorts,
 grouping keys, `Distinct` and join keys alike:
@@ -292,7 +302,7 @@ correlated one is made for each outer row under its guard; a row that another co
 may not be checked, whichever of the two is written first.
 
 **Guards.** `CheckedNarrow`, `CheckedRescale`, `CheckedCast`, `RequireListed` (each `[value; guard]`), `CheckedDivide`
-(`[dividend; divisor; guard]`) and `AssertCount` raise only on rows
+(`[dividend; divisor; guard]`), `MapOf` (`[key; value; ...; guard]`) and `AssertCount` raise only on rows
 where their guard, a Boolean in the operands' context, is true; elsewhere (false or null) they are null and never
 raise. The guard is the node's whole precondition, so a backend or a pass may evaluate the node on more rows than
 its plan position reaches (split conjuncts, reorder them, push them, merge filters) without raising more. The

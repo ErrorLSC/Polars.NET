@@ -887,12 +887,21 @@ internal static class PolarsScalarLowerer
             case ({ IsMapLen: true }, [var map]): return PolarsWrapper.MapLen(L(map));
             case ({ IsMapKeys: true }, [var map]): return PolarsWrapper.MapKeys(L(map));
             case ({ IsMapValues: true }, [var map]): return PolarsWrapper.MapValues(L(map));
-            case ({ IsMapOf: true }, var entries) when entries.Length % 2 == 0 && entries.Length > 0:
+            // [key; value; ...; guard]: Polars fails on a null key of any row, so off the guard's rows the map is made of no
+            // entry, and is null (SEMANTICS.md, Guards).
+            case ({ IsMapOf: true }, var entries) when entries.Length % 2 == 1 && entries.Length > 1:
             {
-                var items = new ExprHandle[entries.Length / 2];
-                for (int i = 0; i < items.Length; i++)
-                    items[i] = PolarsWrapper.AsStruct([PolarsWrapper.Alias(L(entries[2 * i]), "key"), PolarsWrapper.Alias(L(entries[2 * i + 1]), "value")]);
-                return PolarsWrapper.ListToMap(PolarsWrapper.ConcatList(items));
+                ExprHandle Entries()
+                {
+                    var items = new ExprHandle[entries.Length / 2];
+                    for (int i = 0; i < items.Length; i++)
+                        items[i] = PolarsWrapper.AsStruct([PolarsWrapper.Alias(L(entries[2 * i]), "key"), PolarsWrapper.Alias(L(entries[2 * i + 1]), "value")]);
+                    return PolarsWrapper.ConcatList(items);
+                }
+                var guard = entries[entries.Length - 1];
+                if (guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }) return PolarsWrapper.ListToMap(Entries());
+                var reached = PolarsWrapper.IfElse(L(guard), Entries(), PolarsWrapper.ListHead(Entries(), PolarsWrapper.Lit(0)));
+                return PolarsWrapper.IfElse(L(guard), PolarsWrapper.ListToMap(reached), PolarsWrapper.LitNull());
             }
             // Each row's items as a list (a literal item is the same in every row).
             case ({ IsListOf: true }, var items) when items.Length > 0:

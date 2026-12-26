@@ -20,7 +20,7 @@ let private rows: MR array =
 
 let private mapOf (entries: (string * int64) list) =
     let m = Apache.Arrow.Types.MapType(Apache.Arrow.Field("key", Apache.Arrow.Types.StringViewType.Default, false), Apache.Arrow.Field("value", Apache.Arrow.Types.Int64Type.Default, true))
-    ScalarExpr.Function(ScalarFunction.MapOf, entries |> List.collect (fun (k, v) -> [ str k; i64 v ]), LogicalType.Arrow m)
+    ScalarExpr.Function(ScalarFunction.MapOf, (entries |> List.collect (fun (k, v) -> [ str k; i64 v ])) @ [ ScalarExprOps.unguarded ], LogicalType.Arrow m)
 
 [<Fact>]
 let ``MapGet is null where the key is missing or the map is null`` () =

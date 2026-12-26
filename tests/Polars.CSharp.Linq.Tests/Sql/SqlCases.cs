@@ -102,6 +102,28 @@ public static class SqlCases
         "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g",
     ];
 
+    /// <summary>Maps (table maps): subscripts, MAP {k: v}, CAST to MAP(K, V), cardinality, map_contains, and = entry by entry in the entries' order.</summary>
+    public static TheoryData<string> Maps =>
+    [
+        "SELECT id, m['a'] AS a, m['zz'] AS z, m['c'] AS c, n[2] AS two, cardinality(m) AS k, map_contains(m, 'a') AS h FROM maps ORDER BY id",
+        "SELECT id FROM maps WHERE m['a'] = 1 AND n[1] IS NOT NULL ORDER BY id",
+        "SELECT id, CAST(m AS MAP(VARCHAR, BIGINT))['b'] AS b, CAST(n AS MAP(BIGINT, VARCHAR))[2] AS v FROM maps ORDER BY id",
+        "SELECT cardinality(MAP {'x': 1, 'y': 2}) AS c, MAP {'x': 1}['x'] AS v, MAP {1: 'a', 2: 'b'}[2] AS i, MAP {'x': NULL}['x'] AS n",
+        // Entry-order sensitive: {a: 1, b: 2} and {b: 2, a: 1} are two values.
+        "SELECT id FROM maps WHERE m = MAP {'a': 1, 'b': 2} ORDER BY id",
+        "SELECT id, m <> MAP {'a': 1, 'b': 2} AS d, m IS NULL AS e, n IS NOT NULL AS f FROM maps ORDER BY id",
+        "SELECT id FROM maps WHERE id > 1 AND cardinality(n) = 1 AND n[3] IS NULL ORDER BY id",
+    ];
+
+    /// <summary>Maps as keys of a grouping, a DISTINCT, a sort and a join, compared as = compares them.</summary>
+    public static TheoryData<string> MapKeys =>
+    [
+        "SELECT cardinality(m) AS c, count(*) AS r FROM maps GROUP BY m ORDER BY c, r",
+        "SELECT count(*) AS d FROM (SELECT DISTINCT m FROM maps) x",
+        "SELECT id FROM maps ORDER BY m, id",
+        "SELECT a.id AS l, b.id AS r FROM maps a JOIN maps b ON a.m = b.m WHERE a.id < b.id ORDER BY l, r",
+    ];
+
     /// <summary>
     /// The edges of the managed engine's kernels, over the tables txt, num, days, units and casts: run by Inazuma.Tests alone
     /// (the Polars backend is not held to them).

@@ -411,11 +411,29 @@ module ScalarExprOps =
         | ScalarExpr.InList(e, source, negated, nullsEqual) -> ScalarExpr.InList(f e, source, negated, nullsEqual)
         | ScalarExpr.EnumConvert(conversion, e, mapping) -> ScalarExpr.EnumConvert(conversion, f e, mapping)
 
+    /// Whether a key of a `MapOf` can never be null: a literal that is not null, as it is or under strict casts (which
+    /// fail themselves where they give no value).
+    let rec mapKeyNeverNull (key: ScalarExpr) : bool =
+        match key with
+        | ScalarExpr.Literal(LiteralValue.Null _) -> false
+        | ScalarExpr.Literal _ -> true
+        | ScalarExpr.Cast(inner, _, true) -> mapKeyNeverNull inner
+        | _ -> false
+
+    /// The keys among the arguments of a `MapOf` (`[key; value; ...; guard]`).
+    let mapKeys (args: ScalarExpr list) : ScalarExpr list =
+        args |> List.indexed |> List.choose (fun (i, arg) -> if i % 2 = 0 && i < args.Length - 1 then Some arg else None)
+
+    /// Whether no key among the arguments of a `MapOf` can be null (mapKeyNeverNull): it then never fails.
+    let mapKeysNeverNull (args: ScalarExpr list) : bool = mapKeys args |> List.forall mapKeyNeverNull
+
     /// Whether evaluating the expression may fail the query (SEMANTICS.md, Exceptional cases): a raising function
-    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, AssertCount), a checked sum, or a user function, which
+    /// (CheckedNarrow, CheckedRescale, CheckedCast, CheckedDivide, RequireListed, AssertCount), a `MapOf` one of whose
+    /// keys may be null, a checked sum, or a user function, which
     /// may throw. Passes never move such an expression to rows its plan position does not reach (below a filter or a join).
     let rec raises (expr: ScalarExpr) : bool =
         match expr with
+        | ScalarExpr.Function(ScalarFunction.MapOf, args, _) when not (mapKeysNeverNull args) -> true
         | ScalarExpr.Function((ScalarFunction.CheckedNarrow
                               | ScalarFunction.CheckedRescale
                               | ScalarFunction.CheckedCast
