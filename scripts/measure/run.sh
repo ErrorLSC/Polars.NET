@@ -44,6 +44,13 @@
 #                                  first run, ours from the file of `time ord`: run that first), beside Snappier's and, on the JIT
 #                                  only, any class Snappy* dropped into $INAZUMA_BENCH/src; DEC: the decoders named so; PASSES: so
 #                                  many passes (under perf stat)
+#   run.sh time nest <kind>        lists and maps (the tables of `run.sh nest-data`), kernels alone, block by block, each arm in turn in one process (T: "1,16"):
+#                                  carry (a list column through a filter and into batches, and read out of a sort: Arrow's running offsets against a
+#                                  start and an end a row; KEEP=<percent>, ITEMS=<items a list>: lists made here), map (sum(m['k3']) behind a filter;
+#                                  KEEP, ENTRIES=64), sum (sum(list_sum(l)); ITEMS), key (GROUP BY m: the map as bytes that keep its order, grouped,
+#                                  beside a string of those bytes; ENTRIES=64, KEYB: the rows encoded at once); ARM: the arms named so alone; ROUNDS
+#   run.sh nest-data               makes those tables with DuckDB (once; 700 MB)
+#   run.sh duck-nest               what `time nest` times, on Python DuckDB (T: one number of threads)
 #   run.sh prof <li|syn|tpch|grp|mjs> <name>    where the time goes (perf, with JIT names; AOT=1: of the Native AOT build)
 #   run.sh polars [name]           the same queries on Python Polars, both engines (POLARS_MAX_THREADS)
 #   run.sh polars group            what `time grp i64` times, with the same ROWS and GROUP (POLARS_MAX_THREADS=1 beside T=1)
@@ -70,11 +77,11 @@ command=${1:-}; shift || true
 case "$command" in
     data) limited timeout 5m "$python" -I "$here/gen.py" "$work/data" "$repo" ;;
     build)
-        cp "$here/bench.csproj" "$here/Program.cs" "$work/src/"
+        cp "$here/bench.csproj" "$here"/*.cs "$work/src/"
         limited timeout 10m dotnet build "$work/src/bench.csproj" -c Release -o "$work/bin" -p:Repo="$repo" -v q -nologo || { rm -f "$work/bin/Inazuma.Tests.dll"; exit 1; } ;; # never time an old build
     aot)
         # Sources (and obj) of its own for each instruction set: the native compiler does not run again for a changed property.
-        mkdir -p "$work/src-$aot"; cp "$here/bench.csproj" "$here/Program.cs" "$work/src-$aot/"
+        mkdir -p "$work/src-$aot"; cp "$here/bench.csproj" "$here"/*.cs "$work/src-$aot/"
         limited timeout 10m dotnet publish "$work/src-$aot/bench.csproj" -c Release -r linux-x64 -o "$work/$aot" -p:Repo="$repo" -p:Aot=true ${ISA:+-p:IlcInstructionSet="$ISA"} -v q -nologo || { rm -f "$work/$aot/Inazuma.Tests"; exit 1; } ;;
     time)
         run=(dotnet "$work/bin/Inazuma.Tests.dll"); [ -n "${AOT:-}" ] && run=("$work/$aot/Inazuma.Tests")
@@ -99,6 +106,8 @@ case "$command" in
         for map in /tmp/perf-*.map /tmp/jit-*.dump; do pid=${map##*-}; pid=${pid%%.*}; [ -e "$map" ] && [ ! -d "/proc/$pid" ] && rm -f "$map"; done ;;
     polars) limited timeout 10m "$python" -I "$here/polars_bench.py" "$work/data" "$@" ;;
     polars-sql) limited timeout 10m "$python" -I "$here/polars_sql.py" "$TPCH_DATA" "$work/tpch-sql" "$@" ;;
+    nest-data) limited timeout 5m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/nest_gen.py" "$work/data" ;;
+    duck-nest) limited timeout 8m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/nest_duck.py" "$work/data" "${T:-$(nproc)}" ;;
     duck) limited timeout 10m "${DUCK_PYTHON:-$HOME/.cache/seseragi/engines-venv/bin/python}" -I "$here/duckdb_bench.py" "$work/data" "${T:-$(nproc)}" ;;
     *) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d'; exit 2 ;;
 esac

@@ -692,6 +692,7 @@ else if (args[1] is "linq")
     Time("objects  sorted by a string, then a number", () => sales.OrderBy(static s => s.Region, StringComparer.Ordinal).ThenByDescending(static s => s.Id).Select(static s => s.Id).ToList().Count);
 }
 #endif
+else if (args[1] is "nest") Nest.Run(data, args);
 else if (args[1] is "li")
 {
     var bs = Load("li.arrow"); long n = bs.Sum(static b => (long)b.Length); MemoryBatchSource src = new("li", bs[0].Schema, bs);
