@@ -1197,7 +1197,6 @@ type [<RequireQualifiedAccess>] ScalarExpr =
     | SortBy of expr: ScalarExpr * by: SortOrder list
     | Conditional of test: ScalarExpr * ifTrue: ScalarExpr * ifFalse: ScalarExpr
     | Coalesce of exprs: ScalarExpr list
-    | ItemAccess of target: ScalarExpr * index: ScalarExpr
     | Slice of target: ScalarExpr * offset: int64 * length: uint32
     /// A subquery: `plan` evaluated once for each row of the node holding the expression (a Filter, Project or
     /// WithColumns, or another subquery's plan), with every `OuterColumn(scope, ..)` inside it reading that row.

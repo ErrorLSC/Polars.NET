@@ -74,7 +74,11 @@ module internal GroupByPlanning =
                                 ScalarExpr.Function(ScalarFunction.Implode, [ value; ScalarExpr.Literal(LiteralValue.Bool true) ], LogicalTypes.ListOfUnknown)
                             else
                                 value))
+            // The group's values as a list is an aggregate of its own (`List`), never a bare value among the aggregates.
             listed
+            |> Option.map (fun value ->
+                if ScalarExprOps.containsAggregation value || (match value with ScalarExpr.Function(ScalarFunction.Implode, _, _) -> true | _ -> false) then value
+                else ScalarExpr.Aggregation(AggKind.List, Some value, false))
             |> Option.orElseWith (fun () ->
                 AggTranslator.tryTranslateAggWithScalarColAndScope groupParamName scalarColOpt wholeRowStructOpt rowShape argExpr "")
 

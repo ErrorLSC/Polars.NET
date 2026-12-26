@@ -289,7 +289,7 @@ public class ParquetPruningTests
     {
         FileRows rows = Types.Value;
         LiteralValue five = LiteralValue.NewInt32(5);
-        ScalarExpr element = ScalarExpr.NewItemAccess(Col("li"), Lit(LiteralValue.NewInt32(0)));
+        ScalarExpr element = ScalarExpr.NewFunction(ScalarFunction.ListGet, ListModule.OfSeq([Col("li"), Lit(LiteralValue.NewInt32(0))]), LogicalType.Unknown);
         foreach (ScalarExpr filter in (ScalarExpr[])
                  [
                      Bin(BinaryOp.Eq, Col("missing"), Lit(five)),                     // no such column

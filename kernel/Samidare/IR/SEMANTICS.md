@@ -250,6 +250,26 @@ key's first entry (data from Arrow may hold a key twice); `MapOf` builds a map o
 a key repeated keeping its first position and its last value. Maps compare, sort, group and join entry by entry, in
 entry order: `{a: 1, b: 2}` and `{b: 2, a: 1}` are two values.
 
+**Lists, structs and maps as values.** One rule orders them and says when two are equal, for comparisons, sorts,
+grouping keys, `Distinct` and join keys alike:
+
+- a list compares item by item, in order; where every item of the shorter one is equal, the shorter comes first
+  (`[1, 2]` before `[1, 2, 0]`, the empty list before every other);
+- a struct compares field by field, in the order of its fields;
+- a map compares as the list of its entries, each entry as the struct of its key and its value;
+- an item, a field or a value inside one is compared as a grouping key is: null equals null, every NaN is one value and
+  the largest, -0.0 equals 0.0, strings by their bytes;
+- **a null inside a value is the smallest**, whatever the sort says: `[1, null]` comes before `[1, 0]` ascending and
+  after it descending. A sort's nulls-first or nulls-last places only the rows whose whole value is null. (Engines differ
+  here: DuckDB and PostgreSQL take a null inside a value as the largest; Spark, Polars and .NET's comparers as the
+  smallest.)
+
+A whole value that is null follows the rules of every other value: a comparison with it is null, as a grouping key it
+is one key, and a join's `nullsEqual` decides whether it matches.
+
+**`ListGet`.** The item at an index counted from 0; an index outside the list gives null (see Null propagation). An
+indexer of the frontends (`xs[i]`) is this function.
+
 Strict materialization then reports a null that reaches a non-nullable member.
 
 **`AssertCount`.** The nodes that raise are `ScalarFunction.AssertCount` (`[count; value; guard]`), `RequireListed`,
@@ -435,6 +455,11 @@ running `Median`, distinct aggregates over a frame) is refused by name, by the S
 
 **Order-reading aggregates.** `First`, `Last`, `FirstNonNull`, `LastNonNull` and `List` read their input's order, so a pass must keep every order
 guarantee beneath them. `GroupOrderRelaxation` frees order only under order-free aggregates.
+
+**A group's values as a list.** The aggregate `List` gives the values of its argument over the group's rows as one
+list, in the rows' order, nulls among them; its type is the list of the argument's type. Among a `GroupBy`'s aggregates
+a list of the group's values is written as `List`, not as a bare value of each row (which the Polars backend alone
+would read as one). `Implode` over a value is the same list where a function over a sequence is wanted.
 
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it

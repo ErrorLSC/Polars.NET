@@ -27,7 +27,7 @@ chunk	Elements	chunks of rows (arrays)
 group composite key kept	Engine	Project: as_struct(col("Region"), col("Paid")) (over StringView, Boolean)
 group first	Engine	GroupBy: col("Id").sort_by([col("Id") ASC]) (over Int32, Int32)
 group join groups	ClientEvaluation	Failed projection bindings
-group list of members	Engine	GroupBy: column 'Id' beside aggregates: col("Id")
+group list of members	Engine	GroupBy: List(col("Id")) (over Int32)
 group string.Join	ClientEvaluation	The query's elements are groups
 group where sum	Engine	GroupBy: filter(col("Quantity"), col("Paid")) (over Int32, Boolean)
 groups themselves	Elements	groups of rows (IGrouping)

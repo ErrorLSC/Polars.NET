@@ -277,7 +277,6 @@ module ScalarExprOps =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             Set.unionMany [ collectColumns test; collectColumns ifTrue; collectColumns ifFalse ]
         | ScalarExpr.Coalesce exprs -> exprs |> List.map collectColumns |> Set.unionMany
-        | ScalarExpr.ItemAccess(target, idx) -> Set.union (collectColumns target) (collectColumns idx)
         | ScalarExpr.Slice(target, _, _) -> collectColumns target
         // The columns of the holding row a subquery's plan reads are OuterColumns inside the plan
         // (LogicalPlanOps.outerColumns), not collected here; an OuterColumn is not a column of this row.
@@ -306,7 +305,6 @@ module ScalarExprOps =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             containsAggregation test || containsAggregation ifTrue || containsAggregation ifFalse
         | ScalarExpr.Coalesce exprs -> exprs |> List.exists containsAggregation
-        | ScalarExpr.ItemAccess(target, idx) -> containsAggregation target || containsAggregation idx
         | ScalarExpr.Slice(target, _, _) -> containsAggregation target
         | ScalarExpr.Alias(inner, _) -> containsAggregation inner
         | ScalarExpr.Udf(_, args, _, invoker) ->
@@ -338,7 +336,6 @@ module ScalarExprOps =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             containsSubquery test || containsSubquery ifTrue || containsSubquery ifFalse
         | ScalarExpr.Coalesce exprs -> exprs |> List.exists containsSubquery
-        | ScalarExpr.ItemAccess(target, idx) -> containsSubquery target || containsSubquery idx
         | ScalarExpr.Slice(target, _, _) -> containsSubquery target
         | ScalarExpr.Alias(inner, _) -> containsSubquery inner
         | ScalarExpr.Udf(_, args, _, _) -> args |> List.exists containsSubquery
@@ -365,7 +362,6 @@ module ScalarExprOps =
         | ScalarExpr.Window(inner, partitionBy, orderBy, _) -> inner :: partitionBy @ (orderBy |> List.map (fun o -> o.Expr))
         | ScalarExpr.SortBy(inner, orderBy) -> inner :: (orderBy |> List.map (fun o -> o.Expr))
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) -> [ test; ifTrue; ifFalse ]
-        | ScalarExpr.ItemAccess(target, idx) -> [ target; idx ]
         | ScalarExpr.Subquery(_, _, kind) ->
             match kind with
             | SubqueryKind.In(target, _) -> [ target ]
@@ -404,7 +400,6 @@ module ScalarExprOps =
         | ScalarExpr.SortBy(e, by) -> ScalarExpr.SortBy(f e, orders by)
         | ScalarExpr.Conditional(t, a, b) -> ScalarExpr.Conditional(f t, f a, f b)
         | ScalarExpr.Coalesce es -> ScalarExpr.Coalesce(List.map f es)
-        | ScalarExpr.ItemAccess(t, i) -> ScalarExpr.ItemAccess(f t, f i)
         | ScalarExpr.Slice(t, offset, length) -> ScalarExpr.Slice(f t, offset, length)
         | ScalarExpr.Subquery(scope, plan, kind) ->
             match kind with
@@ -461,7 +456,6 @@ module ScalarExprOps =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             containsWindow test || containsWindow ifTrue || containsWindow ifFalse
         | ScalarExpr.Coalesce exprs -> exprs |> List.exists containsWindow
-        | ScalarExpr.ItemAccess(target, idx) -> containsWindow target || containsWindow idx
         | ScalarExpr.Slice(target, _, _) -> containsWindow target
         | ScalarExpr.Alias(inner, _) -> containsWindow inner
         | ScalarExpr.Udf(_, args, _, _) -> args |> List.exists containsWindow
@@ -526,7 +520,6 @@ module ScalarExprOps =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             dependsViaFunction test || dependsViaFunction ifTrue || dependsViaFunction ifFalse
         | ScalarExpr.Coalesce exprs -> exprs |> List.exists dependsViaFunction
-        | ScalarExpr.ItemAccess(target, idx) -> dependsViaFunction target || dependsViaFunction idx
         | ScalarExpr.Udf(_, args, _, _) -> args |> List.exists dependsViaFunction
         | _ -> false
 
@@ -587,8 +580,6 @@ module ScalarExprOps =
         | ScalarExpr.Conditional(test, ifTrue, ifFalse) ->
             ScalarExpr.Conditional(substitute subst test, substitute subst ifTrue, substitute subst ifFalse)
         | ScalarExpr.Coalesce exprs -> ScalarExpr.Coalesce(exprs |> List.map (substitute subst))
-        | ScalarExpr.ItemAccess(target, idx) ->
-            ScalarExpr.ItemAccess(substitute subst target, substitute subst idx)
         | ScalarExpr.Slice(target, off, len) -> ScalarExpr.Slice(substitute subst target, off, len)
         | ScalarExpr.Subquery(scope, plan, kind) ->
             let newKind =

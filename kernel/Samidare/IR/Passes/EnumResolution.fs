@@ -726,7 +726,6 @@ module internal EnumResolution =
             )
         | ScalarExpr.SortBy(inner, orderBy) ->
             ScalarExpr.SortBy(resolve inner, orderBy |> List.map (fun o -> { o with Expr = resolve o.Expr }))
-        | ScalarExpr.ItemAccess(target, index) -> ScalarExpr.ItemAccess(resolve target, resolve index)
         | ScalarExpr.Slice(target, offset, length) -> ScalarExpr.Slice(resolve target, offset, length)
         | ScalarExpr.Subquery(scope, plan, kind) ->
             let kind' =

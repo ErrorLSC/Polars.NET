@@ -458,10 +458,7 @@ module internal SchemaInference =
                 | None -> LogicalType.Unknown
             | AggKind.List ->
                 match innerOpt with
-                | Some inner ->
-                    match inferScalarType schema inner with
-                    | LogicalType.StructOf _ as element -> LogicalType.ListOf element
-                    | element -> element
+                | Some inner -> LogicalType.ListOf(inferScalarType schema inner)
                 | None -> LogicalType.Unknown
 
         | ScalarExpr.Window(inner, _, _, _)
@@ -491,10 +488,6 @@ module internal SchemaInference =
             | first :: rest -> rest |> List.fold (fun t e -> wider t (inferScalarType schema e)) (inferScalarType schema first)
             | [] -> LogicalType.Unknown
 
-        | ScalarExpr.ItemAccess(target, _) ->
-            match inferScalarType schema target with
-            | LogicalType.ListOf element -> element
-            | _ -> LogicalType.Unknown
         | ScalarExpr.Slice(inner, _, _) -> inferScalarType schema inner
 
         | ScalarExpr.Subquery(_, plan, kind) ->

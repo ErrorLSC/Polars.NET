@@ -514,9 +514,6 @@ module internal LogicalPlanOps =
         | ScalarExpr.Coalesce exprs ->
             "COALESCE(" + (exprs |> List.map formatScalar |> String.concat ", ") + ")"
 
-        | ScalarExpr.ItemAccess(target, index) ->
-            $"{formatScalar target}[{formatScalar index}]"
-
         | ScalarExpr.Slice(target, offset, length) ->
             $"{formatScalar target}[{offset}:{offset + int64 length}]"
 

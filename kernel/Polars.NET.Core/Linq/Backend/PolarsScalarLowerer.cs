@@ -268,9 +268,6 @@ internal static class PolarsScalarLowerer
             case ScalarExpr.Coalesce c:
                 return PolarsWrapper.Coalesce(LowerAll(c.exprs));
 
-            case ScalarExpr.ItemAccess a:
-                return PolarsWrapper.ListGet(Lower(a.target), Lower(a.index), nullOnOob: true);
-
             case ScalarExpr.Slice s:
             {
                 var target = LowerPerRow(s.target);
