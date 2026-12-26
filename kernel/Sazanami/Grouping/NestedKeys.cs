@@ -91,12 +91,12 @@ internal static unsafe class NestedKeys
     /// <summary>
     /// The values of an array of lists, maps or structs as binaries that sort as the values do, a null where the value is
     /// null: what a sort takes in the array's place (direction and where nulls go stay its own). Written by up to
-    /// <paramref name="threads"/> threads.
+    /// <paramref name="threads"/> threads, each <paramref name="partRows"/> rows at least (fewer: for tests).
     /// </summary>
     /// <exception cref="NotSupportedException">The bytes would pass 2 GB.</exception>
-    public static IArrowArray Encoded(IArrowArray array, int threads)
+    public static IArrowArray Encoded(IArrowArray array, int threads, int partRows = PartRows)
     {
-        int rows = array.Length, parts = Math.Clamp(rows / PartRows, 1, Math.Max(1, threads));
+        int rows = array.Length, parts = Math.Clamp(rows / partRows, 1, Math.Max(1, threads));
         NativeArray<byte>[] bytes = [.. Enumerable.Range(0, parts).Select(static _ => new NativeArray<byte>())];
         using NativeArray<int> ends = new(Math.Max(1, rows)); // of each row's bytes among its part's; a null's are none
         try

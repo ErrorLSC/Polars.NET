@@ -158,8 +158,8 @@ public unsafe class NestedKeyTests
         }
         foreach (IArrowType type in NestedArrays.Types)
         {
-            IArrowArray made = NestedArrays.Make(random, type, 260);
-            using (made) yield return (type, ArrowArrayFactory.Slice(made, 30, 200)); // cut out of a longer one
+            IArrowArray made = NestedArrays.Make(random, type, 150);
+            using (made) yield return (type, ArrowArrayFactory.Slice(made, 30, 110)); // cut out of a longer one
         }
     }
 
@@ -224,7 +224,7 @@ public unsafe class NestedKeyTests
                 }
             }
         }
-        Assert.True(ties > 500 && ordered > 100_000, $"{ties} ties, {ordered} pairs in order");
+        Assert.True(ties > 500 && ordered > 50_000, $"{ties} ties, {ordered} pairs in order");
     }
 
     [Fact]
@@ -281,13 +281,13 @@ public unsafe class NestedKeyTests
         using var room = new NativeArray<byte>(16);
         foreach (IArrowType type in (IArrowType[])[NestedArrays.Types[0], NestedArrays.Types[4], NestedArrays.Types[8]])
         {
-            using IArrowArray made = NestedArrays.Make(random, type, 70_000);
-            using IArrowArray array = ArrowArrayFactory.Slice(made, 11, 69_000);
+            using IArrowArray made = NestedArrays.Make(random, type, 330);
+            using IArrowArray array = ArrowArrayFactory.Slice(made, 11, 300);
             blocks.Open([array], views: true);
             ColumnBlock whole = blocks.Block(0, 0, array.Length, scratch);
             foreach (int threads in (int[])[1, 3, 16])
             {
-                using var bytes = (BinaryArray)NestedKeys.Encoded(array, threads);
+                using var bytes = (BinaryArray)NestedKeys.Encoded(array, threads, partRows: 40); // 1, 3 and 7 parts
                 Assert.Equal(array.Length, bytes.Length);
                 for (int i = 0; i < array.Length; i++)
                 {

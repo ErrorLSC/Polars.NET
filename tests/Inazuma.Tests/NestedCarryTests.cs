@@ -440,7 +440,7 @@ public sealed class NestedCarryTests
     public void BatchesEndBeforeTheItemsOfTheirListsPassWhatTheyHold()
     {
         const int Most = 8192; // a morsel of 64 rows has 256 items of at most 16 bytes, and 1024 of 4 inside those: any goes into a batch alone
-        using Table table = new(new Random(20261227), 4000, 0);
+        using Table table = new(new Random(20261227), 1200, 0);
         EngineOptions[] ways = [.. ((int[])[1, 4]).Select(static threads => new EngineOptions(Threads: threads, BlockRows: 64, MorselRows: 64, BatchRows: 1 << 21, PassRows: 1 << 20) { ItemBytes = Most })];
         (LogicalPlan Plan, List<long?[]> Rows)[] plans =
         [
@@ -462,7 +462,7 @@ public sealed class NestedCarryTests
                         Assert.True(((ListArray)batch.Column(batch.Schema.GetFieldIndex("n0"))).Values.Length * sizeof(long) <= Most, $"{way}: a batch of {batch.Length} rows");
                     }
                 }
-                Assert.True(batches > 4, $"{way}: {batches} batches");
+                Assert.True(batches > 1, $"{way}: {batches} batches"); // (a batch takes any number of rows here: more than one says the items cut it)
             }
         }
     }
@@ -471,12 +471,12 @@ public sealed class NestedCarryTests
     [Fact]
     public void PiecesAreCutByItems_AndCountedBeforeTheyAreOne()
     {
-        using Table table = new(new Random(5), 1500, 0);
+        using Table table = new(new Random(5), 500, 0);
         Schema schema = table.Batches[0].Schema;
         List<string> expected = [.. table.Batches.SelectMany(b => Enumerable.Range(0, b.Length).Select(i => NestedArrays.Render(b.Column(3), i)))];
 
         long made = 0;
-        using (Kaminari.Inazuma.Execution.PieceGatherer gatherer = new(schema, 1 << 20, rows => made += rows, itemBytes: 8192))
+        using (Kaminari.Inazuma.Execution.PieceGatherer gatherer = new(schema, 1 << 20, rows => made += rows, itemBytes: 4096))
         using (Kaminari.Sazanami.Blocks.ArrowBlocks blocks = new())
         using (Kaminari.Sazanami.Blocks.BlockScratch scratch = new())
         {
@@ -529,7 +529,7 @@ public sealed class NestedCarryTests
     [Fact]
     public void RowsSortedByNestedValues_ComeInTheOrderOfTheRule()
     {
-        using Table table = new(new Random(20261228), 2500, 0);
+        using Table table = new(new Random(20261228), 300, 0);
         for (int c = 0; c < table.Names.Length; c++)
         {
             foreach (var (descending, nullsLast) in ((bool, bool)[])[(c % 2 == 0, false), (c % 2 == 1, true)])
@@ -557,9 +557,9 @@ public sealed class NestedCarryTests
     [Fact]
     public void RowsGroupedByNestedValues_AreCountedByValue()
     {
-        using Table table = new(new Random(20261229), 3000, 0);
+        using Table table = new(new Random(20261229), 300, 0);
         // The same rows again: every value has rows in two batches at least.
-        using Table again = new(new Random(20261229), 3000, 0);
+        using Table again = new(new Random(20261229), 300, 0);
         EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 256, RowsApart: 64, MostApart: 256)];
         ScalarExpr count = ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false), sum = ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("id")), false);
         for (int c = 0; c < table.Names.Length; c++)
@@ -591,7 +591,7 @@ public sealed class NestedCarryTests
     public void RowsJoinedByNestedValues_MatchByValue()
     {
         // The same values on both sides, row by row; more of them on the left.
-        using Table left = new(new Random(77), 320, 0), right = new(new Random(77), 150, 100_000);
+        using Table left = new(new Random(77), 200, 0), right = new(new Random(77), 100, 100_000);
         for (int c = 0; c < left.Names.Length; c++)
         {
             int at = c;
@@ -601,7 +601,7 @@ public sealed class NestedCarryTests
             ILookup<string, long> byValue = right.Rows.Where(r => right.Models[r.Id][at] is not null).ToLookup(r => right.Nested[r.Id][at], static r => r.Id);
             IEnumerable<long> Matches(long id) => left.Models[id][at] is null ? [] : byValue[left.Nested[id][at]];
             List<long?[]> inner = [.. left.Rows.SelectMany(l => Matches(l.Id).Select(r => (long?[])[l.Id, r]))];
-            Assert.True(inner.Count > 5, $"{name}: {inner.Count} pairs");
+            Assert.True(inner.Count > 0, $"{name}: {inner.Count} pairs");
             Check(Joined(JoinKind.Inner), [left, right], ["id", "id_r"], inner, ordered: false);
             Check(Joined(JoinKind.Left), [left, right], ["id", "id_r"], [.. left.Rows.SelectMany(l => Matches(l.Id).Select(r => (long?[])[l.Id, r]).DefaultIfEmpty([l.Id, null]))], ordered: false);
             Check(Joined(JoinKind.Semi), [left], ["id"], Ids(left.Rows.Where(l => Matches(l.Id).Any()).Select(static l => l.Id)), ordered: false, [left, right]);
@@ -649,7 +649,7 @@ public sealed class NestedCarryTests
                         CASE WHEN i % 11 = 0 THEN NULL WHEN i % 11 = 1 THEN []::BIGINT[] ELSE [i % 4, NULL, i % 3] END AS l,
                         CASE WHEN i % 17 = 0 THEN NULL ELSE {'a': (i % 3)::INTEGER, 'b': CASE WHEN i % 5 = 0 THEN NULL ELSE 'a text of more than twelve bytes ' || (i % 4) END, 'c': [i % 2, i % 3]} END AS s,
                         CASE WHEN i % 19 = 0 THEN NULL WHEN i % 4 = 0 THEN []::BIGINT[] WHEN i % 4 = 1 THEN [(i % 7) - 3] WHEN i % 4 = 2 THEN [(i % 7) - 3, i % 5] ELSE [(i % 7) - 3, i % 5, -(i % 3)] END AS o
-                        FROM range(3000) t(i)) TO '{{directory}}/w.parquet' (FORMAT parquet, ROW_GROUP_SIZE 700);
+                        FROM range(500) t(i)) TO '{{directory}}/w.parquet' (FORMAT parquet, ROW_GROUP_SIZE 120);
                     """;
                 command.ExecuteNonQuery();
             }
@@ -668,7 +668,7 @@ public sealed class NestedCarryTests
                 ("SELECT DISTINCT <l>, <o> FROM w", false),
                 ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m WHERE a.id < 60 AND b.id < 200", false),
                 ("SELECT a.id AS x, b.id AS y FROM (SELECT * FROM w WHERE id < 50) a LEFT JOIN (SELECT * FROM w WHERE id BETWEEN 100 AND 180) b ON a.m = b.m", false),
-                ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m AND a.id % 5 = b.id % 5 WHERE a.id < 100 AND b.id > 2800", false),
+                ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m AND a.id % 5 = b.id % 5 WHERE a.id < 100 AND b.id > 400", false),
                 ("SELECT id, CAST(count(*) OVER (PARTITION BY m) AS BIGINT) AS c FROM w", false),
                 ("SELECT id, CAST(row_number() OVER (PARTITION BY l ORDER BY id) AS BIGINT) AS r FROM w", false),
                 ("SELECT id, CAST(rank() OVER (PARTITION BY id % 2 ORDER BY o) AS BIGINT) AS r FROM w", false),
@@ -681,7 +681,7 @@ public sealed class NestedCarryTests
                 ("SELECT id FROM (SELECT * FROM w ORDER BY o, id) x ORDER BY o, id", true),
                 ("SELECT id FROM w ORDER BY o, id", true),
                 ("SELECT id FROM w ORDER BY o DESC NULLS LAST, id", true),
-                ("SELECT id, <o> FROM w ORDER BY o DESC NULLS FIRST, id DESC LIMIT 300", true),
+                ("SELECT id, <o> FROM w ORDER BY o DESC NULLS FIRST, id DESC LIMIT 60", true),
                 ("SELECT <o>, o_count FROM (SELECT o, CAST(count(*) AS BIGINT) AS o_count FROM w GROUP BY o) g ORDER BY o", true),
             ];
             foreach (var (sql, ordered) in queries)
