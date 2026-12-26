@@ -517,9 +517,9 @@ public sealed class NestedCarryTests
         }
 
         // Rows grouped by a struct made of their columns: a group for each value, and the key comes back with its fields.
-        LogicalPlan grouped = LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([ScalarExpr.NewAlias(Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Bin(BinaryOp.Lt, Col("sel"), Int(50)), "low")), "key")]),
+        LogicalPlan grouped = LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([ScalarExpr.NewAlias(Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Bin(BinaryOp.Lt, Col("sel"), Int(50)), "low"), ScalarExpr.NewAlias(Lit(LiteralValue.NewNull(LogicalType.NewArrow(NestedArrays.Types[Structs]))), "none")), "key")]),
             ListModule.OfArray([Tuple.Create("rows", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false))]), FSharpOption<ScalarExpr>.None, false);
-        List<string> counted = [.. table.Rows.GroupBy(static r => (r.K, r.Sel < 50)).Select(static g => $"{{{g.Key.K?.ToString() ?? "null"},{g.Key.Item2}}}: {g.Count()}").Order(StringComparer.Ordinal)];
+        List<string> counted = [.. table.Rows.GroupBy(static r => (r.K, r.Sel < 50)).Select(static g => $"{{{g.Key.K?.ToString() ?? "null"},{g.Key.Item2},null}}: {g.Count()}").Order(StringComparer.Ordinal)];
         foreach (EngineOptions way in Ways)
         {
             using IBatchStream stream = CompiledQuery.Create(grouped, [SourceBinding.NewTable(table.Source)], way).Execute();
@@ -826,6 +826,12 @@ public sealed class NestedCarryTests
             SqlException order = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE s = r"));
             Assert.Contains("Cannot compare", order.Reason);
             Assert.Contains("another order", order.Suggestion.Value);
+            // What SQL's types let through and the engine does not do yet is refused by the engine, by name.
+            foreach (string sql in (string[])["SELECT id FROM w WHERE l < l2", "SELECT id, CASE WHEN id > 3 THEN s ELSE s2 END AS x FROM w"])
+            {
+                var (refusedPlan, refusedSources, _) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), sql);
+                Assert.NotEmpty(Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(refusedPlan, refusedSources)).Parts);
+            }
             SqlException items = Assert.Throws<SqlException>(() => SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), "SELECT id FROM w WHERE l <> li"));
             Assert.Contains("Cannot compare", items.Reason);
             Assert.Contains("items are of one type", items.Suggestion.Value);

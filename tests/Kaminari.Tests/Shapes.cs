@@ -261,6 +261,7 @@ public static class Shapes
         Rows("join two tables more", static (o, c) => o.Join(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, x.Quantity, y.Name }).Join(c, static r => r.Quantity, static z => z.Id, static (r, z) => new { r.Id, r.Name, Other = z.Name })),
         Rows("left join (group join, select many)", static (o, c) => o.GroupJoin(c, static x => x.Customer, static y => y.Id, static (x, ys) => new { x, ys }).SelectMany(static r => r.ys.DefaultIfEmpty(), static (r, y) => new { r.x.Id, Name = y == null ? null : y.Name })),
         Rows("left join", static (o, c) => o.LeftJoin(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, Name = y == null ? null : y.Name })),
+        Rows("left join rows kept", static (o, c) => o.LeftJoin(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x, y })),
         Rows("left join nullable member", static (o, c) => o.LeftJoin(c, static x => x.Customer, static y => y.Id, static (x, y) => new { x.Id, Age = y == null ? null : y.Age })),
         Rows("right join", static (o, c) => o.RightJoin(c, static x => x.Customer, static y => y.Id, static (x, y) => new { Id = x == null ? (int?)null : x.Id, y.Name })),
         Rows("group join count", static (o, c) => c.GroupJoin(o, static y => y.Id, static x => x.Customer, static (y, xs) => new { y.Name, N = xs.Count() })),

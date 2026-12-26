@@ -81,7 +81,7 @@ internal sealed partial class ExpressionBinder
                 if (TypeOf(structs) is not StructType type) return null;
                 int field = which switch
                 {
-                    LiteralValue.String name when f.func.IsStructFieldByName => type.GetFieldIndex(name.Item),
+                    LiteralValue.String name when f.func.IsStructFieldByName => type.GetFieldIndex(name.Item, StringComparer.Ordinal),
                     LiteralValue.Int32 at when f.func.IsStructFieldByIndex => at.Item,
                     LiteralValue.Int64 at when f.func.IsStructFieldByIndex => (int)Math.Clamp(at.Item, -1, int.MaxValue),
                     _ => -1,
@@ -213,7 +213,7 @@ internal sealed partial class ExpressionBinder
     {
         ScalarExpr.Column c => TypeOf(Number(c.name)),
         ScalarExpr.Function { func.IsStructFieldByName: true, args: [var whole, ScalarExpr.Literal { value: LiteralValue.String name }] } =>
-            Read(whole) is StructType type && type.GetFieldIndex(name.Item) is >= 0 and var field ? type.Fields[field].DataType : null,
+            Read(whole) is StructType type && type.GetFieldIndex(name.Item, StringComparer.Ordinal) is >= 0 and var field ? type.Fields[field].DataType : null,
         ScalarExpr.Function { func.IsListGet: true, args: [var whole, _] } => Read(whole) switch
         {
             ListType list => list.ValueDataType,
