@@ -254,6 +254,83 @@ public unsafe class NestedKernelTests
         }
     }
 
+    /// <summary>
+    /// The rows lists explode into, a few at a time: for every item its row and its number among the block's items, a row without an item
+    /// for a list without items or a null one where that is asked for, none for a row not wanted. And the lists with one without items
+    /// in place of each null one.
+    /// </summary>
+    [Fact]
+    public void RowsOfItems_AreEveryItemInOrder_AndNullListsAreReadAsEmpty()
+    {
+        var random = new Random(6);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        int without = 0, split = 0;
+        foreach (IArrowType type in Types.Where(static t => t is ListType or LargeListType))
+        {
+            IArrowType item = type is LargeListType l ? l.ValueDataType : ((ListType)type).ValueDataType;
+            for (int round = 0; round < 40; round++)
+            {
+                int before = random.Next(0, 40), length = random.Next(0, 120);
+                using IArrowArray made = Make(random, type, before + length + random.Next(0, 40));
+                using IArrowArray array = ArrowArrayFactory.Slice(made, before, length);
+                blocks.Open([made], views: true);
+                scratch.Reset();
+                ColumnBlock all = round % 9 == 8 ? ColumnBlock.Nulls(length) : blocks.Block(0, before, length, scratch);
+                bool none = all.Storage == StorageType.Null;
+                ulong[] wanted = round % 3 == 0 ? [] : Mask(random, length);
+                bool emptyAsNull = random.Next(2) == 0, keepNulls = random.Next(2) == 0;
+                int most = random.Next(1, 30), firstItem = length == 0 ? 0 : Range(array, 0).Start;
+                List<(int Row, int Item)> expected = [], got = [];
+                for (int i = 0; i < length; i++)
+                {
+                    if (!Has(wanted, i)) continue;
+                    var (start, count) = Range(array, i);
+                    bool isNull = none || array.IsNull(i);
+                    if (isNull || count == 0)
+                    {
+                        if (isNull ? keepNulls : emptyAsNull) expected.Add((i, -1));
+                        continue;
+                    }
+                    for (int k = 0; k < count; k++) expected.Add((i, start - firstItem + k));
+                    split += count > most ? 1 : 0;
+                }
+                int* rows = scratch.RentPointer<int>(most), items = scratch.RentPointer<int>(most);
+                for (int row = 0, taken = 0; row < length;)
+                {
+                    int count = ListBlocks.Exploded(all, wanted, emptyAsNull, keepNulls, ref row, ref taken, rows, items, most, out bool nulls);
+                    Assert.InRange(count, 0, most);
+                    Assert.True(count > 0 || row == length, "No row, and more to come");
+                    Assert.Equal(new ReadOnlySpan<int>(items, count).Contains(-1), nulls);
+                    for (int i = 0; i < count; i++) got.Add((rows[i], items[i]));
+                }
+                Assert.True(expected.SequenceEqual(got), $"{type.Name}, round {round}: other rows");
+                without += expected.Count(static r => r.Item < 0);
+                if (!none)
+                {
+                    // Each item where its number says: the one of its list.
+                    int[] numbers = [.. got.Select(static r => r.Item)];
+                    fixed (int* taken = numbers)
+                    {
+                        List<string> values = Rendered(item, BlockKernels.Take(all.Items, taken, numbers.Length, nullRows: true, scratch), scratch);
+                        Assert.Equal(got.Select(r => r.Item < 0 ? "null" : Render(Items(array), firstItem + r.Item)), values);
+                    }
+                }
+                ColumnBlock filled = ListBlocks.OrEmpty(all, scratch), lengths = NestedBlocks.Lengths(filled, scratch);
+                Assert.True(filled.Valid == null && lengths.Valid == null);
+                List<string> lists = none ? [] : Rendered(type, filled, scratch);
+                for (int i = 0; i < length; i++)
+                {
+                    bool isNull = none || array.IsNull(i);
+                    Assert.Equal(isNull ? 0u : (uint)Range(array, i).Count, ((uint*)lengths.Values)[i]);
+                    if (!isNull) Assert.Equal(Render(array, i), lists[i]);
+                }
+                blocks.Close();
+            }
+        }
+        Assert.True(without > 50 && split > 50, $"{without} rows without an item, {split} lists over several calls");
+    }
+
     [Fact]
     public void AMapsKeysValuesAndTheValueOfAKey_AreItsEntries()
     {

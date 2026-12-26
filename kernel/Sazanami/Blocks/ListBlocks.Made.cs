@@ -103,6 +103,34 @@ internal static unsafe partial class ListBlocks
         fixed (ulong* bits = valid) return Made(lists, made, taken, total, bits, scratch); // scratch: native memory, whose address holds
     }
 
+    /// <summary>The lists with one without items in place of each null one, on every row: none is null then. (Of a block of nulls: lists without items, of no items at all.)</summary>
+    public static ColumnBlock OrEmpty(in ColumnBlock lists, BlockScratch scratch)
+    {
+        int length = lists.Length;
+        if (lists.Storage == StorageType.Null)
+        {
+            int* none = scratch.RentPointer<int>(length + 1);
+            new Span<int>(none, length + 1).Clear();
+            ColumnBlock* no = scratch.RentPointer<ColumnBlock>(1);
+            *no = ColumnBlock.Nulls(0);
+            return new ColumnBlock { Storage = StorageType.List, Values = none, Length = length, Entries = no };
+        }
+        if (lists.Valid == null) return lists;
+        // (A null list may have items where it lies: they are left out.)
+        int* offsets = (int*)lists.Values, made = scratch.RentPointer<int>(length + 1);
+        int first = length == 0 ? 0 : offsets[0], all = length == 0 ? 0 : offsets[length] - first;
+        int* taken = scratch.RentPointer<int>(Math.Max(1, all));
+        int total = 0;
+        for (int i = 0; i < length; i++)
+        {
+            made[i] = total;
+            if (!IsValid(lists, i)) continue;
+            for (int k = offsets[i] - first; k < offsets[i + 1] - first; k++) taken[total++] = k;
+        }
+        made[length] = total;
+        return Made(lists, made, taken, total, null, scratch);
+    }
+
     /// <summary>The items of each list from the last to the first.</summary>
     public static ColumnBlock Reverse(in ColumnBlock lists, ReadOnlySpan<ulong> wanted, BlockScratch scratch)
     {
