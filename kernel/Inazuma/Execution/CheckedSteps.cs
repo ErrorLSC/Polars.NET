@@ -122,7 +122,7 @@ internal sealed unsafe class TextCastStep(int target, int source, IArrowType typ
             IntegerType when TextBlocks.IsWhole(bytes) => $"{text} is a number outside the range of {name} ({OrNull})",
             IntegerType => $"{text} is no {name}: a whole number converts, as 12, 1e3 or 1.0 (to round a number with places, cast it to DOUBLE first; {OrNull})",
             Decimal128Type decimals => $"{text} is no {name}: a number of up to {decimals.Precision - decimals.Scale} digits before the point and {decimals.Scale} after it converts (to round one with more places, cast it to DOUBLE first; {OrNull})",
-            BooleanType => $"{text} is no {name}: true / false, t / f and 1 / 0 convert ({OrNull})",
+            BooleanType => $"{text} is no {name}: true / false, t / f, yes / no, y / n and 1 / 0 convert ({OrNull})",
             Date32Type or TimestampType => $"{text} is no {name}: ISO 8601 text converts, as 2024-02-29 or 2024-02-29 13:45:56.789 ({OrNull})",
             _ => $"{text} is no number ({OrNull})",
         };

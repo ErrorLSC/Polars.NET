@@ -101,7 +101,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
 
     /// <summary>
     /// Text converts where it is exactly a value of the type, and is never rounded: where DuckDB rounds a number with places to an
-    /// integer or to a decimal's scale, reads 0x10 and 1_000, yes and no, a date without its zeros and a time with an offset, there is no value.
+    /// integer or to a decimal's scale, reads 0x10 and 1_000, a date without its zeros and a time with an offset, there is no value.
     /// </summary>
     [Theory]
     [InlineData("INTEGER", "1.5", null)]
@@ -126,8 +126,11 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [InlineData("DECIMAL(7,2)", "1.005", null)]
     [InlineData("DECIMAL(7,2)", "123456.7", null)]
     [InlineData("DECIMAL(7,2)", "1_000", null)]
-    [InlineData("BOOLEAN", "yes", null)]
-    [InlineData("BOOLEAN", "no", null)]
+    [InlineData("BOOLEAN", "yes", true)]
+    [InlineData("BOOLEAN", "No", false)]
+    [InlineData("BOOLEAN", "y", true)]
+    [InlineData("BOOLEAN", "N", false)]
+    [InlineData("BOOLEAN", "on", null)]
     [InlineData("BOOLEAN", "fAlSe", false)]
     [InlineData("BOOLEAN", "T", true)]
     [InlineData("DOUBLE", "0x10", null)]
@@ -177,7 +180,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.Contains("The text '70000' is a number outside the range of Int16", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS SMALLINT) FROM {Texts} WHERE s NOT IN ('x', '1.5')")).Message);
         Assert.Contains("The text '70000' is no Decimal128(4, 1): a number of up to 3 digits before the point and 1 after it converts", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS DECIMAL(4,1)) FROM {Texts} WHERE s <> 'x'")).Message);
         Assert.Contains("The text 'x' is no number", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS DOUBLE) FROM {Texts}")).Message);
-        Assert.Contains("The text '12' is no Boolean: true / false, t / f and 1 / 0 convert", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS BOOLEAN) FROM {Texts}")).Message);
+        Assert.Contains("The text '12' is no Boolean: true / false, t / f, yes / no, y / n and 1 / 0 convert", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS BOOLEAN) FROM {Texts}")).Message);
         Assert.Contains("The text '12' is no Date32: ISO 8601 text converts", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS DATE) FROM {Texts}")).Message);
         Assert.Contains("is no Timestamp", Assert.Throws<InvalidCastException>(() => Rows($"SELECT CAST(s AS TIMESTAMP) FROM {Texts}")).Message);
         // A text that no row reaches the cast with fails nothing: a filter before it, the other branch of a CASE, a guard beside it.

@@ -246,7 +246,7 @@ public sealed unsafe class FunctionBlocksTests
         Assert.Equal(0b0110_0100UL, failed[0]);
         Assert.Equal(0b1111_1101UL, read.Valid[0]);
         // Nothing but values: no rows are named.
-        using Made truths = new("t", "FALSE", null, "1", "0", "True");
+        using Made truths = new("t", "FALSE", null, "1", "0", "Yes");
         ColumnBlock bits = TextBlocks.Read(truths.Block(), BooleanType.Default, scratch, out failed);
         Assert.True(failed == null);
         Assert.Equal(0b101001UL, bits.Bits[0] & 0b111011);
@@ -255,7 +255,7 @@ public sealed unsafe class FunctionBlocksTests
         ColumnBlock days = TextBlocks.Read(one.Block(40), Date32Type.Default, scratch, out failed);
         Assert.True(failed == null);
         Assert.Equal(Enumerable.Repeat(19782, 40), days.As<int>().ToArray());
-        using Made none = new("yes");
+        using Made none = new("maybe");
         TextBlocks.Read(none.Block(70), BooleanType.Default, scratch, out failed);
         Assert.Equal((ulong[])[ulong.MaxValue, 0b111111], new Span<ulong>(failed, 2).ToArray());
     }

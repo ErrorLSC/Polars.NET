@@ -183,7 +183,7 @@ internal static unsafe partial class TextBlocks
     /// decimal are a number in digits with an optional sign, point and exponent (<c>12</c>, <c>-1.50</c>, <c>1e3</c>) whose value the type
     /// holds: no places for an integer (<c>1.0</c> is one, <c>1.5</c> is none), no more than its scale and its precision for a decimal;
     /// a floating number as <see cref="FastDouble"/> reads it, to the nearest value (<c>inf</c>, <c>infinity</c>,
-    /// <c>nan</c> in any case); a boolean <c>true</c> / <c>false</c>, <c>t</c> / <c>f</c>, <c>1</c> / <c>0</c> in any case; a time
+    /// <c>nan</c> in any case); a boolean <c>true</c> / <c>false</c>, <c>t</c> / <c>f</c>, <c>yes</c> / <c>no</c>, <c>y</c> / <c>n</c>, <c>1</c> / <c>0</c> in any case; a time
     /// <c>yyyy-MM-dd</c> alone, or with <c>T</c> or a space and <c>HH:mm[:ss[.f]]</c> (seven digits of a fraction at most, those finer than
     /// the unit dropped) and no offset; a date the date of such a time. In <paramref name="failed"/> the rows whose string is not null and
     /// is no such value (they hold a zero), or null when there is none.
@@ -303,11 +303,13 @@ internal static unsafe partial class TextBlocks
         return ColumnBlock.Flat(StorageTypes.Of<T>(), target, flat.Valid, flat.Length);
     }
 
-    /// <summary>Whether <paramref name="text"/> names a truth (<c>true</c>, <c>t</c>, <c>1</c>) or its opposite (<c>false</c>, <c>f</c>, <c>0</c>), in any case.</summary>
+    /// <summary>Whether <paramref name="text"/> names a truth (<c>true</c>, <c>t</c>, <c>yes</c>, <c>y</c>, <c>1</c>) or its opposite (<c>false</c>, <c>f</c>, <c>no</c>, <c>n</c>, <c>0</c>), in any case.</summary>
     public static bool TryReadTruth(ReadOnlySpan<byte> text, out bool value)
     {
-        value = text is [(byte)'1'] || System.Text.Ascii.EqualsIgnoreCase(text, "t"u8) || System.Text.Ascii.EqualsIgnoreCase(text, "true"u8);
-        return value || text is [(byte)'0'] || System.Text.Ascii.EqualsIgnoreCase(text, "f"u8) || System.Text.Ascii.EqualsIgnoreCase(text, "false"u8);
+        value = text is [(byte)'1'] || Named(text, "t"u8) || Named(text, "true"u8) || Named(text, "y"u8) || Named(text, "yes"u8);
+        return value || text is [(byte)'0'] || Named(text, "f"u8) || Named(text, "false"u8) || Named(text, "n"u8) || Named(text, "no"u8);
+
+        static bool Named(ReadOnlySpan<byte> text, ReadOnlySpan<byte> name) => System.Text.Ascii.EqualsIgnoreCase(text, name);
     }
 
     private static ColumnBlock ReadTruths(in ColumnBlock texts, BlockScratch scratch, out ulong* failed)

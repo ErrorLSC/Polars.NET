@@ -38,7 +38,7 @@ public static class SqlOracle
                 (7.75, 'NaN'::DOUBLE, 2), (100.10, 'Infinity'::DOUBLE, 5), (-100.10, '-Infinity'::DOUBLE, -5), (0.5, 0.5, 4), (4.00, 4.0, 9)
             ) w(v, f, i)) TO '{dir}/num.parquet' (FORMAT parquet);
             COPY (SELECT * FROM (VALUES ('12'), (' 7 '), ('+5'), ('-3'), ('1e3'), ('1.0'), ('1.5'), ('2.5e0'), ('00012'), ('-0'), (''), ('abc'), ('99999999999'), ('1234567'), ('1.'), (NULL),
-                ('inf'), ('-Infinity'), ('NaN'), ('nan'), ('TRUE'), ('t'), ('F'), ('1'), ('0'), ('true'), ('false'),
+                ('inf'), ('-Infinity'), ('NaN'), ('nan'), ('TRUE'), ('t'), ('F'), ('1'), ('0'), ('true'), ('false'), ('yes'), ('NO'), ('y'), ('n'),
                 ('2024-02-29'), ('2024-02-29 13:45'), ('2024-02-29T13:45:56.789'), ('2024-02-30'), ('0401-10-31'), ('1969-12-31 23:59:59.5'), ('a text of more than twelve bytes')
             ) w(s)) TO '{dir}/casts.parquet' (FORMAT parquet);
             CREATE TABLE days AS SELECT * FROM (VALUES
