@@ -531,7 +531,10 @@ module internal ListTranslator =
             |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; ScalarExpr.Literal(LiteralValue.Int32 0) ], LogicalType.Unknown))
         | ListLast target ->
             elementsOf target
-            |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListGet, [ t; ScalarExpr.Literal(LiteralValue.Int32 -1) ], LogicalType.Unknown))
+            |> Option.map (fun t ->
+                // The item at the list's length less one: an index is counted from 0, and one below 0 names no item.
+                let last = ScalarExpr.Binary(BinaryOp.Subtract, ScalarExpr.Cast(ScalarExpr.Function(ScalarFunction.ListLen, [ t ], LogicalTypes.UInt32), LogicalTypes.Int64, false), ScalarExpr.Literal(LiteralValue.Int64 1L))
+                ScalarExpr.Function(ScalarFunction.ListGet, [ t; last ], LogicalType.Unknown))
         | ListSum target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListSum, [ t ], LogicalType.Unknown))
         | ListMean target -> elementsOf target |> Option.map (fun t -> ScalarExpr.Function(ScalarFunction.ListMean, [ t ], LogicalTypes.Float64))
         // .NET's Min of floating values is NaN as soon as one is; the engine's min of a list passes NaN over.

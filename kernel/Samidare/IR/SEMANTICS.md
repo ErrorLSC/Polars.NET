@@ -288,7 +288,25 @@ from 0) gives the field's value, and null where the struct itself is null. An el
 side of an outer join) is `CASE WHEN test THEN null ELSE AsStruct(..) END`: a null struct, not a struct of nulls.
 
 **`ListGet`.** The item at an index counted from 0; an index outside the list gives null (see Null propagation). An
-indexer of the frontends (`xs[i]`) is this function.
+indexer of the frontends (`xs[i]`) is this function. An index below 0 names no item: the last item (`xs.Last()`) is the one at
+the list's length less one. (The Polars backend counts an index below 0 from the end.)
+
+**A list's sum, mean, least and greatest item.** `ListSum`, `ListMean`, `ListMin` and `ListMax` of a null list are
+null. Null items are passed over. The sum of a list without an item that is not null is 0; its mean, its least and its
+greatest are null (.NET raises for an empty sequence). A sum is of the items' type (of integers of fewer than 32 bits:
+Int64; of decimals: 38 digits at their scale): integers wrap, as arithmetic does (the frontend does not check a
+list's `Sum` as it checks a group's: see Checked sums), and a sum of decimals whose total has more than 38 digits fails
+(`QueryErrorKind.Overflow`) for a row whose value is read, as decimal arithmetic does: not on a row of a `Conditional`'s
+other branch, and whatever the sums on the way to the total were. The items of a sum of floating values are added in
+their order, Float32 ones as doubles. A mean is a Float64; only numbers have a sum or a mean. The least and the greatest pass a NaN over unless every item is one; strings compare by their bytes, false
+comes before true. (.NET's `Min` of floating values is NaN as soon as one is: the frontend says so around `ListMin`.)
+
+**`ListContains`** compares as values inside a value do (a NaN is found among NaNs, -0.0 is 0.0). Of a null list it is
+null. See the `nullsEqual` flag for a null value: with it, a list with a null item holds it; without, the answer is null.
+
+**`ListJoin`** of a null list is null; a null item is the empty string (see Null as the empty string).
+
+**`ListOf`** makes a list of its arguments, an item each, in their order: never null, a null argument a null item.
 
 Strict materialization then reports a null that reaches a non-nullable member.
 
