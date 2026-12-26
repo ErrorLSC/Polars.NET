@@ -286,15 +286,15 @@ public sealed class QueryTests
         Watched<Order> rows = new(Rows.Orders);
         Query<Order> orders = rows.AsQuery();
 
-        string engine = Refused(() => orders.Select(static x => x.Id.ToString()).ToList()).Message;
+        string engine = Refused(() => orders.Select(static x => (int)x.Price).ToList()).Message;
         Assert.Contains("the engine does not run this part of its plan yet", engine);
-        Assert.Contains("CAST(col(\"Id\") AS StringView)", engine);
+        Assert.Contains("CAST(col(\"Price\") AS Int32)", engine);
         Assert.Contains("AsEnumerable()", engine);
 
-        string two = Refused(() => orders.Where(static x => (x.Id & 1) == 0).Select(static x => x.Id.ToString()).ToList()).Message;
+        string two = Refused(() => orders.Where(static x => (x.Id & 1) == 0).Select(static x => (int)x.Price).ToList()).Message;
         Assert.Contains("these 2 parts", two);
         Assert.Contains("& 1", two);
-        Assert.Contains("AS StringView", two);
+        Assert.Contains("AS Int32", two);
 
         string terminal = Refused(() => orders.Count(static x => x.Paid)).Message;
         Assert.Contains("Count asks for one value", terminal);
@@ -354,7 +354,7 @@ public sealed class QueryTests
         Assert.Equal(Rows.Orders.Count(static x => x.Customer is > 10 and < 40), query.ToList().Count);
         Assert.Equal((1, 1), (customers.Enumerations, customers.Disposals));
         // Refused, and nothing read of it.
-        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => x.Id.ToString()).ToList());
+        Refused(() => Rows.Orders.AsQuery().Join(old, static x => x.Customer, static y => y.Id, static (x, y) => (int)x.Price).ToList());
         Assert.Equal(1, customers.Enumerations);
     }
 }

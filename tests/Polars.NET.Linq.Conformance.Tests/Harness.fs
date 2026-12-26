@@ -237,6 +237,14 @@ module Conformance =
             let ex = Record.Exception(fun () -> refused <- (Refusals.run engine plan tables.Sources).IsNone)
             if not refused then Assert.Equal(message, (Assert.IsType<'E> ex).Message)
 
+    /// Running the plan raises the exception `'E` on every engine, with the message that engine words it in.
+    let raisesEach<'E when 'E :> exn> (tables: Tables) (plan: LogicalPlan) (message: IIrEngine -> string) =
+        let plan = prepare plan
+        for engine in Engines.all do
+            let mutable refused = false
+            let ex = Record.Exception(fun () -> refused <- (Refusals.run engine plan tables.Sources).IsNone)
+            if not refused then Assert.Equal(message engine, (Assert.IsType<'E> ex).Message)
+
     /// The Decorrelation pass reports the plan's subquery shape as unsupported (the frontend evaluates it otherwise).
     let unsupported (plan: LogicalPlan) =
         match decorrelate plan with

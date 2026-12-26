@@ -88,7 +88,12 @@ let ``CheckedCast converts, and fails naming the value that does not convert`` (
     let bad: CT array = [| { K = 1L; S = "12" }; { K = 2L; S = "x1" } |]
     for plan in [ (fun (t: Tables) -> project (t.Scan bad) [ "v", invalidCast ScalarExprOps.unguarded (col "S") ]); (fun t -> LogicalOptimizer.optimize (project (t.Scan bad) [ "v", invalidCast ScalarExprOps.unguarded (col "S") ])) ] do
         let t = Tables()
-        Conformance.raises<InvalidCastException> t (plan t) "The value \"x1\" of type str cannot be converted to i32."
+        // Each engine says it in its own words: the managed one also what converts, and what to write instead.
+        Conformance.raisesEach<InvalidCastException> t (plan t) (fun engine ->
+            if engine :? InazumaEngine then
+                "The text 'x1' is no Int32: a whole number converts, as 12, 1e3 or 1.0 (to round a number with places, cast it to DOUBLE first; TRY_CAST gives null instead): checked_cast(col(\"S\"), true)"
+            else
+                "The value \"x1\" of type str cannot be converted to i32.")
     // Off its guard a value is never converted.
     let t2 = Tables()
     let guarded = RaisingGuards.ofExpr (ScalarExpr.Conditional(bin BinaryOp.Eq (col "K") (i64 1L), invalidCast ScalarExprOps.unguarded (col "S"), ScalarExpr.Literal(LiteralValue.Null LogicalTypes.Int32)))

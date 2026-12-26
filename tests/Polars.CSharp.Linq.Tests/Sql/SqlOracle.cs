@@ -11,7 +11,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 /// </summary>
 public static class SqlOracle
 {
-    /// The small tables of the semantics tests (t, u, n) and of the kernels' edges (txt, num, days, units), written as Parquet by DuckDB into a directory.
+    /// The small tables of the semantics tests (t, u, n) and of the kernels' edges (txt, num, days, units, casts), written as Parquet by DuckDB into a directory.
     internal static void WriteTables(string dir)
     {
         using var connection = new DuckDBConnection("Data Source=:memory:");
@@ -37,6 +37,10 @@ public static class SqlOracle
                 (-1.50::DECIMAL(7,2), -1.5::DOUBLE, -3), (1.50, 1.5, 3), (-0.25, -0.25, 0), (2.00, 2.0, 7), (0.00, 0.0, 1), (NULL, NULL, NULL), (-3.00, -3.0, -7),
                 (7.75, 'NaN'::DOUBLE, 2), (100.10, 'Infinity'::DOUBLE, 5), (-100.10, '-Infinity'::DOUBLE, -5), (0.5, 0.5, 4), (4.00, 4.0, 9)
             ) w(v, f, i)) TO '{dir}/num.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES ('12'), (' 7 '), ('+5'), ('-3'), ('1e3'), ('1.0'), ('1.5'), ('2.5e0'), ('00012'), ('-0'), (''), ('abc'), ('99999999999'), ('1234567'), ('1.'), (NULL),
+                ('inf'), ('-Infinity'), ('NaN'), ('nan'), ('TRUE'), ('t'), ('F'), ('1'), ('0'), ('true'), ('false'),
+                ('2024-02-29'), ('2024-02-29 13:45'), ('2024-02-29T13:45:56.789'), ('2024-02-30'), ('0401-10-31'), ('1969-12-31 23:59:59.5'), ('a text of more than twelve bytes')
+            ) w(s)) TO '{dir}/casts.parquet' (FORMAT parquet);
             CREATE TABLE days AS SELECT * FROM (VALUES
                 (DATE '2024-02-29', TIMESTAMP '2024-02-29 13:45:56.789'), (DATE '2023-12-31', TIMESTAMP '2023-12-31 23:59:59'), (DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00'),
                 (DATE '1969-07-20', TIMESTAMP '1969-07-20 20:17:40.5'), (NULL, NULL), (DATE '2021-08-15', TIMESTAMP '2021-08-15 06:00:00'), (DATE '2023-01-31', TIMESTAMP '2023-01-31 12:00:00'),

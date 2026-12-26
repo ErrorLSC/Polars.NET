@@ -33,6 +33,12 @@ internal sealed class RandomExpressions(Random random)
         if (type.Equals(LogicalTypes.String))
             return ScalarExpr.NewFunction(ScalarFunction.Slice, ListModule.OfArray([Sub(type), Lit(LiteralValue.NewInt64(random.Next(random.Next(20)))), Lit(random.Next(6) == 0 ? LiteralValue.NewNull(LogicalTypes.Int64) : LiteralValue.NewInt64(random.Next(18)))]), type);
         bool floating = Floats.Contains(type);
+        // Text read as a whole number, null where it is none: columns of words, and numbers as they are written.
+        if (random.Next(12) == 0 && Integers.Contains(type))
+        {
+            ScalarExpr text = random.Next(2) == 0 ? Sub(LogicalTypes.String) : Lit(LiteralValue.NewString(Any<string>(["12", "-7", "+5", "1e3", "1.0", "1.5", "70000", "-3000000000", "x", "", " 1", "1e"])));
+            return ScalarExpr.NewCast(random.Next(2) == 0 ? text : ScalarExpr.NewCoalesce(ListModule.OfArray([Sub(LogicalTypes.String), text])), type, false);
+        }
         if (random.Next(8) == 0 && type.Equals(LogicalTypes.UInt32))
             return ScalarExpr.NewFunction(random.Next(2) == 0 ? ScalarFunction.LenChars : ScalarFunction.LenBytes, ListModule.OfArray([Sub(LogicalTypes.String)]), type);
         if (random.Next(8) == 0 && type.Equals(LogicalTypes.Int64))
@@ -95,8 +101,10 @@ internal sealed class RandomExpressions(Random random)
     {
         ScalarExpr Sub() => Of(LogicalTypes.String, columns, depth - 1);
         ScalarExpr String(string value) => Lit(LiteralValue.NewString(value));
-        return random.Next(11) switch
+        return random.Next(12) switch
         {
+            // Numbers, truths, dates and times as text.
+            11 => ScalarExpr.NewCast(Of(Any<LogicalType>([.. Integers, LogicalTypes.Boolean, LogicalTypes.Date, LogicalTypes.Datetime]), columns, depth - 1), LogicalTypes.String, random.Next(2) == 0),
             5 => ScalarExpr.NewFunction(Any<ScalarFunction>([ScalarFunction.Strip, ScalarFunction.StripStart, ScalarFunction.StripEnd]),
                 ListModule.OfArray([Sub(), Lit(random.Next(4) == 0 ? LiteralValue.NewNull(LogicalTypes.String) : LiteralValue.NewString(Any<string>([" ", "a", "ae t", "aé日", ""])))]), LogicalTypes.String),
             6 => ScalarExpr.NewFunction(ScalarFunction.ReplaceAll, ListModule.OfArray([Sub(), String(Any<string>(["a", "e", "en", " ", "日本", "thirteen byte"])), String(Any<string>(["", "a", "é", "a text of more than twelve bytes"])), Lit(LiteralValue.NewBool(true))]), LogicalTypes.String),

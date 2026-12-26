@@ -347,6 +347,34 @@ internal static class IrEvaluator
     /// </summary>
     private static object? Cast(object? value, LogicalType target)
     {
+        var invariant = System.Globalization.CultureInfo.InvariantCulture;
+        // A value as text: digits behind a sign, true and false, a date and a time in ISO 8601's digits, a space between them.
+        if (target is LogicalType.Arrow { arrowType: Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType })
+        {
+            return value switch
+            {
+                null or string => value,
+                bool truth => truth ? "true" : "false",
+                DateOnly day => day.ToString("yyyy-MM-dd", invariant),
+                DateTime moment => moment.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", invariant),
+                sbyte or byte or short or ushort or int or uint or long or ulong => ((IFormattable)value).ToString(null, invariant),
+                _ => throw new NotSupportedException($"{value.GetType().Name} as text"),
+            };
+        }
+        // Text as an integer: a number whose value is whole and in the type's range, else null.
+        if (value is string text && target is LogicalType.Arrow { arrowType: Apache.Arrow.Types.IntegerType whole })
+        {
+            const System.Globalization.NumberStyles Number = System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowExponent;
+            if (!decimal.TryParse(text, Number, invariant, out decimal number) || number != decimal.Truncate(number)) return null;
+            return whole switch
+            {
+                Apache.Arrow.Types.Int16Type => number is >= short.MinValue and <= short.MaxValue ? (short)number : null,
+                Apache.Arrow.Types.Int32Type => number is >= int.MinValue and <= int.MaxValue ? (int)number : null,
+                Apache.Arrow.Types.UInt32Type => number is >= uint.MinValue and <= uint.MaxValue ? (uint)number : null,
+                Apache.Arrow.Types.Int64Type => number is >= long.MinValue and <= long.MaxValue ? (long)number : null,
+                _ => throw new NotSupportedException($"text as {whole.Name}"),
+            };
+        }
         if (value is bool b && !target.Equals(LogicalTypes.Boolean)) value = b ? 1 : 0;
         if (value is null || target is not LogicalType.Arrow { arrowType: var type }) return value;
         // A date as its days, a time as its count of microseconds, and one as the other.

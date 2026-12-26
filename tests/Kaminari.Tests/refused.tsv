@@ -41,10 +41,8 @@ select a user method	Method	Project: UDF:Twice(col("Quantity")) (over Int32)
 select datetime - datetime	Engine	Project: (col("At") - datetime("2024-06-01T12:00:00.0000000")) (over Timestamp(us), Timestamp(us))
 select datetime ToString format	Engine	Project: dt_to_text(col("At")) (over Timestamp(us))
 select double to int	Engine	Project: CAST(col("Price") AS Int32) (over Double)
-select int ToString	Engine	Project: CAST(col("Id") AS StringView) (over Int32)
-select int.Parse	Engine	Project: CAST(col("Id") AS StringView) (over Int32)
+select int.Parse	Engine	Project: str_to_integer(CAST(col("Id") AS StringView), 10) (over Int32)
 select nested anonymous	Engine	Project: as_struct(col("Price"), col("Quantity")) (over Double, Int32)
-select string interpolation	Engine	Project: CAST(col("Id") AS StringView) (over Int32)
 skip last	Engine	SkipLast: the operator
 take last	Engine	Limit: counted from the end
 where Equals ignore case	Engine	Filter: fold_ordinal(col("Region")) (over StringView); Filter: fold_ordinal("NORTH") (over StringView)

@@ -103,7 +103,7 @@ public static class SqlCases
     ];
 
     /// <summary>
-    /// The edges of the managed engine's kernels, over the tables txt, num, days and units: run by Inazuma.Tests alone
+    /// The edges of the managed engine's kernels, over the tables txt, num, days, units and casts: run by Inazuma.Tests alone
     /// (the Polars backend is not held to them).
     /// </summary>
     public static TheoryData<string> Kernels =>
@@ -146,6 +146,19 @@ public static class SqlCases
         // Positions and parts.
         "SELECT s, strpos(s, 'b') AS a, instr(s, 'ö') AS b, strpos(s, '') AS c, strpos(s, 'a b') AS d, strpos(s, 'のテ') AS e, strpos(s, '.') AS f, POSITION('b a' IN s) AS g FROM txt ORDER BY s",
         "SELECT s, split_part(s, ' ', 1) AS a, split_part(s, ' ', 2) AS b, split_part(s, 'b', 9) AS c, split_part(s, 'xx', 2) AS d, split_part(s, '.', 3) AS e FROM txt ORDER BY s",
+        // Values as text: decimals with all their places, integers, truths, dates, times in every unit (the fraction of a second without zeros at its end), floating numbers.
+        "SELECT v, i, CAST(v AS VARCHAR) AS a, CAST(i AS VARCHAR) AS b, CAST(i > 0 AS VARCHAR) AS c, CAST(CAST(i AS BIGINT) * 1000000000000000001 AS VARCHAR) AS d, CAST(CAST(v AS DECIMAL(38, 20)) AS VARCHAR) AS e, i::SMALLINT::VARCHAR || '!' AS g FROM num ORDER BY v, i",
+        "SELECT f, CAST(f AS VARCHAR) AS a, CAST(CAST(f AS REAL) AS VARCHAR) AS b, CAST(f * 1e20 AS VARCHAR) AS c, CAST(f / 3 AS VARCHAR) AS d FROM num WHERE abs(f) < 1000 ORDER BY f, i",
+        "SELECT d, CAST(d AS VARCHAR) AS a, CAST(ts AS VARCHAR) AS b, CAST(d AS VARCHAR) || ' / ' || CAST(ts AS VARCHAR) AS c FROM days ORDER BY d",
+        "SELECT us, CAST(s AS VARCHAR) AS a, CAST(ms AS VARCHAR) AS b, CAST(us AS VARCHAR) AS c FROM units ORDER BY us",
+        "SELECT v, CAST(ts AS VARCHAR) AS a FROM n ORDER BY v",
+        // Text as values, null where it is none (TRY_CAST): whole numbers (also written with a point or an exponent), decimals, floating numbers, truths, dates and times.
+        "SELECT s, TRY_CAST(s AS INTEGER) AS a, TRY_CAST(s AS BIGINT) AS b, TRY_CAST(s AS SMALLINT) AS c FROM casts WHERE s IS NULL OR s NOT LIKE '%.5%' ORDER BY s",
+        "SELECT s, TRY_CAST(s AS DECIMAL(7,2)) AS a, TRY_CAST(s AS DOUBLE) AS b, TRY_CAST(s AS REAL) AS c, TRY_CAST(s AS BOOLEAN) AS d FROM casts ORDER BY s",
+        "SELECT s, TRY_CAST(s AS DATE) AS a, TRY_CAST(s AS TIMESTAMP) AS b FROM casts WHERE s IS NULL OR s NOT LIKE '%nf%' ORDER BY s", // (DuckDB has dates named infinity)
+        // CAST of text that converts, and in the branch of a CASE that only such text reaches.
+        "SELECT s, CAST(s AS INTEGER) AS a, CAST(s AS DECIMAL(9,2)) AS b, CAST(s AS DOUBLE) AS c, CAST(s AS BIGINT) + 1 AS d FROM casts WHERE s IN ('12', ' 7 ', '+5', '-3', '1e3', '00012', '1.0') ORDER BY s",
+        "SELECT s, CASE WHEN s LIKE '2024-02-29%' THEN CAST(s AS TIMESTAMP) END AS a, CASE WHEN s LIKE '2024-02-29%' OR s LIKE '0401%' THEN CAST(s AS DATE) END AS b, CASE WHEN s IN ('t', 'F', 'TRUE') THEN CAST(s AS BOOLEAN) END AS c FROM casts WHERE s <> '2024-02-30' ORDER BY s",
         // Whether every or any condition holds: over groups, a table, no rows and windows.
         "SELECT g, bool_and(k > 1) AS a, bool_or(k > 1) AS b, bool_and(o < 3) AS c, bool_or(k IS NULL) AS e FROM t GROUP BY g ORDER BY g",
         "SELECT bool_and(k > 1) AS a, bool_or(k > 1) AS b, bool_and(o < 9) AS c FROM t",

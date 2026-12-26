@@ -86,8 +86,6 @@ Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than 
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	B681F50CA841	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Unpivot lists one block per on column	3251100A3B8F	Unpivot: the operator
 Polars.NET.Linq.Conformance.Tests.SparkExpressionConformance.A struct's fields are read by name, ignoring case	97B88580C6A9	Project: Scan column 'st' of type Struct<X: Int32, y: StringView>
-Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.CheckedCast converts, and fails naming the value that does not convert	57E28C1D67C0	Project: checked_cast(col("S"), true) (over StringView, Boolean)
-Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.CheckedCast converts, and fails naming the value that does not convert	F1EFA6FA7B83	Project: checked_cast(col("S"), COALESCE((col("K") == 1L), false)) (over StringView)
 Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.DtInZone reads an instant as the zone's wall clock	B6531CA46EBF	Project: dt_in_zone(col("T")) (over Timestamp(us, UTC)); Project: dt_hour(dt_in_zone(col("T")))
 Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.ListContains matches a null item to a null element exactly when nullsEqual	8F659988A919	Project: Scan column 'Tags' of type LargeList<StringView>
 Polars.NET.Linq.Conformance.Tests.StringAndMembershipConformance.String building reads null as empty	D70EE7146528	Project: Scan column 'Tags' of type LargeList<StringView>
