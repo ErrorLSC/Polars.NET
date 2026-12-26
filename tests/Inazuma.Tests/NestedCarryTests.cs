@@ -1048,6 +1048,313 @@ public sealed class NestedCarryTests
         }
     }
 
+    /// <summary>
+    /// A group's values as a list: every row's value, nulls among them, in the order of the rows, however the threads took them and
+    /// the tables were merged; a group's list is never null, and that of no rows has no items.
+    /// </summary>
+    [Fact]
+    public void AGroupsValues_AreAListInTheOrderOfItsRows()
+    {
+        using Table table = new(new Random(61), 300, 0);
+        using Table sorted = new(new Random(62), 300, 0, sorted: true);
+        // Tables put aside after a few groups and merged by partitions; rows of a group in many morsels.
+        EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 64, RowsApart: 4, MostApart: 8), new(Threads: 4, BlockRows: 64, MorselRows: 128, RowsApart: 2)];
+        static ScalarExpr List(ScalarExpr value) => ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(value), false);
+        (string, ScalarExpr)[] lists = [("ids", List(Col("id"))), ("sels", Fn(ScalarFunction.Implode, Col("sel"), Flag(true))), ("ks", Fn(ScalarFunction.Implode, Col("k"))),
+            ("twice", List(Bin(BinaryOp.Add, Col("sel"), Col("sel")))), ("n", Fn(ScalarFunction.ListLen, List(Col("id")))), .. table.Names.Select(static name => ($"l_{name}", List(Col(name))))];
+        FSharpList<Tuple<string, ScalarExpr>> results = ListModule.OfSeq(lists.Select(static l => Tuple.Create(l.Item1, l.Item2)));
+
+        void Run(Table rows, int below, bool keyed, bool inOrder, EngineOptions[] ways)
+        {
+            LogicalPlan plan = LogicalPlan.NewGroupBy(LogicalPlan.NewFilter(rows.Scan(), Below(below)), keyed ? ListModule.OfArray([Col("k")]) : ListModule.Empty<ScalarExpr>(), results, FSharpOption<ScalarExpr>.None, inOrder);
+            List<(long Id, int? K, int Sel)> kept = [.. rows.Rows.Where(r => r.Sel < below)];
+            List<(int? Key, List<(long Id, int? K, int Sel)> Rows)> expected = keyed ? [.. kept.GroupBy(static r => r.K).Select(static g => (g.Key, g.ToList()))] : [(null, kept)];
+            foreach (EngineOptions way in ways)
+            {
+                List<int?> keys = [];
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(rows.Source)], way).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        ListArray Lists(string name)
+                        {
+                            var lists = (ListArray)batch.Column(batch.Schema.GetFieldIndex(name));
+                            Assert.Equal(0, lists.NullCount);
+                            return lists;
+                        }
+                        ListArray ids = Lists("ids"), sels = Lists("sels"), ks = Lists("ks"), twice = Lists("twice");
+                        for (int i = 0; i < batch.Length; i++)
+                        {
+                            int? key = keyed ? ((Int32Array)batch.Column(0)).GetValue(i) : null;
+                            keys.Add(key);
+                            var group = expected.Single(g => g.Key == key).Rows;
+                            int first = ids.ValueOffsets[i], count = ids.ValueOffsets[i + 1] - first;
+                            Assert.True(group.Select(static r => (long?)r.Id).SequenceEqual(Enumerable.Range(first, count).Select(j => ((Int64Array)ids.Values).GetValue(j))), $"{way}: the rows of group {key} in another order");
+                            Assert.Equal(count, Number(batch.Column(batch.Schema.GetFieldIndex("n")), i));
+                            foreach (ListArray other in (ListArray[])[sels, ks, twice]) Assert.Equal(count, other.ValueOffsets[i + 1] - other.ValueOffsets[i]);
+                            for (int j = 0; j < count; j++)
+                            {
+                                Assert.Equal(group[j].Sel, ((Int32Array)sels.Values).GetValue(sels.ValueOffsets[i] + j));
+                                Assert.Equal(group[j].K, ((Int32Array)ks.Values).GetValue(ks.ValueOffsets[i] + j));
+                                Assert.Equal(2 * group[j].Sel, ((Int32Array)twice.Values).GetValue(twice.ValueOffsets[i] + j));
+                            }
+                            for (int c = 0; c < rows.Names.Length; c++)
+                            {
+                                ListArray nested = Lists($"l_{rows.Names[c]}");
+                                Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], nested.Values.Data.DataType), $"{rows.Names[c]} came as lists of {nested.Values.Data.DataType.Name}");
+                                Assert.Equal(count, nested.ValueOffsets[i + 1] - nested.ValueOffsets[i]);
+                                for (int j = 0; j < count; j++)
+                                {
+                                    string wanted = rows.Nested[group[j].Id][c], has = NestedArrays.Render(nested.Values, nested.ValueOffsets[i] + j);
+                                    Assert.True(wanted == has, $"{way}: group {key}, row {group[j].Id}, column {rows.Names[c]}: {has}, not {wanted}");
+                                }
+                            }
+                        }
+                    }
+                }
+                if (inOrder) Assert.Equal(expected.Select(static g => g.Key), keys);
+                else Assert.Equal(expected.Select(static g => g.Key).Order(), keys.Order());
+            }
+        }
+
+        Run(table, 70, keyed: true, inOrder: false, ways);
+        Run(table, 70, keyed: true, inOrder: true, ways);
+        // By two sets of keys at once, the groups of the one made from those of the other: each value's rows, and all of them.
+        LogicalPlan sets = GroupingSets(LogicalPlan.NewFilter(table.Scan(), Below(6)), [("g", Col("sel"))], [("ids", List(Col("id"))), ("l", List(Col("n7")))], [([0], []), ([], [])], inOrder: false);
+        foreach (EngineOptions way in ways)
+        {
+            Dictionary<int, string> got = [];
+            using IBatchStream stream = CompiledQuery.Create(sets, [SourceBinding.NewTable(table.Source)], way).Execute();
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    var ids = (ListArray)batch.Column(1);
+                    var values = (ListArray)batch.Column(2);
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        long?[] rows = [.. Enumerable.Range(ids.ValueOffsets[i], ids.ValueOffsets[i + 1] - ids.ValueOffsets[i]).Select(j => ((Int64Array)ids.Values).GetValue(j))];
+                        Assert.Equal(rows.Select(id => table.Nested[id!.Value][7]), ItemsOf(values, i));
+                        got.Add(((Int32Array)batch.Column(0)).GetValue(i) ?? -1, string.Join(",", rows));
+                    }
+                }
+            }
+            Dictionary<int, string> expected = table.Rows.Where(static r => r.Sel < 6).GroupBy(static r => r.Sel).ToDictionary(static g => g.Key, static g => string.Join(",", g.Select(static r => r.Id)));
+            expected.Add(-1, string.Join(",", table.Rows.Where(static r => r.Sel < 6).Select(static r => r.Id)));
+            Assert.Equal(expected.OrderBy(static g => g.Key), got.OrderBy(static g => g.Key));
+        }
+        Run(table, 100, keyed: false, inOrder: false, ways);
+        // No rows: without keys one group, whose lists have no items.
+        Run(table, 0, keyed: false, inOrder: false, ways);
+        Run(table, 0, keyed: true, inOrder: false, ways);
+        // Rows that come group after group: the groups are made as they come.
+        Run(sorted, 80, keyed: true, inOrder: false, [.. ways, new(Threads: 2, BlockRows: 64, MorselRows: 64, GroupRows: 64, Group: true)]);
+    }
+
+    // The items of row i of a column of lists as text; null: a null list.
+    private static string[]? ItemsOf(IArrowArray lists, int i)
+    {
+        if (lists.IsNull(i)) return null;
+        var (values, first, end) = lists switch
+        {
+            ListArray x => (x.Values, x.ValueOffsets[i], x.ValueOffsets[i + 1]),
+            LargeListArray x => (x.Values, checked((int)x.ValueOffsets[i]), checked((int)x.ValueOffsets[i + 1])),
+            _ => throw new NotSupportedException(lists.Data.DataType.Name),
+        };
+        return [.. Enumerable.Range(first, end - first).Select(j => NestedArrays.Render(values, j))];
+    }
+
+    /// <summary>
+    /// A row for each item of a row's list, in the order of the rows and of the items, the row's other columns beside each; a list
+    /// without items and a null list give a row without an item, or none, as the plan says. Lists of every kind of item, behind a
+    /// filter, longer than a block, and under a limit, numbers of the rows, and a grouping that makes the lists again.
+    /// </summary>
+    [Fact]
+    public void RowsAreMadeOfTheItemsOfLists_InTheirOrder()
+    {
+        using Table table = new(new Random(63), 300, 0);
+        Dictionary<long, (RecordBatch Batch, int Row)> at = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            for (int i = 0; i < batch.Length; i++) at.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value, (batch, i));
+        }
+        int[] listed = [.. NestedArrays.Types.Index().Where(static t => t.Item is ListType or LargeListType).Select(static t => t.Index)];
+        Assert.Equal(8, listed.Length);
+
+        // What the rows kept explode into: the row and its item (null: none), in order.
+        List<(long Id, string? Item)> Exploded(int column, int below, bool emptyAsNull, bool keepNulls)
+        {
+            List<(long, string?)> rows = [];
+            foreach (var row in table.Rows.Where(r => r.Sel < below))
+            {
+                string[]? items = ItemsOf(at[row.Id].Batch.Column(3 + column), at[row.Id].Row);
+                if (items is null ? keepNulls : items.Length == 0 && emptyAsNull) rows.Add((row.Id, null));
+                foreach (string item in items ?? []) rows.Add((row.Id, item));
+            }
+            return rows;
+        }
+
+        List<(long Id, string? Item, string Carried, long? Number)> Run(LogicalPlan plan, EngineOptions way, IArrowType items)
+        {
+            List<(long, string?, string, long?)> got = [];
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    IArrowArray x = batch.Column(batch.Schema.GetFieldIndex("x"));
+                    Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(items, x.Data.DataType), $"The items came as {x.Data.DataType.Name}");
+                    int number = batch.Schema.GetFieldIndex("number");
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        got.Add((((Int64Array)batch.Column(batch.Schema.GetFieldIndex("id"))).GetValue(i)!.Value, x.IsNull(i) ? null : NestedArrays.Render(x, i),
+                            NestedArrays.Render(batch.Column(batch.Schema.GetFieldIndex("s")), i), number < 0 ? null : Number(batch.Column(number), i)));
+                    }
+                }
+            }
+            return got;
+        }
+
+        foreach (int c in listed)
+        {
+            IArrowType items = NestedArrays.Types[c] switch { ListType list => list.ValueDataType, var large => ((LargeListType)large).ValueDataType };
+            if (items is StringType) items = StringViewType.Default; // a column of strings comes out as views, whatever it was inside the lists
+            LogicalPlan rows = Project(LogicalPlan.NewFilter(table.Scan(), Below(60)), ("id", Col("id")), ("x", Col(table.Names[c])), ("s", Col("n5")));
+            foreach (var (emptyAsNull, keepNulls) in ((bool, bool)[])[(false, false), (true, false), (false, true), (true, true)])
+            {
+                List<(long Id, string? Item)> expected = Exploded(c, 60, emptyAsNull, keepNulls);
+                // A null item is a row as another: told from a row without an item by nothing, as the plan has it.
+                Assert.Contains(expected, static r => r.Item is not null);
+                LogicalPlan plan = LogicalPlan.NewExplode(rows, ListModule.OfArray(["x"]), emptyAsNull, keepNulls);
+                foreach (EngineOptions way in Ways)
+                {
+                    var got = Run(plan, way, items);
+                    Assert.True(expected.Select(static r => (r.Id, r.Item ?? "null")).SequenceEqual(got.Select(static r => (r.Id, r.Item ?? "null"))), $"{way}: column {table.Names[c]}, {emptyAsNull}, {keepNulls}: other rows");
+                    Assert.All(got, r => Assert.Equal(table.Nested[r.Id][5], r.Carried));
+                    // Some of them, and numbered: the first rows are the first.
+                    LogicalPlan some = LogicalPlan.NewLimit(LogicalPlan.NewWithRowIndex(plan, "number", FSharpOption<uint>.None), 5, 40);
+                    var first = Run(some, way, items);
+                    Assert.True(expected.Skip(5).Take(40).Select(static (r, i) => (r.Id, r.Item ?? "null", (long?)(5 + i))).SequenceEqual(first.Select(static r => (r.Id, r.Item ?? "null", r.Number))), $"{way}: column {table.Names[c]}: other first rows");
+                }
+            }
+            // The items of each row as a list again: the list it was.
+            LogicalPlan again = LogicalPlan.NewGroupBy(LogicalPlan.NewExplode(rows, ListModule.OfArray(["x"]), false, false), ListModule.OfArray([Col("id")]),
+                ListModule.OfArray([Tuple.Create("x", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("x")), false)), Tuple.Create("s", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false))]),
+                FSharpOption<ScalarExpr>.None, false);
+            Dictionary<long, string> whole = table.Rows.Where(static r => r.Sel < 60).Select(r => (r.Id, Items: ItemsOf(at[r.Id].Batch.Column(3 + c), at[r.Id].Row)))
+                .Where(static r => r.Items is { Length: > 0 }).ToDictionary(static r => r.Id, static r => string.Join("|", r.Items!));
+            foreach (EngineOptions way in Ways)
+            {
+                Dictionary<long, string> got = [];
+                using IBatchStream stream = CompiledQuery.Create(again, [SourceBinding.NewTable(table.Source)], way).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        for (int i = 0; i < batch.Length; i++) got.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value, string.Join("|", ItemsOf(batch.Column(1), i)!));
+                    }
+                }
+                Assert.Equal(whole.OrderBy(static r => r.Key), got.OrderBy(static r => r.Key));
+            }
+        }
+    }
+
+    /// <summary>Lists longer than a block go on over several, each row's columns beside every item; rows under a limit stop the lists where it ends.</summary>
+    [Fact]
+    public void ListsLongerThanABlock_GiveTheirItemsOverSeveral()
+    {
+        int[] lengths = [0, -1, 300, 1, 130, 0, 64, -1, 5, 63, 65, 128, 2];
+        var ids = new Int64Array.Builder();
+        var xs = new ListArray.Builder(Int64Type.Default);
+        var values = (Int64Array.Builder)xs.ValueBuilder;
+        List<(long Id, long? Item)> expected = [];
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            ids.Append(i);
+            if (lengths[i] < 0)
+            {
+                xs.AppendNull();
+                expected.Add((i, null));
+                continue;
+            }
+            xs.Append();
+            for (int j = 0; j < lengths[i]; j++)
+            {
+                long? item = j % 7 == 3 ? null : i * 1000 + j;
+                _ = item is { } value ? values.Append(value) : values.AppendNull();
+                expected.Add((i, item));
+            }
+        }
+        Schema schema = new([new Field("id", Int64Type.Default, true), new Field("xs", new ListType(Int64Type.Default), true)], null);
+        using RecordBatch batch = new(schema, [ids.Build(), xs.Build()], lengths.Length);
+        MemoryBatchSource source = new("rows", schema, [batch]);
+        LogicalPlan plan = LogicalPlan.NewExplode(LogicalPlan.NewScan(LogicalPlanSource.NewSlot(0), source.Schema), ListModule.OfArray(["xs"]), false, true);
+        foreach (EngineOptions way in (EngineOptions[])[new(Threads: 1, BlockRows: 64), new(Threads: 3, BlockRows: 64, MorselRows: 64), new(Threads: 2)])
+        {
+            foreach (int take in (int[])[int.MaxValue, 70, 0, 365])
+            {
+                List<(long, long?)> got = [];
+                using IBatchStream stream = CompiledQuery.Create(take == int.MaxValue ? plan : LogicalPlan.NewLimit(plan, 0, (uint)take), [SourceBinding.NewTable(source)], way).Execute();
+                while (stream.ReadNextRecordBatch() is { } rows)
+                {
+                    using (rows)
+                    {
+                        for (int i = 0; i < rows.Length; i++) got.Add((((Int64Array)rows.Column(0)).GetValue(i)!.Value, ((Int64Array)rows.Column(1)).GetValue(i)));
+                    }
+                }
+                Assert.Equal(expected.Take(take), got);
+            }
+        }
+    }
+
+    /// <summary>A null list read as one without items (what a subquery's list over no rows is), and a list without items written out: never null, the other lists as they were.</summary>
+    [Fact]
+    public void ANullList_IsReadAsOneWithoutItems()
+    {
+        using Table table = new(new Random(64), 300, 0);
+        int[] listed = [.. NestedArrays.Types.Index().Where(static t => t.Item is ListType or LargeListType).Select(static t => t.Index)];
+        static ScalarExpr None(IArrowType items) => Lit(LiteralValue.NewEmptyList(LogicalType.NewArrow(items)));
+        static IArrowType Items(IArrowType lists) => lists switch { ListType list => list.ValueDataType, var large => ((LargeListType)large).ValueDataType };
+        LogicalPlan plan = Project(LogicalPlan.NewFilter(table.Scan(), Below(70)),
+            [("id", Col("id")), ("none", None(Int64Type.Default)), ("items", Fn(ScalarFunction.ListLen, None(StringType.Default))),
+                .. listed.Select(c => ($"x{c}", Fn(ScalarFunction.FillNull, Col(table.Names[c]), None(Items(NestedArrays.Types[c]))))),
+                .. listed.Select(c => ($"c{c}", Fn(ScalarFunction.ListLen, ScalarExpr.NewCoalesce(ListModule.OfArray([Col(table.Names[c]), None(Items(NestedArrays.Types[c]))])))))]);
+        Dictionary<long, (RecordBatch Batch, int Row)> at = [];
+        foreach (RecordBatch batch in table.Batches)
+        {
+            for (int i = 0; i < batch.Length; i++) at.Add(((Int64Array)batch.Column(0)).GetValue(i)!.Value, (batch, i));
+        }
+        foreach (EngineOptions way in Ways)
+        {
+            int rows = 0, nulls = 0;
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            while (stream.ReadNextRecordBatch() is { } batch)
+            {
+                using (batch)
+                {
+                    IArrowArray Column(string name) => batch.Column(batch.Schema.GetFieldIndex(name));
+                    for (int i = 0; i < batch.Length; i++, rows++)
+                    {
+                        long id = ((Int64Array)Column("id")).GetValue(i)!.Value;
+                        Assert.Empty(ItemsOf(Column("none"), i)!);
+                        Assert.Equal(0, Number(Column("items"), i));
+                        foreach (int c in listed)
+                        {
+                            string[]? was = ItemsOf(at[id].Batch.Column(3 + c), at[id].Row);
+                            nulls += was is null ? 1 : 0;
+                            Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], Column($"x{c}").Data.DataType), $"{table.Names[c]} came as {Column($"x{c}").Data.DataType.Name}");
+                            Assert.Equal(was ?? [], ItemsOf(Column($"x{c}"), i));
+                            Assert.Equal((was ?? []).Length, Number(Column($"c{c}"), i));
+                        }
+                    }
+                }
+            }
+            Assert.Equal(table.Rows.Count(static r => r.Sel < 70), rows);
+            Assert.True(nulls > 20, "Few null lists: the test reads none as empty.");
+        }
+    }
+
     /// <summary>What the engine does not do with nested values yet is refused when the query is made, by name: never a fault while it runs.</summary>
     [Fact]
     public void NestedValuesUnderFunctionsNotDoneYet_AreRefusedByName()
@@ -1090,6 +1397,13 @@ public sealed class NestedCarryTests
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByName, Col("n5"), Lit(LiteralValue.NewString("none")))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.StructFieldByIndex, Col("n5"), Int(3))))),
             ("Project: ", Project(table.Scan(), ("c", Fn(ScalarFunction.AsStruct, ScalarExpr.NewAlias(Col("k"), "a"), ScalarExpr.NewAlias(Col("sel"), "a"))))),
+            // A group's list of some of its rows, or of each value once; of the rows of a window; rows made of the items of two columns, of what is no list.
+            ("GroupBy: implode(", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", Fn(ScalarFunction.Implode, Fn(ScalarFunction.Filter, Col("id"), Below(5)), Flag(true)))]), FSharpOption<ScalarExpr>.None, false)),
+            ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), true))]), FSharpOption<ScalarExpr>.None, false)),
+            ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(Col("id")), false), [Col("k")])))),
+            ("Explode: of 2 columns", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["n0", "n1"]), false, false)),
+            ("Explode: column 'n4'", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["n4"]), false, false)),
+            ("Explode: column 'sel'", LogicalPlan.NewExplode(table.Scan(), ListModule.OfArray(["sel"]), false, false)),
             // Lists of other items, maps of other values: other types, however alike their names.
             ("Union: column 'x'", LogicalPlan.NewUnion(Project(table.Scan(), ("x", n)), Project(table.Scan(), ("x", Col("n3"))), true)),
             ("Union: column 'x'", LogicalPlan.NewUnion(Project(table.Scan(), ("x", Col("n9"))), Project(table.Scan(), ("x", n)), true)),

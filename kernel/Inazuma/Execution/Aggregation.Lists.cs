@@ -1,0 +1,387 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Inazuma.Binding;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Buffers;
+
+namespace Kaminari.Inazuma.Execution;
+
+// The values of a group as a list.
+internal sealed unsafe partial class AggregateTable
+{
+    /// <summary>
+    /// Every value of an input in each group, nulls among them, as a list in the order of the rows (<see cref="AggKind.List"/>). The
+    /// values are kept as they come, of whatever a block holds, each with its group and its place in the order of all rows: threads
+    /// take the rows of a group in any order, and tables are merged in any. Once a group has all its rows its values are put in the
+    /// order of their places and the lists are made (<see cref="Pick"/>): one batch of a column of lists, read as any other.
+    /// Until then the values only grow, as those of a median do (<see cref="HeldValues"/>).
+    /// </summary>
+    private sealed class Listed(int input, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
+    {
+        private readonly Schema _values = new([new Field("item", item, true)], null);
+        private readonly Schema _made = new([new Field("list", new ListType(item), true)], null);
+        private readonly List<RecordBatch> _pieces = []; // the values, one piece behind another, but for those still being appended
+        private readonly object _gate = new();
+        private BlockAppender? _open;
+        private NativeArray<int> _groupOf = new(); // of each value, where there are keys
+        private NativeArray<Int128> _places = new(); // of each value: where its row is among all
+        private int _length;
+        private bool _sealed; // the values lie group after group, each group's in the order of their rows, in one piece
+        private bool _picked;
+        private long _bytes; // of the pieces
+        private RecordBatch? _lists; // the lists of the groups, once they are made
+        private ArrowBlocks? _read;
+        private List<(int At, RecordBatch Lists)>? _parts; // the lists of the parts of a table put together, until they are one batch
+
+        /// <summary>The rows of values that go from one batch to another at a time.</summary>
+        private const int Step = 4096;
+
+        public override int Count => _length;
+
+        public override bool IsSealed => _sealed;
+
+        /// <summary>The bytes of the values in pieces and of the lists made (those still being appended are counted once they are a piece).</summary>
+        public override long BytesUsed => _bytes + (_lists is { } lists ? ArrowSizes.AboutBytes(lists) : 0);
+
+        public override int Of(AggKind kind) => 0;
+
+        public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        {
+            if (rows == 0) return;
+            Room(rows);
+            (_open ??= new(_values)).Append([block], rows, scratch, share: false);
+            if (keyed)
+            {
+                Span<int> groupOf = _groupOf.AsSpan(_length, rows);
+                if (groups != null) new ReadOnlySpan<int>(groups, rows).CopyTo(groupOf);
+                else groupOf.Fill(only);
+            }
+            Span<Int128> placed = _places.AsSpan(_length, rows);
+            if (places != null) new ReadOnlySpan<Int128>(places, rows).CopyTo(placed);
+            else
+            {
+                for (int i = 0; i < rows; i++) placed[i] = first + i;
+            }
+            _length += rows;
+        }
+
+        // Room for so many values more.
+        private void Room(int more)
+        {
+            long needed = (long)_length + more;
+            if (needed <= _places.Capacity && (!keyed || needed <= _groupOf.Capacity)) return;
+            if (needed > System.Array.MaxLength) throw new NotSupportedException($"{needed} values at once are more than a query holds: {ExactExpressions.Text(shown)}");
+            _places.Grow((int)needed, _length);
+            if (keyed) _groupOf.Grow((int)needed, _length);
+            HeldValues.Check(shown, needed);
+        }
+
+        // The values being appended as a piece: what others read is whole then.
+        private void Close()
+        {
+            lock (_gate)
+            {
+                if (_open is not { Rows: > 0 } open) return;
+                _pieces.Add(open.Take());
+                _bytes += ArrowSizes.AboutBytes(_pieces[^1]);
+            }
+        }
+
+        public override void Merge(Collected other, ReadOnlySpan<int> groups, int first)
+        {
+            var from = (Listed)other;
+            var (start, end) = from.IsKeyed && from._sealed ? (from.FirstOf(first), from.FirstOf(first + groups.Length)) : (0, from._length);
+            int count = end - start;
+            if (count == 0) return;
+            Room(count);
+            from.Close();
+            _open ??= new(_values);
+            // The values of the rows from `start` to `end`, piece by piece: read here alone, so several may take from one part at a time.
+            using (ArrowBlocks read = new())
+            using (BlockScratch scratch = new())
+            {
+                int before = 0;
+                foreach (RecordBatch piece in from._pieces)
+                {
+                    int low = Math.Max(start, before) - before, high = Math.Min(end, before + piece.Length) - before;
+                    before += piece.Length;
+                    if (low >= high) continue;
+                    read.Open([piece.Column(0)], views: true);
+                    for (int at = low; at < high; at += Step)
+                    {
+                        scratch.Reset();
+                        int length = Math.Min(Step, high - at);
+                        _open.Append([read.Block(0, at, length, scratch)], length, scratch, share: false);
+                    }
+                }
+            }
+            from._places.AsSpan(start, count).CopyTo(_places.AsSpan(_length, count));
+            if (keyed)
+            {
+                Span<int> ours = _groupOf.AsSpan(_length, count);
+                if (!from.IsKeyed) ours.Fill(groups[0]);
+                else
+                {
+                    ReadOnlySpan<int> theirs = from._groupOf.AsSpan(start, count);
+                    for (int i = 0; i < count; i++) ours[i] = groups[theirs[i] - first];
+                }
+            }
+            _length += count;
+        }
+
+        private bool IsKeyed => keyed;
+
+        // The first value of a group or of one behind it, of values that lie group after group.
+        private int FirstOf(int group)
+        {
+            int low = 0, high = _length;
+            while (low < high)
+            {
+                int middle = (int)(((uint)low + (uint)high) >> 1);
+                if (_groupOf.At(middle) < group) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        }
+
+        // All the values as one piece; null: there is none.
+        private RecordBatch? Whole()
+        {
+            Close();
+            if (_pieces.Count == 0) return null;
+            if (_pieces.Count > 1)
+            {
+                RecordBatch all = ArrowConcat.Concatenate(_pieces, 1);
+                foreach (RecordBatch piece in _pieces) piece.Dispose();
+                _pieces.Clear();
+                _pieces.Add(all);
+                _bytes = ArrowSizes.AboutBytes(all);
+            }
+            return _pieces[0];
+        }
+
+        /// <summary>
+        /// Where each value goes for them to lie group after group (the groups in <paramref name="order"/>, or, without one, as they are
+        /// numbered: <paramref name="count"/> of them), each group's in the order of their rows: the values to take, one after another.
+        /// The groups and places are put so; null: the values lie so already.
+        /// </summary>
+        private NativeArray<int>? Arrange(ReadOnlySpan<int> order, int count)
+        {
+            int length = _length;
+            ReadOnlySpan<Int128> places = _places.AsSpan(0, length);
+            NativeArray<int> taken = new(Math.Max(1, length));
+            try
+            {
+                Span<int> rows = taken.AsSpan(0, length);
+                using NativeArray<int> starts = new(count + 1), renumbered = new(Math.Max(1, count));
+                Span<int> next = starts.AsSpan(0, count + 1), now = renumbered.AsSpan(0, count);
+                next.Clear(); // counted up
+                for (int g = 0; g < count; g++) now[order.IsEmpty ? g : order[g]] = g;
+                if (!keyed)
+                {
+                    for (int v = 0; v < length; v++) rows[v] = v;
+                    next[0] = length;
+                }
+                else
+                {
+                    ReadOnlySpan<int> groupOf = _groupOf.AsSpan(0, length);
+                    foreach (int group in groupOf) next[now[group] + 1]++;
+                    for (int g = 0; g < count; g++) next[g + 1] += next[g];
+                    for (int v = 0; v < length; v++) rows[next[now[groupOf[v]]]++] = v;
+                }
+                // Each group's values by their places, where they did not come so: `next` has the end of each group now.
+                using NativeArray<Int128> keys = new(1);
+                bool moved = false;
+                for (int g = 0, start = 0; g < count; start = next[g++])
+                {
+                    Span<int> own = rows[start..next[g]];
+                    bool ascending = true;
+                    for (int v = 1; v < own.Length && ascending; v++) ascending = places[own[v - 1]] < places[own[v]];
+                    if (ascending) continue;
+                    keys.Grow(own.Length, 0);
+                    Span<Int128> by = keys.AsSpan(0, own.Length);
+                    for (int v = 0; v < own.Length; v++) by[v] = places[own[v]];
+                    by.Sort(own);
+                }
+                for (int v = 0; v < length && !moved; v++) moved = rows[v] != v;
+                // The groups under their new numbers, and the places, as the values will lie.
+                if (keyed && (moved || !order.IsEmpty))
+                {
+                    NativeArray<int> groups = new(Math.Max(1, length));
+                    for (int v = 0; v < length; v++) groups.At(v) = now[_groupOf.At(rows[v])];
+                    _groupOf.Dispose();
+                    _groupOf = groups;
+                }
+                if (!moved)
+                {
+                    taken.Dispose();
+                    return null;
+                }
+                _places.Reorder(rows);
+                return taken;
+            }
+            catch
+            {
+                taken.Dispose();
+                throw;
+            }
+        }
+
+        public override void Seal(ReadOnlySpan<int> order)
+        {
+            RecordBatch? values = Whole();
+            using NativeArray<int>? taken = Arrange(order, order.Length);
+            if (taken is not null && values is not null)
+            {
+                _pieces[0] = ArrowTake.Take(values, taken.AsSpan(0, _length), shareViewData: false);
+                _bytes = ArrowSizes.AboutBytes(_pieces[0]);
+                values.Dispose();
+            }
+            _sealed = true;
+        }
+
+        public override void Pick(int count)
+        {
+            if (_picked)
+            {
+                Together();
+                return;
+            }
+            _picked = true;
+            RecordBatch? values = Whole();
+            using NativeArray<int>? taken = Arrange([], count);
+            _sealed = true;
+            using NativeArray<int> ends = new(count + 1);
+            Span<int> offsets = ends.AsSpan(0, count + 1);
+            offsets.Clear();
+            if (!keyed) offsets[1..].Fill(_length); // one group (none: a table yet without its one group)
+            else
+            {
+                foreach (int group in _groupOf.AsSpan(0, _length)) offsets[group + 1]++;
+                for (int g = 0; g < count; g++) offsets[g + 1] += offsets[g];
+            }
+            using (ArrowBlocks read = new())
+            using (BlockScratch scratch = new())
+            {
+                ColumnBlock items = ColumnBlock.Nulls(0);
+                if (values is not null)
+                {
+                    read.Open([values.Column(0)], views: true);
+                    items = read.Block(0, 0, _length, scratch);
+                    if (taken is not null) items = BlockKernels.Take(items, taken.Pointer, _length, nullRows: false, scratch);
+                }
+                _lists = Made(new ColumnBlock { Storage = StorageType.List, Values = ends.Pointer, Length = count, Entries = &items }, scratch);
+            }
+            Settle();
+        }
+
+        // A batch of the lists of a block.
+        private RecordBatch Made(ColumnBlock lists, BlockScratch scratch)
+        {
+            using BlockAppender made = new(_made);
+            made.Append([lists], lists.Length, scratch, share: false);
+            return made.Take();
+        }
+
+        public override void Reserve(int count)
+        {
+            _parts = [];
+            _picked = true;
+        }
+
+        public override void Put(Collected part, int count, int at)
+        {
+            var from = (Listed)part;
+            from.Pick(count);
+            RecordBatch lists = from._lists!;
+            from._lists = null;
+            lock (_gate) _parts!.Add((at, lists));
+        }
+
+        // The lists of the parts as one batch, in the order of their groups.
+        private void Together()
+        {
+            if (_parts is not { Count: > 0 } parts) return;
+            RecordBatch[] lists = [.. parts.OrderBy(static p => p.At).Select(static p => p.Lists)];
+            _parts = null;
+            try
+            {
+                _lists = lists.Length == 1 ? lists[0] : ArrowConcat.Concatenate(lists, 1);
+            }
+            finally
+            {
+                if (lists.Length > 1 || _lists is null)
+                {
+                    foreach (RecordBatch part in lists) part.Dispose();
+                }
+            }
+        }
+
+        // The lists as blocks.
+        private ArrowBlocks Lists()
+        {
+            if (_read is { } read) return read;
+            lock (_gate)
+            {
+                if (_read is null)
+                {
+                    ArrowBlocks opened = new();
+                    opened.Open([_lists!.Column(0)], views: true);
+                    _read = opened;
+                }
+                return _read;
+            }
+        }
+
+        public override void Reorder(ReadOnlySpan<int> order)
+        {
+            if (!_picked) return; // (before that the values were put in the order: `Seal`)
+            Together();
+            using BlockScratch scratch = new();
+            RecordBatch reordered;
+            fixed (int* rows = order)
+            {
+                ColumnBlock lists = Lists().Block(0, 0, _lists!.Length, scratch);
+                reordered = Made(BlockKernels.Take(lists, rows, order.Length, nullRows: false, scratch), scratch);
+            }
+            _read!.Dispose();
+            _read = null;
+            _lists.Dispose();
+            _lists = reordered;
+        }
+
+        public override ColumnBlock Read(int pick, int start, int length, BlockScratch scratch)
+        {
+            if (!_picked || _lists is null) throw new InvalidOperationException("A group's list is read once its groups are settled.");
+            return Lists().Block(0, start, length, scratch);
+        }
+
+        public override void Clear()
+        {
+            Settle();
+            _read?.Dispose();
+            _read = null;
+            _lists?.Dispose();
+            _lists = null;
+            foreach (var (_, lists) in _parts ?? []) lists.Dispose();
+            _parts = null;
+            (_sealed, _picked) = (false, false);
+        }
+
+        public override void Settle()
+        {
+            _open?.Dispose();
+            _open = null;
+            foreach (RecordBatch piece in _pieces) piece.Dispose();
+            _pieces.Clear();
+            _bytes = 0;
+            _groupOf.Dispose();
+            _places.Dispose();
+            _length = 0;
+        }
+
+        public override void Dispose() => Clear();
+    }
+}

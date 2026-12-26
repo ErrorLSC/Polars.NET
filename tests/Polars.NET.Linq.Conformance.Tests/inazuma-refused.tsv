@@ -73,18 +73,14 @@ Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by com
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join partitions by computed keys	78C13DC024DE	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join without AllowEq skips equal keys and by keys partition the match	3FE25518370F	JoinAsOf: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.AsOf join without AllowEq skips equal keys and by keys partition the match	78C13DC024DE	JoinAsOf: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode lists elements in order and handles empty and null lists by its flags	01A0BD0FAFB3	Explode: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode lists elements in order and handles empty and null lists by its flags	FC70AAB7A86B	Explode: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	2B7BB8B0B90B	Explode: the operator
-Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	8039BE73C262	Explode: the operator
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	2B7BB8B0B90B	Explode: of 2 columns at once
+Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Explode of several columns pairs elements and fails on unequal lengths	8039BE73C262	Explode: of 2 columns at once
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	3649860561AF	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	405F6F2EDF9E	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	60000265FC98	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.SkipLast of more rows than there are leaves none, and row numbers start anywhere	B681F50CA841	SkipLast: the operator
 Polars.NET.Linq.Conformance.Tests.ReshapeConformance.Unpivot lists one block per on column	3251100A3B8F	Unpivot: the operator
 Polars.NET.Linq.Conformance.Tests.SparkFunctionConformance.DtInZone reads an instant as the zone's wall clock	B6531CA46EBF	Project: dt_in_zone(col("T")) (over Timestamp(us, UTC)); Project: dt_hour(dt_in_zone(col("T")))
-Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	BAC9ED7981D0	GroupBy: List(col("Day")) (over Int64)
-Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	EF402527DC7C	GroupBy: List(col("Day")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Operators over several rows run for each outer row's rows apart	3A89755865F1	Reverse: the operator
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Operators over several rows run for each outer row's rows apart	71AD5ADFA786	Reverse: the operator
 Polars.NET.Linq.Conformance.Tests.TextCastConformance.Text casts to dates, timestamps and times by the ISO forms	0460C94750F3	Project: str_iso_temporal(col("S")) (over StringView)

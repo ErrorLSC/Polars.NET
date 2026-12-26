@@ -58,6 +58,17 @@ public static partial class Shapes
         OfLists("list Union", static b => b.Select(static x => x.Counts.Union(SomeCounts).ToArray())),
         OfLists("list Except", static b => b.Select(static x => x.Counts.Except(SomeCounts).ToArray())),
         OfLists("list SequenceEqual", static b => b.Where(static x => x.Counts.SequenceEqual(x.Counts)).Select(static x => x.Id)),
+        // Step 6: rows made of the items, and lists made of the rows of a group.
+        OfLists("list SelectMany", static b => b.SelectMany(static x => x.Counts)),
+        OfLists("list SelectMany texts", static b => b.Where(static x => x.Id % 2 == 0).SelectMany(static x => x.Names)),
+        OfLists("list SelectMany nullable", static b => b.Where(static x => x.Scores != null).SelectMany(static x => x.Scores!)),
+        OfLists("list SelectMany with row", static b => b.SelectMany(static x => x.Units, static (x, unit) => new { x.Id, unit, x.Names })),
+        OfLists("list SelectMany Where", static b => b.SelectMany(static x => x.Counts.Where(static v => v > 0))),
+        OfLists("list SelectMany Select", static b => b.SelectMany(static x => x.Units.Select(static v => v * 2))),
+        OfLists("list SelectMany Take", static b => b.SelectMany(static x => x.Counts).Take(40)),
+        OfLists("list SelectMany grouped", static b => b.SelectMany(static x => x.Counts, static (x, count) => new { x.Id, count }).GroupBy(static r => r.count % 3).Select(static g => new { g.Key, N = g.Count(), S = g.Sum(static r => r.Id) }), false),
+        OfLists("list group lists", static b => b.GroupBy(static x => x.Id % 4).Select(static g => new { g.Key, Lengths = g.Select(static x => x.Counts.Length).ToArray(), Lists = g.Select(static x => x.Names).ToArray() }), false),
+        OfLists("list SelectMany and back", static b => b.SelectMany(static x => x.Counts, static (x, count) => new { x.Id, count }).GroupBy(static r => r.Id).Select(static g => new { g.Key, Counts = g.Select(static r => r.count).ToArray() }), false),
         // Step 7: an expression of each item.
         OfLists("list Any predicate", static b => b.Where(static x => x.Counts.Any(static v => v > 10)).Select(static x => x.Id)),
         OfLists("list All predicate", static b => b.Where(static x => x.Counts.All(static v => v > -10)).Select(static x => x.Id)),

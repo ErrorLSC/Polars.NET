@@ -64,6 +64,9 @@ internal sealed partial class PlanBinder
         /// <summary>The join it ends in, if it does: the end of the build side's stage, and the rest of it but for the numbers known later.</summary>
         public (Draft Build, JoinProbe Join)? Probe { get; set; }
 
+        /// <summary>The lists it ends in, if it does: the next pipeline takes a row for each item.</summary>
+        public ExplodeEnd? Explode { get; set; }
+
         /// <summary>Its steps that keep rows by a join, with the end of the build side's stage.</summary>
         public List<(JoinStep Step, Draft Build)> Kept { get; } = [];
 
@@ -87,8 +90,9 @@ internal sealed partial class PlanBinder
         /// <param name="output">The registers.</param>
         /// <param name="reads">The stage it reads, by number, or -1.</param>
         /// <param name="probe">The join it ends in.</param>
-        public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
-            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder }, Expressions.StorageOf, Sink is not null);
+        /// <param name="explode">The lists it ends in.</param>
+        public Pipeline Pipeline(int[] output, int reads, JoinProbe? probe, ExplodeEnd? explode) => Execution.Pipeline.Pruned(new(Source, reads, Inputs.Length == 0, -1, [.. Columns], [.. Expressions.Steps], output,
+            [.. Expressions.Literals], Expressions.Registers, Expressions.Predicates, [.. Limits], Joins, Part, probe) { Filter = Filter, InOrder = InOrder, Explode = explode }, Expressions.StorageOf, Sink is not null);
     }
 
     /// <summary>The rows of a plan node: the pipeline that gives them, and their columns there.</summary>
@@ -199,6 +203,7 @@ internal sealed partial class PlanBinder
         {
             int[] output;
             JoinProbe? probe = null;
+            ExplodeEnd? explode = null;
             if (next.TryGetValue(draft, out Draft? taker))
             {
                 // A join's build side gives the columns behind its own.
@@ -210,6 +215,8 @@ internal sealed partial class PlanBinder
                     read[build].UnionWith(built);
                     probe = join with { Table = ends.IndexOf(build), Built = built };
                 }
+                // The item of each row comes behind the row's columns, where it is read.
+                if (draft.Explode is { } exploded) explode = exploded with { Items = taken.Contains(draft.Given.Length) };
             }
             else
             {
@@ -217,7 +224,7 @@ internal sealed partial class PlanBinder
                 output = sinks[draft]?.Inputs ?? result;
             }
             foreach (var (step, build) in draft.Kept) step.Table = ends.IndexOf(build);
-            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe);
+            Pipeline pipeline = draft.Pipeline(output, draft.Reads is null ? -1 : ends.IndexOf(draft.Reads), probe, explode);
             if (draft.Merge is { } merge) pipeline = pipeline with { Entry = Merged(merge, pipeline) };
             if (draft.Grouped is { } grouped) pipeline = pipeline with { Entry = Grouped(grouped, pipeline) };
             if (draft.Reads is not null) read[draft.Reads].UnionWith(pipeline.Columns.Select(static c => c.Ordinal).Where(static o => o != SourceColumn.RowNumber));
@@ -283,7 +290,7 @@ internal sealed partial class PlanBinder
     }
 
     // Strings and binaries come out as views, whatever layout the source had.
-    private static IArrowType ResultType(IArrowType type) => type switch
+    internal static IArrowType ResultType(IArrowType type) => type switch
     {
         StringType => StringViewType.Default,
         BinaryType => BinaryViewType.Default,
@@ -380,6 +387,9 @@ internal sealed partial class PlanBinder
                 input.Draft.Columns.Add(new(SourceColumn.RowNumber, numbered.name, UInt32Type.Default, register, numbered.offset?.Value ?? 0));
                 return input with { Scope = new([(numbered.name, register, null), .. input.Scope.Columns]) };
             }
+
+            case LogicalPlan.Explode explode:
+                return Node(explode.input) is { } lists ? Explode(explode, lists) : null;
 
             case LogicalPlan.Project project:
             {
@@ -556,6 +566,41 @@ internal sealed partial class PlanBinder
         rows.Expressions.Steps.Add(step);
         rows.Draft.Limits.Add(step.Start);
         return rows;
+    }
+
+    /// <summary>
+    /// A row for each item of the lists of a column, the item in the column's place and the row's other columns beside it: the pipeline
+    /// ends in the lists, and the next one takes the rows, in the order of the rows and of the items.
+    /// </summary>
+    private Bound? Explode(LogicalPlan.Explode explode, Bound input)
+    {
+        if (explode.columns.Length != 1)
+        {
+            _unsupported.Add($"Explode: of {explode.columns.Length} columns at once");
+            return null;
+        }
+        string name = explode.columns.Head;
+        int lists = input.Scope.Find(name);
+        IArrowType? item = lists == ExpressionBinder.None ? null : input.Expressions.TypeOf(lists) switch
+        {
+            ListType list => list.ValueDataType,
+            LargeListType list => list.ValueDataType,
+            NullType none => none,
+            _ => null,
+        };
+        if (item is null)
+        {
+            _unsupported.Add(lists == ExpressionBinder.None ? $"Explode: {input.Scope.WhyNot(name) ?? $"no column '{name}'"}" : $"Explode: column '{name}' of {input.Expressions.TypeOf(lists).Name} values, which are no lists");
+            return null;
+        }
+        Bound others = input with { Scope = new([.. input.Scope.Columns.Where(c => c.Name != name)]) };
+        input.Draft.Given = Carried(others);
+        input.Draft.Explode = new(lists, explode.emptyAsNull, explode.keepNulls, Items: true);
+        Draft exploded = new(_unsupported) { Inputs = [input.Draft] };
+        Bound carried = Moved(others, exploded);
+        int items = exploded.Read(exploded.Expressions.Column(name, item));
+        Queue<(string Name, int Register, string? WhyNot)> rest = new(carried.Scope.Columns);
+        return new(exploded, new([.. input.Scope.Columns.Select(c => c.Name == name ? (name, items, null) : rest.Dequeue())]));
     }
 
     /// <summary>
@@ -929,7 +974,7 @@ internal sealed partial class PlanBinder
             {
                 if (literal.value is LiteralValue.Null) return new(type, StorageType.Null, null);
                 ExpressionBinder alone = new([]);
-                if (alone.Bind(literal, new([]), node) is var register and not ExpressionBinder.None && ValueTypes.Same(alone.TypeOf(register), type)) return alone.Literals.Single();
+                if (alone.Bind(literal, new([]), node) is var register and not ExpressionBinder.None && ValueTypes.Same(alone.TypeOf(register), type) && alone.Literals is [var only]) return only; // (a list without items is no stored literal)
             }
             string part = $"{node}: the column '{name}', which is not a literal of one type in each level";
             if (!_unsupported.Contains(part)) _unsupported.Add(part);
@@ -969,6 +1014,14 @@ internal sealed partial class PlanBinder
                     }
                     return ScalarExpr.NewColumn(AggregateName(known));
                 }
+                // A list of the group's values written as a function over them: the same aggregate.
+                case ScalarExpr.Function { func.IsImplode: true } listed when Listed(listed) is { } list:
+                    return Map(list);
+                // (A list of some of the group's rows, of them in another order or each once: not built.)
+                case ScalarExpr.Function { func.IsImplode: true }:
+                    Refuse(e);
+                    supported = false;
+                    return e;
                 case ScalarExpr.Function { func.IsNUnique: true, args: [var values], returnType: var type }:
                 {
                     ScalarExpr count = Map(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(values), true));
@@ -1001,7 +1054,18 @@ internal sealed partial class PlanBinder
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
 
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
-    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || Listed(e) is not null || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+
+    /// <summary>
+    /// The aggregate that <c>Implode</c> over a value of each row is (SEMANTICS.md, "A group's values as a list"): <see cref="AggKind.List"/> of it, whether
+    /// the order is asked for or not. Null for another expression, and for one over rows left out, put in order or made distinct first.
+    /// </summary>
+    private static ScalarExpr.Aggregation? Listed(ScalarExpr e) =>
+        e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed && IsOfARow(listed.args.Head)
+            ? (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(listed.args.Head), false) : null;
+
+    // Whether an expression has one value for each row, read from that row alone.
+    private static bool IsOfARow(ScalarExpr e) => !ReadsOtherRows(e) && !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).All(IsOfARow);
 
     private Bound Sort(SortOrder[] orderings, Bound input)
     {
@@ -1082,7 +1146,6 @@ internal sealed partial class PlanBinder
     {
         LogicalPlan.JoinAsOf => "JoinAsOf",
         LogicalPlan.Lateral => "Lateral",
-        LogicalPlan.Explode => "Explode",
         LogicalPlan.Unpivot => "Unpivot",
         LogicalPlan.Reverse or { IsReverse: true } => "Reverse",
         LogicalPlan.SkipLast => "SkipLast",

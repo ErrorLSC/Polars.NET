@@ -28,6 +28,14 @@ internal sealed unsafe record Literal(IArrowType Type, StorageType Storage, byte
 }
 
 /// <summary>
+/// Where a pipeline ends in a column of lists (<see cref="LogicalPlan.Explode"/>), those of the register <paramref name="Lists"/>: the next
+/// one takes, for each item of a row's list, the row's columns and, behind them, the item (where it reads it: <paramref name="Items"/>).
+/// A list without items gives one row without an item where <paramref name="EmptyAsNull"/>, a null list where <paramref name="KeepNulls"/>,
+/// else none.
+/// </summary>
+internal sealed record ExplodeEnd(int Lists, bool EmptyAsNull, bool KeepNulls, bool Items);
+
+/// <summary>
 /// A column a pipeline reads: its place among those of the source, the stage or the pipelines before it, its type, and the
 /// register it goes to. <see cref="RowNumber"/> as the place: the numbers of the input's rows, from <paramref name="First"/> on.
 /// </summary>
@@ -67,6 +75,9 @@ internal sealed record Pipeline(
     /// <summary>What its rows come from where that is stages of its own, run as the rows are asked for: a join that merges two inputs in the order of its keys (<see cref="MergeJoin"/>), a grouping of rows that come group after group (<see cref="GroupedInput"/>); else null.</summary>
     public StageEntry? Entry { get; init; }
 
+    /// <summary>The lists it ends in, each row going on once for each item of its own; null: the rows go on as they are, or by a join (<see cref="Probe"/>).</summary>
+    public ExplodeEnd? Explode { get; init; }
+
     /// <summary>The columns a source gives, in the order it is asked for them: the numbers of its rows are none of them.</summary>
     public IEnumerable<SourceColumn> Given => Columns.Where(static c => c.Ordinal != SourceColumn.RowNumber);
 
@@ -74,7 +85,7 @@ internal sealed record Pipeline(
     public int GivenAt(int register) => Given.Index().First(c => c.Item.Register == register).Index;
 
     /// <summary>Whether it leaves some rows out.</summary>
-    public bool Selects => Probe is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
+    public bool Selects => Probe is not null || Explode is not null || Part != BuildRows.All || Steps.Any(static s => s is SelectingStep);
 
     /// <summary>Whether it reads the one row of an aggregation and checks a count there: that is done whenever the plan runs, also when no one gets to see the row.</summary>
     public bool ChecksOneRow { get; init; }
@@ -92,7 +103,7 @@ internal sealed record Pipeline(
     /// </summary>
     public static Pipeline Pruned(Pipeline whole, Func<int, StorageType> storageOf, bool gathers)
     {
-        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? []];
+        HashSet<int> live = [.. whole.Output, .. whole.Probe?.Keys ?? [], .. whole.Explode is { } exploded ? (int[])[exploded.Lists] : []];
         List<Step> steps = [];
         NextUse next = NextUse.Result;
         PredicateProgram[] filters = []; // those that come before anything else is computed

@@ -34,6 +34,9 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
 
     /// <summary>Whether it is picked from all the values of a group in their order (a median, a quantile): they are kept until the group has all its rows.</summary>
     public bool Collects => Kind.IsMedian || Kind.IsQuantile;
+
+    /// <summary>Whether it is the values of a group as a list, in the order of the rows, nulls among them: kept as those are, with the place of each.</summary>
+    public bool Lists => Kind.IsList;
 }
 
 /// <summary>
@@ -57,7 +60,7 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public bool InOrder => inOrder && (keys.Length > 0 || IsLevel);
 
     /// <summary>Whether the places of the rows are needed: for that, or to find a first or a last one.</summary>
-    public bool ReadsOrder => InOrder || aggregates.Where((a, i) => a.Picks && Reads(i)).Any();
+    public bool ReadsOrder => InOrder || aggregates.Where((a, i) => (a.Picks || a.Lists) && Reads(i)).Any();
 
     public override int[] Inputs => _inputs ??=
         [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).Select(static a => a.Input)).Distinct()];
@@ -82,7 +85,7 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
 /// as rows any number may read. Groups are numbered as they appear; the first row of each is known too where their order is
 /// asked for, and they are put in it at the end.
 /// </summary>
-internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
+internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlocks
 {
     private readonly AggregateSink _sink;
     private readonly int[] _keyInputs; // where each key and
@@ -120,7 +123,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _keyTypes = [.. sink.Keys.Select(static k => k.Type)];
         _inputs = [.. sink.Aggregates.Select((a, i) => a.Input >= 0 && sink.Reads(i) ? sink.Inputs.IndexOf(a.Input) : -1)];
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
-        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads).Any())];
+        _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i]))];
         _groups = groups;
@@ -137,10 +140,14 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             _distincts.Add(new(input, aggregate.InputType));
             return _distincts.Count - 1;
         }
-        if (aggregate.Collects)
+        if (aggregate.Collects || aggregate.Lists)
         {
-            Collected? values = _collected.Find(c => c.Input == input);
-            if (values is null) _collected.Add(values = ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
+            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists);
+            if (values is null)
+            {
+                _collected.Add(values = aggregate.Lists ? new Listed(input, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
+                    : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
+            }
             _quantiles.Add((values, values.Of(kind)));
             return _quantiles.Count - 1;
         }
@@ -338,7 +345,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         _deviations.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
         foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], groups, only, length, scratch);
-        foreach (Collected collected in _collected) collected.Add(columns[collected.Input], groups, only, length, scratch);
+        foreach (Collected collected in _collected) collected.Add(columns[collected.Input], groups, only, length, _row, places, scratch);
         foreach (Picked picked in _picked) Pick(picked, columns, groups, only, length, known, places, scratch);
         _row += length;
     }
@@ -721,7 +728,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
     int IPartialGathering.Rows => Math.Max(Math.Max(_count, _distincts.Count == 0 ? 0 : _distincts.Max(static d => d.Pairs)), _collected.Count == 0 ? 0 : _collected.Max(static c => c.Count));
 
     public long Held => Math.Max(((IPartialGathering)this).Rows,
-        ((_groups?.TextBytes ?? 0) + _values.Sum(static v => (long)v.BytesUsed) + _extremes.Sum(static e => e.BytesUsed) + _distincts.Sum(static d => d.BytesUsed)) / IPartialGathering.BytesOfARow);
+        ((_groups?.TextBytes ?? 0) + _values.Sum(static v => (long)v.BytesUsed) + _extremes.Sum(static e => e.BytesUsed) + _distincts.Sum(static d => d.BytesUsed) + _collected.Sum(static c => c.BytesUsed)) / IPartialGathering.BytesOfARow);
 
     int IRowBlocks.Rows => _count;
 
@@ -745,7 +752,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         }
         if (aggregate.Picks) return _values[_states[number]].Read(start, length, scratch);
         if (aggregate.Spreads) return _deviations.Read(_states[number], start, length, kind, scratch);
-        ColumnBlock block = aggregate.Collects ? _quantiles[_states[number]].Values.Read(_quantiles[_states[number]].Pick, start, length)
+        ColumnBlock block = aggregate.Collects || aggregate.Lists ? _quantiles[_states[number]].Values.Read(_quantiles[_states[number]].Pick, start, length, scratch)
             : kind.IsMean ? Means(_states[number], start, rows, nulls, scratch)
             : !kind.IsSum && !kind.IsSumOrNull ? _extremes[_states[number]].Read(start, length, scratch)
             : aggregate.InputType switch
@@ -762,7 +769,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
                     _ => _longs.Read<long>(_states[number], start, length, scratch),
                 },
             };
-        if (kind.IsSum) return block;
+        if (kind.IsSum || kind.IsList) return block; // (a list of no values is one without items)
         // Null over no values.
         Span<ulong> valid = scratch.RentMask(length);
         valid.Clear();
@@ -1214,13 +1221,17 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         /// <summary>The values held.</summary>
         public abstract int Count { get; }
 
+        /// <summary>The bytes it holds beside a number for each value, about: of the values of a group's list (a median's are numbers).</summary>
+        public virtual long BytesUsed => 0;
+
         /// <summary>Whether the values lie group after group: those of some groups can be taken without the others.</summary>
         public abstract bool IsSealed { get; }
 
         /// <summary>The number of the pick an aggregate is, a new one when no other asked for the same.</summary>
         public abstract int Of(AggKind kind);
 
-        public abstract void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch);
+        /// <summary>Takes the values of a block's rows; their places in the order of all are <paramref name="places"/>, or, without those, from <paramref name="first"/> on.</summary>
+        public abstract void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch);
 
         /// <summary>Takes in the values of the groups of <paramref name="other"/> from <paramref name="first"/> on: all, or some of one that is sealed.</summary>
         public abstract void Merge(Collected other, ReadOnlySpan<int> groups, int first);
@@ -1240,7 +1251,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
         /// <summary>The picks in another order; before they are made, the values were put in it (<see cref="Seal"/>).</summary>
         public abstract void Reorder(ReadOnlySpan<int> order);
 
-        public abstract ColumnBlock Read(int pick, int start, int length);
+        public abstract ColumnBlock Read(int pick, int start, int length, BlockScratch scratch);
 
         public abstract void Clear();
 
@@ -1307,7 +1318,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             return _picks.Count - 1;
         }
 
-        public override void Add(in ColumnBlock block, int* groups, int only, int rows, BlockScratch scratch)
+        public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
             if (rows == 0 || block.Storage == StorageType.Null) return;
             int words = Masks.Words(rows);
@@ -1484,7 +1495,7 @@ internal sealed unsafe class AggregateTable : IPartialGathering, IRowBlocks
             }
         }
 
-        public override ColumnBlock Read(int pick, int start, int length)
+        public override ColumnBlock Read(int pick, int start, int length, BlockScratch scratch)
         {
             if (!_picked) throw new InvalidOperationException("A median is read once its groups are settled.");
             return _picks[pick].Between ? ColumnBlock.Flat(StorageTypes.Of<double>(), _picks[pick].Doubles.Pointer + start, null, length)

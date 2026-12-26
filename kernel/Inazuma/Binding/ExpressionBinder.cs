@@ -363,6 +363,18 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private int Coalesce(ScalarExpr.Coalesce e, string node)
     {
+        // A list, or one without items where there is none: the lists as they lie, their nulls aside.
+        if (e.exprs is [var lists, ScalarExpr.Literal { value: LiteralValue.EmptyList }])
+        {
+            int from = Bind(lists, node);
+            if (from == None) return None;
+            if (TypeOf(from) is ListType or LargeListType)
+            {
+                int made = Add(TypeOf(from), e, Under([from]));
+                Steps.Add(new ListOrEmptyStep(made, from));
+                return made;
+            }
+        }
         int[] values = [.. e.exprs.Select(x => Bind(x, node))];
         if (values.Length == 0 || values.Contains(None)) return None;
         IArrowType? type = TypeOf(values[0]);
@@ -393,6 +405,13 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
 
     private int Literal(LiteralValue value, ScalarExpr shown, string node)
     {
+        // A list without items: of whatever a list holds.
+        if (value is LiteralValue.EmptyList { element: LogicalType.Arrow { arrowType: var item } } && new ListType(PlanBinder.ResultType(item)) is var empty && StorageTypes.Carried(empty) is not null)
+        {
+            int made = Add(empty, shown, null);
+            Steps.Add(new ListOrEmptyStep(made, None));
+            return made;
+        }
         // (A null of lists, maps or structs is a literal too: blocks hold such values, and a null one has none to store.)
         if (value.DataType is not LogicalType.Arrow { arrowType: var type } || StorageTypes.TryOf(type) is null && !(value is LiteralValue.Null && StorageTypes.Carried(type) is not null)) return None;
         byte[]? bytes = null;

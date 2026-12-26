@@ -2,6 +2,7 @@ using Apache.Arrow.Types;
 using Kaminari.Inazuma.Execution;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
+using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
 using Microsoft.FSharp.Core;
 
@@ -26,7 +27,9 @@ internal sealed partial class ExpressionBinder
         bool distinct = e.isDistinct && !(e.kind.IsMin || e.kind.IsMax || e.kind.IsMinNanLargest || e.kind.IsMaxNanLargest);
         ScalarExpr over = ScalarExpr.NewAggregation(e.kind, input == None ? FSharpOption<ScalarExpr>.None : FSharpOption<ScalarExpr>.Some(Name(input)), distinct);
         IArrowType from = input == None ? NullType.Default : TypeOf(input);
-        if (distinct && !(e.kind.IsCount && StorageTypes.TryOf(from) is not null) || !Aggregates(e.kind, from) || TypeOf(over) is not { } type)
+        // A group's list is of the values as the blocks hold them (strings as views), whatever the plan says its items are.
+        IArrowType? type = !e.kind.IsList ? TypeOf(over) : StorageTypes.Carried(from) is null ? null : new ListType(PlanBinder.ResultType(ValueTypes.ValueType(from)));
+        if (distinct && !(e.kind.IsCount && StorageTypes.TryOf(from) is not null) || !Aggregates(e.kind, from) || type is null)
         {
             if (whole is null) Refuse(over, node);
             else Note($"{node}: {ExactExpressions.Text(whole)}");
@@ -39,6 +42,8 @@ internal sealed partial class ExpressionBinder
     {
         // Nothing of lists, maps and structs yet: not their count either, which reads their blocks as values.
         if (kind.IsLen || kind.IsCount) return kind.IsLen || StorageTypes.TryOf(type) is not null;
+        // The values of a group as a list: whatever a block holds.
+        if (kind.IsList) return StorageTypes.Carried(type) is not null;
         bool isNumber = type is IntegerType or HalfFloatType or FloatType or DoubleType;
         if (kind.IsMean || kind.IsStd || kind.IsVar || kind.IsMedian) return isNumber;
         // The value a fraction of the way through the others: between two of them, of doubles, or one of them (the other ways to pick are not the engine's).

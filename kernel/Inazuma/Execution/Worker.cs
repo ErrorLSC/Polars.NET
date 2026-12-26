@@ -142,6 +142,11 @@ internal sealed unsafe class Worker : IDisposable
             Join(probe, _all[_pipeline.Next]);
             return;
         }
+        if (_pipeline.Explode is { } explode)
+        {
+            Explode(explode, _all[_pipeline.Next]);
+            return;
+        }
         if (_pipeline.Next >= 0)
         {
             _all[_pipeline.Next].Run(Gather(_pipeline.Output), Length, _selection, Kept);
@@ -258,6 +263,26 @@ internal sealed unsafe class Worker : IDisposable
             next.Run(Joined(probe, build, carried, right, pairs, pairs - nulls, _pairs), pairs, null, pairs);
             pairs = nulls = 0;
             return !_all.IsOver(_pipeline.Next);
+        }
+    }
+
+    // Each row kept as often as its list has items (once without one, where a list without items gives a row), a block of them at a time:
+    // its columns, then the item.
+    private void Explode(ExplodeEnd end, Worker next)
+    {
+        ColumnBlock lists = Registers[end.Lists];
+        int* rows = Scratch.RentPointer<int>(_options.BlockRows), items = Scratch.RentPointer<int>(_options.BlockRows);
+        for (int row = 0, item = 0; row < Length;)
+        {
+            int count = ListBlocks.Exploded(lists, Wanted, end.EmptyAsNull, end.KeepNulls, ref row, ref item, rows, items, _options.BlockRows, out bool nulls);
+            if (count == 0) continue;
+            _pairs ??= new();
+            _pairs.Reset();
+            Span<ColumnBlock> given = _pairs.Rent<ColumnBlock>(_pipeline.Output.Length + (end.Items ? 1 : 0));
+            for (int c = 0; c < _pipeline.Output.Length; c++) given[c] = BlockKernels.Take(Registers[_pipeline.Output[c]], rows, count, false, _pairs);
+            if (end.Items) given[^1] = lists.Storage == StorageType.Null ? ColumnBlock.Nulls(count) : BlockKernels.Take(lists.Items, items, count, nullRows: nulls, _pairs);
+            next.Run(given, count, null, count);
+            if (_all.IsOver(_pipeline.Next)) return;
         }
     }
 

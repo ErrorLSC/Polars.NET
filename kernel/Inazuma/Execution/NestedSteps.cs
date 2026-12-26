@@ -104,6 +104,16 @@ internal sealed unsafe class ListSliceStep(int target, int lists, int offset, in
     }
 }
 
+/// <summary>The lists of a register with one without items in place of each null one (-1: no register, a list without items on every row).</summary>
+internal sealed class ListOrEmptyStep(int target, int lists) : Step
+{
+    public override IEnumerable<int> Reads => lists < 0 ? [] : [lists];
+
+    public override int Writes => target;
+
+    public override void Run(Worker worker) => worker.Registers[target] = ListBlocks.OrEmpty(lists < 0 ? ColumnBlock.Nulls(worker.Length) : worker.Registers[lists], worker.Scratch);
+}
+
 /// <summary>The items of each list the other way around.</summary>
 internal sealed class ListReverseStep(int target, int lists) : NestedStep1(target, lists)
 {

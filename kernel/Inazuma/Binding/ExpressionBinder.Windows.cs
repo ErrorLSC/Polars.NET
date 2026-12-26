@@ -27,6 +27,8 @@ internal sealed partial class ExpressionBinder
             // How many rows have a value that all have is how many there are.
             if (aggregation is { kind.IsCount: true, isDistinct: false } && IsValue(over.Value)) aggregation = Len();
             if (Aggregate(aggregation, scope, node, whole) is not { } aggregate) return null;
+            // (A window's rows as a list would be one for every row of it: not built.)
+            if (aggregate.Lists) return Refused();
             WindowFunction reads = new(WindowKind.Aggregate, aggregate) { Span = span, Reversed = reversed, Frame = distances };
             // All the values of a partition are counted once, or put in order, as a grouping's are: not those of a frame, row after row.
             return (aggregate.Distinct || aggregate.Collects) && !reads.OfWhole ? Refused() : reads;
