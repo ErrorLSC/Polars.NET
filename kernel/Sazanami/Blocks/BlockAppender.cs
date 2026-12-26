@@ -27,7 +27,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     /// <exception cref="ArgumentException">A column is of a type no block holds.</exception>
     public BlockAppender(Schema schema)
     {
-        foreach (Field field in schema.FieldsList) _ = StorageTypes.Of(field.DataType);
+        foreach (Field field in schema.FieldsList) _ = StorageTypes.Carried(field.DataType) ?? StorageTypes.Of(field.DataType);
         _schema = schema;
         if (schema.FieldsList.Count > 0) _rows = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
         _columns = [.. _rows?.Children.Select(Column.For) ?? []];
@@ -42,7 +42,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, BlockScratch scratch, bool share = true)
     {
         Check(columns, length);
-        for (int c = 0; c < columns.Length; c++) _columns[c].Append(BlockKernels.Flatten(columns[c], _columns[c].Storage, scratch), share);
+        for (int c = 0; c < columns.Length; c++) _columns[c].AppendAll(columns[c], scratch, share);
         End(length);
     }
 
@@ -50,12 +50,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     public void Append(ReadOnlySpan<ColumnBlock> columns, int length, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share = true)
     {
         Check(columns, length);
-        for (int c = 0; c < columns.Length; c++)
-        {
-            ref readonly ColumnBlock block = ref columns[c];
-            if (block.Encoding == BlockEncoding.Flat && block.Storage == _columns[c].Storage && _columns[c].AppendKept(block, keep, kept, scratch, share)) continue;
-            _columns[c].Append(BlockKernels.Flatten(BlockKernels.Compact(block, keep, kept, scratch), _columns[c].Storage, scratch), share);
-        }
+        for (int c = 0; c < columns.Length; c++) _columns[c].AppendAllKept(columns[c], keep, kept, scratch, share);
         End(kept);
     }
 
@@ -112,8 +107,21 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
     {
         public StorageType Storage { get; } = storage;
 
-        /// <summary>Appends the rows of a flat block of <see cref="Storage"/>; <paramref name="share"/>: they may hold the memory of those they come from.</summary>
-        public abstract void Append(in ColumnBlock block, bool share);
+        /// <summary>
+        /// Appends the rows of a flat block of <see cref="Storage"/> (of lists or structs also a block of nulls);
+        /// <paramref name="share"/>: they may hold the memory of those they come from.
+        /// </summary>
+        public abstract void Append(in ColumnBlock block, BlockScratch scratch, bool share);
+
+        /// <summary>Appends the rows of a block of any encoding.</summary>
+        public void AppendAll(in ColumnBlock block, BlockScratch scratch, bool share) => Append(BlockKernels.Flatten(block, Storage, scratch), scratch, share);
+
+        /// <summary>Appends of the rows of a block of any encoding the <paramref name="kept"/> that <paramref name="keep"/> has the bits of, copied once where the column can.</summary>
+        public void AppendAllKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
+        {
+            if (block.Encoding == BlockEncoding.Flat && block.Storage == Storage && AppendKept(block, keep, kept, scratch, share)) return;
+            AppendAll(BlockKernels.Compact(block, keep, kept, scratch), scratch, share);
+        }
 
         /// <summary>Appends some rows of such a block straight from it; false when the column takes them compacted only.</summary>
         public virtual bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share) => false;
@@ -125,6 +133,8 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
             NativeBinaryViewBuilder views => new Views(views),
             NativeBinaryBuilder binary => new Bytes<NativeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
             NativeFixedSizeBinaryBuilder binary => new Bytes<NativeFixedSizeBinaryBuilder>(binary, static (b, value) => b.Append(value)),
+            NativeListBuilder lists => new Lists(lists),
+            NativeStructBuilder structs => new Structs(structs),
             _ => ValueTypes.Visit<FixedFactory, Column>(builder.Type, new(builder)),
         };
 
@@ -140,7 +150,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Nulls(NativeNullBuilder builder) : Column(StorageType.Null)
     {
-        public override void Append(in ColumnBlock block, bool share)
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             for (int i = 0; i < block.Length; i++) builder.AppendNull();
         }
@@ -148,7 +158,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Bits(NativeBooleanBuilder builder) : Column(StorageType.Bit)
     {
-        public override void Append(in ColumnBlock block, bool share)
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             ReadOnlySpan<byte> bits = MemoryMarshal.AsBytes(block.Bits);
             if (block.Valid == null) builder.AppendBits(bits, 0, block.Length);
@@ -158,7 +168,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Fixed<T>(NativeFixedWidthBuilder<T> builder) : Column(StorageTypes.Of<T>()) where T : unmanaged
     {
-        public override void Append(in ColumnBlock block, bool share) =>
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share) =>
             block.As<T>().CopyTo(block.Valid == null ? builder.AppendSlots(block.Length) : builder.AppendUninitializedSlots(Mask(block)));
 
         public override bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
@@ -176,7 +186,7 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
 
     private sealed class Views(NativeBinaryViewBuilder builder) : Column(StorageType.Views)
     {
-        public override void Append(in ColumnBlock block, bool share) =>
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share) =>
             builder.AppendViews(block.As<Int128>(), block.Valid == null ? default : Mask(block), block.DataBuffers, share);
 
         public override bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
@@ -186,11 +196,69 @@ internal sealed unsafe class BlockAppender : ISelectingBlockSink, IDisposable
         }
     }
 
+    private sealed class Lists(NativeListBuilder builder) : Column(StorageType.List)
+    {
+        private readonly Column _items = For(builder.Values);
+
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
+        {
+            if (block.Storage == StorageType.Null)
+            {
+                for (int i = 0; i < block.Length; i++) builder.AppendNull();
+                return;
+            }
+            int* offsets = (int*)block.Values;
+            Span<int> lengths = scratch.Rent<int>(block.Length);
+            for (int i = 0; i < lengths.Length; i++) lengths[i] = offsets[i + 1] - offsets[i];
+            _items.AppendAll(block.Items, scratch, share);
+            builder.AppendLists(lengths, block.Valid == null ? default : Mask(block));
+        }
+
+        // The items of the rows kept straight from where they lie: copied once.
+        public override bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
+        {
+            int* offsets = scratch.RentPointer<int>(kept + 1);
+            int items = ((int*)block.Values)[block.Length] - ((int*)block.Values)[0];
+            int taken = BlockKernels.KeptItems((int*)block.Values, block.Length, keep, offsets, out ulong* itemsKept, scratch);
+            Span<int> lengths = scratch.Rent<int>(kept);
+            for (int i = 0; i < lengths.Length; i++) lengths[i] = offsets[i + 1] - offsets[i];
+            _items.AppendAllKept(block.Items, new ReadOnlySpan<ulong>(itemsKept, Masks.Words(items)), taken, scratch, share);
+            builder.AppendLists(lengths, Mask(block, keep, kept, scratch));
+            return true;
+        }
+    }
+
+    private sealed class Structs(NativeStructBuilder builder) : Column(StorageType.Struct)
+    {
+        private readonly Column[] _fields = [.. builder.Children.Select(For)];
+
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
+        {
+            if (block.Storage == StorageType.Null)
+            {
+                for (int i = 0; i < block.Length; i++) builder.AppendNull();
+                return;
+            }
+            for (int f = 0; f < _fields.Length; f++) _fields[f].AppendAll(block.Field(f), scratch, share);
+            if (block.Valid == null) builder.EndStructs(block.Length);
+            else builder.EndStructs(Mask(block));
+        }
+
+        public override bool AppendKept(in ColumnBlock block, ReadOnlySpan<ulong> keep, int kept, BlockScratch scratch, bool share)
+        {
+            for (int f = 0; f < _fields.Length; f++) _fields[f].AppendAllKept(block.Field(f), keep, kept, scratch, share);
+            SlotMask valid = Mask(block, keep, kept, scratch);
+            if (valid.IsEmpty) builder.EndStructs(kept);
+            else builder.EndStructs(valid);
+            return true;
+        }
+    }
+
     private delegate void AppendBytes<in TBuilder>(TBuilder builder, ReadOnlySpan<byte> value);
 
     private sealed class Bytes<TBuilder>(TBuilder builder, AppendBytes<TBuilder> append) : Column(StorageType.Views) where TBuilder : NativeColumnBuilder
     {
-        public override void Append(in ColumnBlock block, bool share)
+        public override void Append(in ColumnBlock block, BlockScratch scratch, bool share)
         {
             ReadOnlySpan<ulong> valid = block.ValidWords;
             for (int i = 0; i < block.Length; i++)

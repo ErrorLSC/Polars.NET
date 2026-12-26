@@ -15,11 +15,14 @@ internal static unsafe partial class BlockKernels
     /// <summary>
     /// The rows of <paramref name="block"/> as a flat block of <paramref name="storage"/> (its own, or any for a block of
     /// nulls): itself when it is one; a constant repeated; a dictionary looked up. Null rows hold a zero where they are written.
+    /// Nulls asked for as lists or structs stay the block of nulls they are.
     /// </summary>
     public static ColumnBlock Flatten(in ColumnBlock block, StorageType storage, BlockScratch scratch)
     {
         if (block.Storage != storage && block.Storage != StorageType.Null) throw new ArgumentException($"A block of {block.Storage} values is not one of {storage} values.");
         if (block.Storage == storage && (block.Encoding == BlockEncoding.Flat || storage == StorageType.Null)) return block;
+        // Lists and structs are flat as they are; one whose rows are all null stays a block of nulls (no one knows its items here).
+        if (StorageTypes.IsNested(storage)) return block.Storage == StorageType.Null ? block : throw Unsupported(storage);
         int length = block.Length, words = Masks.Words(length);
         ulong* valid = scratch.RentPointer<ulong>(words);
         var validWords = new Span<ulong>(valid, words);
@@ -202,6 +205,7 @@ internal static unsafe partial class BlockKernels
         if (kept == block.Length || block.Encoding == BlockEncoding.Constant || block.Storage == StorageType.Null) return result;
         int length = block.Length;
         keep = keep[..Masks.Words(length)];
+        if (StorageTypes.IsNested(block.Storage)) return CompactNested(block, keep, kept, scratch);
         result.Valid = CompactValid(block, keep, kept, scratch);
         result.Values = block.Encoding == BlockEncoding.Dictionary ? Values<uint>(block.Values, keep, length, kept, scratch)
             : block.Storage == StorageType.Bit ? Bits(block.Bits, keep, length, kept, scratch, out _)

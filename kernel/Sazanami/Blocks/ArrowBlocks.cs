@@ -41,11 +41,13 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
         public int BufferCount;
         public ColumnBlock* Entries;
         public long EntriesId;
+        public Column* Children; // a list's items, a struct's fields
+        public int ChildCount;
     }
 
     private static long s_dictionaries;
 
-    /// <summary>Reads the columns of <paramref name="arrays"/>, each of a type <see cref="StorageTypes.TryOf"/> knows (or a dictionary of one).</summary>
+    /// <summary>Reads the columns of <paramref name="arrays"/>, each of a type <see cref="StorageTypes.Carried"/> knows (or a dictionary of one <see cref="StorageTypes.TryOf"/> knows).</summary>
     /// <param name="arrays">The columns.</param>
     /// <param name="views">Whether strings and binaries of every layout are given as views (<see cref="StorageType.Views"/>); otherwise as they are.</param>
     /// <param name="reads">The columns that will be read, when not all are: the others may be of any type.</param>
@@ -77,7 +79,7 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
             column.ValidityBytes = data.Buffers[0].Length;
         }
         long end = (long)data.Offset + data.Length;
-        column.Storage = StorageTypes.Of(data.DataType);
+        column.Storage = StorageTypes.Carried(data.DataType) ?? StorageTypes.Of(data.DataType);
         if (data.DataType is DictionaryType type)
         {
             column.Encoding = BlockEncoding.Dictionary;
@@ -112,11 +114,42 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
                 column.Width = ((FixedSizeBinaryType)data.DataType).ByteWidth;
                 Fixed(column.Width);
                 break;
+            case StorageType.List:
+            {
+                Children();
+                // An array without rows may come without offsets. The offsets are checked once, here: every mover trusts them.
+                if (data.Length == 0) break;
+                Values((end + 1) * sizeof(int));
+                var offsets = new ReadOnlySpan<int>((int*)column.Values + data.Offset, data.Length + 1);
+                int before = offsets[0];
+                bool ordered = before >= 0;
+                foreach (int offset in offsets)
+                {
+                    ordered &= offset >= before;
+                    before = offset;
+                }
+                if (!ordered || before > column.Children[0].Length) throw new ArgumentException($"A {data.DataType.Name} array whose offsets go down or past its {column.Children[0].Length} items.");
+                break;
+            }
+            case StorageType.Struct:
+                Children();
+                for (int c = 0; c < column.ChildCount; c++)
+                {
+                    if (column.Children[c].Length < end) throw new ArgumentException($"A struct array of {data.Length} rows from {data.Offset} whose field {c} has {column.Children[c].Length}.");
+                }
+                break;
             default:
                 Fixed(StorageTypes.Size(column.Storage));
                 break;
         }
         return column;
+
+        void Children()
+        {
+            column.ChildCount = data.Children.Length;
+            column.Children = _batch.RentPointer<Column>(column.ChildCount);
+            for (int c = 0; c < column.ChildCount; c++) column.Children[c] = Read(data.Children[c]);
+        }
 
         void Fixed(int size) => Values(end * size);
 
@@ -232,6 +265,22 @@ internal sealed unsafe class ArrowBlocks : IRowBlocks
                 break;
             case StorageType.FixedBytes:
                 block.Values = column.Values + first * column.Width;
+                break;
+            case StorageType.List:
+            {
+                // The items from the first row's first on: no more of them than the rows have (their validity is read for these alone).
+                int* offsets;
+                if (column.Values != null) offsets = (int*)column.Values + first;
+                else *(offsets = scratch.RentPointer<int>(1)) = 0;
+                block.Values = offsets;
+                block.Entries = scratch.RentPointer<ColumnBlock>(1);
+                *block.Entries = Cut(column.Children[0], offsets[0], offsets[length] - offsets[0], scratch, views);
+                break;
+            }
+            case StorageType.Struct:
+                block.Width = column.ChildCount;
+                block.Entries = scratch.RentPointer<ColumnBlock>(column.ChildCount);
+                for (int c = 0; c < column.ChildCount; c++) block.Entries[c] = Cut(column.Children[c], checked((int)first), length, scratch, views);
                 break;
             default:
                 block.Values = column.Values + first * StorageTypes.Size(column.Storage);

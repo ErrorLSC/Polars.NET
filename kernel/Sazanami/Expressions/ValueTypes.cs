@@ -39,6 +39,8 @@ internal static class ValueTypes
         (DurationType x, DurationType y) => x.Unit == y.Unit,
         (Decimal128Type x, Decimal128Type y) => x.Scale == y.Scale,
         (FixedSizeBinaryType x, FixedSizeBinaryType y) => x.ByteWidth == y.ByteWidth,
+        // Lists, maps and structs by what they are made of, all the way down.
+        (NestedType x, NestedType y) => Arrow.TypeSystem.ArrowTypes.SameType(x, y),
         var (x, y) => x.TypeId == y.TypeId,
     };
 

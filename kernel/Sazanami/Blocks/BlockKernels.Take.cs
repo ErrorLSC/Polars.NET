@@ -21,7 +21,7 @@ internal static unsafe partial class BlockKernels
             if (!nullRows || block.Valid != null && (block.Valid[0] & 1) == 0) return result;
             return Take(Flatten(OneRow(block), block.Storage, scratch), Zeros(rows, count, scratch), count, nullRows, scratch);
         }
-        if (block.Length == 0) return Flatten(ColumnBlock.Nulls(count), block.Storage, scratch); // each row is null
+        if (block.Length == 0) return Flatten(ColumnBlock.Nulls(count), block.Storage, scratch); // each row is null (of lists or structs: a block of nulls)
         int* safe = rows;
         if (block.Valid != null || nullRows)
         {
@@ -34,6 +34,7 @@ internal static unsafe partial class BlockKernels
                 for (int i = 0; i < count; i++) safe[i] = Math.Max(rows[i], 0);
             }
         }
+        if (StorageTypes.IsNested(block.Storage)) return TakeNested(block, rows, count, nullRows, result, scratch);
         if (block.Storage == StorageType.Bit && block.Encoding == BlockEncoding.Flat)
         {
             ulong* bits = scratch.RentPointer<ulong>(Masks.Words(count));

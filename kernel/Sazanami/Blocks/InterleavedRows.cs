@@ -62,6 +62,7 @@ internal sealed unsafe class InterleavedRows : IDisposable
         {
             if (storage == StorageType.Null) continue;
             if (storage == StorageType.FixedBytes) return false; // their views lie in the columns' own memory
+            if (StorageTypes.IsNested(storage)) return false; // lists and structs are not rows of one width: taken from their batch
             values++;
             width += SizeOf(storage);
         }

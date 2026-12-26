@@ -1,0 +1,134 @@
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace Polars.TestSupport;
+
+/// <summary>Arrays of lists, maps and structs with random values and nulls at every level, and their rows as text.</summary>
+public static class NestedArrays
+{
+    private static readonly IArrowType Point = new StructType([new Field("x", DoubleType.Default, true), new Field("tags", new ListType(Int32Type.Default), true)]);
+
+    public static readonly IArrowType[] Types =
+    [
+        new ListType(Int64Type.Default),
+        new ListType(StringType.Default),
+        new ListType(StringViewType.Default),
+        new ListType(BooleanType.Default),
+        new MapType(StringType.Default, Int32Type.Default),
+        new StructType([new Field("p", BooleanType.Default, true), new Field("q", StringViewType.Default, true), new Field("r", Int16Type.Default, true)]),
+        new ListType(Point),
+        new ListType(new ListType(StringType.Default)),
+        new StructType([new Field("m", new MapType(Int64Type.Default, Point), true), new Field("n", NullType.Default, true)]),
+    ];
+
+    private static ArrowBuffer Validity(Random random, int length, out int nulls)
+    {
+        var bits = new byte[(length + 7) / 8];
+        nulls = 0;
+        bool none = random.Next(3) == 0;
+        for (int i = 0; i < length; i++)
+        {
+            if (none || random.Next(5) != 0) bits[i >> 3] |= (byte)(1 << (i & 7));
+            else nulls++;
+        }
+        return nulls == 0 && random.Next(2) == 0 ? ArrowBuffer.Empty : new ArrowBuffer(bits);
+    }
+
+    /// <summary>An array of <paramref name="type"/> with random values and nulls at every level (a map's keys are never null).</summary>
+    public static IArrowArray Make(Random random, IArrowType type, int length, bool nulls = true)
+    {
+        switch (type)
+        {
+            case NullType:
+                return new NullArray(length);
+            case BooleanType:
+            {
+                var b = new BooleanArray.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append(random.Next(2) == 0);
+                return b.Build();
+            }
+            case Int16Type:
+            {
+                var b = new Int16Array.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append((short)random.Next(-50, 50));
+                return b.Build();
+            }
+            case Int32Type:
+            {
+                var b = new Int32Array.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append(random.Next(1000));
+                return b.Build();
+            }
+            case Int64Type:
+            {
+                var b = new Int64Array.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append(random.NextInt64(1L << 40));
+                return b.Build();
+            }
+            case DoubleType:
+            {
+                var b = new DoubleArray.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append(random.Next(100) / 4.0);
+                return b.Build();
+            }
+            case StringType:
+            {
+                var b = new StringArray.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append(Text(random));
+                return b.Build();
+            }
+            case StringViewType:
+            {
+                var b = new StringViewArray.Builder();
+                for (int i = 0; i < length; i++) _ = nulls && random.Next(6) == 0 ? b.AppendNull() : b.Append(Text(random));
+                return b.Build();
+            }
+            case StructType fields:
+            {
+                IArrowArray[] children = [.. fields.Fields.Select(f => Make(random, f.DataType, length, nulls))];
+                ArrowBuffer validity = nulls ? Validity(random, length, out int missing) : Validity(new Random(0), 0, out missing);
+                return new StructArray(fields, length, children, validity, missing);
+            }
+            case MapType or ListType:
+            {
+                var offsets = new int[length + 1];
+                for (int i = 0; i < length; i++) offsets[i + 1] = offsets[i] + (random.Next(4) == 0 ? 0 : random.Next(5));
+                ArrowBuffer validity = nulls ? Validity(random, length, out int missing) : Validity(new Random(0), 0, out missing);
+                ArrayData items;
+                if (type is MapType map)
+                {
+                    // Entries are never null, nor their keys.
+                    IArrowArray keys = Make(random, map.KeyField.DataType, offsets[length], nulls: false), values = Make(random, map.ValueField.DataType, offsets[length]);
+                    items = new ArrayData(map.KeyValueType, offsets[length], 0, 0, [ArrowBuffer.Empty], [keys.Data, values.Data]);
+                }
+                else items = Make(random, ((ListType)type).ValueDataType, offsets[length]).Data;
+                return ArrowArrayFactory.BuildArray(new ArrayData(type, length, missing, 0, [validity, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray())], [items]));
+            }
+            default:
+                throw new NotSupportedException(type.Name);
+        }
+
+        static string Text(Random random) => random.Next(3) == 0 ? "a text longer than what a view holds, no. " + random.Next(50) : "t" + random.Next(50);
+    }
+
+    /// <summary>A row of an array as text.</summary>
+    public static string Render(IArrowArray array, int i)
+    {
+        if (array.IsNull(i)) return "null";
+        return array switch
+        {
+            StructArray s => "{" + string.Join(",", s.Fields.Select(f => Render(f, i))) + "}",
+            MapArray m => "{" + string.Join(",", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(j => $"{Render(m.Keys, j)}:{Render(m.Values, j)}")) + "}",
+            ListArray l => "[" + string.Join(",", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(j => Render(l.Values, j))) + "]",
+            BooleanArray b => b.GetValue(i).ToString()!,
+            DoubleArray d => d.GetValue(i)!.Value.ToString("R"),
+            StringArray t => t.GetString(i),
+            StringViewArray t => t.GetString(i),
+            Int16Array x => x.GetValue(i).ToString()!,
+            Int32Array x => x.GetValue(i).ToString()!,
+            Int64Array x => x.GetValue(i).ToString()!,
+            _ => throw new NotSupportedException(array.GetType().Name),
+        };
+    }
+}

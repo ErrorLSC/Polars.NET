@@ -22,11 +22,14 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
     /// <summary>The items the lists appended so far span (the last offset).</summary>
     public long ItemCount { get; private set; }
 
+    /// <summary>As <see cref="AppendLists(ReadOnlySpan{int}, Kernels.SlotMask)"/>, the lists null whose byte of <paramref name="mask"/> is zero.</summary>
+    public void AppendLists(ReadOnlySpan<int> lengths, ReadOnlySpan<byte> mask) => AppendLists(lengths, Kernels.SlotMask.FromBytes(mask));
+
     /// <summary>
     /// Appends one list per entry of <paramref name="lengths"/> (counts, never negative: their items appended to
-    /// <see cref="Values"/> by the caller); with a <paramref name="mask"/> of the same length, lists whose mask byte is zero are null.
+    /// <see cref="Values"/> by the caller); with a <paramref name="mask"/> of as many slots, the lists it says are null (bytes: those of a zero) are null.
     /// </summary>
-    public void AppendLists(ReadOnlySpan<int> lengths, ReadOnlySpan<byte> mask = default)
+    public void AppendLists(ReadOnlySpan<int> lengths, Kernels.SlotMask mask = default)
     {
         long end = ItemCount;
         byte* at = _offsets.Reserve((long)lengths.Length * sizeof(int));
@@ -199,6 +202,9 @@ internal sealed unsafe class NativeStructBuilder(StructType type, NativeColumnBu
 
     /// <summary>Marks one struct slot per byte of <paramref name="mask"/> (null where it is zero), the children filled by the caller.</summary>
     public void EndStructs(ReadOnlySpan<byte> mask) => MarkMask(mask);
+
+    /// <summary>Marks one struct slot per slot of <paramref name="valid"/>, the children filled by the caller.</summary>
+    public void EndStructs(Kernels.SlotMask valid) => MarkMask(valid);
 
     public override void AppendNull()
     {

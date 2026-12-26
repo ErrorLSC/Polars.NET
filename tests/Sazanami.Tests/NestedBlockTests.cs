@@ -1,0 +1,180 @@
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Blocks;
+using static Polars.TestSupport.NestedArrays;
+
+namespace Sazanami.Tests;
+
+/// <summary>
+/// Lists, maps and structs as <see cref="ColumnBlock"/>s: read from arrays of any slice (<see cref="ArrowBlocks"/>),
+/// compacted, taken and appended to batches (<see cref="BlockKernels"/>, <see cref="BlockAppender"/>), their rows are
+/// the arrays' rows, nulls at every level.
+/// </summary>
+public unsafe class NestedBlockTests
+{
+    private static List<string> Rows(IArrowArray array) => [.. Enumerable.Range(0, array.Length).Select(i => Render(array, i))];
+
+    private static ulong[] Mask(Random random, int n, out int kept)
+    {
+        var mask = new ulong[(n + 63) / 64];
+        int shape = random.Next(5);
+        kept = 0;
+        for (int i = 0; i < n; i++)
+        {
+            bool on = shape switch { 0 => true, 1 => false, 2 => random.Next(2) == 0, 3 => i / 7 % 2 == 0, _ => random.Next(10) == 0 };
+            if (!on) continue;
+            mask[i >> 6] |= 1UL << (i & 63);
+            kept++;
+        }
+        return mask;
+    }
+
+    [Fact]
+    public void RowsMoved_AreTheArraysRows()
+    {
+        var random = new Random(20261226);
+        using var scratch = new BlockScratch();
+        using var blocks = new ArrowBlocks();
+        foreach (IArrowType type in Types)
+        {
+            Assert.NotNull(StorageTypes.Carried(type));
+            Schema schema = new([new Field("v", type, true)], null);
+            for (int round = 0; round < 60; round++)
+            {
+                int whole = random.Next(0, 200), from = random.Next(whole + 1), length = random.Next(whole - from + 1);
+                using IArrowArray made = Make(random, type, whole);
+                using IArrowArray array = random.Next(3) == 0 ? ArrowArrayFactory.Slice(made, from, length) : ArrowArrayFactory.Slice(made, 0, whole);
+                List<string> rows = Rows(array);
+                blocks.Open([array], views: true);
+                using var appender = new BlockAppender(schema);
+
+                // As it is, in runs of rows.
+                List<string> expected = [];
+                for (int start = 0; start < array.Length;)
+                {
+                    int n = random.Next(1, array.Length - start + 1);
+                    scratch.Reset();
+                    appender.Append([blocks.Block(0, start, n, scratch)], n, scratch);
+                    start += n;
+                }
+                Check(rows, "as it is");
+
+                // A block made shorter by its length alone, and no rows taken of one: what lies inside stays as long as it was.
+                if (array.Length > 0)
+                {
+                    scratch.Reset();
+                    ColumnBlock head = blocks.Block(0, 0, array.Length, scratch);
+                    int fewer = random.Next(array.Length);
+                    ColumnBlock noRows = BlockKernels.Take(head, null, 0, false, scratch);
+                    head.Length = fewer;
+                    appender.Append([head], fewer, scratch);
+                    appender.Append([noRows], 0, scratch);
+                    ulong[] some = Mask(random, fewer, out int keptOfFewer);
+                    appender.Append([BlockKernels.Compact(head, some, keptOfFewer, scratch)], keptOfFewer, scratch);
+                    appender.Append([blocks.Block(0, array.Length - 1, 1, scratch)], 1, scratch);
+                    Check([.. rows.Take(fewer), .. Enumerable.Range(0, fewer).Where(i => (some[i >> 6] >> (i & 63) & 1) != 0).Select(i => rows[i]), rows[^1]], "shortened");
+                }
+
+                // The rows a mask keeps: copied once by the appender, and compacted first (twice: what was moved moves again).
+                for (int start = 0; start < array.Length;)
+                {
+                    int n = random.Next(1, array.Length - start + 1);
+                    scratch.Reset();
+                    ulong[] keep = Mask(random, n, out int kept), again = Mask(random, kept, out int keptAgain);
+                    ColumnBlock block = blocks.Block(0, start, n, scratch);
+                    appender.Append([block], n, keep, kept, scratch);
+                    List<string> first = [.. Enumerable.Range(0, n).Where(i => (keep[i >> 6] >> (i & 63) & 1) != 0).Select(i => rows[start + i])];
+                    expected.AddRange(first);
+                    ColumnBlock compacted = BlockKernels.Compact(block, keep, kept, scratch);
+                    appender.Append([compacted], kept, scratch);
+                    expected.AddRange(first);
+                    appender.Append([BlockKernels.Compact(compacted, again, keptAgain, scratch)], keptAgain, scratch);
+                    expected.AddRange(Enumerable.Range(0, kept).Where(i => (again[i >> 6] >> (i & 63) & 1) != 0).Select(i => first[i]));
+                    appender.Append([compacted], kept, again, keptAgain, scratch);
+                    expected.AddRange(Enumerable.Range(0, kept).Where(i => (again[i >> 6] >> (i & 63) & 1) != 0).Select(i => first[i]));
+                    start += n;
+                }
+                Check(expected, "kept");
+
+                // Rows taken in any order, some of them no row (null), and taken again.
+                expected = [];
+                scratch.Reset();
+                ColumnBlock all = blocks.Block(0, 0, array.Length, scratch);
+                bool nullRows = random.Next(2) == 0;
+                int[] taken = [.. Enumerable.Range(0, random.Next(0, 300)).Select(_ => array.Length == 0 || nullRows && random.Next(6) == 0 ? -1 : random.Next(array.Length))];
+                if (array.Length == 0 && !nullRows) taken = [];
+                fixed (int* at = taken)
+                {
+                    ColumnBlock gathered = BlockKernels.Take(all, at, taken.Length, nullRows || array.Length == 0, scratch);
+                    appender.Append([gathered], taken.Length, scratch);
+                    expected.AddRange(taken.Select(r => r < 0 ? "null" : rows[r]));
+                    int[] second = [.. Enumerable.Range(0, taken.Length == 0 ? 0 : random.Next(0, 100)).Select(_ => random.Next(taken.Length))];
+                    fixed (int* next = second)
+                    {
+                        appender.Append([BlockKernels.Take(gathered, next, second.Length, false, scratch)], second.Length, scratch);
+                        expected.AddRange(second.Select(r => taken[r] < 0 ? "null" : rows[taken[r]]));
+                    }
+                }
+                Check(expected, "taken");
+                blocks.Close(); // before the arrays go: it holds their buffers in place
+
+                void Check(List<string> wanted, string what)
+                {
+                    long count = appender.Rows;
+                    using RecordBatch batch = appender.Take();
+                    Assert.Equal(wanted.Count, count);
+                    Assert.Equal(wanted.Count, batch.Length);
+                    Assert.Equal(type.TypeId, batch.Column(0).Data.DataType.TypeId);
+                    List<string> got = Rows(batch.Column(0));
+                    for (int i = 0; i < wanted.Count; i++) Assert.True(wanted[i] == got[i], $"{type.Name}, round {round}, {what}, row {i}: {got[i]}, not {wanted[i]}");
+                }
+            }
+        }
+    }
+
+    /// <summary>A batch appended whole (the appender reads it itself) comes back as it was, and a column of nulls as nulls.</summary>
+    [Fact]
+    public void BatchesAndNulls_AreAppended()
+    {
+        var random = new Random(7);
+        using var scratch = new BlockScratch();
+        foreach (IArrowType type in Types)
+        {
+            Schema schema = new([new Field("v", type, true)], null);
+            using IArrowArray array = Make(random, type, 100);
+            using RecordBatch batch = new(schema, [array], 100);
+            using var appender = new BlockAppender(schema);
+            appender.Append(batch);
+            appender.Append([ColumnBlock.Nulls(3)], 3, scratch);
+            appender.Append([ColumnBlock.Nulls(70)], 70, [0x5UL, 0x1UL], 3, scratch);
+            using RecordBatch result = appender.Take();
+            Assert.Equal([.. Rows(batch.Column(0)), .. Enumerable.Repeat("null", 6)], Rows(result.Column(0)));
+        }
+    }
+
+    /// <summary>Offsets that go down or past the items are refused when the array is opened, by name.</summary>
+    [Fact]
+    public void BrokenOffsets_AreRefused()
+    {
+        using var blocks = new ArrowBlocks();
+        foreach (int[] offsets in (int[][])[[0, 2, 1], [0, 2, 4], [-1, 0, 1]])
+        {
+            ArrayData items = new Int64Array.Builder().AppendRange([1, 2, 3]).Build().Data;
+            using IArrowArray broken = ArrowArrayFactory.BuildArray(new ArrayData(Types[0], 2, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(MemoryMarshal.AsBytes(offsets.AsSpan()).ToArray())], [items]));
+            Assert.Contains("offsets", Assert.Throws<ArgumentException>(() => blocks.Open([broken], views: true)).Message);
+            blocks.Close();
+        }
+    }
+
+    [Fact]
+    public void TypesNoBlockHolds_AreNamed()
+    {
+        Assert.Null(StorageTypes.Carried(new LargeListType(Int32Type.Default)));
+        Assert.Null(StorageTypes.Carried(new FixedSizeListType(Int32Type.Default, 2)));
+        Assert.Null(StorageTypes.Carried(new ListType(new DictionaryType(Int32Type.Default, StringType.Default, false))));
+        Assert.Null(StorageTypes.Carried(new ListType(LargeStringType.Default)));
+        Assert.Equal(StorageType.Views, StorageTypes.Carried(new DictionaryType(Int32Type.Default, StringViewType.Default, false)));
+        Assert.Throws<ArgumentException>(() => new BlockAppender(new Schema([new Field("v", new LargeListType(Int32Type.Default), true)], null)));
+    }
+}

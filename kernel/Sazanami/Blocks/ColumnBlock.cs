@@ -40,6 +40,22 @@ internal enum StorageType : byte
 
     /// <summary>Binaries of <see cref="ColumnBlock.Width"/> bytes each.</summary>
     FixedBytes,
+
+    /// <summary>
+    /// Lists (a map: lists of entries, each a struct of its key and its value) as Arrow lays them out: 32-bit offsets, one
+    /// more than the rows, into the items, which are one block (<see cref="ColumnBlock.Entries"/>, read through
+    /// <see cref="ColumnBlock.Items"/>). The block of the items
+    /// starts at the first row's first item: an item's place in it is its offset less the first offset. Always flat; carried
+    /// and moved by the engine, computed with by the kernels made for lists alone.
+    /// </summary>
+    List,
+
+    /// <summary>
+    /// Structs: a block for each of the <see cref="ColumnBlock.Width"/> fields (<see cref="ColumnBlock.Entries"/>, read
+    /// through <see cref="ColumnBlock.Field"/>: as many rows, whatever its own length says) and a validity of the
+    /// structs themselves. Always flat.
+    /// </summary>
+    Struct,
 }
 
 /// <summary>How the rows of a <see cref="ColumnBlock"/> find their values.</summary>
@@ -100,7 +116,7 @@ internal unsafe struct ColumnBlock
     /// </summary>
     public byte Bound;
 
-    /// <summary>The bytes of each value of <see cref="StorageType.FixedBytes"/>.</summary>
+    /// <summary>The bytes of each value of <see cref="StorageType.FixedBytes"/>; the fields of a <see cref="StorageType.Struct"/>.</summary>
     public int Width;
 
     /// <summary>The rows.</summary>
@@ -120,7 +136,10 @@ internal unsafe struct ColumnBlock
 
     public int BufferCount;
 
-    /// <summary>The entries of a dictionary: a flat block.</summary>
+    /// <summary>
+    /// The entries of a dictionary: a flat block. Of a <see cref="StorageType.List"/> the block of its items, of a
+    /// <see cref="StorageType.Struct"/> the blocks of its fields (neither is ever a dictionary).
+    /// </summary>
     public ColumnBlock* Entries;
 
     /// <summary>A number of its own for each dictionary read (never 0): what was computed on its entries holds for every block with it.</summary>
@@ -220,6 +239,29 @@ internal unsafe struct ColumnBlock
         Length = length,
     };
 
+    /// <summary>
+    /// The items of a <see cref="StorageType.List"/>'s rows: the block of them, as long as the rows say. (Who shortens a
+    /// block changes <see cref="Length"/> alone: what lies in <see cref="Entries"/> may be longer, and is read through
+    /// this and <see cref="Field"/> only.)
+    /// </summary>
+    public readonly ColumnBlock Items
+    {
+        get
+        {
+            ColumnBlock items = *Entries;
+            items.Length = Length == 0 ? 0 : ((int*)Values)[Length] - ((int*)Values)[0];
+            return items;
+        }
+    }
+
+    /// <summary>Field <paramref name="field"/> of a <see cref="StorageType.Struct"/>'s rows: its block, as long as the rows.</summary>
+    public readonly ColumnBlock Field(int field)
+    {
+        ColumnBlock values = Entries[field];
+        values.Length = Length;
+        return values;
+    }
+
     /// <summary>A block whose rows are all null.</summary>
     public static ColumnBlock Nulls(int length) => new() { Length = length };
 }
@@ -249,6 +291,25 @@ internal static class StorageTypes
         FixedSizeBinaryType and not Decimal256Type => StorageType.FixedBytes,
         _ => null,
     };
+
+    /// <summary>
+    /// How blocks hold the values of <paramref name="type"/>, those that are only carried too: what <see cref="TryOf"/>
+    /// says, a <see cref="StorageType.List"/> for lists and maps and a <see cref="StorageType.Struct"/> for structs whose
+    /// items and fields blocks hold in turn (no dictionary inside them, no struct without fields); null for the rest
+    /// (large and fixed-size lists, unions).
+    /// </summary>
+    public static StorageType? Carried(IArrowType type) => type is DictionaryType ? TryOf(type) : type switch
+    {
+        MapType map => Inside(map.KeyValueType) ? StorageType.List : null,
+        ListType list => Inside(list.ValueDataType) ? StorageType.List : null,
+        StructType fields => fields.Fields.Count > 0 && fields.Fields.All(static f => Inside(f.DataType)) ? StorageType.Struct : null,
+        var other => TryOf(other),
+    };
+
+    private static bool Inside(IArrowType type) => type is not DictionaryType && Carried(type) is not null;
+
+    /// <summary>Whether values of <paramref name="storage"/> hold blocks in turn (lists, structs).</summary>
+    public static bool IsNested(StorageType storage) => storage is StorageType.List or StorageType.Struct;
 
     /// <summary>As <see cref="TryOf"/>, for a type known to have one.</summary>
     /// <exception cref="ArgumentException">No block holds values of the type.</exception>
