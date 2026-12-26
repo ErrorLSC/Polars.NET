@@ -101,4 +101,50 @@ public static class SqlCases
         // WITHIN GROUP: ISO's spelling of the quantiles.
         "SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY o) AS a, percentile_disc(0.3) WITHIN GROUP (ORDER BY d) AS b, percentile_cont(0.25) WITHIN GROUP (ORDER BY d ASC) AS c FROM t GROUP BY g ORDER BY g",
     ];
+
+    /// <summary>
+    /// The edges of the managed engine's kernels, over the tables txt, num, days and units: run by Inazuma.Tests alone
+    /// (the Polars backend is not held to them).
+    /// </summary>
+    public static TheoryData<string> Kernels =>
+    [
+        // Floating numbers with NaN and the infinities (roots and logarithms of what has them); the remainder of decimals of two scales and of both signs.
+        "SELECT f, floor(f) AS a, ceil(f) AS b, trunc(f) AS c FROM num ORDER BY f, i",
+        "SELECT f, sqrt(f) AS a, cbrt(f) AS b FROM num WHERE NOT f < 0 OR f IS NULL ORDER BY f, i",
+        "SELECT f, exp(f) AS a, ln(f) AS b, log10(f) AS c, log2(f) AS d, log(f) AS e, log(3, f) AS g FROM num WHERE f > 0 OR f IS NULL ORDER BY f, i",
+        "SELECT f, power(f, 2) AS a, pow(2, f) AS b, pow(f, f) AS c, pow(f, 0.5) AS d FROM num ORDER BY f, i",
+        "SELECT f, sin(f) AS a, cos(f) AS b, tan(f) AS c, atan(f) AS d, atan2(f, 2) AS e, atan2(1, f) AS g FROM num WHERE abs(f) < 1000 OR isnan(f) ORDER BY f, i",
+        "SELECT f, asin(f / 10) AS a, acos(f / 10) AS b, sinh(f) AS c, cosh(f) AS d, tanh(f) AS e FROM num WHERE abs(f) < 1000 ORDER BY f, i",
+        "SELECT v, v % 2 AS a, mod(v, 0.7) AS b, v % CAST(i AS DECIMAL(4,0)) AS c, mod(v, -1.1) AS d FROM num WHERE i <> 0 ORDER BY v",
+        "SELECT v, floor(v) AS a, ceil(v) AS b, trunc(v) AS c FROM num ORDER BY v",
+        // Dates and times before 1970 and before 1900, in seconds, milliseconds, microseconds and nanoseconds; months added at a month's end.
+        "SELECT d, year(d) AS a, quarter(d) AS b, month(d) AS c, day(d) AS e, dayofweek(d) AS g, dayofyear(d) AS h, date_part('isodow', d) AS i FROM days ORDER BY d",
+        "SELECT ts, year(ts) AS a, quarter(ts) AS b, month(ts) AS c, day(ts) AS e, dayofweek(ts) AS g, dayofyear(ts) AS h, hour(ts) AS i, minute(ts) AS j, second(ts) AS k FROM days ORDER BY ts",
+        "SELECT d, hour(d) AS a, minute(d) AS b, second(d) AS c FROM days ORDER BY d",
+        "SELECT us, month(s) AS a, day(ms) AS b, hour(s) AS c, minute(ms) AS d, second(s) AS e, dayofyear(ms) AS f, dayofweek(s) AS g FROM units ORDER BY us",
+        "SELECT ts, v, month(ts) AS a, hour(ts) AS b, minute(ts) AS c, second(ts) AS e, CAST(ts AS DATE) AS f FROM n ORDER BY v",
+        "SELECT d, date_trunc('year', d)::DATE AS a, date_trunc('quarter', d)::DATE AS b, date_trunc('month', d)::DATE AS c, date_trunc('week', d)::DATE AS e FROM days ORDER BY d",
+        "SELECT ts, date_trunc('year', ts) AS a, date_trunc('quarter', ts) AS b, date_trunc('month', ts) AS c, date_trunc('week', ts) AS e, date_trunc('day', ts) AS f, date_trunc('hour', ts) AS g, date_trunc('minute', ts) AS h, date_trunc('second', ts) AS i FROM days ORDER BY ts",
+        "SELECT ts, v, date_trunc('day', ts) AS a, date_trunc('hour', ts) AS b, date_trunc('second', ts) AS c, date_trunc('month', ts) AS e FROM n ORDER BY v",
+        "SELECT d, date_diff('day', d, DATE '2024-03-15') AS a, date_diff('month', d, DATE '2024-03-15') AS c, date_diff('quarter', d, DATE '2024-03-15') AS e, date_diff('year', d, DATE '2024-03-15') AS f, date_diff('week', d, DATE '2024-03-15') AS g FROM days ORDER BY d",
+        "SELECT ts, date_diff('hour', ts, TIMESTAMP '2024-03-01 00:30:00') AS a, date_diff('minute', ts, TIMESTAMP '2024-03-01 00:30:00') AS b, date_diff('second', ts, TIMESTAMP '2024-03-01 00:30:00') AS c, date_diff('day', ts, TIMESTAMP '2024-03-01 00:30:00') AS e, date_diff('month', ts, TIMESTAMP '2024-03-01 00:30:00') AS f FROM days ORDER BY ts",
+        "SELECT d, last_day(d) AS a, last_day(ts) AS b FROM days ORDER BY d",
+        "SELECT d, CAST(d + INTERVAL 1 MONTH AS DATE) AS a, CAST(d - INTERVAL 1 MONTH AS DATE) AS b, CAST(d + INTERVAL 1 YEAR AS DATE) AS c, CAST(d + INTERVAL 13 MONTH AS DATE) AS e, d + 30 AS f FROM days ORDER BY d",
+        "SELECT ts, CAST(ts AS DATE) AS a, CAST(d AS TIMESTAMP) AS b FROM days ORDER BY ts",
+        "SELECT d, EXTRACT(MONTH FROM d) AS a, EXTRACT(DAY FROM ts) AS b, EXTRACT(DOW FROM d) AS c, EXTRACT(DOY FROM ts) AS e, EXTRACT(HOUR FROM ts) AS f, EXTRACT(QUARTER FROM d) AS g FROM days ORDER BY d",
+        // Text with characters of several bytes, of several code points (an accent of its own, an emoji of three people) and of more than a view holds.
+        "SELECT s, trim(s) AS a, ltrim(s) AS b, rtrim(s) AS c, trim(s, 'x') AS d, ltrim(s, 'x ') AS e, rtrim(s, 'xc') AS f, trim(s, 'トaé ') AS g FROM txt ORDER BY s",
+        "SELECT s, replace(s, 'b', 'ZZ') AS a, replace(s, 'ö', '') AS b, replace(s, 'a b', '$1') AS c, replace(s, '.', '\\') AS d, replace(s, 'xx', 'a rather long replacement text') AS e FROM txt ORDER BY s",
+        "SELECT s, reverse(s) AS a FROM txt ORDER BY s",
+        "SELECT s, character_length(s) AS a FROM txt ORDER BY s",
+        "SELECT s, lpad(s, 9, '*') AS a, rpad(s, 9, '-') AS b, lpad(s, 3, 'é') AS c, rpad(s, 0, 'x') AS d, lpad(s, 20, 'の') AS e FROM txt ORDER BY s",
+        // Positions and parts.
+        "SELECT s, strpos(s, 'b') AS a, instr(s, 'ö') AS b, strpos(s, '') AS c, strpos(s, 'a b') AS d, strpos(s, 'のテ') AS e, strpos(s, '.') AS f, POSITION('b a' IN s) AS g FROM txt ORDER BY s",
+        "SELECT s, split_part(s, ' ', 1) AS a, split_part(s, ' ', 2) AS b, split_part(s, 'b', 9) AS c, split_part(s, 'xx', 2) AS d, split_part(s, '.', 3) AS e FROM txt ORDER BY s",
+        // Whether every or any condition holds: over groups, a table, no rows and windows.
+        "SELECT g, bool_and(k > 1) AS a, bool_or(k > 1) AS b, bool_and(o < 3) AS c, bool_or(k IS NULL) AS e FROM t GROUP BY g ORDER BY g",
+        "SELECT bool_and(k > 1) AS a, bool_or(k > 1) AS b, bool_and(o < 9) AS c FROM t",
+        "SELECT bool_and(k > 5) AS b, bool_or(k > 5) AS c FROM t WHERE o > 9",
+        "SELECT g, o, bool_or(k IS NULL) OVER (PARTITION BY g) AS a, bool_and(k > 1) OVER (PARTITION BY g) AS b, bool_and(o < 3) OVER () AS c FROM t ORDER BY g, o",
+    ];
 }

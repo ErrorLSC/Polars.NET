@@ -11,7 +11,7 @@ namespace Polars.CSharp.Linq.Tests.Sql;
 /// </summary>
 public static class SqlOracle
 {
-    /// The small tables of the semantics tests (t, u, n), written as Parquet by DuckDB into a directory.
+    /// The small tables of the semantics tests (t, u, n) and of the kernels' edges (txt, num, days, units), written as Parquet by DuckDB into a directory.
     internal static void WriteTables(string dir)
     {
         using var connection = new DuckDBConnection("Data Source=:memory:");
@@ -32,6 +32,18 @@ public static class SqlOracle
             COPY (SELECT * FROM (VALUES
                 ('2020-01-01 10:00:00'::TIMESTAMP_NS, 1), ('2020-01-01 11:30:00'::TIMESTAMP_NS, 2), (NULL, 4), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 8), ('2020-01-01 13:00:00'::TIMESTAMP_NS, 16)
             ) w(ts, v)) TO '{dir}/n.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES ('  héllo wörld  '), ('xxabcxx'), (''), (NULL), ('a b a b'), ('日本語のテキスト'), ('a.b.c'), ('e' || chr(769) || 'x👨‍👩‍👧'), ('a much longer text than twelve bytes, xx')) w(s)) TO '{dir}/txt.parquet' (FORMAT parquet);
+            COPY (SELECT * FROM (VALUES
+                (-1.50::DECIMAL(7,2), -1.5::DOUBLE, -3), (1.50, 1.5, 3), (-0.25, -0.25, 0), (2.00, 2.0, 7), (0.00, 0.0, 1), (NULL, NULL, NULL), (-3.00, -3.0, -7),
+                (7.75, 'NaN'::DOUBLE, 2), (100.10, 'Infinity'::DOUBLE, 5), (-100.10, '-Infinity'::DOUBLE, -5), (0.5, 0.5, 4), (4.00, 4.0, 9)
+            ) w(v, f, i)) TO '{dir}/num.parquet' (FORMAT parquet);
+            CREATE TABLE days AS SELECT * FROM (VALUES
+                (DATE '2024-02-29', TIMESTAMP '2024-02-29 13:45:56.789'), (DATE '2023-12-31', TIMESTAMP '2023-12-31 23:59:59'), (DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00'),
+                (DATE '1969-07-20', TIMESTAMP '1969-07-20 20:17:40.5'), (NULL, NULL), (DATE '2021-08-15', TIMESTAMP '2021-08-15 06:00:00'), (DATE '2023-01-31', TIMESTAMP '2023-01-31 12:00:00'),
+                (DATE '1900-03-01', TIMESTAMP '1900-03-01 00:00:01'), (DATE '0401-10-31', TIMESTAMP '1601-10-31 01:02:03')
+            ) w(d, ts);
+            COPY days TO '{dir}/days.parquet' (FORMAT parquet);
+            COPY (SELECT ts::TIMESTAMP_S AS s, ts::TIMESTAMP_MS AS ms, ts AS us FROM days) TO '{dir}/units.parquet' (FORMAT parquet);
             """;
         command.ExecuteNonQuery();
     }
@@ -87,6 +99,8 @@ public static class SqlOracle
             var x = Convert.ToDouble(e, CultureInfo.InvariantCulture);
             var y = Convert.ToDouble(a, CultureInfo.InvariantCulture);
             if (double.IsNaN(x) || double.IsNaN(y)) return double.IsNaN(x) && double.IsNaN(y);
+            // An infinity is itself alone: no difference from it is small.
+            if (double.IsInfinity(x) || double.IsInfinity(y)) return x == y;
             // A decimal against a double: within one unit of the decimal's last digit.
             var unit = (e, a) switch
             {

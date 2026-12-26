@@ -117,6 +117,7 @@ internal static class IrEvaluator
             {
                 if (Eval(text, column) is not string whole) return null;
                 char[]? characters = ((string?)Eval(set, column))?.ToCharArray(); // null: white space
+                if (characters is { Length: 0 }) return whole; // no characters: .NET would trim white space
                 return strip.IsStrip ? whole.Trim(characters) : strip.IsStripStart ? whole.TrimStart(characters) : whole.TrimEnd(characters);
             }
             case ScalarExpr.Function { func.IsReplaceAll: true, args: [var text, var search, var replacement, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] }:

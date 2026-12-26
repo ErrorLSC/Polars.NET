@@ -19,6 +19,9 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     /// </summary>
     private static readonly string[] Refused = ["median(", "quantile_", "percentile_", "AS VARCHAR)", "::VARCHAR", "MAP {"];
 
+    /// <summary>How the engine names those in the parts of a plan it does not run: a refusal for anything else is a failure.</summary>
+    private static readonly string[] RefusedParts = ["Median(", "Quantile", "AS StringView", "checked_cast(", "map_of("];
+
     private readonly SqlData _tables;
 
     public SqlFunctionTests(SqlData tables) => _tables = tables;
@@ -45,6 +48,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [Theory]
     [MemberData(nameof(SqlCases.Functions), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         bool refused = Refused.Any(sql.Contains);
@@ -58,6 +62,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         catch (UnsupportedPlanException e) when (refused)
         {
             Assert.NotEmpty(e.Parts);
+            Assert.All(e.Parts, part => Assert.True(RefusedParts.Any(part.Contains), $"Refused for something that is not listed: {part}"));
             return;
         }
         Assert.False(refused, $"The engine runs this now: take what it uses off {nameof(Refused)}.");

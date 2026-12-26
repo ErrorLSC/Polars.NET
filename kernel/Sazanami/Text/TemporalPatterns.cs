@@ -574,7 +574,8 @@ internal static class TemporalPatterns
         return Rune.DecodeFromUtf8(text, out Rune rune, out int length) == System.Buffers.OperationStatus.Done && Rune.IsWhiteSpace(rune) ? length : 0;
     }
 
-    private static int DaysInMonth(int year, int month) => month switch
+    /// <summary>The days of a month (1 to 12) of a proleptic Gregorian year.</summary>
+    internal static int DaysInMonth(long year, int month) => month switch
     {
         2 => year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28,
         4 or 6 or 9 or 11 => 30,

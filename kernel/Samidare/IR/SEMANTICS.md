@@ -168,6 +168,10 @@ saturates to the target's range for every integer type, as .NET 11 does: NaN is 
 range give MinValue / MaxValue, so `(byte)-2.7` is 0 and `(byte)300.5` is 255. On .NET 10 and earlier,
 LINQ to Objects reaches a type narrower than `int` through `int` and wraps (`(byte)-2.7` is 254); the provider
 deliberately follows .NET 11. Integer-to-integer narrowing still wraps. The frontend emits this saturation.
+A date and its days since 1970-01-01, a time and its count in its unit, are cast to each other as they are. A time
+cast to a coarser unit is the count at or before it (towards the past, also before 1970), and its date is the day it
+is in. Where the target has no value for one (a date whose midnight a count of nanoseconds does not reach, a time in
+seconds on a day no date counts), a strict `Cast` fails the query and another gives null: such a value never wraps.
 
 **Date and time.** A `DateTimeOffset` is stored as a UTC instant, so its members read the UTC value: `Offset`
 is zero, and `Hour`, `DateTime` and `Ticks` are the UTC hour, time and ticks. `DtOffsetMonths` moves a date or time by calendar

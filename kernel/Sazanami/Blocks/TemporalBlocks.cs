@@ -245,13 +245,7 @@ internal static unsafe class TemporalBlocks
             long count = year * 12 + (month - 1) + by[i];
             long toYear = Math.DivRem(count, 12, out long toMonth);
             if (toMonth < 0) (toYear, toMonth) = (toYear - 1, toMonth + 12);
-            int last = (int)toMonth switch
-            {
-                1 => toYear % 4 == 0 && (toYear % 100 != 0 || toYear % 400 == 0) ? 29 : 28,
-                3 or 5 or 8 or 10 => 30,
-                _ => 31,
-            };
-            long to = IsoTemporal.DaysFromCivil(toYear, (int)toMonth + 1, Math.Min(day, last));
+            long to = IsoTemporal.DaysFromCivil(toYear, (int)toMonth + 1, Math.Min(day, TemporalPatterns.DaysInMonth(toYear, (int)toMonth + 1)));
             moved[i] = (int)to;
             if (moved[i] != to) Fail(ref beyond, moved, null, i, length, scratch);
         }
