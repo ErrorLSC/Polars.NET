@@ -399,7 +399,7 @@ public sealed partial class PlanTests
     public void Everything_NotSupported_IsNamed()
     {
         ScalarExpr upper = ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("T")]), LogicalTypes.String);
-        ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.Median, Col("L"), false);
+        ScalarExpr middle = ScalarExpr.NewAggregation(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"), false);
         LogicalPlan plan = LogicalPlan.NewReverse(
             WithColumns(LogicalPlan.NewFilter(Scan(), Bin(BinaryOp.Eq, upper, Lit(LiteralValue.NewString("A")))),
                 ("middle", middle), ("ok", Col("I")), ("mixed", Bin(BinaryOp.Add, Col("I"), Col("L"))), ("none", Col("nothing"))));
@@ -408,7 +408,7 @@ public sealed partial class PlanTests
         Assert.Contains("to_titlecase", refused.Parts[0]);
         Assert.StartsWith("Filter: ", refused.Parts[0]);
         Assert.Contains("col(\"T\")", refused.Parts[0]);
-        Assert.Equal("WithColumns: Median(col(\"L\"))", refused.Parts[1]);
+        Assert.StartsWith("WithColumns: Quantile", refused.Parts[1]);
         Assert.Contains("(over Int32, Int64)", refused.Parts[2]);
         Assert.Contains("there is no column 'nothing'", refused.Parts[3]);
         Assert.Equal("Reverse: the operator", refused.Parts[4]);

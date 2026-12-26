@@ -14,13 +14,12 @@ namespace Inazuma.Tests;
 public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
 {
     /// <summary>
-    /// What the engine has no kernel for yet, as the queries spell it: the median and quantiles, numbers as text and
-    /// text as numbers, maps.
+    /// What the engine has no kernel for yet, as the queries spell it: numbers as text and text as numbers, maps.
     /// </summary>
-    private static readonly string[] Refused = ["median(", "quantile_", "percentile_", "AS VARCHAR)", "::VARCHAR", "MAP {"];
+    private static readonly string[] Refused = ["AS VARCHAR)", "::VARCHAR", "MAP {"];
 
     /// <summary>How the engine names those in the parts of a plan it does not run: a refusal for anything else is a failure.</summary>
-    private static readonly string[] RefusedParts = ["Median(", "Quantile", "AS StringView", "checked_cast(", "map_of("];
+    private static readonly string[] RefusedParts = ["AS StringView", "checked_cast(", "map_of("];
 
     private readonly SqlData _tables;
 

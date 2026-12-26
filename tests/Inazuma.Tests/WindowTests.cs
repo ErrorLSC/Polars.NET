@@ -274,7 +274,8 @@ public sealed class WindowTests
             {
                 var (aggregate, value) = RandomAggregate(random, model, expressions, depth);
                 FrameUnit unit = random.Next(model.InOrder ? 3 : 2) switch { 0 => FrameUnit.Groups, 1 => FrameUnit.Range, _ => FrameUnit.Rows };
-                bool distinct = aggregate is ScalarExpr.Aggregation { isDistinct: true } || aggregate is ScalarExpr.Function;
+                // Distinct values, and a median or a quantile, are of a whole partition: not of a frame.
+                bool distinct = aggregate is ScalarExpr.Aggregation { isDistinct: true } or ScalarExpr.Aggregation { kind: { IsMedian: true } or { IsQuantile: true } } || aggregate is ScalarExpr.Function;
                 WindowFrame frame = random.Next(distinct ? 2 : 7) switch { 0 => WindowFrame.Partition, 1 => Between(unit, null, null), 2 => Between(unit, null, 0), 3 => Between(unit, 0, null), _ => Between(unit, End(), End()) };
                 long? End() => random.Next(6) switch
                 {
@@ -634,7 +635,7 @@ public sealed class WindowTests
         string[] Parts(ScalarExpr e) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(Project(Scan(), ("x", e)), [SourceBinding.NewTable(NoRows)])).Parts];
         (ScalarExpr, bool, bool)[] order = [(Col("L"), false, false)];
         Assert.Equal(["Project: Count(DISTINCT col(\"L\")) OVER ( PARTITION BY col(\"I\") ORDER BY col(\"L\") ASC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"], Parts(Bin(BinaryOp.Add, Over(Agg(AggKind.Count, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, -2, 0)), Col("L"))));
-        Assert.Contains("Median(", Assert.Single(Parts(Over(Agg(AggKind.Median, Col("L")), [Col("I")]))));
+        Assert.Contains("Median(", Assert.Single(Parts(Over(Agg(AggKind.Median, Col("L")), [Col("I")], order, Between(FrameUnit.Rows, -2, 0)))));
         Assert.Contains("OVER", Assert.Single(Parts(Over(Agg(AggKind.Count, Col("L"), true), [Col("I")], order, Between(FrameUnit.Rows, null, 0)))));
         Assert.Contains("rank", Assert.Single(Parts(Fn(ScalarFunction.NewRank(RankMethod.Random, null)))));
         Assert.Contains("cum_prod", Assert.Single(Parts(Over(Fn(ScalarFunction.CumProd, Col("L"), Flag(false)), []))));

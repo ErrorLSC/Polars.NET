@@ -231,6 +231,42 @@ public sealed class MemoryTests
         }
         return ((uint)pairs, ofLeft, ofRight);
     }
+
+    /// <summary>
+    /// A median keeps every value until its groups are complete, and nothing is written elsewhere: where the data in memory pass what
+    /// they may meanwhile, the query fails, naming the aggregate, and holds nothing after. (The limit is the process's: this class
+    /// runs alone.)
+    /// </summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(4, true)]
+    [InlineData(4, false)]
+    public void AMedianOfMoreThanMemoryMayHold_FailsByName(int threads, bool grouped)
+    {
+        Random random = new(5);
+        Row[] rows = [.. Enumerable.Range(0, 60_000).Select(i => new Row(random.Next(500), random.Next(), null, null, null, null, null, null, null, null, null, null))];
+        (string, Kaminari.Samidare.IR.ScalarExpr)[] middle = [("m", PlanTests.Agg(Kaminari.Samidare.IR.AggKind.Median, PlanTests.Col("L")))];
+        Kaminari.Samidare.IR.LogicalPlan plan = grouped ? PlanTests.GroupBy(PlanTests.Scan(), [("k", PlanTests.Col("I"))], middle, null, false) : PlanTests.Project(PlanTests.Scan(), middle);
+        PlanTests.WithRows(random, rows, source =>
+        {
+            EngineOptions options = new(Threads: threads);
+            long most = HeldValues.MostBytes, before = NativeMemoryLedger.Bytes;
+            try
+            {
+                HeldValues.MostBytes = 1;
+                var refused = Assert.Throws<NotSupportedException>(() => Tables.Run(plan, source, options));
+                Assert.StartsWith("Median(col(\"L\")) keeps every value until its groups are complete", refused.Message);
+            }
+            finally
+            {
+                HeldValues.MostBytes = most;
+            }
+            Assert.Equal(before, NativeMemoryLedger.Bytes);
+            Assert.Equal(grouped ? 500 : 1, Tables.Run(plan, source, options).Count);
+            Assert.Equal(before, NativeMemoryLedger.Bytes);
+            return 0;
+        });
+    }
 }
 
 /// <summary>

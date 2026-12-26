@@ -61,6 +61,7 @@ public sealed class GroupedRowsTests
         ("least", PlanTests.Agg(AggKind.Min, Col("T"))), ("most", PlanTests.Agg(AggKind.Max, Col("V"))), ("first day", PlanTests.Agg(AggKind.Min, Col("Day"))), ("top", PlanTests.Agg(AggKind.Max, Col("L"))), ("low", PlanTests.Agg(AggKind.Min, Col("M"))),
         ("first", PlanTests.Agg(AggKind.First, Col("T"))), ("last", PlanTests.Agg(AggKind.Last, Col("V"))), ("ff", PlanTests.Agg(AggKind.First, Col("F"))), ("fl", PlanTests.Agg(AggKind.FirstNonNull, Col("L"))), ("ll", PlanTests.Agg(AggKind.LastNonNull, Col("T"))),
         ("lb", PlanTests.Agg(AggKind.Last, Col("B"))), ("b", PlanTests.Agg(AggKind.Sum, Col("B"))),
+        ("mid", PlanTests.Agg(AggKind.Median, Col("S"))), ("part", PlanTests.Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("L"))), ("third", PlanTests.Agg(AggKind.NewQuantile(0.75, QuantileMethod.Equiprobable), Col("M"))),
     ];
 
     /// <summary>

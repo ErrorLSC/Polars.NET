@@ -117,6 +117,11 @@ public static class SqlCases
         "SELECT f, asin(f / 10) AS a, acos(f / 10) AS b, sinh(f) AS c, cosh(f) AS d, tanh(f) AS e FROM num WHERE abs(f) < 1000 ORDER BY f, i",
         "SELECT v, v % 2 AS a, mod(v, 0.7) AS b, v % CAST(i AS DECIMAL(4,0)) AS c, mod(v, -1.1) AS d FROM num WHERE i <> 0 ORDER BY v",
         "SELECT v, floor(v) AS a, ceil(v) AS b, trunc(v) AS c FROM num ORDER BY v",
+        // The median and quantiles among NaN and the infinities (NaN the largest), and a quantile that is one of the values where a double does not hold them all.
+        "SELECT median(f) AS a, quantile_cont(f, 0.9) AS b, quantile_cont(f, 0.1) AS c, quantile_cont(f, 0.05) AS c2, quantile_cont(f, 0.95) AS c3, quantile_disc(f, 0.95) AS d, quantile_disc(f, 1) AS e, quantile_disc(f, 0) AS g, quantile_cont(f, 0.5) FILTER (WHERE abs(f) < 1000) AS h FROM num",
+        "SELECT i % 3 AS g, median(f) AS a, quantile_disc(v, 0.5) AS b, quantile_disc(i, 0.34) AS c, median(v) AS d, count(*) AS n FROM num GROUP BY i % 3 ORDER BY g",
+        "SELECT quantile_disc(CAST(i AS BIGINT) * 1000000000000000001, 0.5) AS a, percentile_disc(0.75) WITHIN GROUP (ORDER BY CAST(i AS BIGINT) * 1000000000000000001) AS b, quantile_disc(CAST(v AS DECIMAL(38, 20)), 0.3) AS c FROM num",
+        "SELECT i, quantile_disc(CAST(i AS BIGINT) * 1000000000000000001, 0.5) OVER (PARTITION BY i % 2) AS a, quantile_cont(f, 0.25) OVER () AS b FROM num ORDER BY i",
         // Dates and times before 1970 and before 1900, in seconds, milliseconds, microseconds and nanoseconds; months added at a month's end.
         "SELECT d, year(d) AS a, quarter(d) AS b, month(d) AS c, day(d) AS e, dayofweek(d) AS g, dayofyear(d) AS h, date_part('isodow', d) AS i FROM days ORDER BY d",
         "SELECT ts, year(ts) AS a, quarter(ts) AS b, month(ts) AS c, day(ts) AS e, dayofweek(ts) AS g, dayofyear(ts) AS h, hour(ts) AS i, minute(ts) AS j, second(ts) AS k FROM days ORDER BY ts",

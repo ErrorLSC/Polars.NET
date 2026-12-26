@@ -29,14 +29,15 @@ public sealed partial class PlanTests
             random.Next(4) == 0 ? null : $"{random.Next(1000):D3}{(i % 2 == 0 ? "" : " and some more")}", null, null, null, i % 3 == 0 ? null : random.Next(5)))];
         (string Name, ScalarExpr)[] keys = [("i", Col("I")), ("t", Col("T")), ("s", Col("S"))];
         (string, ScalarExpr)[] all = [("n", Agg(AggKind.Len, null)), ("sum", Agg(AggKind.SumOrNull, Col("M"))), ("m", Agg(AggKind.Max, Col("L"))), ("a", Agg(AggKind.Mean, Col("D"))), ("d", Agg(AggKind.Count, Col("V"), true)), ("c", Agg(AggKind.Count, Col("I"))),
-            ("first", Agg(AggKind.First, Col("V"))), ("last", Agg(AggKind.Last, Col("M"))), ("some", Agg(AggKind.LastNonNull, Col("V"))), ("least", Agg(AggKind.Min, Col("V")))];
+            ("first", Agg(AggKind.First, Col("V"))), ("last", Agg(AggKind.Last, Col("M"))), ("some", Agg(AggKind.LastNonNull, Col("V"))), ("least", Agg(AggKind.Min, Col("V"))),
+            ("mid", Agg(AggKind.Median, Col("L"))), ("part", Agg(AggKind.NewQuantile(0.3, QuantileMethod.Equiprobable), Col("M")))];
         WithRows(random, rows, source =>
         {
             EngineOptions options = new(Threads: threads);
             // All made of one grouping; and of two, that have a level in common.
-            // Distinct counts keep a table whole: without them it is taken in pieces.
+            // Distinct counts, medians and quantiles keep a table whole: without them it is taken in pieces.
             foreach (int[][] sets in (int[][][])[[[0, 1, 2], [0, 1], [1, 0], [0], [], [2, 1], [2], [0]], [[1], [0, 2], [2, 1], [2]]])
-            foreach (var aggregates in ((string, ScalarExpr)[][])[all, [.. all.Where(static a => a.Item1 != "d")]])
+            foreach (var aggregates in ((string, ScalarExpr)[][])[all, [.. all.Where(static a => a.Item1 != "d")], [.. all.Where(static a => a.Item1 is not ("d" or "mid" or "part"))]])
             {
                 foreach (bool inOrder in aggregates == all ? (bool[])[true] : [false, true])
                 {
@@ -120,7 +121,7 @@ public sealed partial class PlanTests
         Assert.Equal(["GroupingSets: the column 'x', which is not a literal of one type in each level"], Parts(GroupingSets(Scan(), keys, len, [([0], [("x", Int(1))]), ([], [("x", Lit(LiteralValue.NewInt64(1)))])])));
         Assert.Equal(["GroupingSets: the column 'x', which is not a literal of one type in each level"], Parts(GroupingSets(Scan(), keys, len, [([0], [("x", Col("I"))])])));
         Assert.Contains("GroupingSets: a level's own value for the column 'k'", Parts(GroupingSets(Scan(), keys, len, [([], [("k", Int(1))])])));
-        Assert.Equal(["GroupingSets: Median(col(\"L\")) (over Int64)"], Parts(GroupingSets(Scan(), keys, [("m", Agg(AggKind.Median, Col("L")))], [Level(0, 0)])));
+        Assert.Equal(["GroupingSets: Median(col(\"T\")) (over StringView)"], Parts(GroupingSets(Scan(), keys, [("m", Agg(AggKind.Median, Col("T")))], [Level(0, 0)])));
         Assert.Equal(["GroupingSets: more than 128 keys"], Parts(GroupingSets(Scan(), [.. Enumerable.Range(0, 129).Select(static i => ($"k{i}", (ScalarExpr)Col("I")))], len, [Level(0, 0)])));
     }
 

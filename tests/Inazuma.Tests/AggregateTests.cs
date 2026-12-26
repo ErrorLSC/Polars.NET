@@ -114,8 +114,9 @@ public sealed partial class PlanTests
         LogicalSchema schema = SchemaOf(model);
         if (random.Next(8) == 0) return (Agg(AggKind.Len, null), static rows => (uint)rows.Count);
         Func<List<object?[]>, List<object>> Values(ScalarExpr e) => rows => [.. rows.Select(r => IrEvaluator.Eval(e, model.At(r))).OfType<object>()];
-        switch (random.Next(5))
+        switch (random.Next(6))
         {
+            case 5: return Quantile(random, model, expressions, depth);
             // The first and the last of rows whose order is known.
             case 4 when model.InOrder:
             {
@@ -185,6 +186,47 @@ public sealed partial class PlanTests
                 });
             }
         }
+    }
+
+    /// <summary>
+    /// A median or a quantile: the values in order (NaN the largest), and the one at a place among them, or between two. Over values
+    /// without a negative zero: which of two equal values is picked is not told otherwise.
+    /// </summary>
+    internal static (ScalarExpr, Func<List<object?[]>, object?>) Quantile(Random random, Model model, RandomExpressions expressions, int depth)
+    {
+        int hundredths = random.Next(6) switch { 0 => 0, 1 => 100, 2 => 50, 3 => 7, _ => random.Next(101) };
+        double fraction = hundredths / 100.0;
+        int kind = random.Next(3);
+        if (kind == 2)
+        {
+            // One of the values, as it is: the first whose share of them reaches the fraction.
+            LogicalType[] types = [LogicalTypes.Int16, LogicalTypes.Int32, LogicalTypes.Int64, LogicalTypes.UInt32, LogicalTypes.Float64, .. model.Columns.Select(static c => c.Type).Where(static t => t is LogicalType.Arrow { arrowType: Decimal128Type })];
+            LogicalType type = types[random.Next(types.Length)];
+            ScalarExpr one = OneZero(expressions.Of(type, model.Columns, depth), type);
+            return (Agg(AggKind.NewQuantile(fraction, QuantileMethod.Equiprobable), one), rows =>
+            {
+                List<object> v = [.. rows.Select(r => IrEvaluator.Eval(one, model.At(r))).OfType<object>()];
+                if (v.Count == 0) return null;
+                v.Sort(static (a, b) => Order(a, b));
+                return v[Math.Max(0, (hundredths * v.Count + 99) / 100 - 1)];
+            });
+        }
+        // Between two of them: of doubles; the median of any numbers.
+        ScalarExpr whole = expressions.Of(random.Next(3) switch { 0 => LogicalTypes.Int16, 1 => LogicalTypes.Int32, _ => LogicalTypes.Int64 }, model.Columns, depth);
+        ScalarExpr real = ScalarExpr.NewCast(whole, LogicalTypes.Float64, false);
+        ScalarExpr number = kind == 0 && random.Next(2) == 0 ? whole : random.Next(2) == 0 ? real : ScalarExpr.NewConditional(expressions.Of(LogicalTypes.Boolean, model.Columns, depth),
+            Lit(LiteralValue.NewFloat64(random.Next(4) switch { 0 => double.NaN, 1 => double.PositiveInfinity, 2 => double.NegativeInfinity, _ => 0.5 })), real);
+        if (kind == 0) fraction = 0.5;
+        return (Agg(kind == 0 ? AggKind.Median : AggKind.NewQuantile(fraction, QuantileMethod.Linear), number), rows =>
+        {
+            List<double> v = [.. rows.Select(r => IrEvaluator.Eval(number, model.At(r))).OfType<object>().Select(Convert.ToDouble)];
+            if (v.Count == 0) return null;
+            v.Sort(static (a, b) => Order(a, b));
+            double place = fraction * (v.Count - 1);
+            int low = (int)Math.Floor(place);
+            if (place == low || v[low] == v[low + 1]) return v[low];
+            return v[low] * (1 - (place - low)) + v[low + 1] * (place - low);
+        });
     }
 
     /// <summary>A variance or its root, rounded: its last bits depend on how the rows were split. (Multiplied before, so that no value lies between two.)</summary>
@@ -520,16 +562,57 @@ public sealed partial class PlanTests
         }
     }
 
+    /// <summary>
+    /// The places a median and quantiles are picked at: the first value whose share reaches the fraction as it was written (0.07 of
+    /// a hundred values is the seventh, though 0.07 * 100 is more than 7 in doubles), or between two values; NaN is the largest, -0
+    /// comes before 0, and between two equal values lies that value, an infinite one too.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(4, false)]
+    [InlineData(4, true)]
+    public void QuantilesArePickedAtTheirPlaces(int threads, bool grouped)
+    {
+        static Row Of(int? i, double? d, decimal? m = null) => new(i, i is null ? null : 101 - i, null, null, null, d, null, null, null, null, null, m);
+        static ScalarExpr One(double fraction, string column) => Agg(AggKind.NewQuantile(fraction, QuantileMethod.Equiprobable), Col(column));
+        static ScalarExpr Between(double fraction) => Agg(AggKind.NewQuantile(fraction, QuantileMethod.Linear), Col("D"));
+        EngineOptions options = new(Threads: threads);
+        List<object?[]> Picked(Row[] rows, params ScalarExpr[] picks)
+        {
+            (string, ScalarExpr)[] named = [.. picks.Select(static (p, i) => ($"p{i}", p))];
+            // As one group among others, of other values.
+            Row[] all = grouped ? [.. rows.Select(static r => r with { S = 1 }), .. Enumerable.Range(0, 5000).Select(static i => Of(i, i, i) with { S = (short)(2 + i % 300) })] : rows;
+            List<object?[]> groups = WithRows(new Random(3), all, source => Tables.Run(grouped ? GroupBy(Scan(), [("k", Col("S"))], named, null, false) : Project(Scan(), named), source, options));
+            return grouped ? [.. groups.Where(static g => g[0] is (short)1).Select(static g => g[1..])] : groups;
+        }
+
+        Row[] hundred = [.. Enumerable.Range(1, 100).Select(static i => Of(i, i, i / 100m)), Of(null, null)];
+        Assert.Equal([7, 8, 1L, 100L, 0.50m, 25.75, 50.5, 100.0, 1.0],
+            Picked(hundred, One(0.07, "I"), One(0.071, "I"), One(0, "L"), One(1, "L"), One(0.5, "M"), Between(0.25), Agg(AggKind.Median, Col("I")), Between(1), Between(0)).Single());
+
+        // In order: -Infinity, -0, 0, 1, Infinity, NaN.
+        Row[] special = [Of(1, double.NaN), Of(2, 0.0), Of(3, double.PositiveInfinity), Of(4, -0.0), Of(5, double.NegativeInfinity), Of(6, 1)];
+        object?[] picked = Picked(special, One(0, "D"), One(1, "D"), One(1 / 3.0, "D"), One(0.5, "D"), Between(0.8), Between(0.9), Between(0.1), Agg(AggKind.Median, Col("D"))).Single();
+        Assert.Equal([double.NegativeInfinity, double.NaN, 0.0, 0.0, double.PositiveInfinity, double.NaN, double.NegativeInfinity, 0.5], picked);
+        Assert.True(double.IsNegative((double)picked[2]!) && !double.IsNegative((double)picked[3]!), "-0 comes before 0");
+
+        Row[] infinite = [Of(1, double.PositiveInfinity), Of(2, double.PositiveInfinity), Of(3, double.NegativeInfinity), Of(4, null)];
+        Assert.Equal([double.PositiveInfinity, double.NaN, double.NegativeInfinity], Picked(infinite, Between(0.75), Between(0.25), Between(0)).Single());
+
+        // No value: null, of one type or the other.
+        Assert.Equal([null, null, null], Picked([Of(null, null), Of(null, null)], One(0.5, "I"), Between(0.5), Agg(AggKind.Median, Col("I"))).Single());
+    }
+
     [Fact]
     public void WhatIsNotAggregated_IsNamed()
     {
         string[] Parts(LogicalPlan plan) => [.. Assert.Throws<UnsupportedPlanException>(() => CompiledQuery.Create(plan, [SourceBinding.NewTable(NoRows)])).Parts];
         Assert.Equal(["Project: column 'I' beside aggregates: (Sum(col(\"I\")) + col(\"I\"))"], Parts(Project(Scan(), ("x", Bin(BinaryOp.Add, Agg(AggKind.Sum, Col("I")), Col("I"))))));
-        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("middle", Agg(AggKind.Median, Col("L"))), ("truth", Agg(AggKind.Min, Col("B"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
+        string[] parts = Parts(GroupBy(Scan(), [("k", Col("I"))], [("middle", Agg(AggKind.NewQuantile(0.5, QuantileMethod.Nearest), Col("L"))), ("truth", Agg(AggKind.Min, Col("B"))), ("distinct", Agg(AggKind.Sum, Col("L"), true)), ("fine", Agg(AggKind.Sum, Col("L")))]));
         Assert.Equal(2, parts.Length);
-        Assert.StartsWith("GroupBy: Median(col(\"L\"))", parts[0]);
+        Assert.StartsWith("GroupBy: Quantile", parts[0]);
         Assert.StartsWith("GroupBy: ", parts[1]);
         // What is above a grouping is looked at too.
-        Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("D")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_titlecase"));
+        Assert.Contains(Parts(Project(GroupBy(Scan(), [("k", Col("T"))], [("m", Agg(AggKind.Median, Col("T")))]), ("u", ScalarExpr.NewFunction(ScalarFunction.ToTitlecase, ListModule.OfArray([Col("k")]), LogicalTypes.String)))), static p => p.Contains("to_titlecase"));
     }
 }
