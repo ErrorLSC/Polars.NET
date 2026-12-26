@@ -157,6 +157,13 @@ internal sealed class MathStep(int target, int input, IArrowType type, MathFunct
         type is FloatType ? MathBlocks.Map<float>(block, function, scratch) : MathBlocks.Map<double>(block, function, scratch);
 }
 
+/// <summary>The keys by which floating numbers of <paramref name="type"/> are in .NET's order (<see cref="MathBlocks.OrderKeys"/>).</summary>
+internal sealed class FloatOrderKeyStep(int target, int input, IArrowType type) : MappingStep(target, input)
+{
+    protected override ColumnBlock Map(in ColumnBlock block, BlockScratch scratch) =>
+        type is FloatType ? MathBlocks.OrderKeys<float>(block, scratch) : MathBlocks.OrderKeys<double>(block, scratch);
+}
+
 /// <summary>A function of two floating numbers of <paramref name="type"/>.</summary>
 internal sealed class MathStep2(int target, int first, int second, IArrowType type, MathFunction2 function) : Step
 {

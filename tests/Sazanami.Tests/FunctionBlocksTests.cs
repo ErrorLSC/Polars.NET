@@ -102,6 +102,50 @@ public sealed unsafe class FunctionBlocksTests
         }
     }
 
+    /// <summary>The integers floating numbers are sorted by: in the order .NET compares the numbers in, a NaN first, the two zeros one.</summary>
+    [Fact]
+    public void FloatingOrderKeys_AreInDotNetsOrder()
+    {
+        Random random = new(7);
+        double[] doubles = [double.NaN, -double.NaN, BitConverter.Int64BitsToDouble(0x7FF0_0000_0000_0001), BitConverter.Int64BitsToDouble(unchecked((long)0xFFFF_FFFF_FFFF_FFFF)), 0.0, -0.0, double.Epsilon, -double.Epsilon,
+            double.PositiveInfinity, double.NegativeInfinity, double.MaxValue, double.MinValue, 1, -1, 1.5, -1.5,
+            .. Enumerable.Range(0, 300).Select(_ => BitConverter.Int64BitsToDouble(random.NextInt64(long.MinValue, long.MaxValue))), .. Enumerable.Range(0, 100).Select(_ => (double)random.Next(-5, 5))];
+        float[] floats = [.. doubles.Select(static d => (float)d), float.Epsilon, -float.Epsilon, float.MaxValue, float.MinValue];
+        using BlockScratch scratch = new();
+        // Some values are null: their keys are too, and no key is left unwritten for that.
+        ulong[] valid = [.. Enumerable.Range(0, (floats.Length + 63) / 64).Select(_ => (ulong)random.NextInt64(long.MinValue, long.MaxValue))];
+        fixed (double* d = doubles)
+        fixed (float* f = floats)
+        fixed (ulong* v = valid)
+        {
+            ColumnBlock ofDoubles = MathBlocks.OrderKeys<double>(ColumnBlock.Flat(StorageType.Float64, d, v, doubles.Length), scratch);
+            ColumnBlock ofFloats = MathBlocks.OrderKeys<float>(ColumnBlock.Flat(StorageType.Float32, f, v, floats.Length), scratch);
+            Assert.Equal(StorageType.Int64, ofDoubles.Storage);
+            Assert.True(ofDoubles.Valid == v && ofFloats.Valid == v);
+            long[] keys = ofDoubles.As<long>().ToArray(), narrow = ofFloats.As<long>().ToArray();
+            for (int i = 0; i < doubles.Length; i++)
+            {
+                Assert.Equal(MathBlocks.OrderKey(doubles[i]), keys[i]);
+                for (int j = 0; j < doubles.Length; j++)
+                {
+                    if (Math.Sign(Comparer<double>.Default.Compare(doubles[i], doubles[j])) != Math.Sign(keys[i].CompareTo(keys[j]))) Assert.Fail($"{doubles[i]:R} and {doubles[j]:R}: keys {keys[i]} and {keys[j]}");
+                }
+            }
+            // A narrow number has the key of the same number as a double.
+            Assert.Equal(floats.Select(static x => MathBlocks.OrderKey(x)), narrow);
+            for (int i = 0; i < floats.Length; i++)
+            {
+                for (int j = 0; j < floats.Length; j++) Assert.Equal(Math.Sign(Comparer<float>.Default.Compare(floats[i], floats[j])), Math.Sign(narrow[i].CompareTo(narrow[j])));
+            }
+        }
+        // As the native key has them, bit for bit.
+        Assert.Equal(long.MinValue, MathBlocks.OrderKey(double.NaN));
+        Assert.Equal(0, MathBlocks.OrderKey(-0.0));
+        Assert.Equal(BitConverter.DoubleToInt64Bits(1.5), MathBlocks.OrderKey(1.5));
+        Assert.Equal(BitConverter.DoubleToInt64Bits(-1.5) ^ long.MaxValue, MathBlocks.OrderKey(-1.5));
+        Assert.Equal(long.MinValue + 0x000F_FFFF_FFFF_FFFF, MathBlocks.OrderKey(double.NegativeInfinity));
+    }
+
     private static StringViewArray Texts(IEnumerable<string?> texts)
     {
         StringViewArray.Builder builder = new();

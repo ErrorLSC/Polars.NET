@@ -81,6 +81,30 @@ internal static unsafe class MathBlocks
         }
     }
 
+    /// <summary>
+    /// An Int64 for each floating number whose order is .NET's order of the numbers (<see cref="Comparer{T}.Default"/>): NaN (any
+    /// sign, any payload) before every number, -0.0 the same as 0.0, the numbers by value; null where the number is. A number is
+    /// read as a double: the bits of a positive one ascend with it as a signed integer, those of a negative one once its
+    /// magnitude is flipped.
+    /// </summary>
+    public static ColumnBlock OrderKeys<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
+    {
+        ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<T>(), scratch);
+        int length = flat.Length;
+        long* target = scratch.RentPointer<long>(length); // every value is written
+        ReadOnlySpan<T> values = flat.As<T>();
+        for (int i = 0; i < values.Length; i++) target[i] = OrderKey(double.CreateTruncating(values[i]));
+        return ColumnBlock.Flat(StorageType.Int64, target, flat.Valid, length);
+    }
+
+    /// <summary>The key of one number (<see cref="OrderKeys"/>).</summary>
+    public static long OrderKey(double value)
+    {
+        if (double.IsNaN(value)) return long.MinValue;
+        long bits = BitConverter.DoubleToInt64Bits(value == 0 ? 0d : value);
+        return bits < 0 ? bits ^ long.MaxValue : bits;
+    }
+
     public static ColumnBlock Map<T>(in ColumnBlock first, in ColumnBlock second, MathFunction2 function, BlockScratch scratch) where T : unmanaged, IBinaryFloatingPointIeee754<T>
     {
         if (first.Length != second.Length) throw new ArgumentException($"Blocks of {first.Length} and {second.Length} rows.");

@@ -126,6 +126,9 @@ internal sealed partial class ExpressionBinder
             // The logarithms to the bases 2 and 10 have functions of their own, exact where the general one is not (1000 to the base 10).
             case ScalarExpr.Function { func.IsLog: true, args: [var number, ScalarExpr.Literal { value: LiteralValue.Float64 { Item: (2 or 10) and var to } }] } when TypeOf(number) is DoubleType && TypeOf(e) is DoubleType:
                 return Mapped(e, number, DoubleType.Default, node, (target, input) => new MathStep(target, input, DoubleType.Default, to == 2 ? MathFunction.Log2 : MathFunction.Log10));
+            // A floating sort key as an integer in .NET's order (NaN first, -0.0 as 0.0).
+            case ScalarExpr.Function { func.IsFloatOrderKey: true, args: [var number] } when TypeOf(number) is (FloatType or DoubleType) and var ordered && TypeOf(e) is Int64Type:
+                return Mapped(e, number, Int64Type.Default, node, (target, input) => new FloatOrderKeyStep(target, input, ordered));
             case ScalarExpr.Function { func: var f, args: [var number] } when OfOne(f) is { } function && TypeOf(number) is (FloatType or DoubleType) and var floating && ValueTypes.Same(TypeOf(e) ?? NullType.Default, floating):
                 return Mapped(e, number, floating, node, (target, input) => new MathStep(target, input, floating, function));
             case ScalarExpr.Function { func: var f, args: [var first, var second] } when OfTwo(f) is { } function && TypeOf(first) is (FloatType or DoubleType) and var floating

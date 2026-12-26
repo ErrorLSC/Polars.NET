@@ -246,6 +246,7 @@ public static partial class Shapes
         Rows("group list of members where", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.Where(static x => x.Paid).Select(static x => x.Id).ToList() })),
         Rows("group ordered list", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.OrderBy(static x => x.Quantity).Select(static x => x.Id).ToList() })),
         Rows("group ordered list by nullable descending then", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.OrderByDescending(static x => x.Units).ThenBy(static x => x.Day).Select(static x => x.Id).ToArray() })),
+        Rows("group ordered list by double", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.OrderByDescending(static x => x.Price).ThenBy(static x => x.Id).Select(static x => x.Id).ToList() })),
         Rows("group ordered list where", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.Where(static x => x.Paid).OrderBy(static x => x.Item).Select(static x => x.Id).ToList() })),
         Rows("group ordered list of first", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.OrderByDescending(static x => x.Quantity).Take(3).Select(static x => x.Id).ToList() })),
         Rows("group list skip take", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.Skip(1).Take(2).Select(static x => x.Id).ToList() })),

@@ -38,7 +38,6 @@ list Select	Engine	Project: there is no column ''
 list Union	ClientEvaluation	a step of it is not one the engine has, or reads what an earlier such step made. The steps that are not the engine's
 list Where	Engine	Project: there is no column ''
 list string.Join ints	Engine	Project: list_join(col("Counts"), "|") (over LargeList<Int32>, StringView)
-order by double then int	Engine	Sort: float_order_key(col("Price")) (over Double)
 prepend	Engine	Project: Scan column 'value' of type Unknown
 reverse	Engine	Reverse: the operator
 select IndexOf	Engine	Project: str_find(col("Region"), "t", true) (over StringView, StringView, Boolean)

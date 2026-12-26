@@ -87,3 +87,24 @@ let ``Strings sort ordinally`` () =
     let t = Tables()
     let rows: W array = [| { Id = 1L; S = "äpfel" }; { Id = 2L; S = "apple" }; { Id = 3L; S = "Banana" }; { Id = 4L; S = "" } |]
     Conformance.rowsInOrder t (ids (LogicalPlan.Sort(t.Scan rows, [ asc (col "S") ]))) [ [ 4L ]; [ 3L ]; [ 2L ]; [ 1L ] ]
+
+type F = { Id: int64; X: Nullable<double> }
+
+/// A floating key sorts by FloatOrderKey, an Int64 in .NET's order: a NaN before every number, -0.0 with 0.0 (rows of
+/// the two stay as they came), null where the order puts nulls; the key itself is the same integer on every engine.
+[<Fact>]
+let ``A floating sort key is in .NET's order`` () =
+    let t = Tables()
+    let x v = Nullable<double> v
+    let rows: F array =
+        [| { Id = 1L; X = x 1.5 }; { Id = 2L; X = x Double.NaN }; { Id = 3L; X = Nullable() }; { Id = 4L; X = x -0.0 }; { Id = 5L; X = x Double.NegativeInfinity }
+           { Id = 6L; X = x 0.0 }; { Id = 7L; X = x -2.5 }; { Id = 8L; X = x Double.PositiveInfinity }; { Id = 9L; X = x -0.0 } |]
+    let key = ScalarExpr.Function(ScalarFunction.FloatOrderKey, [ col "X" ], LogicalTypes.Int64)
+    let scan = t.Scan rows
+    Conformance.rowsInOrder t (ids (LogicalPlan.Sort(scan, [ asc key ]))) [ [ 3L ]; [ 2L ]; [ 5L ]; [ 7L ]; [ 4L ]; [ 6L ]; [ 9L ]; [ 1L ]; [ 8L ] ]
+    Conformance.rowsInOrder t
+        (ids (LogicalPlan.Sort(scan, [ { asc key with Descending = true; NullsLast = true } ])))
+        [ [ 8L ]; [ 1L ]; [ 4L ]; [ 6L ]; [ 9L ]; [ 7L ]; [ 5L ]; [ 2L ]; [ 3L ] ]
+    let bits (v: float) = BitConverter.DoubleToInt64Bits v
+    Conformance.rowsInOrder t (project scan [ "k", key ])
+        [ [ bits 1.5 ]; [ Int64.MinValue ]; [ null ]; [ 0L ]; [ bits Double.NegativeInfinity ^^^ Int64.MaxValue ]; [ 0L ]; [ bits -2.5 ^^^ Int64.MaxValue ]; [ bits Double.PositiveInfinity ]; [ 0L ] ]
