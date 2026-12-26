@@ -196,7 +196,7 @@ static unsafe class Nest
             }
             for (int a = 0; a < arms.Length; a++) Once(a, verify: true);
             // (An arm named in brackets does other work: beside the others, not compared with them.)
-            if (said.Where((_, a) => !arms[a].Name.StartsWith('(')).Distinct().Count() != 1) Console.WriteLine($"  !! the arms differ: {string.Join(" | ", arms.Select((arm, a) => $"{arm.Name}: {said[a]}"))}");
+            if (said.Where((_, a) => !arms[a].Name.StartsWith('(')).Distinct().Count() != 1) throw new InvalidOperationException($"{title}, T{o}: the arms differ: {string.Join(" | ", arms.Select((arm, a) => $"{arm.Name}: {said[a]}"))}");
             List<double>[] times = [.. arms.Select(static _ => new List<double>())];
             for (int round = 0; round < Env("ROUNDS", 5); round++)
                 for (int a = 0; a < arms.Length; a++) times[a].Add(Once(a, verify: false));
