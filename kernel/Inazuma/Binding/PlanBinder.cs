@@ -605,7 +605,9 @@ internal sealed partial class PlanBinder
         };
         if (item is null)
         {
-            _unsupported.Add(lists == ExpressionBinder.None ? $"Explode: {input.Scope.WhyNot(name) ?? $"no column '{name}'"}" : $"Explode: column '{name}' of {input.Expressions.TypeOf(lists).Name} values, which are no lists");
+            // (A column that is there without a register was refused where it was made: that is noted.)
+            if (lists != ExpressionBinder.None) _unsupported.Add($"Explode: column '{name}' of {input.Expressions.TypeOf(lists).Name} values, which are no lists");
+            else if (input.Scope.WhyNot(name) is { } why) _unsupported.Add($"Explode: {why}");
             return null;
         }
         Bound others = input with { Scope = new([.. input.Scope.Columns.Where(c => c.Name != name)]) };

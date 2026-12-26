@@ -1423,7 +1423,24 @@ public sealed class NestedCarryTests
         }
     }
 
-    /// <summary>The value of the row a group goes by, in an order or by a condition, may be a list, a map or a struct: that row's, whole.</summary>
+    /// <summary>The row of the least or the greatest key of ALL rows, without a grouping: one row, as of one group.</summary>
+    [Fact]
+    public void TheRowOfTheLeastKey_OfAllRows()
+    {
+        using Table table = new(new Random(87), 300, 0);
+        LogicalPlan plan = Project(table.Scan(), ("least", Fn(ScalarFunction.MinBy, Col("id"), Col("sel"))), ("greatest", Fn(ScalarFunction.MaxBy, Col("id"), Col("k"))), ("n", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false)));
+        foreach (EngineOptions way in Ways)
+        {
+            using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source)], way).Execute();
+            using RecordBatch batch = stream.ReadNextRecordBatch()!;
+            Assert.Equal(1, batch.Length);
+            Assert.Equal(table.Rows.OrderBy(static r => r.Sel).First().Id, Number(batch.Column(0), 0));
+            Assert.Equal(table.Rows.Where(static r => r.K is not null).OrderByDescending(static r => r.K).First().Id, Number(batch.Column(1), 0));
+            Assert.Equal(table.Rows.Count, Number(batch.Column(2), 0));
+            Assert.Null(stream.ReadNextRecordBatch());
+        }
+    }
+
     [Fact]
     public void AGroupsRowPickedInAnOrder_MayHoldANestedValue()
     {
