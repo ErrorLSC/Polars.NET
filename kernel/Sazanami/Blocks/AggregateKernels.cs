@@ -251,6 +251,64 @@ internal static unsafe class AggregateKernels
         if (rows > 0) states->Merge(Deviation.Of(new(values, rows)));
     }
 
+    /// <summary>
+    /// Puts the values of a group in order for a median or a quantile to be picked from: the NaN first, as many as are returned (they
+    /// count as the largest: <see cref="Placed"/>), then the numbers ascending, -0 before 0.
+    /// </summary>
+    public static int Order<T>(Span<T> values, bool floating) where T : unmanaged, INumber<T>
+    {
+        values.Sort(); // NaN before all numbers
+        if (!floating) return 0;
+        int nans = 0;
+        while (nans < values.Length && T.IsNaN(values[nans])) nans++;
+        // The two zeros compare equal, and a sort leaves them as it finds them.
+        Span<T> numbers = values[nans..];
+        int first = 0, high = numbers.Length;
+        while (first < high)
+        {
+            int middle = (int)(((uint)first + (uint)high) >> 1);
+            if (numbers[middle] < T.Zero) first = middle + 1;
+            else high = middle;
+        }
+        int end = first, negative = 0;
+        for (; end < numbers.Length && numbers[end] == T.Zero; end++) negative += T.IsNegative(numbers[end]) ? 1 : 0;
+        if (negative != 0 && negative != end - first)
+        {
+            numbers.Slice(first, negative).Fill(-T.Zero);
+            numbers[(first + negative)..end].Fill(T.Zero);
+        }
+        return nans;
+    }
+
+    /// <summary>The value at a place, counted from 0, among values in order (<see cref="Order"/>), the <paramref name="nans"/> NaN at their start being the largest.</summary>
+    public static T Placed<T>(ReadOnlySpan<T> values, int nans, int place) where T : unmanaged, INumber<T> =>
+        place < values.Length - nans ? values[nans + place] : values[0];
+
+    /// <summary>
+    /// The place, counted from 0, of the first of <paramref name="count"/> values (one at least) whose share of them reaches
+    /// <paramref name="share"/>, a fraction from 0 to 1 as it is written: exact, where a double's 0.07 times 100 is more than 7.
+    /// </summary>
+    public static int PlaceOf(decimal share, int count) => (int)Math.Clamp(decimal.Ceiling(share * count) - 1, 0, count - 1);
+
+    /// <summary>
+    /// What lies a <paramref name="fraction"/> (0 to 1) of the way from the first to the last of values in order (<see cref="Order"/>;
+    /// one at least): the value at the place that is of the places between them, or between it and the next by what is left of the
+    /// place. Between two equal values that value itself, an infinite one too.
+    /// </summary>
+    public static double Between<T>(ReadOnlySpan<T> values, int nans, double fraction) where T : unmanaged, INumber<T>
+    {
+        int count = values.Length;
+        double place = fraction * (count - 1);
+        int low = Math.Min(count - 1, (int)Math.Floor(place));
+        double part = place - low, least = double.CreateSaturating(Placed(values, nans, low));
+        if (part > 0 && low + 1 < count)
+        {
+            double next = double.CreateSaturating(Placed(values, nans, low + 1));
+            if (least != next) least = least * (1 - part) + next * part;
+        }
+        return least;
+    }
+
     /// <summary>Adds one to the count of each row's group.</summary>
     public static void Count(int* groups, int rows, long* counts)
     {
