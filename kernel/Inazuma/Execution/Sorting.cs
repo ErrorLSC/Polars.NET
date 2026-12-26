@@ -4,9 +4,44 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Expressions;
+using Kaminari.Sazanami.Grouping;
 using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
+
+/// <summary>
+/// Key columns as a sort takes them: those of lists, maps and structs as binaries that sort as their values do
+/// (<see cref="NestedKeys.Encoded"/>), made here and gone with this; the others as they are.
+/// </summary>
+internal readonly struct SortColumns : IDisposable
+{
+    private readonly List<IArrowArray>? _made;
+
+    public SortColumns(IEnumerable<IArrowArray> keys, int threads)
+    {
+        List<IArrowArray>? made = null;
+        try
+        {
+            Columns = [.. keys.Select(key =>
+            {
+                if (!NestedKeys.Are(key.Data.DataType)) return key;
+                IArrowArray bytes = NestedKeys.Encoded(key, threads);
+                (made ??= []).Add(bytes);
+                return bytes;
+            })];
+        }
+        catch
+        {
+            made?.ForEach(static m => m.Dispose());
+            throw;
+        }
+        _made = made;
+    }
+
+    public IArrowArray[] Columns { get; }
+
+    public void Dispose() => _made?.ForEach(static m => m.Dispose());
+}
 
 /// <summary>The rows in the order of <paramref name="keys"/>, those tied in the order they came: all, or the first <paramref name="most"/>.</summary>
 internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey Order)[] keys, long most = long.MaxValue, IReadOnlySet<int>? read = null) : StageSink
@@ -26,7 +61,7 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
     /// <summary>What the threads of a run know of the first rows by the first key: of numbers, and only when few are asked for.</summary>
     public FirstImages? First { get; private init; }
 
-    public override StageSink ForRun() => Merges && most > 0 && OrderedPrefix.HasValue(ValueTypes.IsBytes(keys[0].Column.Type) ? StorageType.Views : StorageTypes.Of(keys[0].Column.Type))
+    public override StageSink ForRun() => Merges && most > 0 && !NestedKeys.Are(keys[0].Column.Type) && OrderedPrefix.HasValue(ValueTypes.IsBytes(keys[0].Column.Type) ? StorageType.Views : StorageTypes.Of(keys[0].Column.Type))
         ? new SortSink(columns, keys, most, read) { First = new((int)most) } : this;
 
     public override void Dispose() => First?.Dispose();
@@ -88,12 +123,14 @@ internal sealed class SortSink(KeptColumn[] columns, (KeptColumn Column, SortKey
             {
                 // Then the keys alone are needed in one piece.
                 using RecordBatch keys = RowGatherer.Together([.. pieces.Select(p => Columns(p, keysAt))], threads);
-                asTheyCame = RowSort.Order([.. Enumerable.Range(0, keysAt.Length).Select(keys.Column)], orders, length, order.AsSpan(0, rows), threads);
+                using SortColumns columns = new(Enumerable.Range(0, keysAt.Length).Select(keys.Column), threads);
+                asTheyCame = RowSort.Order(columns.Columns, orders, length, order.AsSpan(0, rows), threads);
             }
             else
             {
                 pieces = Whole();
-                asTheyCame = RowSort.Order([.. keysAt.Select(pieces[0].Column)], orders, length, order.AsSpan(0, rows), threads);
+                using SortColumns columns = new(keysAt.Select(pieces[0].Column), threads);
+                asTheyCame = RowSort.Order(columns.Columns, orders, length, order.AsSpan(0, rows), threads);
             }
             if (!asTheyCame && mayPay && InterleavedRows.AreScattered(order.AsSpan(0, rows))) return new SortedRows(pieces, order, rows, at, threads);
             pieces = Whole();

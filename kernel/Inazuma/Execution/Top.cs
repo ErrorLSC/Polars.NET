@@ -107,7 +107,7 @@ internal sealed unsafe class TopGathering : IPartialGathering
         using RecordBatch batch = _rows.Take(threads: 1);
         int rows = Math.Min(_most, batch.Length);
         using NativeArray<int> order = new(Math.Max(1, rows));
-        RowSort.Order([.. _keys.Select(batch.Column)], _orders, batch.Length, order.AsSpan(0, rows), threads: 1);
+        using (SortColumns columns = new(_keys.Select(batch.Column), threads: 1)) RowSort.Order(columns.Columns, _orders, batch.Length, order.AsSpan(0, rows), threads: 1);
         IArrowArray[] first = new IArrowArray[batch.ColumnCount];
         try
         {

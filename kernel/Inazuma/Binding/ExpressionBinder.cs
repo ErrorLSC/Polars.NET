@@ -58,13 +58,16 @@ internal sealed partial class ExpressionBinder(List<string> unsupported)
     /// <summary>The register of <paramref name="expression"/>, whose columns are those of <paramref name="scope"/>; <see cref="None"/> when it is not supported.</summary>
     public int Bind(ScalarExpr expression, Scope scope, string node) => InRegisters(expression, scope, node) is { } e ? Bind(e, node) : None;
 
-    /// <summary>As <see cref="Bind(ScalarExpr, Scope, string)"/>, for a key (of a sort, a grouping, a join, a window): one of lists, maps or structs is noted and not supported.</summary>
+    /// <summary>As <see cref="Bind(ScalarExpr, Scope, string)"/>, for a key (of a sort, a grouping, a join, a window).</summary>
     public int BindKey(ScalarExpr expression, Scope scope, string node) => Bind(expression, scope, node) is var register and not None && CanBeKey(register, node) ? register : None;
 
-    /// <summary>Whether rows are ordered, grouped or matched by a register's values: by lists, maps and structs not yet, which is noted.</summary>
+    /// <summary>
+    /// Whether rows are ordered, grouped or matched by a register's values: by lists, maps and structs too, as the rule of
+    /// such values says (SEMANTICS.md), where their type is one a key is made of.
+    /// </summary>
     public bool CanBeKey(int register, string node)
     {
-        if (!StorageTypes.IsNested(_registers[register].Storage)) return true;
+        if (!StorageTypes.IsNested(_registers[register].Storage) || Kaminari.Sazanami.Grouping.NestedKeys.Are(TypeOf(register))) return true;
         Note($"{node}: a key of {LogicalType.NewArrow(TypeOf(register)).Display} values: {ExactExpressions.Text(Shown(Name(register)))}");
         return false;
     }

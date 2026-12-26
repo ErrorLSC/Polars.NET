@@ -41,6 +41,7 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
     [MemberData(nameof(SqlCases.Syntax), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Kernels), MemberType = typeof(SqlCases))]
     [MemberData(nameof(SqlCases.Maps), MemberType = typeof(SqlCases))]
+    [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
     public void GivesDuckDBsRows(string sql)
     {
         List<object?[]> actual = Rows(sql);
@@ -49,14 +50,20 @@ public sealed class SqlFunctionTests : IClassFixture<SqlFunctionTests.SqlData>
         Assert.True(difference is null, $"{difference}; {expected.Count} rows expected, {actual.Count} given");
     }
 
-    /// <summary>Maps order, group and match rows by no kernel yet: such a query is refused, and for that alone.</summary>
-    [Theory]
-    [MemberData(nameof(SqlCases.MapKeys), MemberType = typeof(SqlCases))]
-    public void MapsAsKeys_AreRefusedByName(string sql)
+    /// <summary>
+    /// Inside a value a null is the smallest, whatever the sort says of whole nulls: a map with a null value sorts before the map
+    /// with a value under that key, and behind it downwards. (DuckDB and PostgreSQL put it last: SEMANTICS.md, "Lists, structs and maps as values".)
+    /// </summary>
+    [Fact]
+    public void ANullInsideAMap_SortsBeforeEveryValue()
     {
-        var refused = Assert.Throws<UnsupportedPlanException>(() => Rows(sql));
-        Assert.NotEmpty(refused.Parts);
-        Assert.All(refused.Parts, static part => Assert.Contains("a key of Map<", part));
+        const string Three = "(SELECT 1 AS x, MAP {'a': 1} AS m UNION ALL SELECT 2, MAP {'a': CAST(NULL AS INTEGER)} UNION ALL SELECT 3, MAP {'a': -5}) t";
+        Assert.Equal([2, 3, 1], Rows($"SELECT x FROM {Three} ORDER BY m").Select(static r => Convert.ToInt32(r[0])));
+        Assert.Equal([2, 3, 1], Rows($"SELECT x FROM {Three} ORDER BY m NULLS LAST").Select(static r => Convert.ToInt32(r[0])));
+        Assert.Equal([1, 3, 2], Rows($"SELECT x FROM {Three} ORDER BY m DESC NULLS FIRST").Select(static r => Convert.ToInt32(r[0])));
+        // The whole null alone is where the sort says.
+        Assert.Equal([3, 4, 1, 5, 2, 6], Rows("SELECT id FROM maps ORDER BY m NULLS FIRST, id").Select(static r => Convert.ToInt32(r[0])));
+        Assert.Equal([6, 2, 1, 5, 4, 3], Rows("SELECT id FROM maps ORDER BY m DESC NULLS LAST, id").Select(static r => Convert.ToInt32(r[0])));
     }
 
     /// <summary>element_at is a map's value, map_contains_key whether it has a key, map() a map of computed keys and values; map_keys and map_values are lists.</summary>

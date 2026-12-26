@@ -211,7 +211,8 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
                 if (sorted[o].Count == 0) continue;
                 if (stop.IsSet) return false;
                 WindowOrder order = _orders[o];
-                using RowPartitions partitions = RowPartitions.Of([.. order.PartitionBy.Select(Array)], [.. order.OrderBy.Select(x => Array(x.Column))], [.. order.OrderBy.Select(static x => x.Order)], _rows, threads);
+                using SortColumns by = new(order.PartitionBy.Select(Array), threads), ordered = new(order.OrderBy.Select(x => Array(x.Column)), threads);
+                using RowPartitions partitions = RowPartitions.Of(by.Columns, ordered.Columns, [.. order.OrderBy.Select(static x => x.Order)], _rows, threads);
                 RowPartitions? reversed = null;
                 Dictionary<FrameDistances, RowFrames> known = [];
                 try
@@ -311,7 +312,7 @@ internal sealed class WindowSink(KeptColumn[] columns, WindowOrder[] orders, Win
             // What only a grouping does is done by one, however many groups there are.
             bool must = functions.Any(static f => f.Function.Of.Distinct || f.Function.Of.Collects);
             int most = must ? int.MaxValue : MostGroups;
-            AggregateSink aggregates = new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, ValueTypes.IsBytes(k.Type) ? StorageType.Views : StorageTypes.Of(k.Type)))],
+            AggregateSink aggregates = new([.. order.PartitionBy.Select(static k => new GroupKey(k.Register, k.Type, ValueTypes.IsBytes(k.Type) ? StorageType.Views : StorageTypes.Carried(k.Type) ?? StorageTypes.Of(k.Type)))],
                 [.. functions.Select(static f => f.Function.Of)], inOrder: false);
             int[] inputs = [.. aggregates.Inputs.Select(r => sink.Inputs.IndexOf(r))];
             NativeArray<int>? ids = order.PartitionBy.Length == 0 ? null : new(_rows);

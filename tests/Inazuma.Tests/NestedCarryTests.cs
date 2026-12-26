@@ -28,6 +28,7 @@ public sealed class NestedCarryTests
         public readonly List<RecordBatch> Batches = [];
         public readonly List<(long Id, int? K, int Sel)> Rows = [];
         public readonly Dictionary<long, string[]> Nested = [];
+        public readonly Dictionary<long, object?[]> Models = []; // the same as plain objects (NestedArrays.Model)
         public readonly MemoryBatchSource Source;
         public readonly string[] Names = [.. NestedArrays.Types.Select(static (_, i) => $"n{i}")];
 
@@ -58,6 +59,7 @@ public sealed class NestedCarryTests
                     long row = ((Int64Array)batch.Column(0)).GetValue(i)!.Value;
                     Rows.Add((row, ((Int32Array)batch.Column(1)).GetValue(i), ((Int32Array)batch.Column(2)).GetValue(i)!.Value));
                     Nested.Add(row, [.. Names.Select((_, c) => NestedArrays.Render(batch.Column(3 + c), i))]);
+                    Models.Add(row, [.. Names.Select((_, c) => NestedArrays.Model(batch.Column(3 + c), i))]);
                 }
                 start += count;
             }
@@ -520,19 +522,205 @@ public sealed class NestedCarryTests
         Assert.Contains("items of lists at once", Assert.Throws<NotSupportedException>(() => Kaminari.Inazuma.Execution.RowGatherer.Together(columns8, threads: 1, itemBytes: 64)).Message);
     }
 
+    /// <summary>
+    /// Rows sorted by a column of lists, maps or structs come in the order of the rule (a null inside a value the smallest;
+    /// whole nulls where the sort says, the direction its own), those tied in the order of the next key; the first of them alone too.
+    /// </summary>
+    [Fact]
+    public void RowsSortedByNestedValues_ComeInTheOrderOfTheRule()
+    {
+        using Table table = new(new Random(20261228), 2500, 0);
+        for (int c = 0; c < table.Names.Length; c++)
+        {
+            foreach (var (descending, nullsLast) in ((bool, bool)[])[(c % 2 == 0, false), (c % 2 == 1, true)])
+            {
+                int at = c;
+                List<(long Id, object? Value)> rows = [.. table.Rows.Select(r => (r.Id, table.Models[r.Id][at]))];
+                rows.Sort((a, b) =>
+                {
+                    if (a.Value is null || b.Value is null)
+                    {
+                        int nulls = (a.Value is null ? 0 : 1) - (b.Value is null ? 0 : 1);
+                        if (nulls != 0) return nullsLast ? -nulls : nulls;
+                    }
+                    int values = NestedArrays.Compare(a.Value, b.Value);
+                    return values != 0 ? (descending ? -values : values) : a.Id.CompareTo(b.Id);
+                });
+                LogicalPlan sorted = LogicalPlan.NewSort(table.Scan(), ListModule.OfArray([new SortOrder(Col(table.Names[c]), descending, nullsLast), new SortOrder(Col("id"), false, false)]));
+                Check(sorted, [table], ["id"], Ids(rows.Select(static r => r.Id)), ordered: true);
+                Check(LogicalPlan.NewLimit(sorted, 0, 40), [table], ["id"], Ids(rows.Take(40).Select(static r => r.Id)), ordered: true);
+            }
+        }
+    }
+
+    /// <summary>Rows grouped by a column of lists, maps or structs: a group for each value (a null among them), whatever the threads and however the tables are put together; the keys come back as the values.</summary>
+    [Fact]
+    public void RowsGroupedByNestedValues_AreCountedByValue()
+    {
+        using Table table = new(new Random(20261229), 3000, 0);
+        // The same rows again: every value has rows in two batches at least.
+        using Table again = new(new Random(20261229), 3000, 0);
+        EngineOptions[] ways = [.. Ways, new(Threads: 4, BlockRows: 64, MorselRows: 256, RowsApart: 64, MostApart: 256)];
+        ScalarExpr count = ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false), sum = ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("id")), false);
+        for (int c = 0; c < table.Names.Length; c++)
+        {
+            int at = c;
+            Dictionary<string, (long Count, long Sum)> expected = table.Rows.GroupBy(r => table.Nested[r.Id][at]).ToDictionary(static g => g.Key, static g => (2L * g.Count(), 2 * g.Sum(static r => r.Id)));
+            LogicalPlan both = LogicalPlan.NewUnion(table.Scan(0), again.Scan(1), true);
+            LogicalPlan plan = LogicalPlan.NewGroupBy(both, ListModule.OfArray([Col(table.Names[c])]), ListModule.OfArray([Tuple.Create("c", count), Tuple.Create("t", sum)]), FSharpOption<ScalarExpr>.None, false);
+            foreach (EngineOptions way in ways)
+            {
+                Dictionary<string, (long Count, long Sum)> got = [];
+                using IBatchStream stream = CompiledQuery.Create(plan, [SourceBinding.NewTable(table.Source), SourceBinding.NewTable(again.Source)], way).Execute();
+                while (stream.ReadNextRecordBatch() is { } batch)
+                {
+                    using (batch)
+                    {
+                        Assert.True(Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(NestedArrays.Types[c], batch.Column(0).Data.DataType), $"{table.Names[c]} came as {batch.Column(0).Data.DataType.Name}");
+                        for (int i = 0; i < batch.Length; i++)
+                            Assert.True(got.TryAdd(NestedArrays.Render(batch.Column(0), i), (Number(batch.Column(1), i), Number(batch.Column(2), i))), $"{way}: {table.Names[c]}: a value in two groups");
+                    }
+                }
+                Assert.Equal(expected.OrderBy(static g => g.Key, StringComparer.Ordinal), got.OrderBy(static g => g.Key, StringComparer.Ordinal));
+            }
+        }
+    }
+
+    /// <summary>Rows joined by a column of lists, maps or structs match where the values are the same, nulls inside them too; a row whose value is null matches none.</summary>
+    [Fact]
+    public void RowsJoinedByNestedValues_MatchByValue()
+    {
+        // The same values on both sides, row by row; more of them on the left.
+        using Table left = new(new Random(77), 320, 0), right = new(new Random(77), 150, 100_000);
+        for (int c = 0; c < left.Names.Length; c++)
+        {
+            int at = c;
+            string name = left.Names[c];
+            LogicalPlan Joined(JoinKind kind) => LogicalPlan.NewJoin(left.Scan(0), right.Scan(1), ListModule.OfArray([Col(name)]), ListModule.OfArray([Col(name)]), kind,
+                FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true);
+            ILookup<string, long> byValue = right.Rows.Where(r => right.Models[r.Id][at] is not null).ToLookup(r => right.Nested[r.Id][at], static r => r.Id);
+            IEnumerable<long> Matches(long id) => left.Models[id][at] is null ? [] : byValue[left.Nested[id][at]];
+            List<long?[]> inner = [.. left.Rows.SelectMany(l => Matches(l.Id).Select(r => (long?[])[l.Id, r]))];
+            Assert.True(inner.Count > 5, $"{name}: {inner.Count} pairs");
+            Check(Joined(JoinKind.Inner), [left, right], ["id", "id_r"], inner, ordered: false);
+            Check(Joined(JoinKind.Left), [left, right], ["id", "id_r"], [.. left.Rows.SelectMany(l => Matches(l.Id).Select(r => (long?[])[l.Id, r]).DefaultIfEmpty([l.Id, null]))], ordered: false);
+            Check(Joined(JoinKind.Semi), [left], ["id"], Ids(left.Rows.Where(l => Matches(l.Id).Any()).Select(static l => l.Id)), ordered: false, [left, right]);
+            Check(Joined(JoinKind.Anti), [left], ["id"], Ids(left.Rows.Where(l => !Matches(l.Id).Any()).Select(static l => l.Id)), ordered: false, [left, right]);
+            HashSet<long> matched = [.. inner.Select(static p => p[1]!.Value)];
+            Check(Joined(JoinKind.Full), [left, right], ["id", "id_r"],
+                [.. left.Rows.SelectMany(l => Matches(l.Id).Select(r => (long?[])[l.Id, r]).DefaultIfEmpty([l.Id, null])), .. right.Rows.Where(r => !matched.Contains(r.Id)).Select(static r => (long?[])[null, r.Id])], ordered: false);
+        }
+        // Rows that are distinct by all their columns, nested ones among them, are each there once.
+        Check(LogicalPlan.NewUnion(left.Scan(), left.Scan(), false), [left], ["id"], Ids(left.Rows.Select(static r => r.Id)), ordered: false);
+        // A window over the rows of each value.
+        ScalarExpr sum = Over(ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("sel")), false), [Col("n3")]);
+        Check(WithColumns(left.Scan(), ("s", sum)), [left], ["id"], Ids(left.Rows.Select(static r => r.Id)), ordered: false);
+    }
+
+    private static long Number(IArrowArray column, int i) => column switch
+    {
+        Int64Array x => x.GetValue(i)!.Value,
+        UInt32Array x => x.GetValue(i)!.Value,
+        UInt64Array x => checked((long)x.GetValue(i)!.Value),
+        Int32Array x => x.GetValue(i)!.Value,
+        _ => throw new NotSupportedException(column.Data.DataType.Name),
+    };
+
+    /// <summary>
+    /// Through SQL over a file DuckDB wrote: rows grouped, made distinct, joined and partitioned by maps, lists and structs
+    /// (nulls inside them, values that repeat) are DuckDB's rows; so are rows sorted by lists without a null item (where a
+    /// null item sorts DuckDB differs: SEMANTICS.md). (SQL compares maps alone with <c>=</c> yet: joins by lists and structs are in
+    /// <see cref="RowsJoinedByNestedValues_MatchByValue"/>.)
+    /// </summary>
+    [Fact]
+    public void NestedKeysOfAFile_GroupMatchAndSortAsDuckDBDoes()
+    {
+        string directory = Directory.CreateTempSubdirectory("inazuma-nested-keys").FullName;
+        try
+        {
+            using (var connection = new DuckDB.NET.Data.DuckDBConnection("Data Source=:memory:"))
+            {
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = $$"""
+                    COPY (SELECT i AS id,
+                        CASE WHEN i % 13 = 0 THEN NULL WHEN i % 13 = 1 THEN MAP {}::MAP(VARCHAR, INTEGER)
+                            ELSE MAP {'a': (i % 5)::INTEGER, 'k' || (i % 3): CASE WHEN i % 4 = 0 THEN NULL ELSE (i % 2)::INTEGER END} END AS m,
+                        CASE WHEN i % 11 = 0 THEN NULL WHEN i % 11 = 1 THEN []::BIGINT[] ELSE [i % 4, NULL, i % 3] END AS l,
+                        CASE WHEN i % 17 = 0 THEN NULL ELSE {'a': (i % 3)::INTEGER, 'b': CASE WHEN i % 5 = 0 THEN NULL ELSE 'a text of more than twelve bytes ' || (i % 4) END, 'c': [i % 2, i % 3]} END AS s,
+                        CASE WHEN i % 19 = 0 THEN NULL WHEN i % 4 = 0 THEN []::BIGINT[] WHEN i % 4 = 1 THEN [(i % 7) - 3] WHEN i % 4 = 2 THEN [(i % 7) - 3, i % 5] ELSE [(i % 7) - 3, i % 5, -(i % 3)] END AS o
+                        FROM range(3000) t(i)) TO '{{directory}}/w.parquet' (FORMAT parquet, ROW_GROUP_SIZE 700);
+                    """;
+                command.ExecuteNonQuery();
+            }
+            SqlCatalog catalog = new();
+            catalog.Register("w", Kaminari.Inazuma.Files.ParquetBatchSource.Open(Path.Combine(directory, "w.parquet")));
+            // <x>: a nested column of the result, which DuckDB gives as JSON (under another name: a sort by the column is none by its text).
+            (string Sql, bool Ordered)[] queries =
+            [
+                ("SELECT <m>, CAST(count(*) AS BIGINT) AS c, CAST(sum(id) AS BIGINT) AS t FROM w GROUP BY m", false),
+                ("SELECT <l>, CAST(count(*) AS BIGINT) AS c, CAST(min(id) AS BIGINT) AS t FROM w GROUP BY l", false),
+                ("SELECT <s>, CAST(count(*) AS BIGINT) AS c FROM w GROUP BY s", false),
+                ("SELECT <o>, CAST(count(*) AS BIGINT) AS c FROM w GROUP BY o", false),
+                ("SELECT <m>, <l>, CAST(count(*) AS BIGINT) AS c FROM w GROUP BY m, l", false),
+                ("SELECT id % 3 AS k, <s>, CAST(max(id) AS BIGINT) AS c FROM w GROUP BY id % 3, s", false),
+                ("SELECT DISTINCT <s> FROM w", false),
+                ("SELECT DISTINCT <l>, <o> FROM w", false),
+                ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m WHERE a.id < 60 AND b.id < 200", false),
+                ("SELECT a.id AS x, b.id AS y FROM (SELECT * FROM w WHERE id < 50) a LEFT JOIN (SELECT * FROM w WHERE id BETWEEN 100 AND 180) b ON a.m = b.m", false),
+                ("SELECT a.id AS x, b.id AS y FROM w a JOIN w b ON a.m = b.m AND a.id % 5 = b.id % 5 WHERE a.id < 100 AND b.id > 2800", false),
+                ("SELECT id, CAST(count(*) OVER (PARTITION BY m) AS BIGINT) AS c FROM w", false),
+                ("SELECT id, CAST(row_number() OVER (PARTITION BY l ORDER BY id) AS BIGINT) AS r FROM w", false),
+                ("SELECT id, CAST(rank() OVER (PARTITION BY id % 2 ORDER BY o) AS BIGINT) AS r FROM w", false),
+                // Above rows that come sorted by the key: none of it leans on that order.
+                ("SELECT <m>, CAST(count(*) AS BIGINT) AS c FROM (SELECT * FROM w ORDER BY m) x GROUP BY m", false),
+                ("SELECT <o>, CAST(count(*) AS BIGINT) AS c FROM (SELECT * FROM w ORDER BY o) x GROUP BY o", false),
+                ("SELECT DISTINCT <o> FROM (SELECT * FROM w ORDER BY o DESC) x", false),
+                ("SELECT a.id AS x, b.id AS y FROM (SELECT * FROM w WHERE id < 60 ORDER BY m) a JOIN (SELECT * FROM w WHERE id < 200 ORDER BY m) b ON a.m = b.m", false),
+                ("SELECT id, CAST(count(*) OVER (PARTITION BY o) AS BIGINT) AS c FROM (SELECT * FROM w ORDER BY o) x", false),
+                ("SELECT id FROM (SELECT * FROM w ORDER BY o, id) x ORDER BY o, id", true),
+                ("SELECT id FROM w ORDER BY o, id", true),
+                ("SELECT id FROM w ORDER BY o DESC NULLS LAST, id", true),
+                ("SELECT id, <o> FROM w ORDER BY o DESC NULLS FIRST, id DESC LIMIT 300", true),
+                ("SELECT <o>, o_count FROM (SELECT o, CAST(count(*) AS BIGINT) AS o_count FROM w GROUP BY o) g ORDER BY o", true),
+            ];
+            foreach (var (sql, ordered) in queries)
+            {
+                string ours = sql, theirs = sql;
+                foreach (string column in (string[])["m", "l", "s", "o"]) (ours, theirs) = (ours.Replace($"<{column}>", column), theirs.Replace($"<{column}>", $"to_json({column})::VARCHAR AS j_{column}"));
+                List<string> expected = [.. SqlOracle.DuckDbRows(directory, theirs).Select(static row => string.Join(" | ", row.Select(static v => v?.ToString() ?? "null")))];
+                var (plan, sources, inOrder) = SqlFrontend.Plan(catalog, new MemoryBatchSourceTests.Backend(), ours);
+                if (!ordered) expected.Sort(StringComparer.Ordinal);
+                foreach (EngineOptions way in Ways)
+                {
+                    List<string> actual = [];
+                    using IBatchStream stream = CompiledQuery.Create(plan, sources, way, inOrder).Execute();
+                    while (stream.ReadNextRecordBatch() is { } batch)
+                    {
+                        using (batch)
+                        {
+                            for (int i = 0; i < batch.Length; i++) actual.Add(string.Join(" | ", Enumerable.Range(0, batch.ColumnCount).Select(c => Json(batch.Column(c), i))));
+                        }
+                    }
+                    if (!ordered) actual.Sort(StringComparer.Ordinal);
+                    Assert.True(expected.SequenceEqual(actual), $"{sql}, {way}: {actual.Count} rows for {expected.Count}; first that differs: {expected.Zip(actual).Select(static (p, i) => (i, p.First, p.Second)).FirstOrDefault(static p => p.First != p.Second)}");
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     /// <summary>What the engine does not do with nested values yet is refused when the query is made, by name: never a fault while it runs.</summary>
     [Fact]
-    public void NestedValuesAsKeysOrUnderFunctions_AreRefusedByName()
+    public void NestedValuesUnderFunctionsNotDoneYet_AreRefusedByName()
     {
         using Table table = new(new Random(1), 10, 0);
         ScalarExpr n = Col("n0"), first = ScalarExpr.NewAggregation(AggKind.First, FSharpOption<ScalarExpr>.Some(n), false);
         (string Part, LogicalPlan Plan)[] refused =
         [
-            ("Sort: a key of", LogicalPlan.NewSort(table.Scan(), ListModule.OfArray([new SortOrder(n, false, false)]))),
-            ("GroupBy: a key of", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([n]), ListModule.OfArray([Tuple.Create("c", ScalarExpr.NewAggregation(AggKind.Len, FSharpOption<ScalarExpr>.None, false))]), FSharpOption<ScalarExpr>.None, false)),
-            ("Distinct: a key of", LogicalPlan.NewDistinct(table.Scan(), FSharpOption<FSharpList<string>>.None, DistinctKeep.First, true)),
-            ("Join: a key of", LogicalPlan.NewJoin(table.Scan(0), table.Scan(0), ListModule.OfArray([n]), ListModule.OfArray([n]), JoinKind.Inner, FSharpOption<string>.Some("_r"), JoinKeyCoalescing.KeepBoth, false, true)),
-            ("a key of", WithColumns(table.Scan(), ("s", Over(ScalarExpr.NewAggregation(AggKind.Sum, FSharpOption<ScalarExpr>.Some(Col("sel")), false), [n])))),
             ("GroupBy: ", LogicalPlan.NewGroupBy(table.Scan(), ListModule.OfArray([Col("k")]), ListModule.OfArray([Tuple.Create("f", first)]), FSharpOption<ScalarExpr>.None, false)),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewConditional(Below(5), n, n)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCoalesce(ListModule.OfArray([n, Col("n0")]))))),
@@ -545,7 +733,6 @@ public sealed class NestedCarryTests
             ("", WithColumns(table.Scan(), ("c", Over(ScalarExpr.NewAggregation(AggKind.Count, FSharpOption<ScalarExpr>.Some(n), false), [Col("k")])))),
             ("", WithColumns(table.Scan(), ("c", Over(first, [Col("k")], [(Col("id"), false, false)])))),
             ("", WithColumns(table.Scan(), ("c", Over(Fn(ScalarFunction.Shift, n, Int(1)), [Col("k")], [(Col("id"), false, false)])))),
-            ("a key of", LogicalPlan.NewUnion(table.Scan(), table.Scan(), false)),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalTypes.String, false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(Col("sel"), LogicalType.NewArrow(NestedArrays.Types[0]), false)))),
             ("Project: ", Project(table.Scan(), ("c", ScalarExpr.NewCast(n, LogicalType.NewArrow(NestedArrays.Types[3]), false)))),
