@@ -56,7 +56,8 @@ module internal SqlExpressions =
 
     let private aggregateNames =
         set [ "count"; "sum"; "avg"; "min"; "max"; "stddev"; "stddev_samp"; "stddev_pop"; "variance"; "var_samp"; "var_pop"
-              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
+              "median"; "quantile_cont"; "quantile_disc"; "bool_and"; "bool_or"; "every"; "any_value"; "count_if"; "approx_count_distinct"; "array_agg"; "list"; "string_agg"; "listagg"; "group_concat"
+              "arg_min"; "arg_max"; "min_by"; "max_by" ]
     /// Aggregates that are a list of the group's values, or made of one: FILTER, DISTINCT and ORDER BY inside the call say which rows it is of and in which order.
     let private listNames = set [ "array_agg"; "list"; "string_agg"; "listagg"; "group_concat" ]
     let private rankNames = set [ "rank"; "dense_rank"; "row_number" ]
@@ -1048,10 +1049,9 @@ module internal SqlExpressions =
         let agg kind (arg: ScalarExpr) = ScalarExpr.Aggregation(kind, Some arg, distinct)
         let asBigint (e: ScalarExpr) = ScalarExpr.Cast(e, LogicalTypes.Int64, false)
         // The order written inside the call: a list and joined texts are in it, a NULL key where the query's ORDER BY has it
-        // (first upwards), rows equal in every key in the order of the rows. What another aggregate gives does not depend
-        // on it; any_value() would, and is not read in an order yet.
+        // (first upwards), rows equal in every key in the order of the rows; any_value() takes its value in it. What another
+        // aggregate gives does not depend on it.
         let orders = call.OrderBy |> List.map (fun item -> orderOf binder item, item)
-        if not orders.IsEmpty && name = "any_value" then fail binder call.OrderBy.Head.Span "any_value() with ORDER BY is not supported yet" None
         /// The values of the group as a list that is never NULL: of the rows the condition holds for, each value once with
         /// DISTINCT (in the order of its first row, NULL one of them), in the order written (LINQ's shapes of
         /// g.Where(p).Select(v).Distinct().OrderBy(k): each step over the rows the steps before it left, a key written
@@ -1203,9 +1203,28 @@ module internal SqlExpressions =
                         ScalarExpr.Binary(BinaryOp.Eq, asBigint (ScalarExpr.Aggregation(AggKind.Count, Some counted, false)), zero)
                 value (ScalarExpr.Conditional(noRows, lit (LiteralValue.Null t), listOf v kept)) t
         | "any_value" ->
-            // A value of the group that is not null: its first.
+            // A value of the group that is not null: its first, in the order written inside the call where there is one.
             let v = single ()
-            value (agg AggKind.FirstNonNull v.Expr) v.Type
+            if orders.IsEmpty then value (agg AggKind.FirstNonNull v.Expr) v.Type
+            else
+                if distinct then fail binder span "any_value(DISTINCT ...) with ORDER BY is not supported" (Some "Leave DISTINCT out: one value is taken.")
+                value (ScalarExpr.Aggregation(AggKind.FirstNonNull, Some(ScalarExpr.SortBy(v.Expr, orders |> List.map (fun ((order, _), _) -> order))), false)) v.Type
+        | "arg_min"
+        | "min_by"
+        | "arg_max"
+        | "max_by" ->
+            // The value of the row whose key is the least (the greatest), of the first such row: rows without a key or
+            // without a value are passed over (DuckDB's rule); none left: NULL. A NaN key is the greatest.
+            if distinct then fail binder span $"{name}(DISTINCT ...) is not supported" None
+            match call.Arguments with
+            | [ x; k ] ->
+                let v = bind binder x
+                let key = bind binder k
+                let has = ScalarExpr.Unary(UnaryOp.IsNotNull, key.Expr)
+                let kept (e: ScalarExpr) (t: LogicalType) = ScalarExpr.Function(ScalarFunction.Filter, [ e; has ], t)
+                let ordered = ScalarExpr.SortBy(kept v.Expr v.Type, [ { Expr = kept key.Expr key.Type; Descending = (name = "arg_max" || name = "max_by"); NullsLast = false } ])
+                value (ScalarExpr.Aggregation(AggKind.FirstNonNull, Some ordered, false)) v.Type
+            | args -> fail binder span $"{name}() takes two arguments (a value and the key to choose its row by), not {args.Length}" None
         | "count_if" ->
             if distinct then fail binder span "count_if(DISTINCT ...) is not supported" (Some "Write bool_or(...) to know whether a condition holds on some row.")
             let v = expectBoolean binder span "The argument of count_if()" (single ())
@@ -1423,6 +1442,9 @@ module internal SqlExpressions =
                 | _, true -> AggKind.LastNonNull
             value (windowed sorts (frameOf binder window orders) (ScalarExpr.Aggregation(kind, Some x.Expr, false))) x.Type
         elif name = "array_agg" || name = "list" || name = "string_agg" || name = "listagg" || name = "group_concat" then
+            fail binder span $"{name}() OVER (...) is not supported yet" None
+        // (The value of the row of the least key reads its rows in the key's order: no frame of a window is taken into that yet.)
+        elif name = "arg_min" || name = "arg_max" || name = "min_by" || name = "max_by" then
             fail binder span $"{name}() OVER (...) is not supported yet" None
         elif aggregateNames.Contains name then
             // An aggregate with OVER computes over its window; its arguments bind where the window is, so over groups

@@ -125,6 +125,13 @@ public static class SqlCases
         // Of the rows a condition holds for, in an order; beside an aggregate the order changes nothing of; over no rows NULL.
         "SELECT g, sum(o ORDER BY k) AS a, array_agg(o ORDER BY k DESC) FILTER (WHERE o <> 2) AS b, array_agg(s ORDER BY o DESC) FILTER (WHERE k IS NULL) AS c, count(*) AS n FROM t GROUP BY g ORDER BY g",
         "SELECT array_agg(o ORDER BY k) AS a, array_agg(DISTINCT o) AS b, string_agg(s, ',' ORDER BY s) AS c, array_agg(DISTINCT o ORDER BY o) FILTER (WHERE o < 0) AS e FROM t WHERE o > 9",
+        // One value of a group in an order: the first that is not NULL (any_value with ORDER BY inside the call, also of the rows a
+        // condition holds for); the value of the row whose key is the least or the greatest (arg_min, arg_max, min_by, max_by),
+        // rows without a key or without a value passed over, a NaN key the greatest; over no rows, or none with a key, NULL.
+        "SELECT g, any_value(o ORDER BY k, o) AS a, any_value(s ORDER BY o DESC) AS b, any_value(k ORDER BY x DESC NULLS LAST, o) AS c, any_value(o ORDER BY o DESC) FILTER (WHERE k > 1) AS e, any_value(d ORDER BY o) AS f FROM t GROUP BY g ORDER BY g",
+        "SELECT g, arg_min(s, o) AS a, arg_max(s, o) AS b, min_by(o, x) AS c, max_by(o, x) AS e, arg_min(o, d) AS f, arg_max(k, o) AS h, arg_min(o, k) FILTER (WHERE o > 1) AS i, arg_max(o, s) AS j FROM t GROUP BY g ORDER BY g",
+        "SELECT any_value(o ORDER BY g DESC, o) AS a, arg_max(s, g * 10 + o) AS b, arg_min(s, x) AS c, arg_max(s, x) AS e FROM t",
+        "SELECT any_value(o ORDER BY k) AS a, arg_min(o, k) AS b, max_by(s, o) AS c FROM t WHERE o > 9",
         // Each value once, NULL too: in the order of the argument itself, or in none (counted, or sorted where no item is NULL).
         "SELECT g, array_agg(DISTINCT k ORDER BY k DESC) AS a, array_agg(DISTINCT g ORDER BY g) AS b, len(array_agg(DISTINCT k)) AS c, list_sort(list(DISTINCT o)) AS e FROM t GROUP BY g ORDER BY g",
         "SELECT array_agg(DISTINCT o ORDER BY o DESC) AS a, array_agg(DISTINCT k ORDER BY k NULLS LAST) AS b, array_agg(DISTINCT k) FILTER (WHERE k > 5) AS c, array_agg(DISTINCT g ORDER BY g) FILTER (WHERE o < 3) AS e, list_sort(array_agg(DISTINCT g)) AS f FROM t",
