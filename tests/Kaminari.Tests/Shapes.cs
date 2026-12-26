@@ -246,6 +246,8 @@ public static partial class Shapes
         Rows("group list of members where", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Ids = g.Where(static x => x.Paid).Select(static x => x.Id).ToList() })),
         Rows("group list of rows", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Rows = g.ToList() })),
         Rows("group string.Join of members", static (o, _) => o.GroupBy(static x => x.Customer).Select(static g => new { g.Key, All = string.Join(",", g.Select(static x => x.Region)) })),
+        Rows("group string.Join of nullable texts", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => string.Join('|', g.Select(static x => x.Item)))),
+        Rows("group list of distinct members", static (o, _) => o.GroupBy(static x => x.Region).Select(static g => new { g.Key, Units = g.Select(static x => x.Units).Distinct().ToList(), Items = g.Select(static x => x.Item).Distinct().ToArray() })),
         Rows("all rows as a list", static (o, _) => o.GroupBy(static x => 1).Select(static g => g.Select(static x => x.Id).ToList())),
         Rows("lists of each customer's orders", static (o, c) => c.Select(x => new { x.Id, Ids = o.Where(y => y.Customer == x.Id).Select(static y => y.Id).ToList() })),
         Rows("group string.Join", static (o, _) => o.GroupBy(static x => x.Paid).Select(static g => new { g.Key, All = string.Join(",", g.Select(static x => x.Region).Distinct()) })),

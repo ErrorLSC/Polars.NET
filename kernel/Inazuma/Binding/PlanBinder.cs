@@ -1017,6 +1017,9 @@ internal sealed partial class PlanBinder
                 // A list of the group's values written as a function over them: the same aggregate.
                 case ScalarExpr.Function { func.IsImplode: true } listed when Listed(listed) is { } list:
                     return Map(list);
+                // Each value once, in the order of its first row: the list's items, each once.
+                case ScalarExpr.Function { func.IsImplode: true } listed when ListedOnce(listed) is { } once:
+                    return Map(once);
                 // (A list of some of the group's rows, of them in another order or each once: not built.)
                 case ScalarExpr.Function { func.IsImplode: true }:
                     Refuse(e);
@@ -1054,7 +1057,7 @@ internal sealed partial class PlanBinder
     private static bool ReadsRowsItsOwnWay(ScalarExpr e) => e is ScalarExpr.Window or ScalarExpr.Subquery or ScalarExpr.SortBy or ScalarExpr.Slice or ScalarExpr.Udf or ScalarExpr.OuterColumn;
 
     /// <summary>Whether an expression aggregates the rows of its node.</summary>
-    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || Listed(e) is not null || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
+    private static bool HasAggregate(ScalarExpr e) => e is ScalarExpr.Aggregation or ScalarExpr.Function { func.IsNUnique: true } || Listed(e) is not null || ListedOnce(e) is not null || !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).Any(HasAggregate);
 
     /// <summary>
     /// The aggregate that <c>Implode</c> over a value of each row is (SEMANTICS.md, "A group's values as a list"): <see cref="AggKind.List"/> of it, whether
@@ -1063,6 +1066,17 @@ internal sealed partial class PlanBinder
     private static ScalarExpr.Aggregation? Listed(ScalarExpr e) =>
         e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed && IsOfARow(listed.args.Head)
             ? (ScalarExpr.Aggregation)ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(listed.args.Head), false) : null;
+
+    /// <summary>
+    /// The list of a group's distinct values (<c>Implode</c> over the values that are the first of their kind): the group's list
+    /// with each item once, in the order of its first place, null one value among them. Null for another expression.
+    /// </summary>
+    private static ScalarExpr? ListedOnce(ScalarExpr e) =>
+        e is ScalarExpr.Function { func.IsImplode: true, args: { Length: 1 } or [_, ScalarExpr.Literal { value: LiteralValue.Bool }] } listed
+        && listed.args.Head is ScalarExpr.Function { func.IsFilter: true, args: [var value, ScalarExpr.Function { func.IsIsFirstDistinct: true, args: [var first] }] }
+        && value.Equals(first) && IsOfARow(value)
+            ? ScalarExpr.NewFunction(ScalarFunction.ListUnique, ListModule.OfArray([ScalarExpr.NewAggregation(AggKind.List, FSharpOption<ScalarExpr>.Some(value), false)]), listed.returnType)
+            : null;
 
     // Whether an expression has one value for each row, read from that row alone.
     private static bool IsOfARow(ScalarExpr e) => !ReadsOtherRows(e) && !ReadsRowsItsOwnWay(e) && ScalarExprOps.children(e).All(IsOfARow);

@@ -27,8 +27,6 @@ chunk	Elements	chunks of rows (arrays)
 group first	Engine	GroupBy: col("Id").sort_by([col("Id") ASC]) (over Int32, Int32)
 group join groups	ClientEvaluation	Failed projection bindings
 group list of members where	Engine	GroupBy: implode(filter(col("Id"), col("Paid")), true)
-group string.Join	ClientEvaluation	The query's elements are groups
-group string.Join of members	ClientEvaluation	The query's elements are groups
 group where sum	Engine	GroupBy: filter(col("Quantity"), col("Paid")) (over Int32, Boolean)
 groups themselves	Elements	groups of rows (IGrouping)
 list All predicate	Engine	Filter: there is no column ''
