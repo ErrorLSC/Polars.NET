@@ -524,6 +524,19 @@ value by a condition, each of one row: the aggregate reads the rows the conditio
 null for (`g.Where(p).Sum(v)`, SQL's `FILTER (WHERE p)` on a list). A group left without such a row is a group without
 rows to that aggregate: a list without items, a sum and a count of 0, no mean, no least and no greatest value.
 
+**A group's list over steps.** The argument of `Implode` (or of `List`) may be a value under steps over the group's
+rows, each over the rows the steps before it left: `Filter` by a condition (above; one inside another keeps the rows
+both hold for), `Filter` by `IsFirstDistinct` of the value itself (each value once, at its first place, a null one of
+them), `SortBy` (the values in the order of the keys, as `Sort` puts rows: a null key where the order says, rows that
+tie in every key as they came; a `SortBy` over a `SortBy` orders by its own keys first), `Slice` (some of the rows by
+their number) and `ReverseRows`. A condition, a key and the distinct values are written under the same steps as the
+value before theirs (`g.Where(p).OrderBy(k)` is `SortBy(Filter(v, p), [Filter(k, p)])`), and are computed on the rows
+those steps left alone: what would fail on a row left out does not fail the query. The Inazuma engine runs the steps in
+the order conditions, each value once, keys, then slices and turns; it refuses by name a condition or keys after a
+slice, a condition after each value was taken once, keys other than the value itself after that, and rows counted from
+the end other than the last ones. Under `Min` and `Max` the distinct values (`Unique`, or the aggregate's distinct
+flag) are all the values.
+
 **Aggregates read a value per row.** The argument of an aggregate, of a shift or cumulative function, or of a function over a sequence (`Filter`,
 `Slice`, `SortBy`, `Implode`, `Unique`, ...), has one value for each row of the group, partition or input, also when it
 reads no column: `Sum` of the literal 4 over three rows is 12, over no rows 0.

@@ -198,8 +198,12 @@ internal sealed partial class PlanBinder
         // The same with the argument of every aggregate replaced, in turn.
         static ScalarExpr OfArguments<T>(ScalarExpr e, Func<ScalarExpr, T, ScalarExpr> replaced, T state) => e switch
         {
+            // (The least and the greatest of the distinct values are those of all.)
+            ScalarExpr.Aggregation { expr.Value: ScalarExpr.Function { func.IsUnique: true, args: [var values] } } extreme when IsExtreme(extreme.kind) =>
+                OfArguments(ScalarExpr.NewAggregation(extreme.kind, FSharpOption<ScalarExpr>.Some(values), false), replaced, state),
             // (A value of the rows a condition holds for is the aggregate's own to read: PlanBinder.Where.)
             ScalarExpr.Aggregation { expr.Value: var argument } when Where(argument) is not null => e,
+            ScalarExpr.Aggregation { kind.IsList: true, expr.Value: var argument } when Step(argument) is not null && ListOf(argument) is not null => e,
             ScalarExpr.Aggregation { expr.Value: var argument } a => ScalarExpr.NewAggregation(a.kind, FSharpOption<ScalarExpr>.Some(replaced(argument, state)), a.isDistinct),
             _ when ReadsRowsItsOwnWay(e) => e,
             _ => ScalarExprOps.mapChildren(FuncConvert.FromFunc<ScalarExpr, ScalarExpr>(part => OfArguments(part, replaced, state)), e),

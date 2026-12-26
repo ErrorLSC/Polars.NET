@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Ordering;
 using Microsoft.FSharp.Core;
 
 namespace Kaminari.Inazuma.Binding;
@@ -14,9 +15,26 @@ internal sealed partial class ExpressionBinder
     /// <summary>The digits by which a sum of as many rows as there can be has more than its values.</summary>
     private const int SumDigits = 19;
 
-    /// <summary>An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).</summary>
-    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null)
+    /// <summary>
+    /// An aggregate over the columns of <paramref name="scope"/>; null when it is not supported (noted, as <paramref name="whole"/> where that is given).
+    /// A list may be of the rows <paramref name="where"/> is true for alone, and in the order of the keys <paramref name="by"/>.
+    /// </summary>
+    public Aggregate? Aggregate(ScalarExpr.Aggregation e, Scope scope, string node, ScalarExpr? whole = null, ScalarExpr? where = null, ReadOnlySpan<SortOrder> by = default)
     {
+        // The keys a list's values are put in order by: what rows are sorted by.
+        List<ListKey> keys = [];
+        foreach (SortOrder order in by)
+        {
+            int key = Bind(order.Expr, scope, node);
+            if (key == None || !CanBeKey(key, node)) return null;
+            if (!e.kind.IsList)
+            {
+                Note($"{node}: {ExactExpressions.Text(whole ?? e)}");
+                return null;
+            }
+            // (Values that are all null are in no order.)
+            if (TypeOf(key) is not NullType) keys.Add(new(key, PlanBinder.ResultType(ValueTypes.ValueType(TypeOf(key))), new(order.Descending, !order.NullsLast)));
+        }
         // The condition whose rows alone a list is of.
         int keep = None;
         if (where is not null)
@@ -47,7 +65,7 @@ internal sealed partial class ExpressionBinder
             else Note($"{node}: {ExactExpressions.Text(whole)}");
             return null;
         }
-        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep };
+        return new(e.kind, input, from, input == None ? 0 : _registers[input].Digits, type, whole ?? Shown(over)) { Distinct = distinct, Keep = keep, By = [.. keys] };
     }
 
     private static bool Aggregates(AggKind kind, IArrowType type)

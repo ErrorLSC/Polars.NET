@@ -11,11 +11,15 @@ using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Grouping;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
 /// <summary>A key rows are grouped by: its register, the type of its values and how they are stored.</summary>
 internal readonly record struct GroupKey(int Register, IArrowType Type, StorageType Storage);
+
+/// <summary>A key a group's list is put in order by: its register, the type its values are kept as, and its direction.</summary>
+internal readonly record struct ListKey(int Register, IArrowType Type, SortKey Order);
 
 /// <summary>
 /// An aggregate of the values of a register (-1: of the rows). <paramref name="Digits"/> are the most an unscaled
@@ -31,6 +35,15 @@ internal sealed record Aggregate(AggKind Kind, int Input, IArrowType InputType, 
     /// is true for; not of those it is false or null for); -1: every row.
     /// </summary>
     public int Keep { get; init; } = -1;
+
+    /// <summary>
+    /// The keys a list's values are put in order by (`Implode` over `SortBy`), first the first, as the rows of a sort are: values
+    /// equal in all of them in the order of their rows. None: in the order of the rows.
+    /// </summary>
+    public ListKey[] By { get; init; } = [];
+
+    /// <summary>Whether another is the same aggregate of the same rows: one state is both's.</summary>
+    public bool IsSameAs(Aggregate other) => Input == other.Input && Kind.Equals(other.Kind) && Distinct == other.Distinct && Keep == other.Keep && By.AsSpan().SequenceEqual(other.By);
 
     /// <summary>Whether it is the value of one row, the first or the last: the order of the rows tells which.</summary>
     public bool Picks => Kind.IsFirst || Kind.IsLast || Kind.IsFirstNonNull || Kind.IsLastNonNull;
@@ -69,7 +82,7 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public bool ReadsOrder => InOrder || aggregates.Where((a, i) => (a.Picks || a.Lists) && Reads(i)).Any();
 
     public override int[] Inputs => _inputs ??=
-        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => a.Keep >= 0 ? (int[])[a.Input, a.Keep] : [a.Input])).Distinct()];
+        [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => (int[])[a.Input, .. a.Keep >= 0 ? [a.Keep] : (ReadOnlySpan<int>)[], .. a.By.Select(static k => k.Register)])).Distinct()];
 
     private int[]? _inputs;
 
@@ -131,12 +144,12 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _nulls = new NativeArray<long>?[sink.Inputs.Length];
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1);
-        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep)))];
+        _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.By.Select(k => k with { Register = sink.Inputs.IndexOf(k.Register) })]))];
         _groups = groups;
         if (_groups is null) Grow(1);
     }
 
-    private int StateOf(Aggregate aggregate, int input, int keep)
+    private int StateOf(Aggregate aggregate, int input, int keep, ListKey[] by)
     {
         AggKind kind = aggregate.Kind;
         if (aggregate.Distinct)
@@ -148,10 +161,10 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         }
         if (aggregate.Collects || aggregate.Lists)
         {
-            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && (c is Listed listed ? listed.Keep : -1) == keep);
+            Collected? values = _collected.Find(c => c.Input == input && c is Listed == aggregate.Lists && (c is not Listed listed || listed.Keep == keep && listed.By.AsSpan().SequenceEqual(by)));
             if (values is null)
             {
-                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
+                _collected.Add(values = aggregate.Lists ? new Listed(input, keep, by, ((ListType)aggregate.Type).ValueDataType, _sink.Keys.Length > 0, aggregate.Shown)
                     : ValueTypes.Visit<CollectedOf, Collected>(aggregate.InputType, new(input, _sink.Keys.Length > 0, aggregate.Shown)));
             }
             _quantiles.Add((values, values.Of(kind)));
@@ -353,7 +366,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], groups, only, length, scratch);
         foreach (Collected collected in _collected)
         {
-            if (collected is Listed { Keep: >= 0 } some) some.Add(columns[some.Input], columns[some.Keep], groups, only, length, _row, places, scratch);
+            if (collected is Listed listed) listed.Add(columns, groups, only, length, _row, places, scratch);
             else collected.Add(columns[collected.Input], groups, only, length, _row, places, scratch);
         }
         foreach (Picked picked in _picked) Pick(picked, columns, groups, only, length, known, places, scratch);
@@ -1734,9 +1747,10 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
         (_sink, _before) = (sink, before);
         _rows = new([.. sink.Inputs.Select(r => new KeptColumn(r, TypeOf(r)))]);
 
-        // As blocks hold it: strings as views.
+        // As blocks hold it: strings as views. (What is neither a key, a value nor a key of a list's order is a condition.)
         IArrowType TypeOf(int register) => (sink.Keys.Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault()
-            ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType ?? BooleanType.Default) switch
+            ?? sink.Aggregates.FirstOrDefault(a => a.Input == register)?.InputType
+            ?? sink.Aggregates.SelectMany(static a => a.By).Where(k => k.Register == register).Select(static k => k.Type).FirstOrDefault() ?? BooleanType.Default) switch
         {
             StringType => StringViewType.Default,
             BinaryType => BinaryViewType.Default,

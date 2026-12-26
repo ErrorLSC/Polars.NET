@@ -7,6 +7,7 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Blocks;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Ordering;
 
 namespace Kaminari.Inazuma.Execution;
 
@@ -19,14 +20,21 @@ internal sealed unsafe partial class AggregateTable
     /// take the rows of a group in any order, and tables are merged in any. Once a group has all its rows its values are put in the
     /// order of their places and the lists are made (<see cref="Pick"/>): one batch of a column of lists, read as any other.
     /// Until then the values only grow, as those of a median do (<see cref="HeldValues"/>). With <paramref name="keep"/> (the
-    /// column of a condition; -1: none) the values of the rows it is true for alone are kept.
+    /// column of a condition; -1: none) the values of the rows it is true for alone are kept. With keys (<paramref name="by"/>: each
+    /// a column) a group's values are put in the order of those, as the rows of a sort are (<see cref="RowSort"/>: the same
+    /// places of nulls, the same order of values), values equal in all keys in the order of their rows: the keys are kept beside
+    /// the values, and are what the values are sorted by once they lie group after group in the order of the rows.
     /// </summary>
-    private sealed class Listed(int input, int keep, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
+    private sealed class Listed(int input, int keep, ListKey[] by, IArrowType item, bool keyed, ScalarExpr shown) : Collected(input)
     {
         /// <summary>The column of the condition whose rows alone are listed; -1: every row.</summary>
         public int Keep => keep;
 
-        private readonly Schema _values = new([new Field("item", item, true)], null);
+        /// <summary>The columns a group's values are put in order by, and how; none: in the order of the rows.</summary>
+        public ListKey[] By => by;
+
+        private readonly Schema _values = new([new Field("item", item, true), .. by.Select(static (k, i) => new Field($"key {i}", k.Type, true))], null);
+        private readonly ColumnBlock[] _row = new ColumnBlock[1 + by.Length]; // a block of values and of each key, as they are appended
         private readonly Schema _made = new([new Field("list", new ListType(item), true)], null);
         private readonly List<RecordBatch> _pieces = []; // the values, one piece behind another, but for those still being appended
         private readonly object _gate = new();
@@ -53,11 +61,23 @@ internal sealed unsafe partial class AggregateTable
 
         public override int Of(AggKind kind) => 0;
 
-        public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch) =>
+            throw new InvalidOperationException("A group's list takes its values with their keys.");
+
+        /// <summary>Takes the values of a block's rows (<paramref name="columns"/>: the sink's inputs), of those the condition is true for where there is one, with their keys.</summary>
+        public void Add(ReadOnlySpan<ColumnBlock> columns, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        {
+            _row[0] = columns[Input];
+            for (int k = 0; k < by.Length; k++) _row[1 + k] = columns[by[k].Register];
+            if (keep >= 0) AddTrue(columns[keep], groups, only, rows, first, places, scratch);
+            else AddAll(groups, only, rows, first, places, scratch);
+        }
+
+        private void AddAll(int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
             if (rows == 0) return;
             Room(rows);
-            (_open ??= new(_values)).Append([block], rows, scratch, share: false);
+            (_open ??= new(_values)).Append(_row, rows, scratch, share: false);
             if (keyed)
             {
                 Span<int> groupOf = _groupOf.AsSpan(_length, rows);
@@ -73,16 +93,16 @@ internal sealed unsafe partial class AggregateTable
             _length += rows;
         }
 
-        /// <summary>The same of the rows <paramref name="condition"/> is true for (not of those it is false or null for).</summary>
-        public void Add(in ColumnBlock block, in ColumnBlock condition, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        // The same of the rows `condition` is true for (not of those it is false or null for).
+        private void AddTrue(in ColumnBlock condition, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
             if (rows == 0) return;
             Span<ulong> kept = scratch.RentMask(rows);
             int count = True(condition, kept, scratch);
-            if (count == rows) Add(block, groups, only, rows, first, places, scratch);
+            if (count == rows) AddAll(groups, only, rows, first, places, scratch);
             if (count == 0 || count == rows) return;
             Room(count);
-            (_open ??= new(_values)).Append([block], rows, kept, count, scratch, share: false);
+            (_open ??= new(_values)).Append(_row, rows, kept, count, scratch, share: false);
             Span<Int128> placed = _places.AsSpan(_length, count);
             Span<int> groupOf = keyed ? _groupOf.AsSpan(_length, count) : default;
             int at = 0;
@@ -144,17 +164,19 @@ internal sealed unsafe partial class AggregateTable
             using (BlockScratch scratch = new())
             {
                 int before = 0;
+                ColumnBlock[] blocks = new ColumnBlock[_row.Length]; // (its own: several may merge into tables of one kind at a time, never into one)
                 foreach (RecordBatch piece in from._pieces)
                 {
                     int low = Math.Max(start, before) - before, high = Math.Min(end, before + piece.Length) - before;
                     before += piece.Length;
                     if (low >= high) continue;
-                    read.Open([piece.Column(0)], views: true);
+                    read.Open([.. Enumerable.Range(0, piece.ColumnCount).Select(piece.Column)], views: true);
                     for (int at = low; at < high; at += Step)
                     {
                         scratch.Reset();
                         int length = Math.Min(Step, high - at);
-                        _open.Append([read.Block(0, at, length, scratch)], length, scratch, share: false);
+                        for (int c = 0; c < blocks.Length; c++) blocks[c] = read.Block(c, at, length, scratch);
+                        _open.Append(blocks, length, scratch, share: false);
                     }
                 }
             }
@@ -309,13 +331,59 @@ internal sealed unsafe partial class AggregateTable
                 ColumnBlock items = ColumnBlock.Nulls(0);
                 if (values is not null)
                 {
-                    read.Open([values.Column(0)], views: true);
+                    read.Open([.. Enumerable.Range(0, values.ColumnCount).Select(values.Column)], views: true);
                     items = read.Block(0, 0, _length, scratch);
-                    if (taken is not null) items = BlockKernels.Take(items, taken.Pointer, _length, nullRows: false, scratch);
+                    using NativeArray<int>? ordered = by.Length > 0 && _length > 1 ? InOrder(read, taken, scratch) : null;
+                    if ((ordered ?? taken) is { } rows) items = BlockKernels.Take(items, rows.Pointer, _length, nullRows: false, scratch);
                 }
                 _lists = Made(new ColumnBlock { Storage = StorageType.List, Values = ends.Pointer, Length = count, Entries = &items }, scratch);
             }
             Settle();
+        }
+
+        /// <summary>
+        /// The values to take, one after another, for each group's to lie in the order of its keys, those equal in all of them in
+        /// the order of their rows; null: the values taken as <paramref name="taken"/> says (group after group, each group's in the order
+        /// of its rows; null: as they lie) are in that order already. The keys are sorted as the columns of rows are, behind the
+        /// group's number: a sort that keeps tied rows as they came keeps them in the order of the rows.
+        /// </summary>
+        private NativeArray<int>? InOrder(ArrowBlocks read, NativeArray<int>? taken, BlockScratch scratch)
+        {
+            int length = _length, first = keyed ? 1 : 0;
+            ColumnBlock[] keys = new ColumnBlock[first + by.Length];
+            if (keyed) keys[0] = ColumnBlock.Flat(StorageType.Int32, _groupOf.Pointer, null, length);
+            for (int k = 0; k < by.Length; k++)
+            {
+                ColumnBlock key = read.Block(1 + k, 0, length, scratch);
+                keys[first + k] = taken is null ? key : BlockKernels.Take(key, taken.Pointer, length, nullRows: false, scratch);
+            }
+            Schema schema = new([.. keyed ? [new Field("group", Int32Type.Default, false)] : (ReadOnlySpan<Field>)[], .. by.Select(static (k, i) => new Field($"key {i}", k.Type, true))], null);
+            using BlockAppender appender = new(schema);
+            appender.Append(keys, length, scratch, share: false);
+            using RecordBatch batch = appender.Take();
+            NativeArray<int> order = new(length);
+            try
+            {
+                // (One thread's: the groups of a table's parts are picked by several at a time.)
+                using SortColumns columns = new(Enumerable.Range(0, batch.ColumnCount).Select(batch.Column), 1);
+                if (RowSort.Order(columns.Columns, [.. keyed ? [default] : (ReadOnlySpan<SortKey>)[], .. by.Select(static k => k.Order)], length, order.AsSpan(0, length), 1))
+                {
+                    order.Dispose();
+                    return null;
+                }
+                if (taken is not null)
+                {
+                    Span<int> rows = order.AsSpan(0, length);
+                    ReadOnlySpan<int> from = taken.AsSpan(0, length);
+                    for (int i = 0; i < rows.Length; i++) rows[i] = from[rows[i]];
+                }
+                return order;
+            }
+            catch
+            {
+                order.Dispose();
+                throw;
+            }
         }
 
         // A batch of the lists of a block.

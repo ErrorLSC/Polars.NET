@@ -77,6 +77,47 @@ let ``An aggregate over Filter reads the rows its condition holds for`` () =
         [ [ 3L; 2L; 1L; null; 1L; 1L; 1L; 1.0; 6L ]; [ 1L; 1L; 7L; null; 7L; 1L; 7L; 7.0; 9L ]; [ 2L; 0L; null; null; 0L; 0L; null; null; 4L ] ]
     Conformance.rowsInOrder t (project (t.Scan rows) aggregates) [ [ 3L; 1L; null; 8L; 2L; 1L; 4.0; 19L ] ]
 
+/// A group's list over steps (SEMANTICS.md, "A group's values as a list"): `SortBy` puts the values in the order of keys
+/// as a sort puts rows (a null key first, or last where told; rows that tie as they came), `Filter` by `IsFirstDistinct`
+/// of the value leaves each value once (a null one of them), `Slice` takes some by their number; a condition, a key and
+/// the distinct values are written under the steps before theirs. A filter inside a filter keeps the rows both hold for.
+[<Fact>]
+let ``A group's list over steps is in the order of its keys, of each value once, of some rows`` () =
+    let t = Tables()
+    let row k v w = { K = k; V = v; W = w }
+    let rows = [| row 1L (n 10L) (n 2L); row 2L nul (n 5L); row 1L (n 20L) nul; row 2L (n 6L) (n 5L); row 1L (n 30L) (n 1L); row 2L (n 7L) (n 3L); row 1L (n 40L) (n 2L) |]
+    let by (keys: (ScalarExpr * bool * bool) list) (value: ScalarExpr) = ScalarExpr.SortBy(value, keys |> List.map (fun (key, descending, nullsLast) -> { Expr = key; Descending = descending; NullsLast = nullsLast }))
+    let listed (rows: ScalarExpr) = fn ScalarFunction.Implode [ rows; ScalarExpr.Literal(LiteralValue.Bool true) ]
+    let kept (value: ScalarExpr) = fn ScalarFunction.Filter [ value; bin BinaryOp.Gt (col "W") (i64 1L) ]
+    let once (value: ScalarExpr) = fn ScalarFunction.Filter [ value; fn ScalarFunction.IsFirstDistinct [ value ] ]
+    let lists =
+        [ by [ col "W", false, false ] (col "V") |> listed
+          by [ col "W", true, true ] (col "V") |> listed
+          by [ kept (col "V"), true, true ] (kept (col "V")) |> listed
+          by [ once (col "W"), false, false ] (once (col "W")) |> listed
+          once (by [ col "V", true, false ] (col "W")) |> listed
+          ScalarExpr.Slice(by [ col "W", false, false ] (col "V"), 1L, 2u) |> listed
+          fn ScalarFunction.Filter [ kept (col "V"); kept (bin BinaryOp.Gt (col "V") (i64 10L)) ] |> listed ]
+    let items (list: ScalarExpr) = [ fn ScalarFunction.ListLen [ list ]; yield! [ 0L .. 3L ] |> List.map (fun i -> fn ScalarFunction.ListGet [ list; i64 i ]) ]
+    let columns = lists |> List.collect items |> List.mapi (fun i e -> $"c{i}", e)
+    Conformance.rowsInOrder t (LogicalPlan.GroupBy(t.Scan rows, [ col "K" ], columns, None, true))
+        [ [ 1L
+            4L; 20L; 30L; 10L; 40L
+            4L; 10L; 40L; 30L; 20L
+            2L; 40L; 10L; null; null
+            3L; null; 1L; 2L; null
+            3L; 2L; 1L; null; null
+            2L; 30L; 10L; null; null
+            1L; 40L; null; null; null ]
+          [ 2L
+            3L; 7L; null; 6L; null
+            3L; null; 6L; 7L; null
+            3L; 7L; 6L; null; null
+            2L; 3L; 5L; null; null
+            2L; 5L; 3L; null; null
+            2L; null; 6L; null; null
+            0L; null; null; null; null ] ]
+
 [<Fact>]
 let ``Std is null with no more than ddof values`` () =
     let t = Tables()
