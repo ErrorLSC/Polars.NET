@@ -138,7 +138,7 @@ module internal SqlExpressions =
     // ----------------------------------------------------------------------------------------------------------
 
     /// A string literal read as a date or a timestamp, for an implicit cast (`d_date > '2000-01-01'`).
-    /// A date or a timestamp literal read by the ISO 8601 forms, as a cast of text reads it (ScalarExprOps.isoTextAs):
+    /// A date or a timestamp literal read by the ISO 8601 forms, as a cast of text reads it (ScalarFunction.StrIsoTemporal):
     /// a date, or a date and a time after `T` or a space, seconds and their fraction optional; a date is the date of
     /// such text. None when the text is neither.
     let private tryParseTemporal (text: string) (target: LogicalType) : LiteralValue option =

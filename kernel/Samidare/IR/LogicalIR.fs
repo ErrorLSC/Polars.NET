@@ -489,6 +489,10 @@ type ScalarFunction =
     | StrToDate
     /// The format argument is a .NET date and time format string.
     | StrToTime
+    /// `[text]` read as the return type (a date, a timestamp or a time of day) by the ISO 8601 forms of that type, after
+    /// trimming it; null where it is none of them: what a non-strict Cast of text to a temporal type means
+    /// (SEMANTICS.md, Casts). A backend with no such reader parses the forms one by one (TextShapes.isoTextAs).
+    | StrIsoTemporal
     /// `[year; month; day]` (integers): the date, null where a part is null or .NET's constructor would throw.
     | DtFromParts
     | DtIsLeapYear
@@ -832,6 +836,7 @@ type ScalarFunction =
         | ScalarFunction.StrToDatetime -> "str_to_datetime"
         | ScalarFunction.StrToDate -> "str_to_date"
         | ScalarFunction.StrToTime -> "str_to_time"
+        | ScalarFunction.StrIsoTemporal -> "str_iso_temporal"
         | ScalarFunction.DtFromParts -> "dt_from_parts"
         | ScalarFunction.DtIsLeapYear -> "dt_is_leap_year"
         | ScalarFunction.DtToString -> "dt_to_string"
@@ -1033,6 +1038,7 @@ type ScalarFunction =
         | "str_to_datetime" -> ScalarFunction.StrToDatetime
         | "str_to_date" -> ScalarFunction.StrToDate
         | "str_to_time" -> ScalarFunction.StrToTime
+        | "str_iso_temporal" -> ScalarFunction.StrIsoTemporal
         | "dt_from_parts" -> ScalarFunction.DtFromParts
         | "dt_is_leap_year" -> ScalarFunction.DtIsLeapYear
         | "dt_to_string" -> ScalarFunction.DtToString

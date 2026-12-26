@@ -85,8 +85,11 @@ internal sealed partial class ExpressionBinder
             // Values as text, and text as values: a text that is none fails a checked cast on the rows of its branch, and is null otherwise.
             case ScalarExpr.Cast { targetType: LogicalType.Arrow { arrowType: StringType or StringViewType } } c when TypeOf(c.expr) is { } shown && TextBlocks.Shows(shown):
                 return Mapped(e, c.expr, StringViewType.Default, node, (target, input) => new TextOfStep(target, input, shown));
+            // (A date or a time is read from text without the space around it, also where no pass made the cast a function.)
             case ScalarExpr.Cast { isStrict: false, targetType: LogicalType.Arrow { arrowType: var read } } c when IsText(c.expr) && TextBlocks.Reads(read):
-                return Read(e, c.expr, read, strict: false, node);
+                return Read(e, read is Date32Type or TimestampType ? Trimmed(c.expr) : c.expr, read, strict: false, node);
+            case ScalarExpr.Function { func.IsStrIsoTemporal: true, args: [var text], returnType: LogicalType.Arrow { arrowType: (Date32Type or TimestampType) and var read } } when IsText(text) && TextBlocks.Reads(read):
+                return Read(e, Trimmed(text), read, strict: false, node);
             case ScalarExpr.Function { func.IsCheckedCast: true, args: [var text, var guard], returnType: LogicalType.Arrow { arrowType: var read } } when IsTrue(guard) && IsText(text) && TextBlocks.Reads(read):
                 return Read(e, text, read, strict: true, node);
             case ScalarExpr.Function { func: { IsToUpper: true } or { IsToLower: true } } f when f.args is [var text] && TypeOf(text) is StringType or StringViewType:
@@ -195,6 +198,9 @@ internal sealed partial class ExpressionBinder
             return target;
         }
 
+        static ScalarExpr Trimmed(ScalarExpr text) =>
+            ScalarExpr.NewFunction(ScalarFunction.Strip, Microsoft.FSharp.Collections.ListModule.OfArray([text, ScalarExpr.NewLiteral(LiteralValue.NewNull(LogicalTypes.String))]), LogicalTypes.String);
+
         bool IsText(ScalarExpr text) => TypeOf(text) is StringType or StringViewType;
 
         static bool IsTrue(ScalarExpr guard) => guard is ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } };
@@ -215,23 +221,6 @@ internal sealed partial class ExpressionBinder
         int target = Add(type, e, strict ? _guard : Under(input), type is Decimal128Type decimals ? decimals.Precision : 0);
         Steps.Add(new TextCastStep(target, input, type, active, _registers[target].Shown));
         return target;
-    }
-
-    /// <summary>
-    /// The times of text read by each ISO 8601 form in turn, the first that reads it (what a cast of text to a time that gives
-    /// null is made into, ScalarExprOps.isoTextAs): read once. Null for another expression.
-    /// </summary>
-    private int? IsoTimes(ScalarExpr.Coalesce forms, string node)
-    {
-        if (TypeOf(forms) is not TimestampType { Timezone: null or "" } time || forms.exprs.Length != ScalarExprOps.isoDateTimeFormats.Length) return null;
-        ScalarExpr? text = null;
-        foreach (var (form, format) in forms.exprs.Zip(ScalarExprOps.isoDateTimeFormats))
-        {
-            if (form is not ScalarExpr.Function { func.IsStrToDatetime: true, args: [var read, ScalarExpr.Literal { value: LiteralValue.String { Item: var how } }, ScalarExpr.Literal { value: LiteralValue.Bool { Item: true } }] }
-                || how != format || TypeOf(read) is not (StringType or StringViewType) || text is not null && !text.Equals(read)) return null;
-            text = read;
-        }
-        return text is null ? null : Read(forms, text, time, strict: false, node);
     }
 
     private static ScalarExpr Text(string value) => ScalarExpr.NewLiteral(LiteralValue.NewString(value));

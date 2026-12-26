@@ -8,7 +8,7 @@ open Kaminari.Sazanami.Marshalling
 /// (OverflowException, as .NET's Sum of int / long and Average of long), and the conversions between decimals and
 /// floating values (DecimalToFloating, FloatingToDecimal: .NET 11's, on every runtime), the products of decimals
 /// (DecimalProduct: at the scale of both operands), and the non-strict casts of
-/// text to a temporal type (read by the ISO 8601 forms, ScalarExprOps.isoTextAs), and the instants (DateTimeOffset
+/// text to a temporal type (read by the ISO 8601 forms: StrIsoTemporal), and the instants (DateTimeOffset
 /// constants) beside a column without a time zone, or of another than UTC.
 ///
 /// A .NET enum is stored as an engine Enum column (categories in underlying-value order), as a column of its member
@@ -572,11 +572,11 @@ module internal EnumResolution =
             | LogicalType.Arrow(:? Apache.Arrow.Types.FloatType | :? Apache.Arrow.Types.DoubleType),
               LogicalType.Arrow(:? Apache.Arrow.Types.Decimal128Type) ->
                 ScalarExpr.Function(ScalarFunction.FloatingToDecimal, [ inner' ], t)
-            // Text as a date, a timestamp or a time: read by the ISO 8601 forms (engines without a cast of text to a
-            // temporal type parse it).
-            | LogicalType.Arrow(:? Apache.Arrow.Types.StringViewType | :? Apache.Arrow.Types.StringType | :? Apache.Arrow.Types.LargeStringType), _
-                when not strict && (ScalarExprOps.isoTextAs t inner').IsSome ->
-                (ScalarExprOps.isoTextAs t inner').Value
+            // Text as a date, a timestamp or a time: read by the ISO 8601 forms, which a backend does as it can.
+            | LogicalType.Arrow(:? Apache.Arrow.Types.StringViewType | :? Apache.Arrow.Types.StringType | :? Apache.Arrow.Types.LargeStringType),
+              LogicalType.Arrow(:? Apache.Arrow.Types.Date32Type | :? Apache.Arrow.Types.Time64Type | :? Apache.Arrow.Types.TimestampType)
+                when not strict ->
+                ScalarExpr.Function(ScalarFunction.StrIsoTemporal, [ inner' ], t)
             | _ -> ScalarExpr.Cast(inner', t, strict)
         // .NET's product of decimals keeps the places of both operands, the engine's the larger of their scales: one
         // operand is widened to their sum (to 18, as a column of `decimal` has; never below its own), which the product

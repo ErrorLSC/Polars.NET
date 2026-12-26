@@ -366,6 +366,10 @@ internal static class PolarsScalarLowerer
             case ScalarExpr.Function { func.IsFloatingToDecimal: true, args: [var value], returnType: LogicalType.Arrow { arrowType: Decimal128Type d } }:
                 return PolarsWrapper.DotNetFloatToDecimal(Lower(value), d.Precision, d.Scale);
 
+            // Polars has no cast of text to a date or a time that reads these forms: each parsed in turn, the first that reads it.
+            case ScalarExpr.Function { func.IsStrIsoTemporal: true, args: [var text], returnType: var target } when TextShapes.isoTextAs(target, text) is { Value: var parses }:
+                return Lower(parses);
+
             case ScalarExpr.Function f:
                 return LowerFunction(f.func, f.args);
 

@@ -93,4 +93,4 @@ Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correla
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Aggregates over no correlated rows keep their rules	EF402527DC7C	GroupBy: List(col("Day")) (over Int64)
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Operators over several rows run for each outer row's rows apart	3A89755865F1	Reverse: the operator
 Polars.NET.Linq.Conformance.Tests.SubqueryConformance.Operators over several rows run for each outer row's rows apart	71AD5ADFA786	Reverse: the operator
-Polars.NET.Linq.Conformance.Tests.TextCastConformance.Text casts to dates, timestamps and times by the ISO forms	4AD057758F67	Project: strip(col("S"), null(StringView)) (over StringView, StringView); Project: str_to_datetime(strip(col("S"), null(StringView)), "yyyy-MM-dd HH:mm:ss.FFFFFFF", true) (over StringView, Boolean); Project: str_to_datetime(strip(col("S"), null(StringView)), "yyyy-MM-ddTHH:mm", true) (over StringVie ...
+Polars.NET.Linq.Conformance.Tests.TextCastConformance.Text casts to dates, timestamps and times by the ISO forms	0460C94750F3	Project: str_iso_temporal(col("S")) (over StringView)

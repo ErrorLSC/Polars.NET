@@ -2,8 +2,8 @@ namespace Kaminari.Samidare.IR
 
 open System.ComponentModel
 
-/// `StrPosition` and `SplitPart` written in the IR's older functions (patterns, lists), for a backend that has no
-/// kernel of theirs: the same values, by more work.
+/// `StrPosition`, `SplitPart` and `StrIsoTemporal` written in the IR's older functions (patterns, lists, parses by a
+/// format), for a backend that has no kernel of theirs: the same values, by more work.
 [<EditorBrowsable(EditorBrowsableState.Never)>]
 module TextShapes =
 
@@ -30,3 +30,26 @@ module TextShapes =
         let parts = ScalarExpr.Function(ScalarFunction.StrSplit, [ s; str separator; lit (LiteralValue.Bool true) ], LogicalType.ListOf LogicalTypes.String)
         let part = ScalarExpr.Function(ScalarFunction.ListGet, [ parts; int64 (n - 1L) ], LogicalTypes.String)
         ScalarExpr.Conditional(isNull s, lit (LiteralValue.Null LogicalTypes.String), ScalarExpr.Coalesce [ part; str "" ])
+
+    /// `StrIsoTemporal` as the parses of each form in turn: the text as `target` (a date, a timestamp or a time of day), read by
+    /// the ISO 8601 forms of that type row by row after trimming it, null where none matches.
+    /// A timestamp is read as a naive one, then cast to the target's unit and time zone; a date is the date of a
+    /// timestamp's text (a date alone, or with a time). None for any other target.
+    let isoTextAs (target: LogicalType) (text: ScalarExpr) : ScalarExpr option =
+        let trimmed = ScalarExpr.Function(ScalarFunction.Strip, [ text; ScalarExpr.Literal(LiteralValue.Null LogicalTypes.String) ], LogicalTypes.String)
+        let parses (parse: ScalarFunction) (resultType: LogicalType) (formats: string list) =
+            let exact (format: string) =
+                ScalarExpr.Function(parse, [ trimmed; ScalarExpr.Literal(LiteralValue.String format); ScalarExpr.Literal(LiteralValue.Bool true) ], resultType)
+            match formats with
+            | [ format ] -> exact format
+            | _ -> ScalarExpr.Coalesce(List.map exact formats)
+        match target with
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Date32Type) ->
+            Some(ScalarExpr.Cast(parses ScalarFunction.StrToDatetime LogicalTypes.Datetime ScalarExprOps.isoDateTimeFormats, LogicalTypes.Date, false))
+        | LogicalType.Arrow(:? Apache.Arrow.Types.Time64Type) ->
+            let time = parses ScalarFunction.StrToTime LogicalTypes.Time ScalarExprOps.isoTimeFormats
+            Some(if target = LogicalTypes.Time then time else ScalarExpr.Cast(time, target, false))
+        | LogicalType.Arrow(:? Apache.Arrow.Types.TimestampType) ->
+            let naive = parses ScalarFunction.StrToDatetime LogicalTypes.Datetime ScalarExprOps.isoDateTimeFormats
+            Some(if target = LogicalTypes.Datetime then naive else ScalarExpr.Cast(naive, target, false))
+        | _ -> None

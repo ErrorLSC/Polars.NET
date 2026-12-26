@@ -162,11 +162,12 @@ range) fails the query with `QueryErrorKind.InvalidCast`, its message naming the
 Guards). Text converts to a temporal type by the ISO 8601 forms of that type, after trimming it: a timestamp is a
 date, or a date and a time after `T` or a space (seconds and their fraction optional); a date is the date of such
 text (`'2001-02-03 04:05'` is 2001-02-03); a time of day is `HH:mm`, seconds and their fraction optional. Other text
-does not convert (a non-strict `Cast` gives null). Text converts to a number where it is exactly a value of the type,
+does not convert (a non-strict `Cast` gives null; the pass that knows the types makes it `StrIsoTemporal`, which a
+backend reads as it can). Text converts to a number where it is exactly a value of the type,
 and is never rounded: an integer and a decimal are digits with an optional sign, point and exponent (`12`, `-1.50`,
 `1e3`) whose value has no places for an integer (`1.0` is 1, `1.5` does not convert) and no more than the scale and
 the precision of a decimal; a floating type takes the nearest value, and `inf`, `infinity` and `nan` in any case; a
-boolean is `true` / `false`, `t` / `f` or `1` / `0` in any case. The text is read whole: a frontend that allows
+boolean is `true` / `false`, `t` / `f`, `yes` / `no`, `y` / `n` or `1` / `0` in any case. The text is read whole: a frontend that allows
 space around it trims it first (SQL does). A value cast to text is: an integer's digits behind a `-`; a decimal with
 all the places of its scale; a floating value's shortest digits that read back as it, with a point or an exponent
 (`2.0`, `0.00001`, `1e+16`, `1.5e-7`; `NaN`, `inf`, `-inf`); `true` / `false`; a date as `yyyy-MM-dd`; a time without
