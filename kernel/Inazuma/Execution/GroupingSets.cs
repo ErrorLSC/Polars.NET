@@ -50,9 +50,25 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
 
         private IEnumerable<IPartialGathering> All => parts.OfType<IPartialGathering>();
 
-        public int Rows => (int)Math.Min(int.MaxValue, All.Sum(static p => (long)p.Rows));
+        public int Rows
+        {
+            get
+            {
+                long rows = 0;
+                foreach (IPartialGathering? part in parts) rows += part?.Rows ?? 0;
+                return (int)Math.Min(int.MaxValue, rows);
+            }
+        }
 
-        public long Held => All.Sum(static p => p.Held);
+        public long Held
+        {
+            get
+            {
+                long held = 0;
+                foreach (IPartialGathering? part in parts) held += part?.Held ?? 0;
+                return held;
+            }
+        }
 
         public void Begin(long number, IPartialGathering? after = null)
         {
@@ -73,7 +89,17 @@ internal sealed class GroupingSetsSink(GroupKey[] keys, Aggregate[] aggregates, 
             }
         }
 
-        public bool Partitions => All.Any(static p => p.Partitions);
+        public bool Partitions
+        {
+            get
+            {
+                foreach (IPartialGathering? part in parts)
+                {
+                    if (part is { Partitions: true }) return true;
+                }
+                return false;
+            }
+        }
 
         public void Partition()
         {

@@ -26,16 +26,15 @@ internal sealed unsafe partial class AggregateTable
         /// <summary>The column of the condition whose rows alone are counted; -1: every row.</summary>
         public int Keep => keep;
 
-        /// <summary>Takes the values of a block's rows, of those <paramref name="condition"/> is true for where there is one.</summary>
-        public void Add(in ColumnBlock block, ColumnBlock? condition, int* groups, int only, int rows, BlockScratch scratch)
+        /// <summary>Takes the values of a block's rows, of those the condition is true for where there is one (<paramref name="true"/>: those rows; null: every row).</summary>
+        public void Add(in ColumnBlock block, ulong* @true, int* groups, int only, int rows, BlockScratch scratch)
         {
-            if (condition is not { } holds || rows == 0)
+            if (@true == null || rows == 0)
             {
                 Add(block, groups, only, rows, scratch);
                 return;
             }
-            Span<ulong> kept = scratch.RentMask(rows);
-            BlockKernels.LoadTrue(holds, kept, scratch);
+            ReadOnlySpan<ulong> kept = new(@true, Masks.Words(rows));
             int count = Masks.Count(kept);
             if (count == rows) Add(block, groups, only, rows, scratch);
             if (count == 0 || count == rows) return;

@@ -256,12 +256,18 @@ internal static unsafe class JoinMasks
     /// <summary>The rows whose count is not zero, as a mask; how many they are.</summary>
     public static int Matched(int* counts, int length, Span<ulong> mask)
     {
-        int matched = 0;
-        for (int start = 0; start < length; start += 64)
+        int matched = 0, full = length & ~63;
+        for (int start = 0; start < full; start += 64)
+        {
+            ulong word = Masks.NotEqual(new(counts + start, 64), 0);
+            mask[start >> 6] = word;
+            matched += System.Numerics.BitOperations.PopCount(word);
+        }
+        if (full < length)
         {
             ulong word = 0;
-            for (int i = 0, rows = Math.Min(64, length - start); i < rows; i++) word |= (ulong)JoinKeys.One(counts[start + i] != 0) << i;
-            mask[start >> 6] = word;
+            for (int i = 0; i < length - full; i++) word |= (ulong)JoinKeys.One(counts[full + i] != 0) << i;
+            mask[full >> 6] = word;
             matched += System.Numerics.BitOperations.PopCount(word);
         }
         return matched;

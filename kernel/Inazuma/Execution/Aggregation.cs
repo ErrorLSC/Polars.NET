@@ -131,7 +131,10 @@ internal sealed class AggregateSink(GroupKey[] keys, Aggregate[] aggregates, boo
     public bool InOrder => inOrder && (keys.Length > 0 || IsLevel);
 
     /// <summary>Whether the places of the rows are needed: for that, or to find a first or a last one.</summary>
-    public bool ReadsOrder => InOrder || aggregates.Where((a, i) => (a.Picks || a.Lists) && Reads(i)).Any();
+    public bool ReadsOrder => InOrder || _byRows;
+
+    // Whether an aggregate that is read goes by a row of its group, or keeps its rows.
+    private readonly bool _byRows = aggregates.Where((a, i) => (a.Picks || a.Lists) && read?.Contains(keys.Length + i) != false).Any();
 
     public override int[] Inputs => _inputs ??=
         [.. keys.Select(static k => k.Register).Concat(aggregates.Where((a, i) => a.Input >= 0 && Reads(i)).SelectMany(static a => (int[])[a.Input, .. a.Keep >= 0 ? [a.Keep] : (ReadOnlySpan<int>)[], .. a.Steps.SelectMany(static s => s.Columns).Select(static k => k.Register)])).Distinct()];
@@ -181,6 +184,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
     private long _newest = -1;  // the last morsel begun so far: a later one opens groups, and is the first row of no other
     private bool _late;         // whether the rows at hand are of one before that
     private readonly int[] _states; // where each aggregate's state is among those of its kind
+    private readonly int[] _conditions; // the columns of the conditions whose rows alone some states take, each once
     private int _count; // the groups whose states are there
 
     public AggregateTable(AggregateSink sink) : this(sink, sink.Keys.Length > 0 ? new(sink.Keys.Length) : null)
@@ -197,6 +201,7 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _countsNulls = [.. sink.Inputs.Select((_, input) => sink.Aggregates.Where((a, i) => _inputs[i] == input && !a.Picks && !a.Distinct && !a.Spreads && !a.Lists).Any())];
         if (sink.InOrder) _ = PickedBy(false, -1, -1, []);
         _states = [.. sink.Aggregates.Select((a, i) => _inputs[i] < 0 ? -1 : StateOf(a, _inputs[i], a.Keep < 0 ? -1 : sink.Inputs.IndexOf(a.Keep), [.. a.Steps.Select(s => s.Over(r => sink.Inputs.IndexOf(r)))]))];
+        _conditions = [.. _picked.Select(static p => p.Keep).Concat(_distincts.Select(static d => d.Keep)).Concat(_collected.OfType<Listed>().Select(static l => l.Keep)).Where(static k => k >= 0).Distinct()];
         _groups = groups;
         if (_groups is null) Grow(1);
     }
@@ -407,14 +412,25 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
         _doubles.Add(columns, groups, only, length, scratch);
         _deviations.Add(columns, groups, only, length, scratch);
         foreach (Extremes extremes in _extremes) extremes.Add(columns[extremes.Input], groups, only, length, scratch);
-        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], distincts.Keep < 0 ? null : columns[distincts.Keep], groups, only, length, scratch);
+        // The rows each condition is true for (not by nulls: a value of theirs may be a null of its own), once for all the states that go
+        // by it: every word is written.
+        int words = Masks.Words(length);
+        ulong* conditions = _conditions.Length == 0 || length == 0 ? null : scratch.RentPointer<ulong>(_conditions.Length * words);
+        if (conditions != null)
+        {
+            for (int c = 0; c < _conditions.Length; c++) BlockKernels.LoadTrue(columns[_conditions[c]], new(conditions + (long)c * words, words), scratch);
+        }
+        foreach (Distincts distincts in _distincts) distincts.Add(columns[distincts.Input], True(distincts.Keep), groups, only, length, scratch);
         foreach (Collected collected in _collected)
         {
-            if (collected is Listed listed) listed.Add(columns, groups, only, length, _row, places, scratch);
+            if (collected is Listed listed) listed.Add(columns, True(listed.Keep), groups, only, length, _row, places, scratch);
             else collected.Add(columns[collected.Input], groups, only, length, _row, places, scratch);
         }
-        foreach (Picked picked in _picked) Pick(picked, columns, groups, only, length, known, places, scratch);
+        foreach (Picked picked in _picked) Pick(picked, columns, True(picked.Keep), groups, only, length, known, places, scratch);
         _row += length;
+
+        // Those of the condition in a column, for the states to read; null: there is none (or no row).
+        ulong* True(int keep) => keep < 0 || conditions == null ? null : conditions + (long)_conditions.AsSpan().IndexOf(keep) * words;
     }
 
     // No rows yet, the memory kept.
@@ -506,10 +522,29 @@ internal sealed unsafe partial class AggregateTable : IPartialGathering, IRowBlo
 
     private const int Step = 2048;
 
-    int IPartialGathering.Rows => Math.Max(Math.Max(_count, _distincts.Count == 0 ? 0 : _distincts.Max(static d => d.Pairs)), _collected.Count == 0 ? 0 : _collected.Max(static c => c.Count));
+    int IPartialGathering.Rows
+    {
+        get
+        {
+            int rows = _count;
+            foreach (Distincts distincts in _distincts) rows = Math.Max(rows, distincts.Pairs);
+            foreach (Collected collected in _collected) rows = Math.Max(rows, collected.Count);
+            return rows;
+        }
+    }
 
-    public long Held => Math.Max(((IPartialGathering)this).Rows,
-        ((_groups?.TextBytes ?? 0) + _values.Sum(static v => (long)v.BytesUsed) + _extremes.Sum(static e => e.BytesUsed) + _distincts.Sum(static d => d.BytesUsed) + _collected.Sum(static c => c.BytesUsed)) / IPartialGathering.BytesOfARow);
+    public long Held
+    {
+        get
+        {
+            long bytes = _groups?.TextBytes ?? 0;
+            foreach (ValueSlots values in _values) bytes += values.BytesUsed;
+            foreach (Extremes extremes in _extremes) bytes += extremes.BytesUsed;
+            foreach (Distincts distincts in _distincts) bytes += distincts.BytesUsed;
+            foreach (Collected collected in _collected) bytes += collected.BytesUsed;
+            return Math.Max(((IPartialGathering)this).Rows, bytes / IPartialGathering.BytesOfARow);
+        }
+    }
 
     int IRowBlocks.Rows => _count;
 

@@ -91,6 +91,17 @@ internal abstract unsafe class ValueSlots : IDisposable
         return block;
     }
 
+    /// <summary>Whether a slot holds a value.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Has(int slot) => Valid.Pointer[slot] != 0;
+
+    /// <summary>
+    /// The first <paramref name="count"/> slots as a flat block over their own memory, each at its number, until a slot is set: the
+    /// values alone (which slots hold one is not said: <see cref="Has"/>; what a null's is does not matter), and only of the
+    /// <paramref name="some"/> slots <paramref name="slots"/> names: what the block says of another slot is undefined.
+    /// </summary>
+    public virtual ColumnBlock Raw(int* slots, int some, int count, BlockScratch scratch) => Values(0, count, scratch);
+
     protected abstract ColumnBlock Values(int start, int length, BlockScratch scratch);
 
     private static ulong* Bits(ReadOnlySpan<byte> ones, BlockScratch scratch)
@@ -159,6 +170,19 @@ internal abstract unsafe class ValueSlots : IDisposable
         }
 
         protected override ColumnBlock Values(int start, int length, BlockScratch scratch) => ColumnBlock.Flat(StorageType.Bit, Bits(_ones.AsSpan(start, length), scratch), null, length);
+
+        // The bits of the slots named alone are written (the memory is not zeroed): no other is read.
+        public override ColumnBlock Raw(int* slots, int some, int count, BlockScratch scratch)
+        {
+            ulong* bits = scratch.RentPointer<ulong>(Masks.Words(count));
+            byte* ones = _ones.Pointer;
+            for (int i = 0; i < some; i++)
+            {
+                int slot = slots[i];
+                bits[slot >> 6] = bits[slot >> 6] & ~(1UL << (slot & 63)) | (ulong)ones[slot] << (slot & 63);
+            }
+            return ColumnBlock.Flat(StorageType.Bit, bits, null, count);
+        }
 
         public override void Dispose()
         {

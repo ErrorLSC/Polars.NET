@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Inazuma.Binding;
@@ -115,12 +116,21 @@ internal sealed unsafe class PartitionedRows : IPartialGathering
     private Int128* Places(int start, int length, BlockScratch scratch)
     {
         Int128* places = scratch.RentPointer<Int128>(length);
+        ReadOnlySpan<(int Row, Int128 Place)> runs = CollectionsMarshal.AsSpan(_runs);
+        int* order = _order.Pointer + start;
+        var (from, place) = runs[0];
+        int next = runs.Length > 1 ? runs[1].Row : int.MaxValue; // where the run after the one at hand begins
         for (int i = 0, run = 0; i < length; i++)
         {
-            int row = _order.At(start + i);
-            if (row < _runs[run].Row) run = 0; // the next partition
-            while (run + 1 < _runs.Count && _runs[run + 1].Row <= row) run++;
-            places[i] = _runs[run].Place + (row - _runs[run].Row);
+            int row = order[i];
+            if (row < from || row >= next)
+            {
+                if (row < from) run = 0; // the next partition
+                while (run + 1 < runs.Length && runs[run + 1].Row <= row) run++;
+                (from, place) = runs[run];
+                next = run + 1 < runs.Length ? runs[run + 1].Row : int.MaxValue;
+            }
+            places[i] = place + (row - from);
         }
         return places;
     }

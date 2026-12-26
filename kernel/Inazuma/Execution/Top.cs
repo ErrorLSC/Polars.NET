@@ -52,22 +52,29 @@ internal sealed unsafe class TopGathering : IPartialGathering
     {
         Span<ColumnBlock> all = scratch.Rent<ColumnBlock>(_columns.Length);
         columns.CopyTo(all);
-        long* morsel = scratch.RentPointer<long>(1), rows = scratch.RentPointer<long>(length);
+        long* morsel = scratch.RentPointer<long>(1);
         *morsel = _morsel;
-        for (int i = 0; i < length; i++) rows[i] = _row + i;
-        _row += length;
         all[^2] = ColumnBlock.Flat(StorageType.Int64, morsel, null, length);
         all[^2].Encoding = BlockEncoding.Constant;
-        all[^1] = ColumnBlock.Flat(StorageType.Int64, rows, null, length);
+        long start = _row;
+        _row += length;
         int kept = length;
+        Span<ulong> isTrue = default;
         if (_first is not null && _first.Bound is var least && least != _boundImage) (_boundImage, _bound) = (least, Bound(least));
+        if (_bound is not null)
+        {
+            isTrue = scratch.RentMask(length);
+            _bound.Outcomes(all.Slice(_keys[0], 1), length, scratch, isTrue, scratch.RentMask(length));
+            kept = Masks.Count(isTrue);
+            if (kept == 0) return;
+        }
+        // The number of each row in its morsel, of a block some row of which is kept: every value is written.
+        long* rows = scratch.RentPointer<long>(length);
+        for (int i = 0; i < length; i++) rows[i] = start + i;
+        all[^1] = ColumnBlock.Flat(StorageType.Int64, rows, null, length);
         if (_bound is null) _rows.Append(all, length, scratch, share: false);
         else
         {
-            Span<ulong> isTrue = scratch.RentMask(length), isFalse = scratch.RentMask(length);
-            _bound.Outcomes(all.Slice(_keys[0], 1), length, scratch, isTrue, isFalse);
-            kept = Masks.Count(isTrue);
-            if (kept == 0) return;
             _rows.Append(all, length, isTrue, kept, scratch, share: false);
             if (_first is not null) all[_keys[0]] = BlockKernels.Compact(all[_keys[0]], isTrue, kept, scratch);
         }

@@ -134,7 +134,9 @@ internal sealed class MemoryBatchSource(string name, Schema schema, IReadOnlyLis
             if (_next >= batches.Count) return null;
             RecordBatch batch = batches[_next++];
             // Shared slices hold the memory: the reader disposes them, the batch keeps its own.
-            return ArrowBatches.SliceShared(schema, [.. columns.Select(batch.Column)], 0, batch.Length);
+            IArrowArray[] read = new IArrowArray[columns.Count];
+            for (int c = 0; c < read.Length; c++) read[c] = batch.Column(columns[c]);
+            return ArrowBatches.SliceShared(schema, read, 0, batch.Length);
         }
 
         public void Dispose()

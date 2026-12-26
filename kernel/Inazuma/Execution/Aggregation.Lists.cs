@@ -70,12 +70,15 @@ internal sealed unsafe partial class AggregateTable
         public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch) =>
             throw new InvalidOperationException("A group's list takes its values with the columns of its steps.");
 
-        /// <summary>Takes the values of a block's rows (<paramref name="columns"/>: the sink's inputs), of those the condition is true for where there is one, with the columns the steps read.</summary>
-        public void Add(ReadOnlySpan<ColumnBlock> columns, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        /// <summary>
+        /// Takes the values of a block's rows (<paramref name="columns"/>: the sink's inputs), of those the condition is true for where
+        /// there is one (<paramref name="true"/>: those rows; null: every row), with the columns the steps read.
+        /// </summary>
+        public void Add(ReadOnlySpan<ColumnBlock> columns, ulong* @true, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
             _row[0] = columns[Input];
             for (int k = 0; k < _beside.Length; k++) _row[1 + k] = columns[_beside[k].Register];
-            if (keep >= 0) AddTrue(columns[keep], groups, only, rows, first, places, scratch);
+            if (@true != null) AddTrue(new(@true, Masks.Words(rows)), groups, only, rows, first, places, scratch);
             else AddAll(groups, only, rows, first, places, scratch);
         }
 
@@ -99,12 +102,9 @@ internal sealed unsafe partial class AggregateTable
             _length += rows;
         }
 
-        // The same of the rows `condition` is true for (not of those it is false or null for).
-        private void AddTrue(in ColumnBlock condition, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
+        // The same of the rows a condition is true for (not of those it is false or null for): `kept`.
+        private void AddTrue(ReadOnlySpan<ulong> kept, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
-            if (rows == 0) return;
-            Span<ulong> kept = scratch.RentMask(rows);
-            BlockKernels.LoadTrue(condition, kept, scratch);
             int count = Masks.Count(kept);
             if (count == rows) AddAll(groups, only, rows, first, places, scratch);
             if (count == 0 || count == rows) return;

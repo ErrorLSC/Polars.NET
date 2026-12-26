@@ -241,9 +241,11 @@ internal sealed class LeadingStep(KeptColumn[] partitionBy, (int Register, SortK
 
     public override IEnumerable<int> Reads => key is var (register, _) ? [.. _keys, register] : _keys;
 
+    private LeadingRows Start(Worker worker) => new(_types, most, worker.Shared(this, () => new LeadingBounds(most)));
+
     public override void Run(Worker worker)
     {
-        LeadingRows rows = worker.State(this, () => new LeadingRows(_types, most, worker.Shared(this, () => new LeadingBounds(most))));
+        LeadingRows rows = worker.State(this, static (step, worker) => ((LeadingStep)step).Start(worker));
         if (!rows.Pays) return;
         Span<ulong> keep = worker.Scratch.RentMask(worker.Length);
         worker.LoadKept(keep);

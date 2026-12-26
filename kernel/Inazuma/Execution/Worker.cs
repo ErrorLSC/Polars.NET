@@ -82,6 +82,15 @@ internal sealed unsafe class Worker : IDisposable
         return state;
     }
 
+    /// <summary>As <see cref="State{T}(Step, Func{T})"/>, started from the step and this worker: by a function that captures nothing, made once.</summary>
+    public T State<T>(Step step, Func<Step, Worker, T> start) where T : class, IDisposable
+    {
+        if (_states.TryGetValue(step, out IDisposable? known)) return (T)known;
+        T state = start(step, this);
+        _states.Add(step, state);
+        return state;
+    }
+
     /// <summary>What <paramref name="step"/> of all threads has in common, safe to use from each, until the run is over; null: there is no other thread.</summary>
     public T? Shared<T>(Step step, Func<T> start) where T : class, IDisposable => _all.Common?.Of(step, start);
 

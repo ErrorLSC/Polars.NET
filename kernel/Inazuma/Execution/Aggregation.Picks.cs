@@ -26,30 +26,28 @@ internal sealed unsafe partial class AggregateTable
         // The keys of the row a group goes by are kept as its values are, and written with them.
         for (int k = 0; k < by.Length; k++)
         {
-            picked.KeySlots[k] = _values.Count;
+            picked.Keys[k] = ValueSlots.Create(ValueTypes.IsBytes(by[k].Type) ? StorageType.Views : StorageTypes.Of(by[k].Type));
             picked.Values.Add((by[k].Register, _values.Count));
-            _values.Add(ValueSlots.Create(ValueTypes.IsBytes(by[k].Type) ? StorageType.Views : StorageTypes.Of(by[k].Type)));
+            _values.Add(picked.Keys[k]);
         }
         _picked.Add(picked);
         return picked;
     }
 
     // The rows of a block that groups go by from now on, and their values.
-    private void Pick(Picked picked, ReadOnlySpan<ColumnBlock> columns, int* groups, int only, int length, int known, Int128* places, BlockScratch scratch)
+    // `kept`: the rows its condition is true for, which alone count then, not to be written; null: every row.
+    private void Pick(Picked picked, ReadOnlySpan<ColumnBlock> columns, ulong* kept, int* groups, int only, int length, int known, Int128* places, BlockScratch scratch)
     {
-        ulong* valid = null;
+        ulong* valid = kept;
         if (picked.NonNull >= 0)
         {
-            ulong* loaded = scratch.RentPointer<ulong>(Masks.Words(length));
-            if (!columns[picked.NonNull].LoadValid(new(loaded, Masks.Words(length)))) valid = loaded;
-        }
-        // The rows a condition is true for alone count (not by nulls: a value of theirs may be a null of its own).
-        if (picked.Keep >= 0)
-        {
-            Span<ulong> kept = scratch.RentMask(length);
-            BlockKernels.LoadTrue(columns[picked.Keep], kept, scratch);
-            if (valid != null) Masks.And(kept, new ReadOnlySpan<ulong>(valid, kept.Length));
-            fixed (ulong* bits = kept) valid = bits; // scratch: native memory, whose address holds
+            int words = Masks.Words(length);
+            ulong* loaded = scratch.RentPointer<ulong>(words);
+            if (!columns[picked.NonNull].LoadValid(new(loaded, words)))
+            {
+                if (kept != null) Masks.And(new(loaded, words), new ReadOnlySpan<ulong>(kept, words));
+                valid = loaded;
+            }
         }
         int* rows = scratch.RentPointer<int>(length), slots = scratch.RentPointer<int>(length);
         if (places != null && groups == null && picked.By.Length == 0)
@@ -70,12 +68,11 @@ internal sealed unsafe partial class AggregateTable
     private int Choose(Picked picked, ReadOnlySpan<ColumnBlock> columns, int* groups, int only, int length, ulong* valid, Int128* places, int* rows, int* slots, BlockScratch scratch)
     {
         ListKey[] by = picked.By;
-        Span<ColumnBlock> keys = scratch.Rent<ColumnBlock>(by.Length), held = scratch.Rent<ColumnBlock>(by.Length);
+        ColumnBlock* keys = scratch.RentPointer<ColumnBlock>(by.Length), held = scratch.RentPointer<ColumnBlock>(by.Length);
         for (int k = 0; k < by.Length; k++)
         {
             ColumnBlock block = columns[by[k].Register];
             keys[k] = block.Storage == StorageType.Null ? block : BlockKernels.Flatten(block, block.Storage, scratch);
-            held[k] = _values[picked.KeySlots[k]].Read(0, _count, scratch);
         }
         int* candidates = picked.Candidates.Pointer;
         Int128* chosen = picked.Places.Pointer;
@@ -93,13 +90,15 @@ internal sealed unsafe partial class AggregateTable
             }
             else if (IsBefore(Order(by, keys, i, keys, candidate), places != null ? places[i] : _row + i, places != null ? places[candidate] : _row + candidate, last)) candidates[group] = i;
         }
+        // The keys kept of the groups that have a row here: no other group's are looked at.
+        for (int k = 0; k < by.Length; k++) held[k] = picked.Keys[k].Raw(slots, touched, _count, scratch);
         int taken = 0;
         for (int t = 0; t < touched; t++)
         {
             int group = slots[t], row = candidates[group];
             candidates[group] = -1;
             Int128 place = places != null ? places[row] : _row + row;
-            if (chosen[group] != none && !IsBefore(Order(by, keys, row, held, group), place, chosen[group], last)) continue;
+            if (chosen[group] != none && !IsBefore(Order(by, keys, row, held, group, picked.Keys), place, chosen[group], last)) continue;
             chosen[group] = place;
             (rows[taken], slots[taken]) = (row, group);
             taken++;
@@ -108,40 +107,38 @@ internal sealed unsafe partial class AggregateTable
     }
 
     /// <summary>The same of the groups of another table from <paramref name="first"/> on, which are <paramref name="groups"/> here (several may be one here): those whose row is now that one's, by their numbers there and here.</summary>
-    private int Choose(Picked picked, AggregateTable other, Picked theirs, ReadOnlySpan<int> groups, int first, int* from, int* slots)
+    private int Choose(Picked picked, Picked theirs, ReadOnlySpan<int> groups, int first, int* from, int* slots)
     {
         ListKey[] by = picked.By;
         using BlockScratch scratch = new();
-        Span<ColumnBlock> keys = scratch.Rent<ColumnBlock>(by.Length), held = scratch.Rent<ColumnBlock>(by.Length);
-        for (int k = 0; k < by.Length; k++)
-        {
-            keys[k] = other._values[theirs.KeySlots[k]].Read(0, other._count, scratch);
-            held[k] = _values[picked.KeySlots[k]].Read(0, _count, scratch);
-        }
+        // Of the other table the groups merged alone are read: group `first + g` there is row `g` of its keys.
+        ColumnBlock* keys = scratch.RentPointer<ColumnBlock>(by.Length), held = scratch.RentPointer<ColumnBlock>(by.Length);
+        for (int k = 0; k < by.Length; k++) keys[k] = theirs.Keys[k].Read(first, groups.Length, scratch);
         int* candidates = picked.Candidates.Pointer;
-        Int128* chosen = picked.Places.Pointer, others = theirs.Places.Pointer;
+        Int128* chosen = picked.Places.Pointer, others = theirs.Places.Pointer + first;
         Int128 none = picked.Places.None;
         bool last = picked.Last;
         int touched = 0;
         for (int g = 0; g < groups.Length; g++)
         {
-            if (others[first + g] == none) continue;
+            if (others[g] == none) continue;
             int group = groups[g], candidate = candidates[group];
             if (candidate < 0)
             {
-                candidates[group] = first + g;
+                candidates[group] = g;
                 slots[touched++] = group;
             }
-            else if (IsBefore(Order(by, keys, first + g, keys, candidate), others[first + g], others[candidate], last)) candidates[group] = first + g;
+            else if (IsBefore(Order(by, keys, g, keys, candidate), others[g], others[candidate], last)) candidates[group] = g;
         }
+        for (int k = 0; k < by.Length; k++) held[k] = picked.Keys[k].Raw(slots, touched, _count, scratch);
         int taken = 0;
         for (int t = 0; t < touched; t++)
         {
             int group = slots[t], theirGroup = candidates[group];
             candidates[group] = -1;
-            if (chosen[group] != none && !IsBefore(Order(by, keys, theirGroup, held, group), others[theirGroup], chosen[group], last)) continue;
+            if (chosen[group] != none && !IsBefore(Order(by, keys, theirGroup, held, group, picked.Keys), others[theirGroup], chosen[group], last)) continue;
             chosen[group] = others[theirGroup];
-            (from[taken], slots[taken]) = (theirGroup, group);
+            (from[taken], slots[taken]) = (first + theirGroup, group);
             taken++;
         }
         return taken;
@@ -152,15 +149,16 @@ internal sealed unsafe partial class AggregateTable
     private static bool IsBefore(int order, Int128 place, Int128 other, bool last) => last ? order > 0 || order == 0 && place > other : order < 0 || order == 0 && place < other;
 
     /// <summary>
-    /// Row <paramref name="i"/> of key columns against row <paramref name="j"/> of others (flat blocks), as a sort puts rows
+    /// Row <paramref name="i"/> of key columns against row <paramref name="j"/> of others (flat blocks; with <paramref name="kept"/>
+    /// the values alone of slots, which say themselves whether they hold one), as a sort puts rows
     /// (<see cref="RowSort"/>): key after key, a null where the key says (first or last, whatever its direction), values by the rule of
     /// values (a NaN the greatest, -0.0 as 0.0, texts by their bytes), the other way around for a key that descends.
     /// </summary>
-    private static int Order(ListKey[] by, ReadOnlySpan<ColumnBlock> some, int i, ReadOnlySpan<ColumnBlock> others, int j)
+    private static int Order(ListKey[] by, ColumnBlock* some, int i, ColumnBlock* others, int j, ValueSlots[]? kept = null)
     {
         for (int k = 0; k < by.Length; k++)
         {
-            bool has = Has(some[k], i), hasOther = Has(others[k], j);
+            bool has = Has(some[k], i), hasOther = kept is null ? Has(others[k], j) : kept[k].Has(j);
             if (!has || !hasOther)
             {
                 if (has == hasOther) continue;
@@ -184,12 +182,12 @@ internal sealed unsafe partial class AggregateTable
         /// <summary>
         /// The keys the rows are in order by (over the sink's inputs); none: in the order of the rows. With keys the row a group goes by
         /// is the first (the last) in the order of the keys as a sort puts rows, of rows equal in all keys the first (the last) by
-        /// its place: the keys of that row are kept (<see cref="KeySlots"/>), no other row's.
+        /// its place: the keys of that row are kept (<see cref="Keys"/>), no other row's.
         /// </summary>
         public ListKey[] By => by;
 
-        /// <summary>Where the keys of each group's row are kept, among the table's values.</summary>
-        public int[] KeySlots { get; } = new int[by.Length];
+        /// <summary>The keys of each group's row: among the table's values, which they are disposed with.</summary>
+        public ValueSlots[] Keys { get; } = new ValueSlots[by.Length];
 
         /// <summary>For each group the row of a block it may go by, while that block is looked at (-1: none); with keys alone.</summary>
         public NativeArray<int> Candidates { get; } = new();

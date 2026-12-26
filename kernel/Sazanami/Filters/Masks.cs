@@ -68,6 +68,9 @@ internal static class Masks
         return word;
     }
 
+    /// <summary>As <see cref="Equal(ReadOnlySpan{int}, int)"/>, bit <c>i</c> set where value <c>i</c> is not <paramref name="value"/>.</summary>
+    public static ulong NotEqual(ReadOnlySpan<int> values, int value) => ~Equal(values, value);
+
     public static ulong LastWord(int length) => (length & 63) == 0 ? ulong.MaxValue : (1UL << (length & 63)) - 1;
 
     /// <summary>Sets every row of the mask (or clears them), clearing the bits past the last row.</summary>

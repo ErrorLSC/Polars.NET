@@ -14,6 +14,7 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
 {
     private readonly Worker?[] _workers = new Worker?[stage.Pipelines.Length];
     private readonly bool[] _selects = [.. stage.Pipelines.Select((_, p) => stage.Route(p).Any(at => stage.Pipelines[at].Selects))];
+    private readonly int[][] _routes = [.. stage.Pipelines.Select((_, p) => (int[])[.. stage.Route(p)])]; // the pipelines the rows entering at each go through
     private bool _selected; // of the rows at hand some may be left out
     private SharedRows? _of; // the rows last read (what reads a batch reads another one after it: the rows tell them apart), only ever compared
     private IRowBlocks? _from; // their blocks, read up to _read: _kept of them were kept
@@ -43,7 +44,14 @@ internal sealed class Workers(Stage stage, SharedRows?[] gathered, EngineOptions
     public bool IsOver(int next) => stop.IsSet || IsFinished(next);
 
     /// <summary>Whether a pipeline that the rows entering at <paramref name="entry"/> go through needs no more of them.</summary>
-    public bool IsFinished(int entry) => stage.Route(entry).Any(p => _workers[p] is { Finished: true });
+    public bool IsFinished(int entry)
+    {
+        foreach (int p in _routes[entry])
+        {
+            if (_workers[p] is { Finished: true }) return true;
+        }
+        return false;
+    }
 
     /// <summary>Runs <paramref name="length"/> rows of a morsel, those from its row <paramref name="done"/> on, a block of them.</summary>
     public void Run(in Morsel morsel, int done, int length)

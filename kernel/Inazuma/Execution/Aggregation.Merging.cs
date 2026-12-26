@@ -73,7 +73,7 @@ internal sealed unsafe partial class AggregateTable
             int* from = room.Pointer, slots = from + groups.Length;
             for (int p = 0; p < _picked.Count; p++)
             {
-                int taken = _picked[p].By.Length > 0 ? Choose(_picked[p], other, other._picked[p], groups, first, from, slots) : _picked[p].Places.Merge(other._picked[p].Places, groups, first, from, slots);
+                int taken = _picked[p].By.Length > 0 ? Choose(_picked[p], other._picked[p], groups, first, from, slots) : _picked[p].Places.Merge(other._picked[p].Places, groups, first, from, slots);
                 foreach (var (_, values) in _picked[p].Values) _values[values].Set(other._values[values], from, slots, taken);
             }
         }

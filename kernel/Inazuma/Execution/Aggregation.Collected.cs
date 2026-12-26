@@ -131,10 +131,9 @@ internal sealed unsafe partial class AggregateTable
         public override void Add(in ColumnBlock block, int* groups, int only, int rows, Int128 first, Int128* places, BlockScratch scratch)
         {
             if (rows == 0 || block.Storage == StorageType.Null) return;
-            int words = Masks.Words(rows);
-            ulong* valid = scratch.RentPointer<ulong>(words);
-            if (block.LoadValid(new(valid, words))) valid = null;
-            T* values = AggregateKernels.Values<T, T>(block, T.Zero, scratch);
+            ColumnBlock flat = BlockKernels.Flatten(block, StorageTypes.Of<T>(), scratch);
+            ulong* valid = flat.Valid;
+            T* values = (T*)flat.Values;
             Room(rows);
             T* target = _values.Pointer + _length;
             int* groupOf = keyed ? _groupOf.Pointer + _length : null;
@@ -149,13 +148,17 @@ internal sealed unsafe partial class AggregateTable
                 _length += rows;
                 return;
             }
-            // Every row is written where the next value belongs: one without a value is written over.
+            // The rows with a value alone, by the bits of the block's validity.
             int count = 0;
-            for (int i = 0; i < rows; i++)
+            for (int w = 0, words = Masks.Words(rows); w < words; w++)
             {
-                target[count] = values[i];
-                if (groupOf != null) groupOf[count] = groups != null ? groups[i] : only;
-                count += (int)(valid[i >> 6] >> (i & 63) & 1);
+                for (ulong word = w == words - 1 ? valid[w] & Masks.LastWord(rows) : valid[w]; word != 0; word &= word - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(word);
+                    target[count] = values[row];
+                    if (groupOf != null) groupOf[count] = groups != null ? groups[row] : only;
+                    count++;
+                }
             }
             _length += count;
         }
