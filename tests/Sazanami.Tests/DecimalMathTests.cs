@@ -27,6 +27,26 @@ public unsafe class DecimalMathTests
 
     private static BigInteger Of(in Int256Bits v) => (BigInteger)v.P3 << 192 | (BigInteger)v.P2 << 128 | (BigInteger)v.P1 << 64 | v.P0;
 
+    [Fact]
+    public void Remainder_IsBigIntegers_WhateverTheDigits()
+    {
+        Random random = new(17);
+        for (int round = 0; round < 200_000; round++)
+        {
+            Int128 a = Any(random), b = Any(random);
+            if (b == 0) continue;
+            int shift = random.Next(3) == 0 ? 0 : random.Next(39);
+            (int shiftA, int shiftB) = random.Next(2) == 0 ? (shift, 0) : (0, shift);
+            BigInteger expected = BigInteger.Remainder((BigInteger)a * Pow(shiftA), (BigInteger)b * Pow(shiftB));
+            Assert.Equal(expected, (BigInteger)DecimalMath.Remainder(a, shiftA, b, shiftB));
+        }
+        // The sign is the dividend's.
+        Assert.Equal(-1, (int)DecimalMath.Remainder(-7, 0, 3, 0));
+        Assert.Equal(1, (int)DecimalMath.Remainder(7, 0, -3, 0));
+        Assert.Equal(-1, (int)DecimalMath.Remainder(-7, 1, 3, 0)); // -70 by 3
+        Assert.Equal(7, (int)DecimalMath.Remainder(7, 0, 3, 1)); // 7 by 30
+    }
+
     /// <summary>A decimal of any size: few digits, all 38, around powers of two and ten, halves for the rounding.</summary>
     private static Int128 Any(Random random, int digits = 38)
     {

@@ -1,5 +1,8 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.Unicode;
 
@@ -60,6 +63,25 @@ internal static class Utf8Text
         int end = limit;
         while (end > 0 && (text[end] & 0xC0) == 0x80) end--;
         return end;
+    }
+
+    /// <summary>The characters (code points) of <paramref name="text"/>: its bytes that continue no sequence (10xxxxxx). A byte that is not UTF-8 counts as one.</summary>
+    public static int CodePoints(ReadOnlySpan<byte> text)
+    {
+        int count = text.Length, at = 0;
+        ref byte first = ref MemoryMarshal.GetReference(text);
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var mask = Vector128.Create((byte)0xC0);
+            var continues = Vector128.Create((byte)0x80);
+            for (; at <= text.Length - 16; at += 16)
+            {
+                var bytes = Vector128.LoadUnsafe(ref first, (nuint)at);
+                count -= BitOperations.PopCount(Vector128.Equals(bytes & mask, continues).ExtractMostSignificantBits());
+            }
+        }
+        for (; at < text.Length; at++) count -= (text[at] & 0xC0) == 0x80 ? 1 : 0;
+        return count;
     }
 
     /// <summary>

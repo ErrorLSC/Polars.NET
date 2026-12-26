@@ -14,7 +14,9 @@ kernel that must handle offsets, dictionaries and constants itself.
 | The columns of a batch read as blocks, a run of rows at a time | `ArrowBlocks` (`Open`, `Block`, `OpenAll`) |
 | Memory for one block's work, taken back all at once | `BlockScratch` (`Rent`, `RentPointer`, `RentMask`, `Reset`, `Detach`) |
 | A block made flat; rows chosen from two blocks; rows compacted by a mask; floating values rounded to places | `BlockKernels` (`Flatten`, `Choose`, `Compact`, `Round`) |
-| The years of dates and times; substrings of strings, as views of the same bytes; strings in upper or lower case, or one behind another | `TemporalBlocks`, `TextBlocks` (`Substring`, `Cased`, `Concat`) |
+| The years and the other parts of dates and times, the dates of times and the midnights of dates, times in another unit, dates months later | `TemporalBlocks` (`Years`, `Parts`, `Dates`, `Midnights`, `InUnit`, `OffsetMonths`) |
+| Parts of strings as views of the same bytes (substrings, strings without characters at their ends, the n-th part between separators); strings rewritten (upper or lower case, replaced, reversed, padded, one behind another); their lengths, and where a string starts in them | `TextBlocks` (`Substring`, `Stripped`, `SplitParts`; `Cased`, `Replaced`, `Reversed`, `Padded`, `Concat`; `Lengths`, `Positions`) |
+| Functions of floating numbers: whole numbers, roots, powers, logarithms, trigonometry | `MathBlocks` (`Map`) |
 | Decimal arithmetic, rescaling, rounding to places, and casts between decimals, integers and floating values, the rows without room for their value named | `DecimalBlocks` |
 | Numbers added up or their extremes picked, over a block or by the group of each row; nulls counted | `AggregateKernels` (`Values`, `Sum`, `Add`, `AddCarrying`, `Pick`, `CountNulls`) |
 | Variances: of a block or by the group of each row, and of pieces put together | `Deviation`, `AggregateKernels.Deviate` |

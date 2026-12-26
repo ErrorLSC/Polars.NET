@@ -1,8 +1,12 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Globalization;
 using System.Text;
+using System.Text.Unicode;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Blocks;
 
@@ -17,9 +21,116 @@ internal static unsafe class TextBlocks
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
+        return Parts(texts, new CharacterRange(start, count), scratch);
+    }
+
+    /// <summary>
+    /// Each string without the characters of <paramref name="characters"/> at its start (<paramref name="atStart"/>),
+    /// at its end (<paramref name="atEnd"/>) or both: views of the same buffers.
+    /// </summary>
+    public static ColumnBlock Stripped(in ColumnBlock texts, StripSet characters, bool atStart, bool atEnd, BlockScratch scratch) =>
+        characters.Bytes is { } bytes ? Parts(texts, new AsciiStrip(bytes, atStart, atEnd), scratch) : Parts(texts, new Strip(characters.Runes, atStart, atEnd), scratch);
+
+    /// <summary>The characters <see cref="Stripped"/> takes away: those of <paramref name="characters"/>, or white space as Unicode has it (null).</summary>
+    public sealed class StripSet(string? characters)
+    {
+        /// <summary>Characters of one byte each, or null when one of them is longer.</summary>
+        public SearchValues<byte>? Bytes { get; } = characters is not null && Ascii.IsValid(characters) ? SearchValues.Create(Encoding.UTF8.GetBytes(characters)) : null;
+
+        public Rune[]? Runes { get; } = characters is null ? null : [.. characters.EnumerateRunes()];
+    }
+
+    /// <summary>
+    /// Of each string the <paramref name="number"/>-th part (from 1) of those that <paramref name="separator"/> (some
+    /// bytes, not none) lies between, the empty one where it has fewer: views of the same buffers.
+    /// </summary>
+    public static ColumnBlock SplitParts(in ColumnBlock texts, ReadOnlyMemory<byte> separator, long number, BlockScratch scratch)
+    {
+        if (separator.IsEmpty) throw new ArgumentException("No separator.", nameof(separator));
+        ArgumentOutOfRangeException.ThrowIfLessThan(number, 1);
+        return Parts(texts, new SplitPart(separator, number), scratch);
+    }
+
+    /// <summary>
+    /// Where the first <paramref name="search"/> (some bytes) of each string starts, counted in characters (code
+    /// points) from 1: 0 where it has none, 1 for no bytes. As Int64.
+    /// </summary>
+    public static ColumnBlock Positions(in ColumnBlock texts, ReadOnlyMemory<byte> search, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
+        long* places = scratch.RentPointer<long>(flat.Length); // every row is written
+        ReadOnlySpan<byte> wanted = search.Span;
+        for (int row = 0; row < flat.Length; row++)
+        {
+            places[row] = 0;
+            if (!IsValid(flat, row)) continue;
+            ReadOnlySpan<byte> text = flat.Bytes(row);
+            int at = text.IndexOf(wanted);
+            if (at >= 0) places[row] = Utf8Text.CodePoints(text[..at]) + 1;
+        }
+        return ColumnBlock.Flat(StorageType.Int64, places, flat.Valid, flat.Length);
+    }
+
+    private readonly struct SplitPart(ReadOnlyMemory<byte> separator, long number) : IPart
+    {
+        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        {
+            ReadOnlySpan<byte> between = separator.Span;
+            int from = 0;
+            for (long part = 1; ; part++)
+            {
+                int end = text[from..].IndexOf(between);
+                if (part == number) return (from, end < 0 ? text.Length - from : end);
+                if (end < 0) return (0, 0);
+                from += end + between.Length;
+            }
+        }
+    }
+
+    /// <summary>A part of a string: where it starts and how many bytes it has.</summary>
+    private interface IPart
+    {
+        (int From, int Length) Of(ReadOnlySpan<byte> text);
+    }
+
+    private readonly struct CharacterRange(long start, long count) : IPart
+    {
+        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        {
+            int from = Skip(text, start);
+            return (from, Skip(text[from..], count));
+        }
+    }
+
+    // Characters of one byte each: no byte of a longer character is one of them.
+    private readonly struct AsciiStrip(SearchValues<byte> characters, bool atStart, bool atEnd) : IPart
+    {
+        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        {
+            int from = atStart ? text.IndexOfAnyExcept(characters) : 0;
+            if (from < 0) return (0, 0);
+            return (from, atEnd ? text[from..].LastIndexOfAnyExcept(characters) + 1 : text.Length - from);
+        }
+    }
+
+    private readonly struct Strip(Rune[]? characters, bool atStart, bool atEnd) : IPart
+    {
+        public (int From, int Length) Of(ReadOnlySpan<byte> text)
+        {
+            int from = 0, end = text.Length;
+            while (atStart && from < end && Rune.DecodeFromUtf8(text[from..end], out Rune first, out int read) == OperationStatus.Done && Has(first)) from += read;
+            while (atEnd && from < end && Rune.DecodeLastFromUtf8(text[from..end], out Rune last, out int read) == OperationStatus.Done && Has(last)) end -= read;
+            return (from, end - from);
+        }
+
+        private bool Has(Rune character) => characters is null ? Rune.IsWhiteSpace(character) : Array.IndexOf(characters, character) >= 0;
+    }
+
+    private static ColumnBlock Parts<TPart>(in ColumnBlock texts, TPart part, BlockScratch scratch) where TPart : struct, IPart
+    {
         ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
         ColumnBlock result = flat;
-        UInt128* target = scratch.RentPointer<UInt128>(flat.Length);
+        UInt128* target = scratch.RentPointer<UInt128>(flat.Length); // every view is written
         result.Values = target;
         for (int row = 0; row < flat.Length; row++)
         {
@@ -29,7 +140,7 @@ internal static unsafe class TextBlocks
                 continue;
             }
             ReadOnlySpan<byte> text = flat.Bytes(row);
-            int from = Skip(text, start), length = Skip(text[from..], count);
+            var (from, length) = part.Of(text);
             int* view = (int*)(target + row), whole = (int*)((UInt128*)flat.Values + row);
             view[0] = length;
             if (length > BytesTests.MaxInline)
@@ -42,6 +153,208 @@ internal static unsafe class TextBlocks
             (view[1], view[2], view[3]) = (0, 0, 0);
             text.Slice(from, length).CopyTo(new(view + 1, BytesTests.MaxInline));
         }
+        return result;
+    }
+
+    /// <summary>The characters (code points) of each string, or its bytes, as UInt32.</summary>
+    public static ColumnBlock Lengths(in ColumnBlock texts, bool bytes, BlockScratch scratch)
+    {
+        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
+        uint* lengths = scratch.RentPointer<uint>(flat.Length); // every row is written
+        for (int row = 0; row < flat.Length; row++)
+        {
+            int length = ((int*)flat.Values)[(long)row * 4];
+            lengths[row] = !IsValid(flat, row) ? 0 : bytes ? (uint)length : (uint)Utf8Text.CodePoints(flat.Bytes(row));
+        }
+        return ColumnBlock.Flat(StorageType.UInt32, lengths, flat.Valid, flat.Length);
+    }
+
+    /// <summary>
+    /// Each string with every <paramref name="search"/> (some bytes, taken as they are: no pattern) replaced by
+    /// <paramref name="replacement"/>, from its start on. With <paramref name="room"/> long ones lie there, else in the scratch.
+    /// </summary>
+    public static ColumnBlock Replaced(in ColumnBlock texts, ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement, BlockScratch scratch, TextRoom? room = null)
+    {
+        if (search.IsEmpty) throw new ArgumentException("Nothing to search for.", nameof(search));
+        return EachRewritten(texts, new Replace(search, replacement), scratch, room);
+    }
+
+    /// <summary>
+    /// Each string with its characters in the opposite order: the characters a reader sees (grapheme clusters, as
+    /// <see cref="StringInfo"/> has them: a letter stays with its accents). The units of bytes that are not UTF-8 are turned around as they come.
+    /// </summary>
+    public static ColumnBlock Reversed(in ColumnBlock texts, BlockScratch scratch, TextRoom? room = null) => EachRewritten(texts, new Reverse(), scratch, room);
+
+    /// <summary>
+    /// Each string of fewer than <paramref name="length"/> characters (code points) with <paramref name="pad"/> (one
+    /// character) before it (<paramref name="atStart"/>) or behind it as often as it takes to have so many; a longer one as it is.
+    /// </summary>
+    public static ColumnBlock Padded(in ColumnBlock texts, int length, Rune pad, bool atStart, BlockScratch scratch, TextRoom? room = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return EachRewritten(texts, new Pad(length, pad, atStart), scratch, room);
+    }
+
+    /// <summary>A string made of another.</summary>
+    private interface IRewrite
+    {
+        /// <summary>The most bytes what <paramref name="text"/> becomes has: no more than it takes, where that is far from the text's own (the room for a block is the sum).</summary>
+        int Most(ReadOnlySpan<byte> text);
+
+        /// <summary>Writes what <paramref name="text"/> becomes to the start of <paramref name="to"/>: the bytes written.</summary>
+        int Write(ReadOnlySpan<byte> text, Span<byte> to);
+    }
+
+    private readonly struct Replace(ReadOnlyMemory<byte> search, ReadOnlyMemory<byte> replacement) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text)
+        {
+            if (replacement.Length <= search.Length) return text.Length;
+            // Longer for every occurrence: counted, for a text without one takes no more room than it has.
+            return checked(text.Length + (replacement.Length - search.Length) * text.Count(search.Span));
+        }
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        {
+            ReadOnlySpan<byte> wanted = search.Span, put = replacement.Span;
+            int written = 0;
+            while (true)
+            {
+                int at = text.IndexOf(wanted);
+                if (at < 0) break;
+                text[..at].CopyTo(to[written..]);
+                put.CopyTo(to[(written + at)..]);
+                written += at + put.Length;
+                text = text[(at + wanted.Length)..];
+            }
+            text.CopyTo(to[written..]);
+            return written + text.Length;
+        }
+    }
+
+    private readonly struct Reverse : IRewrite
+    {
+        /// <summary>The UTF-16 units taken from the stack.</summary>
+        private const int OnStack = 256;
+
+        public int Most(ReadOnlySpan<byte> text) => text.Length;
+
+        [SkipLocalsInit] // the units are written before they are read
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        {
+            if (Ascii.IsValid(text))
+            {
+                text.CopyTo(to);
+                to[..text.Length].Reverse();
+                return text.Length;
+            }
+            char* memory = null;
+            // 512 bytes: a string is seldom longer, and its units are no more than its bytes.
+            Span<char> units = text.Length <= OnStack ? stackalloc char[OnStack] : new(memory = (char*)NativeMemoryPool.Alloc(2L * text.Length), text.Length);
+            try
+            {
+                if (Utf8.ToUtf16(text, units, out _, out int count, replaceInvalidSequences: false) != OperationStatus.Done)
+                {
+                    Units(text, to);
+                    return text.Length;
+                }
+                ReadOnlySpan<char> left = units[..count];
+                int at = 0;
+                while (!left.IsEmpty)
+                {
+                    int element = StringInfo.GetNextTextElementLength(left);
+                    int bytes = Encoding.UTF8.GetByteCount(left[..element]);
+                    text.Slice(at, bytes).CopyTo(to[(text.Length - at - bytes)..]);
+                    at += bytes;
+                    left = left[element..];
+                }
+                return text.Length;
+            }
+            finally
+            {
+                if (memory != null) NativeMemoryPool.Free(memory);
+            }
+        }
+
+        // A byte with the continuation bytes behind it is a unit.
+        private static void Units(ReadOnlySpan<byte> text, Span<byte> to)
+        {
+            for (int at = 0; at < text.Length;)
+            {
+                int end = at + 1;
+                while (end < text.Length && (text[end] & 0xC0) == 0x80) end++;
+                text[at..end].CopyTo(to[(text.Length - end)..]);
+                at = end;
+            }
+        }
+    }
+
+    private readonly struct Pad(int length, Rune pad, bool atStart) : IRewrite
+    {
+        public int Most(ReadOnlySpan<byte> text) => checked(text.Length + Missing(text) * pad.Utf8SequenceLength);
+
+        // A character has 4 bytes at most: a string of so many bytes is long enough.
+        private int Missing(ReadOnlySpan<byte> text) => text.Length >= 4L * length ? 0 : Math.Max(0, length - Utf8Text.CodePoints(text));
+
+        public int Write(ReadOnlySpan<byte> text, Span<byte> to)
+        {
+            int missing = Missing(text);
+            int written = 0;
+            if (!atStart)
+            {
+                text.CopyTo(to);
+                written = text.Length;
+            }
+            for (int i = 0; i < missing; i++) written += pad.EncodeToUtf8(to[written..]);
+            if (atStart)
+            {
+                text.CopyTo(to[written..]);
+                written += text.Length;
+            }
+            return written;
+        }
+    }
+
+    /// <summary>Each string rewritten: a constant once, the entries of a dictionary with fewer entries than rows once each.</summary>
+    private static ColumnBlock EachRewritten<TRewrite>(in ColumnBlock texts, TRewrite rewrite, BlockScratch scratch, TextRoom? room) where TRewrite : struct, IRewrite
+    {
+        ColumnBlock given = texts;
+        if (texts.Encoding == BlockEncoding.Constant)
+        {
+            given.Length = 1;
+            return Constant(Rewritten(given, rewrite, scratch, null), texts.Length);
+        }
+        if (texts.Encoding != BlockEncoding.Dictionary || texts.Entries->Length > texts.Length) return Rewritten(given, rewrite, scratch, room);
+        given.Entries = scratch.RentPointer<ColumnBlock>(1);
+        *given.Entries = Rewritten(*texts.Entries, rewrite, scratch, room);
+        return BlockKernels.Flatten(given, StorageType.Views, scratch);
+    }
+
+    private static ColumnBlock Rewritten<TRewrite>(in ColumnBlock texts, TRewrite rewrite, BlockScratch scratch, TextRoom? shared) where TRewrite : struct, IRewrite
+    {
+        ColumnBlock flat = BlockKernels.Flatten(texts, StorageType.Views, scratch);
+        long total = 0;
+        for (int row = 0; row < flat.Length; row++) total += IsValid(flat, row) ? rewrite.Most(flat.Bytes(row)) : 0;
+        ColumnBlock result = Written(flat.Length, total, scratch, shared, out int used);
+        result.Valid = flat.Valid;
+        int room = (int)result.Buffers->Length;
+        byte* bytes = result.Buffers->Pointer;
+        UInt128* target = (UInt128*)result.Values;
+        for (int row = 0; row < flat.Length; row++)
+        {
+            target[row] = default;
+            if (!IsValid(flat, row)) continue;
+            Span<byte> to = new(bytes + used, room - used);
+            int written = rewrite.Write(flat.Bytes(row), to);
+            if (written > BytesTests.MaxInline)
+            {
+                SetLong((int*)(target + row), bytes, ref used, written);
+                continue;
+            }
+            to[..written].CopyTo(new((byte*)(target + row) + 4, written));
+            *(int*)(target + row) = written;
+        }
+        if (shared is not null) *result.Buffers = shared.End(used);
         return result;
     }
 

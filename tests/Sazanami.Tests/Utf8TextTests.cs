@@ -52,6 +52,22 @@ public class Utf8TextTests
     }
 
     [Fact]
+    public void CodePoints_AreTheRunesOfAText_OfAnyLength()
+    {
+        Random random = new(5);
+        string[] pieces = ["a", "é", "日", "😀", " ", "e\u0301", "z"];
+        for (int round = 0; round < 2000; round++)
+        {
+            // Around the 16 bytes a vector takes at a time, and beyond.
+            string text = string.Concat(Enumerable.Range(0, random.Next(60)).Select(_ => pieces[random.Next(pieces.Length)]));
+            Assert.Equal(text.EnumerateRunes().Count(), Utf8Text.CodePoints(Encoding.UTF8.GetBytes(text)));
+        }
+        Assert.Equal(0, Utf8Text.CodePoints([]));
+        // A byte that starts no character counts as one; one that continues none does not.
+        Assert.Equal(2, Utf8Text.CodePoints([0xFF, (byte)'a', 0x80]));
+    }
+
+    [Fact]
     public void ACutNeverSplitsACharacter_AndKeepsTheLastWholeOne()
     {
         // 58 ASCII bytes, then three-byte characters: the 59th–61st bytes are one, cut before it; the 58th–60th are kept.

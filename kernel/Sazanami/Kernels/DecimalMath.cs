@@ -72,6 +72,24 @@ internal static class DecimalMath
     }
 
     /// <summary>
+    /// What is left of <paramref name="a"/> × 10^<paramref name="shiftA"/> divided towards zero by <paramref name="b"/>
+    /// × 10^<paramref name="shiftB"/> (not zero; one of the shifts is 0, the other up to 38): the sign of
+    /// <paramref name="a"/>, and no further from zero than either, so it always has a value.
+    /// </summary>
+    public static Int128 Remainder(Int128 a, int shiftA, Int128 b, int shiftB)
+    {
+        UInt128 dividend = Magnitude(a), divisor = Magnitude(b), rest;
+        if (shiftB == 0) Int256Math.DivRem(Int256Math.Multiply(dividend, (UInt128)PowersOfTen.Int128s[shiftA]), divisor, out rest);
+        else
+        {
+            Int256Bits wide = Int256Math.Multiply(divisor, (UInt128)PowersOfTen.Int128s[shiftB]);
+            // A divisor beyond 128 bits is beyond the dividend, which is left whole.
+            rest = (wide.P2 | wide.P3) != 0 ? dividend : dividend % new UInt128(wide.P1, wide.P0);
+        }
+        return a < 0 ? -(Int128)rest : (Int128)rest;
+    }
+
+    /// <summary>
     /// <paramref name="value"/> × 10^<paramref name="shift"/> (-38 to 38), rounded half to even, or
     /// <paramref name="awayFromZero"/>; false when it has more than <paramref name="digits"/> digits.
     /// </summary>

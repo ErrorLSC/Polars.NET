@@ -25,7 +25,7 @@ comparison of your own.
 | A number's little-endian bytes as a new array (a statistics bound: Parquet PLAIN, Iceberg single values) | `LittleEndianBytes` (`Int32`, `Int64`, `Single`, `Double`) |
 | Decimal256's 256 bits checked against a precision, negated, added; the 256-bit product of two 128-bit numbers, and its quotient by one | `Int256Math` (`FitsDigits`, `Negate`, `Add`, `Multiply`, `DivRem`) |
 | Floating values rounded to decimal places by their exact value, as .NET 11's `Math.Round` (the tensors' `Round` scales and rounds twice) | `RoundToPlaces` (`Round`) |
-| Decimals of up to 38 digits added, multiplied, divided or rescaled exactly, rounded half to even, or refused (columns: `Blocks.DecimalBlocks`) | `DecimalMath` (`TryAdd`, `TryMultiply`, `TryDivide`, `TryRescale`, `Divide`, `Digits`, `Fits`) |
+| Decimals of up to 38 digits added, multiplied, divided or rescaled exactly, rounded half to even, or refused; what a division leaves (columns: `Blocks.DecimalBlocks`) | `DecimalMath` (`TryAdd`, `TryMultiply`, `TryDivide`, `TryRescale`, `Remainder`, `Divide`, `Digits`, `Fits`) |
 
 Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `Filters.Masks`.
 

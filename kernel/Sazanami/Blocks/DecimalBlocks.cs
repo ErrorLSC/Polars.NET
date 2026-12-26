@@ -76,20 +76,9 @@ internal static unsafe class DecimalBlocks
 
     private static bool IsNull(in ColumnBlock block) => block.Storage == StorageType.Null || block.Encoding == BlockEncoding.Constant && block.Valid != null && (*block.Valid & 1) == 0;
 
-    /// <summary>The rows valid in both blocks (null: all of them), which may be a mask of theirs.</summary>
-    private static ulong* Valid(in ColumnBlock a, in ColumnBlock b, BlockScratch scratch)
-    {
-        ulong* x = a.Encoding == BlockEncoding.Constant ? null : a.Valid, y = b.Encoding == BlockEncoding.Constant ? null : b.Valid;
-        if (x == null || y == null || x == y) return x == null ? y : x;
-        int words = Masks.Words(a.Length);
-        ulong* both = scratch.RentPointer<ulong>(words);
-        for (int w = 0; w < words; w++) both[w] = x[w] & y[w];
-        return both;
-    }
-
     private static ColumnBlock Result(in ColumnBlock a, in ColumnBlock b, int bound, BlockScratch scratch)
     {
-        ColumnBlock result = ColumnBlock.Flat(StorageType.Int128, scratch.RentPointer<Int128>(a.Length), Valid(a, b, scratch), a.Length);
+        ColumnBlock result = ColumnBlock.Flat(StorageType.Int128, scratch.RentPointer<Int128>(a.Length), BlockKernels.ValidInBoth(a, b, scratch), a.Length);
         result.Bound = (byte)bound;
         return result;
     }
@@ -268,6 +257,39 @@ internal static unsafe class DecimalBlocks
                     : DecimalMath.Divide(-dividend, -divisor);
             }
             else if (IsValid(result.Valid, i) && !DecimalMath.TryDivide(*x, divisor, shift, out quotient[i])) Fail(ref failed, i, length, scratch);
+        }
+        return zeros == null ? result : Without(result, zeros, scratch);
+    }
+
+    /// <summary>
+    /// What is left of <paramref name="a"/> × 10^<paramref name="shiftA"/> divided by <paramref name="b"/> ×
+    /// 10^<paramref name="shiftB"/> towards zero (the sign of the dividend, as .NET and SQL have it); null where
+    /// <paramref name="b"/> is 0. One of the shifts is 0. No row fails: what is left is no further from zero than either
+    /// operand. It comes × 10^<paramref name="scaled"/>, at which <paramref name="a"/> has no more than 38 digits either.
+    /// </summary>
+    public static ColumnBlock Remainder(ref ColumnBlock a, int shiftA, ref ColumnBlock b, int shiftB, int scaled, BlockScratch scratch)
+    {
+        Same(a, b);
+        if (!Load(ref a, scratch) || !Load(ref b, scratch)) return ColumnBlock.Nulls(a.Length);
+        int bitsA = Bound(ref a) + ShiftBits(shiftA), bitsB = Bound(ref b) + ShiftBits(shiftB);
+        if (Math.Max(bitsA, bitsB) > MaxBound) (bitsA, bitsB) = (Measure(ref a) + ShiftBits(shiftA), Measure(ref b) + ShiftBits(shiftB));
+        bool plain = Math.Max(bitsA, bitsB) <= MaxBound; // neither operand at its shift wraps
+        int bits = Math.Min(bitsA, bitsB) + ShiftBits(scaled);
+        ColumnBlock result = Result(a, b, bits <= MaxBound ? bits : 0, scratch);
+        Int128* x = (Int128*)a.Values, y = (Int128*)b.Values, rest = (Int128*)result.Values;
+        int stepA = Step(a), stepB = Step(b), length = a.Length;
+        Int128 timesA = PowersOfTen.Int128s[shiftA], timesB = PowersOfTen.Int128s[shiftB], times = PowersOfTen.Int128s[scaled];
+        ulong* zeros = null;
+        for (int i = 0; i < length; i++, x += stepA, y += stepB)
+        {
+            rest[i] = 0;
+            if (*y == 0) Set(ref zeros, i, length, scratch);
+            else if (!plain)
+            {
+                if (IsValid(result.Valid, i)) rest[i] = unchecked(DecimalMath.Remainder(*x, shiftA, *y, shiftB) * times);
+            }
+            // A null row may hold any bits: the least number over -1 traps.
+            else if (unchecked(*y * timesB) is var divisor && divisor != -1 && divisor != 0) rest[i] = unchecked(unchecked(*x * timesA) % divisor * times);
         }
         return zeros == null ? result : Without(result, zeros, scratch);
     }

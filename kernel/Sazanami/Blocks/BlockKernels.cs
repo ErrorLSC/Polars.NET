@@ -72,6 +72,17 @@ internal static unsafe partial class BlockKernels
         return bytes;
     }
 
+    /// <summary>The rows valid in both blocks of as many rows (null: all of them), which may be a mask of theirs; a constant's own null is the caller's to look at.</summary>
+    public static ulong* ValidInBoth(in ColumnBlock a, in ColumnBlock b, BlockScratch scratch)
+    {
+        ulong* x = a.Encoding == BlockEncoding.Constant ? null : a.Valid, y = b.Encoding == BlockEncoding.Constant ? null : b.Valid;
+        if (x == null || y == null || x == y) return x == null ? y : x;
+        int words = Masks.Words(a.Length);
+        ulong* both = scratch.RentPointer<ulong>(words);
+        for (int w = 0; w < words; w++) both[w] = x[w] & y[w];
+        return both;
+    }
+
     /// <summary>Booleans as numbers, 0 and 1.</summary>
     public static ColumnBlock FromBits<T>(in ColumnBlock block, BlockScratch scratch) where T : unmanaged, INumber<T>
     {
